@@ -65,6 +65,19 @@ impl FuturesCollateral {
     }
 }
 
+/// A current, independently sourced risk mark. Forced equity reductions
+/// initially require observation and publication on the execution clock.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FuturesRiskMark {
+    pub instrument: InstrumentId,
+    pub terms_id: String,
+    pub source_sha256: String,
+    pub observed_at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub price: Decimal,
+    pub formula: VariationFormula,
+}
+
 /// Cash-based collateral classification. Between clearing boundaries this
 /// is not a mark-to-market equity assessment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,11 +268,62 @@ impl FuturesOrderReservations {
     /// mismatched evidence or duplicate trades. Financial state is atomic.
     pub fn execute_cash_liquidation(&mut self, projection: &mut FinancialProjection,
         book: &TermsBook, event: FinancialEvent, now: UnixNanos) -> anyhow::Result<FinancialReceipt> {
+        self.execute_liquidation(projection, book, event, now, None)
+    }
+
+    /// Compute current economic equity using complete same-clock marks.
+    /// No clearing or cash posting occurs.
+    pub fn marked_equity(&self, projection: &FinancialProjection, book: &TermsBook,
+        marks: &[FuturesRiskMark], now: UnixNanos) -> anyhow::Result<ExactMoney> {
+        self.check(projection, now)?;
+        let mut index = BTreeMap::new();
+        for mark in marks {
+            ensure!(mark.observed_at == now && mark.available_at == now
+                && mark.source_sha256.len() == 64 && mark.source_sha256.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "equity liquidation requires current published risk marks");
+            let terms = book.resolve(mark.instrument, now, now)?;
+            ensure!(terms.id == mark.terms_id && terms.money.currency == self.currency
+                && matches!(terms.money.quotation, QuoteConvention::Points { .. }),
+                "invalid equity liquidation mark terms");
+            ensure!(index.insert(mark.instrument, mark).is_none(), "duplicate futures risk mark");
+        }
+        let mut equity = self.collateral(projection, book, now)?.cash;
+        let mut positions: Vec<_> = projection.positions().filter(|(_, p)| !p.quantity().is_zero()).collect();
+        positions.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (_, position) in positions {
+            let mark = index.get(&position.instrument()).context("missing open futures risk mark")?;
+            ensure!(position.treatment() == PositionTreatment::Futures(mark.formula),
+                "risk mark variation formula mismatch");
+            let terms = book.resolve(position.instrument(), now, now)?;
+            equity = equity.checked_add(position.unrealized(terms.money, now, mark.price, None)?)?;
+        }
+        Ok(equity)
+    }
+
+    /// Force a strictly reducing fill when independently marked equity is below
+    /// maintenance, even when settled cash still satisfies the margin requirement.
+    /// Marks and breach are recomputed by the financial owner, not trusted as a flag.
+    pub fn execute_equity_liquidation(&mut self, projection: &mut FinancialProjection,
+        book: &TermsBook, event: FinancialEvent, marks: &[FuturesRiskMark], now: UnixNanos)
+        -> anyhow::Result<FinancialReceipt> {
+        self.execute_liquidation(projection, book, event, now, Some(marks))
+    }
+
+    fn execute_liquidation(&mut self, projection: &mut FinancialProjection,
+        book: &TermsBook, event: FinancialEvent, now: UnixNanos, marks: Option<&[FuturesRiskMark]>)
+        -> anyhow::Result<FinancialReceipt> {
         self.check(projection, now)?;
         ensure!(self.open.is_empty(), "cancel all active orders before futures liquidation");
         let before = self.collateral(projection, book, now)?;
-        ensure!(matches!(before.cash_status(), FuturesCashMarginStatus::MaintenanceDeficit
-            | FuturesCashMarginStatus::NegativeCash), "no cash maintenance breach");
+        if let Some(marks) = marks {
+            let equity = self.marked_equity(projection, book, marks, now)?;
+            ensure!(equity.amount_nanos < before.position_maintenance.amount_nanos,
+                "no marked maintenance breach");
+        } else {
+            ensure!(matches!(before.cash_status(), FuturesCashMarginStatus::MaintenanceDeficit
+                | FuturesCashMarginStatus::NegativeCash), "no cash maintenance breach");
+        }
         let FinancialAction::Fill { position_id, instrument, terms_id, treatment,
             delta, price, accrued_per_bond, commission, .. } = &event.action
             else { anyhow::bail!("liquidation requires explicit futures fill"); };
