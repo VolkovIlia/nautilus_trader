@@ -1964,6 +1964,17 @@ impl BacktestEngine {
         Ok(reports)
     }
 
+    /// Serialize exact futures reports in the versioned JSON wire format.
+    /// Available even after a terminal cash default; does not reconcile the
+    /// unacknowledged terminal journal with the native wallet.
+    ///
+    /// # Errors
+    /// Propagates financial reporting or serialization errors.
+    pub fn futures_run_reports_json(&self) -> anyhow::Result<String> {
+        let reports = self.futures_run_reports()?;
+        Ok(serde_json::to_string(&crate::result::futures_reports_json(&reports))?)
+    }
+
     /// Return the backtest result from the last run.
     ///
     /// Logs and omits portfolio analysis inputs with unrepresentable balance totals or
