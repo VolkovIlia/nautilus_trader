@@ -4279,6 +4279,94 @@ mod tests {
     }
 
     #[rstest]
+    fn moex_cash_schedule_dynamic_bond_deadlines_rearm_without_market_data() {
+        use crate::modules::dated_bond_settlement::DynamicBondSettlementModule;
+        use nautilus_model::{
+            financial::{DatedTerms, ExactMoney, FinancialAction, FinancialEvent, FinancialScope,
+                MarginRates, MoneyTerms, PublishedBondQuote, QuoteConvention, TermsBook},
+            identifiers::Symbol,
+            instruments::Bond,
+        };
+        use rust_decimal::Decimal;
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue = Venue::from("MOEX");
+        let account = AccountId::from("MOEX-001");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("OFZ.MOEX");
+        let terms = DatedTerms {
+            id: "bond".into(), instrument, effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(), source_sha256: "a".repeat(64),
+            supersedes: None, money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                },
+            },
+        };
+        let book = TermsBook::new(vec![terms.clone()]).unwrap();
+        let bond = Bond::new(instrument, Symbol::from("OFZ"), 1_u64.into(),
+            100_u64.into(), 1_u64.into(), 1_u64.into(), 2, &book).unwrap();
+        let opening = ExactMoney { currency, amount_nanos: 2_000_000_000_000 };
+        let fee = ExactMoney { currency, amount_nanos: 1_000_000_000 };
+        let module = Rc::new(DynamicBondSettlementModule::new(
+            venue, account, "dynamic".into(), opening, vec![terms], engine.kernel.clock.clone(),
+        ).unwrap());
+        let config = SimulatedVenueConfig::builder().venue(venue)
+            .oms_type(OmsType::Netting).account_type(AccountType::Cash).book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("2000 RUB")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap();
+        engine.add_venue(config).unwrap();
+        let quote = PublishedBondQuote {
+            instrument, terms_id: "bond".into(), trade_at: 1_u64.into(),
+            settlement_at: 5_u64.into(), available_at: 1_u64.into(),
+            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let scope = FinancialScope {
+            dataset: "dynamic".into(), environment: "backtest".into(), account: account.to_string(),
+        };
+        let event = |id: &str, sequence: u64, action: FinancialAction| FinancialEvent {
+            scope: scope.clone(), event_id: id.into(), source_sha256: "c".repeat(64),
+            effective_at: 1_u64.into(), available_at: 1_u64.into(),
+            sequence, expected_revision: sequence - 1, action,
+        };
+        for _ in 0..2 {
+            BacktestEngine::set_all_clocks_time(&engine.collect_all_clocks(), 1_u64.into());
+            module.apply_command(event("expiry", 1, FinancialAction::ReserveBondOrder {
+                order_id: "expires".into(), position_id: "unused".into(), bond: bond.clone(),
+                limit: quote.clone(), delta: Decimal::ONE, fee_bound: fee,
+                expires_at: Some(3_u64.into()),
+            })).unwrap();
+            module.apply_command(event("order", 2, FinancialAction::ReserveBondOrder {
+                order_id: "filled".into(), position_id: "position".into(), bond: bond.clone(),
+                limit: quote.clone(), delta: Decimal::ONE, fee_bound: fee,
+                expires_at: Some(4_u64.into()),
+            })).unwrap();
+            module.apply_command(event("execution", 3, FinancialAction::ExecuteReservedBondOrder {
+                order_id: "filled".into(), trade_id: "trade".into(), quote: quote.clone(),
+                commission: fee,
+            })).unwrap();
+            assert_eq!(module.projection().next_bond_deadline(), Some(3_u64.into()));
+            engine.run(Some(1_u64.into()), Some(6_u64.into()), None, false).unwrap();
+            let ledger = module.projection();
+            assert_eq!(ledger.revision(), 5);
+            assert!(ledger.reserved_bond_order("expires").is_none());
+            assert_eq!(ledger.next_bond_deadline(), None);
+            assert_eq!(ledger.position("position").unwrap().quantity(), Decimal::ONE);
+            assert_eq!(ledger.balance(currency), Some(1_194_660_000_000));
+            {
+                let cache = engine.kernel.cache.borrow();
+                let account = cache.account_for_venue(&venue).unwrap();
+                assert_eq!(account.balance(Some(currency)).unwrap().total, Money::from("1194.66 RUB"));
+            }
+            engine.reset().unwrap();
+            assert_eq!(module.projection().revision(), 0);
+        }
+    }
+
+    #[rstest]
     fn moex_cash_schedule_runs_without_market_data_and_resets(){
         use crate::modules::dated_cash::{DatedCashAdjustment,DatedCashModule};
         use nautilus_model::financial::{CashReason,ExactMoney};
