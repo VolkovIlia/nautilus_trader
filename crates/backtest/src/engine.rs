@@ -5216,6 +5216,13 @@ mod tests {
             assert_eq!(drawdown.samples, 3);
             assert_eq!(drawdown.peak_equity_nanos, money(1100).amount_nanos);
             assert_eq!(drawdown.max_drawdown_nanos, money(50).amount_nanos);
+            let json = engine.futures_run_reports_json().unwrap();
+            let wire: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(wire["schema"], "nautilus-futures-run-report/v1");
+            assert_eq!(wire["accounts"][0]["valuation"]["equity_nanos"], "1050000000000");
+            assert_eq!(wire["accounts"][0]["sampled_drawdown"]["max_drawdown_nanos"], "50000000000");
+            assert_eq!(wire["accounts"][0]["valuation"]["exposures"][0]["gross_quantity"], "1");
+            assert_eq!(engine.futures_run_reports_json().unwrap(), json);
             engine.reset().unwrap();
             assert!(engine.kernel.portfolio.borrow().snapshots(&account).is_empty());
             assert_eq!(module.projection().revision(), 0);
@@ -5312,6 +5319,20 @@ mod tests {
                 assert_eq!(report.residual[0].quantity, -Decimal::ONE);
                 assert!(report.valuation.is_none() && report.valuation_error.is_some());
                 assert!(report.sampled_drawdown.is_none());
+                let wire: serde_json::Value = serde_json::from_str(
+                    &engine.futures_run_reports_json().unwrap()).unwrap();
+                let account = &wire["accounts"][0];
+                assert_eq!(account["cash_default"], true);
+                assert_eq!(account["cash_debt_nanos"], "100000000000");
+                assert_eq!(account["collateral"]["status"], "negative_cash");
+                assert_eq!(account["collateral"]["cash_nanos"], "-100000000000");
+                assert_eq!(account["at_ns"], "4");
+                assert_eq!(account["acknowledged_revision"], "1");
+                assert_eq!(account["revision"], "2");
+                assert_eq!(account["residual"][0]["quantity"], "-1");
+                assert_eq!(account["margin_calls"][0]["canceled_orders"][0], "pending");
+                assert!(account["valuation"].is_null());
+                assert!(account["valuation_error"].is_string());
                 // Native wallet and committed journal remain at the last
                 // acknowledged boundary, not a fictional zero-cash settlement.
                 assert_eq!(module.projection().revision(), 1);
