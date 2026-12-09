@@ -236,9 +236,16 @@ mod tests {
             0, 4, now);
         // In L3, best_ask_size is the first resting order, not the level total.
         let level = Price::from("98.00");
-        let before = depth.get_orders_at_level(level, OrderSide::Buy);
-        assert_eq!(before.iter().map(|o| (o.order_id, o.size)).collect::<Vec<_>>(),
-            vec![(2, Quantity::from(1)), (4, Quantity::from(3))]);
+        // BookOrder equality only compares IDs, so snapshot all economic fields.
+        let snapshot = |book: &OrderBook| {
+            book.get_orders_at_level(level, OrderSide::Buy).into_iter()
+                .map(|o| (o.order_id, o.side, o.price, o.size)).collect::<Vec<_>>()
+        };
+        let before = snapshot(&depth);
+        assert_eq!(before, vec![
+            (2, Some(OrderSide::Sell), level, Quantity::from(1)),
+            (4, Some(OrderSide::Sell), level, Quantity::from(3)),
+        ]);
         let preview = preview_limit_execution(&depth, order, &terms, &quote, fee, now, 0)
             .unwrap().unwrap();
         assert_eq!(preview.clean_price, Price::from("98.00"));
@@ -247,7 +254,7 @@ mod tests {
         assert_eq!(preview.book_sequence, 4);
         assert_eq!(depth.best_ask_size(), Some(Quantity::from(1)));
         assert_eq!(depth.get_quantity_at_level(level, OrderSide::Buy, 0), Quantity::from(4));
-        assert_eq!(depth.get_orders_at_level(level, OrderSide::Buy), before);
+        assert_eq!(snapshot(&depth), before);
         assert_eq!(projection.revision(), 1);
         assert_eq!(projection.reserved_bond_order_cash(currency).unwrap(), 1_609_680_000_000);
         let incorrect = PublishedBondQuote { clean_percent: Decimal::from(99), ..quote.clone() };
@@ -270,7 +277,7 @@ mod tests {
         assert_eq!(projection.revision(), 1);
         assert_eq!(depth.best_ask_size(), Some(Quantity::from(1)));
         assert_eq!(depth.get_quantity_at_level(level, OrderSide::Buy, 0), Quantity::from(4));
-        assert_eq!(depth.get_orders_at_level(level, OrderSide::Buy), before);
+        assert_eq!(snapshot(&depth), before);
         assert_eq!(depth.update_count, 4);
         let (_, receipt) = execute_reserved_limit(&mut depth, &mut projection, &terms,
             execution.clone(), now, 0).unwrap().unwrap();
