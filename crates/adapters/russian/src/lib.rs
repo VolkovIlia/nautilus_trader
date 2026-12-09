@@ -15,6 +15,7 @@ pub mod order_journal;
 pub mod orders;
 pub mod provider;
 pub mod reports;
+mod reconciliation;
 pub mod tbank;
 
 mod common;

@@ -70,3 +70,7 @@ Sandbox access, Positions and Portfolio are now collected as scoped, timestamped
 ## Native reconciliation reports
 
 The reports module constructs native OrderStatusReport only with broker order date evidence. It matches terminal spot order stages against executed operation trade IDs, native units, prices, dates, and actual aggregate commissions. Deterministic largest-remainder allocation preserves the exact signed total; the result is explicitly allocated actual cost, not a per-trade broker fee. Unknown timestamps, incomplete stages, unsupported families, sandbox quantity dialect mismatches, or unrepresentable native money fail closed. These reports are not yet published through the standard ExecutionClient; the supplied operation must come from an authenticated account read. No synthetic fills or production orders are enabled.
+
+### Authenticated sandbox cost collection
+
+Terminal spot fill recovery now reads bounded GetSandboxOperationsByCursor pages, checks scope and cursor/operation identity, and requires a unique complete matching operation before constructing native reports. The operation aggregate must agree with the order observation. Partial or ambiguous history is rejected. No production submission or automatic report publication is enabled.

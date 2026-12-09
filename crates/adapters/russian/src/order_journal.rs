@@ -161,6 +161,26 @@ impl OrderJournal {
         })
     }
 
+    /// Immutable original request IDs, in deterministic order.
+    #[must_use]
+    pub fn requests(&self) -> Vec<UUID4> {
+        let mut ids: Vec<_> = self.entries.keys().copied().collect();
+        ids.sort_unstable_by_key(|id| id.to_string());
+        ids
+    }
+
+    /// Find a retained request by client order ID.
+    #[must_use]
+    pub fn request_for_client(&self,id:ClientOrderId)->Option<UUID4>{
+        self.clients.get(&id).copied()
+    }
+
+    /// Find a retained request by observed venue alias.
+    #[must_use]
+    pub fn request_for_venue(&self,id:&str)->Option<UUID4>{
+        self.aliases.get(id).copied()
+    }
+
     /// Original submissions with no valid terminal observation, including unknown outcomes.
     #[must_use]
     pub fn pending(&self) -> Vec<UUID4> {

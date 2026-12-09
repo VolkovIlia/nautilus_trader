@@ -100,6 +100,23 @@ impl SandboxOrderClient {
         crate::reports::order_report(account,order,&obs)
     }
 
+    /// Collect actual-cost reports for a terminal spot order from authenticated
+    /// sandbox operations, requiring complete pagination and exact stage matching.
+    pub async fn recover_fills(&mut self,account:nautilus_model::identifiers::AccountId,
+        request_id:UUID4,verified:&crate::provider::VerifiedInstrument,max_pages:usize)
+        ->anyhow::Result<Vec<nautilus_model::reports::FillReport>>{
+        let obs=self.recover(request_id).await?;
+        if obs.lots_executed==0 {return Ok(Vec::new());}
+        let order=self.journal.order(request_id).context("unknown original request")?;
+        let stages=self.journal.stages(request_id).context("missing stage inventory")?;
+        let matched=crate::reconciliation::terminal_costs(&self.client,order,&obs,&stages,verified,max_pages).await?;
+        crate::reports::fill_reports(account,order,&obs,&matched)
+    }
+
+    pub(crate) async fn active_requests(&self)->anyhow::Result<std::collections::HashSet<String>>{
+        crate::reconciliation::active_requests(&self.client,self.journal.account()).await
+    }
+
     /// Submit one cancellation for an observed active sandbox order. The
     /// cancellation acknowledgement is not a terminal order observation.
     ///
