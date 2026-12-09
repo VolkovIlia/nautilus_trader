@@ -1,0 +1,428 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+//! Exact position transitions; no mutation of the execution engine or broker cash.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, ensure};
+use nautilus_core::UnixNanos;
+use rust_decimal::Decimal;
+
+use crate::{identifiers::InstrumentId, types::Currency};
+
+use super::{
+    ExactMoney, MoneyTerms, QuantityUnit, QuoteConvention, VariationFormula,
+    arithmetic::{allocate, quantity_add, rescale, scaled},
+};
+
+/// Explicit financial treatment of a position. Options are not admitted by this model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PositionTreatment {
+    Spot,
+    Bond,
+    Futures(VariationFormula),
+}
+
+/// Independent money effects; commissions retain their actual currency.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PositionEffects {
+    pub consideration: ExactMoney,
+    pub commission: Option<ExactMoney>,
+}
+
+/// One financial position cycle with immutable opening identity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinancialPosition {
+    instrument: InstrumentId,
+    treatment: PositionTreatment,
+    currency: Currency,
+    quantity: Decimal,
+    original_basis: i128,
+    clean_basis: i128,
+    accrued_basis: i128,
+    clearing_basis: i128,
+    clearing_tick: Option<(Decimal, Decimal)>,
+    realized: HashMap<Currency, i128>,
+    opening_trade: String,
+    opened_at: UnixNanos,
+    last_at: UnixNanos,
+}
+
+fn add(a: i128, b: i128) -> anyhow::Result<i128> {
+    a.checked_add(b).context("monetary overflow")
+}
+
+fn sub(a: i128, b: i128) -> anyhow::Result<i128> {
+    a.checked_sub(b).context("monetary overflow")
+}
+
+fn neg(a: i128) -> anyhow::Result<i128> {
+    a.checked_neg().context("monetary overflow")
+}
+
+fn close_amount(prior: Decimal, delta: Decimal) -> Decimal {
+    if !prior.is_zero() && prior.is_sign_negative() != delta.is_sign_negative() {
+        prior.abs().min(delta.abs())
+    } else {
+        Decimal::ZERO
+    }
+}
+
+// Both basis and whole-fill consideration are signed. Allocation consumes the
+// final residual, rather than repricing the historical acquisition.
+fn change_basis(prior: Decimal, delta: Decimal, basis: i128, consideration: i128)
+    -> anyhow::Result<(i128, i128)> {
+    let closed = close_amount(prior, delta);
+    let release = if closed.is_zero() { 0 } else { allocate(basis, closed, prior.abs())? };
+    let closing_value = allocate(consideration, closed, delta.abs())?;
+    let remaining = add(sub(basis, release)?, sub(consideration, closing_value)?)?;
+    let gain = sub(neg(closing_value)?, release)?;
+    Ok((remaining, gain))
+}
+
+fn tick(terms: MoneyTerms) -> anyhow::Result<(Decimal, Decimal)> {
+    match terms.quotation {
+        QuoteConvention::Points { tick_value } => Ok((tick_value, terms.price_increment)),
+        _ => anyhow::bail!("futures require point quotes"),
+    }
+}
+
+fn validate_treatment(treatment: PositionTreatment, terms: MoneyTerms) -> anyhow::Result<()> {
+    terms.validate()?;
+    ensure!(match treatment {
+        PositionTreatment::Spot => matches!(terms.quotation,
+            QuoteConvention::CurrencyPerUnit | QuoteConvention::CurrencyPerQuoteNominal { .. }),
+        PositionTreatment::Bond => matches!(terms.quotation,
+            QuoteConvention::CleanPercent { nominal, .. } if nominal > Decimal::ZERO),
+        PositionTreatment::Futures(_) => matches!(terms.quotation, QuoteConvention::Points { .. }),
+    }, "terms/treatment mismatch");
+    Ok(())
+}
+
+impl FinancialPosition {
+    /// Creates an empty, not-yet-opened position projection for one cycle.
+    #[must_use]
+    pub fn empty(instrument: InstrumentId, treatment: PositionTreatment, currency: Currency) -> Self {
+        Self {
+            instrument, treatment, currency, quantity: Decimal::ZERO,
+            original_basis: 0, clean_basis: 0, accrued_basis: 0, clearing_basis: 0,
+            clearing_tick: None, realized: HashMap::new(), opening_trade: String::new(),
+            opened_at: UnixNanos::default(), last_at: UnixNanos::default(),
+        }
+    }
+
+    #[must_use]
+    pub const fn instrument(&self) -> InstrumentId { self.instrument }
+    #[must_use]
+    pub const fn treatment(&self) -> PositionTreatment { self.treatment }
+    #[must_use]
+    pub const fn quantity(&self) -> Decimal { self.quantity }
+    #[must_use]
+    pub const fn original_basis(&self) -> i128 { self.original_basis }
+    #[must_use]
+    pub const fn clean_basis(&self) -> i128 { self.clean_basis }
+    #[must_use]
+    pub const fn accrued_basis(&self) -> i128 { self.accrued_basis }
+    #[must_use]
+    pub const fn clearing_basis(&self) -> i128 { self.clearing_basis }
+    #[must_use]
+    pub const fn last_at(&self) -> UnixNanos { self.last_at }
+    #[must_use]
+    pub const fn currency(&self) -> Currency { self.currency }
+    #[must_use]
+    pub fn opening_trade(&self) -> &str { &self.opening_trade }
+    #[must_use]
+    pub const fn opened_at(&self) -> UnixNanos { self.opened_at }
+    #[must_use]
+    pub fn realized(&self, currency: Currency) -> i128 {
+        self.realized.get(&currency).copied().unwrap_or(0)
+    }
+
+    fn money(&self, amount_nanos: i128) -> ExactMoney {
+        ExactMoney { currency: self.currency, amount_nanos }
+    }
+
+    fn admit(&self, terms: MoneyTerms, at: UnixNanos) -> anyhow::Result<()> {
+        validate_treatment(self.treatment, terms)?;
+        ensure!(terms.currency == self.currency, "position currency mismatch");
+        ensure!(at >= self.last_at, "out-of-order position transition");
+        scaled(&[self.quantity], &[terms.quantity_increment], 0)?;
+        Ok(())
+    }
+
+    fn add_realized(&mut self, money: ExactMoney) -> anyhow::Result<()> {
+        let value = add(self.realized(money.currency), money.amount_nanos)?;
+        self.realized.insert(money.currency, value);
+        Ok(())
+    }
+
+    fn current_clearing_basis(&self, terms: MoneyTerms) -> anyhow::Result<i128> {
+        let PositionTreatment::Futures(formula) = self.treatment else {
+            anyhow::bail!("clearing requires futures");
+        };
+        if self.quantity.is_zero() {
+            ensure!(self.clearing_basis == 0, "flat futures retain clearing basis");
+            return Ok(0);
+        }
+        let (old_value, old_step) = self.clearing_tick.context("missing historical clearing context")?;
+        let (new_value, new_step) = tick(terms)?;
+        match formula {
+            VariationFormula::PriceDifferenceCurrentPointValue =>
+                rescale(self.clearing_basis, &[new_value, old_step], &[new_step, old_value]),
+            VariationFormula::DifferenceOfMonetaryValues => Ok(self.clearing_basis),
+        }
+    }
+
+    /// Prepares a new immutable position and calculated cash effects for one fill.
+    ///
+    /// Fills are signed native units. A flip must be split by the caller into
+    /// independently identified close/open targets; this method refuses to
+    /// silently merge two position cycles. Actual commissions are signed costs.
+    ///
+    /// # Errors
+    /// Rejects incompatible terms, off-grid values, invalid chronology, flips,
+    /// absent ACI for bonds, and any inexact or overflowing arithmetic.
+    #[expect(clippy::too_many_arguments)]
+    pub fn prepare_fill(&self, terms: MoneyTerms, trade: &str, at: UnixNanos,
+        delta: Decimal, price: Decimal, accrued_per_bond: Option<Decimal>,
+        commission: ExactMoney) -> anyhow::Result<(Self, PositionEffects)> {
+        self.admit(terms, at)?;
+        ensure!(!trade.is_empty() && !delta.is_zero(), "empty trade identity or quantity");
+        ensure!(self.quantity != Decimal::ZERO || self.opening_trade.is_empty(),
+            "closed cycle must not reopen");
+        let quantity = quantity_add(self.quantity, delta)?;
+        ensure!(self.quantity.is_zero() || quantity.is_zero() ||
+            self.quantity.is_sign_negative() == quantity.is_sign_negative(),
+            "position flip requires explicit split targets");
+        let mut next = self.clone();
+        let (clean, accrued) = match self.treatment {
+            PositionTreatment::Bond => {
+                ensure!(price >= Decimal::ZERO, "negative bond price");
+                let parts = terms.bond_consideration(price, delta, QuantityUnit::Native,
+                    accrued_per_bond.context("missing dated ACI")?)?;
+                (parts.clean.amount_nanos, parts.accrued.amount_nanos)
+            }
+            PositionTreatment::Spot | PositionTreatment::Futures(_) => {
+                ensure!(accrued_per_bond.is_none(), "unexpected ACI");
+                if self.treatment == PositionTreatment::Spot {
+                    ensure!(price >= Decimal::ZERO, "negative spot price");
+                }
+                (terms.consideration(price, delta, QuantityUnit::Native)?.amount_nanos, 0)
+            }
+        };
+        let (clean_basis, clean_gain) = change_basis(self.quantity, delta, self.clean_basis, clean)?;
+        let (accrued_basis, accrued_gain) = change_basis(self.quantity, delta, self.accrued_basis, accrued)?;
+        next.clean_basis = clean_basis;
+        next.accrued_basis = accrued_basis;
+        let (gain, cash) = match self.treatment {
+            PositionTreatment::Futures(_) => {
+                let clearing = self.current_clearing_basis(terms)?;
+                let (basis, gain) = change_basis(self.quantity, delta, clearing, clean)?;
+                next.clearing_basis = basis;
+                next.clearing_tick = Some(tick(terms)?);
+                (gain, gain)
+            }
+            _ => (add(clean_gain, accrued_gain)?, neg(add(clean, accrued)?)?),
+        };
+        let fee = ExactMoney { amount_nanos: neg(commission.amount_nanos)?, ..commission };
+        next.add_realized(self.money(gain))?;
+        next.add_realized(fee)?;
+        if self.opening_trade.is_empty() {
+            next.opening_trade = trade.to_owned();
+            next.opened_at = at;
+            next.original_basis = add(clean, accrued)?;
+        }
+        next.quantity = quantity;
+        next.last_at = at;
+        if quantity.is_zero() {
+            ensure!(next.clean_basis == 0 && next.accrued_basis == 0 && next.clearing_basis == 0,
+                "flat position retains outstanding basis");
+        }
+        Ok((next, PositionEffects { consideration: self.money(cash), commission: Some(fee) }))
+    }
+
+    /// Computes a mark without posting cash. For futures this is unsettled VM,
+    /// not quoted notional. For spot/bonds it is signed asset value less basis.
+    ///
+    /// # Errors
+    /// Rejects missing economic context or inexact amounts.
+    pub fn unrealized(&self, terms: MoneyTerms, at: UnixNanos, price: Decimal,
+        accrued_per_bond: Option<Decimal>) -> anyhow::Result<ExactMoney> {
+        self.admit(terms, at)?;
+        let amount = match self.treatment {
+            PositionTreatment::Futures(_) => {
+                ensure!(accrued_per_bond.is_none(), "unexpected ACI");
+                let value = terms.consideration(price, self.quantity, QuantityUnit::Native)?;
+                sub(value.amount_nanos, self.current_clearing_basis(terms)?)?
+            }
+            PositionTreatment::Bond => {
+                ensure!(price >= Decimal::ZERO, "negative bond price");
+                let dirty = terms.bond_consideration(price, self.quantity, QuantityUnit::Native,
+                    accrued_per_bond.context("missing dated ACI")?)?.dirty()?;
+                sub(dirty.amount_nanos, add(self.clean_basis, self.accrued_basis)?)?
+            }
+            PositionTreatment::Spot => {
+                ensure!(accrued_per_bond.is_none() && price >= Decimal::ZERO, "invalid spot mark");
+                let value = terms.consideration(price, self.quantity, QuantityUnit::Native)?;
+                sub(value.amount_nanos, self.clean_basis)?
+            }
+        };
+        Ok(self.money(amount))
+    }
+
+    /// Prepares a futures clearing event, rebasing only the clearing basis.
+    ///
+    /// # Errors
+    /// Rejects flat/non-futures positions, incompatible terms and inexact arithmetic.
+    pub fn prepare_clearing(&self, terms: MoneyTerms, at: UnixNanos, price: Decimal)
+        -> anyhow::Result<(Self, PositionEffects)> {
+        ensure!(!self.quantity.is_zero() && matches!(self.treatment, PositionTreatment::Futures(_)),
+            "clearing requires an open futures position");
+        let gain = self.unrealized(terms, at, price, None)?;
+        let mut next = self.clone();
+        next.clearing_basis = terms.consideration(price, self.quantity, QuantityUnit::Native)?.amount_nanos;
+        next.clearing_tick = Some(tick(terms)?);
+        next.add_realized(gain)?;
+        next.last_at = at;
+        Ok((next, PositionEffects { consideration: gain, commission: None }))
+    }
+
+    /// Prepares sourced partial principal repayment or redemption.
+    /// The payment is actual signed cash, not an inferred amount from nominal.
+    ///
+    /// # Errors
+    /// Rejects incompatible terms, invalid reductions, sign mismatches, and
+    /// redemption with still-attached accrued interest.
+    pub fn prepare_principal(&self, old: MoneyTerms, new: MoneyTerms, at: UnixNanos,
+        paid: ExactMoney) -> anyhow::Result<(Self, PositionEffects)> {
+        ensure!(self.treatment == PositionTreatment::Bond && !self.quantity.is_zero(),
+            "principal requires open bond position");
+        self.admit(old, at)?;
+        new.validate()?;
+        ensure!(new.currency == self.currency && old.lot_size == new.lot_size &&
+            old.quantity_increment == new.quantity_increment, "unsupported principal terms change");
+        let QuoteConvention::CleanPercent { nominal: before, nominal_currency: old_currency, .. } = old.quotation
+            else { anyhow::bail!("old terms require nominal") };
+        let QuoteConvention::CleanPercent { nominal: after, nominal_currency: new_currency, .. } = new.quotation
+            else { anyhow::bail!("new terms require nominal") };
+        ensure!(old_currency == new_currency && after < before, "invalid nominal reduction");
+        ensure!(paid.currency == self.currency &&
+            (paid.amount_nanos == 0 || (paid.amount_nanos < 0) == self.quantity.is_sign_negative()),
+            "principal payment currency/direction mismatch");
+        if after.is_zero() {
+            ensure!(self.accrued_basis == 0, "detach outstanding ACI before redemption");
+        }
+        let reduction = quantity_add(before, -after)?;
+        let released = allocate(self.clean_basis, reduction, before)?;
+        let mut next = self.clone();
+        next.clean_basis = sub(self.clean_basis, released)?;
+        next.add_realized(self.money(sub(paid.amount_nanos, released)?))?;
+        if after.is_zero() {
+            next.quantity = Decimal::ZERO;
+        }
+        next.last_at = at;
+        Ok((next, PositionEffects { consideration: paid, commission: None }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::financial::MarginRates;
+
+    fn d(s: &str) -> Decimal { s.parse().unwrap() }
+    fn rub() -> Currency { "RUB".parse().unwrap() }
+    fn usd() -> Currency { "USD".parse().unwrap() }
+    fn cash(currency: Currency, amount_nanos: i128) -> ExactMoney {
+        ExactMoney { currency, amount_nanos }
+    }
+    fn at(n: u64) -> UnixNanos { n.into() }
+    fn instrument() -> InstrumentId { "TEST.MOEX".parse().unwrap() }
+    fn terms(quotation: QuoteConvention) -> MoneyTerms {
+        MoneyTerms { currency: rub(), lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+            price_increment: d("0.01"), quotation, margin: MarginRates::default() }
+    }
+
+    #[test]
+    fn bond_clean_and_accrued_basis_remain_separate() {
+        let t = terms(QuoteConvention::CleanPercent { nominal: d("1000"),
+            nominal_currency: rub(), nominal_fx: None });
+        let empty = FinancialPosition::empty(instrument(), PositionTreatment::Bond, rub());
+        let (opened, effect) = empty.prepare_fill(t, "open", at(1), d("2"), d("99"),
+            Some(d("12.34")), cash(usd(), 7)).unwrap();
+        assert_eq!(effect.consideration.amount_nanos, -2_004_680_000_000);
+        assert_eq!(opened.original_basis(), 2_004_680_000_000);
+        assert_eq!(opened.clean_basis(), 1_980_000_000_000);
+        assert_eq!(opened.accrued_basis(), 24_680_000_000);
+        assert_eq!(opened.realized(usd()), -7);
+        let (partial, _) = opened.prepare_fill(t, "partial", at(2), d("-1"), d("100"),
+            Some(d("12.34")), cash(rub(), 0)).unwrap();
+        assert_eq!(partial.clean_basis(), 990_000_000_000);
+        assert_eq!(partial.accrued_basis(), 12_340_000_000);
+        assert_eq!(partial.realized(rub()), 10_000_000_000);
+        let (flat, _) = partial.prepare_fill(t, "close", at(3), d("-1"), d("101"),
+            Some(d("12.34")), cash(rub(), 0)).unwrap();
+        assert_eq!(flat.quantity(), Decimal::ZERO);
+        assert_eq!(flat.realized(rub()), 30_000_000_000);
+        assert_eq!(flat.opening_trade(), "open");
+        assert_eq!(flat.original_basis(), opened.original_basis());
+        assert!(flat.prepare_fill(t, "reopen", at(4), d("1"), d("99"),
+            Some(d("12.34")), cash(rub(), 0)).is_err());
+        assert!(opened.prepare_fill(t, "flip", at(2), d("-3"), d("99"),
+            Some(d("12.34")), cash(rub(), 0)).is_err());
+    }
+
+    #[test]
+    fn futures_clearing_does_not_rewrite_acquisition_or_post_notional() {
+        let old = terms(QuoteConvention::Points { tick_value: d("0.1") });
+        let new = terms(QuoteConvention::Points { tick_value: d("0.2") });
+        for (formula, expected) in [
+            (VariationFormula::PriceDifferenceCurrentPointValue, 200_000_000_000),
+            (VariationFormula::DifferenceOfMonetaryValues, 1_200_000_000_000),
+        ] {
+            let empty = FinancialPosition::empty(instrument(), PositionTreatment::Futures(formula), rub());
+            let (open, effect) = empty.prepare_fill(old, "open", at(1), d("1"), d("100"),
+                None, cash(rub(), 0)).unwrap();
+            assert_eq!(effect.consideration.amount_nanos, 0);
+            assert_eq!(open.original_basis(), 1_000_000_000_000);
+            let (clear, effect) = open.prepare_clearing(new, at(2), d("110")).unwrap();
+            assert_eq!(effect.consideration.amount_nanos, expected);
+            assert_eq!(clear.clean_basis(), open.clean_basis());
+            assert_eq!(clear.clearing_basis(), 2_200_000_000_000);
+            assert_eq!(clear.unrealized(new, at(2), d("110"), None).unwrap().amount_nanos, 0);
+            let (closed, effect) = clear.prepare_fill(new, "close", at(3), d("-1"), d("120"),
+                None, cash(rub(), 0)).unwrap();
+            assert_eq!(effect.consideration.amount_nanos, 200_000_000_000);
+            assert_eq!(closed.realized(rub()), expected + 200_000_000_000);
+        }
+    }
+
+    #[test]
+    fn principal_returns_basis_proportionally_without_repricing_original() {
+        let old = terms(QuoteConvention::CleanPercent { nominal: d("1000"),
+            nominal_currency: rub(), nominal_fx: None });
+        let new = terms(QuoteConvention::CleanPercent { nominal: d("600"),
+            nominal_currency: rub(), nominal_fx: None });
+        let empty = FinancialPosition::empty(instrument(), PositionTreatment::Bond, rub());
+        let (opened, _) = empty.prepare_fill(old, "open", at(1), d("2"), d("90"),
+            Some(Decimal::ZERO), cash(rub(), 0)).unwrap();
+        let (amortized, _) = opened.prepare_principal(old, new, at(2), cash(rub(), 800_000_000_000)).unwrap();
+        assert_eq!(amortized.clean_basis(), 1_080_000_000_000);
+        assert_eq!(amortized.realized(rub()), 80_000_000_000);
+        assert_eq!(amortized.original_basis(), opened.original_basis());
+        assert_eq!(amortized.quantity(), d("2"));
+    }
+}

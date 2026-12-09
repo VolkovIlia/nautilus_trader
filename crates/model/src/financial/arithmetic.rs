@@ -108,6 +108,41 @@ pub(super) fn allocate(nanos: i128, part: Decimal, whole: Decimal) -> anyhow::Re
     signed(result, nanos < 0)
 }
 
+// Rescale existing signed monetary basis with exact rational factors.
+pub(super) fn rescale(nanos: i128, numerator: &[Decimal], denominator: &[Decimal])
+    -> anyhow::Result<i128> {
+    ensure!(denominator.iter().all(|d| !d.is_zero()), "zero denominator");
+    if nanos == 0 || numerator.iter().any(Decimal::is_zero) {
+        return Ok(0);
+    }
+    let mut negative = nanos < 0;
+    let mut top = vec![nanos.unsigned_abs()];
+    let mut bottom = Vec::new();
+    for n in numerator {
+        negative ^= n.is_sign_negative();
+        top.push(n.mantissa().unsigned_abs());
+        bottom.push(power(n.scale())?);
+    }
+    for d in denominator {
+        negative ^= d.is_sign_negative();
+        top.push(power(d.scale())?);
+        bottom.push(d.mantissa().unsigned_abs());
+    }
+    reduce(&mut top, &mut bottom);
+    ensure!(bottom.iter().all(|d| *d == 1), "basis conversion requires explicit rounding");
+    signed(multiply(&top)?, negative)
+}
+
+// Decimal checked_add can rescale; prove that the result is exact.
+pub(super) fn quantity_add(left: Decimal, right: Decimal) -> anyhow::Result<Decimal> {
+    let scale = left.scale().max(right.scale());
+    let expected = scaled(&[left], &[], scale)?.checked_add(scaled(&[right], &[], scale)?)
+        .context("quantity overflow")?;
+    let result = left.checked_add(right).context("quantity overflow")?;
+    ensure!(scaled(&[result], &[], scale)? == expected, "inexact quantity addition");
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
