@@ -624,6 +624,9 @@ pub fn instrument_any_to_pyobject(py: Python, instrument: InstrumentAny) -> PyRe
         InstrumentAny::OptionSpread(inst) => inst.into_py_any(py),
         InstrumentAny::PerpetualContract(inst) => inst.into_py_any(py),
         InstrumentAny::TokenizedAsset(inst) => inst.into_py_any(py),
+        InstrumentAny::Bond(_) => Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "Native Bond Python bindings are not yet implemented",
+        )),
     }
 }
 
