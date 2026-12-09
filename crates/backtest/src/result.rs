@@ -31,6 +31,123 @@ use nautilus_model::{
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+/// Versioned, precision-preserving wire projection of the native futures reports.
+/// All monetary nanos, decimal quantities, timestamps and revisions are strings
+/// so JSON consumers using binary64 cannot silently round large exact values.
+/// This is separate from the generic backtest result and is also usable after
+/// a terminal cash default.
+pub(crate) fn futures_reports_json(
+    reports: &[crate::modules::dated_futures_clearing::FuturesRunReport],
+) -> Value {
+    use crate::modules::dated_futures_clearing::{
+        FuturesLiquidationResidual, FuturesLiquidationStop,
+    };
+    use nautilus_model::financial::{FuturesCashMarginStatus, FuturesCollateral};
+
+    let stop = |reason: FuturesLiquidationStop| match reason {
+        FuturesLiquidationStop::MaintenanceRestored => "maintenance_restored",
+        FuturesLiquidationStop::AwaitingMarketUpdate => "awaiting_market_update",
+        FuturesLiquidationStop::InsufficientExecutableDepth => "insufficient_executable_depth",
+        FuturesLiquidationStop::MissingExecutionEvidence => "missing_execution_evidence",
+        FuturesLiquidationStop::NoOpenPositions => "no_open_positions",
+    };
+    let status = |status: FuturesCashMarginStatus| match status {
+        FuturesCashMarginStatus::Funded => "funded",
+        FuturesCashMarginStatus::InitialDeficit => "initial_deficit",
+        FuturesCashMarginStatus::MaintenanceDeficit => "maintenance_deficit",
+        FuturesCashMarginStatus::NegativeCash => "negative_cash",
+    };
+    let collateral = |c: &FuturesCollateral| json!({
+        "currency": c.cash.currency.code.as_str(),
+        "cash_nanos": c.cash.amount_nanos.to_string(),
+        "position_initial_nanos": c.position_initial.amount_nanos.to_string(),
+        "position_maintenance_nanos": c.position_maintenance.amount_nanos.to_string(),
+        "order_reserve_nanos": c.order_reserve.amount_nanos.to_string(),
+        "required_nanos": c.required.amount_nanos.to_string(),
+        "status": status(c.cash_status()),
+    });
+    let residual = |positions: &[FuturesLiquidationResidual]| -> Vec<Value> {
+        positions.iter().map(|p| json!({
+            "position_id": p.position_id,
+            "instrument": p.instrument.to_string(),
+            "quantity": p.quantity.normalize().to_string(),
+            "blocked_by": p.blocked_by.map(stop),
+        })).collect()
+    };
+    let accounts: Vec<Value> = reports.iter().map(|r| {
+        let liquidation = r.liquidation_report.as_ref().map(|l| json!({
+            "at_ns": l.at.as_u64().to_string(),
+            "revision": l.revision.to_string(),
+            "collateral_before": collateral(&l.collateral_before),
+            "collateral_after": collateral(&l.collateral_after),
+            "executed_slices": l.executed_slices,
+            "stop": stop(l.stop),
+            "residual": residual(&l.residual),
+        }));
+        let calls: Vec<Value> = r.margin_calls.iter().map(|m| json!({
+            "at_ns": m.at.as_u64().to_string(),
+            "financial_revision": m.financial_revision.to_string(),
+            "status": status(m.status),
+            "collateral_before_cancel": collateral(&m.collateral_before_cancel),
+            "collateral_after_cancel": collateral(&m.collateral_after_cancel),
+            "canceled_orders": m.canceled_orders,
+        })).collect();
+        let valuation = r.valuation.as_ref().map(|v| {
+            let exposures: Vec<Value> = v.exposures.iter().map(|e| json!({
+                "instrument": e.instrument.to_string(),
+                "net_quantity": e.net_quantity.normalize().to_string(),
+                "gross_quantity": e.gross_quantity.normalize().to_string(),
+                "gross_notional_nanos": e.gross_notional_nanos.to_string(),
+                "realized_nanos": e.realized_nanos.to_string(),
+                "unrealized_nanos": e.unrealized_nanos.to_string(),
+            })).collect();
+            json!({
+                "at_ns": v.at.as_u64().to_string(),
+                "revision": v.revision.to_string(),
+                "currency": v.currency.code.as_str(),
+                "cash_nanos": v.cash_nanos.to_string(),
+                "initial_margin_nanos": v.initial_margin_nanos.to_string(),
+                "maintenance_margin_nanos": v.maintenance_margin_nanos.to_string(),
+                "order_reserve_nanos": v.order_reserve_nanos.to_string(),
+                "required_collateral_nanos": v.required_collateral_nanos.to_string(),
+                "available_cash_nanos": v.available_cash_nanos.to_string(),
+                "initial_deficit_nanos": v.initial_deficit_nanos.to_string(),
+                "maintenance_deficit_nanos": v.maintenance_deficit_nanos.to_string(),
+                "equity_nanos": v.equity_nanos.to_string(),
+                "realized_nanos": v.realized_nanos.to_string(),
+                "unrealized_nanos": v.unrealized_nanos.to_string(),
+                "exposures": exposures,
+            })
+        });
+        let drawdown = r.sampled_drawdown.as_ref().map(|d| json!({
+            "samples": d.samples,
+            "peak_equity_nanos": d.peak_equity_nanos.to_string(),
+            "max_drawdown_nanos": d.max_drawdown_nanos.to_string(),
+            "last_at_ns": d.last_at.as_u64().to_string(),
+        }));
+        json!({
+            "account": r.account.to_string(),
+            "at_ns": r.at.as_u64().to_string(),
+            "revision": r.revision.to_string(),
+            "acknowledged_revision": r.acknowledged_revision.to_string(),
+            "cash_default": r.cash_default,
+            "failed": r.failed,
+            "collateral": collateral(&r.collateral),
+            "cash_debt_nanos": r.cash_debt_nanos.to_string(),
+            "margin_calls": calls,
+            "residual": residual(&r.residual),
+            "liquidation_report": liquidation,
+            "valuation": valuation,
+            "valuation_error": r.valuation_error,
+            "sampled_drawdown": drawdown,
+        })
+    }).collect();
+    json!({
+        "schema": "nautilus-futures-run-report/v1",
+        "accounts": accounts,
+    })
+}
+
 const CANONICAL_SCHEMA: &str = "nautilus-backtest-result/v1";
 const METADATA_KEYS: &[&str] = &["exec_algorithm_params", "info"];
 const UNORDERED_ARRAY_KEYS: &[&str] = &[
