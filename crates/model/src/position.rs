@@ -194,6 +194,10 @@ impl Position {
         reason = "constructor takes the opening fill by value as the position's seed event"
     )]
     pub fn new_checked(instrument: &InstrumentAny, fill: OrderFilled) -> CorrectnessResult<Self> {
+        check_predicate_true(
+            instrument.instrument_class() != InstrumentClass::Bond,
+            "bond position requires dated clean/accrued settlement basis",
+        )?;
         Self::check_fill_instrument(instrument.id(), "instrument.id()", &fill)?;
         let position_id = Self::fill_position_id(&fill)?;
 
