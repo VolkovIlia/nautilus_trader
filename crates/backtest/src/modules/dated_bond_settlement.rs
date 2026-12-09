@@ -819,6 +819,35 @@ impl DynamicBondSettlementModule {
         Ok(Some(notification))
     }
 
+    /// Match a typed order against retained source-sequenced replay depth.
+    /// The financial ledger, executable depth and native cache are committed
+    /// together before publishing strategy notifications.
+    /// # Errors
+    /// Rejects inconsistent scope, clocks, liquidity or financial evidence.
+    pub fn match_native_order_from_replay(&self, lane: &BondCommandLane,
+        depth: &mut nautilus_execution::matching_engine::bond::BondReplayDepth,
+        execution: NativeBondExecution,
+    ) -> anyhow::Result<Option<super::bond_order_notifications::BondOrderNotification>> {
+        ensure!(execution.instrument.venue == self.venue && execution.instrument == depth.book().instrument_id,
+            "native bond match outside venue/instrument");
+        let now = self.clock.borrow().timestamp_ns();
+        let mut state = self.state.borrow_mut();
+        let clock = self.native_command_clock(lane, &state, now, execution.source_sha256)?;
+        let event = lane.execution_event(execution.command_id, execution.instrument,
+            execution.client_order_id, execution.trade_id, execution.quote, execution.commission, &clock)?;
+        let mut staged = state.projection.clone();
+        let mut staged_depth = depth.clone();
+        let Some(_) = staged_depth.execute(&mut staged, &self.book, event, now, execution.max_age_ns)?
+            else { return Ok(None); };
+        let notification = self.one_native_notification(&staged, clock.expected_revision)?;
+        let mirrored = self.mirror_order_notifications(std::slice::from_ref(&notification))?;
+        state.projection = staged;
+        *depth = staged_depth;
+        drop(state);
+        if mirrored { Self::publish_native_notifications(std::slice::from_ref(&notification)); }
+        Ok(Some(notification))
+    }
+
     /// The caller authenticates and prepares events using the current clock,
     /// revision and sequence. Only cash-neutral order-lifecycle commands are
     /// accepted. A due deadline has priority; retry after it has been processed.
