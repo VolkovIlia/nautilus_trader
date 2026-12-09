@@ -47,7 +47,7 @@ pub struct BondFillPreview {
 
 /// Preview a marketable, fully fillable, single-price limit order using native
 /// OrderBook::simulate_fills. Multiple orders at one level may contribute;
-/// multiple price levels and partial fills are not yet supported by the ledger.
+/// this public preview requires the entire remaining order at one price.
 ///
 /// # Errors
 /// Rejects invalid identity, timestamps, book type, quote, lot, fee or collateral.
@@ -62,6 +62,16 @@ pub fn preview_limit_execution(
     now: UnixNanos,
     max_age_ns: u64,
 ) -> anyhow::Result<Option<BondFillPreview>> {
+    preview_limit_quantity(depth, order, terms, quote, commission, order.delta.abs(), now, max_age_ns)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn preview_limit_quantity(
+    depth: &OrderBook, order: &ReservedBondOrder, terms: &TermsBook,
+    quote: &PublishedBondQuote, commission: ExactMoney, qty: Decimal,
+    now: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<Option<BondFillPreview>> {
+    ensure!(qty > Decimal::ZERO && qty <= order.delta.abs(), "invalid bond execution quantity");
     ensure!(depth.instrument_id == order.bond.id() && quote.instrument == depth.instrument_id
         && order.limit.instrument == depth.instrument_id, "bond book identity mismatch");
     ensure!(matches!(depth.book_type, BookType::L2_MBP | BookType::L3_MBO)
@@ -81,7 +91,6 @@ pub fn preview_limit_execution(
         && commission.amount_nanos <= order.fee_bound.amount_nanos,
         "bond commission exceeds reservation");
     let side = if order.delta > Decimal::ZERO { OrderSide::Buy } else { OrderSide::Sell };
-    let qty = order.delta.abs();
     order.bond.order_economics(terms, &order.limit, side, qty, order.fee_bound)?;
     let precision = order.bond.price_increment().precision;
     let limit = Price::from_decimal_dp(order.limit.clean_percent, precision)?;
@@ -112,7 +121,7 @@ pub fn preview_limit_execution(
     }))
 }
 
-/// Commits one full-fill execution against an exclusively owned simulated L3
+/// Commits one full or explicitly sized partial execution against an owned simulated L3
 /// book and its calculated financial projection. L2 replay cannot distinguish
 /// consumed individual orders from feed updates, so it is deliberately refused.
 /// The caller must maintain the simulation book's source-update ownership; do
@@ -133,11 +142,17 @@ pub fn execute_reserved_limit(
     ensure!(event.scope.environment == "backtest" && depth.book_type == BookType::L3_MBO
         && event.effective_at == now && event.available_at == now,
         "bond execution requires an owned L3 simulation book on the current clock");
-    let FinancialAction::ExecuteReservedBondOrder { order_id, quote, commission, .. } = &event.action
-        else { anyhow::bail!("expected reserved bond execution event"); };
+    let (order_id, quote, commission, partial) = match &event.action {
+        FinancialAction::ExecuteReservedBondOrder { order_id, quote, commission, .. } =>
+            (order_id, quote, commission, None),
+        FinancialAction::PartiallyExecuteReservedBondOrder { order_id, quote, commission, quantity, .. } =>
+            (order_id, quote, commission, Some(*quantity)),
+        _ => anyhow::bail!("expected reserved bond execution event"),
+    };
     let order = projection.reserved_bond_order(order_id).context("unknown reserved bond order")?;
-    let Some(preview) = preview_limit_execution(depth, order, terms, quote, *commission,
-        now, max_age_ns)? else { return Ok(None); };
+    ensure!(partial.is_none_or(|qty| qty < order.delta.abs()), "partial quantity must leave a remainder");
+    let Some(preview) = preview_limit_quantity(depth, order, terms, quote, *commission,
+        partial.unwrap_or(order.delta.abs()), now, max_age_ns)? else { return Ok(None); };
 
     // Stage the exact FIFO reductions using the same native price-level order
     // iteration as simulate_fills. Never advance the source timestamp or
@@ -170,7 +185,9 @@ pub fn execute_reserved_limit(
     }
     // FinancialProjection::apply is transactional. Once it succeeds the only
     // remaining operation is an infallible move of the staged book.
+    let revision = projection.revision();
     let receipt = projection.apply(terms, event)?;
+    ensure!(receipt.revision > revision, "duplicate bond execution cannot consume liquidity");
     *depth = staged;
     Ok(Some((preview, receipt)))
 }
