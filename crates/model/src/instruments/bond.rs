@@ -42,11 +42,12 @@ pub struct Bond {
     price_increment: Price,
     activation_at: UnixNanos,
     maturity_at: UnixNanos,
+    effective_at: UnixNanos,
     available_at: UnixNanos,
 }
 
 impl Bond {
-    /// Constructs a checked RUB or same-currency fixed-income definition from
+    /// Constructs a checked same-currency fixed-income definition from
     /// independently sourced lifecycle dates and a published terms version.
     ///
     /// # Errors
@@ -81,7 +82,7 @@ impl Bond {
             "bond tick not exactly representable");
         Ok(Self {
             id, raw_symbol, currency: money.currency, lot_size: money.lot_size,
-            price_increment: increment, activation_at, maturity_at, available_at,
+            price_increment: increment, activation_at, maturity_at, effective_at, available_at,
         })
     }
 
@@ -120,7 +121,7 @@ impl Bond {
     ) -> anyhow::Result<BondConsideration> {
         ensure!(
             quote.instrument == self.id && self.available_at <= quote.trade_at
-                && self.activation_at <= quote.trade_at
+                && self.activation_at <= quote.trade_at && self.effective_at <= quote.trade_at
                 && quote.trade_at <= quote.settlement_at
                 && quote.settlement_at < self.maturity_at
                 && quantity > Decimal::ZERO,
