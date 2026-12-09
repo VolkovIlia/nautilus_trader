@@ -16,7 +16,7 @@
 //! Scheduled replay of externally confirmed bond executions in a dedicated
 //! simulated cash account. No synthetic orders or native positions are emitted.
 
-use std::{cell::RefCell, collections::HashSet};
+use std::{cell::RefCell, collections::{BTreeMap, HashSet}};
 
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
@@ -24,10 +24,11 @@ use nautilus_model::{
     accounts::Account,
     data::Data,
     financial::{
-        CashAuthority, DatedTerms, ExactMoney, FinancialAction, FinancialEvent,
-        FinancialPosition, FinancialProjection, FinancialScope, PublishedBondQuote, TermsBook,
+        CashAuthority, ClaimPayment, DatedTerms, Entitlement, ExactMoney, FinancialAction, FinancialEvent,
+        FinancialPosition, FinancialProjection, FinancialScope, PublishedBondQuote, QuoteConvention,
+        RightKind, TermsBook,
     },
-    identifiers::{AccountId, Venue},
+    identifiers::{AccountId, InstrumentId, Venue},
     types::{Currency, Money},
 };
 use rust_decimal::Decimal;
@@ -48,10 +49,35 @@ pub struct ScheduledBondExecution {
     pub commission: ExactMoney,
 }
 
+/// Published coupon terms with explicit, retained title and acquisition-basis evidence.
+/// Only coincident record/ex cutoffs and known gross payments are supported.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledBondCoupon {
+    pub source_sha256: String,
+    pub available_at: UnixNanos,
+    pub entitlement: Entitlement,
+}
+
+/// Explicit principal cash per financial position cycle, not an inferred nominal payment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledBondPrincipal {
+    pub action_id: String,
+    pub instrument: InstrumentId,
+    pub previous_terms_id: String,
+    pub terms_id: String,
+    pub source_sha256: String,
+    pub effective_at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub payments: Vec<(String, ExactMoney)>,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Boundary {
     Reserve(usize),
     Settle(usize),
+    DetachCoupon(usize),
+    PayCoupon(usize),
+    Principal(usize),
 }
 
 #[derive(Debug)]
@@ -74,6 +100,8 @@ pub struct DatedBondSettlementModule {
     opening: ExactMoney,
     book: TermsBook,
     executions: Vec<ScheduledBondExecution>,
+    coupons: Vec<ScheduledBondCoupon>,
+    principals: Vec<ScheduledBondPrincipal>,
     schedule: Vec<(UnixNanos, Boundary)>,
     state: RefCell<State>,
 }
@@ -129,16 +157,99 @@ impl DatedBondSettlementModule {
         schedule.sort_unstable_by(|(a, left), (b, right)| {
             let key = |boundary: &Boundary| match boundary {
                 Boundary::Settle(i) => (0, executions[*i].execution_id.as_str()),
-                Boundary::Reserve(i) => (1, executions[*i].execution_id.as_str()),
+                Boundary::Reserve(i) => (4, executions[*i].execution_id.as_str()),
+                _ => unreachable!("execution-only schedule"),
             };
             a.cmp(b).then_with(|| key(left).cmp(&key(right)))
         });
         Ok(Self {
             venue, account, currency: opening.currency, scope, opening, book,
-            executions, schedule, state: RefCell::new(State {
+            executions, coupons: Vec::new(), principals: Vec::new(), schedule, state: RefCell::new(State {
                 next: 0, projection, pending: None, failed: false,
             }),
         })
+    }
+
+    /// Extend the same calendar with sourced coupons and principal repayments.
+    /// All lifecycle events are staged in the existing financial projection.
+    ///
+    /// # Errors
+    /// Rejects incomplete or ambiguous cutoff schedules, unsupported coupon
+    /// types, duplicate identities, invalid publication clocks or principal terms.
+    pub fn with_lifecycle(
+        mut self, coupons: Vec<ScheduledBondCoupon>, mut principals: Vec<ScheduledBondPrincipal>,
+    ) -> anyhow::Result<Self> {
+        ensure!(self.state.borrow().next == 0 && self.coupons.is_empty() && self.principals.is_empty(),
+            "lifecycle must be configured once before replay");
+        ensure!(coupons.len() <= 2048 && principals.len() <= 2048, "bond lifecycle budget exceeded");
+        let mut ids = HashSet::new();
+        let mut cutoffs = HashSet::new();
+        for (i, coupon) in coupons.iter().enumerate() {
+            let e = &coupon.entitlement;
+            ensure!(e.instrument.venue == self.venue && e.kind == RightKind::Coupon
+                && !e.record_at.is_zero() && e.record_at == e.ex_at
+                && e.record_at < e.payment_at && coupon.available_at <= e.record_at
+                && e.title_complete_through == e.record_at && e.amount_per_unit.is_some()
+                && e.unavailable_reason.is_none() && e.funding.is_empty()
+                && !e.claim_id.is_empty() && e.claim_id.len() <= 460
+                && ids.insert(e.claim_id.clone()) && cutoffs.insert((e.instrument, e.record_at)),
+                "invalid or ambiguous scheduled coupon");
+            let terms = self.book.resolve(e.instrument, e.record_at, e.record_at)?;
+            ensure!(terms.id == e.terms_id && terms.source_sha256 == coupon.source_sha256
+                && terms.money.currency == self.currency, "coupon publication mismatch");
+            self.schedule.push((e.record_at, Boundary::DetachCoupon(i)));
+            self.schedule.push((e.payment_at, Boundary::PayCoupon(i)));
+        }
+        let mut principal_cutoffs = HashSet::new();
+        for (i, principal) in principals.iter_mut().enumerate() {
+            ensure!(principal.instrument.venue == self.venue && !principal.effective_at.is_zero()
+                && principal.available_at <= principal.effective_at
+                && !principal.action_id.is_empty() && principal.action_id.len() <= 460
+                && ids.insert(principal.action_id.clone())
+                && principal_cutoffs.insert((principal.instrument, principal.effective_at)),
+                "invalid or duplicate principal schedule");
+            let terms = self.book.resolve(principal.instrument, principal.effective_at, principal.effective_at)?;
+            let old = self.book.get(&principal.previous_terms_id).context("missing prior principal terms")?;
+            ensure!(terms.id == principal.terms_id && terms.source_sha256 == principal.source_sha256
+                && terms.supersedes.as_ref() == Some(&old.id) && old.instrument == principal.instrument
+                && old.available_at <= principal.effective_at
+                && old.money.currency == self.currency && terms.money.currency == self.currency,
+                "principal publication mismatch");
+            ensure!(matches!((old.money.quotation, terms.money.quotation),
+                (QuoteConvention::CleanPercent { nominal: before, nominal_currency: a, .. },
+                 QuoteConvention::CleanPercent { nominal: after, nominal_currency: b, .. })
+                    if before > after && a == self.currency && b == self.currency),
+                "principal requires a same-currency nominal reduction");
+            principal.payments.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            ensure!(principal.payments.len() <= 2048
+                && principal.payments.windows(2).all(|p| p[0].0 != p[1].0)
+                && principal.payments.iter().all(|(_, m)| m.currency == self.currency && m.amount_nanos >= 0),
+                "invalid principal payment inventory");
+            self.schedule.push((principal.effective_at, Boundary::Principal(i)));
+        }
+        ensure!(self.schedule.len() <= 10_000, "bond deadline budget exceeded");
+        self.coupons = coupons;
+        self.principals = principals;
+        let executions = &self.executions;
+        let coupons = &self.coupons;
+        let principals = &self.principals;
+        self.schedule.sort_unstable_by(|(a, left), (b, right)| {
+            let key = |boundary: &Boundary| match boundary {
+                Boundary::Settle(i) => (0, executions[*i].execution_id.as_str()),
+                Boundary::DetachCoupon(i) => (1, coupons[*i].entitlement.claim_id.as_str()),
+                Boundary::PayCoupon(i) => (2, coupons[*i].entitlement.claim_id.as_str()),
+                Boundary::Principal(i) => (3, principals[*i].action_id.as_str()),
+                Boundary::Reserve(i) => (4, executions[*i].execution_id.as_str()),
+            };
+            a.cmp(b).then_with(|| key(left).cmp(&key(right)))
+        });
+        Ok(self)
+    }
+
+    /// Committed coupon claim snapshot, separate from the position.
+    #[must_use]
+    pub fn claim(&self, id: &str) -> Option<nautilus_model::financial::FinancialClaim> {
+        self.state.borrow().projection.claim(id).cloned()
     }
 
     /// Committed position snapshot, not a native execution-engine position.
@@ -159,6 +270,71 @@ impl DatedBondSettlementModule {
         self.state.borrow().projection.reserved_bond_cash(self.currency)
     }
 
+    fn open_positions(&self, projection: &FinancialProjection, instrument: InstrumentId)
+        -> BTreeMap<String, FinancialPosition> {
+        self.executions.iter().filter(|e| e.quote.instrument == instrument)
+            .filter_map(|e| projection.position(&e.position_id)
+                .filter(|p| p.instrument() == instrument && p.quantity() > Decimal::ZERO)
+                .map(|p| (e.position_id.clone(), p.clone())))
+            .collect()
+    }
+
+    fn require_no_pending(&self, instrument: InstrumentId, at: UnixNanos) -> anyhow::Result<()> {
+        ensure!(!self.executions.iter().any(|e| e.quote.instrument == instrument
+            && e.quote.trade_at < at && at < e.quote.settlement_at),
+            "corporate action crosses unsettled bond trade");
+        Ok(())
+    }
+
+    fn check_coupon_titles(&self, projection: &FinancialProjection, e: &Entitlement)
+        -> anyhow::Result<()> {
+        self.require_no_pending(e.instrument, e.record_at)?;
+        let expected: BTreeMap<_, _> = self.executions.iter()
+            .filter(|x| x.quote.instrument == e.instrument && x.quote.trade_at < e.ex_at
+                && x.quote.settlement_at <= e.record_at)
+            .map(|x| (x.trade_id.as_str(), x)).collect();
+        ensure!(expected.len() == e.titles.len(), "incomplete coupon title evidence");
+        let mut seen = HashSet::new();
+        let mut totals: BTreeMap<String, (Decimal, i128)> = BTreeMap::new();
+        for row in &e.titles {
+            let execution = expected.get(row.title_id.as_str()).context("unknown coupon title movement")?;
+            ensure!(seen.insert(&row.title_id) && row.position_id == execution.position_id
+                && row.quantity == execution.delta && row.trade_at == execution.quote.trade_at
+                && row.settled_at == execution.quote.settlement_at,
+                "coupon title differs from confirmed execution");
+            let total = totals.entry(row.position_id.clone()).or_default();
+            total.0 = total.0.checked_add(row.quantity).context("coupon title overflow")?;
+            total.1 = total.1.checked_add(row.acquired_basis_nanos).context("coupon basis overflow")?;
+        }
+        let open = self.open_positions(projection, e.instrument);
+        for (id, (quantity, basis)) in &totals {
+            if let Some(position) = open.get(id) {
+                ensure!(*quantity == position.quantity() && *basis == position.accrued_basis(),
+                    "coupon title/basis does not cover the full settled position");
+            } else {
+                ensure!(quantity.is_zero() && *basis == 0, "coupon title refers to closed position");
+            }
+        }
+        ensure!(open.keys().all(|id| totals.contains_key(id)), "coupon omits an open position");
+        Ok(())
+    }
+
+    fn apply_action(&self, projection: &mut FinancialProjection, at: UnixNanos,
+        event_id: String, source_sha256: String, action: FinancialAction) -> anyhow::Result<()> {
+        let revision = projection.revision();
+        let receipt = projection.apply(&self.book, FinancialEvent {
+            scope: self.scope.clone(), event_id, source_sha256,
+            effective_at: at, available_at: at,
+            sequence: revision.checked_add(1).context("bond sequence overflow")?,
+            expected_revision: revision, action,
+        })?;
+        for effect in receipt.calculated_effects {
+            ensure!(effect.currency == self.currency, "non-RUB bond settlement effect");
+            native_money(effect)?;
+        }
+        Ok(())
+    }
+
     fn stage(&self, state: &State, at: UnixNanos)
         -> anyhow::Result<(FinancialProjection, Money, usize)> {
         let mut next = state.projection.clone();
@@ -166,41 +342,63 @@ impl DatedBondSettlementModule {
         let before = next.balance(self.currency).context("missing opening RUB cash")?;
         while let Some(&(deadline, boundary)) = self.schedule.get(cursor) {
             if deadline != at { break; }
-            let (index, settle) = match boundary {
-                Boundary::Reserve(i) => (i, false),
-                Boundary::Settle(i) => (i, true),
-            };
-            let execution = &self.executions[index];
-            let quote = execution.quote.clone();
-            let action = if settle {
-                ensure!(next.pending_bond(quote.instrument, &execution.trade_id).is_some(),
-                    "scheduled settlement lacks retained execution");
-                FinancialAction::SettledBondFill {
-                    position_id: execution.position_id.clone(),
-                    trade_id: execution.trade_id.clone(), quote,
-                    delta: execution.delta, commission: execution.commission,
+            match boundary {
+                Boundary::Reserve(index) | Boundary::Settle(index) => {
+                    let settle = matches!(boundary, Boundary::Settle(_));
+                    let execution = &self.executions[index];
+                    let quote = execution.quote.clone();
+                    let action = if settle {
+                        ensure!(next.pending_bond(quote.instrument, &execution.trade_id).is_some(),
+                            "scheduled settlement lacks retained execution");
+                        FinancialAction::SettledBondFill {
+                            position_id: execution.position_id.clone(), trade_id: execution.trade_id.clone(),
+                            quote, delta: execution.delta, commission: execution.commission,
+                        }
+                    } else {
+                        FinancialAction::ReserveBondFill {
+                            position_id: execution.position_id.clone(), trade_id: execution.trade_id.clone(),
+                            quote, delta: execution.delta, commission: execution.commission,
+                        }
+                    };
+                    let suffix = if settle { "settle" } else { "reserve" };
+                    self.apply_action(&mut next, at, format!("{}:{suffix}", execution.execution_id),
+                        execution.source_sha256.clone(), action)?;
                 }
-            } else {
-                FinancialAction::ReserveBondFill {
-                    position_id: execution.position_id.clone(),
-                    trade_id: execution.trade_id.clone(), quote,
-                    delta: execution.delta, commission: execution.commission,
+                Boundary::DetachCoupon(index) => {
+                    let coupon = &self.coupons[index];
+                    let e = &coupon.entitlement;
+                    self.check_coupon_titles(&next, e)?;
+                    self.apply_action(&mut next, at, format!("coupon:{}:detach", e.claim_id),
+                        coupon.source_sha256.clone(), FinancialAction::DetachRight(e.clone()))?;
                 }
-            };
-            let revision = next.revision();
-            let suffix = if settle { "settle" } else { "reserve" };
-            let event = FinancialEvent {
-                scope: self.scope.clone(),
-                event_id: format!("{}:{suffix}", execution.execution_id),
-                source_sha256: execution.source_sha256.clone(),
-                effective_at: at, available_at: at,
-                sequence: revision.checked_add(1).context("bond sequence overflow")?,
-                expected_revision: revision, action,
-            };
-            let receipt = next.apply(&self.book, event)?;
-            for effect in receipt.calculated_effects {
-                ensure!(effect.currency == self.currency, "non-RUB bond settlement effect");
-                native_money(effect)?;
+                Boundary::PayCoupon(index) => {
+                    let coupon = &self.coupons[index];
+                    let e = &coupon.entitlement;
+                    let claim = next.claim(&e.claim_id).context("coupon not detached")?;
+                    ensure!(!claim.settled(), "coupon already settled");
+                    let total = claim.outstanding().context("coupon amount unavailable")?;
+                    self.apply_action(&mut next, at, format!("coupon:{}:pay", e.claim_id),
+                        coupon.source_sha256.clone(), FinancialAction::PayRight(ClaimPayment {
+                            claim_id: e.claim_id.clone(), instrument: e.instrument, kind: RightKind::Coupon,
+                            total, paid: total, tax: 0, final_payment: true, supersedes: None, funding: vec![],
+                        }))?;
+                }
+                Boundary::Principal(index) => {
+                    let principal = &self.principals[index];
+                    self.require_no_pending(principal.instrument, at)?;
+                    let open = self.open_positions(&next, principal.instrument);
+                    ensure!(open.len() == principal.payments.len()
+                        && principal.payments.iter().all(|(id, _)| open.contains_key(id)),
+                        "principal payment inventory does not cover open positions");
+                    for (ordinal, (id, paid)) in principal.payments.iter().enumerate() {
+                        self.apply_action(&mut next, at, format!("principal:{}:{ordinal}", principal.action_id),
+                            principal.source_sha256.clone(), FinancialAction::Principal {
+                                position_id: id.clone(), instrument: principal.instrument,
+                                previous_terms_id: principal.previous_terms_id.clone(),
+                                terms_id: principal.terms_id.clone(), paid: *paid,
+                            })?;
+                    }
+                }
             }
             cursor += 1;
         }
