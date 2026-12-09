@@ -353,6 +353,17 @@ impl SimulatedExchange {
         self.latency_model = Some(latency_model);
     }
 
+    pub(crate) fn futures_run_reports(&self, at: UnixNanos)
+        -> anyhow::Result<Vec<super::modules::dated_futures_clearing::FuturesRunReport>> {
+        let mut reports = Vec::new();
+        for module in &self.modules {
+            if let Some(report) = module.futures_run_report(at)? {
+                reports.push(report);
+            }
+        }
+        Ok(reports)
+    }
+
     pub(crate) fn scheduled_module_deadlines(&self) -> anyhow::Result<Vec<UnixNanos>> {
         let mut deadlines:Vec<_>=self.modules.iter().flat_map(|module|module.scheduled_deadlines()).collect();
         deadlines.sort_unstable();
