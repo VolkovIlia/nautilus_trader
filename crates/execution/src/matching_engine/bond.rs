@@ -444,6 +444,36 @@ mod tests {
                 order_id: "o".into(), trade_id: "trade".into(), quote, commission: fee,
             },
         };
+        // A separate three-unit order leaves enough quantity and depth for an
+        // identical partial event to pass the preview a second time. The
+        // idempotent receipt must not cause another liquidity debit.
+        let mut partial_projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![ExactMoney { currency, amount_nanos: 3_000_000_000_000 }]).unwrap();
+        let original = projection.committed_events()[0].0.clone();
+        let mut three = original;
+        if let FinancialAction::ReserveBondOrder { delta, .. } = &mut three.action {
+            *delta = Decimal::from(3);
+        } else { panic!("expected reservation"); }
+        partial_projection.apply(&terms, three).unwrap();
+        let mut partial_depth = depth.clone();
+        let mut partial = execution.clone();
+        if let FinancialAction::ExecuteReservedBondOrder { order_id, trade_id, quote, commission } = partial.action {
+            partial.action = FinancialAction::PartiallyExecuteReservedBondOrder {
+                order_id, trade_id, quote, commission, quantity: Decimal::ONE,
+            };
+        } else { panic!("expected execution"); }
+        let (partial_preview, _) = execute_reserved_limit(&mut partial_depth, &mut partial_projection,
+            &terms, partial.clone(), now, 0).unwrap().unwrap();
+        assert_eq!(partial_preview.quantity, Quantity::from(1));
+        assert_eq!(partial_projection.reserved_bond_order("o").unwrap().delta, Decimal::from(2));
+        let remaining = snapshot(&partial_depth);
+        let count = partial_depth.update_count;
+        assert!(execute_reserved_limit(&mut partial_depth, &mut partial_projection, &terms,
+            partial, now, 0).is_err());
+        assert_eq!(partial_projection.revision(), 2);
+        assert_eq!(snapshot(&partial_depth), remaining);
+        assert_eq!(partial_depth.update_count, count);
+
         let stale = FinancialEvent { expected_revision: 0, ..execution.clone() };
         assert!(execute_reserved_limit(&mut depth, &mut projection, &terms, stale, now, 0).is_err());
         assert_eq!(projection.revision(), 1);
