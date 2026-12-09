@@ -92,7 +92,7 @@ impl FuturesCommandLane {
     pub fn cancel_key(&self, command: &CancelOrder, now: UnixNanos) -> anyhow::Result<String> {
         ensure!(!now.is_zero() && command.ts_init <= now && command.trader_id == self.trader_id
             && command.strategy_id == self.strategy_id && command.client_id == self.client_id
-            && command.params.is_none() && command.venue_order_id.is_none(),
+            && command.params.is_none(),
             "invalid futures cancellation identity or clock");
         self.order_key(command.instrument_id, command.client_order_id)
     }
