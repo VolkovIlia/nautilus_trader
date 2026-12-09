@@ -47,6 +47,17 @@ impl SandboxOrderClient {
     #[must_use]
     pub const fn journal(&self) -> &OrderJournal { &self.journal }
 
+    /// Replay an already retained terminal spot execution into the research ledger.
+    /// This does not acknowledge delivery or application by a live ExecutionEngine.
+    pub fn replay_spot_order(&self,request_id:UUID4,
+        projection:&mut nautilus_model::financial::FinancialProjection,
+        book:&nautilus_model::financial::TermsBook,context:&crate::financial_bridge::SpotReplayContext)
+        ->anyhow::Result<Vec<nautilus_model::financial::FinancialReceipt>>{
+        let order=self.journal.order(request_id).context("unknown retained order")?;
+        let costs=self.journal.matched_costs(request_id).context("matched costs unavailable")?;
+        crate::financial_bridge::replay_spot_order(projection,book,order,costs,context)
+    }
+
     /// Open one private trades session bound to this journal's account.
     pub async fn private_stream(&self)->anyhow::Result<crate::private_stream::PrivateTradeStream>{
         self.client.sandbox_private_trades(self.journal.account().to_owned()).await

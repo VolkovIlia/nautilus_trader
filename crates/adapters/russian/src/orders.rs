@@ -443,7 +443,7 @@ pub(crate) mod tests {
     use crate::provider::InstrumentManifest;
     use nautilus_model::financial::{MarginRates, MoneyTerms};
 
-    fn fixture() -> (VerifiedInstrument, DatedTerms) {
+    pub(crate) fn fixture() -> (VerifiedInstrument, DatedTerms) {
         let instrument = "TEST.MOEX".parse().unwrap();
         let verified = VerifiedInstrument { manifest: InstrumentManifest {
             mapping: MarketMapping { instrument, uid: "uid".into(), price_precision: 2, size_precision: 0, lot_size: 10 },

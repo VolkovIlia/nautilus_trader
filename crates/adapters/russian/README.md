@@ -100,3 +100,7 @@ Matched terminal execution costs are now retained in journal v2 before any nativ
 ### Native command translation and atomic financial batches
 
 `PreparedOrder::from_command` validates the standard SubmitOrder identity and rejects unrepresentable execution flags rather than silently changing semantics. The financial projection now accepts bounded atomic event batches, also exposed to research Python. This is a clone-based correctness baseline, not a benchmarked hot path or integrated engine transaction. No live submission is enabled by these changes.
+
+### Exact retained spot replay
+
+A research-only bridge can replay a journal's immutable matched terminal spot executions into the native financial projection using dated terms, explicit position ownership and stable event identities. The whole order batch is atomic and identical retries return the original receipts. This is not automatic live application, risk authorization, or chronological multi-order recovery; the caller must authenticate the retained source and supply original clocks/revisions. Derivatives and position flips need explicit lifecycle plans.

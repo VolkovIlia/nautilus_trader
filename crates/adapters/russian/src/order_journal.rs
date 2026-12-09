@@ -177,6 +177,12 @@ impl OrderJournal {
         })
     }
 
+    /// Return immutable matched actual costs for an explicitly retained request.
+    #[must_use]
+    pub fn matched_costs(&self,request_id:UUID4)->Option<&MatchedCosts>{
+        self.entries.get(&request_id).and_then(|entry|entry.costs.as_ref())
+    }
+
     /// Persist matched costs before dispatch; identical re-observations are
     /// idempotent. A change requires an explicit fee-correction path.
     pub(crate) fn retain_costs(&mut self,request_id:UUID4,matched:MatchedCosts)->anyhow::Result<()>{
