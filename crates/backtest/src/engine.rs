@@ -395,6 +395,41 @@ impl BacktestEngine {
         self.venues.keys().copied().collect()
     }
 
+    /// Configure an isolated historical futures venue from authenticated
+    /// dated terms, confirmed fills and clearing publications.
+    ///
+    /// No generic execution or inferred fee is used: the fee model is a
+    /// placeholder for the native exchange, and every fill has explicit fees.
+    ///
+    /// # Errors
+    /// Rejects invalid configuration, a previously started run or duplicate venue.
+    pub fn add_historical_futures_replay(
+        &mut self, config: crate::modules::dated_futures_clearing::HistoricalFuturesReplayConfig,
+    ) -> anyhow::Result<()> {
+        use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+        use crate::modules::SimulationModuleHandle;
+        anyhow::ensure!(self.run_id.is_none(), "configure historical futures replay before running");
+        let venue = config.venue;
+        let (module, balance) = config.build()?;
+        let config = SimulatedVenueConfig::builder().venue(venue)
+            .oms_type(nautilus_model::enums::OmsType::Netting)
+            .account_type(nautilus_model::enums::AccountType::Margin)
+            .book_type(BookType::L1_MBP)
+            .starting_balances(vec![balance])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .modules(vec![SimulationModuleHandle::from_rc(Rc::new(module))]).build()?;
+        self.add_venue(config)
+    }
+
+    /// Parse the versioned historical replay configuration from JSON.
+    ///
+    /// # Errors
+    /// Rejects invalid JSON, oversized configuration or invalid financial inputs.
+    pub fn add_historical_futures_replay_json(&mut self, config_json: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(config_json.len() <= 128 * 1024 * 1024, "historical futures configuration size limit exceeded");
+        self.add_historical_futures_replay(serde_json::from_str(config_json)?)
+    }
+
     /// # Errors
     ///
     /// Returns an error if the venue is already registered, initializing the simulated exchange
