@@ -72,3 +72,4 @@ jobs:
         run: |
           cargo check --locked -p nautilus-russian --features python
           cargo check --locked -p nautilus-model --features python
+          cargo check --locked -p nautilus-backtest --features python
