@@ -123,6 +123,8 @@ pub enum FinancialAction {
         limit: super::PublishedBondQuote,
         delta: Decimal,
         fee_bound: ExactMoney,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<UnixNanos>,
     },
     /// Release an unfilled order's reservation; an executed trade cannot be canceled here.
     CancelBondOrder { order_id: String },
@@ -254,6 +256,7 @@ pub struct ReservedBondOrder {
     pub limit: super::PublishedBondQuote,
     pub delta: Decimal,
     pub fee_bound: ExactMoney,
+    pub expires_at: Option<UnixNanos>,
     pub reserved_cash: ExactMoney,
 }
 
@@ -454,6 +457,8 @@ impl FinancialProjection {
             "out-of-order financial event");
         ensure!(self.pending_bonds.values().all(|p| event.effective_at <= p.quote.settlement_at),
             "missed bond settlement deadline");
+        ensure!(self.bond_orders.values().all(|order| order.expires_at.is_none_or(|at| event.effective_at <= at)),
+            "missed bond order expiration; cancel at deadline before advancing");
         let revision = self.revision.checked_add(1).context("projection revision overflow")?;
         let mut replacements = Vec::new();
         let mut trade = None;
@@ -478,6 +483,8 @@ impl FinancialProjection {
                 && commission.currency == order.fee_bound.currency
                 && commission.amount_nanos <= order.fee_bound.amount_nanos,
                 "bond execution differs from order settlement or fee bound");
+            ensure!(order.expires_at.is_none_or(|at| quote.trade_at < at),
+                "bond execution at or after order expiration");
             let buy = order.delta > Decimal::ZERO;
             ensure!(if buy { quote.clean_percent <= order.limit.clean_percent }
                 else { quote.clean_percent >= order.limit.clean_percent },
@@ -513,13 +520,15 @@ impl FinancialProjection {
                     closing: None, remaining: position_id.clone(), whole: delta.abs() }));
                 effects(effect)
             }
-            FinancialAction::ReserveBondOrder { order_id, position_id, bond, limit, delta, fee_bound } => {
+            FinancialAction::ReserveBondOrder { order_id, position_id, bond, limit, delta, fee_bound, expires_at } => {
                 ensure!(self.authority == CashAuthority::Calculated
                     && valid_identity(order_id) && valid_identity(position_id)
                     && !self.bond_order_ids.contains(order_id)
                     && event.effective_at == limit.trade_at && event.available_at == event.effective_at
                     && limit.trade_at < limit.settlement_at && !delta.is_zero(),
                     "invalid bond order identity or chronology");
+                ensure!(expires_at.is_none_or(|at| limit.trade_at < at && at <= limit.settlement_at),
+                    "invalid bond order expiration");
                 ensure!(!self.bond_orders.values().any(|p| p.position_id == *position_id)
                     && !self.pending_bonds.values().any(|p| p.position_id == *position_id),
                     "bond position already reserved");
@@ -540,7 +549,8 @@ impl FinancialProjection {
                     limit.clean_percent, Some(limit.accrued_per_bond), *fee_bound)?;
                 order_add = Some((order_id.clone(), ReservedBondOrder {
                     position_id: position_id.clone(), bond: bond.clone(), limit: limit.clone(),
-                    delta: *delta, fee_bound: *fee_bound, reserved_cash: economics.cash_required,
+                    delta: *delta, fee_bound: *fee_bound, expires_at: *expires_at,
+                    reserved_cash: economics.cash_required,
                 }));
                 Vec::new()
             }
@@ -1022,7 +1032,7 @@ mod tests {
             action: FinancialAction::ReserveBondOrder {
                 order_id: "order-1".into(), position_id: "bond-position".into(),
                 bond: bond.clone(), limit: limit.clone(), delta: Decimal::from(2),
-                fee_bound: money(rub(), 2_000_000_000),
+                fee_bound: money(rub(), 2_000_000_000), expires_at: None,
             }, ..event(rub())
         };
         let receipt = p.apply(&book, placement.clone()).unwrap();
@@ -1040,7 +1050,7 @@ mod tests {
         let duplicate = FinancialEvent { action: FinancialAction::ReserveBondOrder {
             order_id: "order-2".into(), position_id: "other-position".into(),
             bond: bond.clone(), limit: limit.clone(), delta: Decimal::ONE,
-            fee_bound: money(rub(), 2_000_000_000),
+            fee_bound: money(rub(), 2_000_000_000), expires_at: None,
         }, ..next.clone() };
         assert!(p.apply(&book, duplicate).is_err());
         let cancel = FinancialEvent { action: FinancialAction::CancelBondOrder {
@@ -1055,7 +1065,7 @@ mod tests {
             action: FinancialAction::ReserveBondOrder {
                 order_id: "order-3".into(), position_id: "bond-position".into(),
                 bond, limit: limit.clone(), delta: Decimal::from(2),
-                fee_bound: money(rub(), 2_000_000_000),
+                fee_bound: money(rub(), 2_000_000_000), expires_at: None,
             }, event_id: "replacement".into(), sequence: 3, expected_revision: 2,
             ..placement.clone()
         };
