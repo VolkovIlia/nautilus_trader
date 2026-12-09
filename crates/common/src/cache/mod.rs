@@ -4783,7 +4783,8 @@ impl Cache {
     /// order-state transitions or conflicting account/venue identities.
     pub fn apply_bond_order_observations(&mut self, account: AccountId,
         events: &[OrderEventAny]) -> anyhow::Result<()> {
-        self.apply_dated_order_observations(account, events, InstrumentClass::Bond, None, true)
+        self.validate_dated_order_observations(account, events, InstrumentClass::Bond, None)?;
+        self.commit_dated_order_observations(events)
     }
 
     fn is_isolated_dated_account(&self, account: &AccountId, class: InstrumentClass,
@@ -4803,19 +4804,20 @@ impl Cache {
     }
 
     /// Preflight a distinct-order batch before applying the financial wallet.
-    pub fn validate_futures_order_observations(&mut self, account: AccountId,
+    pub fn validate_futures_order_observations(&self, account: AccountId,
         instrument: InstrumentId, events: &[OrderEventAny]) -> anyhow::Result<()> {
-        self.apply_dated_order_observations(account, events, InstrumentClass::Future, Some(instrument), false)
+        self.validate_dated_order_observations(account, events, InstrumentClass::Future, Some(instrument))
     }
 
     /// Mirror a preflighted batch without applying any position or cash effects.
     pub fn apply_futures_order_observations(&mut self, account: AccountId,
         instrument: InstrumentId, events: &[OrderEventAny]) -> anyhow::Result<()> {
-        self.apply_dated_order_observations(account, events, InstrumentClass::Future, Some(instrument), true)
+        self.validate_futures_order_observations(account, instrument, events)?;
+        self.commit_dated_order_observations(events)
     }
 
-    fn apply_dated_order_observations(&mut self, account: AccountId,
-        events: &[OrderEventAny], class: InstrumentClass, instrument_id: Option<InstrumentId>, apply: bool) -> anyhow::Result<()> {
+    fn validate_dated_order_observations(&self, account: AccountId,
+        events: &[OrderEventAny], class: InstrumentClass, instrument_id: Option<InstrumentId>) -> anyhow::Result<()> {
         anyhow::ensure!(self.is_isolated_dated_account(&account, class, instrument_id), "dated order cache is not isolated");
         let mut clients = AHashSet::new();
         let mut venues = AHashSet::new();
@@ -4841,8 +4843,11 @@ impl Cache {
                 self.validate_venue_order_id_ownership(&id, &venue_order)?;
             }
         }
+        Ok(())
+    }
+
+    fn commit_dated_order_observations(&mut self, events: &[OrderEventAny]) -> anyhow::Result<()> {
         // Every order is distinct and preflighted; there is no persistence.
-        if !apply { return Ok(()); }
         for event in events {
             self.update_order(event)?;
             self.clear_order_dispatch(&event.client_order_id());
