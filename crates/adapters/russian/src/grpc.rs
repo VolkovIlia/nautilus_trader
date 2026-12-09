@@ -32,90 +32,90 @@ mod wire {
     use prost::Message;
 
     #[derive(Clone, PartialEq, Message)]
-    pub struct Request {
+    pub(super) struct Request {
         #[prost(message, optional, tag = "2")]
-        pub book: Option<SubscribeBook>,
+        pub(super) book: Option<SubscribeBook>,
     }
     #[derive(Clone, PartialEq, Message)]
-    pub struct SubscribeBook {
+    pub(super) struct SubscribeBook {
         #[prost(int32, tag = "1")]
-        pub action: i32,
+        pub(super) action: i32,
         #[prost(message, repeated, tag = "2")]
-        pub instruments: Vec<BookInstrument>,
+        pub(super) instruments: Vec<BookInstrument>,
     }
     #[derive(Clone, PartialEq, Message)]
-    pub struct BookInstrument {
+    pub(super) struct BookInstrument {
         #[prost(int32, tag = "2")]
-        pub depth: i32,
+        pub(super) depth: i32,
         #[prost(string, tag = "3")]
-        pub instrument_id: String,
+        pub(super) instrument_id: String,
         #[prost(int32, tag = "4")]
-        pub source: i32,
+        pub(super) source: i32,
     }
     #[derive(Clone, PartialEq, Message)]
-    pub struct Response {
+    pub(super) struct Response {
         #[prost(message, optional, tag = "2")]
-        pub ack: Option<Ack>,
+        pub(super) ack: Option<Ack>,
         #[prost(message, optional, tag = "7")]
-        pub book: Option<Book>,
+        pub(super) book: Option<Book>,
         #[prost(message, optional, tag = "9")]
-        pub ping: Option<Ping>,
+        pub(super) ping: Option<Ping>,
     }
     #[derive(Clone, PartialEq, Message)]
-    pub struct Ack {
+    pub(super) struct Ack {
         #[prost(message, repeated, tag = "2")]
-        pub subscriptions: Vec<Subscription>,
+        pub(super) subscriptions: Vec<Subscription>,
     }
     #[derive(Clone, PartialEq, Message)]
-    pub struct Subscription {
+    pub(super) struct Subscription {
         #[prost(int32, tag = "2")]
-        pub depth: i32,
+        pub(super) depth: i32,
         #[prost(int32, tag = "3")]
-        pub status: i32,
+        pub(super) status: i32,
         #[prost(string, tag = "4")]
-        pub uid: String,
+        pub(super) uid: String,
         #[prost(string, tag = "5")]
-        pub stream_id: String,
+        pub(super) stream_id: String,
         #[prost(string, tag = "6")]
-        pub subscription_id: String,
+        pub(super) subscription_id: String,
         #[prost(int32, tag = "7")]
-        pub source: i32,
+        pub(super) source: i32,
         #[prost(int32, tag = "8")]
-        pub action: i32,
+        pub(super) action: i32,
     }
     #[derive(Clone, PartialEq, Message)]
-    pub struct Book {
+    pub(super) struct Book {
         #[prost(int32, tag = "2")]
-        pub depth: i32,
+        pub(super) depth: i32,
         #[prost(bool, tag = "3")]
-        pub consistent: bool,
+        pub(super) consistent: bool,
         #[prost(message, repeated, tag = "4")]
-        pub bids: Vec<Level>,
+        pub(super) bids: Vec<Level>,
         #[prost(message, repeated, tag = "5")]
-        pub asks: Vec<Level>,
+        pub(super) asks: Vec<Level>,
         #[prost(message, optional, tag = "6")]
-        pub time: Option<prost_types::Timestamp>,
+        pub(super) time: Option<prost_types::Timestamp>,
         #[prost(string, tag = "9")]
-        pub uid: String,
+        pub(super) uid: String,
         #[prost(int32, tag = "10")]
-        pub source: i32,
+        pub(super) source: i32,
     }
     #[derive(Clone, PartialEq, Message)]
-    pub struct Level {
+    pub(super) struct Level {
         #[prost(message, optional, tag = "1")]
-        pub price: Option<Quotation>,
+        pub(super) price: Option<Quotation>,
         #[prost(int64, tag = "2")]
-        pub quantity: i64,
+        pub(super) quantity: i64,
     }
     #[derive(Clone, Copy, PartialEq, Message)]
-    pub struct Quotation {
+    pub(super) struct Quotation {
         #[prost(int64, tag = "1")]
-        pub units: i64,
+        pub(super) units: i64,
         #[prost(int32, tag = "2")]
-        pub nano: i32,
+        pub(super) nano: i32,
     }
     #[derive(Clone, PartialEq, Message)]
-    pub struct Ping {}
+    pub(super) struct Ping {}
 }
 
 fn endpoint(environment: Environment) -> &'static str {

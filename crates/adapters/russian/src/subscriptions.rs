@@ -85,7 +85,7 @@ pub(crate) struct Subscriptions {
 }
 
 impl Subscriptions {
-    pub fn subscribe(&mut self, client: TBankClient, mapping: MarketMapping,
+    pub(crate) fn subscribe(&mut self, client: TBankClient, mapping: MarketMapping,
         consumer: Consumer, depth: usize, sender: EventSender<DataEvent>) -> anyhow::Result<()> {
         mapping.validate()?;
         ensure!(matches!(depth, 1 | 10 | 20 | 30 | 40 | 50), "unsupported stream depth");
@@ -108,14 +108,14 @@ impl Subscriptions {
         Ok(())
     }
 
-    pub fn unsubscribe(&mut self, instrument: InstrumentId, consumer: Consumer) -> anyhow::Result<()> {
+    pub(crate) fn unsubscribe(&mut self, instrument: InstrumentId, consumer: Consumer) -> anyhow::Result<()> {
         if let Some(stream) = self.streams.remove(&(instrument, consumer)) {
             stream.release();
         }
         Ok(())
     }
 
-    pub fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         for stream in self.streams.values() {
             stream.release();
         }
@@ -123,7 +123,7 @@ impl Subscriptions {
         self.tasks.abort();
     }
 
-    pub async fn connect(&mut self) -> anyhow::Result<()> {
+    pub(crate) async fn connect(&mut self) -> anyhow::Result<()> {
         if !self.tasks.is_open() {
             self.tasks.finish_shutdown(Duration::from_secs(1), Duration::from_secs(2)).await?;
             self.tasks.start_generation()?;
@@ -131,7 +131,7 @@ impl Subscriptions {
         Ok(())
     }
 
-    pub async fn disconnect(&mut self) -> anyhow::Result<()> {
+    pub(crate) async fn disconnect(&mut self) -> anyhow::Result<()> {
         for stream in self.streams.values() {
             stream.release();
         }
