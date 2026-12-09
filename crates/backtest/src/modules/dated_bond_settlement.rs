@@ -565,6 +565,31 @@ impl DynamicBondSettlementModule {
         Ok(())
     }
 
+    /// Execute against an exclusively owned simulated L3 book and this module's
+    /// ledger. The accepted trade becomes a dynamic settlement deadline.
+    ///
+    /// # Errors
+    /// Refuses conflicting account state, invalid source/clock or failed
+    /// execution admission without consuming book liquidity.
+    pub fn execute_from_book(
+        &self,
+        depth: &mut nautilus_model::orderbook::OrderBook,
+        event: FinancialEvent,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Option<nautilus_execution::matching_engine::bond::BondFillPreview>> {
+        let now = self.clock.borrow().timestamp_ns();
+        let mut state = self.state.borrow_mut();
+        ensure!(!state.failed && state.pending.is_none(), "bond acknowledgement unresolved");
+        ensure!(depth.instrument_id.venue == self.venue && event.scope == self.scope,
+            "bond execution outside isolated venue/account");
+        ensure!(state.projection.next_bond_deadline().is_none_or(|at| now < at),
+            "process due bond deadline before matching");
+        let result = nautilus_execution::matching_engine::bond::execute_reserved_limit(
+            depth, &mut state.projection, &self.book, event, now, max_age_ns,
+        )?;
+        Ok(result.map(|(preview, _)| preview))
+    }
+
     /// Returns a snapshot of the committed ledger, including reservations.
     #[must_use]
     pub fn projection(&self) -> FinancialProjection {
