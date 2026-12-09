@@ -1350,6 +1350,97 @@ mod tests {
     }
 
     #[test]
+    fn everdeep_partial_bond_execution_preserves_residual_collateral_and_settles() {
+        use crate::identifiers::Symbol;
+        use crate::instruments::Bond;
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "bond".into(), instrument: id(), effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency: rub(), lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE, price_increment: Decimal::new(1, 2),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: rub(), nominal_fx: None,
+                }, margin: MarginRates::default() },
+        }]).unwrap();
+        let bond = Bond::new(id(), Symbol::from("TEST"), 1_u64.into(),
+            100_u64.into(), 2_u64.into(), 2_u64.into(), 2, &book).unwrap();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 2_000_000_000_000)]).unwrap();
+        let limit = super::super::PublishedBondQuote {
+            instrument: id(), terms_id: "bond".into(), trade_at: 2_u64.into(),
+            settlement_at: 5_u64.into(), available_at: 2_u64.into(),
+            accrual_source_sha256: "c".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let placement = FinancialEvent {
+            action: FinancialAction::ReserveBondOrder {
+                order_id: "order-1".into(), position_id: "bond-position".into(),
+                bond: bond.clone(), limit: limit.clone(), delta: Decimal::from(2),
+                fee_bound: money(rub(), 2_000_000_000), expires_at: None,
+            }, ..event(rub())
+        };
+        p.apply(&book, placement.clone()).unwrap();
+        let quote = super::super::PublishedBondQuote {
+            trade_at: 3_u64.into(), available_at: 3_u64.into(),
+            clean_percent: Decimal::from(98), ..limit
+        };
+        let partial = FinancialEvent {
+            action: FinancialAction::PartiallyExecuteReservedBondOrder {
+                order_id: "order-1".into(), trade_id: "trade-a".into(),
+                quote: quote.clone(), quantity: Decimal::ONE,
+                commission: money(rub(), 1_000_000_000),
+            }, effective_at: 3_u64.into(), available_at: 3_u64.into(),
+            event_id: "partial".into(), sequence: 2, expected_revision: 1,
+            ..placement
+        };
+        let oversized = FinancialEvent {
+            action: FinancialAction::PartiallyExecuteReservedBondOrder {
+                order_id: "order-1".into(), trade_id: "trade-a".into(),
+                quote: quote.clone(), quantity: Decimal::from(2),
+                commission: money(rub(), 1_000_000_000),
+            }, ..partial.clone()
+        };
+        assert!(p.apply(&book, oversized).is_err());
+        assert_eq!(p.revision(), 1);
+        let receipt = p.apply(&book, partial.clone()).unwrap();
+        assert_eq!(p.apply(&book, partial.clone()).unwrap(), receipt);
+        assert_eq!(p.reserved_bond_order("order-1").unwrap().delta, Decimal::ONE);
+        assert_eq!(p.reserved_bond_order_cash(rub()).unwrap(), 805_340_000_000);
+        assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 797_340_000_000);
+        assert_eq!(p.balance(rub()), Some(2_000_000_000_000));
+
+        let mut canceled = p.clone();
+        let cancel = FinancialEvent {
+            action: FinancialAction::CancelBondOrder { order_id: "order-1".into() },
+            event_id: "cancel-remainder".into(), sequence: 3, expected_revision: 2,
+            ..partial.clone()
+        };
+        canceled.apply(&book, cancel).unwrap();
+        assert_eq!(canceled.reserved_bond_order_cash(rub()).unwrap(), 0);
+        assert_eq!(canceled.reserved_bond_cash(rub()).unwrap(), 797_340_000_000);
+        canceled.advance_bond_deadline(&book, 5_u64.into()).unwrap();
+        assert_eq!(canceled.balance(rub()), Some(1_202_660_000_000));
+        assert_eq!(canceled.position("bond-position").unwrap().quantity(), Decimal::ONE);
+
+        let complete = FinancialEvent {
+            action: FinancialAction::ExecuteReservedBondOrder {
+                order_id: "order-1".into(), trade_id: "trade-b".into(),
+                quote, commission: money(rub(), 1_000_000_000),
+            }, event_id: "complete".into(), sequence: 3, expected_revision: 2,
+            ..partial
+        };
+        p.apply(&book, complete).unwrap();
+        assert!(p.reserved_bond_order("order-1").is_none());
+        assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 1_594_680_000_000);
+        assert_eq!(p.pending_bond_fills().count(), 2);
+        p.advance_bond_deadline(&book, 5_u64.into()).unwrap();
+        assert_eq!(p.balance(rub()), Some(405_320_000_000));
+        assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 0);
+        assert_eq!(p.position("bond-position").unwrap().quantity(), Decimal::from(2));
+    }
+
+    #[test]
     fn everdeep_pending_bond_reserves_cash_and_title_until_exact_settlement() {
         let terms = DatedTerms {
             id: "bond".into(), instrument: id(), effective_from: 1_u64.into(),
