@@ -74,3 +74,7 @@ The reports module constructs native OrderStatusReport only with broker order da
 ### Authenticated sandbox cost collection
 
 Terminal spot fill recovery now reads bounded GetSandboxOperationsByCursor pages, checks scope and cursor/operation identity, and requires a unique complete matching operation before constructing native reports. The operation aggregate must agree with the order observation. Partial or ambiguous history is rejected. No production submission or automatic report publication is enabled.
+
+### Native read-only ExecutionClient
+
+`TBankReconciliationFactory` registers `TBANK_SANDBOX_RECONCILE` for a preexisting sandbox journal. It exposes targeted order/fill reports and active-order inventory only after matching two active-order reads and all retained requests. The standard ExecutionClient is intentionally read-only: mutations, account-state adoption, mass status and incomplete bulk history fail explicitly. Authoritative fills and retention of unresolved submissions are required. It is not a runnable TradingNode execution venue until complete account/recovery and durable event application are integrated.

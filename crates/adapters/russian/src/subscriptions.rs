@@ -182,7 +182,7 @@ impl Drop for Subscriptions {
 // automatic recovery is allowed.
 async fn run_candles(client: TBankClient, mapping: BarMapping, uid: String,
     sender: EventSender<DataEvent>, cancel: CancellationToken, publication: Arc<Mutex<Publication>>) {
-    let result: anyhow::Result<()> = async {
+    let result = async {
         let mut stream = client.candle_stream(mapping, uid).await?;
         loop {
             let observation = stream.next_observation().await?;
@@ -190,7 +190,7 @@ async fn run_candles(client: TBankClient, mapping: BarMapping, uid: String,
                 anyhow::bail!("unexpected candle stream observation");
             };
             let mut state = publication.lock().map_err(|_| anyhow::anyhow!("publication lock poisoned"))?;
-            if cancel.is_cancelled() || state.state == Readiness::Released { return Ok(()); }
+            if cancel.is_cancelled() || state.state == Readiness::Released { return Ok::<(), anyhow::Error>(()); }
             ensure!(state.last_event.is_none_or(|last| bar.ts_event > last), "duplicate candle");
             state.last_event = Some(bar.ts_event);
             state.state = Readiness::Ready;

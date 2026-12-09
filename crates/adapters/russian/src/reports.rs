@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use anyhow::{Context, ensure};
 use jiff::Timestamp;
-use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
+use nautilus_core::datetime::try_datetime_to_unix_nanos;
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
     financial::ExactMoney,
