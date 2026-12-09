@@ -62,8 +62,8 @@ jobs:
         run: cargo test --locked -p nautilus-russian
       - name: Standard precision adapter tests
         run: cargo test --locked -p nautilus-russian --no-default-features
-      - name: Native bond matching preview
-        run: cargo test --locked -p nautilus-execution --lib everdeep_bond_matching_preview
+      - name: Native bond matching and replay invariants
+        run: cargo test --locked -p nautilus-execution --lib everdeep_bond
       - name: Exact bond portfolio valuation
         run: cargo test --locked -p nautilus-portfolio --lib everdeep_bond_portfolio
       - name: Native backtest dated cash integration
