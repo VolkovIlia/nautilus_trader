@@ -21,7 +21,8 @@ use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet, HashSet}, fmt
 
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
-use nautilus_common::messages::execution::{SubmitOrder, CancelOrder, futures::FuturesCommandLane};
+use nautilus_common::{cache::Cache, messages::execution::{SubmitOrder, CancelOrder, futures::FuturesCommandLane}};
+use nautilus_model::orders::Order;
 use nautilus_risk::engine::RiskEngine;
 use nautilus_execution::matching_engine::bond::{BondReplayDepth, FuturesFillPreview, preview_reserved_futures_limit};
 use nautilus_model::{
@@ -133,6 +134,7 @@ pub struct DatedFuturesClearingModule {
     deadlines: Vec<UnixNanos>,
     matching: Option<MarketMatching>,
     runtime_contract: RefCell<Option<FuturesContract>>,
+    runtime_cache: RefCell<Option<Rc<RefCell<Cache>>>>,
     runtime_open: Cell<bool>,
     initial: ReplayState,
     state: RefCell<State>,
@@ -184,7 +186,7 @@ impl DatedFuturesClearingModule {
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
             reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new() };
-        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, runtime_contract: RefCell::new(None), runtime_open: Cell::new(false),
+        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
     }
@@ -273,6 +275,31 @@ impl DatedFuturesClearingModule {
         Ok(())
     }
 
+    pub(crate) fn attach_runtime_cache(&self, cache: Rc<RefCell<Cache>>) -> anyhow::Result<()> {
+        let contract = self.runtime_contract.borrow();
+        let contract = contract.as_ref().context("missing futures runtime contract")?;
+        ensure!(self.runtime_cache.borrow().is_none() && !self.runtime_open.get()
+            && cache.borrow().is_isolated_futures_account(&self.account, contract.id),
+            "invalid futures order mirror registration");
+        *self.runtime_cache.borrow_mut() = Some(cache);
+        Ok(())
+    }
+
+    fn mirror_pending(&self, prior: &ReplayState, next: &ReplayState, apply: bool) -> anyhow::Result<()> {
+        let cache = self.runtime_cache.borrow();
+        let Some(cache) = cache.as_ref() else { return Ok(()); };
+        let instrument = self.matching.as_ref().context("missing futures matching configuration")?.instrument;
+        let events: Vec<_> = next.notifications.get(prior.notifications.len()..)
+            .context("futures event cursor regressed")?.iter().map(|n| n.event.clone()).collect();
+        if events.is_empty() { return Ok(()); }
+        let mut cache = cache.try_borrow_mut().context("futures mirror cache is borrowed")?;
+        if apply {
+            cache.apply_futures_order_observations(self.account, instrument, &events)
+        } else {
+            cache.validate_futures_order_observations(self.account, instrument, &events)
+        }
+    }
+
     // Only the explicit runtime lane guarantees typed native identity keys.
     // Observations are staged together with the financial and depth state.
     fn observe(&self, state: &mut ReplayState, order: &FuturesOrderIntent,
@@ -322,6 +349,7 @@ impl DatedFuturesClearingModule {
         next.native_margin = if initial.is_zero() && maintenance.is_zero() {
             None
         } else { Some((initial, maintenance)) };
+        self.mirror_pending(&state.committed, &next, false)?;
         state.pending = Some(next);
         Ok(update)
     }
@@ -334,6 +362,14 @@ impl DatedFuturesClearingModule {
         self.check_runtime_clock(&state.committed, at)?;
         let contract = self.runtime_contract.borrow();
         let contract = contract.as_ref().context("runtime futures lane not registered")?;
+        if let Some(cache) = self.runtime_cache.borrow().as_ref() {
+            let cache = cache.borrow();
+            let cached = cache.order_owned(&command.client_order_id).context("missing futures native order mirror")?;
+            ensure!(cached.init_event() == &command.order_init
+                && cached.status() == nautilus_model::enums::OrderStatus::Initialized
+                && cache.position_id(&command.client_order_id).copied() == command.position_id,
+                "futures native order mirror differs from submit command");
+        }
         let order = lane.submit_intent(command, &self.book, formula, fee_bound, at)?;
         let terms = self.book.resolve(contract.id, at, at)?;
         ensure!(order.instrument == contract.id && contract.ts_init <= at
@@ -540,8 +576,13 @@ impl SimulationModule for DatedFuturesClearingModule {
         let mut state = self.state.borrow_mut();
         ensure!(!state.failed && state.pending.is_none(), "futures acknowledgement unresolved");
         ensure!(ctx.venue == self.venue && ctx.instruments.is_empty() && ctx.matching_engines.is_empty()
-            && ctx.cache.orders(None, None, None, Some(&self.account), None).is_empty()
-            && ctx.cache.positions(None, None, None, Some(&self.account), None).is_empty(),
+            && if self.runtime_cache.borrow().is_some() {
+                self.matching.as_ref().is_some_and(|config|
+                    ctx.cache.is_isolated_futures_account(&self.account, config.instrument))
+            } else {
+                ctx.cache.orders(None, None, None, Some(&self.account), None).is_empty()
+                    && ctx.cache.positions(None, None, None, Some(&self.account), None).is_empty()
+            },
             "futures replay requires dedicated venue without generic execution");
         let account = ctx.cache.account_for_venue(&self.venue).context("missing native futures wallet")?;
         let AccountAny::Margin(margin) = &*account else { anyhow::bail!("futures replay requires margin account"); };
@@ -576,6 +617,10 @@ impl SimulationModule for DatedFuturesClearingModule {
         if state.failed || outcomes != [AccountAdjustmentOutcome::Applied] {
             state.failed = true;
             anyhow::bail!("native futures cash adjustment failed; reset required");
+        }
+        if let Err(error) = self.mirror_pending(&state.committed, &next, true) {
+            state.failed = true;
+            return Err(error.context("futures wallet applied but order mirror failed; reset required"));
         }
         state.committed = next;
         Ok(())
