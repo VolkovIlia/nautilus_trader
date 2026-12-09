@@ -26,7 +26,7 @@ use rust_decimal::Decimal;
 
 use crate::{identifiers::InstrumentId, types::Currency};
 
-use super::{ExactMoney, FinancialPosition, PositionEffects, PositionTreatment, TermsBook};
+use super::{ExactMoney, FinancialPosition, PositionEffects, PositionTreatment, TermsBook, arithmetic::quantity_add};
 
 /// Authority over account cash. Calculated deltas never overwrite broker cash.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,6 +51,18 @@ pub enum FinancialAction {
         instrument: InstrumentId,
         terms_id: String,
         treatment: PositionTreatment,
+        trade_id: String,
+        delta: Decimal,
+        price: Decimal,
+        accrued_per_bond: Option<Decimal>,
+        commission: ExactMoney,
+    },
+    /// One execution crossing zero, with independent old and new cycle identities.
+    FlipFill {
+        closing_position_id: String,
+        opening_position_id: String,
+        instrument: InstrumentId,
+        terms_id: String,
         trade_id: String,
         delta: Decimal,
         price: Decimal,
@@ -211,7 +223,7 @@ impl FinancialProjection {
         ensure!(self.last_effective.is_none_or(|last| event.effective_at >= last),
             "out-of-order financial event");
         let revision = self.revision.checked_add(1).context("projection revision overflow")?;
-        let mut replacement = None;
+        let mut replacements = Vec::new();
         let mut trade = None;
         let mut reported = None;
         let changes = match &event.action {
@@ -228,9 +240,43 @@ impl FinancialProjection {
                     "position identity/treatment mismatch");
                 let (state, effect) = prior.prepare_fill(terms.money, trade_id, event.effective_at,
                     *delta, *price, *accrued_per_bond, *commission)?;
-                replacement = Some((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
                 trade = Some(key);
                 effects(effect)
+            }
+            FinancialAction::FlipFill { closing_position_id, opening_position_id, instrument,
+                terms_id, trade_id, delta, price, accrued_per_bond, commission } => {
+                ensure!(valid_identity(closing_position_id) && valid_identity(opening_position_id) &&
+                    valid_identity(trade_id) && closing_position_id != opening_position_id,
+                    "invalid flip identities");
+                ensure!(!self.positions.contains_key(opening_position_id), "opening cycle already exists");
+                let key = (*instrument, trade_id.clone());
+                ensure!(!self.trades.contains_key(&key), "trade already applied under another event");
+                let prior = self.positions.get(closing_position_id).context("unknown closing cycle")?;
+                ensure!(prior.state.instrument() == *instrument, "flip instrument mismatch");
+                let old_quantity = prior.state.quantity();
+                ensure!(!old_quantity.is_zero() && !delta.is_zero() &&
+                    old_quantity.is_sign_negative() != delta.is_sign_negative() &&
+                    delta.abs() > old_quantity.abs(), "fill does not cross zero");
+                let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
+                ensure!(&terms.id == terms_id, "flip terms identity mismatch");
+
+                let close_delta = -old_quantity;
+                let open_delta = quantity_add(*delta, old_quantity)?;
+                let close_fee = commission.allocate(close_delta.abs(), delta.abs())?;
+                let open_fee = commission.checked_sub(close_fee)?;
+                let (closed, close_effect) = prior.state.prepare_fill(terms.money, trade_id,
+                    event.effective_at, close_delta, *price, *accrued_per_bond, close_fee)?;
+                let empty = FinancialPosition::empty(*instrument, prior.state.treatment(), terms.money.currency);
+                let (opened, open_effect) = empty.prepare_fill(terms.money, trade_id,
+                    event.effective_at, open_delta, *price, *accrued_per_bond, open_fee)?;
+                let cash = close_effect.consideration.checked_add(open_effect.consideration)?;
+                let fee = close_effect.commission.context("missing close fee")?
+                    .checked_add(open_effect.commission.context("missing open fee")?)?;
+                replacements.push((closing_position_id.clone(), PositionRecord { state: closed, terms_id: terms_id.clone() }));
+                replacements.push((opening_position_id.clone(), PositionRecord { state: opened, terms_id: terms_id.clone() }));
+                trade = Some(key);
+                vec![cash, fee]
             }
             FinancialAction::Clearing { position_id, instrument, terms_id, price } => {
                 let prior = self.positions.get(position_id).context("unknown clearing position")?;
@@ -239,7 +285,7 @@ impl FinancialProjection {
                 ensure!(&terms.id == terms_id && terms.source_sha256 == event.source_sha256,
                     "clearing terms/source mismatch");
                 let (state, effect) = prior.state.prepare_clearing(terms.money, event.effective_at, *price)?;
-                replacement = Some((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
                 effects(effect)
             }
             FinancialAction::Principal { position_id, instrument, previous_terms_id, terms_id, paid } => {
@@ -254,7 +300,7 @@ impl FinancialProjection {
                     "invalid prior terms evidence");
                 let (state, effect) = prior.state.prepare_principal(old.money, terms.money,
                     event.effective_at, *paid)?;
-                replacement = Some((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
                 effects(effect)
             }
             FinancialAction::ExternalCash { money, reason } => {
@@ -276,7 +322,7 @@ impl FinancialProjection {
         let cash_applied = reported.is_some() || !staged.is_empty();
 
         // Commit only after all fallible domain checks. No external I/O is performed.
-        if let Some((id, state)) = replacement {
+        for (id, state) in replacements {
             self.positions.insert(id, state);
         }
         if let Some(key) = trade {
@@ -344,6 +390,37 @@ mod tests {
             expected_revision: 1, ..e };
         assert!(p.apply(&book, duplicate_trade).is_err());
         assert_eq!(p.revision(), 1);
+    }
+
+    #[test]
+    fn flip_commits_two_cycles_and_one_fee_atomically() {
+        let book = book();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 1_000_000_000_000)]).unwrap();
+        let e = event(rub());
+        p.apply(&book, e.clone()).unwrap();
+        let flip = FinancialEvent {
+            event_id: "flip".into(), sequence: 2, expected_revision: 1,
+            action: FinancialAction::FlipFill {
+                closing_position_id: "p1".into(), opening_position_id: "p2".into(),
+                instrument: id(), terms_id: "t".into(), trade_id: "flip-trade".into(),
+                delta: Decimal::from(-3), price: Decimal::from(110),
+                accrued_per_bond: None, commission: money(rub(), 5),
+            }, ..e
+        };
+        let receipt = p.apply(&book, flip.clone()).unwrap();
+        assert_eq!(receipt.calculated_effects, vec![money(rub(), 330_000_000_000), money(rub(), -5)]);
+        let old = p.position("p1").unwrap();
+        assert_eq!(old.quantity(), Decimal::ZERO);
+        assert_eq!(old.original_basis(), 100_000_000_000);
+        assert_eq!(old.realized(rub()), 10_000_000_000 - 7 - 2);
+        let new = p.position("p2").unwrap();
+        assert_eq!(new.quantity(), Decimal::from(-2));
+        assert_eq!(new.original_basis(), -220_000_000_000);
+        assert_eq!(new.realized(rub()), -3);
+        assert_eq!(p.balance(rub()), Some(1_229_999_999_988));
+        assert_eq!(p.apply(&book, flip).unwrap(), receipt);
+        assert_eq!(p.revision(), 2);
     }
 
     #[test]
