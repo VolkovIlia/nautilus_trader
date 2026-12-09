@@ -187,6 +187,7 @@ pub struct SimulatedExchange {
     leverages: AHashMap<InstrumentId, Decimal>,
     modules: Vec<SimulationModuleHandle>,
     bond_replay_routes: AHashMap<InstrumentId, Rc<super::modules::dated_bond_settlement::DynamicBondSettlementModule>>,
+    futures_replay: Option<(InstrumentId, Rc<super::modules::dated_futures_clearing::DatedFuturesClearingModule>)>,
     callback_error: Option<String>,
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
@@ -282,6 +283,7 @@ impl SimulatedExchange {
             leverages: config.leverages,
             modules: config.modules,
             bond_replay_routes: AHashMap::new(),
+            futures_replay: None,
             callback_error: None,
             clock,
             cache,
@@ -534,6 +536,7 @@ impl SimulatedExchange {
     ///
     /// Panics if the instrument cannot be added to the exchange.
     pub fn add_instrument(&mut self, instrument: InstrumentAny) -> anyhow::Result<()> {
+        anyhow::ensure!(self.futures_replay.is_none(), "dedicated futures replay cannot create a generic matching engine");
         check_equal(
             &instrument.id().venue,
             &self.id,
@@ -614,6 +617,7 @@ impl SimulatedExchange {
 
     /// Applies replay definitions using the existing matching engine lifecycle.
     pub(crate) fn update_instrument(&mut self, instrument: &InstrumentAny) -> anyhow::Result<()> {
+        anyhow::ensure!(self.futures_replay.is_none(), "dedicated futures replay requires fixed native instrument definition");
         anyhow::ensure!(instrument.instrument_class() != nautilus_model::enums::InstrumentClass::Bond,
             "bond instrument update requires dated settlement integration");
         let instrument_id = instrument.id();
@@ -1097,6 +1101,10 @@ impl SimulatedExchange {
         if self.callback_error.is_some() {
             return;
         }
+        if self.futures_replay.is_some() {
+            self.callback_error = Some("generic trading commands are not supported by isolated futures replay".into());
+            return;
+        }
 
         if !self.use_message_queue {
             let _guard = DeferEventsGuard::new(Rc::clone(&self.deferring_events));
@@ -1157,6 +1165,28 @@ impl SimulatedExchange {
         }
     }
 
+    pub(crate) fn register_futures_replay(&mut self, contract: nautilus_model::instruments::FuturesContract,
+        module: Rc<super::modules::dated_futures_clearing::DatedFuturesClearingModule>) -> anyhow::Result<()> {
+        let handle: Rc<dyn SimulationModule> = module.clone();
+        anyhow::ensure!(self.futures_replay.is_none() && self.bond_replay_routes.is_empty()
+            && self.instruments.is_empty() && self.matching_engines.is_empty()
+            && self.modules.len() == 1 && self.contains_module(&handle)
+            && self.account_type == AccountType::Margin && self.book_type == BookType::L3_MBO
+            && !self.frozen_account && contract.id.venue == self.id,
+            "futures replay requires exclusive L3 margin venue and its installed module");
+        module.validate_market_contract(&contract)?;
+        let id = contract.id;
+        let instrument = InstrumentAny::FuturesContract(contract);
+        {
+            let mut cache = self.cache.borrow_mut();
+            anyhow::ensure!(cache.instrument(&id).is_none_or(|current| current.same_definition(&instrument)),
+                "futures replay instrument conflicts with cache");
+            cache.add_instrument(instrument)?;
+        }
+        self.futures_replay = Some((id, module));
+        Ok(())
+    }
+
     pub(crate) fn register_bond_replay_route(&mut self, instrument: InstrumentId,
         module: Rc<super::modules::dated_bond_settlement::DynamicBondSettlementModule>) {
         self.bond_replay_routes.insert(instrument, module);
@@ -1177,6 +1207,10 @@ impl SimulatedExchange {
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_delta(&mut self, delta: OrderBookDelta) -> anyhow::Result<()> {
         self.pre_process_modules(&Data::BookDelta(delta))?;
+        if let Some((id, module)) = &self.futures_replay {
+            anyhow::ensure!(*id == delta.instrument_id, "unexpected instrument on isolated futures replay");
+            return module.apply_market_delta(&delta, self.clock.borrow().timestamp_ns());
+        }
         if let Some(module) = self.bond_replay_routes.get(&delta.instrument_id) {
             return module.apply_replay_delta(&delta);
         }
@@ -1193,6 +1227,10 @@ impl SimulatedExchange {
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
         self.pre_process_modules(&Data::BookDeltas(Box::new(deltas.clone())))?;
+        if let Some((id, module)) = &self.futures_replay {
+            anyhow::ensure!(*id == deltas.instrument_id, "unexpected instrument on isolated futures replay");
+            return module.apply_market_deltas(deltas, self.clock.borrow().timestamp_ns());
+        }
         if let Some(module) = self.bond_replay_routes.get(&deltas.instrument_id) {
             return module.apply_replay_deltas(deltas);
         }
@@ -1422,6 +1460,7 @@ impl SimulatedExchange {
         instrument_id: InstrumentId,
         process: impl FnOnce(&mut OrderMatchingEngine) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.futures_replay.is_none(), "dedicated futures replay accepts only L3 deltas");
         if !self.matching_engines.contains_key(&instrument_id) {
             let instrument = {
                 let cache = self.cache.as_ref().borrow();
