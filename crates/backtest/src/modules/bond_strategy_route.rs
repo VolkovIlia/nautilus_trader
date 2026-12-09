@@ -23,14 +23,18 @@ use nautilus_model::{
     types::Price,
 };
 
+use rust_decimal::Decimal;
+
 use super::dated_bond_settlement::NativeBondExecution;
 
-/// A marketable reserved order at a single fully executable price.
+/// A marketable reserved order (or slice) at a single executable price.
 pub struct BondExecutionCandidate<'a> {
     pub instrument: InstrumentId,
     pub client_order_id: ClientOrderId,
     pub reservation: &'a ReservedBondOrder,
     pub clean_price: Price,
+    /// Exact native units requested for this fill, not the remaining order size.
+    pub quantity: Decimal,
     pub now: UnixNanos,
 }
 
@@ -55,6 +59,10 @@ pub trait BondStrategyEvidence {
     /// Explicit opt-in; existing manual providers are not inspected by the
     /// automatic scheduler, even when registered on an L3 venue.
     fn automatic_execution_enabled(&self) -> bool { false }
+
+    /// Opt in to partial and successive price-level fills. Existing evidence
+    /// providers remain full-fill only unless they support per-slice fees and IDs.
+    fn partial_execution_enabled(&self) -> bool { false }
 
     /// Opt in to automatic execution using independently sourced settlement
     /// quote, fees and stable execution identities. None leaves the order open.
