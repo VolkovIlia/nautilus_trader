@@ -165,6 +165,27 @@ impl Bond {
         })
     }
 
+    /// Prepares a reservation payload for a confirmed execution with deferred settlement.
+    ///
+    /// # Errors
+    /// Rejects an invalid quote, commission currency, quantity or non-deferred settlement.
+    pub fn reserve_fill_action(
+        &self,
+        book: &TermsBook,
+        quote: PublishedBondQuote,
+        position_id: String,
+        trade_id: String,
+        delta: Decimal,
+        commission: crate::financial::ExactMoney,
+    ) -> anyhow::Result<crate::financial::FinancialAction> {
+        ensure!(quote.trade_at < quote.settlement_at, "deferred bond settlement required");
+        self.consideration(book, &quote, delta.abs(), QuantityUnit::Native)?;
+        ensure!(commission.currency == self.currency, "bond commission currency mismatch");
+        Ok(crate::financial::FinancialAction::ReserveBondFill {
+            position_id, trade_id, quote, delta, commission,
+        })
+    }
+
     /// Values a settled long bond position without changing cash or basis.
     /// Dirty value includes the ACI visible at the mark timestamp.
     ///
