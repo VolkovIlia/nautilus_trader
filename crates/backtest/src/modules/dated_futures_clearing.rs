@@ -26,14 +26,14 @@ use nautilus_model::{
     data::Data,
     financial::{CashAuthority, DatedTerms, ExactMoney, FinancialAction, FinancialEvent,
         FinancialProjection, FinancialScope, FuturesClearingResult, FuturesClearingSchedule,
-        FuturesClearingSession, PositionTreatment, QuoteConvention, TermsBook, VariationFormula},
+        FuturesClearingSession, MarginKind, PositionTreatment, QuantityUnit, QuoteConvention, Side, TermsBook, VariationFormula},
     identifiers::{AccountId, InstrumentId, Venue},
     types::Money,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use super::{AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleResult};
+use super::{AccountAdjustmentOutcome, ExchangeContext, IsolatedFuturesWalletUpdate, SimulationModule, SimulationModuleResult};
 use nautilus_model::accounts::Account;
 
 /// Explicit historical execution, not a synthetic strategy fill.
@@ -58,19 +58,20 @@ struct ReplayState {
     clearing: FuturesClearingSchedule,
     next_fill: usize,
     last_clearing: Option<FuturesClearingResult>,
+    native_margin: Option<(Money, Money)>,
 }
 
 #[derive(Debug)]
 struct State {
     committed: ReplayState,
-    pending: Option<(ReplayState, bool)>,
+    pending: Option<ReplayState>,
     failed: bool,
 }
 
 /// Replays explicit futures executions and clearing sessions at native engine
 /// deadlines. A single net cash adjustment is acknowledged before the
-/// financial projection advances. Gross collateral is reported, not locked
-/// in MarginAccount; generic native trading must not share this account.
+/// financial projection advances. Gross collateral is mirrored in MarginAccount;
+/// generic native trading must not share this account.
 #[derive(Debug)]
 pub struct DatedFuturesClearingModule {
     venue: Venue,
@@ -126,7 +127,7 @@ impl DatedFuturesClearingModule {
         }
         let clearing = FuturesClearingSchedule::new(scope.clone(), opening.currency, sessions)?;
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
-        let initial = ReplayState { projection, clearing, next_fill: 0, last_clearing: None };
+        let initial = ReplayState { projection, clearing, next_fill: 0, last_clearing: None, native_margin: None };
         Ok(Self { venue, account, opening, book, fills, deadlines: deadlines.into_iter().collect(),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
@@ -136,7 +137,7 @@ impl DatedFuturesClearingModule {
     #[must_use]
     pub fn projection(&self) -> FinancialProjection { self.state.borrow().committed.projection.clone() }
 
-    /// Last acknowledged session report. Margin is analytical, not native locks.
+    /// Last acknowledged session report, including both gross requirements.
     #[must_use]
     pub fn last_clearing(&self) -> Option<FuturesClearingResult> {
         self.state.borrow().committed.last_clearing.clone()
@@ -144,6 +145,26 @@ impl DatedFuturesClearingModule {
 
     #[must_use]
     pub fn applied_count(&self) -> usize { self.state.borrow().committed.clearing.applied_count() }
+
+    // Recompute gross requirements after every fill and clearing, so closing
+    // positions releases locks even between clearing sessions.
+    fn requirements(&self, projection: &FinancialProjection, at: UnixNanos)
+        -> anyhow::Result<(Money, Money)> {
+        let zero = ExactMoney { currency: self.opening.currency, amount_nanos: 0 };
+        let mut initial = zero;
+        let mut maintenance = zero;
+        for (_, position) in projection.positions().filter(|(_, position)| !position.quantity().is_zero()) {
+            let terms = self.book.resolve(position.instrument(), at, at)?;
+            ensure!(terms.money.currency == self.opening.currency
+                && matches!(terms.money.quotation, QuoteConvention::Points { .. }),
+                "invalid dated futures margin terms");
+            let side = if position.quantity() > Decimal::ZERO { Side::Buy } else { Side::Sell };
+            let qty = position.quantity().abs();
+            initial = initial.checked_add(terms.money.margin(side, MarginKind::Initial, qty, QuantityUnit::Native)?)?;
+            maintenance = maintenance.checked_add(terms.money.margin(side, MarginKind::Maintenance, qty, QuantityUnit::Native)?)?;
+        }
+        Ok((native_money(initial)?, native_money(maintenance)?))
+    }
 
     fn next_boundary(&self, state: &ReplayState) -> Option<UnixNanos> {
         self.fills.get(state.next_fill).map(|fill| fill.at).into_iter()
@@ -190,35 +211,44 @@ impl SimulationModule for DatedFuturesClearingModule {
             "futures replay requires dedicated venue without generic execution");
         let account = ctx.cache.account_for_venue(&self.venue).context("missing native futures wallet")?;
         let AccountAny::Margin(margin) = &*account else { anyhow::bail!("futures replay requires margin account"); };
-        ensure!(margin.id() == self.account && margin.margins.is_empty() && margin.account_margins.is_empty()
+        let prior_margin = state.committed.native_margin;
+        ensure!(margin.id() == self.account && margin.margins.is_empty()
+            && margin.account_margins.len() == usize::from(prior_margin.is_some())
             && margin.balances().len() == 1, "native futures account identity or collateral mismatch");
         let currency = self.opening.currency;
         let before = state.committed.projection.balance(currency).context("missing projected futures wallet")?;
         let expected = native_money(ExactMoney { currency, amount_nanos: before })?;
         let balance = margin.balance(Some(currency)).context("missing native RUB balance")?;
-        ensure!(balance.total == expected && balance.free == expected, "native futures wallet drift");
+        let required = prior_margin.map_or(Money::zero(currency), |(initial, maintenance)| initial.max(maintenance));
+        ensure!(margin.account_margin(&currency).map(|m| (m.initial, m.maintenance)) == prior_margin
+            && balance.total == expected && balance.locked == required.min(expected)
+            && balance.free.checked_add(balance.locked) == Some(expected),
+            "native futures wallet drift");
         let Some(due) = self.next_boundary(&state.committed) else { return Ok(SimulationModuleResult::NotReady); };
         ensure!(at <= due, "missed futures replay deadline");
         if at < due { return Ok(SimulationModuleResult::NotReady); }
-        let next = self.stage(&state.committed, at)?;
+        let mut next = self.stage(&state.committed, at)?;
         let after = next.projection.balance(currency).context("missing staged futures wallet")?;
         ensure!(after >= 0, "negative futures cash requires a default handling policy");
-        native_money(ExactMoney { currency, amount_nanos: after })?;
-        let adjustment = native_money(ExactMoney { currency, amount_nanos:
-            after.checked_sub(before).context("futures cash adjustment overflow")? })?;
-        let changed = before != after;
-        state.pending = Some((next, changed));
-        Ok(SimulationModuleResult::Completed(if changed { vec![adjustment] } else { vec![] }))
+        let total = native_money(ExactMoney { currency, amount_nanos: after })?;
+        let (initial, maintenance) = self.requirements(&next.projection, at)?;
+        next.native_margin = if initial.is_zero() && maintenance.is_zero() {
+            None
+        } else { Some((initial, maintenance)) };
+        state.pending = Some(next);
+        Ok(SimulationModuleResult::IsolatedFuturesWallet(IsolatedFuturesWalletUpdate {
+            account: self.account, before_total: expected, before_margin: prior_margin,
+            total, initial, maintenance,
+        }))
     }
 
     fn acknowledge(&self, outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
         let mut state = self.state.borrow_mut();
-        let Some((next, changed)) = state.pending.take() else {
+        let Some(next) = state.pending.take() else {
             state.failed = true;
             anyhow::bail!("unexpected futures acknowledgement");
         };
-        if state.failed || (changed && outcomes != [AccountAdjustmentOutcome::Applied])
-            || (!changed && !outcomes.is_empty()) {
+        if state.failed || outcomes != [AccountAdjustmentOutcome::Applied] {
             state.failed = true;
             anyhow::bail!("native futures cash adjustment failed; reset required");
         }
