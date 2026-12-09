@@ -242,6 +242,7 @@ pub struct FuturesRunReport {
     pub failed: bool,
     pub collateral: FuturesCollateral,
     pub cash_debt_nanos: i128,
+    pub margin_calls: Vec<FuturesMarginCall>,
     pub residual: Vec<FuturesLiquidationResidual>,
     pub liquidation_report: Option<FuturesLiquidationReport>,
     pub valuation: Option<FuturesAccountSnapshot>,
@@ -976,6 +977,8 @@ impl DatedFuturesClearingModule {
             account: self.account, at, revision: projection.revision(),
             acknowledged_revision: state.committed.projection.revision(),
             cash_default: state.cash_default.is_some(), failed: state.failed, collateral, cash_debt_nanos,
+            margin_calls: state.cash_default.as_ref().map_or_else(
+                || state.committed.margin_calls.clone(), |default| default.margin_calls.clone()),
             residual, liquidation_report, valuation, valuation_error, sampled_drawdown,
         })
     }
