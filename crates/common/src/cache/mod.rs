@@ -4800,7 +4800,7 @@ impl Cache {
                 "bond order mirror account/instrument mismatch");
             if let OrderEventAny::Filled(fill) = event {
                 anyhow::ensure!(fill.position_id.is_some() && self.position_id(&id).copied() == fill.position_id
-                    && fill.last_qty == snapshot.leaves_qty(), "bond observation is not a full fill");
+                    && fill.last_qty.is_positive() && fill.last_qty <= snapshot.leaves_qty(), "invalid bond observation fill quantity");
             }
             snapshot.apply(event.clone())?;
             if let Some(venue_order) = snapshot.venue_order_id() {
