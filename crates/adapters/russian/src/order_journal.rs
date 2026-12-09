@@ -75,6 +75,7 @@ pub struct OrderJournal {
     private_request_aliases:HashMap<String,String>,
     financial_latest:HashMap<UUID4,FinancialObservation>,
     financial_initial:HashSet<UUID4>,
+    financial_inventory:HashMap<UUID4,crate::financial_inventory::PositionInventory>,
 }
 
 impl std::fmt::Debug for OrderJournal {
@@ -100,7 +101,7 @@ impl OrderJournal {
         Self { file, account: account.to_owned(), bytes: 0, poisoned: false,
             entries: HashMap::new(), clients: HashMap::new(), aliases: HashMap::new(),
             cancellations: HashMap::new(), cancelled_targets: HashSet::new(),
-            private_sessions:HashMap::new(),private_trades:HashMap::new(),private_states:HashMap::new(),private_request_aliases:HashMap::new(),financial_latest:HashMap::new(),financial_initial:HashSet::new() }
+            private_sessions:HashMap::new(),private_trades:HashMap::new(),private_states:HashMap::new(),private_request_aliases:HashMap::new(),financial_latest:HashMap::new(),financial_initial:HashSet::new(),financial_inventory:HashMap::new() }
     }
 
     /// Create a new sandbox journal; never truncate or replace an existing one.
@@ -264,6 +265,17 @@ impl OrderJournal {
         Ok(())
     }
 
+    /// Compare materialized private rows against a fresh, independently checked
+    /// REST cut. The caller is responsible for stream liveness and pending reads.
+    pub(crate) fn verify_financial_inventory(&self,positions:UUID4,portfolio:UUID4,
+        rest:&crate::accounts::AccountObservation)->anyhow::Result<()>{
+        self.verify_financial_membership(positions,portfolio)?;
+        ensure!(rest.account==self.account,"financial REST scope mismatch");
+        let inventory=self.financial_inventory.get(&positions).context("private inventory missing")?;
+        let latest=self.financial_latest.get(&portfolio).context("private portfolio missing")?;
+        inventory.verify(rest,&latest.payload)
+    }
+
     /// Reject unresolved external private orders and trades before new admission.
     /// Observation alone never authorizes automatic adoption of an external order.
     pub(crate) fn verify_private_inventory(&self)->anyhow::Result<()>{
@@ -382,12 +394,14 @@ impl OrderJournal {
                     }
                 }
                 if matches!(&observation.payload,FinancialPayload::Initial{..}){
+                    crate::financial_inventory::PositionInventory::initial(&observation.payload)?;
                     ensure!(!self.financial_latest.contains_key(&observation.session),
                         "unexpected repeated initial positions snapshot");
                 }
-                if matches!(&observation.payload,FinancialPayload::Update{..}){
-                    ensure!(self.financial_initial.contains(&observation.session),
-                        "positions update precedes initial inventory");
+                if let FinancialPayload::Update{wallets,holdings,..}=&observation.payload{
+                    let inventory=self.financial_inventory.get(&observation.session)
+                        .context("positions update precedes initial inventory")?;
+                    inventory.updated(wallets,holdings)?;
                 }
             }
             Record::PrivateState(state)=>{
@@ -486,6 +500,13 @@ impl OrderJournal {
             Record::PrivateFinancial(observation)=>{
                 if matches!(&observation.payload,FinancialPayload::Initial{..}){
                     self.financial_initial.insert(observation.session);
+                    self.financial_inventory.insert(observation.session,
+                        crate::financial_inventory::PositionInventory::initial(&observation.payload)
+                            .expect("validated initial inventory"));
+                }else if let FinancialPayload::Update{wallets,holdings,..}=&observation.payload{
+                    let inventory=self.financial_inventory.get_mut(&observation.session)
+                        .expect("validated positions session");
+                    *inventory=inventory.updated(wallets,holdings).expect("validated inventory update");
                 }
                 self.financial_latest.insert(observation.session,observation);
             }

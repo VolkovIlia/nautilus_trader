@@ -310,6 +310,15 @@ impl WithdrawalObservation {
 pub(crate) fn empty_cash_balance(before:&AccountObservation,left:&WithdrawalObservation,
     after:&AccountObservation,right:&WithdrawalObservation,as_of:UnixNanos,max_age_ns:u64)
     ->anyhow::Result<AccountBalance>{
+    ensure!(after.holdings.iter().all(|h|h.quantity==0&&h.blocked==0&&h.unblocked==0),
+        "existing holdings require explicit position adoption");
+    unencumbered_cash_balance(before,left,after,right,as_of,max_age_ns)
+}
+
+/// Current unencumbered RUB account check. Does not infer historical basis.
+pub(crate) fn unencumbered_cash_balance(before:&AccountObservation,left:&WithdrawalObservation,
+    after:&AccountObservation,right:&WithdrawalObservation,as_of:UnixNanos,max_age_ns:u64)
+    ->anyhow::Result<AccountBalance>{
     before.verify_convergence(after,as_of,max_age_ns,max_age_ns)?;
     left.window.validate(as_of,max_age_ns,max_age_ns)?;
     right.window.validate(as_of,max_age_ns,max_age_ns)?;
@@ -317,8 +326,8 @@ pub(crate) fn empty_cash_balance(before:&AccountObservation,left:&WithdrawalObse
         &&left.window.received_at<=after.positions_window.started_at
         &&after.portfolio_window.received_at<=right.window.started_at,
         "withdrawal/account observations out of order");
-    ensure!(after.holdings.iter().all(|h|h.quantity==0&&h.blocked==0&&h.unblocked==0),
-        "existing holdings require explicit position adoption");
+    ensure!(after.holdings.iter().all(|h|h.quantity>=0&&h.blocked==0&&h.unblocked==h.quantity),
+        "short or encumbered holdings unsupported");
     ensure!(after.currency_rows.iter().all(|row|row.quantity>=Decimal::ZERO),
         "negative reported portfolio currency quantity");
     ensure!(after.money.len()==1&&after.money[0].currency.code.as_str()=="RUB"

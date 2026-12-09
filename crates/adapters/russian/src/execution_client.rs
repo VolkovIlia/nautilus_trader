@@ -16,7 +16,7 @@ use nautilus_common::{
 };
 use nautilus_core::{Params,UUID4,UnixNanos,string::secret::SecretString,time::get_atomic_clock_realtime};
 use nautilus_model::{
-    accounts::AccountAny,enums::{AccountType,OmsType,OrderStatus},
+    accounts::{Account,AccountAny},enums::{AccountType,OmsType,OrderStatus},
     events::{AccountState,OrderDenied,OrderEventAny,OrderSubmitted},
     financial::{DatedTerms,TermsBook},orders::Order,
     identifiers::{AccountId,ClientId,InstrumentId,TraderId,Venue,ClientOrderId,VenueOrderId},
@@ -223,10 +223,14 @@ impl ExecutionClient for TBankReconciliationClient{
         ensure!(self.tasks.len()==0,"sandbox command already in progress");
         let health=self.private_health.clone();
         let (positions_session,portfolio_session)=self.financial_sessions.context("financial sessions unavailable")?;
-        let (local_positions,prior_orders)={
+        let (local_positions,prior_orders,local_cash)={
             let owner=self.inner.try_lock().context("another reconciliation in progress")?;
             let cache=mode.cache.try_borrow()?;
-            ensure!(cache.account(&self.account).is_some(),"native account not initialized");
+            let native=cache.account(&self.account).context("native account not initialized")?;
+            ensure!(matches!(&*native,AccountAny::Cash(_)),"native account is not cash");
+            let balances=native.balances();
+            ensure!(balances.len()==1,"one native RUB wallet required");
+            let local_cash=balances.values().next().context("native balance absent")?.clone();
             let order=cache.try_order_owned(&cmd.client_order_id)?;
             ensure!(matches!(order.status(),OrderStatus::Initialized|OrderStatus::Released)
                 &&order.trader_id()==cmd.trader_id&&order.strategy_id()==cmd.strategy_id
@@ -252,7 +256,7 @@ impl ExecutionClient for TBankReconciliationClient{
             }
             owner.journal().verify_financial_membership(positions_session,portfolio_session)?;
             crate::recovery::verify_applied(owner.journal(),self.account,mode.trader,&prior_orders)?;
-            (positions,prior_orders)
+            (positions,prior_orders,local_cash)
         };
         let trader=mode.trader;
         let manifest=self.instruments.iter().find(|v|v.manifest.mapping.instrument==cmd.instrument_id)
@@ -278,13 +282,20 @@ impl ExecutionClient for TBankReconciliationClient{
                         ensure!(health.is_healthy(),"private stream generation unavailable");
                         owner.journal().verify_financial_membership(positions_session,portfolio_session)?;
                         crate::recovery::verify_applied(owner.journal(),account,trader,&prior_orders)?;
+                        owner.verify_no_stops().await?;
                         let before=owner.account_observation(&instruments).await?;
+                        let left=owner.withdrawal_observation().await?;
                         let order=owner.prepare_cash_command(&cmd,&manifest,&book,max_age).await?;
                         let after=owner.account_observation(&instruments).await?;
-                        let now=get_atomic_clock_realtime().get_time_ns();
-                        before.verify_convergence(&after,now,max_age,max_age)?;
-                        after.verify_positions(&local_positions)?;
+                        let right=owner.withdrawal_observation().await?;
                         ensure!(owner.active_requests().await?.is_empty(),"broker active inventory changed");
+                        owner.verify_no_stops().await?;
+                        let now=get_atomic_clock_realtime().get_time_ns();
+                        let broker_cash=crate::accounts::unencumbered_cash_balance(
+                            &before,&left,&after,&right,now,max_age)?;
+                        ensure!(local_cash==broker_cash,"native and broker cash balances disagree");
+                        owner.journal().verify_financial_inventory(positions_session,portfolio_session,&after)?;
+                        after.verify_positions(&local_positions)?;
                         ensure!(health.is_healthy(),"private stream generation lost during admission");
                         Ok::<_,anyhow::Error>(order)
                     }.await;

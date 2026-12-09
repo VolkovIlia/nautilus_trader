@@ -155,6 +155,13 @@ impl SandboxOrderClient {
         self.client.sandbox_observation(self.journal.account(), verified).await
     }
 
+    pub(crate) async fn withdrawal_observation(&self)->anyhow::Result<crate::accounts::WithdrawalObservation>{
+        self.client.sandbox_withdrawal(self.journal.account()).await
+    }
+    pub(crate) async fn verify_no_stops(&self)->anyhow::Result<()>{
+        self.client.sandbox_no_stops(self.journal.account()).await
+    }
+
     /// Bounded cash-equity sandbox submission with explicit native command,
     /// refreshed instrument metadata and broker own-funds/position limits.
     /// Only one unresolved order at a time is admitted. This is an opt-in
