@@ -266,3 +266,20 @@ finally:
 The versioned configuration requires `schema: "nautilus-historical-futures-replay/v1"`, `venue`, `dataset`, `opening_cash_nanos` (an integer string), `terms` (native DatedTerms records), `fills` (ScheduledFuturesFill records with explicit signed quantity, price, fee and source digest) and `sessions` (FuturesClearingSession records). Optional `order_actions`, `fill_orders`, `liquidation_fills` and `cancel_on_margin_call` configure the existing reservation/forced reduction path. Optional `equity_sampling` contains `marks` and `max_age_ns`. Use integer nanoseconds for clocks and Python integers for native ExactMoney.amount_nanos; use decimal strings rather than floats for prices and quantities. The order action variants use the native externally tagged serde format, e.g. `{"Cancel":{"id":"order-1","at":123}}` or `{"Reserve":{...FuturesOrderIntent fields...}}`.
 
 The engine derives the native account ID from the venue (e.g. MOEX-001), constructs a dedicated RUB margin account, and installs the checked historical module. It rejects unsupported schemas, duplicate venues and invalid terms or reservation links. The zero native fee model is only an unused generic execution placeholder; historical commissions are supplied on each confirmed fill. The caller authenticates the underlying evidence; a source hash alone is not authentication. This API configures confirmed-execution replay, not an arbitrary strategy-driven L3 backtest: market matching evidence callbacks and runtime strategy routes remain Rust-side. Inspect a terminal default report before reset. CI verification of the new entry point is pending.
+
+### Routed L3 futures strategy configuration from Python (PR #2)
+
+The native PyO3 backtest engine exposes `add_futures_strategy_replay_json(json.dumps(config), contract)`. Pass a native FuturesContract object and a configuration with schema `nautilus-futures-strategy-replay/v1`. Its `historical` object uses `nautilus-historical-futures-replay/v1` with empty fills, order_actions, fill_orders and liquidation_fills; terms, clearing sessions, and optional independent equity marks refer to the same contract. Set `strategy_id`, optional `client_id`, `max_depth_age_ns`, optional `partial` and `liquidate` flags, and an explicit `fee_policy` object:
+
+```json
+{
+  "source_sha256": "<authenticated lowercase SHA-256 digest>",
+  "available_at": 1,
+  "effective_from": 1,
+  "effective_to": 100,
+  "commission_per_contract": {"currency": "RUB", "amount_nanos": 5000000000},
+  "formula": "PriceDifferenceCurrentPointValue"
+}
+```
+
+This is an illustrative schema, not actual market fee evidence. The policy charges a constant exact per-contract fee on each simulated slice and requires the complete GTD order lifetime to be within the published fee interval. Simulated trades have deterministic IDs with a sim- prefix; they are not historical exchange executions. Configure before adding data or running. Add the normal Python strategy whose ID matches the lane, and feed the native engine strictly sequenced L3 OrderBookDelta records for the contract. The contract is already registered by this method; do not add a generic matching engine for it. Ordinary explicit-position GTD limit submits and cancels use the existing native risk/execution routes, order observations and isolated financial owner. Whole-contract quantities only; partial matching requires a one-contract lot. No generic Position accounting, multi-instrument venue, live routing, market-order or modify/replace support. Fees outside the configured interval are not inferred. On unexpected setup failure after venue creation discard the engine and configure a fresh instance. Rust integration coverage exercises the configured route with explicit commissions; a Python strategy end-to-end execution test and CI confirmation are still required.
