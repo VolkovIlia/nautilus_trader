@@ -204,6 +204,10 @@ impl BondReplayDepth {
     #[must_use]
     pub const fn book(&self) -> &OrderBook { &self.depth }
 
+    /// Availability of the last retained source event, distinct from exchange time.
+    #[must_use]
+    pub const fn last_available(&self) -> Option<UnixNanos> { self.last_available }
+
     /// Applies a visible, ordered source delta without restoring consumed size.
     /// An initial clear is allowed, but midstream resets require a new replay.
     /// Unknown updates/deletes and side changes fail closed.
