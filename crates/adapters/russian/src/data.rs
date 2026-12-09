@@ -249,31 +249,15 @@ impl DataClient for RussianHistoryDataClient {
         anyhow::bail!("historical-only client does not support subscriptions")
     }
 
+    fn subscribe_instrument_status(&mut self, _cmd: SubscribeInstrumentStatus) -> anyhow::Result<()> {
+        anyhow::bail!("historical-only client does not support subscriptions")
+    }
+
     fn subscribe_instrument_close(&mut self, _cmd: SubscribeInstrumentClose) -> anyhow::Result<()> {
         anyhow::bail!("historical-only client does not support subscriptions")
     }
 
     fn subscribe_option_greeks(&mut self, _cmd: SubscribeOptionGreeks) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
-    }
-
-    fn subscribe_blocks(&mut self, _cmd: SubscribeBlocks) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
-    }
-
-    fn subscribe_pool(&mut self, _cmd: SubscribePool) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
-    }
-
-    fn subscribe_pool_swaps(&mut self, _cmd: SubscribePoolSwaps) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
-    }
-
-    fn subscribe_pool_fee_collects(&mut self, _cmd: SubscribePoolFeeCollects) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
-    }
-
-    fn subscribe_pool_flash_events(&mut self, _cmd: SubscribePoolFlashEvents) -> anyhow::Result<()> {
         anyhow::bail!("historical-only client does not support subscriptions")
     }
 
@@ -321,19 +305,15 @@ impl DataClient for RussianHistoryDataClient {
         anyhow::bail!("historical-only client does not support subscriptions")
     }
 
+    fn unsubscribe_instrument_status(&mut self, _cmd: &UnsubscribeInstrumentStatus) -> anyhow::Result<()> {
+        anyhow::bail!("historical-only client does not support subscriptions")
+    }
+
+    fn unsubscribe_instrument_close(&mut self, _cmd: &UnsubscribeInstrumentClose) -> anyhow::Result<()> {
+        anyhow::bail!("historical-only client does not support subscriptions")
+    }
+
     fn unsubscribe_option_greeks(&mut self, _cmd: &UnsubscribeOptionGreeks) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
-    }
-
-    fn unsubscribe_blocks(&mut self, _cmd: &UnsubscribeBlocks) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
-    }
-
-    fn unsubscribe_pool(&mut self, _cmd: &UnsubscribePool) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
-    }
-
-    fn unsubscribe_pool_swaps(&mut self, _cmd: &UnsubscribePoolSwaps) -> anyhow::Result<()> {
         anyhow::bail!("historical-only client does not support subscriptions")
     }
 

@@ -157,6 +157,45 @@ impl MoexIssClient {
 mod tests {
     use super::*;
 
+    fn mapping() -> BarMapping {
+        BarMapping {
+            bar_type: "SBER.MOEX-1-MINUTE-LAST-EXTERNAL".parse().unwrap(),
+            price_precision: 2,
+            size_precision: 0,
+            volume_multiplier: Decimal::from(10),
+        }
+    }
+
+    fn window() -> (Timestamp, Timestamp, UnixNanos) {
+        let from: Timestamp = "2025-02-03T07:00:00Z".parse().unwrap();
+        let to: Timestamp = "2025-02-03T07:02:00Z".parse().unwrap();
+        let received = nautilus_core::datetime::try_datetime_to_unix_nanos(to).unwrap();
+        (from, to, received)
+    }
+
+    #[test]
+    fn decodes_reordered_columns_and_native_bars() {
+        let body = br#"{"candles":{"columns":["volume","close","begin","open","end","low","high"],"data":[[3,102.15,"2025-02-03 10:00:00",100.25,"2025-02-03 10:00:59",99.99,103.00]]}}"#;
+        let (from, to, received) = window();
+        let (count, bars) = decode(body, mapping(), from, to, received).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].close.as_decimal(), Decimal::new(10215, 2));
+        assert_eq!(bars[0].volume.as_decimal(), Decimal::from(30));
+        assert_eq!(bars[0].ts_event.as_u64(), received.as_u64() - 60_000_000_000);
+        assert_eq!(bars[0].ts_init, received);
+    }
+
+    #[test]
+    fn rejects_duplicate_columns_and_unsafe_paths() {
+        let body = br#"{"candles":{"columns":["open","open","high","low","close","volume","begin","end"],"data":[]}}"#;
+        let (from, to, received) = window();
+        assert!(decode(body, mapping(), from, to, received).is_err());
+        let security = Security { engine: "stock".into(), market: "shares".into(),
+            board: "TQBR".into(), secid: "../SBER".into() };
+        assert!(security.validate().is_err());
+    }
+
     #[test]
     fn maps_moscow_wall_clock() {
         let expected: Timestamp = "2025-02-03T07:00:00Z".parse().unwrap();

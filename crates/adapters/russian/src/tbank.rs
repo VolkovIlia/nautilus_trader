@@ -189,6 +189,37 @@ impl InstrumentKind {
 mod tests {
     use super::*;
 
+    fn mapping() -> BarMapping {
+        BarMapping {
+            bar_type: "SBER.MOEX-1-MINUTE-LAST-EXTERNAL".parse().unwrap(),
+            price_precision: 2,
+            size_precision: 0,
+            volume_multiplier: Decimal::from(10),
+        }
+    }
+
+    fn window() -> (Timestamp, Timestamp, UnixNanos) {
+        let from: Timestamp = "2025-02-03T07:00:00Z".parse().unwrap();
+        let to: Timestamp = "2025-02-03T07:02:00Z".parse().unwrap();
+        let received = nautilus_core::datetime::try_datetime_to_unix_nanos(to).unwrap();
+        (from, to, received)
+    }
+
+    #[test]
+    fn complete_candle_maps_to_close_time_and_security_units() {
+        let body = br#"{"candles":[{"open":{"units":"100","nano":250000000},"high":{"units":"103"},"low":{"units":"99","nano":990000000},"close":{"units":"102","nano":150000000},"volume":"3","time":"2025-02-03T07:00:00Z","isComplete":true},{"open":{},"high":{},"low":{},"close":{},"volume":"1","time":"2025-02-03T07:01:00Z","isComplete":false}]}"#;
+        let (from, to, received) = window();
+        let bars = decode(body, mapping(), from, to, received).unwrap();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].open.as_decimal(), Decimal::new(10025, 2));
+        assert_eq!(bars[0].volume.as_decimal(), Decimal::from(30));
+        assert_eq!(bars[0].ts_event.as_u64(), received.as_u64() - 60_000_000_000);
+        assert_eq!(bars[0].ts_init, received);
+        let mut incompatible = mapping();
+        incompatible.price_precision = 1;
+        assert!(decode(body, incompatible, from, to, received).is_err());
+    }
+
     #[test]
     fn quotation_exact_and_signed() {
         let q: Quotation = serde_json::from_str(r#"{"units":"-12","nano":-345678901}"#).unwrap();

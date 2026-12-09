@@ -29,4 +29,4 @@ Sources:
 
 Implementation is original, not a port of third-party C# source.
 Register `MoexDataClientFactory` or `TBankDataClientFactory` from the `data` module in a Rust node; each requires explicit bar mappings and UTC request bounds. There is no implicit default routing, live subscription or execution. HTTP connect opens local request admission only.\n\nRun `cargo test -p nautilus-russian` and `cargo test -p nautilus-russian --no-default-features`.
-Do not use for live trading.
+Local compilation, formatting, CI and authenticated endpoint verification are pending. The fixture tests are source-level only until executed. Do not use for live trading.
