@@ -44,3 +44,7 @@ The `provider` module implements the UID/board/currency/lot/tick cross-check pat
 ## Native gRPC book session
 
 `grpc::BookStream` uses tonic HTTP/2/TLS and an explicitly chosen endpoint. Its reduced protobuf schema is pinned to RussianInvestments/investAPI commit `3eaf23a25f598fe483c913184acdbd9132bc68d2`. Only exchange order-book server-side streams with fixed depth 1/10/20/30/40/50 are admitted. A matching successful acknowledgement, UID, source, depth, consistency flag and monotonic event time are required. Loss or malformed data invalidates the session. No automatic reconnect, trade/candle stream, DataClient subscription wiring, raw-frame retention, or authenticated endpoint smoke is claimed. No Python SDK or Everdeep dependency.
+
+## DataClient live snapshots
+
+The T-Bank factory now admits native SubscribeQuotes and SubscribeBookDepth (L2_MBP) through bounded, independently owned fixed-depth streams. One quote and one depth consumer may coexist without sharing depth settings. Each new session waits for an exact ACK and consistent full book; at most three reconnects use bounded exponential delay. Unsubscribe fences further enqueues (already queued messages can remain). Request failures are reported through DataRequestFailed. This is snapshot recovery, not historical gap repair. The engine's cached quote is not invalidated by this implementation; strategies must enforce freshness. No trade/candle streams, trading readiness, or live execution is claimed.

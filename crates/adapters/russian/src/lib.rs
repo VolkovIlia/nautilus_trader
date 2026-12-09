@@ -12,6 +12,7 @@ pub mod provider;
 pub mod tbank;
 
 mod common;
+mod subscriptions;
 
 pub use common::BarMapping;
 

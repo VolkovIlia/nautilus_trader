@@ -1,8 +1,8 @@
-//! Historical-only DataClient and factories for the native live-node registry.
+//! Russian market DataClient and factories for the native live-node registry.
 //!
 //! The caller must preload verified instrument definitions into the engine and
-//! provide the corresponding dated mappings. No live subscription or execution
-//! is advertised by these clients.
+//! provide the corresponding dated mappings. T-Bank supports exchange depth/quote
+//! snapshots; other subscriptions and execution remain unsupported.
 
 use std::{any::Any, cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
 
@@ -10,7 +10,7 @@ use anyhow::{Context, ensure};
 use async_trait::async_trait;
 use nautilus_common::{
     cache::CacheView,
-    clients::DataClient,
+    clients::{DataClient, execute_instrument_subscriptions},
     clock::Clock,
     factories::{ClientConfig, DataClientFactory},
     live::{runner::try_get_data_event_sender, sender::EventSender},
@@ -20,11 +20,12 @@ use nautilus_core::{
     datetime::datetime_to_unix_nanos, string::secret::SecretString, time::get_atomic_clock_realtime,
 };
 use nautilus_live::task::TaskGroup;
-use nautilus_model::{data::BarType, enums::BookType, orderbook::OrderBook, identifiers::{ClientId, Venue}};
+use nautilus_model::{data::BarType, enums::BookType, orderbook::OrderBook, identifiers::{ClientId, InstrumentId, Venue}};
 
 use crate::{
     BarMapping,
     market::MarketMapping,
+    subscriptions::{Consumer, Subscriptions},
     moex::{MoexIssClient, Security},
     tbank::{Environment, TBankClient},
 };
@@ -87,6 +88,7 @@ pub struct RussianHistoryDataClient {
     sender: EventSender<DataEvent>,
     tasks: TaskGroup,
     connected: bool,
+    streams: Subscriptions,
 }
 
 impl RussianHistoryDataClient {
@@ -110,7 +112,31 @@ impl RussianHistoryDataClient {
         }
         ensure!(!index.is_empty(), "at least one explicit mapping is required");
         let sender = try_get_data_event_sender().context("data event sender is not initialized")?;
-        Ok(Self { id, provider, selections: index, sender, tasks: TaskGroup::new(), connected: false })
+        Ok(Self { id, provider, selections: index, sender, tasks: TaskGroup::new(), connected: false, streams: Subscriptions::default() })
+    }
+    fn market_mapping(&self, instrument: InstrumentId) -> anyhow::Result<MarketMapping> {
+        let mut selected = None;
+        for selection in self.selections.values() {
+            if let Selection::TBank(mapping, uid) = selection {
+                if mapping.bar_type.instrument_id() == instrument {
+                    let current = MarketMapping::from_bar(*mapping, uid)?;
+                    ensure!(selected.as_ref().is_none_or(|prior| prior == &current),
+                        "ambiguous T-Bank instrument mapping");
+                    selected = Some(current);
+                }
+            }
+        }
+        selected.context("unmapped T-Bank instrument")
+    }
+
+    fn subscribe_stream(&mut self, instrument: InstrumentId, consumer: Consumer, depth: usize)
+        -> anyhow::Result<()> {
+        ensure!(self.connected, "market client is disconnected");
+        let Provider::TBank(client) = &self.provider else {
+            anyhow::bail!("MOEX ISS streaming is unsupported");
+        };
+        let mapping = self.market_mapping(instrument)?;
+        self.streams.subscribe(client.clone(), mapping, consumer, depth, self.sender.clone())
     }
 }
 
@@ -126,6 +152,7 @@ impl DataClient for RussianHistoryDataClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         self.connected = false;
+        self.streams.stop();
         self.tasks.abort();
         Ok(())
     }
@@ -145,12 +172,14 @@ impl DataClient for RussianHistoryDataClient {
             self.tasks.finish_shutdown(Duration::from_secs(1), Duration::from_secs(2)).await?;
             self.tasks.start_generation()?;
         }
+        self.streams.connect().await?;
         self.connected = true;
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.connected = false;
+        self.streams.disconnect().await?;
         self.tasks.begin_shutdown();
         self.tasks.finish_shutdown(Duration::from_secs(1), Duration::from_secs(2)).await?;
         Ok(())
@@ -199,7 +228,11 @@ impl DataClient for RussianHistoryDataClient {
                         log::error!("historical data receiver closed");
                     }
                 }
-                Err(error) => log::error!("historical bar request failed: {error:#}"),
+                Err(error) => {
+                    let failure = DataRequestFailed { request_id: request.request_id,
+                        reason: format!("historical bar request failed: {error:#}"), response: None };
+                    let _ = sender.send(DataEvent::RequestFailed(failure));
+                },
                 _ => {}
             }
         })?;
@@ -216,18 +249,7 @@ impl DataClient for RussianHistoryDataClient {
         let Provider::TBank(client) = &self.provider else {
             anyhow::bail!("MOEX ISS current book is unsupported");
         };
-        let mut selected = None;
-        for selection in self.selections.values() {
-            if let Selection::TBank(mapping, uid) = selection {
-                if mapping.bar_type.instrument_id() == instrument {
-                    let current = MarketMapping::from_bar(*mapping, uid)?;
-                    ensure!(selected.as_ref().is_none_or(|prior| prior == &current),
-                        "ambiguous T-Bank instrument mapping");
-                    selected = Some(current);
-                }
-            }
-        }
-        let mapping = selected.context("unmapped T-Bank instrument")?;
+        let mapping = self.market_mapping(instrument)?;
         let client = client.clone();
         let sender = self.sender.clone();
         let cancel = self.tasks.cancellation_token();
@@ -242,7 +264,9 @@ impl DataClient for RussianHistoryDataClient {
                 Ok(snapshot) if !cancel.is_cancelled() => {
                     let mut book = OrderBook::new(instrument, BookType::L2_MBP);
                     if let Err(error) = book.apply_depth(&snapshot.depth) {
-                        log::error!("T-Bank snapshot application failed: {error}");
+                        let _ = sender.send(DataEvent::RequestFailed(DataRequestFailed {
+                            request_id: request.request_id, reason: format!("T-Bank snapshot application failed: {error}"), response: None,
+                        }));
                         return;
                     }
                     let response = DataResponse::Book(BookResponse::new(request.request_id,
@@ -251,7 +275,11 @@ impl DataClient for RussianHistoryDataClient {
                         log::error!("market data receiver closed");
                     }
                 }
-                Err(error) => log::error!("T-Bank snapshot failed: {error:#}"),
+                Err(error) => {
+                    let failure = DataRequestFailed { request_id: request.request_id,
+                        reason: format!("T-Bank snapshot failed: {error:#}"), response: None };
+                    let _ = sender.send(DataEvent::RequestFailed(failure));
+                },
                 _ => {}
             }
         })?;
@@ -274,12 +302,17 @@ impl DataClient for RussianHistoryDataClient {
         anyhow::bail!("historical-only client does not support subscriptions")
     }
 
-    fn subscribe_book_depth(&mut self, _cmd: SubscribeBookDepth) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn subscribe_book_depth(&mut self, cmd: SubscribeBookDepth) -> anyhow::Result<()> {
+        ensure!(cmd.book_type == BookType::L2_MBP && cmd.params.is_none(),
+            "only L2 exchange snapshots without provider params are supported");
+        let depth = cmd.depth.map_or(10, |n| n.get());
+        ensure!(matches!(depth, 1 | 10 | 20 | 30 | 40 | 50), "unsupported stream depth");
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| self.subscribe_stream(id, Consumer::Depth, depth))
     }
 
-    fn subscribe_quotes(&mut self, _cmd: SubscribeQuotes) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> anyhow::Result<()> {
+        ensure!(cmd.params.is_none(), "provider-specific quote params are unsupported");
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| self.subscribe_stream(id, Consumer::Quote, 1))
     }
 
     fn subscribe_trades(&mut self, _cmd: SubscribeTrades) -> anyhow::Result<()> {
@@ -330,12 +363,14 @@ impl DataClient for RussianHistoryDataClient {
         anyhow::bail!("historical-only client does not support subscriptions")
     }
 
-    fn unsubscribe_book_depth(&mut self, _cmd: &UnsubscribeBookDepth) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn unsubscribe_book_depth(&mut self, cmd: &UnsubscribeBookDepth) -> anyhow::Result<()> {
+        ensure!(cmd.params.is_none(), "provider-specific unsubscribe params are unsupported");
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| self.streams.unsubscribe(id, Consumer::Depth))
     }
 
-    fn unsubscribe_quotes(&mut self, _cmd: &UnsubscribeQuotes) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> anyhow::Result<()> {
+        ensure!(cmd.params.is_none(), "provider-specific unsubscribe params are unsupported");
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| self.streams.unsubscribe(id, Consumer::Quote))
     }
 
     fn unsubscribe_trades(&mut self, _cmd: &UnsubscribeTrades) -> anyhow::Result<()> {

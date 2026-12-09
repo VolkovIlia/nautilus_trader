@@ -27,7 +27,8 @@ async-trait = { workspace = true }
 log = { workspace = true }
 nautilus-common = { workspace = true, features = ["live"] }
 nautilus-live = { workspace = true }
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
 jiff = { workspace = true }
 http = { workspace = true }
 prost = "0.13.5"

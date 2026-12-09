@@ -33,6 +33,7 @@ pub struct TBankClient {
     http: HttpClient,
     environment: Environment,
     token: SecretString,
+    timeout_secs: u64,
 }
 
 #[derive(Deserialize)]
@@ -121,7 +122,17 @@ impl TBankClient {
     pub fn new(environment: Environment, token: SecretString, timeout_secs: u64) -> anyhow::Result<Self> {
         let raw = token.expose_secret();
         ensure!(!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_graphic()), "invalid API token");
-        Ok(Self { http: transport(timeout_secs)?, environment, token })
+        Ok(Self { http: transport(timeout_secs)?, environment, token, timeout_secs })
+    }
+
+    /// Opens a fixed-depth acknowledged exchange book session on the same environment.
+    ///
+    /// # Errors
+    /// Returns errors for invalid input, TLS or RPC failure.
+    pub async fn book_stream(&self, mapping: crate::market::MarketMapping, depth: usize)
+        -> anyhow::Result<crate::grpc::BookStream> {
+        crate::grpc::BookStream::connect(self.environment, self.token.clone(), mapping, depth,
+            self.timeout_secs).await
     }
 
     /// Lists instruments for a supported asset class as provider JSON.
