@@ -3255,6 +3255,14 @@ impl ExecutionEngine {
         event: &OrderEventAny,
         application: PositionApplication,
     ) -> bool {
+        // Native bond execution observations belong to the dated financial
+        // ledger. Never let a percent quote enter immediate fill accounting.
+        if self.cache.borrow().instrument(&event.instrument_id()).is_some_and(|instrument|
+            instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
+        {
+            log::error!("Rejecting generic bond order event; dated financial routing required");
+            return false;
+        }
         let apply_position = matches!(application, PositionApplication::Apply);
 
         if let OrderEventAny::Filled(fill) = event

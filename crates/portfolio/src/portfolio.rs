@@ -328,6 +328,37 @@ impl Portfolio {
         }
     }
 
+    /// Exact bond-only valuation on the current portfolio clock, reconciled
+    /// against the isolated native cash wallet. Does not modify generic
+    /// positions, account locks, equity curves or PnL caches.
+    ///
+    /// # Errors
+    /// Rejects inconsistent account ownership, wallet drift, missing/stale
+    /// marks, mixed ledgers, unknown claims or arithmetic errors.
+    pub fn bond_account_snapshot(
+        &self, account_id: AccountId,
+        projection: &nautilus_model::financial::FinancialProjection,
+        book: &nautilus_model::financial::TermsBook,
+        marks: &[crate::bond::BondMark],
+        max_age_ns: u64,
+    ) -> anyhow::Result<crate::bond::BondAccountSnapshot> {
+        let cache = self.cache.borrow();
+        let account = cache.try_account(&account_id)?;
+        anyhow::ensure!(account.is_cash_account() && account.id() == account_id
+            && cache.orders(None, None, None, Some(&account_id), None).is_empty()
+            && cache.positions(None, None, None, Some(&account_id), None).is_empty(),
+            "bond valuation requires an isolated native cash account");
+        let currency: Currency = "RUB".parse()?;
+        let balance = account.balance(Some(currency))
+            .ok_or_else(|| anyhow::anyhow!("missing native RUB wallet"))?;
+        let cash = Decimal::try_from_i128_with_scale(projection.balance(currency)
+            .ok_or_else(|| anyhow::anyhow!("missing projected RUB wallet"))?, 9)?;
+        anyhow::ensure!(balance.total.as_decimal() == cash && balance.free == balance.total,
+            "native cash wallet diverges from bond projection");
+        crate::bond::value_account(projection, book, account_id, currency, marks,
+            self.clock.borrow().timestamp_ns(), max_age_ns)
+    }
+
     /// Creates a shallow clone of the Portfolio that shares the same internal state.
     ///
     /// This is useful when multiple components need to reference the same Portfolio

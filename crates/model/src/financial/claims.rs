@@ -178,6 +178,12 @@ impl FinancialClaim {
     }
 
     #[must_use]
+    pub const fn kind(&self) -> RightKind { self.kind }
+
+    #[must_use]
+    pub const fn instrument(&self) -> InstrumentId { self.instrument }
+
+    #[must_use]
     pub const fn quantity(&self) -> Decimal { self.quantity }
     #[must_use]
     pub const fn currency(&self) -> Currency { self.currency }

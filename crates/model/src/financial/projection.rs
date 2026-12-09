@@ -392,6 +392,43 @@ impl FinancialProjection {
     }
 
     #[must_use]
+    pub const fn scope(&self) -> &FinancialScope { &self.scope }
+
+    #[must_use]
+    pub const fn cash_authority(&self) -> CashAuthority { self.authority }
+
+    #[must_use]
+    pub const fn last_effective(&self) -> Option<UnixNanos> { self.last_effective }
+
+    /// Retained financial positions, including closed cycles.
+    pub fn positions(&self) -> impl Iterator<Item = (&str, &FinancialPosition)> {
+        self.positions.iter().map(|(id, record)| (id.as_str(), &record.state))
+    }
+
+    /// Retained detached claims, including paid rights.
+    pub fn claims(&self) -> impl Iterator<Item = (&str, &FinancialClaim)> {
+        self.claims.iter().map(|(id, claim)| (id.as_str(), claim))
+    }
+
+    /// Confirmed executions not yet settled.
+    pub fn pending_bond_fills(&self) -> impl Iterator<Item = &PendingBondFill> {
+        self.pending_bonds.values()
+    }
+
+    /// Refuses mixed financial books: bond snapshots cannot silently omit
+    /// another currency, derivative premium or non-bond position.
+    #[must_use]
+    pub fn is_single_currency_bond_book(&self, currency: Currency) -> bool {
+        self.balances.len() == 1 && self.balances.contains_key(&currency)
+            && self.premiums.is_empty()
+            && self.positions.values().all(|p| p.state.currency() == currency
+                && p.state.treatment() == PositionTreatment::Bond)
+            && self.claims.values().all(|c| c.currency() == currency && c.kind() == RightKind::Coupon)
+            && self.pending_bonds.values().all(|p| p.reserved_cash.currency == currency)
+            && self.bond_orders.values().all(|p| p.reserved_cash.currency == currency)
+    }
+
+    #[must_use]
     pub const fn revision(&self) -> u64 { self.revision }
 
     #[must_use]
