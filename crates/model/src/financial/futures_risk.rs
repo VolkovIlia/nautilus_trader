@@ -1,0 +1,237 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+//! Conservative, account-scoped futures order reservations.
+//! The caller owns the book and financial projection exclusively; no broker or
+//! native order dispatch is performed by these calculations.
+
+use std::collections::{BTreeMap, HashSet};
+
+use anyhow::{Context, ensure};
+use nautilus_core::UnixNanos;
+use rust_decimal::Decimal;
+
+use crate::{identifiers::InstrumentId, types::Currency};
+use super::{
+    CashAuthority, ExactMoney, FinancialAction, FinancialEvent, FinancialProjection,
+    FinancialReceipt, FinancialScope, MarginKind, PositionTreatment, QuantityUnit,
+    QuoteConvention, Side, TermsBook, VariationFormula,
+};
+
+/// Explicit full-fill limit intent in native contract units.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FuturesOrderIntent {
+    pub id: String,
+    pub position_id: String,
+    pub instrument: InstrumentId,
+    pub terms_id: String,
+    pub source_sha256: String,
+    pub formula: VariationFormula,
+    pub side: Side,
+    pub quantity: Decimal,
+    pub limit: Decimal,
+    pub fee_bound: ExactMoney,
+    pub at: UnixNanos,
+    pub expires_at: UnixNanos,
+}
+
+/// Gross requirements; initial and maintenance are alternatives for the same
+/// positions. Pending orders are conservatively funded independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FuturesCollateral {
+    pub cash: ExactMoney,
+    pub position_initial: ExactMoney,
+    pub position_maintenance: ExactMoney,
+    pub order_reserve: ExactMoney,
+    pub required: ExactMoney,
+}
+
+impl FuturesCollateral {
+    /// Negative available cash indicates a deficit, not credit permission.
+    pub fn available(self) -> anyhow::Result<ExactMoney> {
+        self.cash.checked_sub(self.required)
+    }
+}
+
+/// In-memory reservation owner. Intents and cancellations are not journaled
+/// by FinancialProjection; this book is not a durable recovery mechanism.
+#[derive(Clone, Debug)]
+pub struct FuturesOrderReservations {
+    scope: FinancialScope,
+    currency: Currency,
+    open: BTreeMap<String, FuturesOrderIntent>,
+    seen: HashSet<String>,
+    last_at: Option<UnixNanos>,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 480 && id.trim() == id && !id.chars().any(char::is_control)
+}
+
+fn signed(side: Side, quantity: Decimal) -> Decimal {
+    match side { Side::Buy => quantity, Side::Sell => -quantity }
+}
+
+impl FuturesOrderReservations {
+    /// Creates an empty, isolated RUB backtest reservation book.
+    pub fn new(scope: FinancialScope, currency: Currency) -> anyhow::Result<Self> {
+        ensure!(scope.environment == "backtest" && valid_id(&scope.dataset)
+            && valid_id(&scope.account) && currency.code.as_str() == "RUB",
+            "invalid futures reservation scope");
+        Ok(Self { scope, currency, open: BTreeMap::new(), seen: HashSet::new(), last_at: None })
+    }
+
+    fn check(&self, projection: &FinancialProjection, at: UnixNanos) -> anyhow::Result<()> {
+        ensure!(projection.scope() == &self.scope
+            && projection.cash_authority() == CashAuthority::Calculated
+            && projection.is_isolated_futures_book(self.currency),
+            "futures reservation scope or financial inventory mismatch");
+        ensure!(!at.is_zero() && self.last_at.is_none_or(|last| last <= at)
+            && projection.last_effective().is_none_or(|last| last <= at),
+            "out-of-order futures reservation clock");
+        Ok(())
+    }
+
+    fn order_margin(&self, book: &TermsBook, order: &FuturesOrderIntent, at: UnixNanos)
+        -> anyhow::Result<ExactMoney> {
+        ensure!(order.at <= at && at < order.expires_at, "expired or future futures reservation");
+        let terms = book.resolve(order.instrument, at, at)?;
+        ensure!(terms.id == order.terms_id && terms.source_sha256 == order.source_sha256
+            && terms.money.currency == self.currency
+            && matches!(terms.money.quotation, QuoteConvention::Points { .. }),
+            "missing or changed futures order terms");
+        let money = terms.money;
+        ensure!(order.quantity > Decimal::ZERO
+            && order.quantity.checked_rem(money.lot_size).is_some_and(|r| r.is_zero())
+            && order.fee_bound.currency == self.currency && order.fee_bound.amount_nanos >= 0,
+            "invalid futures quantity or fee ceiling");
+        money.consideration(order.limit, order.quantity, QuantityUnit::Native)?;
+        let initial = money.margin(order.side, MarginKind::Initial, order.quantity, QuantityUnit::Native)?;
+        let maintenance = money.margin(order.side, MarginKind::Maintenance, order.quantity, QuantityUnit::Native)?;
+        ExactMoney { currency: self.currency, amount_nanos: initial.amount_nanos.max(maintenance.amount_nanos) }
+            .checked_add(order.fee_bound)
+    }
+
+    /// Recompute gross collateral at the current clock; stale orders must
+    /// be canceled or explicitly expired before another order can be admitted.
+    pub fn collateral(&self, projection: &FinancialProjection, book: &TermsBook, at: UnixNanos)
+        -> anyhow::Result<FuturesCollateral> {
+        self.check(projection, at)?;
+        let zero = ExactMoney { currency: self.currency, amount_nanos: 0 };
+        let mut initial = zero;
+        let mut maintenance = zero;
+        for (_, p) in projection.positions().filter(|(_, p)| !p.quantity().is_zero()) {
+            let terms = book.resolve(p.instrument(), at, at)?;
+            ensure!(terms.money.currency == self.currency
+                && matches!(terms.money.quotation, QuoteConvention::Points { .. }),
+                "invalid dated futures position terms");
+            let side = if p.quantity() > Decimal::ZERO { Side::Buy } else { Side::Sell };
+            initial = initial.checked_add(terms.money.margin(side, MarginKind::Initial,
+                p.quantity().abs(), QuantityUnit::Native)?)?;
+            maintenance = maintenance.checked_add(terms.money.margin(side, MarginKind::Maintenance,
+                p.quantity().abs(), QuantityUnit::Native)?)?;
+        }
+        let mut order_reserve = zero;
+        for order in self.open.values() {
+            order_reserve = order_reserve.checked_add(self.order_margin(book, order, at)?)?;
+        }
+        let required = ExactMoney { currency: self.currency,
+            amount_nanos: initial.amount_nanos.max(maintenance.amount_nanos) }.checked_add(order_reserve)?;
+        let cash = ExactMoney { currency: self.currency, amount_nanos:
+            projection.balance(self.currency).context("missing futures cash")? };
+        Ok(FuturesCollateral { cash, position_initial: initial, position_maintenance: maintenance,
+            order_reserve, required })
+    }
+
+    /// Reserve full directional collateral and the maximum fee, without
+    /// assuming netting credits or anticipated PnL. Failure is atomic.
+    pub fn reserve(&mut self, projection: &FinancialProjection, book: &TermsBook,
+        order: FuturesOrderIntent, now: UnixNanos) -> anyhow::Result<FuturesCollateral> {
+        self.check(projection, now)?;
+        ensure!(order.at == now && valid_id(&order.id) && valid_id(&order.position_id)
+            && !self.seen.contains(&order.id) && self.open.len() < 4096
+            && !self.open.values().any(|o| o.position_id == order.position_id),
+            "invalid, duplicate or concurrent futures order identity");
+        self.order_margin(book, &order, now)?;
+        if let Some(position) = projection.position(&order.position_id) {
+            ensure!(position.instrument() == order.instrument
+                && position.treatment() == PositionTreatment::Futures(order.formula)
+                && !position.quantity().is_zero(), "invalid futures position cycle");
+            let next = position.quantity().checked_add(signed(order.side, order.quantity))
+                .context("futures quantity overflow")?;
+            ensure!(next.is_zero() || next.is_sign_negative() == position.quantity().is_sign_negative(),
+                "futures position flip requires explicit split");
+        }
+        let mut staged = self.clone();
+        staged.seen.insert(order.id.clone());
+        staged.open.insert(order.id.clone(), order);
+        staged.last_at = Some(now);
+        let collateral = staged.collateral(projection, book, now)?;
+        ensure!(collateral.available()?.amount_nanos >= 0, "insufficient futures order collateral");
+        *self = staged;
+        Ok(collateral)
+    }
+
+    /// Cancel an unexecuted order. Identity remains retired.
+    pub fn cancel(&mut self, id: &str, now: UnixNanos) -> anyhow::Result<()> {
+        ensure!(!now.is_zero() && self.last_at.is_none_or(|last| last <= now),
+            "out-of-order futures cancellation");
+        self.open.remove(id).context("unknown futures reservation")?;
+        self.last_at = Some(now);
+        Ok(())
+    }
+
+    /// Release every expired reservation in stable identity order.
+    pub fn expire(&mut self, now: UnixNanos) -> anyhow::Result<Vec<String>> {
+        ensure!(!now.is_zero() && self.last_at.is_none_or(|last| last <= now),
+            "out-of-order futures expiration");
+        let ids: Vec<_> = self.open.iter().filter(|(_, o)| o.expires_at <= now)
+            .map(|(id, _)| id.clone()).collect();
+        for id in &ids { self.open.remove(id); }
+        self.last_at = Some(now);
+        Ok(ids)
+    }
+
+    /// Admit an independently evidenced full fill. The exact position and
+    /// remaining collateral are staged before either owner is committed.
+    /// No liquidity is consumed here; a matching engine must stage its book.
+    pub fn execute(&mut self, projection: &mut FinancialProjection, book: &TermsBook,
+        id: &str, event: FinancialEvent, now: UnixNanos) -> anyhow::Result<FinancialReceipt> {
+        self.check(projection, now)?;
+        let order = self.open.get(id).context("unknown futures reservation")?;
+        self.order_margin(book, order, now)?;
+        let FinancialAction::Fill { position_id, instrument, terms_id, treatment,
+            delta, price, accrued_per_bond, commission, .. } = &event.action
+            else { anyhow::bail!("expected full futures fill"); };
+        ensure!(event.effective_at == now && event.available_at == now
+            && position_id == &order.position_id && *instrument == order.instrument
+            && terms_id == &order.terms_id && *treatment == PositionTreatment::Futures(order.formula)
+            && *delta == signed(order.side, order.quantity) && accrued_per_bond.is_none()
+            && commission.currency == self.currency && commission.amount_nanos <= order.fee_bound.amount_nanos
+            && match order.side { Side::Buy => *price <= order.limit, Side::Sell => *price >= order.limit },
+            "futures fill differs from reservation");
+        let mut staged_projection = projection.clone();
+        let receipt = staged_projection.apply(book, event)?;
+        ensure!(receipt.revision > projection.revision(), "duplicate futures execution");
+        let mut staged = self.clone();
+        staged.open.remove(id);
+        staged.last_at = Some(now);
+        ensure!(staged.collateral(&staged_projection, book, now)?.available()?.amount_nanos >= 0,
+            "insufficient futures collateral after execution");
+        *projection = staged_projection;
+        *self = staged;
+        Ok(receipt)
+    }
+}
