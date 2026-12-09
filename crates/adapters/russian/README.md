@@ -58,3 +58,7 @@ Closed-candle SubscribeBars/UnsubscribeBars are now routed through the native Da
 ## Order preparation and broker observations
 
 The native orders module validates explicit account, idempotency UUID, current instrument terms, broker permissions, integral lots, price grid and exact protobuf nanounits. Market instructions are initially restricted to shares/funds, limit DAY/IOC/FOK are explicit, and margin consent is disabled. PostOrder/GetOrderState normalization retains actual stage IDs, reported money and cumulative status without manufacturing fills from average prices or estimated fees. This boundary performs no network I/O or execution admission.
+
+## Durable sandbox execution boundary
+
+`SandboxOrderClient` exposes explicit sandbox-only submit, cancel, and GetOrderState recovery. It persists a single-owner account-bound intent before mutating RPCs, never retries a submission automatically, and refuses a malformed journal tail. Cancel acknowledgement is not a cancellation event. Actual broker observations retain cumulative lots and stage identities; no fills are synthesized. Storage is a trusted local file, not a distributed ledger. No production mutation, automatic account/risk admission, standard ExecutionClient integration, commission allocation, or authenticated sandbox run is claimed.

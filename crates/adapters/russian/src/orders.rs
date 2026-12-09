@@ -333,6 +333,29 @@ impl BrokerOrderObservation {
             stages, observed_at })
     }
 
+    pub(crate) fn validate_retained(&self, order: &PreparedOrder) -> anyhow::Result<()> {
+        ensure!(self.request_id == order.request_id && self.lots_requested == order.lots &&
+            !self.venue_order_id.is_empty() && self.venue_order_id.len() <= 128 &&
+            self.observed_at >= order.prepared_at && (0..=self.lots_requested).contains(&self.lots_executed),
+            "invalid retained observation");
+        ensure!(match self.status {
+            BrokerOrderStatus::New | BrokerOrderStatus::Rejected => self.lots_executed == 0,
+            BrokerOrderStatus::Partial => self.lots_executed > 0 && self.lots_executed < self.lots_requested,
+            BrokerOrderStatus::Filled => self.lots_executed == self.lots_requested,
+            BrokerOrderStatus::Cancelled => self.lots_executed < self.lots_requested,
+        }, "invalid retained status");
+        let mut ids = HashSet::new();
+        let mut total = 0_i64;
+        for stage in &self.stages {
+            ensure!(!stage.trade_id.is_empty() && ids.insert(&stage.trade_id) && stage.lots > 0 &&
+                stage.execution_at >= order.prepared_at && stage.execution_at <= self.observed_at,
+                "invalid retained execution stage");
+            total = total.checked_add(stage.lots).context("stage lot overflow")?;
+        }
+        ensure!(total <= self.lots_executed, "invalid retained stage total");
+        Ok(())
+    }
+
     /// True only if the response contains all executed lots as distinct actual stages.
     #[must_use]
     pub fn stages_complete(&self) -> bool {
@@ -359,7 +382,7 @@ impl BrokerOrderObservation {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::market::MarketMapping;
     use crate::provider::InstrumentManifest;
@@ -381,7 +404,7 @@ mod tests {
                 quotation: QuoteConvention::CurrencyPerUnit, margin: MarginRates::default() } };
         (verified, terms)
     }
-    pub(super) fn prepared() -> PreparedOrder {
+    pub(crate) fn prepared() -> PreparedOrder {
         let (v,t) = fixture();
         PreparedOrder::prepare("account", UUID4::new(), ClientOrderId::from("client"), &v,&t,
             OrderSide::Buy, OrderInstruction::LimitDay, Decimal::from(20), Some(Decimal::new(10025,2)),

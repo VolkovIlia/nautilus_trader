@@ -1,0 +1,100 @@
+//! Explicit sandbox-only native order RPC boundary.
+//! No production order submission, automatic retry, synthetic fill, or risk
+//! authorization is provided. A caller must apply its own risk and account policy.
+
+use std::path::Path;
+use anyhow::{Context, ensure};
+use jiff::Timestamp;
+use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos,
+    string::secret::SecretString, time::get_atomic_clock_realtime};
+use serde::Deserialize;
+use crate::{orders::{BrokerOrderObservation, PreparedOrder}, order_journal::OrderJournal,
+    tbank::{Environment, TBankClient}};
+
+/// A local durable owner and sandbox transport. Never falls back to production.
+#[derive(Debug)]
+pub struct SandboxOrderClient {
+    journal: OrderJournal,
+    client: TBankClient,
+}
+
+#[derive(Deserialize)]
+struct CancelResponse { time: Timestamp }
+
+fn now() -> UnixNanos { get_atomic_clock_realtime().get_time_ns() }
+
+impl SandboxOrderClient {
+    /// Explicitly create a new sandbox journal and transport, without network I/O.
+    ///
+    /// # Errors
+    /// Refuses an existing journal or invalid credentials/configuration.
+    pub fn create(path: &Path, account: &str, token: SecretString, timeout_secs: u64)
+        -> anyhow::Result<Self> {
+        let client = TBankClient::new(Environment::Sandbox, token, timeout_secs)?;
+        Ok(Self { journal: OrderJournal::create(path, account)?, client })
+    }
+
+    /// Reopen the same sandbox account journal after restart.
+    ///
+    /// # Errors
+    /// Refuses incomplete or inconsistent journal history.
+    pub fn reopen(path: &Path, account: &str, token: SecretString, timeout_secs: u64)
+        -> anyhow::Result<Self> {
+        let client = TBankClient::new(Environment::Sandbox, token, timeout_secs)?;
+        Ok(Self { journal: OrderJournal::reopen(path, account)?, client })
+    }
+
+    #[must_use]
+    pub const fn journal(&self) -> &OrderJournal { &self.journal }
+
+    /// Durably admit a prepared, externally risk-authorized sandbox order, then
+    /// make one PostSandboxOrder attempt. A timeout or dropped future leaves the
+    /// intent present; use recover, never issue a new submission for that order.
+    ///
+    /// # Errors
+    /// Refuses duplicate/stale intents and ambiguous/invalid broker responses.
+    pub async fn submit(&mut self, order: PreparedOrder, max_age_ns: u64)
+        -> anyhow::Result<BrokerOrderObservation> {
+        let at = now();
+        ensure!(max_age_ns > 0 && order.prepared_at() <= at &&
+            at.as_u64() - order.prepared_at().as_u64() <= max_age_ns, "stale prepared order");
+        let body = order.request_body()?;
+        self.journal.admit_submit(order.clone())?;
+        let raw = self.client.post("SandboxService", "PostSandboxOrder", body).await
+            .context("sandbox submission outcome unknown; recover original request")?;
+        let obs = BrokerOrderObservation::decode(&order, raw, now())
+            .context("sandbox submission observation unresolved; recover original request")?;
+        self.journal.observe(obs.clone())?;
+        Ok(obs)
+    }
+
+    /// Read broker state by the retained idempotency UUID. Does not submit or replace.
+    ///
+    /// # Errors
+    /// Leaves the original intent unresolved if the response is absent or inconsistent.
+    pub async fn recover(&mut self, request_id: UUID4) -> anyhow::Result<BrokerOrderObservation> {
+        let order = self.journal.order(request_id).context("unknown original request")?.clone();
+        let raw = self.client.post("SandboxService", "GetSandboxOrderState", order.query_body()).await?;
+        let obs = BrokerOrderObservation::decode(&order, raw, now())?;
+        self.journal.observe(obs.clone())?;
+        Ok(obs)
+    }
+
+    /// Submit one cancellation for an observed active sandbox order. The
+    /// cancellation acknowledgement is not a terminal order observation.
+    ///
+    /// # Errors
+    /// Refuses unknown/terminal orders or repeated cancel intent; recover the original order.
+    pub async fn cancel(&mut self, request_id: UUID4, target: UUID4) -> anyhow::Result<UnixNanos> {
+        let order = self.journal.order(target).context("unknown cancel target")?.clone();
+        let at = now();
+        self.journal.admit_cancel(request_id, target, at)?;
+        let raw = self.client.post("SandboxService", "CancelSandboxOrder", order.cancel_body()).await
+            .context("sandbox cancel outcome unknown; recover original request")?;
+        let response: CancelResponse = serde_json::from_value(raw)?;
+        let timestamp = try_datetime_to_unix_nanos(response.time)?;
+        ensure!(timestamp >= at && timestamp <= now(), "invalid cancel timestamp");
+        self.journal.acknowledge_cancel(request_id, timestamp)?;
+        Ok(timestamp)
+    }
+}

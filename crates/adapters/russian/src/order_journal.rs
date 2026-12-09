@@ -1,0 +1,312 @@
+//! Single-writer, append-only sandbox execution intent journal.
+//! The broker RPC is never attempted until its immutable intent has been fsynced.
+//! An incomplete tail is an explicit recovery error, not automatically discarded.
+//! The journal is local trusted storage; this is not a distributed transaction.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Write},
+    path::Path,
+};
+
+use anyhow::{Context, ensure};
+use nautilus_core::{UUID4, UnixNanos};
+use nautilus_model::identifiers::ClientOrderId;
+use serde::{Deserialize, Serialize};
+
+use crate::{common::segment, orders::{BrokerOrderObservation, PreparedOrder, BrokerFillStage}};
+
+const VERSION: u32 = 1;
+const MAX_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_LINE: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum Record {
+    Header { version: u32, environment: String, account: String },
+    Submit(PreparedOrder),
+    Observe(BrokerOrderObservation),
+    Cancel { request_id: UUID4, target: UUID4, at: UnixNanos },
+    CancelAck { request_id: UUID4, at: UnixNanos },
+}
+
+#[derive(Debug)]
+struct Entry {
+    order: PreparedOrder,
+    latest: Option<BrokerOrderObservation>,
+    stages: HashMap<String, BrokerFillStage>,
+}
+
+#[derive(Debug)]
+struct CancelEntry {
+    target: UUID4,
+    at: UnixNanos,
+    acknowledged_at: Option<UnixNanos>,
+}
+
+/// Durable intents for one explicit sandbox account, locked for the owner's lifetime.
+/// The file must reside in an existing, trusted, private local directory.
+pub struct OrderJournal {
+    file: File,
+    account: String,
+    bytes: u64,
+    poisoned: bool,
+    entries: HashMap<UUID4, Entry>,
+    clients: HashMap<ClientOrderId, UUID4>,
+    aliases: HashMap<String, UUID4>,
+    cancellations: HashMap<UUID4, CancelEntry>,
+    cancelled_targets: HashSet<UUID4>,
+}
+
+impl std::fmt::Debug for OrderJournal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrderJournal").field("intents", &self.entries.len())
+            .field("poisoned", &self.poisoned).finish_non_exhaustive()
+    }
+}
+
+fn open_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+impl OrderJournal {
+    fn empty(file: File, account: &str) -> Self {
+        Self { file, account: account.to_owned(), bytes: 0, poisoned: false,
+            entries: HashMap::new(), clients: HashMap::new(), aliases: HashMap::new(),
+            cancellations: HashMap::new(), cancelled_targets: HashSet::new() }
+    }
+
+    /// Create a new sandbox journal; never truncate or replace an existing one.
+    ///
+    /// # Errors
+    /// Fails on an existing file, lock conflict or durability failure.
+    pub fn create(path: &Path, account: &str) -> anyhow::Result<Self> {
+        segment(account)?;
+        let file = open_options().create_new(true).open(path)?;
+        file.try_lock().context("journal already owned")?;
+        let mut journal = Self::empty(file, account);
+        journal.append(&Record::Header { version: VERSION, environment: "sandbox".into(), account: account.into() })?;
+        #[cfg(unix)]
+        {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            File::open(parent)?.sync_all().context("journal directory durability failure")?;
+        }
+        Ok(journal)
+    }
+
+    /// Replay an existing journal, checking all identities before enabling access.
+    ///
+    /// # Errors
+    /// Rejects malformed/truncated records, incorrect scope, conflicting history or lock conflicts.
+    pub fn reopen(path: &Path, account: &str) -> anyhow::Result<Self> {
+        segment(account)?;
+        let file = open_options().open(path)?;
+        file.try_lock().context("journal already owned")?;
+        let size = file.metadata()?.len();
+        ensure!(size > 0 && size <= MAX_BYTES, "invalid journal size");
+        let reader = BufReader::new(file.try_clone()?);
+        let mut journal = Self::empty(file, account);
+        let mut first = true;
+        let mut total = 0_u64;
+        for line in reader.split(b'\n') {
+            let line = line?;
+            ensure!(!line.is_empty() && line.len() <= MAX_LINE, "invalid journal line");
+            total = total.checked_add(u64::try_from(line.len())? + 1).context("journal length overflow")?;
+            ensure!(total <= size, "truncated journal tail");
+            let record: Record = serde_json::from_slice(&line)?;
+            // Reject changed encodings and unknown/duplicate fields instead of accepting
+            // a different input representation during recovery.
+            ensure!(serde_json::to_vec(&record)? == line, "noncanonical journal record");
+            if first {
+                ensure!(matches!(&record, Record::Header { version, environment, account: a }
+                    if *version == VERSION && environment == "sandbox" && a == account),
+                    "journal scope/version mismatch");
+                first = false;
+            } else {
+                journal.validate(&record)?;
+                journal.install(record);
+            }
+        }
+        ensure!(!first && total == size, "incomplete journal");
+        journal.bytes = size;
+        Ok(journal)
+    }
+
+    #[must_use]
+    pub fn account(&self) -> &str { &self.account }
+
+    #[must_use]
+    pub fn order(&self, id: UUID4) -> Option<&PreparedOrder> { self.entries.get(&id).map(|e| &e.order) }
+
+    #[must_use]
+    pub fn latest(&self, id: UUID4) -> Option<&BrokerOrderObservation> {
+        self.entries.get(&id).and_then(|e| e.latest.as_ref())
+    }
+
+    /// Original submissions with no valid terminal observation, including unknown outcomes.
+    #[must_use]
+    pub fn pending(&self) -> Vec<UUID4> {
+        let mut result: Vec<_> = self.entries.iter().filter_map(|(id, e)|
+            e.latest.as_ref().is_none_or(|o| !o.status.is_terminal()).then_some(*id)).collect();
+        result.sort_unstable_by_key(|id| id.to_string());
+        result
+    }
+
+    fn validate(&self, record: &Record) -> anyhow::Result<()> {
+        match record {
+            Record::Header { .. } => anyhow::bail!("unexpected second journal header"),
+            Record::Submit(order) => {
+                order.validate()?;
+                ensure!(order.account() == self.account, "order account mismatch");
+                ensure!(!self.entries.contains_key(&order.request_id()) &&
+                    !self.cancellations.contains_key(&order.request_id()),
+                    "request identity already retained; recover instead of resending");
+                ensure!(!self.clients.contains_key(&order.client_order_id()), "client order already has an intent");
+            }
+            Record::Observe(obs) => {
+                let entry = self.entries.get(&obs.request_id).context("unknown order observation")?;
+                obs.validate_retained(&entry.order)?;
+                ensure!(self.aliases.get(&obs.venue_order_id).is_none_or(|id| *id == obs.request_id),
+                    "venue order alias already belongs to another request");
+                if let Some(prior) = &entry.latest { obs.follows(prior)?; }
+                for stage in &obs.stages {
+                    if let Some(prior) = entry.stages.get(&stage.trade_id) {
+                        ensure!(prior == stage, "retained trade stage changed");
+                    }
+                }
+                let mut total = 0_i64;
+                for stage in entry.stages.values() {
+                    total = total.checked_add(stage.lots).context("stage lot overflow")?;
+                }
+                for stage in &obs.stages {
+                    if !entry.stages.contains_key(&stage.trade_id) {
+                        total = total.checked_add(stage.lots).context("stage lot overflow")?;
+                    }
+                }
+                ensure!(total <= obs.lots_executed, "retained stage total exceeds cumulative lots");
+            }
+            Record::Cancel { request_id, target, at } => {
+                let entry = self.entries.get(target).context("unknown cancellation target")?;
+                ensure!(*at >= entry.order.prepared_at(), "cancel predates submission");
+                ensure!(entry.latest.as_ref().is_some_and(|o| !o.status.is_terminal() && *at >= o.observed_at),
+                    "cancel requires observed active order; recover unknown state first");
+                ensure!(!self.entries.contains_key(request_id) && !self.cancellations.contains_key(request_id) &&
+                    !self.cancelled_targets.contains(target), "cancel already retained; reconcile instead of retrying");
+            }
+            Record::CancelAck { request_id, at } => {
+                let cancel = self.cancellations.get(request_id).context("unknown cancel intent")?;
+                ensure!(cancel.acknowledged_at.is_none() && *at >= cancel.at,
+                    "invalid cancel acknowledgement");
+                ensure!(self.entries.contains_key(&cancel.target), "cancel target absent");
+            }
+        }
+        Ok(())
+    }
+
+    fn install(&mut self, record: Record) {
+        match record {
+            Record::Header { .. } => {}
+            Record::Submit(order) => {
+                self.clients.insert(order.client_order_id(), order.request_id());
+                self.entries.insert(order.request_id(), Entry { order, latest: None, stages: HashMap::new() });
+            }
+            Record::Observe(obs) => {
+                self.aliases.insert(obs.venue_order_id.clone(), obs.request_id);
+                let entry = self.entries.get_mut(&obs.request_id).expect("validated observation");
+                for stage in &obs.stages { entry.stages.insert(stage.trade_id.clone(), stage.clone()); }
+                entry.latest = Some(obs);
+            }
+            Record::Cancel { request_id, target, at } => {
+                self.cancelled_targets.insert(target);
+                self.cancellations.insert(request_id, CancelEntry { target, at, acknowledged_at: None });
+            }
+            Record::CancelAck { request_id, at } => {
+                self.cancellations.get_mut(&request_id).expect("validated cancel").acknowledged_at = Some(at);
+            }
+        }
+    }
+
+    fn append(&mut self, record: &Record) -> anyhow::Result<()> {
+        ensure!(!self.poisoned, "journal requires manual recovery");
+        let mut bytes = serde_json::to_vec(record)?;
+        ensure!(bytes.len() <= MAX_LINE, "journal record exceeds size budget");
+        bytes.push(b'\n');
+        let next = self.bytes.checked_add(u64::try_from(bytes.len())?).context("journal size overflow")?;
+        ensure!(next <= MAX_BYTES, "journal storage budget exhausted");
+        if let Err(error) = self.file.write_all(&bytes).and_then(|()| self.file.sync_all()) {
+            self.poisoned = true;
+            return Err(error).context("journal durability failure; no further RPC admission");
+        }
+        self.bytes = next;
+        Ok(())
+    }
+
+    fn commit(&mut self, record: Record) -> anyhow::Result<()> {
+        self.validate(&record)?;
+        self.append(&record)?;
+        self.install(record);
+        Ok(())
+    }
+
+    /// Durably reserve an immutable submission identity before any network I/O.
+    ///
+    /// # Errors
+    /// Refuses duplicate identity/account conflicts or a storage failure.
+    pub fn admit_submit(&mut self, order: PreparedOrder) -> anyhow::Result<()> {
+        self.commit(Record::Submit(order))
+    }
+
+    /// Retain a validated cumulative observation without generating trade events.
+    ///
+    /// # Errors
+    /// Rejects inconsistent observations and storage failures.
+    pub fn observe(&mut self, observation: BrokerOrderObservation) -> anyhow::Result<()> {
+        self.commit(Record::Observe(observation))
+    }
+
+    pub(crate) fn admit_cancel(&mut self, request_id: UUID4, target: UUID4, at: UnixNanos)
+        -> anyhow::Result<()> {
+        self.commit(Record::Cancel { request_id, target, at })
+    }
+
+    pub(crate) fn acknowledge_cancel(&mut self, request_id: UUID4, at: UnixNanos)
+        -> anyhow::Result<()> {
+        self.commit(Record::CancelAck { request_id, at })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orders::tests::prepared;
+
+    #[test]
+    fn submission_identity_is_durable_and_scope_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        let order = prepared();
+        let mut j = OrderJournal::create(&path, order.account()).unwrap();
+        assert!(OrderJournal::reopen(&path, order.account()).is_err());
+        j.admit_submit(order.clone()).unwrap();
+        assert!(j.admit_submit(order.clone()).is_err());
+        assert_eq!(j.pending(), vec![order.request_id()]);
+        drop(j);
+        let mut j = OrderJournal::reopen(&path, order.account()).unwrap();
+        assert_eq!(j.order(order.request_id()), Some(&order));
+        assert!(j.admit_submit(order.clone()).is_err());
+        drop(j);
+        assert!(OrderJournal::reopen(&path, "different").is_err());
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{").unwrap();
+        file.sync_all().unwrap();
+        assert!(OrderJournal::reopen(&path, order.account()).is_err());
+    }
+}
