@@ -406,6 +406,70 @@ impl TermsBook {
     }
 }
 
+
+/// Point-in-time clean quotation with independently sourced accrued interest.
+/// The caller authenticates the source and supplies an explicit settlement clock.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PublishedBondQuote {
+    pub instrument: InstrumentId,
+    pub terms_id: String,
+    pub trade_at: UnixNanos,
+    pub settlement_at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub accrual_source_sha256: String,
+    pub clean_percent: Decimal,
+    pub accrued_per_bond: Decimal,
+}
+
+impl PublishedBondQuote {
+    /// Resolves outstanding nominal at settlement using publications visible at trade time.
+    ///
+    /// # Errors
+    /// Rejects look-ahead, unknown terms, invalid evidence, negative ACI and off-grid values.
+    pub fn consideration(
+        &self, book: &TermsBook, quantity: Decimal, unit: QuantityUnit,
+    ) -> anyhow::Result<BondConsideration> {
+        ensure!(
+            !self.trade_at.is_zero()
+                && self.trade_at <= self.settlement_at
+                && self.available_at <= self.trade_at,
+            "invalid bond quotation chronology"
+        );
+        ensure!(
+            self.accrual_source_sha256.len() == 64
+                && self.accrual_source_sha256.bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "invalid accrued-interest source digest"
+        );
+        ensure!(
+            self.clean_percent > Decimal::ZERO && self.accrued_per_bond >= Decimal::ZERO,
+            "nonpositive clean price or negative accrued interest unsupported"
+        );
+        let terms = book.resolve(self.instrument, self.settlement_at, self.trade_at)?;
+        ensure!(terms.id == self.terms_id, "bond settlement terms mismatch");
+        terms.money.bond_consideration(
+            self.clean_percent, quantity, unit, self.accrued_per_bond,
+        )
+    }
+
+    /// Returns exact currency-per-security dirty price, not a matching-engine tick.
+    ///
+    /// # Errors
+    /// Also rejects a nonpositive or rounded native price.
+    pub fn dirty_unit_price(
+        &self, book: &TermsBook, precision: u8,
+    ) -> anyhow::Result<crate::types::Price> {
+        let dirty = self.consideration(book, Decimal::ONE, QuantityUnit::Native)?.dirty()?;
+        let amount = Decimal::try_from_i128_with_scale(dirty.amount_nanos, 9)?;
+        let price = crate::types::Price::from_decimal_dp(amount, precision)?;
+        ensure!(
+            amount > Decimal::ZERO && price.as_decimal() == amount,
+            "dirty bond price not exactly representable"
+        );
+        Ok(price)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +536,57 @@ mod tests {
         let conflict = DatedTerms { supersedes: None, ..revision };
         let book = TermsBook::new(vec![original, conflict]).unwrap();
         assert!(book.resolve(instrument, UnixNanos::from(30), UnixNanos::from(40)).is_err());
+    }
+
+
+    #[test]
+    fn everdeep_bond_quote_uses_settlement_nominal_without_lookahead() {
+        let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
+        let original = DatedTerms {
+            id: "original".into(), instrument, effective_from: 1_u64.into(),
+            effective_to: Some(20_u64.into()), available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None,
+            money: base(QuoteConvention::CleanPercent {
+                nominal: d("1000"), nominal_currency: rub(), nominal_fx: None,
+            }),
+        };
+        let amortized = DatedTerms {
+            id: "amortized".into(), effective_from: 20_u64.into(), effective_to: None,
+            available_at: 5_u64.into(),
+            money: base(QuoteConvention::CleanPercent {
+                nominal: d("800"), nominal_currency: rub(), nominal_fx: None,
+            }),
+            ..original.clone()
+        };
+        let book = TermsBook::new(vec![original.clone(), amortized.clone()]).unwrap();
+        let quote = PublishedBondQuote {
+            instrument, terms_id: "amortized".into(), trade_at: 19_u64.into(),
+            settlement_at: 20_u64.into(), available_at: 18_u64.into(),
+            accrual_source_sha256: "b".repeat(64), clean_percent: d("99"),
+            accrued_per_bond: d("12.34"),
+        };
+        let value = quote.consideration(&book, d("2"), QuantityUnit::Native).unwrap();
+        assert_eq!(value.clean.amount_nanos, 1_584_000_000_000);
+        assert_eq!(value.accrued.amount_nanos, 24_680_000_000);
+        assert_eq!(value.dirty().unwrap().amount_nanos, 1_608_680_000_000);
+        assert_eq!(quote.dirty_unit_price(&book, 2).unwrap().as_decimal(), d("804.34"));
+        assert!(quote.dirty_unit_price(&book, 1).is_err());
+        assert_eq!(quote.consideration(&book, d("1"), QuantityUnit::Lots)
+            .unwrap().dirty().unwrap().amount_nanos, 8_043_400_000_000);
+        assert!(PublishedBondQuote { terms_id: "original".into(), ..quote.clone() }
+            .dirty_unit_price(&book, 2).is_err());
+        assert!(PublishedBondQuote { available_at: 20_u64.into(), ..quote.clone() }
+            .dirty_unit_price(&book, 2).is_err());
+        assert!(PublishedBondQuote { clean_percent: d("99.001"), ..quote.clone() }
+            .dirty_unit_price(&book, 2).is_err());
+        assert!(PublishedBondQuote { accrual_source_sha256: "unknown".into(), ..quote.clone() }
+            .dirty_unit_price(&book, 2).is_err());
+        assert!(PublishedBondQuote { accrued_per_bond: d("-1"), ..quote.clone() }
+            .dirty_unit_price(&book, 2).is_err());
+        let late = TermsBook::new(vec![original, DatedTerms {
+            available_at: 20_u64.into(), ..amortized
+        }]).unwrap();
+        assert!(quote.dirty_unit_price(&late, 2).is_err());
     }
 
     #[test]
