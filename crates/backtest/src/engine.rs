@@ -406,6 +406,25 @@ impl BacktestEngine {
         Ok(())
     }
 
+    /// Register the fixed native definition and exclusive historical L3 route
+    /// for a dated futures replay module. This does not register a generic
+    /// matching engine or permit standard strategy command dispatch.
+    ///
+    /// # Errors
+    /// Rejects a running engine, incompatible venue/module or contract.
+    pub fn register_futures_market_replay(
+        &mut self,
+        module: Rc<crate::modules::dated_futures_clearing::DatedFuturesClearingModule>,
+        contract: nautilus_model::instruments::FuturesContract,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.run_id.is_none(), "register futures replay before running");
+        let venue = contract.id.venue;
+        let exchange = self.venues.get(&venue).ok_or_else(|| anyhow::anyhow!("missing futures replay venue"))?;
+        exchange.borrow_mut().register_futures_replay(contract, module)?;
+        self.add_market_data_client_if_not_exists(venue);
+        Ok(())
+    }
+
     /// Changes the fill model for the specified venue.
     pub fn change_fill_model(&mut self, venue: Venue, fill_model: FillModelHandle) {
         if let Some(exchange) = self.venues.get_mut(&venue) {
