@@ -51,7 +51,7 @@ jobs:
       - name: Bond metadata and cache checks
         run: |
           cargo test --locked -p nautilus-model --lib everdeep_bond
-          cargo test --locked -p nautilus-common --lib everdeep_bond_definition_roundtrip_in_native_cache
+          cargo test --locked -p nautilus-common --lib everdeep_bond
           cargo test --locked -p nautilus-serialization --lib everdeep_bond_arrow_roundtrip
           cargo check --locked -p nautilus-serialization -p nautilus-infrastructure -p nautilus-persistence
       - name: Russian market adapter tests
