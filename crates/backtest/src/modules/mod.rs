@@ -21,6 +21,7 @@ pub mod cfd_swap;
 pub mod dated_bond_settlement;
 pub mod dated_cash;
 pub mod dated_futures_clearing;
+pub mod futures_order_notifications;
 pub mod dated_dividend;
 pub mod fx_rollover;
 
