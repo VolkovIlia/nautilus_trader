@@ -16,6 +16,7 @@
 //! Simulation module trait for extending backtesting with custom venue behaviors.
 
 pub mod cfd_swap;
+pub mod dated_bond_settlement;
 pub mod dated_cash;
 pub mod dated_dividend;
 pub mod fx_rollover;
