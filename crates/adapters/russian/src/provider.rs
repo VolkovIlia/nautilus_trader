@@ -1,0 +1,269 @@
+//! Explicit UID and sourced dated instrument identity validation for T-Bank.
+//!
+//! Current broker metadata is evidence of current terms, not historical terms.
+//! The caller supplies independently retained and authenticated publications.
+
+use anyhow::{Context, ensure};
+use jiff::Timestamp;
+use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime};
+use nautilus_model::{financial::{DatedTerms, QuoteConvention, TermsBook}, types::{Currency, Price}};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{market::MarketMapping, common::segment, tbank::{Quotation, TBankClient}};
+
+/// Endpoint family is explicit rather than guessed from ticker or FIGI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InstrumentFamily {
+    Share,
+    Fund,
+    Currency,
+    Bond,
+    Future,
+}
+
+impl InstrumentFamily {
+    const fn method(self) -> &'static str {
+        match self {
+            Self::Share => "ShareBy",
+            Self::Fund => "EtfBy",
+            Self::Currency => "CurrencyBy",
+            Self::Bond => "BondBy",
+            Self::Future => "FutureBy",
+        }
+    }
+}
+
+/// Manifest binding from an external, sourced native instrument definition.
+/// Identity, board, lot size and economics must agree with the broker response.
+#[derive(Clone, Debug)]
+pub struct InstrumentManifest {
+    pub mapping: MarketMapping,
+    pub family: InstrumentFamily,
+    pub position_uid: String,
+    pub ticker: String,
+    pub class_code: String,
+    pub exchange: String,
+    pub isin: Option<String>,
+    pub expected_expiry: Option<UnixNanos>,
+    pub expected_activation: Option<UnixNanos>,
+    pub expected_underlying_units: Option<Decimal>,
+}
+
+/// Validated observation. It does not grant execution authorization or establish
+/// historical terms, and is not a replacement for an InstrumentAny definition.
+#[derive(Clone, Debug)]
+pub struct VerifiedInstrument {
+    pub manifest: InstrumentManifest,
+    pub terms_id: String,
+    pub min_price_increment: Decimal,
+    pub observed_at: UnixNanos,
+    pub api_trade_available: bool,
+    pub buy_available: bool,
+    pub sell_available: bool,
+    pub source: Value,
+}
+
+#[derive(Deserialize)]
+struct WireMoney {
+    currency: String,
+    #[serde(flatten)]
+    value: Quotation,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireInstrument {
+    uid: String,
+    position_uid: String,
+    ticker: String,
+    class_code: String,
+    exchange: String,
+    currency: String,
+    lot: u32,
+    isin: Option<String>,
+    min_price_increment: Quotation,
+    nominal: Option<WireMoney>,
+    min_price_increment_amount: Option<Quotation>,
+    basic_asset_size: Option<Quotation>,
+    expiration_date: Option<Timestamp>,
+    first_trade_date: Option<Timestamp>,
+    #[serde(default)]
+    api_trade_available_flag: bool,
+    #[serde(default)]
+    buy_available_flag: bool,
+    #[serde(default)]
+    sell_available_flag: bool,
+}
+
+#[derive(Deserialize)]
+struct WireResponse {
+    instrument: WireInstrument,
+}
+
+impl InstrumentManifest {
+    fn validate(&self) -> anyhow::Result<()> {
+        self.mapping.validate()?;
+        for field in [&self.position_uid, &self.ticker, &self.class_code, &self.exchange] {
+            ensure!(!field.is_empty() && field.len() <= 128 && field.trim() == field
+                && !field.chars().any(char::is_control), "invalid manifest identity");
+        }
+        if let Some(isin) = &self.isin {
+            segment(isin)?;
+        }
+        if self.family == InstrumentFamily::Future {
+            let expiry = self.expected_expiry.context("missing futures expiry")?;
+            let activation = self.expected_activation.context("missing futures activation")?;
+            ensure!(activation < expiry && self.expected_underlying_units
+                .is_some_and(|units| units > Decimal::ZERO), "invalid futures manifest economics");
+        } else {
+            ensure!(self.expected_expiry.is_none() && self.expected_activation.is_none() &&
+                self.expected_underlying_units.is_none(), "unexpected derivative fields");
+        }
+        Ok(())
+    }
+}
+
+fn check_money(value: Option<&WireMoney>, expected: Decimal, currency: Currency)
+    -> anyhow::Result<()> {
+    let row = value.context("missing broker nominal")?;
+    ensure!(row.currency.to_ascii_uppercase() == currency.code.as_str() &&
+        row.value.decimal()? == expected, "broker nominal or currency conflicts with terms");
+    Ok(())
+}
+
+fn verify(value: Value, manifest: &InstrumentManifest, terms: &DatedTerms, observed: UnixNanos)
+    -> anyhow::Result<VerifiedInstrument> {
+    manifest.validate()?;
+    ensure!(terms.instrument == manifest.mapping.instrument && terms.available_at <= observed &&
+        terms.effective_from <= observed && terms.effective_to.is_none_or(|end| observed < end),
+        "broker observation requires current published terms");
+    terms.money.validate()?;
+    let wire: WireResponse = serde_json::from_value(value.clone())?;
+    let row = wire.instrument;
+    ensure!(row.uid == manifest.mapping.uid && row.position_uid == manifest.position_uid &&
+        row.ticker == manifest.ticker && row.class_code == manifest.class_code &&
+        row.exchange == manifest.exchange, "broker identity conflicts with explicit manifest");
+    ensure!(row.currency.to_ascii_uppercase() == terms.money.currency.code.as_str(),
+        "broker settlement currency conflicts with terms");
+    ensure!(row.lot == manifest.mapping.lot_size &&
+        Decimal::from(row.lot) == terms.money.lot_size, "broker lot size conflicts with terms");
+    if let Some(expected) = &manifest.isin {
+        ensure!(row.isin.as_ref() == Some(expected), "broker ISIN conflicts with manifest");
+    }
+    let increment = row.min_price_increment.decimal()?;
+    ensure!(increment == terms.money.price_increment &&
+        Price::from_decimal_dp(increment, manifest.mapping.price_precision)?.as_decimal() == increment,
+        "broker price increment conflicts with terms or native precision");
+
+    match (manifest.family, terms.money.quotation) {
+        (InstrumentFamily::Share | InstrumentFamily::Fund, QuoteConvention::CurrencyPerUnit) => {}
+        (InstrumentFamily::Currency, QuoteConvention::CurrencyPerQuoteNominal { quote_nominal }) => {
+            // The base currency itself is explicit in the broker nominal; the caller must
+            // additionally bind it through the native FX definition before live admission.
+            let nominal = row.nominal.as_ref().context("missing FX nominal")?;
+            let _: Currency = nominal.currency.to_ascii_uppercase().parse()?;
+            ensure!(nominal.value.decimal()? == quote_nominal, "FX quote nominal mismatch");
+        }
+        (InstrumentFamily::Bond, QuoteConvention::CleanPercent { nominal, nominal_currency, .. }) => {
+            check_money(row.nominal.as_ref(), nominal, nominal_currency)?;
+        }
+        (InstrumentFamily::Future, QuoteConvention::Points { tick_value }) => {
+            ensure!(row.min_price_increment_amount.context("missing futures monetary tick")?
+                .decimal()? == tick_value, "futures monetary tick mismatch");
+            ensure!(row.basic_asset_size.context("missing futures underlying size")?.decimal()? ==
+                manifest.expected_underlying_units.context("missing expected underlying size")?,
+                "futures underlying size mismatch");
+            ensure!(try_datetime_to_unix_nanos(row.expiration_date.context("missing futures expiry")?)? ==
+                manifest.expected_expiry.context("missing expected expiry")? &&
+                try_datetime_to_unix_nanos(row.first_trade_date.context("missing futures activation")?)? ==
+                manifest.expected_activation.context("missing expected activation")?,
+                "futures lifecycle dates mismatch");
+        }
+        _ => anyhow::bail!("instrument family and quote convention mismatch"),
+    }
+    Ok(VerifiedInstrument { manifest: manifest.clone(), terms_id: terms.id.clone(),
+        min_price_increment: increment, observed_at: observed, api_trade_available: row.api_trade_available_flag,
+        buy_available: row.buy_available_flag, sell_available: row.sell_available_flag, source: value })
+}
+
+impl TBankClient {
+    /// Verifies one explicitly selected current instrument using the relevant
+    /// typed broker endpoint and published native terms.
+    ///
+    /// # Errors
+    /// Refuses identity drift, unpublished or out-of-date terms, missing monetary
+    /// tick size, invalid lifecycle dates, or a conflicting response.
+    pub async fn verify_instrument(&self, manifest: &InstrumentManifest, book: &TermsBook)
+        -> anyhow::Result<VerifiedInstrument> {
+        manifest.validate()?;
+        let source = self.post("InstrumentsService", manifest.family.method(),
+            json!({"idType":"INSTRUMENT_ID_TYPE_UID", "id":manifest.mapping.uid})).await?;
+        let observed = get_atomic_clock_realtime().get_time_ns();
+        let terms = book.resolve(manifest.mapping.instrument, observed, observed)?;
+        verify(source, manifest, terms, observed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_model::financial::{MarginRates, MoneyTerms};
+
+    fn manifest() -> InstrumentManifest {
+        InstrumentManifest { mapping: MarketMapping { instrument: "SBER.MOEX".parse().unwrap(),
+            uid: "uid".into(), price_precision: 2, size_precision: 0, lot_size: 10 },
+            family: InstrumentFamily::Share, position_uid: "position".into(), ticker: "SBER".into(),
+            class_code: "TQBR".into(), exchange: "MOEX".into(), isin: Some("RU0009029540".into()),
+            expected_expiry: None, expected_activation: None, expected_underlying_units: None }
+    }
+    fn terms() -> DatedTerms {
+        DatedTerms { id:"terms".into(), instrument: manifest().mapping.instrument,
+            effective_from: 1_u64.into(), effective_to: None, available_at: 2_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None, money: MoneyTerms {
+                currency: "RUB".parse().unwrap(), lot_size: Decimal::from(10),
+                quantity_increment: Decimal::ONE, price_increment: Decimal::new(1,2),
+                quotation: QuoteConvention::CurrencyPerUnit, margin: MarginRates::default() } }
+    }
+    fn share() -> Value {
+        json!({"instrument":{"uid":"uid","positionUid":"position","ticker":"SBER","classCode":"TQBR",
+            "exchange":"MOEX","currency":"rub","lot":10,"isin":"RU0009029540",
+            "minPriceIncrement":{"nano":10000000},"apiTradeAvailableFlag":true}})
+    }
+
+    #[test]
+    fn explicit_manifest_rejects_identity_lot_and_unpublished_terms() {
+        let observed = 10_u64.into();
+        let v = verify(share(), &manifest(), &terms(), observed).unwrap();
+        assert_eq!(v.terms_id, "terms");
+        assert!(v.api_trade_available);
+        assert!(!v.buy_available);
+        let mut wrong = share();
+        wrong["instrument"]["lot"] = json!(1);
+        assert!(verify(wrong, &manifest(), &terms(), observed).is_err());
+        let mut wrong = share();
+        wrong["instrument"]["classCode"] = json!("OTHER");
+        assert!(verify(wrong, &manifest(), &terms(), observed).is_err());
+        assert!(verify(share(), &manifest(), &terms(), 1_u64.into()).is_err());
+    }
+
+    #[test]
+    fn futures_tick_is_not_underlying_contract_size() {
+        let mut entry = manifest();
+        entry.family = InstrumentFamily::Future;
+        entry.expected_expiry = Some(20_u64.into());
+        entry.expected_activation = Some(1_u64.into());
+        entry.expected_underlying_units = Some(Decimal::from(1000));
+        let mut terms = terms();
+        terms.money.quotation = QuoteConvention::Points { tick_value: Decimal::ONE };
+        let mut source = share();
+        source["instrument"]["minPriceIncrementAmount"] = json!({"units":"1"});
+        source["instrument"]["basicAssetSize"] = json!({"units":"1000"});
+        source["instrument"]["expirationDate"] = json!("1970-01-01T00:00:00.000000020Z");
+        source["instrument"]["firstTradeDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        assert!(verify(source.clone(), &entry, &terms, 10_u64.into()).is_ok());
+        source["instrument"]["minPriceIncrementAmount"] = json!({"units":"1000"});
+        assert!(verify(source, &entry, &terms, 10_u64.into()).is_err());
+    }
+}

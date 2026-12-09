@@ -7,6 +7,7 @@
 pub mod data;
 pub mod market;
 pub mod moex;
+pub mod provider;
 pub mod tbank;
 
 mod common;

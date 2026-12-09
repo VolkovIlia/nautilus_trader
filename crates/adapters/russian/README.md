@@ -36,3 +36,7 @@ The V2 wheel exposes `nautilus_trader.adapters.russian` with `RussianBarMapping`
 ## T-Bank current market data
 
 The native `market` module adds UID-checked REST L2 snapshots, optional two-sided QuoteTick, last exchange price, recent anonymous trades and trading status. A native DataClient book snapshot request returns a Nautilus OrderBook. No streaming completeness, continuous quote subscription or stable trade identity is claimed. Lot size and precision must come from authenticated current terms; the adapter rejects ambiguous mappings. The fork is independent of Everdeep and OsEngine at runtime.
+
+## Explicit instrument authority
+
+The `provider` module implements the UID/board/currency/lot/tick cross-check pattern of the original Russian adapter work using native `TermsBook`. Current broker metadata is never substituted for historical publications. Shares, funds, currency, bonds and futures are supported at the metadata validation boundary; options, complete native instrument construction and live admission remain separate work. No Everdeep runtime or Python broker SDK is required.
