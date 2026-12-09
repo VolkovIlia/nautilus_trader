@@ -246,3 +246,23 @@ BacktestEngine::register_bond_strategy_route installs a scoped RiskEngine submit
 For a Rust-configured dated futures simulation, call `BacktestEngine::futures_run_reports()` for typed reports or `BacktestEngine::futures_run_reports_json()` for the versioned JSON envelope `nautilus-futures-run-report/v1`. The latter is also exposed on the PyO3 backtest engine as `futures_run_reports_json()`. Parse it with `json.loads`; parse monetary nanos with `int` and quantities with `decimal.Decimal`, not binary floating point. Timestamps, financial revisions and exact monetary values are encoded as strings. Each account reports margin-call history, signed residual exposures, liquidation outcome, cash debt, optional independently marked valuation and absolute sampled drawdown. A terminal negative-cash outcome retains its unacknowledged revision separately from the native wallet; inspect the report after the run error and before reset. A missing valuation is null with a diagnostic, not a zero or cash-only estimate. Drawdown covers observed samples only; neither nominal exposure nor cash debt alone is a market-valued liability estimate.
 
 The JSON endpoint does not change the generic BacktestResult schema. It does not configure dated futures simulation modules from Python; native module registration and market/fee evidence remain Rust-side. CI checks the backtest Python feature and tests the wire format on the native engine, including a failed run. No live execution is enabled.
+
+### Historical futures replay configuration from Python (PR #2)
+
+A fresh native PyO3 BacktestEngine can now configure an isolated venue from a JSON document without writing a Rust module:
+
+```python
+import json
+from pathlib import Path
+
+config = json.loads(Path("historical-futures.json").read_text())
+engine.add_historical_futures_replay_json(json.dumps(config, allow_nan=False))
+try:
+    engine.run(start=start_ns, end=end_ns)
+finally:
+    report = json.loads(engine.futures_run_reports_json())
+```
+
+The versioned configuration requires `schema: "nautilus-historical-futures-replay/v1"`, `venue`, `dataset`, `opening_cash_nanos` (an integer string), `terms` (native DatedTerms records), `fills` (ScheduledFuturesFill records with explicit signed quantity, price, fee and source digest) and `sessions` (FuturesClearingSession records). Optional `order_actions`, `fill_orders`, `liquidation_fills` and `cancel_on_margin_call` configure the existing reservation/forced reduction path. Optional `equity_sampling` contains `marks` and `max_age_ns`. Use integer nanoseconds for clocks and Python integers for native ExactMoney.amount_nanos; use decimal strings rather than floats for prices and quantities. The order action variants use the native externally tagged serde format, e.g. `{"Cancel":{"id":"order-1","at":123}}` or `{"Reserve":{...FuturesOrderIntent fields...}}`.
+
+The engine derives the native account ID from the venue (e.g. MOEX-001), constructs a dedicated RUB margin account, and installs the checked historical module. It rejects unsupported schemas, duplicate venues and invalid terms or reservation links. The zero native fee model is only an unused generic execution placeholder; historical commissions are supplied on each confirmed fill. The caller authenticates the underlying evidence; a source hash alone is not authentication. This API configures confirmed-execution replay, not an arbitrary strategy-driven L3 backtest: market matching evidence callbacks and runtime strategy routes remain Rust-side. Inspect a terminal default report before reset. CI verification of the new entry point is pending.
