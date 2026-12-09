@@ -4380,6 +4380,7 @@ mod tests {
                 Ok(BondSubmissionEvidence { quote: self.quote.clone(), fee_bound: self.fee,
                     source_sha256: "c".repeat(64) })
             }
+            fn automatic_execution_enabled(&self) -> bool { true }
             fn execution(&self, candidate: &BondExecutionCandidate<'_>) -> anyhow::Result<Option<NativeBondExecution>> {
                 if candidate.client_order_id != ClientOrderId::from("O-FILL") || candidate.now != self.quote.trade_at {
                     return Ok(None);
