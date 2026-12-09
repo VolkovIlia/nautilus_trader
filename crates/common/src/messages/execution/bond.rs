@@ -1,0 +1,249 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+//! Checked translation of native commands to the existing bond collateral ledger.
+//! This is a preparation boundary, not an execution client or order matcher.
+
+use anyhow::{Context, ensure};
+use nautilus_core::{UUID4, UnixNanos};
+use nautilus_model::{
+    enums::{OrderSide, OrderType, TimeInForce},
+    financial::{ExactMoney, FinancialAction, FinancialEvent, FinancialScope, PublishedBondQuote, TermsBook},
+    identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId},
+    instruments::Bond,
+};
+
+use super::{CancelOrder, SubmitOrder};
+
+/// Trusted command lane identity. The caller binds this to the account's
+/// financial projection and validates ownership before constructing the lane.
+#[derive(Clone, Debug)]
+pub struct BondCommandLane {
+    pub scope: FinancialScope,
+    pub trader_id: TraderId,
+    pub strategy_id: StrategyId,
+    pub client_id: Option<ClientId>,
+}
+
+/// Explicit event clock, evidence and optimistic revision for a single command.
+#[derive(Clone, Debug)]
+pub struct BondCommandClock {
+    pub at: UnixNanos,
+    pub sequence: u64,
+    pub expected_revision: u64,
+    pub source_sha256: String,
+}
+
+impl BondCommandLane {
+    fn check_owner(&self, trader: TraderId, strategy: StrategyId, client: Option<ClientId>)
+        -> anyhow::Result<()> {
+        ensure!(self.scope.environment == "backtest" && trader == self.trader_id
+            && strategy == self.strategy_id && client == self.client_id,
+            "bond command owner or environment mismatch");
+        Ok(())
+    }
+
+    fn order_key(&self, instrument: InstrumentId, id: ClientOrderId) -> anyhow::Result<String> {
+        // A tuple encoding avoids delimiter collisions between native identifiers.
+        let value = serde_json::to_string(&(self.trader_id, self.strategy_id,
+            self.client_id, instrument, id))?;
+        ensure!(value.len() <= 512, "bond order identity too long");
+        Ok(value)
+    }
+
+    fn position_key(&self, instrument: InstrumentId, id: PositionId) -> anyhow::Result<String> {
+        let value = serde_json::to_string(&(self.trader_id, self.strategy_id,
+            self.client_id, instrument, id))?;
+        ensure!(value.len() <= 512, "bond position identity too long");
+        Ok(value)
+    }
+
+    fn event(&self, command: UUID4, clock: &BondCommandClock, action: FinancialAction)
+        -> anyhow::Result<FinancialEvent> {
+        ensure!(!clock.at.is_zero() && clock.sequence > 0
+            && clock.source_sha256.len() == 64
+            && clock.source_sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "invalid bond command clock or evidence digest");
+        Ok(FinancialEvent {
+            scope: self.scope.clone(), event_id: format!("bond-command:{command}"),
+            source_sha256: clock.source_sha256.clone(), effective_at: clock.at,
+            available_at: clock.at, sequence: clock.sequence,
+            expected_revision: clock.expected_revision, action,
+        })
+    }
+
+    /// Translate an explicit-position, full-fill GTD limit order. Unsupported
+    /// instructions are rejected; no default calendar, ACI or fee is invented.
+    /// The order owner must cancel at expiration before advancing the ledger.
+    ///
+    /// # Errors
+    /// Rejects mismatched native identity, unsupported order instructions,
+    /// incorrect quotation, fee, quantity, publication or expiration.
+    pub fn submit_event(
+        &self, command: &SubmitOrder, bond: &Bond, book: &TermsBook,
+        limit: PublishedBondQuote, fee_bound: ExactMoney, clock: &BondCommandClock,
+    ) -> anyhow::Result<FinancialEvent> {
+        self.check_owner(command.trader_id, command.strategy_id, command.client_id)?;
+        let init = &command.order_init;
+        ensure!(command.instrument_id == bond.id() && command.instrument_id == init.instrument_id
+            && command.client_order_id == init.client_order_id && command.trader_id == init.trader_id
+            && command.strategy_id == init.strategy_id && limit.instrument == bond.id(),
+            "bond submit identity mismatch");
+        ensure!(init.ts_event <= init.ts_init && init.ts_init <= command.ts_init
+            && command.ts_init <= clock.at && limit.trade_at == clock.at,
+            "invalid bond submit chronology");
+        ensure!(command.params.is_none() && command.exec_algorithm_id.is_none()
+            && !init.reconciliation && !init.post_only && !init.reduce_only && !init.quote_quantity
+            && init.activation_price.is_none() && init.trigger_price.is_none()
+            && init.trigger_type.is_none() && init.limit_offset.is_none()
+            && init.trailing_offset.is_none() && init.trailing_offset_type.is_none()
+            && init.display_qty.is_none() && init.emulation_trigger.is_none()
+            && init.trigger_instrument_id.is_none() && init.contingency_type.is_none()
+            && init.order_list_id.is_none() && init.linked_order_ids.as_ref().is_none_or(Vec::is_empty)
+            && init.parent_order_id.is_none() && init.exec_algorithm_id.is_none()
+            && init.exec_algorithm_params.is_none() && init.exec_spawn_id.is_none(),
+            "unsupported native bond instructions");
+        ensure!(init.order_type == OrderType::Limit && init.time_in_force == TimeInForce::Gtd,
+            "only explicit GTD limit orders are supported");
+        let expiration = init.expire_time.context("missing explicit bond order expiration")?;
+        ensure!(clock.at < expiration && expiration <= limit.settlement_at,
+            "bond order expires outside its settlement window");
+        let price = init.price.context("missing bond clean limit price")?;
+        ensure!(price.as_decimal() == limit.clean_percent,
+            "native limit differs from published clean quote");
+        let position = command.position_id.context("explicit bond position cycle required")?;
+        let quantity = init.quantity.as_decimal();
+        bond.order_economics(book, &limit, init.order_side, quantity, fee_bound)?;
+        let delta = match init.order_side { OrderSide::Buy => quantity, OrderSide::Sell => -quantity };
+        self.event(command.command_id, clock, FinancialAction::ReserveBondOrder {
+            order_id: self.order_key(command.instrument_id, command.client_order_id)?,
+            position_id: self.position_key(command.instrument_id, position)?,
+            bond: bond.clone(), limit, delta, fee_bound, expires_at: Some(expiration),
+        })
+    }
+
+    /// Translate cancellation of an unfilled, locally reserved bond order.
+    /// The projection checks that the reservation exists and has not executed.
+    ///
+    /// # Errors
+    /// Rejects wrong owner, future command clocks and unsupported broker IDs/params.
+    pub fn cancel_event(&self, command: &CancelOrder, clock: &BondCommandClock)
+        -> anyhow::Result<FinancialEvent> {
+        self.check_owner(command.trader_id, command.strategy_id, command.client_id)?;
+        ensure!(command.ts_init <= clock.at && command.params.is_none()
+            && command.venue_order_id.is_none(), "unsupported bond cancellation identity or clock");
+        self.event(command.command_id, clock, FinancialAction::CancelBondOrder {
+            order_id: self.order_key(command.instrument_id, command.client_order_id)?,
+        })
+    }
+
+    /// Returns the financial position identity for an explicit native cycle.
+    ///
+    /// # Errors
+    /// Rejects an oversized encoded identity.
+    pub fn financial_position_id(&self, instrument: InstrumentId, id: PositionId)
+        -> anyhow::Result<String> {
+        self.position_key(instrument, id)
+    }
+
+    /// Returns the financial order identity for confirmed execution reconciliation.
+    ///
+    /// # Errors
+    /// Rejects an oversized encoded identity.
+    pub fn financial_order_id(&self, instrument: InstrumentId, id: ClientOrderId)
+        -> anyhow::Result<String> {
+        self.order_key(instrument, id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_model::{
+        events::OrderInitialized,
+        financial::{CashAuthority, DatedTerms, FinancialProjection, MarginRates, MoneyTerms, QuoteConvention},
+        identifiers::Symbol,
+        types::{Price, Quantity},
+    };
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn everdeep_bond_native_commands_reserve_and_cancel() {
+        let currency = "RUB".parse().unwrap();
+        let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "bond".into(), instrument, effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(), source_sha256: "a".repeat(64),
+            supersedes: None,
+            money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                },
+            },
+        }]).unwrap();
+        let bond = Bond::new(instrument, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
+            2_u64.into(), 2_u64.into(), 2, &book).unwrap();
+        let trader_id = TraderId::from("TRADER-001");
+        let strategy_id = StrategyId::from("STRATEGY-001");
+        let order_id = ClientOrderId::from("O-001");
+        let lane = BondCommandLane {
+            scope: FinancialScope { dataset: "fixture".into(), environment: "backtest".into(), account: "MOEX-001".into() },
+            trader_id, strategy_id, client_id: None,
+        };
+        let mut init = OrderInitialized::default();
+        init.trader_id = trader_id;
+        init.strategy_id = strategy_id;
+        init.instrument_id = instrument;
+        init.client_order_id = order_id;
+        init.order_side = OrderSide::Buy;
+        init.order_type = OrderType::Limit;
+        init.quantity = Quantity::from(2);
+        init.time_in_force = TimeInForce::Gtd;
+        init.price = Some(Price::from("99"));
+        init.expire_time = Some(4_u64.into());
+        init.ts_event = 2_u64.into();
+        init.ts_init = 2_u64.into();
+        let submit = SubmitOrder::new(trader_id, None, strategy_id, instrument, order_id,
+            init, None, Some(PositionId::from("P-001")), None,
+            UUID4::from("00000000-0000-4000-8000-000000000001"), 2_u64.into(), None);
+        let limit = PublishedBondQuote {
+            instrument, terms_id: "bond".into(), trade_at: 2_u64.into(),
+            settlement_at: 5_u64.into(), available_at: 2_u64.into(),
+            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let fee = ExactMoney { currency, amount_nanos: 1_000_000_000 };
+        let clock = BondCommandClock { at: 2_u64.into(), sequence: 1,
+            expected_revision: 0, source_sha256: "c".repeat(64) };
+        let mut projection = FinancialProjection::new(lane.scope.clone(), CashAuthority::Calculated,
+            vec![ExactMoney { currency, amount_nanos: 2_000_000_000_000 }]).unwrap();
+        let mut wrong = submit.clone();
+        wrong.order_init.quote_quantity = true;
+        assert!(lane.submit_event(&wrong, &bond, &book, limit.clone(), fee, &clock).is_err());
+        let event = lane.submit_event(&submit, &bond, &book, limit, fee, &clock).unwrap();
+        projection.apply(&book, event).unwrap();
+        assert_eq!(projection.reserved_bond_order_cash(currency).unwrap(), 1_609_680_000_000);
+        let cancel = CancelOrder::new(trader_id, None, strategy_id, instrument, order_id, None,
+            UUID4::from("00000000-0000-4000-8000-000000000002"), 4_u64.into(), None, None);
+        let clock = BondCommandClock { at: 4_u64.into(), sequence: 2, expected_revision: 1,
+            ..clock };
+        let mut wrong = cancel.clone();
+        wrong.strategy_id = StrategyId::from("OTHER-001");
+        assert!(lane.cancel_event(&wrong, &clock).is_err());
+        projection.apply(&book, lane.cancel_event(&cancel, &clock).unwrap()).unwrap();
+        assert_eq!(projection.reserved_bond_order_cash(currency).unwrap(), 0);
+        assert_eq!(projection.balance(currency), Some(2_000_000_000_000));
+    }
+}
