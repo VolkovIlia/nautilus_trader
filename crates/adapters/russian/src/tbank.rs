@@ -159,7 +159,7 @@ impl TBankClient {
         // Do not propagate provider bodies or potentially sensitive transport errors.
         let response = self.http.post(url, None, Some(headers), Some(serde_json::to_vec(&body)?), None, None)
             .await.map_err(|_| anyhow::anyhow!("T-Bank transport failure"))?;
-        ensure!(response.status.is_success(), "T-Bank HTTP {}", response.status);
+        ensure!(response.status.is_success(), "T-Bank HTTP {}", response.status.as_u16());
         serde_json::from_slice(&response.body).map_err(|_| anyhow::anyhow!("invalid T-Bank response JSON"))
     }
 }

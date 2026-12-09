@@ -136,7 +136,7 @@ impl MoexIssClient {
                 .append_pair("interval",&minutes.to_string())
                 .append_pair("start",&offset.to_string());
             let response = self.http.get(url.to_string(), None, None, None, None).await?;
-            ensure!(response.status.is_success(), "ISS HTTP {}", response.status);
+            ensure!(response.status.is_success(), "ISS HTTP {}", response.status.as_u16());
             let (count, mut bars) = decode(&response.body, mapping, from, to,
                 get_atomic_clock_realtime().get_time_ns())?;
             if count == 0 {
