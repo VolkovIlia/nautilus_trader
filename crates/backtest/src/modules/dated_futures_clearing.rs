@@ -17,7 +17,7 @@
 //! margin wallet. The financial projection owns all position basis and VM;
 //! no generic execution event or native Position is generated.
 
-use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, HashSet}, fmt::Debug, rc::Rc};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet, HashSet}, fmt::Debug, rc::Rc};
 
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
@@ -131,6 +131,7 @@ pub struct DatedFuturesClearingModule {
     deadlines: Vec<UnixNanos>,
     matching: Option<MarketMatching>,
     runtime_contract: RefCell<Option<FuturesContract>>,
+    runtime_open: Cell<bool>,
     initial: ReplayState,
     state: RefCell<State>,
 }
@@ -181,7 +182,7 @@ impl DatedFuturesClearingModule {
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
             reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None };
-        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, runtime_contract: RefCell::new(None),
+        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, runtime_contract: RefCell::new(None), runtime_open: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
     }
@@ -271,6 +272,7 @@ impl DatedFuturesClearingModule {
     }
 
     fn check_runtime_clock(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<()> {
+        ensure!(self.runtime_open.get(), "runtime futures lane is not open");
         ensure!(self.next_boundary(state).is_none_or(|due| at < due),
             "process due futures clearing or expiry before runtime command");
         ensure!(state.last_market_match.is_none_or(|last| last < at),
@@ -484,6 +486,11 @@ impl DatedFuturesClearingModule {
 impl SimulationModule for DatedFuturesClearingModule {
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> { self.deadlines.clone() }
 
+    fn open_portfolio(&self, _: &nautilus_portfolio::Portfolio, _: UnixNanos) -> anyhow::Result<()> {
+        self.runtime_open.set(self.runtime_contract.borrow().is_some());
+        Ok(())
+    }
+
     fn next_dynamic_deadline(&self) -> Option<UnixNanos> {
         if self.runtime_contract.borrow().is_some() {
             self.state.borrow().committed.reservations.next_expiry()
@@ -538,12 +545,14 @@ impl SimulationModule for DatedFuturesClearingModule {
     }
 
     fn log_diagnostics(&self) -> anyhow::Result<()> {
+        self.runtime_open.set(false);
         let state = self.state.borrow();
         ensure!(!state.failed && state.pending.is_none(), "unresolved futures acknowledgement");
         Ok(())
     }
 
     fn reset(&self) -> anyhow::Result<()> {
+        self.runtime_open.set(false);
         *self.state.borrow_mut() = State { committed: self.initial.clone(), pending: None, failed: false };
         Ok(())
     }
