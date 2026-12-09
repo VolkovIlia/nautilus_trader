@@ -194,7 +194,6 @@ impl Bond {
         let (cash_required, title_required) = match side {
             OrderSide::Buy => (consideration.dirty()?.checked_add(fee_bound)?, Decimal::ZERO),
             OrderSide::Sell => (fee_bound, quantity),
-            _ => anyhow::bail!("invalid bond order side"),
         };
         Ok(BondOrderEconomics { consideration, cash_required, title_required })
     }
