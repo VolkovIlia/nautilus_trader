@@ -5,10 +5,17 @@ on:
   push:
     branches:
       - feat/native-moex-tbank
+      - feat/native-bond-instrument-any
   pull_request:
     branches:
       - develop
+      - feat/native-moex-tbank
     paths:
+      - crates/model/src/instruments/**
+      - crates/model/src/python/**
+      - crates/common/src/cache/**
+      - crates/serialization/**
+      - crates/infrastructure/**
       - crates/model/src/financial/**
       - crates/model/src/python/financial.rs
       - crates/adapters/russian/**
@@ -41,6 +48,11 @@ jobs:
         run: rustup show
       - name: Native monetary and dated terms tests
         run: cargo test --locked -p nautilus-model --lib financial
+      - name: Bond metadata and cache checks
+        run: |
+          cargo test --locked -p nautilus-model --lib everdeep_bond
+          cargo test --locked -p nautilus-common --lib everdeep_bond_definition_roundtrip_in_native_cache
+          cargo check --locked -p nautilus-serialization -p nautilus-infrastructure -p nautilus-persistence
       - name: Russian market adapter tests
         run: cargo test --locked -p nautilus-russian
       - name: Standard precision adapter tests
