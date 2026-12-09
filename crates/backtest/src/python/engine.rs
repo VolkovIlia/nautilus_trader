@@ -305,6 +305,19 @@ impl PyBacktestEngine {
         self.0.add_historical_futures_replay_json(config_json).map_err(to_pyvalue_err)
     }
 
+    /// Adds one isolated L3 futures venue and routes the configured strategy's
+    /// ordinary explicit-position GTD limit orders through native dated risk.
+    /// The contract must be a native FuturesContract, not a generic spot instrument.
+    #[pyo3(name = "add_futures_strategy_replay_json")]
+    fn py_add_futures_strategy_replay_json(&mut self, py: Python, config_json: &str,
+        contract: Py<PyAny>) -> PyResult<()> {
+        let instrument = pyobject_to_instrument_any(py, contract)?;
+        let nautilus_model::instruments::InstrumentAny::FuturesContract(contract) = instrument else {
+            return Err(to_pyvalue_err("expected a native FuturesContract"));
+        };
+        self.0.add_futures_strategy_replay_json(config_json, contract).map_err(to_pyvalue_err)
+    }
+
     /// Changes the fill model for a venue.
     #[pyo3(name = "change_fill_model")]
     #[expect(clippy::needless_pass_by_value)]
