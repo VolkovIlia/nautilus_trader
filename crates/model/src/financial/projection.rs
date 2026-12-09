@@ -201,7 +201,7 @@ struct PositionRecord {
 
 /// A single-owner, in-memory projection. Stage all changes before committing them.
 /// Unknown opening balances are not silently treated as zero.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FinancialProjection {
     scope: FinancialScope,
     authority: CashAuthority,
@@ -244,6 +244,23 @@ fn stage_cash(balances: &HashMap<Currency, i128>, changes: &[ExactMoney])
 }
 
 impl FinancialProjection {
+    /// Apply a bounded, ordered batch atomically, including existing idempotent receipts.
+    /// This first implementation clones the projection for isolation; callers should
+    /// not use it as an unbounded hot-path transaction.
+    ///
+    /// # Errors
+    /// Any invalid member rejects the entire batch, including cash and trade identities.
+    pub fn apply_batch(&mut self, book:&TermsBook, events:Vec<FinancialEvent>)
+        -> anyhow::Result<Vec<FinancialReceipt>> {
+        ensure!(!events.is_empty() && events.len() <= 4096,"invalid financial batch size");
+        let mut seen=HashSet::new();
+        ensure!(events.iter().all(|e|seen.insert(e.event_id.as_str())),"duplicate event in batch");
+        let mut staged=self.clone();
+        let receipts=events.into_iter().map(|event|staged.apply(book,event)).collect::<anyhow::Result<Vec<_>>>()?;
+        *self=staged;
+        Ok(receipts)
+    }
+
     /// Constructs a new scope with explicit opening cash in each known currency.
     ///
     /// # Errors
@@ -639,6 +656,28 @@ mod tests {
                 terms_id: "t".into(), treatment: PositionTreatment::Spot, trade_id: "trade".into(),
                 delta: Decimal::ONE, price: Decimal::from(100), accrued_per_bond: None,
                 commission: money(fee_currency, 7) } }
+    }
+
+    #[test]
+    fn batch_rolls_back_all_members_and_replays_without_double_cash(){
+        let book=book();
+        let mut projection=FinancialProjection::new(scope(),CashAuthority::Calculated,
+            vec![money(rub(),1_000_000_000_000)]).unwrap();
+        let first=event(rub());
+        let second=FinancialEvent{event_id:"second".into(),sequence:2,expected_revision:1,
+            action:FinancialAction::ExternalCash{money:money(usd(),1),reason:CashReason::Transfer},
+            ..first.clone()};
+        assert!(projection.apply_batch(&book,vec![first.clone(),second.clone()]).is_err());
+        assert_eq!(projection.revision(),0);
+        assert!(projection.position("p1").is_none());
+        assert_eq!(projection.balance(rub()),Some(1_000_000_000_000));
+        let second=FinancialEvent{action:FinancialAction::ExternalCash{
+            money:money(rub(),1),reason:CashReason::Transfer},..second};
+        let batch=vec![first,second];
+        let receipts=projection.apply_batch(&book,batch.clone()).unwrap();
+        assert_eq!(projection.revision(),2);
+        assert_eq!(projection.apply_batch(&book,batch).unwrap(),receipts);
+        assert_eq!(projection.balance(rub()),Some(899_999_999_994));
     }
 
     #[test]

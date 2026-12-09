@@ -96,3 +96,7 @@ The pinned OrderStateStream subset now captures account-scoped cumulative order 
 The read-only ExecutionClient now accepts scoped QueryOrder commands, collects a single recovered order observation and its matched terminal fill costs in an owned, bounded task, and sends a combined OrderWithFills report to the native execution event channel. Partial executions without terminal actual cost coverage are withheld. The journal persists order observations before dispatch. Delivery is not a durable execution-engine acknowledgement; repeated queries may return the same genuine Trade IDs. No submit/cancel command routing, account adoption, or live trading readiness is enabled.
 
 Matched terminal execution costs are now retained in journal v2 before any native report dispatch. Repeated equal evidence is idempotent; changed fees or operation identity are refused until an explicit correction path exists. This retains normalized costs, not original operation response bytes, and does not acknowledge application by the engine.
+
+### Native command translation and atomic financial batches
+
+`PreparedOrder::from_command` validates the standard SubmitOrder identity and rejects unrepresentable execution flags rather than silently changing semantics. The financial projection now accepts bounded atomic event batches, also exposed to research Python. This is a clone-based correctness baseline, not a benchmarked hot path or integrated engine transaction. No live submission is enabled by these changes.

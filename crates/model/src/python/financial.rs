@@ -81,6 +81,13 @@ impl PyMoexResearchProjection {
         serde_json::to_string(&receipt).map_err(to_pyvalue_err)
     }
 
+    /// Atomically apply already authenticated research events and return their receipts.
+    fn apply_batch(&mut self, events_json:&str)->PyResult<String>{
+        let events:Vec<FinancialEvent>=parse(events_json)?;
+        let receipts=self.inner.apply_batch(&self.terms,events).map_err(to_pyvalue_err)?;
+        serde_json::to_string(&receipts).map_err(to_pyvalue_err)
+    }
+
     /// Current accepted revision.
     #[getter]
     fn revision(&self) -> u64 { self.inner.revision() }

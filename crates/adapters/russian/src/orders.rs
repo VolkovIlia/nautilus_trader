@@ -11,7 +11,7 @@ use anyhow::{Context, ensure};
 use jiff::Timestamp;
 use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
-    enums::OrderSide,
+    enums::{OrderSide,OrderType,TimeInForce},
     financial::{DatedTerms, ExactMoney, QuoteConvention},
     identifiers::{ClientOrderId, InstrumentId},
     types::Currency,
@@ -19,6 +19,8 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use nautilus_common::messages::execution::SubmitOrder;
 
 use crate::{common::segment, provider::{InstrumentFamily, VerifiedInstrument},
     tbank::{Quotation, integer}};
@@ -163,6 +165,35 @@ impl PreparedOrder {
             price_nanos: nanos, prepared_at: at };
         result.validate()?;
         Ok(result)
+    }
+
+    /// Translate a standard Nautilus command without weakening unsupported semantics.
+    /// No broker call or account/risk authorization is performed.
+    pub fn from_command(account:&str,command:&SubmitOrder,verified:&VerifiedInstrument,
+        terms:&DatedTerms,at:UnixNanos,max_age_ns:u64)->anyhow::Result<Self>{
+        let init=&command.order_init;
+        ensure!(command.instrument_id==init.instrument_id&&command.client_order_id==init.client_order_id
+            &&command.trader_id==init.trader_id&&command.strategy_id==init.strategy_id
+            &&command.instrument_id==terms.instrument,"command/order identity mismatch");
+        ensure!(command.ts_init<=at&&command.params.is_none()&&command.exec_algorithm_id.is_none()
+            &&command.position_id.is_none()&&!init.reconciliation&&!init.post_only&&!init.reduce_only
+            &&!init.quote_quantity&&init.activation_price.is_none()&&init.trigger_price.is_none()
+            &&init.trigger_type.is_none()&&init.limit_offset.is_none()&&init.trailing_offset.is_none()
+            &&init.trailing_offset_type.is_none()&&init.expire_time.is_none()&&init.display_qty.is_none()
+            &&init.emulation_trigger.is_none()&&init.trigger_instrument_id.is_none()
+            &&init.contingency_type.is_none()&&init.order_list_id.is_none()
+            &&init.linked_order_ids.as_ref().is_none_or(Vec::is_empty)&&init.parent_order_id.is_none()
+            &&init.exec_algorithm_id.is_none()&&init.exec_algorithm_params.is_none()
+            &&init.exec_spawn_id.is_none(),"unsupported native order instructions");
+        let instruction=match (init.order_type,init.time_in_force){
+            (OrderType::Market,TimeInForce::Day)=>OrderInstruction::Market,
+            (OrderType::Limit,TimeInForce::Day)=>OrderInstruction::LimitDay,
+            (OrderType::Limit,TimeInForce::Ioc)=>OrderInstruction::LimitIoc,
+            (OrderType::Limit,TimeInForce::Fok)=>OrderInstruction::LimitFok,
+            _=>anyhow::bail!("unsupported native order type/time in force"),
+        };
+        Self::prepare(account,command.command_id,command.client_order_id,verified,terms,init.order_side,
+            instruction,init.quantity.as_decimal(),init.price.map(|p|p.as_decimal()),at,max_age_ns)
     }
 
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
