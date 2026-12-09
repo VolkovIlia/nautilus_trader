@@ -135,6 +135,14 @@ pub enum FinancialAction {
         quote: super::PublishedBondQuote,
         commission: ExactMoney,
     },
+    /// Execute a strict subset of the remaining order, retaining the rest.
+    PartiallyExecuteReservedBondOrder {
+        order_id: String,
+        trade_id: String,
+        quote: super::PublishedBondQuote,
+        quantity: Decimal,
+        commission: ExactMoney,
+    },
     /// Clock-driven expiry at the exact published order deadline.
     ExpireBondOrder { order_id: String },
 }
@@ -242,6 +250,8 @@ struct PositionRecord {
 /// Immutable pending execution; cash and title are reserved but not posted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingBondFill {
+    /// Originating reservation, if this execution was routed through an order.
+    pub order_id: Option<String>,
     pub source_sha256: String,
     pub position_id: String,
     pub trade_id: String,
@@ -592,9 +602,15 @@ impl FinancialProjection {
         let mut order_remove = None;
         // Normalize execution of a reserved order into the existing confirmed-fill
         // path. The original event (including order identity) is retained for replay.
-        let normalized = if let FinancialAction::ExecuteReservedBondOrder {
-            order_id, trade_id, quote, commission,
-        } = &event.action {
+        let execution = match &event.action {
+            FinancialAction::ExecuteReservedBondOrder { order_id, trade_id, quote, commission } =>
+                Some((order_id, trade_id, quote, commission, None)),
+            FinancialAction::PartiallyExecuteReservedBondOrder { order_id, trade_id, quote, quantity, commission } =>
+                Some((order_id, trade_id, quote, commission, Some(*quantity))),
+            _ => None,
+        };
+        let execution_order_id = execution.map(|(id, _, _, _, _)| id.clone());
+        let normalized = if let Some((order_id, trade_id, quote, commission, partial)) = execution {
             let order = self.bond_orders.get(order_id).context("unknown open bond order")?;
             ensure!(quote.instrument == order.limit.instrument
                 && quote.trade_at >= order.limit.trade_at
@@ -609,16 +625,35 @@ impl FinancialProjection {
             ensure!(if buy { quote.clean_percent <= order.limit.clean_percent }
                 else { quote.clean_percent >= order.limit.clean_percent },
                 "bond execution violates clean limit");
-            let value = order.bond.consideration(book, quote, order.delta.abs(),
+            let quantity = partial.unwrap_or(order.delta.abs());
+            ensure!(quantity > Decimal::ZERO && partial.is_none_or(|qty| qty < order.delta.abs()),
+                "partial bond quantity must be strictly smaller than remaining quantity");
+            let side = if buy { crate::enums::OrderSide::Buy } else { crate::enums::OrderSide::Sell };
+            order.bond.order_economics(book, quote, side, quantity,
+                ExactMoney { currency: commission.currency, amount_nanos: commission.amount_nanos.max(0) })?;
+            let value = order.bond.consideration(book, quote, quantity,
                 super::QuantityUnit::Native)?.dirty()?;
             let required = (if buy { value.amount_nanos } else { 0 })
                 .checked_add(commission.amount_nanos.max(0)).context("bond order cost overflow")?;
             ensure!(required <= order.reserved_cash.amount_nanos,
                 "bond execution exceeds reserved cash");
+            let delta = if buy { quantity } else { -quantity };
+            if partial.is_some() {
+                let mut remainder = order.clone();
+                remainder.delta = quantity_add(order.delta, -delta)?;
+                remainder.fee_bound.amount_nanos = order.fee_bound.amount_nanos
+                    .checked_sub(commission.amount_nanos.max(0)).context("remaining bond fee overflow")?;
+                remainder.reserved_cash = order.bond.order_economics(book, &order.limit, side,
+                    remainder.delta.abs(), remainder.fee_bound)?.cash_required;
+                ensure!(required.checked_add(remainder.reserved_cash.amount_nanos)
+                    .context("combined partial bond reserve overflow")? <= order.reserved_cash.amount_nanos,
+                    "partial execution and remainder exceed reserved collateral");
+                order_add = Some((order_id.clone(), remainder));
+            }
             order_remove = Some(order_id.clone());
             Some(FinancialAction::ReserveBondFill {
                 position_id: order.position_id.clone(), trade_id: trade_id.clone(),
-                quote: quote.clone(), delta: order.delta, commission: *commission,
+                quote: quote.clone(), delta, commission: *commission,
             })
         } else { None };
         let changes = match normalized.as_ref().unwrap_or(&event.action) {
@@ -690,7 +725,7 @@ impl FinancialProjection {
                 order_remove = Some(order_id.clone());
                 Vec::new()
             }
-            FinancialAction::ExecuteReservedBondOrder { .. } => {
+            FinancialAction::ExecuteReservedBondOrder { .. } | FinancialAction::PartiallyExecuteReservedBondOrder { .. } => {
                 anyhow::bail!("reserved bond execution was not normalized");
             }
             FinancialAction::ReserveBondFill { position_id, trade_id, quote, delta, commission } => {
@@ -703,8 +738,11 @@ impl FinancialProjection {
                 let key = (quote.instrument, trade_id.clone());
                 ensure!(!self.trades.contains_key(&key) && !self.pending_bonds.contains_key(&key),
                     "bond trade already retained");
-                ensure!(!self.pending_bonds.values().any(|p| p.position_id == *position_id),
-                    "only one unsettled execution per bond position cycle is supported");
+                ensure!(self.pending_bonds.values().filter(|p| p.position_id == *position_id).all(|p|
+                    execution_order_id.is_some() && p.order_id == execution_order_id
+                        && p.quote.settlement_at == quote.settlement_at
+                        && p.delta.is_sign_negative() == delta.is_sign_negative()),
+                    "unsettled bond executions must belong to the same reserved order");
                 let terms = bond_fill_terms(book, quote, quote.trade_at, *commission)?;
                 let consideration = quote.consideration(book, *delta, super::QuantityUnit::Native)?.dirty()?;
                 let empty = FinancialPosition::empty(quote.instrument, PositionTreatment::Bond, terms.money.currency);
@@ -725,6 +763,7 @@ impl FinancialProjection {
                 let reserve = consideration.amount_nanos.max(0)
                     .checked_add(commission.amount_nanos.max(0)).context("bond reserve overflow")?;
                 pending_add = Some((key, PendingBondFill {
+                    order_id: execution_order_id.clone(),
                     source_sha256: event.source_sha256.clone(),
                     position_id: position_id.clone(), trade_id: trade_id.clone(), quote: quote.clone(),
                     delta: *delta, commission: *commission,
@@ -1012,10 +1051,13 @@ impl FinancialProjection {
         };
         // Pending executions fence every other writer of their position and trade.
         // Release only the exact reservation being settled by this event.
+        let settling_order_id = pending_remove.as_ref().and_then(|key| self.pending_bonds.get(key))
+            .and_then(|pending| pending.order_id.as_ref());
         let retained = self.pending_bonds.iter().filter(|(key, _)| pending_remove.as_ref() != Some(*key));
         let mut reserves: HashMap<Currency, i128> = HashMap::new();
         for (key, pending) in retained.chain(pending_add.iter().map(|(key, pending)| (key, pending))) {
-            ensure!(!replacements.iter().any(|(id, _)| *id == pending.position_id)
+            ensure!((!replacements.iter().any(|(id, _)| *id == pending.position_id)
+                || settling_order_id.is_some() && pending.order_id.as_ref() == settling_order_id)
                 && trade.as_ref().is_none_or(|(id, _)| id != key),
                 "financial transition conflicts with unsettled bond execution");
             let total = reserves.entry(pending.reserved_cash.currency).or_default();
@@ -1027,9 +1069,11 @@ impl FinancialProjection {
             reserves.entry(pending.reserved_cash.currency).or_default();
         }
         let orders = self.bond_orders.iter().filter(|(id, _)| order_remove.as_ref() != Some(*id));
-        for (_, order) in orders.chain(order_add.iter().map(|(id, order)| (id, order))) {
-            ensure!(!replacements.iter().any(|(id, _)| id == &order.position_id)
-                && pending_add.as_ref().is_none_or(|(_, fill)| fill.position_id != order.position_id),
+        for (order_id, order) in orders.chain(order_add.iter().map(|(id, order)| (id, order))) {
+            ensure!((!replacements.iter().any(|(id, _)| id == &order.position_id)
+                    || settling_order_id == Some(order_id))
+                && pending_add.as_ref().is_none_or(|(_, fill)| fill.position_id != order.position_id
+                    || fill.order_id.as_ref() == Some(order_id)),
                 "financial transition conflicts with reserved bond order");
             let total = reserves.entry(order.reserved_cash.currency).or_default();
             *total = total.checked_add(order.reserved_cash.amount_nanos)
