@@ -66,3 +66,7 @@ The native orders module validates explicit account, idempotency UUID, current i
 ## Account observations
 
 Sandbox access, Positions and Portfolio are now collected as scoped, timestamped read-only evidence. Explicit UID/family checks, portfolio/Positions agreement, bounded observation windows, two-read convergence and exact native position comparison are available. Reported currency quantities, money, blocked money and portfolio valuation remain distinct. No cash-total/free/locked equation, unknown acquisition history, option holdings, private-stream readiness or automatic account adoption is inferred.
+
+## Native reconciliation reports
+
+The reports module constructs native OrderStatusReport only with broker order date evidence. It matches terminal spot order stages against executed operation trade IDs, native units, prices, dates, and actual aggregate commissions. Deterministic largest-remainder allocation preserves the exact signed total; the result is explicitly allocated actual cost, not a per-trade broker fee. Unknown timestamps, incomplete stages, unsupported families, sandbox quantity dialect mismatches, or unrepresentable native money fail closed. These reports are not yet published through the standard ExecutionClient; the supplied operation must come from an authenticated account read. No synthetic fills or production orders are enabled.

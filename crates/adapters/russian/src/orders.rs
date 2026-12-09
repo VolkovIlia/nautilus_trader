@@ -55,6 +55,9 @@ pub struct PreparedOrder {
     lots: i64,
     lot_size: u32,
     price_unit: PriceUnit,
+    native_price: Option<Decimal>,
+    price_precision: u8,
+    size_precision: u8,
     price_nanos: Option<i128>,
     prepared_at: UnixNanos,
 }
@@ -155,6 +158,8 @@ impl PreparedOrder {
         let result = Self { account: account.to_owned(), request_id, client_order_id,
             instrument: terms.instrument, uid: verified.manifest.mapping.uid.clone(), terms_id: terms.id.clone(),
             side, instruction, lots, lot_size: verified.manifest.mapping.lot_size, price_unit: unit,
+            native_price: price, price_precision: verified.manifest.mapping.price_precision,
+            size_precision: verified.manifest.mapping.size_precision,
             price_nanos: nanos, prepared_at: at };
         result.validate()?;
         Ok(result)
@@ -178,6 +183,16 @@ impl PreparedOrder {
     #[must_use] pub const fn prepared_at(&self) -> UnixNanos { self.prepared_at }
     #[must_use] pub const fn lots(&self) -> i64 { self.lots }
     #[must_use] pub const fn price_unit(&self) -> PriceUnit { self.price_unit }
+    pub(crate) fn uid(&self) -> &str { &self.uid }
+    pub(crate) const fn side(&self) -> OrderSide { self.side }
+    pub(crate) const fn instruction(&self) -> OrderInstruction { self.instruction }
+    pub(crate) const fn native_price(&self) -> Option<Decimal> { self.native_price }
+    pub(crate) const fn price_precision(&self) -> u8 { self.price_precision }
+    pub(crate) const fn size_precision(&self) -> u8 { self.size_precision }
+    pub(crate) fn native_units(&self, lots: i64) -> anyhow::Result<i64> {
+        ensure!(lots >= 0, "negative lots");
+        lots.checked_mul(i64::from(self.lot_size)).context("native quantity overflow")
+    }
 
     /// Exact REST protobuf-JSON request, with margin consent deliberately disabled.
     ///
@@ -253,6 +268,7 @@ pub struct BrokerOrderObservation {
     pub actual_commission: Option<ExactMoney>,
     pub stages: Vec<BrokerFillStage>,
     pub observed_at: UnixNanos,
+    pub order_date: Option<UnixNanos>,
 }
 
 #[derive(Deserialize)]
@@ -286,6 +302,7 @@ struct WireObservation {
     direction: String,
     order_type: String,
     executed_commission: Option<WireMoney>,
+    order_date: Option<Timestamp>,
     #[serde(default)] stages: Vec<WireStage>,
 }
 
@@ -314,6 +331,9 @@ impl BrokerOrderObservation {
             BrokerOrderStatus::Cancelled => executed < requested,
         }, "broker status inconsistent with quantity");
         ensure!(observed_at >= order.prepared_at, "observation predates preparation");
+        let order_date = wire.order_date.map(try_datetime_to_unix_nanos).transpose()?;
+        ensure!(order_date.is_none_or(|at| at >= order.prepared_at && at <= observed_at),
+            "invalid broker order date");
         let mut seen = HashSet::new();
         let mut stages = Vec::new();
         let mut stage_lots = 0_i64;
@@ -330,7 +350,7 @@ impl BrokerOrderObservation {
         Ok(Self { request_id: order.request_id, venue_order_id: wire.order_id,
             status: wire.execution_report_status, lots_requested: requested, lots_executed: executed,
             actual_commission: wire.executed_commission.as_ref().map(WireMoney::exact).transpose()?,
-            stages, observed_at })
+            stages, observed_at, order_date })
     }
 
     pub(crate) fn validate_retained(&self, order: &PreparedOrder) -> anyhow::Result<()> {
@@ -344,6 +364,8 @@ impl BrokerOrderObservation {
             BrokerOrderStatus::Filled => self.lots_executed == self.lots_requested,
             BrokerOrderStatus::Cancelled => self.lots_executed < self.lots_requested,
         }, "invalid retained status");
+        ensure!(self.order_date.is_none_or(|at| at >= order.prepared_at && at <= self.observed_at),
+            "invalid retained order date");
         let mut ids = HashSet::new();
         let mut total = 0_i64;
         for stage in &self.stages {
@@ -372,6 +394,8 @@ impl BrokerOrderObservation {
             self.observed_at >= prior.observed_at, "cumulative observation regressed");
         ensure!(!prior.status.is_terminal() || (self.status == prior.status && self.lots_executed == prior.lots_executed),
             "terminal broker status changed");
+        ensure!(prior.order_date.is_none() || self.order_date.is_none() || self.order_date == prior.order_date,
+            "broker order date changed");
         for old in &prior.stages {
             if let Some(new) = self.stages.iter().find(|s| s.trade_id == old.trade_id) {
                 ensure!(new == old, "retained trade stage changed");

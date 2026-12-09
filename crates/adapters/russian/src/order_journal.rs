@@ -151,6 +151,16 @@ impl OrderJournal {
         self.entries.get(&id).and_then(|e| e.latest.as_ref())
     }
 
+    /// All retained actual stages, including those absent from a later unary response.
+    #[must_use]
+    pub fn stages(&self, id: UUID4) -> Option<Vec<BrokerFillStage>> {
+        self.entries.get(&id).map(|e| {
+            let mut rows: Vec<_> = e.stages.values().cloned().collect();
+            rows.sort_unstable_by(|a,b| (a.execution_at,&a.trade_id).cmp(&(b.execution_at,&b.trade_id)));
+            rows
+        })
+    }
+
     /// Original submissions with no valid terminal observation, including unknown outcomes.
     #[must_use]
     pub fn pending(&self) -> Vec<UUID4> {

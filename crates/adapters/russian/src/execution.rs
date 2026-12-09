@@ -91,6 +91,15 @@ impl SandboxOrderClient {
         Ok(obs)
     }
 
+    /// Recover the original order and construct a native status report.
+    /// Its last clock is receipt time, not an invented execution timestamp.
+    pub async fn recover_report(&mut self, account: nautilus_model::identifiers::AccountId,
+        request_id: UUID4) -> anyhow::Result<nautilus_model::reports::OrderStatusReport> {
+        let obs = self.recover(request_id).await?;
+        let order = self.journal.order(request_id).context("unknown original request")?;
+        crate::reports::order_report(account,order,&obs)
+    }
+
     /// Submit one cancellation for an observed active sandbox order. The
     /// cancellation acknowledgement is not a terminal order observation.
     ///

@@ -14,6 +14,7 @@ pub mod moex;
 pub mod order_journal;
 pub mod orders;
 pub mod provider;
+pub mod reports;
 pub mod tbank;
 
 mod common;
