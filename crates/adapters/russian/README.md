@@ -78,3 +78,7 @@ Terminal spot fill recovery now reads bounded GetSandboxOperationsByCursor pages
 ### Native read-only ExecutionClient
 
 `TBankReconciliationFactory` registers `TBANK_SANDBOX_RECONCILE` for a preexisting sandbox journal. It exposes targeted order/fill reports and active-order inventory only after matching two active-order reads and all retained requests. The standard ExecutionClient is intentionally read-only: mutations, account-state adoption, mass status and incomplete bulk history fail explicitly. Authoritative fills and retention of unresolved submissions are required. It is not a runnable TradingNode execution venue until complete account/recovery and durable event application are integrated.
+
+### Private execution observations
+
+The sandbox-only TradesStream uses the pinned OrdersStreamService protobuf subset, requires successful account-scoped acknowledgement, validates heartbeat identity and real trade timestamps, and retains native-unit quantities and exact quotation nanounits. No automatic reconnect or synthetic fee/status is supplied. The session is not proof of recovery or trading readiness.

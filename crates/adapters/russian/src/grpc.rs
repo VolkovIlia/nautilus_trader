@@ -234,6 +234,31 @@ where
     Req: prost::Message + Default + Send + Sync + 'static,
     Resp: prost::Message + Default + Send + Sync + 'static,
 {
+    open_rpc_stream(environment, token, body, duration, StreamRpc::Market).await
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StreamRpc {
+    Market,
+    PrivateTrades,
+}
+
+impl StreamRpc {
+    const fn path(self) -> &'static str {
+        match self {
+            Self::Market => PATH,
+            Self::PrivateTrades => "/tinkoff.public.invest.api.contract.v1.OrdersStreamService/TradesStream",
+        }
+    }
+}
+
+pub(crate) async fn open_rpc_stream<Req, Resp>(
+    environment: Environment, token: SecretString, body: Req, duration: Duration, rpc: StreamRpc,
+) -> anyhow::Result<Streaming<Resp>>
+where
+    Req: prost::Message + Default + Send + Sync + 'static,
+    Resp: prost::Message + Default + Send + Sync + 'static,
+{
     let raw = token.expose_secret();
     ensure!(!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_graphic()), "invalid API token");
     let mut authorization: MetadataValue<_> = format!("Bearer {raw}").parse()
@@ -249,7 +274,7 @@ where
     req.metadata_mut().insert("authorization", authorization);
     let response = tokio::time::timeout(duration, async {
         client.ready().await.map_err(|_| anyhow::anyhow!("T-Bank gRPC channel unavailable"))?;
-        client.server_streaming(req, http::uri::PathAndQuery::from_static(PATH),
+        client.server_streaming(req, http::uri::PathAndQuery::from_static(rpc.path()),
             ProstCodec::<Req, Resp>::default())
             .await.map_err(|status| anyhow::anyhow!("T-Bank gRPC stream failed: {:?}", status.code()))
     }).await.context("T-Bank gRPC open timeout")??;

@@ -1,0 +1,273 @@
+//! Account-scoped private execution observations. Actual Trade IDs and native
+//! quantities are retained; no synthetic commission or order status is emitted.
+//! Wire schema: RussianInvestments/investAPI@3eaf23a25f598fe483c913184acdbd9132bc68d2.
+//! A failure permanently invalidates the session. Recovery is a separate operation.
+
+use std::{collections::HashSet,time::Duration};
+use anyhow::{Context,ensure};
+use nautilus_core::{UUID4,UnixNanos,string::secret::SecretString,time::get_atomic_clock_realtime};
+use nautilus_model::enums::OrderSide;
+use serde::{Deserialize,Serialize};
+use tonic::Streaming;
+use crate::{common::segment,grpc::{StreamRpc,open_rpc_stream,timestamp},tbank::Environment};
+
+mod wire {
+    use prost::Message;
+    #[derive(Clone,PartialEq,Message)]
+    pub(super) struct Request {
+        #[prost(string,repeated,tag="1")]
+        pub(super) accounts:Vec<String>,
+        #[prost(int32,optional,tag="15")]
+        pub(super) ping_delay_ms:Option<i32>,
+    }
+    #[derive(Clone,PartialEq,Message)]
+    pub(super) struct Response {
+        #[prost(message,optional,tag="1")]
+        pub(super) trades:Option<OrderTrades>,
+        #[prost(message,optional,tag="2")]
+        pub(super) ping:Option<Ping>,
+        #[prost(message,optional,tag="3")]
+        pub(super) ack:Option<Ack>,
+    }
+    #[derive(Clone,PartialEq,Message)]
+    pub(super) struct Ack {
+        #[prost(int32,tag="2")]
+        pub(super) status:i32,
+        #[prost(string,tag="4")]
+        pub(super) stream_id:String,
+        #[prost(string,repeated,tag="5")]
+        pub(super) accounts:Vec<String>,
+    }
+    #[derive(Clone,PartialEq,Message)]
+    pub(super) struct Ping {
+        #[prost(message,optional,tag="1")]
+        pub(super) time:Option<prost_types::Timestamp>,
+        #[prost(string,tag="2")]
+        pub(super) stream_id:String,
+    }
+    #[derive(Clone,PartialEq,Message)]
+    pub(super) struct OrderTrades {
+        #[prost(string,tag="1")]
+        pub(super) order_id:String,
+        #[prost(message,optional,tag="2")]
+        pub(super) created_at:Option<prost_types::Timestamp>,
+        #[prost(int32,tag="3")]
+        pub(super) direction:i32,
+        #[prost(message,repeated,tag="5")]
+        pub(super) trades:Vec<Trade>,
+        #[prost(string,tag="6")]
+        pub(super) account_id:String,
+        #[prost(string,tag="7")]
+        pub(super) instrument_uid:String,
+    }
+    #[derive(Clone,PartialEq,Message)]
+    pub(super) struct Trade {
+        #[prost(message,optional,tag="1")]
+        pub(super) time:Option<prost_types::Timestamp>,
+        #[prost(message,optional,tag="2")]
+        pub(super) price:Option<Quotation>,
+        #[prost(int64,tag="3")]
+        pub(super) quantity:i64,
+        #[prost(string,tag="4")]
+        pub(super) trade_id:String,
+    }
+    #[derive(Clone,PartialEq,Message)]
+    pub(super) struct Quotation {
+        #[prost(int64,tag="1")]
+        pub(super) units:i64,
+        #[prost(int32,tag="2")]
+        pub(super) nano:i32,
+    }
+}
+
+fn id(value:&str)->anyhow::Result<()>{
+    ensure!(!value.is_empty()&&value.len()<=128&&value.trim()==value
+        &&!value.chars().any(char::is_control),"invalid private stream identity");
+    Ok(())
+}
+
+/// Genuine execution fact. Price remains a quotation, not inferred money.
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub struct PrivateTrade {
+    pub trade_id:String,
+    pub quantity:i64,
+    pub quote_nanos:i128,
+    pub execution_at:UnixNanos,
+}
+
+/// One account-bound private trade observation. It is not a complete order snapshot.
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub struct PrivateTradeBatch {
+    pub session:UUID4,
+    pub ordinal:u64,
+    pub stream_id:String,
+    pub account:String,
+    pub venue_order_id:String,
+    pub instrument_uid:String,
+    pub side:OrderSide,
+    pub created_at:UnixNanos,
+    pub received_at:UnixNanos,
+    pub trades:Vec<PrivateTrade>,
+}
+
+impl PrivateTradeBatch {
+    pub(crate) fn validate(&self)->anyhow::Result<()>{
+        for value in [&self.stream_id,&self.account,&self.venue_order_id,&self.instrument_uid]{
+            id(value)?;
+        }
+        ensure!(self.ordinal>0&&self.created_at.as_u64()>0&&self.created_at<=self.received_at
+            &&!self.trades.is_empty(),"invalid private observation");
+        let mut ids=HashSet::new();
+        for trade in &self.trades {
+            id(&trade.trade_id)?;
+            ensure!(ids.insert(&trade.trade_id)&&trade.quantity>0&&trade.execution_at.as_u64()>0
+                &&trade.execution_at<=self.created_at,"invalid private trade fact");
+            ensure!(i64::try_from(trade.quote_nanos/1_000_000_000).is_ok(),"invalid quote range");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Gate {
+    account:String,
+    session:UUID4,
+    stream_id:Option<String>,
+    ordinal:u64,
+    failed:bool,
+}
+
+impl Gate {
+    fn new(account:String)->Self{
+        Self{account,session:UUID4::new(),stream_id:None,ordinal:0,failed:false}
+    }
+    fn accept(&mut self,response:wire::Response,received:UnixNanos)->anyhow::Result<Option<PrivateTradeBatch>>{
+        ensure!(!self.failed,"private session invalidated");
+        let result=self.inner(response,received);
+        if result.is_err(){self.failed=true;self.stream_id=None;}
+        result
+    }
+    fn inner(&mut self,r:wire::Response,received:UnixNanos)->anyhow::Result<Option<PrivateTradeBatch>>{
+        ensure!(usize::from(r.ack.is_some())+usize::from(r.ping.is_some())
+            +usize::from(r.trades.is_some())==1,"unexpected private stream payload");
+        self.ordinal=self.ordinal.checked_add(1).context("observation ordinal overflow")?;
+        if let Some(ack)=r.ack{
+            ensure!(self.stream_id.is_none()&&ack.status==1&&ack.accounts==[self.account.clone()],
+                "private subscription refused or account mismatch");
+            id(&ack.stream_id)?;
+            self.stream_id=Some(ack.stream_id);
+            return Ok(None);
+        }
+        let stream_id=self.stream_id.as_ref().context("private payload before acknowledgement")?;
+        if let Some(ping)=r.ping{
+            ensure!(&ping.stream_id==stream_id,"private heartbeat stream mismatch");
+            let event=timestamp(ping.time.context("missing ping time")?)?;
+            ensure!(event.as_u64()>0&&event<=received,"invalid private heartbeat time");
+            return Ok(None);
+        }
+        let row=r.trades.context("missing private trades")?;
+        ensure!(row.account_id==self.account,"private trade account mismatch");
+        let side=match row.direction {1=>OrderSide::Buy,2=>OrderSide::Sell,
+            _=>anyhow::bail!("unknown private trade direction")};
+        let mut trades=Vec::with_capacity(row.trades.len());
+        for trade in row.trades{
+            let q=trade.price.context("missing private trade price")?;
+            ensure!((-999_999_999..=999_999_999).contains(&q.nano)
+                &&(q.units==0||q.nano==0||(q.units>0)==(q.nano>0)),"invalid private quotation");
+            trades.push(PrivateTrade{trade_id:trade.trade_id,quantity:trade.quantity,
+                quote_nanos:i128::from(q.units)*1_000_000_000+i128::from(q.nano),
+                execution_at:timestamp(trade.time.context("missing execution time")?)?});
+        }
+        let batch=PrivateTradeBatch{session:self.session,ordinal:self.ordinal,stream_id:stream_id.clone(),
+            account:row.account_id,venue_order_id:row.order_id,instrument_uid:row.instrument_uid,
+            side,created_at:timestamp(row.created_at.context("missing message creation time")?)?,
+            received_at:received,trades};
+        batch.validate()?;
+        Ok(Some(batch))
+    }
+}
+
+/// Sandbox-only private TradesStream session. Heartbeat timeout applies to
+/// each read, including periods with no trades. ACK is not trading readiness.
+pub struct PrivateTradeStream {
+    stream:Streaming<wire::Response>,
+    gate:Gate,
+    heartbeat_timeout:Duration,
+}
+impl std::fmt::Debug for PrivateTradeStream{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.debug_struct("PrivateTradeStream").field("acknowledged",&self.gate.stream_id.is_some())
+            .field("failed",&self.gate.failed).finish_non_exhaustive()
+    }
+}
+impl PrivateTradeStream{
+    pub(crate) async fn connect(account:String,token:SecretString,timeout_secs:u64)->anyhow::Result<Self>{
+        segment(&account)?;
+        ensure!((1..=120).contains(&timeout_secs),"invalid connection timeout");
+        let stream=open_rpc_stream(Environment::Sandbox,token,wire::Request{
+            accounts:vec![account.clone()],ping_delay_ms:Some(5000)},
+            Duration::from_secs(timeout_secs),StreamRpc::PrivateTrades).await?;
+        Ok(Self{stream,gate:Gate::new(account),heartbeat_timeout:Duration::from_secs(15)})
+    }
+
+    /// Read a trade observation, with valid heartbeats allowed during idle periods.
+    /// Cancellation of this method by the caller requires discarding the session.
+    pub async fn next_batch(&mut self)->anyhow::Result<PrivateTradeBatch>{
+        ensure!(!self.gate.failed,"private session invalidated");
+        // The first read must produce an acknowledgement (or fail). A ping
+        // before acknowledgement is rejected by the gate.
+        let result=async {
+            loop {
+                let response=tokio::time::timeout(self.heartbeat_timeout,self.stream.message()).await
+                    .context("private heartbeat timeout")?
+                    .map_err(|status|anyhow::anyhow!("private stream error: {:?}",status.code()))?
+                    .context("private stream ended")?;
+                if let Some(batch)=self.gate.accept(response,get_atomic_clock_realtime().get_time_ns())?{
+                    return Ok::<_,anyhow::Error>(batch);
+                }
+            }
+        }.await;
+        if result.is_err(){self.gate.failed=true;self.gate.stream_id=None;}
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use prost::Message;
+    fn ts(n:i64)->Option<prost_types::Timestamp>{
+        Some(prost_types::Timestamp{seconds:n,nanos:0})
+    }
+    fn ack()->wire::Response{
+        wire::Response{ack:Some(wire::Ack{status:1,stream_id:"stream".into(),accounts:vec!["a".into()]}),
+            ..Default::default()}
+    }
+    fn trades()->wire::Response{
+        wire::Response{trades:Some(wire::OrderTrades{order_id:"order".into(),created_at:ts(11),
+            direction:1,account_id:"a".into(),instrument_uid:"uid".into(),trades:vec![wire::Trade{
+                time:ts(10),price:Some(wire::Quotation{units:100,nano:250_000_000}),
+                quantity:3,trade_id:"trade".into()}]}),..Default::default()}
+    }
+    #[test]
+    fn scoped_ack_and_exact_native_quantity(){
+        let now=12_000_000_000_u64.into();
+        let mut gate=Gate::new("a".into());
+        assert!(gate.accept(trades(),now).is_err());
+        let mut gate=Gate::new("a".into());
+        gate.accept(ack(),now).unwrap();
+        let batch=gate.accept(trades(),now).unwrap().unwrap();
+        assert_eq!(batch.trades[0].quantity,3);
+        assert_eq!(batch.trades[0].quote_nanos,100_250_000_000);
+        assert_eq!(batch.ordinal,2);
+        let mut wrong=trades();
+        wrong.trades.as_mut().unwrap().account_id="other".into();
+        assert!(gate.accept(wrong,now).is_err());
+        assert!(gate.accept(trades(),now).is_err());
+    }
+    #[test]
+    fn request_uses_account_and_pinned_heartbeat_field(){
+        assert_eq!(wire::Request{accounts:vec!["a".into()],ping_delay_ms:Some(5000)}.encode_to_vec(),
+            vec![0x0a,1,b'a',0x78,0x88,0x27]);
+    }
+}
