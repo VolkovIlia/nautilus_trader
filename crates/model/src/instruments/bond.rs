@@ -22,18 +22,19 @@
 use anyhow::ensure;
 use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     enums::{InstrumentClass, OrderSide},
     financial::{BondConsideration, ExactMoney, PublishedBondQuote, QuantityUnit, QuoteConvention, TermsBook},
     identifiers::{InstrumentId, Symbol},
-    types::{Currency, Price},
+    types::{Currency, Price, Quantity},
 };
 
 /// A dated bond definition, independent of changing outstanding nominal.
 /// No default calendar, current accrued interest or redemption price is inferred.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "BondWire")]
 pub struct Bond {
     id: InstrumentId,
     raw_symbol: Symbol,
@@ -44,6 +45,37 @@ pub struct Bond {
     maturity_at: UnixNanos,
     effective_at: UnixNanos,
     available_at: UnixNanos,
+}
+
+// Deserialization restores structural identity only; it never proves the
+// original terms publication. Call validate_definition against a retained book.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BondWire {
+    id: InstrumentId,
+    raw_symbol: Symbol,
+    currency: Currency,
+    lot_size: Decimal,
+    price_increment: Price,
+    activation_at: UnixNanos,
+    maturity_at: UnixNanos,
+    effective_at: UnixNanos,
+    available_at: UnixNanos,
+}
+
+impl TryFrom<BondWire> for Bond {
+    type Error = anyhow::Error;
+
+    fn try_from(wire: BondWire) -> anyhow::Result<Self> {
+        let bond = Self {
+            id: wire.id, raw_symbol: wire.raw_symbol, currency: wire.currency,
+            lot_size: wire.lot_size, price_increment: wire.price_increment,
+            activation_at: wire.activation_at, maturity_at: wire.maturity_at,
+            effective_at: wire.effective_at, available_at: wire.available_at,
+        };
+        bond.validate_structure()?;
+        Ok(bond)
+    }
 }
 
 /// Pre-trade valuation in settlement money, never the raw clean-percent quote.
@@ -106,10 +138,39 @@ impl Bond {
         let increment = Price::from_decimal_dp(money.price_increment, price_precision)?;
         ensure!(increment.as_decimal() == money.price_increment,
             "bond tick not exactly representable");
-        Ok(Self {
+        let bond = Self {
             id, raw_symbol, currency: money.currency, lot_size: money.lot_size,
             price_increment: increment, activation_at, maturity_at, effective_at, available_at,
-        })
+        };
+        bond.validate_structure()?;
+        Ok(bond)
+    }
+
+    fn validate_structure(&self) -> anyhow::Result<()> {
+        ensure!(!self.activation_at.is_zero() && self.activation_at <= self.effective_at
+            && self.effective_at < self.maturity_at && self.available_at < self.maturity_at,
+            "invalid bond lifecycle");
+        ensure!(self.lot_size > Decimal::ZERO && self.lot_size.fract().is_zero(),
+            "positive integral bond lot required");
+        let quantity = Quantity::from_decimal_dp(self.lot_size, 0)?;
+        ensure!(quantity.as_decimal() == self.lot_size, "bond lot exceeds native quantity bounds");
+        ensure!(self.price_increment.is_positive(), "positive bond tick required");
+        Ok(())
+    }
+
+    /// Revalidate a restored definition against its original point-in-time terms.
+    /// Serialized data is not itself proof of publication or economic authority.
+    ///
+    /// # Errors
+    /// Rejects malformed identity, unknown terms or changed native economics.
+    pub fn validate_definition(&self, book: &TermsBook) -> anyhow::Result<()> {
+        self.validate_structure()?;
+        let rebuilt = Self::new(
+            self.id, self.raw_symbol, self.activation_at, self.maturity_at,
+            self.effective_at, self.available_at, self.price_increment.precision, book,
+        )?;
+        ensure!(&rebuilt == self, "bond definition disagrees with published terms");
+        Ok(())
     }
 
     #[must_use]
@@ -145,6 +206,7 @@ impl Bond {
         quantity: Decimal,
         unit: QuantityUnit,
     ) -> anyhow::Result<BondConsideration> {
+        self.validate_definition(book)?;
         ensure!(
             quote.instrument == self.id && self.available_at <= quote.trade_at
                 && self.activation_at <= quote.trade_at && self.effective_at <= quote.trade_at
@@ -359,6 +421,30 @@ mod tests {
             ..revised
         }]).unwrap();
         assert!(bond.consideration(&changed, &quote, Decimal::ONE, QuantityUnit::Native).is_err());
+    }
+
+    #[test]
+    fn everdeep_bond_serialization_revalidates_structure_and_publications() {
+        let original = terms();
+        let id = original.instrument;
+        let book = TermsBook::new(vec![original.clone()]).unwrap();
+        let bond = Bond::new(id, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
+            2_u64.into(), 2_u64.into(), 2, &book).unwrap();
+        let value = serde_json::to_value(&bond).unwrap();
+        let restored: Bond = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(restored, bond);
+        restored.validate_definition(&book).unwrap();
+        let mut malformed = value.clone();
+        malformed["lot_size"] = serde_json::json!("-10");
+        assert!(serde_json::from_value::<Bond>(malformed).is_err());
+        let mut changed = value;
+        changed["lot_size"] = serde_json::json!("20");
+        let changed: Bond = serde_json::from_value(changed).unwrap();
+        assert!(changed.validate_definition(&book).is_err());
+        let late = TermsBook::new(vec![DatedTerms {
+            available_at: 3_u64.into(), ..original
+        }]).unwrap();
+        assert!(restored.validate_definition(&late).is_err());
     }
 
     #[test]
