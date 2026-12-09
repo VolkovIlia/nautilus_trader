@@ -5292,6 +5292,89 @@ mod tests {
     }
 
     #[rstest]
+    fn moex_cash_schedule_futures_intraday_equity_breach_recovers_without_cash_posting() {
+        use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule,
+            ScheduledFuturesFill, ScheduledFuturesOrderAction};
+        use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesOrderIntent, MarginRates,
+            MoneyTerms, QuoteConvention, Side, VariationFormula};
+        use rust_decimal::Decimal;
+        use nautilus_portfolio::futures::{FuturesMark, FuturesEquityMarginStatus};
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue = Venue::from("MOEX");
+        let account = AccountId::from("MOEX-001");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("FUT.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let terms = DatedTerms {
+            id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
+                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+            },
+        };
+        let order = |id: &str, position_id: &str, side| FuturesOrderIntent {
+            id: id.into(), position_id: position_id.into(), instrument, terms_id: "future".into(),
+            source_sha256: "a".repeat(64), formula, side, quantity: Decimal::ONE,
+            limit: Decimal::from(100), fee_bound: money(0), at: 2_u64.into(), expires_at: 9_u64.into(),
+        };
+        let fill = ScheduledFuturesFill {
+            id: "short-fill".into(), source_sha256: "b".repeat(64), at: 3_u64.into(),
+            available_at: 3_u64.into(), position_id: "short".into(), instrument,
+            terms_id: "future".into(), formula, delta: -Decimal::ONE,
+            price: Decimal::from(100), commission: money(0),
+        };
+        let mark = |at: u64, price: i64| FuturesMark {
+            instrument, terms_id: "future".into(), source_sha256: "c".repeat(64),
+            observed_at: at.into(), available_at: at.into(), price: Decimal::from(price), formula,
+        };
+        let module = Rc::new(DatedFuturesClearingModule::new(venue, account, "margin-call".into(),
+            money(500), vec![terms], vec![fill], vec![]).unwrap()
+            .with_order_schedule(vec![
+                ScheduledFuturesOrderAction::Reserve(order("open", "short", Side::Sell)),
+                ScheduledFuturesOrderAction::Reserve(order("pending", "other", Side::Buy)),
+            ], std::collections::BTreeMap::from([("short-fill".into(), "open".into())])).unwrap()
+            .with_equity_sampling(vec![mark(4, 140), mark(6, 100), mark(10, 100)], 0).unwrap()
+            .with_intraday_risk().unwrap());
+        engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
+            .oms_type(OmsType::Netting).account_type(AccountType::Margin).book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("500 RUB")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
+        for _ in 0..2 {
+            engine.run(Some(1_u64.into()), Some(10_u64.into()), None, false).unwrap();
+            let records = module.intraday_risk_records();
+            assert_eq!(records.len(), 3);
+            assert_eq!(records[0].at, 4_u64.into());
+            assert_eq!(records[0].status, FuturesEquityMarginStatus::MaintenanceDeficit);
+            assert_eq!(records[0].before_cancel.cash_nanos, money(500).amount_nanos);
+            assert_eq!(records[0].before_cancel.equity_nanos, money(100).amount_nanos);
+            assert_eq!(records[0].before_cancel.order_reserve_nanos, money(150).amount_nanos);
+            assert_eq!(records[0].after_cancel.order_reserve_nanos, 0);
+            assert_eq!(records[0].canceled_orders, vec!["pending".to_string()]);
+            assert_eq!(records[1].status, FuturesEquityMarginStatus::Funded);
+            assert_eq!(records[1].before_cancel.equity_nanos, money(500).amount_nanos);
+            assert!(!module.intraday_risk_blocked());
+            assert!(module.margin_calls().is_empty());
+            assert_eq!(module.projection().revision(), 1);
+            assert_eq!(module.projection().balance(currency), Some(money(500).amount_nanos));
+            {
+                let cache = engine.kernel.cache.borrow();
+                let native = cache.account_for_venue(&venue).unwrap();
+                let balance = native.balance(Some(currency)).unwrap();
+                assert_eq!(balance.total, Money::from("500 RUB"));
+                assert_eq!(balance.locked, Money::from("180 RUB"));
+            }
+            engine.reset().unwrap();
+            assert!(module.intraday_risk_records().is_empty());
+            assert!(!module.intraday_risk_blocked());
+        }
+    }
+
+    #[rstest]
     fn moex_cash_schedule_futures_margin_call_cancels_pending_orders() {
         use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule,
             ScheduledFuturesFill, ScheduledFuturesOrderAction};
