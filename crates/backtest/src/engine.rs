@@ -2306,15 +2306,17 @@ impl BacktestEngine {
         if !self.kernel.is_shutdown_requested() {
             // Clone route handles before matching: fill callbacks may access
             // the exchange, so never hold its RefCell borrow during dispatch.
+            let mut has_bond_routes = false;
             for exchange in self.venues.values() {
                 let routes = exchange.borrow().automatic_bond_routes();
+                has_bond_routes |= !routes.is_empty();
                 for module in routes {
                     module.match_automatic_replay(ts_now)?;
                     Self::drain_callbacks()?;
                     self.drain_command_queues()?;
                 }
             }
-            self.settle_venues(ts_now, settlement_scope)?;
+            if has_bond_routes { self.settle_venues(ts_now, settlement_scope)?; }
         }
         self.run_venue_liquidations(ts_now, settlement_scope)?;
         if !self.kernel.is_shutdown_requested() {
@@ -4356,7 +4358,7 @@ mod tests {
     #[rstest]
     fn moex_cash_schedule_strategy_bond_route_updates_native_cache_without_positions() {
         use crate::modules::{
-            bond_strategy_route::{BondStrategyEvidence, BondSubmissionEvidence},
+            bond_strategy_route::{BondExecutionCandidate, BondStrategyEvidence, BondSubmissionEvidence},
             dated_bond_settlement::{DynamicBondSettlementModule, NativeBondExecution},
         };
         use nautilus_common::messages::execution::{CancelOrder, SubmitOrder, TradingCommand, bond::BondCommandLane};
@@ -4377,6 +4379,18 @@ mod tests {
                     "test evidence unavailable");
                 Ok(BondSubmissionEvidence { quote: self.quote.clone(), fee_bound: self.fee,
                     source_sha256: "c".repeat(64) })
+            }
+            fn execution(&self, candidate: &BondExecutionCandidate<'_>) -> anyhow::Result<Option<NativeBondExecution>> {
+                if candidate.client_order_id != ClientOrderId::from("O-FILL") || candidate.now != self.quote.trade_at {
+                    return Ok(None);
+                }
+                assert_eq!(candidate.clean_price, Price::from("98.00"));
+                Ok(Some(NativeBondExecution {
+                    command_id: UUID4::from_bytes([7; 16]), instrument: candidate.instrument,
+                    client_order_id: candidate.client_order_id, trade_id: TradeId::new("trade-1"),
+                    quote: PublishedBondQuote { clean_percent: Decimal::from(98), ..self.quote.clone() },
+                    commission: self.fee, source_sha256: "e".repeat(64), max_age_ns: 0,
+                }))
             }
             fn cancellation(&self, _: &CancelOrder) -> anyhow::Result<String> { Ok("d".repeat(64)) }
         }
@@ -4436,7 +4450,9 @@ mod tests {
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add, ask,
                 0, 2, start, start)),
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, ask,
-                0, 3, 3_u64.into(), 3_u64.into())),
+                0, 3, trade, trade)),
+            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, ask,
+                0, 4, 3_u64.into(), 3_u64.into())),
         ], None, true, true).unwrap();
         let risk = engine.kernel.risk_engine.clone();
         let exec = engine.kernel.exec_engine.clone();
@@ -4466,24 +4482,18 @@ mod tests {
             )));
             assert_eq!(cache.borrow().order(&ids[1]).unwrap().status(), OrderStatus::Canceled);
             assert_eq!(handle.replay_book().unwrap().best_ask_size(), Some(Quantity::from(1)));
-            handle.match_registered_replay(&lane, NativeBondExecution {
-                command_id: UUID4::new(), instrument, client_order_id: ids[0],
-                trade_id: TradeId::new("trade-1"),
-                quote: PublishedBondQuote { clean_percent: Decimal::from(98), ..quote.clone() },
-                commission: fee, source_sha256: "e".repeat(64), max_age_ns: 1,
-            }).unwrap().unwrap();
-            assert!(handle.replay_book().unwrap().best_ask_size().is_none());
-            assert_eq!(cache.borrow().order(&ids[0]).unwrap().status(), OrderStatus::Filled);
+            assert_eq!(cache.borrow().order(&ids[0]).unwrap().status(), OrderStatus::Accepted);
             assert!(cache.borrow().positions(None, None, None, Some(&account), None).is_empty());
-            assert_eq!(handle.projection().revision(), 5);
+            assert_eq!(handle.projection().revision(), 4);
         });
         engine.kernel.clock.borrow_mut().set_time_alert_ns(
             "test-bond-strategy-route", trade, Some(TimeEventCallback::from(callback)), Some(false),
         ).unwrap();
         engine.run(Some(start), Some(6_u64.into()), None, false).unwrap();
         assert!(module.replay_book().unwrap().best_ask_size().is_none());
-        assert_eq!(module.replay_book().unwrap().sequence, 3);
+        assert_eq!(module.replay_book().unwrap().sequence, 4);
         let cache = engine.kernel.cache.borrow();
+        assert_eq!(cache.order(&ClientOrderId::from("O-FILL")).unwrap().status(), OrderStatus::Filled);
         assert_eq!(cache.order(&ClientOrderId::from("O-EXPIRE")).unwrap().status(), OrderStatus::Expired);
         assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
         assert_eq!(cache.account_for_venue(&venue).unwrap().balance(Some(currency)).unwrap().total,
