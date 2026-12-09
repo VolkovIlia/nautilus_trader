@@ -17,18 +17,20 @@
 //! margin wallet. The financial projection owns all position basis and VM;
 //! no generic execution event or native Position is generated.
 
-use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, HashSet}};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, HashSet}, fmt::Debug, rc::Rc};
 
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
+use nautilus_execution::matching_engine::bond::{BondReplayDepth, FuturesFillPreview, preview_reserved_futures_limit};
 use nautilus_model::{
     accounts::AccountAny,
-    data::Data,
+    data::{Data, OrderBookDelta, OrderBookDeltas},
     financial::{CashAuthority, DatedTerms, ExactMoney, FinancialAction, FinancialEvent,
         FinancialProjection, FinancialScope, FuturesClearingResult, FuturesClearingSchedule,
-        FuturesClearingSession, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, TermsBook, VariationFormula},
+        FuturesClearingSession, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula},
     identifiers::{AccountId, InstrumentId, Venue},
     types::Money,
+    instruments::FuturesContract,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -67,6 +69,30 @@ impl ScheduledFuturesOrderAction {
     }
 }
 
+/// Explicit fee and source provenance for a simulated execution. The caller
+/// must supply point-in-time fee evidence, not infer future actual trade fees.
+#[derive(Clone, Debug)]
+pub struct FuturesReplayFillEvidence {
+    pub trade_id: String,
+    pub source_sha256: String,
+    pub available_at: UnixNanos,
+    pub commission: ExactMoney,
+}
+
+/// Optional automatic matching policy. No synthetic fee, broker fill, or
+/// trade identity is manufactured when evidence is unavailable.
+pub trait FuturesReplayEvidence: Debug {
+    fn execution(&self, order: &FuturesOrderIntent, preview: &FuturesFillPreview, at: UnixNanos)
+        -> anyhow::Result<Option<FuturesReplayFillEvidence>>;
+}
+
+#[derive(Clone, Debug)]
+struct MarketMatching {
+    instrument: InstrumentId,
+    max_age_ns: u64,
+    evidence: Rc<dyn FuturesReplayEvidence>,
+}
+
 #[derive(Clone, Debug)]
 struct ReplayState {
     projection: FinancialProjection,
@@ -76,6 +102,8 @@ struct ReplayState {
     reservations: FuturesOrderReservations,
     last_clearing: Option<FuturesClearingResult>,
     native_margin: Option<(Money, Money)>,
+    depth: Option<BondReplayDepth>,
+    last_market_match: Option<UnixNanos>,
 }
 
 #[derive(Debug)]
@@ -99,6 +127,7 @@ pub struct DatedFuturesClearingModule {
     order_actions: Vec<ScheduledFuturesOrderAction>,
     fill_orders: BTreeMap<String, String>,
     deadlines: Vec<UnixNanos>,
+    matching: Option<MarketMatching>,
     initial: ReplayState,
     state: RefCell<State>,
 }
@@ -148,8 +177,8 @@ impl DatedFuturesClearingModule {
         let reservations = FuturesOrderReservations::new(scope.clone(), opening.currency)?;
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
-            reservations, last_clearing: None, native_margin: None };
-        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(),
+            reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None };
+        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None,
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
     }
@@ -190,6 +219,116 @@ impl DatedFuturesClearingModule {
         Ok(self)
     }
 
+    /// Enable single-instrument L3 matching for scheduled intents instead of
+    /// replaying pre-confirmed fills. Register the corresponding contract with
+    /// BacktestEngine::register_futures_market_replay before adding data.
+    ///
+    /// # Errors
+    /// Rejects mixed confirmed fills and simulated executions.
+    pub fn with_market_matching(mut self, instrument: InstrumentId, max_age_ns: u64,
+        evidence: Rc<dyn FuturesReplayEvidence>) -> anyhow::Result<Self> {
+        ensure!(instrument.venue == self.venue && self.matching.is_none()
+            && self.fills.is_empty() && self.fill_orders.is_empty()
+            && self.order_actions.iter().all(|action| match action {
+                ScheduledFuturesOrderAction::Reserve(order) => order.instrument == instrument,
+                ScheduledFuturesOrderAction::Cancel { .. } => true,
+            }), "market matching requires isolated single-instrument intents without confirmed fills");
+        self.matching = Some(MarketMatching { instrument, max_age_ns, evidence });
+        self.initial.depth = Some(BondReplayDepth::new(instrument));
+        self.state.get_mut().committed = self.initial.clone();
+        Ok(self)
+    }
+
+    pub(crate) fn validate_market_contract(&self, contract: &FuturesContract) -> anyhow::Result<()> {
+        let config = self.matching.as_ref().context("futures market matching is disabled")?;
+        ensure!(contract.id == config.instrument && contract.currency == self.opening.currency
+            && contract.ts_event <= contract.ts_init && contract.activation_ns < contract.expiration_ns,
+            "invalid native futures replay contract");
+        for action in &self.order_actions {
+            if let ScheduledFuturesOrderAction::Reserve(order) = action {
+                let terms = self.book.resolve(contract.id, order.at, order.at)?;
+                ensure!(contract.ts_init <= order.at && contract.activation_ns <= order.at
+                    && order.expires_at <= contract.expiration_ns
+                    && terms.money.currency == contract.currency
+                    && terms.money.price_increment == contract.price_increment.as_decimal()
+                    && terms.money.quantity_increment == contract.size_increment.as_decimal()
+                    && terms.money.lot_size == contract.lot_size.as_decimal(),
+                    "native futures contract differs from dated order terms");
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_market_delta(&self, delta: &OrderBookDelta, now: UnixNanos) -> anyhow::Result<()> {
+        let mut state = self.state.borrow_mut();
+        ensure!(!state.failed && state.pending.is_none(), "futures acknowledgement unresolved");
+        let depth = state.committed.depth.as_mut().context("missing futures market replay")?;
+        depth.apply_delta(delta, now)
+    }
+
+    pub(crate) fn apply_market_deltas(&self, deltas: &OrderBookDeltas, now: UnixNanos) -> anyhow::Result<()> {
+        let mut state = self.state.borrow_mut();
+        ensure!(!state.failed && state.pending.is_none(), "futures acknowledgement unresolved");
+        let depth = state.committed.depth.as_mut().context("missing futures market replay")?;
+        let mut staged = depth.clone();
+        for delta in &deltas.deltas { staged.apply_delta(delta, now)?; }
+        *depth = staged;
+        Ok(())
+    }
+
+    /// Snapshot of the executable simulated book, not the authoritative feed.
+    #[must_use]
+    pub fn executable_book(&self) -> Option<nautilus_model::orderbook::OrderBook> {
+        self.state.borrow().committed.depth.as_ref().map(|depth| depth.book().clone())
+    }
+
+    fn market_due(&self, state: &ReplayState, at: UnixNanos) -> bool {
+        state.depth.as_ref().is_some_and(|depth| depth.last_available() == Some(at))
+            && state.last_market_match != Some(at)
+    }
+
+    fn match_market(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
+        if !self.market_due(state, at) { return Ok(()); }
+        let config = self.matching.as_ref().context("missing futures matching config")?;
+        let depth = state.depth.as_mut().context("missing futures executable depth")?;
+        let mut orders: Vec<_> = state.reservations.orders().cloned().collect();
+        // Sides consume disjoint books. More aggressive price then admission
+        // time and stable identity within each side; no passive queue fills.
+        orders.sort_by(|a, b| {
+            let buy = a.side == Side::Buy;
+            (b.side == Side::Buy).cmp(&buy)
+                .then_with(|| if buy { b.limit.cmp(&a.limit) } else { a.limit.cmp(&b.limit) })
+                .then_with(|| a.at.cmp(&b.at)).then_with(|| a.id.cmp(&b.id))
+        });
+        for order in orders {
+            ensure!(order.instrument == config.instrument, "foreign futures reservation");
+            let Some(preview) = preview_reserved_futures_limit(depth.book(), &order, at, config.max_age_ns)?
+                else { continue; };
+            let Some(evidence) = config.evidence.execution(&order, &preview, at)? else { continue; };
+            ensure!(!evidence.available_at.is_zero() && evidence.available_at <= at
+                && !evidence.trade_id.is_empty() && evidence.trade_id.len() <= 480,
+                "invalid or future futures execution evidence");
+            let sequence = state.projection.last_sequence().unwrap_or(0).checked_add(1)
+                .context("futures match sequence overflow")?;
+            let event = FinancialEvent {
+                scope: state.projection.scope().clone(), event_id: format!("futures-match:{}", evidence.trade_id),
+                source_sha256: evidence.source_sha256, effective_at: at, available_at: at,
+                sequence, expected_revision: state.projection.revision(),
+                action: FinancialAction::Fill {
+                    position_id: order.position_id.clone(), instrument: order.instrument,
+                    terms_id: order.terms_id.clone(), treatment: PositionTreatment::Futures(order.formula),
+                    trade_id: evidence.trade_id, delta: if order.side == Side::Buy { order.quantity } else { -order.quantity },
+                    price: preview.price.as_decimal(), accrued_per_bond: None, commission: evidence.commission,
+                },
+            };
+            ensure!(depth.execute_futures(&mut state.reservations, &mut state.projection,
+                &self.book, &order.id, event, at, config.max_age_ns)?.is_some(),
+                "futures executable depth changed during staged match");
+        }
+        state.last_market_match = Some(at);
+        Ok(())
+    }
+
     /// Last acknowledged projection, including settled clearing basis.
     #[must_use]
     pub fn projection(&self) -> FinancialProjection { self.state.borrow().committed.projection.clone() }
@@ -223,7 +362,7 @@ impl DatedFuturesClearingModule {
 
     fn stage(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<ReplayState> {
         let mut next = state.clone();
-        if !self.order_actions.is_empty() {
+        if !self.order_actions.is_empty() || self.matching.is_some() {
             next.reservations.expire(at)?;
             while let Some(action) = self.order_actions.get(next.next_order_action).filter(|action| action.at() == at) {
                 match action {
@@ -260,6 +399,7 @@ impl DatedFuturesClearingModule {
         if next.clearing.next_deadline() == Some(at) {
             next.last_clearing = Some(next.clearing.advance(&mut next.projection, &self.book, at)?);
         }
+        self.match_market(&mut next, at)?;
         Ok(next)
     }
 }
@@ -291,9 +431,11 @@ impl SimulationModule for DatedFuturesClearingModule {
             && balance.total == expected && balance.locked == required.min(expected)
             && balance.free.checked_add(balance.locked) == Some(expected),
             "native futures wallet drift");
-        let Some(due) = self.next_boundary(&state.committed) else { return Ok(SimulationModuleResult::NotReady); };
-        ensure!(at <= due, "missed futures replay deadline");
-        if at < due { return Ok(SimulationModuleResult::NotReady); }
+        let due = self.next_boundary(&state.committed);
+        ensure!(due.is_none_or(|due| at <= due), "missed futures replay deadline");
+        if due != Some(at) && !self.market_due(&state.committed, at) {
+            return Ok(SimulationModuleResult::NotReady);
+        }
         let mut next = self.stage(&state.committed, at)?;
         let after = next.projection.balance(currency).context("missing staged futures wallet")?;
         ensure!(after >= 0, "negative futures cash requires a default handling policy");
