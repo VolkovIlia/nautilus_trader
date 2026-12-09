@@ -20,10 +20,11 @@ use nautilus_core::{
     datetime::datetime_to_unix_nanos, string::secret::SecretString, time::get_atomic_clock_realtime,
 };
 use nautilus_live::task::TaskGroup;
-use nautilus_model::{data::BarType, identifiers::{ClientId, Venue}};
+use nautilus_model::{data::BarType, enums::BookType, orderbook::OrderBook, identifiers::{ClientId, Venue}};
 
 use crate::{
     BarMapping,
+    market::MarketMapping,
     moex::{MoexIssClient, Security},
     tbank::{Environment, TBankClient},
 };
@@ -199,6 +200,58 @@ impl DataClient for RussianHistoryDataClient {
                     }
                 }
                 Err(error) => log::error!("historical bar request failed: {error:#}"),
+                _ => {}
+            }
+        })?;
+        Ok(())
+    }
+
+    fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
+        ensure!(self.connected, "market client is disconnected");
+        ensure!(self.tasks.len() < 4, "market request admission exhausted");
+        ensure!(request.params.is_none(), "provider-specific request params are unsupported");
+        let instrument = request.single_instrument_id()?;
+        let depth = request.depth.map_or(10, |n| n.get());
+        ensure!((1..=50).contains(&depth), "snapshot depth must be 1..=50");
+        let Provider::TBank(client) = &self.provider else {
+            anyhow::bail!("MOEX ISS current book is unsupported");
+        };
+        let mut selected = None;
+        for selection in self.selections.values() {
+            if let Selection::TBank(mapping, uid) = selection {
+                if mapping.bar_type.instrument_id() == instrument {
+                    let current = MarketMapping::from_bar(*mapping, uid)?;
+                    ensure!(selected.as_ref().is_none_or(|prior| prior == &current),
+                        "ambiguous T-Bank instrument mapping");
+                    selected = Some(current);
+                }
+            }
+        }
+        let mapping = selected.context("unmapped T-Bank instrument")?;
+        let client = client.clone();
+        let sender = self.sender.clone();
+        let cancel = self.tasks.cancellation_token();
+        let client_id = request.client_id.unwrap_or(self.id);
+        self.tasks.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                result = client.order_book(&mapping, depth) => result,
+            };
+            match result {
+                Ok(snapshot) if !cancel.is_cancelled() => {
+                    let mut book = OrderBook::new(instrument, BookType::L2_MBP);
+                    if let Err(error) = book.apply_depth(&snapshot.depth) {
+                        log::error!("T-Bank snapshot application failed: {error}");
+                        return;
+                    }
+                    let response = DataResponse::Book(BookResponse::new(request.request_id,
+                        client_id, instrument, book, None, None, snapshot.depth.ts_init, request.params));
+                    if sender.send(DataEvent::Response(response)).is_err() {
+                        log::error!("market data receiver closed");
+                    }
+                }
+                Err(error) => log::error!("T-Bank snapshot failed: {error:#}"),
                 _ => {}
             }
         })?;

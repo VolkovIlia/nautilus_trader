@@ -36,14 +36,14 @@ pub struct TBankClient {
 }
 
 #[derive(Deserialize)]
-struct Quotation {
+pub(crate) struct Quotation {
     #[serde(default)]
     units: Option<Value>,
     #[serde(default)]
     nano: i32,
 }
 
-fn integer(value: &Value) -> anyhow::Result<i64> {
+pub(crate) fn integer(value: &Value) -> anyhow::Result<i64> {
     match value {
         Value::String(s) => Ok(s.parse()?),
         Value::Number(n) => n.as_i64().context("invalid protobuf int64"),
@@ -52,7 +52,7 @@ fn integer(value: &Value) -> anyhow::Result<i64> {
 }
 
 impl Quotation {
-    fn decimal(&self) -> anyhow::Result<Decimal> {
+    pub(crate) fn decimal(&self) -> anyhow::Result<Decimal> {
         let units = self.units.as_ref().map(integer).transpose()?.unwrap_or(0);
         ensure!((-999_999_999..=999_999_999).contains(&self.nano), "invalid quotation nano");
         ensure!(units == 0 || self.nano == 0 || (units > 0) == (self.nano > 0),
@@ -150,7 +150,7 @@ impl TBankClient {
         decode(&serde_json::to_vec(&value)?, mapping, from, to, get_atomic_clock_realtime().get_time_ns())
     }
 
-    async fn post(&self, service: &str, method: &str, body: Value) -> anyhow::Result<Value> {
+    pub(crate) async fn post(&self, service: &str, method: &str, body: Value) -> anyhow::Result<Value> {
         let url = format!("{}tinkoff.public.invest.api.contract.v1.{service}/{method}", self.environment.base());
         let headers = HashMap::from([
             ("authorization".to_owned(), format!("Bearer {}", self.token.expose_secret())),

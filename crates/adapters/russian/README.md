@@ -32,3 +32,7 @@ Register `MoexDataClientFactory` or `TBankDataClientFactory` from the `data` mod
 Local compilation, formatting, CI and authenticated endpoint verification are pending. The fixture tests are source-level only until executed. Do not use for live trading.
 
 The V2 wheel exposes `nautilus_trader.adapters.russian` with `RussianBarMapping`, `MoexSecurity`, `MoexHistoryClient`, and `TBankHistoryClient`. These return native Bar values via asynchronous Rust HTTP requests; Python only provides configuration. No connection or order submission occurs on construction.
+
+## T-Bank current market data
+
+The native `market` module adds UID-checked REST L2 snapshots, optional two-sided QuoteTick, last exchange price, recent anonymous trades and trading status. A native DataClient book snapshot request returns a Nautilus OrderBook. No streaming completeness, continuous quote subscription or stable trade identity is claimed. Lot size and precision must come from authenticated current terms; the adapter rejects ambiguous mappings. The fork is independent of Everdeep and OsEngine at runtime.
