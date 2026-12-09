@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     accounts::fill_position_pnl,
-    enums::{AccountType, LiquiditySide, OrderSide},
+    enums::{AccountType, InstrumentClass, LiquiditySide, OrderSide},
     events::{AccountState, OrderFilled, account::state::BALANCES_SNAPSHOT_COMPLETE_INFO_KEY},
     fees::{MakerTakerFeeRates, calculate_maker_taker_commission},
     identifiers::{AccountId, InstrumentId},
@@ -341,6 +341,8 @@ impl BaseAccount {
         price: Price,
         use_quote_for_inverse: Option<bool>,
     ) -> anyhow::Result<Money> {
+        anyhow::ensure!(instrument.instrument_class() != InstrumentClass::Bond,
+            "bond reservation requires dated cash and title economics");
         match side {
             // A buy at a negative price settles as a credit rather than a debit, so it
             // reserves nothing. Clamping per order rather than after aggregation keeps a
@@ -382,6 +384,8 @@ impl BaseAccount {
         fill: &OrderFilled,
         position: Option<Position>,
     ) -> anyhow::Result<Vec<Money>> {
+        anyhow::ensure!(instrument.instrument_class() != InstrumentClass::Bond,
+            "bond fills require explicit settlement accounting");
         if let Some(commission) = fill.commission {
             amount(commission)?;
         }
