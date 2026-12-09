@@ -319,6 +319,66 @@ fn preview_futures_quantity(
         side, source_sequence: depth.sequence }))
 }
 
+/// Preview a forced close against the best currently executable L3 level.
+/// No liquidity, price or fee is invented; no opening reservation is required.
+pub fn preview_futures_liquidation(
+    depth: &OrderBook, projection: &FinancialProjection, terms: &TermsBook,
+    position_id: &str, now: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<Option<FuturesFillPreview>> {
+    let position = projection.position(position_id).context("missing liquidation position")?;
+    let qty = position.quantity();
+    ensure!(!qty.is_zero() && matches!(position.treatment(),
+        nautilus_model::financial::PositionTreatment::Futures(_))
+        && depth.instrument_id == position.instrument() && depth.book_type == BookType::L3_MBO,
+        "invalid futures liquidation inventory or depth");
+    if depth.update_count == 0 || depth.ts_last.is_zero() { return Ok(None); }
+    let age = now.as_u64().checked_sub(depth.ts_last.as_u64()).context("future liquidation depth")?;
+    if age > max_age_ns { return Ok(None); }
+    if let (Some(bid), Some(ask)) = (depth.best_bid_price(), depth.best_ask_price()) {
+        if bid >= ask { return Ok(None); }
+    }
+    let side = if qty > Decimal::ZERO { OrderSide::Sell } else { OrderSide::Buy };
+    let best = if side == OrderSide::Buy { depth.best_ask_price() } else { depth.best_bid_price() };
+    let Some(price) = best else { return Ok(None); };
+    let dated = terms.resolve(position.instrument(), now, now)?;
+    let lot = dated.money.lot_size;
+    ensure!(lot > Decimal::ZERO && lot.fract().is_zero() && qty.abs().fract().is_zero(),
+        "liquidation requires whole-contract lots");
+    let available = depth.get_orders_at_level(price, side).iter().try_fold(Decimal::ZERO, |sum, order| {
+        sum.checked_add(order.size.as_decimal()).context("liquidation liquidity overflow")
+    })?;
+    let capped = available.min(qty.abs());
+    let quantity = capped.checked_sub(capped.checked_rem(lot).context("invalid liquidation lot")?)
+        .context("liquidation quantity overflow")?;
+    if quantity.is_zero() { return Ok(None); }
+    dated.money.consideration(price.as_decimal(), quantity, QuantityUnit::Native)?;
+    let native = Quantity::from_decimal_dp(quantity, 0)?;
+    ensure!(native.as_decimal() == quantity, "inexact liquidation quantity");
+    Ok(Some(FuturesFillPreview { instrument: position.instrument(), price, quantity: native,
+        side, source_sequence: depth.sequence }))
+}
+
+/// Stage actual FIFO depth and a strictly risk-reducing financial fill.
+/// Failure never consumes historical liquidity.
+pub fn execute_futures_liquidation(
+    depth: &mut OrderBook, reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+    projection: &mut FinancialProjection, terms: &TermsBook, event: FinancialEvent,
+    now: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+    let FinancialAction::Fill { position_id, instrument, delta, price, .. } = &event.action
+        else { anyhow::bail!("expected sourced liquidation fill"); };
+    let Some(preview) = preview_futures_liquidation(depth, projection, terms, position_id, now, max_age_ns)?
+        else { return Ok(None); };
+    ensure!(*instrument == preview.instrument && *price == preview.price.as_decimal()
+        && delta.abs() == preview.quantity.as_decimal()
+        && (*delta > Decimal::ZERO) == (preview.side == OrderSide::Buy),
+        "liquidation evidence differs from executable slice");
+    let staged = stage_fifo_consumption(depth, preview.side, preview.price, preview.quantity)?;
+    let receipt = reservations.execute_cash_liquidation(projection, terms, event, now)?;
+    *depth = staged;
+    Ok(Some((preview, receipt)))
+}
+
 /// Owns the executable L3 replay depth and retains source order sizes separately.
 /// Replaying an absolute size update must not restore simulated consumption.
 /// Strict single-record sequences are required; snapshots and ambiguous
@@ -459,6 +519,14 @@ impl BondReplayDepth {
     ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
         execute_reserved_futures_slice(&mut self.depth, reservations, projection, terms,
             order_id, event, now, max_age_ns)
+    }
+
+    /// Execute a forced risk reduction against this source-debit-aware replay.
+    pub fn liquidate_futures(&mut self, reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        projection: &mut FinancialProjection, terms: &TermsBook, event: FinancialEvent,
+        now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+        execute_futures_liquidation(&mut self.depth, reservations, projection, terms, event, now, max_age_ns)
     }
 }
 
