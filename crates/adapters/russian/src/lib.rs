@@ -26,6 +26,7 @@ mod recovery;
 mod risk;
 pub mod tbank;
 
+mod automatic_recovery;
 mod common;
 mod subscriptions;
 

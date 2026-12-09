@@ -57,6 +57,7 @@ pub struct TBankReconciliationClient {
     max_pages:usize,
     connected:bool,
     sandbox:Option<SandboxMode>,
+    recovery_timer:Option<String>,
 }
 impl TBankReconciliationClient {
     /// Construct without network calls, and exclusively lock the existing journal.
@@ -72,16 +73,22 @@ impl TBankReconciliationClient {
         let inner=SandboxOrderClient::reopen(&config.journal_path,&config.broker_account,
             config.token.clone(),config.timeout_secs)?;
         Ok(Self{id,account,inner:Arc::new(Mutex::new(inner)),tasks:TaskGroup::new(),private_tasks:TaskGroup::new(),private_health:Default::default(),financial_sessions:None,instruments:config.instruments.clone(),
-            max_pages:config.max_operation_pages,connected:false,sandbox:None})
+            max_pages:config.max_operation_pages,connected:false,sandbox:None,recovery_timer:None})
     }
-    fn with_sandbox(mut self,config:&TBankSandboxExecutionConfig,trader:TraderId,cache:CacheView)
+    fn with_sandbox(mut self,config:&TBankSandboxExecutionConfig,trader:TraderId,cache:CacheView,clock:Rc<RefCell<dyn Clock>>)
         ->anyhow::Result<Self>{
         ensure!(config.max_age_ns>0&&config.max_age_ns<=120_000_000_000,
             "invalid sandbox freshness budget");
         ensure!(!config.reconciliation.instruments.is_empty(),"explicit instrument manifests required");
-        self.sandbox=Some(SandboxMode{trader,cache,book:Arc::new(TermsBook::new(config.terms.clone())?),
+        self.sandbox=Some(SandboxMode{trader,cache,clock,book:Arc::new(TermsBook::new(config.terms.clone())?),
             max_age_ns:config.max_age_ns});
         Ok(self)
+    }
+
+    fn cancel_recovery_timer(&mut self){
+        if let (Some(name),Some(mode))=(self.recovery_timer.take(),&self.sandbox){
+            if let Ok(mut clock)=mode.clock.try_borrow_mut(){clock.cancel_timer(&name);}
+        }
     }
 
     fn ready(&self)->anyhow::Result<()>{
@@ -137,6 +144,7 @@ impl ExecutionClient for TBankReconciliationClient{
     fn start(&mut self)->anyhow::Result<()>{Ok(())}
     fn stop(&mut self)->anyhow::Result<()>{
         self.connected=false;
+        self.cancel_recovery_timer();
         self.private_health.clear();
         self.financial_sessions=None;
         self.private_tasks.abort();
@@ -198,6 +206,26 @@ impl ExecutionClient for TBankReconciliationClient{
                     self.private_health.clear();
                     self.private_tasks.abort();
                     anyhow::bail!("account state receiver closed");
+                }
+            }
+            let install=(||->anyhow::Result<String>{
+                let name=format!("tbank-recovery-{}",self.id);
+                crate::automatic_recovery::AutoRecovery{
+                    owner:Arc::clone(&self.inner),cache:mode.cache.clone(),account:self.account,trader:mode.trader,
+                    health:self.private_health.clone(),sessions:self.financial_sessions.context("financial sessions absent")?,
+                    instruments:self.instruments.clone(),max_age:mode.max_age_ns,max_pages:self.max_pages,
+                    sender:try_get_exec_event_sender().context("execution event sender unavailable")?,
+                    spawner:self.tasks.spawner()?,
+                }.install(&mode.clock,&name)?;
+                Ok(name)
+            })();
+            match install{
+                Ok(name)=>self.recovery_timer=Some(name),
+                Err(error)=>{
+                    self.private_health.clear();
+                    self.private_tasks.abort();
+                    self.tasks.abort();
+                    return Err(error);
                 }
             }
         }
@@ -564,6 +592,7 @@ impl ClientConfig for TBankSandboxExecutionConfig{
 struct SandboxMode{
     trader:TraderId,
     cache:CacheView,
+    clock:Rc<RefCell<dyn Clock>>,
     book:Arc<TermsBook>,
     max_age_ns:u64,
 }
@@ -573,11 +602,11 @@ struct SandboxMode{
 pub struct TBankSandboxExecutionFactory;
 impl ExecutionClientFactory for TBankSandboxExecutionFactory{
     fn create(&self,trader:TraderId,name:&str,config:&dyn ClientConfig,cache:CacheView,
-        _:Rc<RefCell<dyn Clock>>)->anyhow::Result<Box<dyn ExecutionClient>>{
+        clock:Rc<RefCell<dyn Clock>>)->anyhow::Result<Box<dyn ExecutionClient>>{
         let config=config.as_any().downcast_ref::<TBankSandboxExecutionConfig>()
             .context("expected TBankSandboxExecutionConfig")?;
         let client=TBankReconciliationClient::new(ClientId::from(name),&config.reconciliation)?
-            .with_sandbox(config,trader,cache)?;
+            .with_sandbox(config,trader,cache,clock)?;
         Ok(Box::new(client))
     }
     fn name(&self)->&str{"TBANK_SANDBOX_EXECUTION"}

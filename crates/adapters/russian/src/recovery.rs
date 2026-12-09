@@ -60,48 +60,64 @@ fn match_fill(actual:&OrderFilled,expected:&FillReport)->anyhow::Result<()>{
 // worker. The journal is checked again under exclusive ownership before RPC.
 pub(crate) fn verify_applied(journal:&OrderJournal,account:AccountId,trader:TraderId,
     snapshots:&[(UUID4,OrderAny)])->anyhow::Result<()>{
-    let requests=journal.requests();
-    ensure!(requests.len()==snapshots.len(),"retained order inventory changed");
+    ensure!(journal.requests().len()==snapshots.len(),"retained order inventory changed");
     let mut seen=HashSet::new();
     journal.verify_private_inventory()?;
     for (id,order) in snapshots{
         ensure!(seen.insert(*id),"duplicate native order snapshot");
-        let intent=journal.order(*id).context("native snapshot lacks retained intent")?;
-        let obs=journal.latest(*id).context("unknown submission outcome")?;
-        ensure!(obs.status.is_terminal(),"active retained order prevents new admission");
-        let report=order_report(account,intent,obs)?;
-        ensure!(order.account_id()==Some(account)&&order.trader_id()==trader
-            &&Some(order.client_order_id())==report.client_order_id
-            &&order.instrument_id()==report.instrument_id
-            &&order.venue_order_id()==Some(report.venue_order_id)
-            &&Some(order.order_side())==report.order_side
-            &&order.order_type()==report.order_type
-            &&order.time_in_force()==report.time_in_force
-            &&order.quantity()==report.quantity
-            &&order.price()==report.price
-            &&order.status()==report.order_status
-            &&order.filled_qty()==report.filled_qty,
-            "native order is missing or differs from terminal broker state");
-        let expected=if obs.lots_executed==0{Vec::new()}else{
-            let matched=journal.matched_costs(*id).context("actual costs not retained")?;
-            fill_reports(account,intent,obs,matched)?
-        };
-        let mut by_id:HashMap<TradeId,&FillReport>=expected.iter().map(|f|(f.trade_id,f)).collect();
-        ensure!(by_id.len()==expected.len(),"duplicate expected trade");
-        // Inspect original events, not quantity_fills(), which deduplicates.
-        // Corrections are not yet supported by this bounded recovery policy.
-        for event in order.events(){
-            match event{
-                OrderEventAny::Filled(actual)=>{
-                    let expected=by_id.remove(&actual.trade_id).context("unexpected or duplicate native trade")?;
-                    match_fill(actual,expected)?;
-                }
-                OrderEventAny::FillVoided(_)=>anyhow::bail!("native fill correction requires explicit recovery"),
-                _=>{}
-            }
-        }
-        ensure!(by_id.is_empty(),"confirmed broker fill has not been applied to native order");
+        verify_order_applied(journal,account,trader,*id,order)?;
     }
+    Ok(())
+}
+
+/// A locally observed order may be missing a suffix of genuine fills, but
+/// must never contain an unknown, changed or duplicate fill. Return true only
+/// when the complete reported state is already present in the native cache.
+pub(crate) fn verify_report_prefix(order:&OrderAny,trader:TraderId,
+    report:&nautilus_model::reports::OrderStatusReport,fills:&[FillReport])->anyhow::Result<bool>{
+    ensure!(order.account_id()==Some(report.account_id)&&order.trader_id()==trader
+        &&Some(order.client_order_id())==report.client_order_id
+        &&order.instrument_id()==report.instrument_id
+        &&order.venue_order_id().is_none_or(|id|id==report.venue_order_id)
+        &&Some(order.order_side())==report.order_side
+        &&order.order_type()==report.order_type
+        &&order.time_in_force()==report.time_in_force
+        &&order.quantity()==report.quantity&&order.price()==report.price
+        &&order.filled_qty()<=report.filled_qty,
+        "native order identity or quantity conflicts with broker state");
+    let mut by_id:HashMap<TradeId,&FillReport>=fills.iter().map(|f|(f.trade_id,f)).collect();
+    ensure!(by_id.len()==fills.len(),"duplicate expected trade");
+    let mut applied=rust_decimal::Decimal::ZERO;
+    for event in order.events(){
+        match event{
+            OrderEventAny::Filled(actual)=>{
+                let expected=by_id.remove(&actual.trade_id).context("unexpected or duplicate native trade")?;
+                match_fill(actual,expected)?;
+                applied=applied.checked_add(actual.last_qty.as_decimal()).context("native fill quantity overflow")?;
+            }
+            OrderEventAny::FillVoided(_)=>anyhow::bail!("native fill correction requires explicit recovery"),
+            _=>{}
+        }
+    }
+    ensure!(applied==order.filled_qty().as_decimal(),"native fill event total differs from order");
+    let complete=by_id.is_empty()&&order.filled_qty()==report.filled_qty
+        &&order.status()==report.order_status&&order.venue_order_id()==Some(report.venue_order_id);
+    ensure!(!order.is_closed()||complete,"closed native order conflicts with broker state");
+    Ok(complete)
+}
+
+pub(crate) fn verify_order_applied(journal:&OrderJournal,account:AccountId,trader:TraderId,
+    id:UUID4,order:&OrderAny)->anyhow::Result<()>{
+    let intent=journal.order(id).context("native snapshot lacks retained intent")?;
+    let obs=journal.latest(id).context("unknown submission outcome")?;
+    ensure!(obs.status.is_terminal(),"active retained order prevents new admission");
+    let report=order_report(account,intent,obs)?;
+    let expected=if obs.lots_executed==0{Vec::new()}else{
+        let matched=journal.matched_costs(id).context("actual costs not retained")?;
+        fill_reports(account,intent,obs,matched)?
+    };
+    ensure!(verify_report_prefix(order,trader,&report,&expected)?,
+        "confirmed broker state has not been applied to native order");
     Ok(())
 }
 
