@@ -509,6 +509,7 @@ pub struct DynamicBondSettlementModule {
     state: RefCell<DynamicState>,
     equity_sampling: Option<BondEquitySampling>,
     native_order_cache: RefCell<Option<Rc<RefCell<Cache>>>>,
+    replay_depth: RefCell<Option<nautilus_execution::matching_engine::bond::BondReplayDepth>>,
 }
 
 const UTC_DAY_NS: u64 = 86_400_000_000_000;
@@ -627,7 +628,7 @@ impl DynamicBondSettlementModule {
         let projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![opening])?;
         Ok(Self { venue, account, opening, scope, book: TermsBook::new(terms)?, clock,
             state: RefCell::new(DynamicState { projection, pending: None, failed: false }),
-            equity_sampling: None, native_order_cache: RefCell::new(None) })
+            equity_sampling: None, native_order_cache: RefCell::new(None), replay_depth: RefCell::new(None) })
     }
 
     /// Opt in to automatic native portfolio sampling at opening, UTC day
@@ -677,6 +678,7 @@ impl DynamicBondSettlementModule {
             cache_ref.add_bond_definition(bond.clone(), &self.book)?;
         }
         *self.native_order_cache.borrow_mut() = Some(cache);
+        *self.replay_depth.borrow_mut() = Some(nautilus_execution::matching_engine::bond::BondReplayDepth::new(bond.id()));
         Ok(())
     }
 
@@ -819,6 +821,52 @@ impl DynamicBondSettlementModule {
         Ok(Some(notification))
     }
 
+    /// Route native L3 market data into the module-owned executable depth.
+    /// No financial event is generated from a market-data observation alone.
+    pub(crate) fn apply_replay_delta(&self, delta: &nautilus_model::data::OrderBookDelta) -> anyhow::Result<()> {
+        let now = self.clock.borrow().timestamp_ns();
+        self.replay_depth.borrow_mut().as_mut().context("missing registered bond replay")?
+            .apply_delta(delta, now)
+    }
+
+    /// Apply a complete source batch atomically. Individual records must still
+    /// obey the strict source sequencing contract of BondReplayDepth.
+    pub(crate) fn apply_replay_deltas(&self, deltas: &nautilus_model::data::OrderBookDeltas) -> anyhow::Result<()> {
+        let now = self.clock.borrow().timestamp_ns();
+        let mut slot = self.replay_depth.borrow_mut();
+        let depth = slot.as_mut().context("missing registered bond replay")?;
+        ensure!(deltas.instrument_id == depth.book().instrument_id && !deltas.deltas.is_empty()
+            && deltas.ts_init <= now, "invalid bond replay batch");
+        let mut staged = depth.clone();
+        for delta in &deltas.deltas {
+            staged.apply_delta(delta, now)?;
+        }
+        *depth = staged;
+        Ok(())
+    }
+
+    /// Inspect the current executable depth without exposing mutable book access.
+    /// # Errors
+    /// Returns an error if no strategy route has been registered.
+    pub fn replay_book(&self) -> anyhow::Result<nautilus_model::orderbook::OrderBook> {
+        Ok(self.replay_depth.borrow().as_ref().context("missing registered bond replay")?.book().clone())
+    }
+
+    /// Execute using market data already routed through BacktestEngine.
+    /// # Errors
+    /// Rejects missing depth, inconsistent evidence or financial admission errors.
+    pub fn match_registered_replay(&self, lane: &BondCommandLane, execution: NativeBondExecution)
+        -> anyhow::Result<Option<super::bond_order_notifications::BondOrderNotification>> {
+        let mut slot = self.replay_depth.try_borrow_mut().context("bond replay already borrowed")?;
+        let depth = slot.as_mut().context("missing registered bond replay")?;
+        let result = self.stage_replay_match(lane, depth, execution)?;
+        drop(slot);
+        if let Some((notification, mirrored)) = result {
+            if mirrored { Self::publish_native_notifications(std::slice::from_ref(&notification)); }
+            Ok(Some(notification))
+        } else { Ok(None) }
+    }
+
     /// Match a typed order against retained source-sequenced replay depth.
     /// The financial ledger, executable depth and native cache are committed
     /// together before publishing strategy notifications.
@@ -828,6 +876,17 @@ impl DynamicBondSettlementModule {
         depth: &mut nautilus_execution::matching_engine::bond::BondReplayDepth,
         execution: NativeBondExecution,
     ) -> anyhow::Result<Option<super::bond_order_notifications::BondOrderNotification>> {
+        let result = self.stage_replay_match(lane, depth, execution)?;
+        if let Some((notification, mirrored)) = result {
+            if mirrored { Self::publish_native_notifications(std::slice::from_ref(&notification)); }
+            Ok(Some(notification))
+        } else { Ok(None) }
+    }
+
+    fn stage_replay_match(&self, lane: &BondCommandLane,
+        depth: &mut nautilus_execution::matching_engine::bond::BondReplayDepth,
+        execution: NativeBondExecution,
+    ) -> anyhow::Result<Option<(super::bond_order_notifications::BondOrderNotification, bool)>> {
         ensure!(execution.instrument.venue == self.venue && execution.instrument == depth.book().instrument_id,
             "native bond match outside venue/instrument");
         let now = self.clock.borrow().timestamp_ns();
@@ -844,8 +903,7 @@ impl DynamicBondSettlementModule {
         state.projection = staged;
         *depth = staged_depth;
         drop(state);
-        if mirrored { Self::publish_native_notifications(std::slice::from_ref(&notification)); }
-        Ok(Some(notification))
+        Ok(Some((notification, mirrored)))
     }
 
     /// The caller authenticates and prepares events using the current clock,
@@ -1082,6 +1140,9 @@ impl SimulationModule for DynamicBondSettlementModule {
             self.scope.clone(), CashAuthority::Calculated, vec![self.opening],
         )?;
         *self.state.borrow_mut() = DynamicState { projection, pending: None, failed: false };
+        if let Some(depth) = self.replay_depth.borrow_mut().as_mut() {
+            *depth = nautilus_execution::matching_engine::bond::BondReplayDepth::new(depth.book().instrument_id);
+        }
         if let Some(sampling) = &self.equity_sampling {
             *sampling.schedule.borrow_mut() = BondSampleSchedule::default();
         }
