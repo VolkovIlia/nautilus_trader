@@ -394,6 +394,10 @@ impl Portfolio {
         book: &nautilus_model::financial::TermsBook,
         marks: &[crate::bond::BondMark], max_age_ns: u64,
     ) -> anyhow::Result<crate::bond::BondAccountSnapshot> {
+        anyhow::ensure!(!projection.committed_events().iter().any(|(event, _)|
+            matches!(&event.action, nautilus_model::financial::FinancialAction::ExternalCash {
+                reason: nautilus_model::financial::CashReason::Transfer, ..
+            })), "external transfers require flow-adjusted bond returns");
         let exact = self.bond_account_snapshot(account_id, projection, book, marks, max_age_ns)?;
         let money = |nanos| -> anyhow::Result<Money> {
             let decimal = Decimal::try_from_i128_with_scale(nanos, 9)?;
@@ -5178,6 +5182,92 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[test]
+    fn everdeep_bond_portfolio_native_samples_drive_checked_analyzer() {
+        use nautilus_model::{
+            accounts::CashAccount,
+            financial::{CashAuthority, DatedTerms, ExactMoney, FinancialAction, FinancialEvent,
+                FinancialProjection, FinancialScope, MarginRates, MoneyTerms, PublishedBondQuote,
+                QuoteConvention, TermsBook},
+            instruments::Bond,
+        };
+        use crate::bond::BondMark;
+        let mut portfolio = Portfolio::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::new(RefCell::new(Cache::new(None, None))), None,
+        );
+        let currency: Currency = "RUB".parse().unwrap();
+        let account_id = AccountId::from("MOEX-001");
+        let cash = Money::from("2000 RUB");
+        let day = 86_400_000_000_000_u64;
+        let start = UnixNanos::from(day + 1);
+        let final_at = UnixNanos::from(2 * day + 1);
+        let set_time = |portfolio: &Portfolio, at: UnixNanos| {
+            portfolio.clock.borrow_mut().as_any_mut().downcast_mut::<VirtualClock>().unwrap().set_time(at);
+        };
+        set_time(&portfolio, start);
+        let account = CashAccount::new(AccountState::new(
+            account_id, AccountType::Cash, vec![AccountBalance::new(cash, Money::zero(currency), cash)],
+            vec![], true, UUID4::new(), start, start, Some(currency),
+        ), true, false);
+        portfolio.cache.borrow_mut().add_account(AccountAny::Cash(account)).unwrap();
+        portfolio.register_bond_snapshot_account(account_id).unwrap();
+        assert!(portfolio.try_analyzer().is_err());
+        let scope = FinancialScope { dataset: "fixture".into(), environment: "backtest".into(),
+            account: account_id.to_string() };
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![ExactMoney { currency, amount_nanos: 2_000_000_000_000 }]).unwrap();
+        let instrument = InstrumentId::from("OFZ.MOEX");
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "bond".into(), instrument, effective_from: start, effective_to: None,
+            available_at: start, source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                },
+            },
+        }]).unwrap();
+        let bond = Bond::new(instrument, Symbol::from("OFZ"), start, (10 * day).into(),
+            start, start, 2, &book).unwrap();
+        portfolio.record_bond_snapshot(account_id, &projection, &book, &[], 0).unwrap();
+        let trade = UnixNanos::from(day + 2);
+        let quote = PublishedBondQuote {
+            instrument, terms_id: "bond".into(), trade_at: trade,
+            settlement_at: (3 * day).into(), available_at: trade,
+            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let fee = ExactMoney { currency, amount_nanos: 1_000_000_000 };
+        projection.apply(&book, FinancialEvent {
+            scope, event_id: "trade".into(), source_sha256: "c".repeat(64),
+            effective_at: trade, available_at: trade, sequence: 1, expected_revision: 0,
+            action: FinancialAction::ReserveBondFill {
+                position_id: "p".into(), trade_id: "trade".into(), quote: quote.clone(),
+                delta: Decimal::from(2), commission: fee,
+            },
+        }).unwrap();
+        set_time(&portfolio, final_at);
+        assert!(portfolio.build_snapshot(&account_id).is_none());
+        assert!(portfolio.try_analyzer().is_err());
+        let mark = BondMark { bond, quote: PublishedBondQuote {
+            trade_at: final_at, settlement_at: final_at, available_at: final_at,
+            clean_percent: Decimal::from(100), accrued_per_bond: Decimal::from(15), ..quote
+        }};
+        let snapshot = portfolio.record_bond_snapshot(account_id, &projection, &book, &[mark], 0).unwrap();
+        assert_eq!(snapshot.equity_nanos, 2_020_320_000_000);
+        assert_eq!(portfolio.snapshots(&account_id).len(), 2);
+        assert_eq!(portfolio.build_snapshot(&account_id).unwrap().total_equity, vec![Money::from("2020.32 RUB")]);
+        let analyzer = portfolio.try_analyzer().unwrap();
+        assert!((analyzer.total_pnl(Some(&currency), None).unwrap() - 20.32).abs() < 1e-8);
+        assert!(!analyzer.portfolio_returns().is_empty());
+        assert_eq!(portfolio.cache.borrow().account(&account_id).unwrap().balance(Some(currency)).unwrap().total, cash);
+        portfolio.reset();
+        assert!(portfolio.snapshots(&account_id).is_empty());
+        assert!(portfolio.try_analyzer().is_err());
+    }
 
     #[rstest]
     fn test_decimal_map_to_money_rejects_partial_currency_buckets() {
