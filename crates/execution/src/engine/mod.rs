@@ -141,6 +141,7 @@ pub struct ExecutionEngine {
     instrument_close_venues: AHashSet<Venue>,
     external_clients: HashSet<ClientId>,
     bond_cancel_routes: AHashMap<InstrumentId, BondCancelRoute>,
+    futures_cancel_routes: AHashMap<InstrumentId, BondCancelRoute>,
     pos_id_generator: PositionIdGenerator,
     config: ExecutionEngineConfig,
     command_count: Cell<u64>,
@@ -203,6 +204,7 @@ impl ExecutionEngine {
             instrument_close_venues: AHashSet::new(),
             external_clients,
             bond_cancel_routes: AHashMap::new(),
+            futures_cancel_routes: AHashMap::new(),
             pos_id_generator: PositionIdGenerator::new(trader_id, clock),
             config: config.unwrap_or_default(),
             command_count: Cell::new(0),
@@ -2236,6 +2238,20 @@ impl ExecutionEngine {
         self.bond_cancel_routes.contains_key(&instrument)
     }
 
+    /// Register the dedicated financial owner for cancellations of one futures contract.
+    pub fn register_futures_cancel_route(&mut self, instrument: InstrumentId, route: BondCancelRoute)
+        -> anyhow::Result<()> {
+        anyhow::ensure!(self.cache.borrow().instrument(&instrument).is_some_and(|i|
+            i.instrument_class() == nautilus_model::enums::InstrumentClass::Future)
+            && !self.futures_cancel_routes.contains_key(&instrument), "invalid or duplicate futures cancel route");
+        self.futures_cancel_routes.insert(instrument, route);
+        Ok(())
+    }
+
+    pub fn has_futures_cancel_route(&self, instrument: InstrumentId) -> bool {
+        self.futures_cancel_routes.contains_key(&instrument)
+    }
+
     fn reject_bond_cancel(&self, command: &CancelOrder, reason: &str) {
         let order = self.cache.borrow().order_owned(&command.client_order_id);
         let Some(order) = order else { return; };
@@ -2258,6 +2274,15 @@ impl ExecutionEngine {
 
         if self.config.debug {
             log::debug!("{RECV}{CMD} {command}");
+        }
+
+        if let TradingCommand::CancelOrder(cmd) = &command
+            && let Some(route) = self.futures_cancel_routes.get(&cmd.instrument_id)
+        {
+            if let Err(error) = route(cmd) {
+                self.reject_bond_cancel(cmd, &format!("{error:#}"));
+            }
+            return;
         }
 
         let is_bond_cancel = match &command {
@@ -3314,13 +3339,14 @@ impl ExecutionEngine {
     ) -> bool {
         // Native bond execution observations belong to the dated financial
         // ledger. Never let a percent quote enter immediate fill accounting.
-        if self.cache.borrow().instrument(&event.instrument_id()).is_some_and(|instrument|
-            instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
+        if (self.has_futures_cancel_route(event.instrument_id())
+            || self.cache.borrow().instrument(&event.instrument_id()).is_some_and(|instrument|
+                instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond))
             && !matches!(event, OrderEventAny::Denied(_) | OrderEventAny::Rejected(_)
                 | OrderEventAny::CancelDenied(_) | OrderEventAny::ModifyDenied(_)
                 | OrderEventAny::CancelRejected(_) | OrderEventAny::ModifyRejected(_))
         {
-            log::error!("Rejecting generic bond order event; dated financial routing required");
+            log::error!("Rejecting generic dated order event; dedicated financial routing required");
             return false;
         }
         let apply_position = matches!(application, PositionApplication::Apply);
