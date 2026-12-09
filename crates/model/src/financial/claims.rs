@@ -45,6 +45,15 @@ pub struct TitleMovement {
     pub settled_at: UnixNanos,
 }
 
+/// Explicit, independently sourced per-unit ACI before and after the ex boundary.
+/// The caller authenticates these values against their published terms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CouponAccrual {
+    pub date: jiff::civil::Date,
+    pub attached_per_unit: Decimal,
+    pub ex_per_unit: Decimal,
+}
+
 /// Complete publication required to detach a right. Empty funding is explicit zero.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entitlement {
@@ -54,6 +63,7 @@ pub struct Entitlement {
     pub terms_id: String,
     /// For coupons, the prior attached-ACI terms before the ex revision.
     pub attached_terms_id: Option<String>,
+    pub accrual: Option<CouponAccrual>,
     pub record_at: UnixNanos,
     pub ex_at: UnixNanos,
     pub payment_at: UnixNanos,
@@ -237,7 +247,7 @@ mod tests {
         let row = TitleMovement { title_id: "1".into(), position_id: "p".into(),
             quantity: Decimal::ONE, acquired_basis_nanos: 0, trade_at: at(1), settled_at: at(4) };
         let e = Entitlement { claim_id: "d".into(), instrument: "TEST.MOEX".parse().unwrap(),
-            kind: RightKind::Dividend, terms_id: "t".into(), attached_terms_id: None,
+            kind: RightKind::Dividend, terms_id: "t".into(), attached_terms_id: None, accrual: None,
             record_at: at(4), ex_at: at(4), payment_at: at(10), title_complete_through: at(4),
             calendar_id: "calendar".into(), titles: vec![row.clone(),
                 TitleMovement { title_id: "2".into(), settled_at: at(5), ..row.clone() },

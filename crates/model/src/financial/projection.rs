@@ -359,7 +359,7 @@ impl FinancialProjection {
                 let totals = title_totals(e, terms.money.quantity_increment, event.effective_at)?;
                 match e.kind {
                     RightKind::Dividend => {
-                        ensure!(e.attached_terms_id.is_none() &&
+                        ensure!(e.attached_terms_id.is_none() && e.accrual.is_none() &&
                             matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit),
                             "dividend requires per-security terms");
                     }
@@ -379,6 +379,11 @@ impl FinancialProjection {
                             attached.money.lot_size == terms.money.lot_size &&
                             attached.money.quantity_increment == terms.money.quantity_increment,
                             "detachment cannot change principal, currency or quantity units");
+                        let accrual = e.accrual.context("missing attached/ex ACI publication")?;
+                        let detached = quantity_add(accrual.attached_per_unit, -accrual.ex_per_unit)?;
+                        ensure!(detached >= Decimal::ZERO &&
+                            e.amount_per_unit.is_none_or(|amount| amount == detached),
+                            "ex terms retain or misstate detached coupon ACI");
                         for (id, (quantity, basis)) in &totals {
                             if quantity.is_zero() && *basis == 0 { continue; }
                             let pos = self.positions.get(id).context("missing coupon title position")?;
@@ -551,6 +556,65 @@ mod tests {
     }
 
     #[test]
+    fn coupon_detachment_moves_basis_without_cash_and_redemption_requires_ex_terms() {
+        let bond = MoneyTerms { currency: rub(), lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+            price_increment: Decimal::ONE, quotation: QuoteConvention::CleanPercent {
+                nominal: Decimal::from(1000), nominal_currency: rub(), nominal_fx: None },
+            margin: MarginRates::default() };
+        let attached = DatedTerms { id: "attached".into(), instrument: id(),
+            effective_from: 1_u64.into(), effective_to: Some(4_u64.into()),
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None, money: bond };
+        let ex = DatedTerms { id: "ex".into(), effective_from: 4_u64.into(), effective_to: None,
+            available_at: 4_u64.into(), source_sha256: "c".repeat(64),
+            supersedes: Some("attached".into()), ..attached.clone() };
+        let book = TermsBook::new(vec![attached, ex]).unwrap();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 10_000_000_000_000)]).unwrap();
+        let base = event(rub());
+        let open = FinancialEvent { action: FinancialAction::Fill {
+            position_id: "bond".into(), instrument: id(), terms_id: "attached".into(),
+            treatment: PositionTreatment::Bond, trade_id: "buy".into(),
+            delta: Decimal::from(2), price: Decimal::from(99), accrued_per_bond: Some(Decimal::new(1234, 2)),
+            commission: money(rub(), 0) }, ..base.clone() };
+        p.apply(&book, open).unwrap();
+        let before = p.balance(rub());
+        let right = Entitlement {
+            claim_id: "coupon".into(), instrument: id(), kind: RightKind::Coupon, terms_id: "ex".into(),
+            attached_terms_id: Some("attached".into()), accrual: Some(super::super::CouponAccrual {
+                date: "2026-12-09".parse().unwrap(), attached_per_unit: Decimal::new(1234, 2),
+                ex_per_unit: Decimal::ZERO,
+            }), record_at: 4_u64.into(), ex_at: 4_u64.into(), payment_at: 10_u64.into(),
+            title_complete_through: 4_u64.into(), calendar_id: "c".into(),
+            titles: vec![super::super::TitleMovement { title_id: "title".into(), position_id: "bond".into(),
+                quantity: Decimal::from(2), acquired_basis_nanos: 24_680_000_000,
+                trade_at: 2_u64.into(), settled_at: 3_u64.into() }],
+            amount_per_unit: Some(Decimal::new(1234, 2)), unavailable_reason: None, funding: vec![],
+        };
+        let detach = FinancialEvent { event_id: "detach".into(), source_sha256: "c".repeat(64),
+            effective_at: 4_u64.into(), available_at: 4_u64.into(), sequence: 2, expected_revision: 1,
+            action: FinancialAction::DetachRight(right.clone()), ..base.clone() };
+        let bad = FinancialEvent { action: FinancialAction::DetachRight(Entitlement {
+            amount_per_unit: Some(Decimal::ONE), ..right }), ..detach.clone() };
+        assert!(p.apply(&book, bad).is_err());
+        assert_eq!(p.revision(), 1);
+        assert!(p.claim("coupon").is_none());
+        assert_eq!(p.position("bond").unwrap().accrued_basis(), 24_680_000_000);
+        assert!(p.apply(&book, detach).unwrap().calculated_effects.is_empty());
+        assert_eq!(p.balance(rub()), before);
+        assert_eq!(p.position("bond").unwrap().accrued_basis(), 0);
+        assert_eq!(p.claim("coupon").unwrap().original_basis(), 24_680_000_000);
+        let payment = FinancialEvent { event_id: "paid".into(), effective_at: 10_u64.into(),
+            available_at: 10_u64.into(), sequence: 3, expected_revision: 2,
+            action: FinancialAction::PayRight(ClaimPayment { claim_id: "coupon".into(), instrument: id(),
+                kind: RightKind::Coupon, total: 24_680_000_000, paid: 24_680_000_000, tax: 0,
+                final_payment: true, supersedes: None, funding: vec![] }), ..base };
+        p.apply(&book, payment).unwrap();
+        assert_eq!(p.claim("coupon").unwrap().outstanding_basis(), 0);
+        assert_eq!(p.claim("coupon").unwrap().realized(), 0);
+        assert_eq!(p.balance(rub()), before.map(|x| x + 24_680_000_000));
+    }
+
+    #[test]
     fn fee_correction_reallocates_total_over_original_flip_targets() {
         let book = book();
         let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
@@ -594,7 +658,7 @@ mod tests {
             effective_at: 4_u64.into(), available_at: 4_u64.into(), sequence: 2, expected_revision: 1,
             action: FinancialAction::DetachRight(Entitlement {
                 claim_id: "div".into(), instrument: id(), kind: RightKind::Dividend,
-                terms_id: "t".into(), attached_terms_id: None, record_at: 4_u64.into(),
+                terms_id: "t".into(), attached_terms_id: None, accrual: None, record_at: 4_u64.into(),
                 ex_at: 4_u64.into(), payment_at: 10_u64.into(), title_complete_through: 4_u64.into(),
                 calendar_id: "c".into(), titles: vec![super::super::TitleMovement {
                     title_id: "title".into(), position_id: "p1".into(), quantity: Decimal::ONE,
