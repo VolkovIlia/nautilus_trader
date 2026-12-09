@@ -4893,6 +4893,65 @@ mod tests {
     }
 
     #[rstest]
+    fn moex_cash_schedule_futures_clearing_replays_wallet_and_resets() {
+        use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule, ScheduledFuturesFill};
+        use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
+            FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula};
+        use rust_decimal::Decimal;
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue = Venue::from("MOEX");
+        let account = AccountId::from("MOEX-001");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("FUT.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let money = |amount: i128| ExactMoney { currency, amount_nanos: amount * 1_000_000_000 };
+        let terms = DatedTerms {
+            id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
+                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+            },
+        };
+        let fill = |id: &str, at: u64, delta: i64, price: i64| ScheduledFuturesFill {
+            id: id.into(), source_sha256: "b".repeat(64), at: at.into(), available_at: at.into(),
+            position_id: "long".into(), instrument, terms_id: "future".into(), formula,
+            delta: Decimal::from(delta), price: Decimal::from(price), commission: money(0),
+        };
+        let session = FuturesClearingSession { id: "day".into(), at: 3_u64.into(),
+            marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
+                source_sha256: "a".repeat(64), available_at: 3_u64.into(), price: Decimal::from(110), formula }] };
+        let module = Rc::new(DatedFuturesClearingModule::new(venue, account, "futures-test".into(),
+            money(1000), vec![terms], vec![fill("open", 2, 1, 100), fill("close", 4, -1, 120)],
+            vec![session]).unwrap());
+        engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
+            .oms_type(OmsType::Netting).account_type(AccountType::Margin).book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("1000 RUB")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
+        for _ in 0..2 {
+            engine.run(Some(1_u64.into()), Some(5_u64.into()), None, false).unwrap();
+            assert_eq!(module.applied_count(), 1);
+            let report = module.last_clearing().unwrap();
+            assert_eq!(report.variation, money(100));
+            assert_eq!(report.initial_margin, money(150));
+            assert_eq!(module.projection().revision(), 3);
+            assert_eq!(module.projection().position("long").unwrap().quantity(), Decimal::ZERO);
+            {
+                let cache = engine.kernel.cache.borrow();
+                assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
+                let native = cache.account_for_venue(&venue).unwrap();
+                assert_eq!(native.balance(Some(currency)).unwrap().total, Money::from("1200 RUB"));
+            }
+            engine.reset().unwrap();
+            assert_eq!(module.applied_count(), 0);
+            assert_eq!(module.projection().revision(), 0);
+        }
+    }
+
+    #[rstest]
     fn moex_cash_schedule_runs_without_market_data_and_resets(){
         use crate::modules::dated_cash::{DatedCashAdjustment,DatedCashModule};
         use nautilus_model::financial::{CashReason,ExactMoney};
