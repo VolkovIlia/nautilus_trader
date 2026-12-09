@@ -384,7 +384,7 @@ impl BacktestEngine {
             && !self.kernel.exec_engine.borrow().has_bond_cancel_route(id), "duplicate bond strategy route");
         module.attach_native_order_cache(&lane, &bond, self.kernel.cache.clone())?;
         if exchange.borrow().book_type() == BookType::L3_MBO {
-            module.enable_registered_replay(id);
+            module.enable_registered_replay(id, lane.clone(), evidence.clone());
             exchange.borrow_mut().register_bond_replay_route(id, module.clone());
         }
         self.add_market_data_client_if_not_exists(id.venue);
@@ -2303,6 +2303,19 @@ impl BacktestEngine {
 
         self.settle_expired_option_variations(ts_now)?;
         self.run_venue_modules(ts_now, settlement_scope)?;
+        if !self.kernel.is_shutdown_requested() {
+            // Clone route handles before matching: fill callbacks may access
+            // the exchange, so never hold its RefCell borrow during dispatch.
+            for exchange in self.venues.values() {
+                let routes = exchange.borrow().automatic_bond_routes();
+                for module in routes {
+                    module.match_automatic_replay(ts_now)?;
+                    Self::drain_callbacks()?;
+                    self.drain_command_queues()?;
+                }
+            }
+            self.settle_venues(ts_now, settlement_scope)?;
+        }
         self.run_venue_liquidations(ts_now, settlement_scope)?;
         if !self.kernel.is_shutdown_requested() {
             let portfolio = self.kernel.portfolio.borrow().clone_shallow();
