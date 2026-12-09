@@ -405,6 +405,67 @@ mod tests {
     };
 
     #[test]
+    fn everdeep_futures_matching_consumes_l3_only_after_financial_admission() {
+        use nautilus_model::financial::{FuturesOrderIntent, FuturesOrderReservations,
+            PositionTreatment, Side, VariationFormula};
+        let currency = "RUB".parse().unwrap();
+        let instrument: InstrumentId = "FUT.MOEX".parse().unwrap();
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let terms = TermsBook::new(vec![DatedTerms {
+            id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
+                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+            },
+        }]).unwrap();
+        let scope = FinancialScope { dataset: "fixture".into(), environment: "backtest".into(), account: "MOEX-001".into() };
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(1000)]).unwrap();
+        let mut reservations = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        reservations.reserve(&projection, &terms, FuturesOrderIntent {
+            id: "order".into(), position_id: "position".into(), instrument, terms_id: "future".into(),
+            source_sha256: "a".repeat(64), formula, side: Side::Buy, quantity: Decimal::from(2),
+            limit: Decimal::from(101), fee_bound: money(5), at: 2_u64.into(), expires_at: 5_u64.into(),
+        }, 2_u64.into()).unwrap();
+        let mut depth = BondReplayDepth::new(instrument);
+        let price = Price::from("100");
+        let delta = |action, seq: u64, size: u64, at: u64| OrderBookDelta::new(
+            instrument, action, BookOrder::new(OrderSide::Sell, price, Quantity::from(size), 42),
+            0, seq, at.into(), at.into());
+        depth.apply_delta(&delta(BookAction::Add, 1, 1, 2), 2_u64.into()).unwrap();
+        let now = UnixNanos::from(3_u64);
+        let fill = |price: i64, fee: i128| FinancialEvent {
+            scope: scope.clone(), event_id: "fill".into(), source_sha256: "b".repeat(64),
+            effective_at: now, available_at: now, sequence: 1, expected_revision: 0,
+            action: FinancialAction::Fill {
+                position_id: "position".into(), instrument, terms_id: "future".into(),
+                treatment: PositionTreatment::Futures(formula), trade_id: "trade".into(),
+                delta: Decimal::from(2), price: Decimal::from(price), accrued_per_bond: None, commission: money(fee),
+            },
+        };
+        assert!(depth.execute_futures(&mut reservations, &mut projection, &terms, "order", fill(100, 5), now, 1)
+            .unwrap().is_none());
+        depth.apply_delta(&delta(BookAction::Update, 2, 3, 3), now).unwrap();
+        assert!(depth.execute_futures(&mut reservations, &mut projection, &terms, "order", fill(101, 5), now, 0).is_err());
+        assert!(depth.execute_futures(&mut reservations, &mut projection, &terms, "order", fill(100, 6), now, 0).is_err());
+        assert_eq!(projection.revision(), 0);
+        assert!(reservations.order("order").is_some());
+        assert_eq!(depth.book().best_ask_size(), Some(Quantity::from(3)));
+        let (preview, receipt) = depth.execute_futures(&mut reservations, &mut projection, &terms,
+            "order", fill(100, 5), now, 0).unwrap().unwrap();
+        assert_eq!(preview.quantity, Quantity::from(2));
+        assert_eq!(receipt.revision, 1);
+        assert_eq!(projection.balance(currency), Some(money(995).amount_nanos));
+        assert!(reservations.order("order").is_none());
+        assert_eq!(depth.book().best_ask_size(), Some(Quantity::from(1)));
+        depth.apply_delta(&delta(BookAction::Update, 3, 3, 4), 4_u64.into()).unwrap();
+        assert_eq!(depth.book().best_ask_size(), Some(Quantity::from(1)));
+    }
+
+    #[test]
     fn everdeep_bond_replay_depth_does_not_restore_consumed_orders() {
         let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
         let mut replay = BondReplayDepth::new(instrument);
