@@ -39,10 +39,12 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Native monetary and dated terms tests
-        run: cargo test --locked -p nautilus-model --lib financial::
+        run: cargo test --locked -p nautilus-model --lib financial
       - name: Russian market adapter tests
         run: cargo test --locked -p nautilus-russian
       - name: Standard precision adapter tests
         run: cargo test --locked -p nautilus-russian --no-default-features
       - name: Python interface type check
-        run: cargo check --locked -p nautilus-russian --features python
+        run: |
+          cargo check --locked -p nautilus-russian --features python
+          cargo check --locked -p nautilus-model --features python
