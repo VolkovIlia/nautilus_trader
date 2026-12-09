@@ -385,6 +385,41 @@ mod tests {
     use crate::orders::tests::prepared;
 
     #[test]
+    fn private_trades_survive_restart_and_conflicting_ids_are_refused(){
+        use crate::orders::BrokerOrderStatus;
+        use nautilus_model::enums::OrderSide;
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("private.jsonl");
+        let order=prepared();
+        let mut journal=OrderJournal::create(&path,order.account()).unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        let fact=PrivateTrade{trade_id:"trade-1".into(),quantity:10,
+            quote_nanos:100_250_000_000,execution_at:12_u64.into()};
+        let batch=PrivateTradeBatch{session:UUID4::new(),ordinal:2,stream_id:"stream".into(),
+            account:order.account().into(),venue_order_id:"venue".into(),instrument_uid:order.uid().into(),
+            side:OrderSide::Buy,created_at:13_u64.into(),received_at:14_u64.into(),
+            trades:vec![fact.clone()]};
+        // Private evidence may arrive before the unary response binds the alias.
+        journal.observe_private(batch.clone()).unwrap();
+        assert!(journal.private_trades_for(order.request_id()).is_err());
+        journal.observe(BrokerOrderObservation{request_id:order.request_id(),venue_order_id:"venue".into(),
+            status:BrokerOrderStatus::Partial,lots_requested:2,lots_executed:1,
+            actual_commission:None,stages:vec![],observed_at:15_u64.into(),
+            order_date:Some(11_u64.into())}).unwrap();
+        assert_eq!(journal.private_trades_for(order.request_id()).unwrap(),vec![fact.clone()]);
+        assert!(journal.observe_private(batch.clone()).is_err());
+        let mut replay=batch.clone();
+        replay.ordinal=3;
+        journal.observe_private(replay.clone()).unwrap();
+        replay.ordinal=4;
+        replay.trades[0].quantity=20;
+        assert!(journal.observe_private(replay).is_err());
+        drop(journal);
+        let journal=OrderJournal::reopen(&path,order.account()).unwrap();
+        assert_eq!(journal.private_trades_for(order.request_id()).unwrap(),vec![fact]);
+    }
+
+    #[test]
     fn submission_identity_is_durable_and_scope_locked() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("orders.jsonl");

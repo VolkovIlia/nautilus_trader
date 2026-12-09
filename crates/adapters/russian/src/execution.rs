@@ -126,6 +126,12 @@ impl SandboxOrderClient {
         if obs.lots_executed==0 {return Ok(Vec::new());}
         let order=self.journal.order(request_id).context("unknown original request")?;
         let stages=self.journal.stages(request_id).context("missing stage inventory")?;
+        let private=self.journal.private_trades_for(request_id)?;
+        // Historic orders may predate private capture. Where private evidence
+        // exists, require complete agreement, never ignore a conflicting prefix.
+        if !private.is_empty(){
+            crate::reports::verify_private_spot(order,&stages,&private,verified)?;
+        }
         let matched=crate::reconciliation::terminal_costs(&self.client,order,&obs,&stages,verified,max_pages).await?;
         crate::reports::fill_reports(account,order,&obs,&matched)
     }

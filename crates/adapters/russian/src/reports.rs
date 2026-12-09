@@ -186,6 +186,33 @@ pub fn match_terminal_costs(order: &PreparedOrder, obs: &BrokerOrderObservation,
         .map(|(stage,amount_nanos)|AllocatedTradeCost{stage,commission:ExactMoney{currency:actual.currency,amount_nanos}}).collect() })
 }
 
+/// Cross-check retained private facts against actual unary stages for spot
+/// orders. Private quantities are security units, not lots. This never
+/// interprets a bond percentage or a derivative point quotation as money.
+///
+/// # Errors
+/// Rejects missing or extra trades, inconsistent quantity, quote or timestamp.
+pub fn verify_private_spot(order:&PreparedOrder, stages:&[BrokerFillStage],
+    private:&[crate::private_stream::PrivateTrade], verified:&VerifiedInstrument)
+    ->anyhow::Result<()>{
+    ensure!(matches!(verified.manifest.family,InstrumentFamily::Share|InstrumentFamily::Fund)
+        &&verified.manifest.mapping.instrument==order.instrument()
+        &&verified.manifest.mapping.uid==order.uid(),"private spot comparison requires verified spot identity");
+    ensure!(private.len()==stages.len()&&!private.is_empty(),"private execution coverage incomplete");
+    let mut by_id=HashMap::new();
+    for stage in stages{
+        ensure!(by_id.insert(stage.trade_id.as_str(),stage).is_none(),"duplicate unary trade");
+    }
+    for trade in private{
+        let stage=by_id.remove(trade.trade_id.as_str()).context("private trade missing from unary stages")?;
+        ensure!(trade.quantity==order.native_units(stage.lots)?
+            &&trade.quote_nanos==stage.price.amount_nanos
+            &&trade.execution_at==stage.execution_at,"private and unary execution facts disagree");
+    }
+    ensure!(by_id.is_empty(),"unary execution missing from private facts");
+    Ok(())
+}
+
 /// Convert matched spot trade facts into native FillReports without silently
 /// rounding the allocated fees or assigning a guessed maker/taker side.
 pub fn fill_reports(account: AccountId, order:&PreparedOrder, obs:&BrokerOrderObservation,
