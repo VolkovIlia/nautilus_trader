@@ -5405,11 +5405,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false)]
-    #[case(true)]
-    fn moex_cash_schedule_futures_runtime_commands_match_and_expire(#[case] mirror: bool) {
+    #[case(false, false)]
+    #[case(true, false)]
+    #[case(true, true)]
+    fn moex_cash_schedule_futures_runtime_commands_match_and_expire(#[case] mirror: bool, #[case] routed: bool) {
         use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule, FuturesReplayEvidence, FuturesReplayFillEvidence};
-        use nautilus_common::messages::execution::{SubmitOrder, CancelOrder, futures::FuturesCommandLane};
+        use nautilus_common::messages::execution::{SubmitOrder, CancelOrder, TradingCommand, futures::FuturesCommandLane};
         use nautilus_model::financial::{TermsBook, FuturesOrderIntent};
         use nautilus_model::{data::{OrderBookDelta, order::BookOrder}, enums::BookAction, instruments::FuturesContract};
         use nautilus_execution::matching_engine::bond::FuturesFillPreview;
@@ -5486,10 +5487,14 @@ mod tests {
             .currency(currency).price_precision(0).price_increment(Price::from("1"))
             .multiplier(Quantity::from(1)).lot_size(Quantity::from(1))
             .ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();
-        let runtime = if mirror {
-            engine.register_futures_runtime_with_cache(module.clone(), contract, lane).unwrap()
+        let runtime = if routed {
+            engine.register_futures_strategy_route(module.clone(), contract, lane,
+                Rc::new(move |_, _| Ok((formula, money(5))))).unwrap();
+            None
+        } else if mirror {
+            Some(engine.register_futures_runtime_with_cache(module.clone(), contract, lane).unwrap())
         } else {
-            engine.register_futures_runtime(module.clone(), contract, lane).unwrap()
+            Some(engine.register_futures_runtime(module.clone(), contract, lane).unwrap())
         };
         let ask = BookOrder::new(OrderSide::Sell, Price::from("100"), Quantity::from(1), 1);
         let bid = BookOrder::new(OrderSide::Buy, Price::from("120"), Quantity::from(1), 2);
@@ -5500,7 +5505,7 @@ mod tests {
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add, bid, 0, 4, 8_u64.into(), 8_u64.into())),
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, bid, 0, 5, 9_u64.into(), 9_u64.into())),
         ], None, true, true).unwrap();
-        assert!(runtime.submit(&buy, formula, money(5)).is_err());
+        if let Some(runtime) = &runtime { assert!(runtime.submit(&buy, formula, money(5)).is_err()); }
         let published = Rc::new(RefCell::new(Vec::new()));
         let received = published.clone();
         msgbus::subscribe_order_events(
@@ -5518,25 +5523,37 @@ mod tests {
             let commands = runtime.clone();
             let cache = engine.kernel.cache.clone();
             let initial_orders = [buy_order.clone(), expires_order.clone(), canceled_order.clone()];
+            let risk = engine.kernel.risk_engine.clone();
             let open: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
                 if mirror {
                     for (order, command) in initial_orders.iter().zip([&buy, &expires, &canceled]) {
                         cache.borrow_mut().add_order(order.clone(), command.position_id, None, false).unwrap();
                     }
                 }
-                commands.submit(&buy, formula, money(5)).unwrap();
-                commands.submit(&expires, formula, money(5)).unwrap();
-                commands.submit(&canceled, formula, money(5)).unwrap();
-                assert!(commands.submit(&buy, formula, money(5)).is_err());
+                if let Some(commands) = &commands {
+                    commands.submit(&buy, formula, money(5)).unwrap();
+                    commands.submit(&expires, formula, money(5)).unwrap();
+                    commands.submit(&canceled, formula, money(5)).unwrap();
+                    assert!(commands.submit(&buy, formula, money(5)).is_err());
+                } else {
+                    for command in [&buy, &expires, &canceled] {
+                        risk.borrow_mut().execute(TradingCommand::SubmitOrder(command.clone()));
+                    }
+                }
             });
             engine.kernel.clock.borrow_mut().set_time_alert_ns(
                 "test-futures-runtime-open", 2_u64.into(), Some(TimeEventCallback::from(open)), Some(false),
             ).unwrap();
             let cancel = cancel.clone();
             let commands = runtime.clone();
+            let execution = engine.kernel.exec_engine.clone();
             let cancel_callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
-                commands.cancel(&cancel).unwrap();
-                assert!(commands.cancel(&cancel).is_err());
+                if let Some(commands) = &commands {
+                    commands.cancel(&cancel).unwrap();
+                    assert!(commands.cancel(&cancel).is_err());
+                } else {
+                    execution.borrow().execute(TradingCommand::CancelOrder(cancel.clone()));
+                }
             });
             engine.kernel.clock.borrow_mut().set_time_alert_ns(
                 "test-futures-runtime-cancel", 3_u64.into(), Some(TimeEventCallback::from(cancel_callback)), Some(false),
@@ -5545,11 +5562,16 @@ mod tests {
             let sell_order = sell_order.clone();
             let cache = engine.kernel.cache.clone();
             let commands = runtime.clone();
+            let risk = engine.kernel.risk_engine.clone();
             let close: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
                 if mirror {
                     cache.borrow_mut().add_order(sell_order.clone(), sell.position_id, None, false).unwrap();
                 }
-                commands.submit(&sell, formula, money(5)).unwrap();
+                if let Some(commands) = &commands {
+                    commands.submit(&sell, formula, money(5)).unwrap();
+                } else {
+                    risk.borrow_mut().execute(TradingCommand::SubmitOrder(sell.clone()));
+                }
             });
             engine.kernel.clock.borrow_mut().set_time_alert_ns(
                 "test-futures-runtime-close", 6_u64.into(), Some(TimeEventCallback::from(close)), Some(false),
