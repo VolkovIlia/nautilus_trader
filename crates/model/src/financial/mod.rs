@@ -21,11 +21,13 @@
 mod accrual;
 mod arithmetic;
 mod position;
+mod projection;
 mod terms;
 mod wire;
 
 pub use accrual::DayCount;
 pub use position::{FinancialPosition, PositionEffects, PositionTreatment};
+pub use projection::{CashAuthority, CashReason, FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope};
 pub use terms::{
     BondConsideration, DatedTerms, ExactMoney, MarginKind, MarginRates, MoneyTerms, QuantityUnit,
     QuoteConvention, Side, TermsBook, VariationFormula, variation_margin,

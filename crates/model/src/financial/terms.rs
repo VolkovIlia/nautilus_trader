@@ -341,6 +341,12 @@ impl TermsBook {
         Ok(Self { versions: index })
     }
 
+    /// Retrieves an explicitly named historical version without a new as-of lookup.
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<&DatedTerms> {
+        self.versions.get(id)
+    }
+
     /// Resolves the unique eligible version; explicit supersession is required for overlaps.
     ///
     /// # Errors

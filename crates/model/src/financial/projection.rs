@@ -1,0 +1,367 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+//! In-memory research projection with staged, idempotent financial transitions.
+//!
+//! This is not the live execution engine or a durable broker journal. The caller
+//! must authenticate source evidence before admission and persist events itself.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, ensure};
+use nautilus_core::UnixNanos;
+use rust_decimal::Decimal;
+
+use crate::{identifiers::InstrumentId, types::Currency};
+
+use super::{ExactMoney, FinancialPosition, PositionEffects, PositionTreatment, TermsBook};
+
+/// Authority over account cash. Calculated deltas never overwrite broker cash.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CashAuthority {
+    Calculated,
+    BrokerReported,
+}
+
+/// An isolated account and dataset. Neither sandbox nor production can share receipts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FinancialScope {
+    pub dataset: String,
+    pub environment: String,
+    pub account: String,
+}
+
+/// Explicit event payload. A fill represents a single financial position cycle.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FinancialAction {
+    Fill {
+        position_id: String,
+        instrument: InstrumentId,
+        terms_id: String,
+        treatment: PositionTreatment,
+        trade_id: String,
+        delta: Decimal,
+        price: Decimal,
+        accrued_per_bond: Option<Decimal>,
+        commission: ExactMoney,
+    },
+    Clearing {
+        position_id: String,
+        instrument: InstrumentId,
+        terms_id: String,
+        price: Decimal,
+    },
+    Principal {
+        position_id: String,
+        instrument: InstrumentId,
+        previous_terms_id: String,
+        terms_id: String,
+        paid: ExactMoney,
+    },
+    /// A sourced external cash transfer or tax debit; not a trade or coupon event.
+    ExternalCash {
+        money: ExactMoney,
+        reason: CashReason,
+    },
+    /// Authoritative observed absolute balance; never a calculated delta.
+    ReportedBalance {
+        money: ExactMoney,
+    },
+}
+
+/// Only explicitly supported non-trade cash movements.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CashReason {
+    Transfer,
+    Tax,
+}
+
+/// Scoped, ordered financial input. A structural digest is not source authentication.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinancialEvent {
+    pub scope: FinancialScope,
+    pub event_id: String,
+    pub source_sha256: String,
+    pub effective_at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub sequence: u64,
+    pub expected_revision: u64,
+    pub action: FinancialAction,
+}
+
+/// Immutable receipt of an accepted transition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinancialReceipt {
+    pub event_id: String,
+    pub revision: u64,
+    pub calculated_effects: Vec<ExactMoney>,
+    pub cash_applied: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PositionRecord {
+    state: FinancialPosition,
+    terms_id: String,
+}
+
+/// A single-owner, in-memory projection. Stage all changes before committing them.
+/// Unknown opening balances are not silently treated as zero.
+#[derive(Debug)]
+pub struct FinancialProjection {
+    scope: FinancialScope,
+    authority: CashAuthority,
+    revision: u64,
+    last_sequence: Option<u64>,
+    last_effective: Option<UnixNanos>,
+    balances: HashMap<Currency, i128>,
+    positions: HashMap<String, PositionRecord>,
+    trades: HashMap<(InstrumentId, String), String>,
+    receipts: HashMap<String, (FinancialEvent, FinancialReceipt)>,
+}
+
+fn valid_identity(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 512 && s.trim() == s
+}
+
+fn effects(value: PositionEffects) -> Vec<ExactMoney> {
+    let mut result = vec![value.consideration];
+    result.extend(value.commission);
+    result
+}
+
+fn stage_cash(balances: &HashMap<Currency, i128>, changes: &[ExactMoney])
+    -> anyhow::Result<HashMap<Currency, i128>> {
+    let mut staged = HashMap::new();
+    for money in changes {
+        if money.amount_nanos == 0 {
+            continue;
+        }
+        let old = staged.get(&money.currency).or_else(|| balances.get(&money.currency))
+            .context("opening cash for effect currency is unavailable")?;
+        staged.insert(money.currency, old.checked_add(money.amount_nanos)
+            .context("cash overflow")?);
+    }
+    Ok(staged)
+}
+
+impl FinancialProjection {
+    /// Constructs a new scope with explicit opening cash in each known currency.
+    ///
+    /// # Errors
+    /// Rejects malformed scope or duplicate opening currencies.
+    pub fn new(scope: FinancialScope, authority: CashAuthority, opening: Vec<ExactMoney>)
+        -> anyhow::Result<Self> {
+        ensure!(valid_identity(&scope.dataset) && valid_identity(&scope.account) &&
+            valid_identity(&scope.environment), "invalid account scope");
+        let mut balances = HashMap::new();
+        for money in opening {
+            ensure!(balances.insert(money.currency, money.amount_nanos).is_none(),
+                "duplicate opening cash currency");
+        }
+        Ok(Self { scope, authority, revision: 0, last_sequence: None, last_effective: None,
+            balances, positions: HashMap::new(), trades: HashMap::new(), receipts: HashMap::new() })
+    }
+
+    #[must_use]
+    pub const fn revision(&self) -> u64 { self.revision }
+
+    #[must_use]
+    pub fn balance(&self, currency: Currency) -> Option<i128> {
+        self.balances.get(&currency).copied()
+    }
+
+    #[must_use]
+    pub fn position(&self, id: &str) -> Option<&FinancialPosition> {
+        self.positions.get(id).map(|record| &record.state)
+    }
+
+    /// Applies a staged transition. Identical event replay returns its old receipt;
+    /// conflicting event identity, stale revision, unknown terms or invalid cash fail
+    /// without changing positions, cash, trade identities or receipt history.
+    ///
+    /// # Errors
+    /// Rejects unsupported transitions, bad scope/chronology, arithmetic or evidence conflicts.
+    #[expect(clippy::too_many_lines)]
+    pub fn apply(&mut self, book: &TermsBook, event: FinancialEvent)
+        -> anyhow::Result<FinancialReceipt> {
+        ensure!(event.scope == self.scope, "financial scope mismatch");
+        ensure!(valid_identity(&event.event_id), "invalid event identity");
+        if let Some((prior, receipt)) = self.receipts.get(&event.event_id) {
+            ensure!(prior == &event, "conflicting financial event identity");
+            return Ok(receipt.clone());
+        }
+        ensure!(event.expected_revision == self.revision, "stale financial projection");
+        ensure!(event.source_sha256.len() == 64 && event.source_sha256.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)), "invalid evidence digest");
+        ensure!(event.effective_at <= event.available_at, "event is not yet available");
+        ensure!(self.last_sequence.is_none_or(|last| event.sequence > last),
+            "out-of-order source sequence");
+        ensure!(self.last_effective.is_none_or(|last| event.effective_at >= last),
+            "out-of-order financial event");
+        let revision = self.revision.checked_add(1).context("projection revision overflow")?;
+        let mut replacement = None;
+        let mut trade = None;
+        let mut reported = None;
+        let changes = match &event.action {
+            FinancialAction::Fill { position_id, instrument, terms_id, treatment, trade_id,
+                delta, price, accrued_per_bond, commission } => {
+                ensure!(valid_identity(position_id) && valid_identity(trade_id), "invalid fill identity");
+                let key = (*instrument, trade_id.clone());
+                ensure!(!self.trades.contains_key(&key), "trade already applied under another event");
+                let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
+                ensure!(&terms.id == terms_id, "fill terms identity mismatch");
+                let empty = FinancialPosition::empty(*instrument, *treatment, terms.money.currency);
+                let prior = self.positions.get(position_id).map_or(&empty, |r| &r.state);
+                ensure!(prior.instrument() == *instrument && prior.treatment() == *treatment,
+                    "position identity/treatment mismatch");
+                let (state, effect) = prior.prepare_fill(terms.money, trade_id, event.effective_at,
+                    *delta, *price, *accrued_per_bond, *commission)?;
+                replacement = Some((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                trade = Some(key);
+                effects(effect)
+            }
+            FinancialAction::Clearing { position_id, instrument, terms_id, price } => {
+                let prior = self.positions.get(position_id).context("unknown clearing position")?;
+                ensure!(prior.state.instrument() == *instrument, "clearing instrument mismatch");
+                let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
+                ensure!(&terms.id == terms_id && terms.source_sha256 == event.source_sha256,
+                    "clearing terms/source mismatch");
+                let (state, effect) = prior.state.prepare_clearing(terms.money, event.effective_at, *price)?;
+                replacement = Some((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                effects(effect)
+            }
+            FinancialAction::Principal { position_id, instrument, previous_terms_id, terms_id, paid } => {
+                let prior = self.positions.get(position_id).context("unknown principal position")?;
+                ensure!(prior.state.instrument() == *instrument && &prior.terms_id == previous_terms_id,
+                    "principal predecessor mismatch");
+                let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
+                ensure!(&terms.id == terms_id && terms.source_sha256 == event.source_sha256,
+                    "principal terms/source mismatch");
+                let old = book.get(previous_terms_id).context("missing prior terms")?;
+                ensure!(old.instrument == *instrument && old.available_at <= event.available_at,
+                    "invalid prior terms evidence");
+                let (state, effect) = prior.state.prepare_principal(old.money, terms.money,
+                    event.effective_at, *paid)?;
+                replacement = Some((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                effects(effect)
+            }
+            FinancialAction::ExternalCash { money, reason } => {
+                ensure!(*reason != CashReason::Tax || money.amount_nanos <= 0, "tax debit must not be positive");
+                vec![*money]
+            }
+            FinancialAction::ReportedBalance { money } => {
+                ensure!(self.authority == CashAuthority::BrokerReported,
+                    "reported balance cannot override calculated cash");
+                reported = Some(*money);
+                Vec::new()
+            }
+        };
+        let staged = if self.authority == CashAuthority::Calculated {
+            stage_cash(&self.balances, &changes)?
+        } else {
+            HashMap::new()
+        };
+        let cash_applied = reported.is_some() || !staged.is_empty();
+
+        // Commit only after all fallible domain checks. No external I/O is performed.
+        if let Some((id, state)) = replacement {
+            self.positions.insert(id, state);
+        }
+        if let Some(key) = trade {
+            self.trades.insert(key, event.event_id.clone());
+        }
+        self.balances.extend(staged);
+        if let Some(money) = reported {
+            self.balances.insert(money.currency, money.amount_nanos);
+        }
+        self.revision = revision;
+        self.last_sequence = Some(event.sequence);
+        self.last_effective = Some(event.effective_at);
+        let receipt = FinancialReceipt { event_id: event.event_id.clone(), revision,
+            calculated_effects: changes, cash_applied };
+        self.receipts.insert(event.event_id.clone(), (event, receipt.clone()));
+        Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention};
+
+    fn rub() -> Currency { "RUB".parse().unwrap() }
+    fn usd() -> Currency { "USD".parse().unwrap() }
+    fn id() -> InstrumentId { "TEST.MOEX".parse().unwrap() }
+    fn money(currency: Currency, amount_nanos: i128) -> ExactMoney { ExactMoney { currency, amount_nanos } }
+    fn scope() -> FinancialScope {
+        FinancialScope { dataset: "research".into(), environment: "sandbox".into(), account: "a".into() }
+    }
+    fn book() -> TermsBook {
+        TermsBook::new(vec![DatedTerms { id: "t".into(), instrument: id(),
+            effective_from: 1_u64.into(), effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency: rub(), lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates::default() } }]).unwrap()
+    }
+    fn event(fee_currency: Currency) -> FinancialEvent {
+        FinancialEvent { scope: scope(), event_id: "e1".into(), source_sha256: "b".repeat(64),
+            effective_at: 2_u64.into(), available_at: 2_u64.into(), sequence: 1, expected_revision: 0,
+            action: FinancialAction::Fill { position_id: "p1".into(), instrument: id(),
+                terms_id: "t".into(), treatment: PositionTreatment::Spot, trade_id: "trade".into(),
+                delta: Decimal::ONE, price: Decimal::from(100), accrued_per_bond: None,
+                commission: money(fee_currency, 7) } }
+    }
+
+    #[test]
+    fn failed_late_cash_leg_does_not_mutate_position_or_receipt() {
+        let book = book();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 1_000_000_000_000)]).unwrap();
+        assert!(p.apply(&book, event(usd())).is_err());
+        assert_eq!(p.revision(), 0);
+        assert!(p.position("p1").is_none());
+        assert_eq!(p.balance(rub()), Some(1_000_000_000_000));
+        let e = event(rub());
+        let receipt = p.apply(&book, e.clone()).unwrap();
+        assert_eq!(p.balance(rub()), Some(899_999_999_993));
+        assert_eq!(p.apply(&book, e.clone()).unwrap(), receipt);
+        let conflict = FinancialEvent { source_sha256: "c".repeat(64), ..e.clone() };
+        assert!(p.apply(&book, conflict).is_err());
+        let duplicate_trade = FinancialEvent { event_id: "e2".into(), sequence: 2,
+            expected_revision: 1, ..e };
+        assert!(p.apply(&book, duplicate_trade).is_err());
+        assert_eq!(p.revision(), 1);
+    }
+
+    #[test]
+    fn broker_balance_never_receives_calculated_cash_and_scope_isolation() {
+        let book = book();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::BrokerReported,
+            vec![money(rub(), 500)]).unwrap();
+        let e = event(rub());
+        let receipt = p.apply(&book, e.clone()).unwrap();
+        assert!(!receipt.cash_applied);
+        assert_eq!(p.balance(rub()), Some(500));
+        assert_eq!(p.position("p1").unwrap().quantity(), Decimal::ONE);
+        let wrong_scope = FinancialScope { environment: "production".into(), ..scope() };
+        assert!(p.apply(&book, FinancialEvent { scope: wrong_scope, ..e.clone() }).is_err());
+        let balance = FinancialEvent { event_id: "report".into(), sequence: 2, expected_revision: 1,
+            action: FinancialAction::ReportedBalance { money: money(rub(), 123) }, ..e };
+        assert!(p.apply(&book, balance).unwrap().cash_applied);
+        assert_eq!(p.balance(rub()), Some(123));
+        assert_eq!(p.revision(), 2);
+    }
+}
