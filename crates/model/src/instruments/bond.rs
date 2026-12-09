@@ -142,6 +142,53 @@ impl Bond {
         }
         quote.consideration(book, quantity, unit)
     }
+
+    /// Prepares a settlement event payload from a checked bond and signed
+    /// native units. The event owner supplies account scope and revision,
+    /// then posts it at the explicit settlement timestamp.
+    ///
+    /// # Errors
+    /// Rejects invalid instrument/quote identity, units or commission currency.
+    pub fn settled_fill_action(
+        &self,
+        book: &TermsBook,
+        quote: PublishedBondQuote,
+        position_id: String,
+        trade_id: String,
+        delta: Decimal,
+        commission: crate::financial::ExactMoney,
+    ) -> anyhow::Result<crate::financial::FinancialAction> {
+        self.consideration(book, &quote, delta.abs(), QuantityUnit::Native)?;
+        ensure!(commission.currency == self.currency, "bond commission currency mismatch");
+        Ok(crate::financial::FinancialAction::SettledBondFill {
+            position_id, trade_id, quote, delta, commission,
+        })
+    }
+
+    /// Values a settled long bond position without changing cash or basis.
+    /// Dirty value includes the ACI visible at the mark timestamp.
+    ///
+    /// # Errors
+    /// Rejects a mismatched, flat, short or future-dated position and invalid
+    /// published valuation terms.
+    pub fn unrealized(
+        &self,
+        book: &TermsBook,
+        quote: &PublishedBondQuote,
+        position: &crate::financial::FinancialPosition,
+    ) -> anyhow::Result<crate::financial::ExactMoney> {
+        ensure!(position.instrument() == self.id && position.currency() == self.currency
+            && position.treatment() == crate::financial::PositionTreatment::Bond
+            && position.quantity() > Decimal::ZERO && position.last_at() <= quote.trade_at,
+            "bond mark position identity or chronology mismatch");
+        let value = self.consideration(book, quote, position.quantity(), QuantityUnit::Native)?;
+        let basis = crate::financial::ExactMoney {
+            currency: self.currency,
+            amount_nanos: position.clean_basis().checked_add(position.accrued_basis())
+                .ok_or_else(|| anyhow::anyhow!("bond basis overflow"))?,
+        };
+        value.dirty()?.checked_sub(basis)
+    }
 }
 
 #[cfg(test)]
@@ -196,6 +243,22 @@ mod tests {
         };
         let value = bond.consideration(&book, &quote, Decimal::ONE, QuantityUnit::Lots).unwrap();
         assert_eq!(value.dirty().unwrap().amount_nanos, 8_043_400_000_000);
+        let fee = crate::financial::ExactMoney { currency: bond.currency(), amount_nanos: 0 };
+        let action = bond.settled_fill_action(&book, quote.clone(), "p".into(), "trade".into(),
+            Decimal::ONE, fee).unwrap();
+        assert!(matches!(action, crate::financial::FinancialAction::SettledBondFill { .. }));
+        assert!(bond.settled_fill_action(&book, quote.clone(), "p".into(), "trade".into(),
+            Decimal::ZERO, fee).is_err());
+        let empty = crate::financial::FinancialPosition::empty(
+            bond.id(), crate::financial::PositionTreatment::Bond, bond.currency());
+        let (position, _) = empty.prepare_fill(revised.money, "trade", 20_u64.into(),
+            Decimal::ONE, d("99"), Some(d("12.34")), fee).unwrap();
+        let mark = PublishedBondQuote { trade_at: 21_u64.into(), settlement_at: 22_u64.into(),
+            available_at: 21_u64.into(), clean_percent: d("100"), accrued_per_bond: d("15"),
+            ..quote.clone() };
+        assert_eq!(bond.unrealized(&book, &mark, &position).unwrap().amount_nanos, 10_660_000_000);
+        assert!(bond.unrealized(&book, &quote, &position).is_err());
+
         assert!(bond.consideration(&book, &quote, d("-1"), QuantityUnit::Native).is_err());
         assert!(bond.consideration(&book, &PublishedBondQuote {
             settlement_at: 100_u64.into(), ..quote.clone()
