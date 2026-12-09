@@ -128,6 +128,22 @@ impl SandboxOrderClient {
         Ok(stream)
     }
 
+    pub(crate) fn retain_financial(&mut self,observation:crate::financial_stream::FinancialObservation)
+        ->anyhow::Result<()>{
+        self.journal.observe_financial(observation)
+    }
+
+    /// Capture and persist a normalized financial observation before release.
+    pub async fn capture_financial(&mut self,stream:&mut crate::financial_stream::FinancialStream)
+        ->anyhow::Result<crate::financial_stream::FinancialObservation>{
+        let observation=stream.next_observation().await?;
+        if let Err(error)=self.retain_financial(observation.clone()){
+            stream.invalidate();
+            return Err(error);
+        }
+        Ok(observation)
+    }
+
     /// Read access for the configured sandbox account, without changing account state.
     pub async fn account_access(&self) -> anyhow::Result<crate::accounts::AccountAccess> {
         self.client.sandbox_access(self.journal.account()).await

@@ -335,7 +335,7 @@ impl Gate{
 }
 
 const HEARTBEAT:Duration=Duration::from_secs(15);
-async fn receive<T>(stream:&mut Streaming<T>)->anyhow::Result<T>{
+async fn receive<T: 'static>(stream:&mut Streaming<T>)->anyhow::Result<T>{
     tokio::time::timeout(HEARTBEAT,stream.message()).await.context("financial heartbeat timeout")?
         .map_err(|status|anyhow::anyhow!("financial stream error: {:?}",status.code()))?
         .context("financial stream ended")
@@ -367,6 +367,7 @@ impl FinancialStream{
         };
         Ok(Self{positions,portfolio,gate:Gate::new(account)})
     }
+    pub(crate) fn session(&self)->UUID4{self.gate.session}
     pub(crate) fn invalidate(&mut self){self.gate.failed=true;self.gate.stream=None;}
     pub(crate) async fn acknowledge(&mut self)->anyhow::Result<()>{
         ensure!(self.gate.stream.is_none()&&!self.gate.failed,"invalid financial ACK state");
@@ -374,11 +375,11 @@ impl FinancialStream{
             if let Some(stream)=&mut self.positions{
                 let r=receive(stream).await?;
                 ensure!(r.ack.is_some(),"first positions response must acknowledge");
-                self.gate.positions(r,get_atomic_clock_realtime().get_time_ns())?;
+                let _=self.gate.positions(r,get_atomic_clock_realtime().get_time_ns())?;
             }else{
                 let r=receive(self.portfolio.as_mut().context("portfolio stream absent")?).await?;
                 ensure!(r.ack.is_some(),"first portfolio response must acknowledge");
-                self.gate.portfolio(r,get_atomic_clock_realtime().get_time_ns())?;
+                let _=self.gate.portfolio(r,get_atomic_clock_realtime().get_time_ns())?;
             }
             ensure!(self.gate.stream.is_some(),"financial acknowledgement missing");
             Ok(())

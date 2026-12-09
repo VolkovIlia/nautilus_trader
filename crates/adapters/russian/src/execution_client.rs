@@ -52,6 +52,7 @@ pub struct TBankReconciliationClient {
     tasks:TaskGroup,
     private_tasks:TaskGroup,
     private_health:crate::private_supervisor::PrivateHealth,
+    financial_sessions:Option<(UUID4,UUID4)>,
     instruments:Vec<VerifiedInstrument>,
     max_pages:usize,
     connected:bool,
@@ -70,7 +71,7 @@ impl TBankReconciliationClient {
         let account=AccountId::new_checked(format!("TBANK_SANDBOX-{}",config.broker_account))?;
         let inner=SandboxOrderClient::reopen(&config.journal_path,&config.broker_account,
             config.token.clone(),config.timeout_secs)?;
-        Ok(Self{id,account,inner:Arc::new(Mutex::new(inner)),tasks:TaskGroup::new(),private_tasks:TaskGroup::new(),private_health:Default::default(),instruments:config.instruments.clone(),
+        Ok(Self{id,account,inner:Arc::new(Mutex::new(inner)),tasks:TaskGroup::new(),private_tasks:TaskGroup::new(),private_health:Default::default(),financial_sessions:None,instruments:config.instruments.clone(),
             max_pages:config.max_operation_pages,connected:false,sandbox:None})
     }
     fn with_sandbox(mut self,config:&TBankSandboxExecutionConfig,trader:TraderId,cache:CacheView)
@@ -137,6 +138,7 @@ impl ExecutionClient for TBankReconciliationClient{
     fn stop(&mut self)->anyhow::Result<()>{
         self.connected=false;
         self.private_health.clear();
+        self.financial_sessions=None;
         self.private_tasks.abort();
         self.tasks.abort();
         Ok(())
@@ -158,9 +160,10 @@ impl ExecutionClient for TBankReconciliationClient{
                 self.private_tasks.start_generation()?;
             }
             ensure!(self.private_tasks.is_empty(),"previous private generation still active");
-            let (mut trades,mut orders)={
+            let (mut trades,mut orders,positions,portfolio)={
                 let owner=self.inner.lock().await;
-                tokio::try_join!(owner.private_stream(),owner.private_order_stream())?
+                tokio::try_join!(owner.private_stream(),owner.private_order_stream(),
+                    owner.financial_stream(true),owner.financial_stream(false))?
             };
             tokio::try_join!(trades.acknowledge(),orders.acknowledge())?;
             // Bootstrap only when no native account is present, never overwrite
@@ -186,8 +189,9 @@ impl ExecutionClient for TBankReconciliationClient{
             // Do not reuse health across generations: a delayed old task drop
             // must never clear a new generation.
             self.private_health=Default::default();
+            self.financial_sessions=Some((positions.session(),portfolio.session()));
             self.private_tasks.spawn_named("tbank-private-supervisor",
-                crate::private_supervisor::supervise(Arc::clone(&self.inner),trades,orders,
+                crate::private_supervisor::supervise(Arc::clone(&self.inner),trades,orders,positions,portfolio,
                     self.private_health.clone(),self.private_tasks.cancellation_token()))?;
             if let Some((sender,event))=bootstrap{
                 if sender.send(ExecutionEvent::Account(event)).is_err(){
@@ -203,6 +207,7 @@ impl ExecutionClient for TBankReconciliationClient{
     async fn disconnect(&mut self)->anyhow::Result<()>{
         self.connected=false;
         self.private_health.clear();
+        self.financial_sessions=None;
         self.private_tasks.begin_shutdown();
         self.tasks.begin_shutdown();
         self.private_tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
@@ -217,6 +222,7 @@ impl ExecutionClient for TBankReconciliationClient{
         ensure!(self.private_health.is_healthy(),"private stream generation unavailable");
         ensure!(self.tasks.len()==0,"sandbox command already in progress");
         let health=self.private_health.clone();
+        let (positions_session,portfolio_session)=self.financial_sessions.context("financial sessions unavailable")?;
         let (local_positions,prior_orders)={
             let owner=self.inner.try_lock().context("another reconciliation in progress")?;
             let cache=mode.cache.try_borrow()?;
@@ -244,6 +250,7 @@ impl ExecutionClient for TBankReconciliationClient{
                 let cached=cache.try_order_owned(&intent.client_order_id())?;
                 prior_orders.push((id,cached));
             }
+            owner.journal().verify_financial_membership(positions_session,portfolio_session)?;
             crate::recovery::verify_applied(owner.journal(),self.account,mode.trader,&prior_orders)?;
             (positions,prior_orders)
         };
@@ -269,6 +276,7 @@ impl ExecutionClient for TBankReconciliationClient{
                         "retained order requires recovery");
                     let prepared=async{
                         ensure!(health.is_healthy(),"private stream generation unavailable");
+                        owner.journal().verify_financial_membership(positions_session,portfolio_session)?;
                         crate::recovery::verify_applied(owner.journal(),account,trader,&prior_orders)?;
                         let before=owner.account_observation(&instruments).await?;
                         let order=owner.prepare_cash_command(&cmd,&manifest,&book,max_age).await?;

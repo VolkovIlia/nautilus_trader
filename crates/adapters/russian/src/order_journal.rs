@@ -15,7 +15,7 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::identifiers::ClientOrderId;
 use serde::{Deserialize, Serialize};
 
-use crate::{reports::MatchedCosts,private_stream::{PrivateTrade,PrivateTradeBatch,PrivateOrderState}, common::segment, orders::{BrokerOrderObservation, PreparedOrder, BrokerFillStage}};
+use crate::{financial_stream::{FinancialObservation,FinancialPayload},reports::MatchedCosts,private_stream::{PrivateTrade,PrivateTradeBatch,PrivateOrderState}, common::segment, orders::{BrokerOrderObservation, PreparedOrder, BrokerFillStage}};
 
 const VERSION: u32 = 2;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -29,6 +29,7 @@ enum Record {
     Observe(BrokerOrderObservation),
     PrivateTrades(PrivateTradeBatch),
     PrivateState(PrivateOrderState),
+    PrivateFinancial(FinancialObservation),
     Costs { request_id:UUID4, matched:MatchedCosts },
     Cancel { request_id: UUID4, target: UUID4, at: UnixNanos },
     CancelAck { request_id: UUID4, at: UnixNanos },
@@ -72,6 +73,8 @@ pub struct OrderJournal {
     private_trades: HashMap<(String,String),RetainedTrade>,
     private_states:HashMap<String,PrivateOrderState>,
     private_request_aliases:HashMap<String,String>,
+    financial_latest:HashMap<UUID4,FinancialObservation>,
+    financial_initial:HashSet<UUID4>,
 }
 
 impl std::fmt::Debug for OrderJournal {
@@ -97,7 +100,7 @@ impl OrderJournal {
         Self { file, account: account.to_owned(), bytes: 0, poisoned: false,
             entries: HashMap::new(), clients: HashMap::new(), aliases: HashMap::new(),
             cancellations: HashMap::new(), cancelled_targets: HashSet::new(),
-            private_sessions:HashMap::new(),private_trades:HashMap::new(),private_states:HashMap::new(),private_request_aliases:HashMap::new() }
+            private_sessions:HashMap::new(),private_trades:HashMap::new(),private_states:HashMap::new(),private_request_aliases:HashMap::new(),financial_latest:HashMap::new(),financial_initial:HashSet::new() }
     }
 
     /// Create a new sandbox journal; never truncate or replace an existing one.
@@ -246,6 +249,21 @@ impl OrderJournal {
         Ok(result)
     }
 
+    /// Persist a scoped normalized private financial observation.
+    pub(crate) fn observe_financial(&mut self,observation:FinancialObservation)->anyhow::Result<()>{
+        self.commit(Record::PrivateFinancial(observation))
+    }
+
+    /// Require first data from both current sessions, not merely ACKs. This
+    /// does not prove that all wallet and holding updates are reflected in REST.
+    pub(crate) fn verify_financial_membership(&self,positions:UUID4,portfolio:UUID4)->anyhow::Result<()>{
+        ensure!(positions!=portfolio&&self.financial_initial.contains(&positions)
+            &&self.financial_latest.get(&portfolio).is_some_and(|o|
+                matches!(&o.payload,FinancialPayload::Portfolio{..})),
+            "current private financial inventory unavailable");
+        Ok(())
+    }
+
     /// Reject unresolved external private orders and trades before new admission.
     /// Observation alone never authorizes automatic adoption of an external order.
     pub(crate) fn verify_private_inventory(&self)->anyhow::Result<()>{
@@ -349,6 +367,29 @@ impl OrderJournal {
                 }
                 ensure!(sum==actual.amount_nanos&&lots==obs.lots_executed,"cost totals mismatch");
             }
+            Record::PrivateFinancial(observation)=>{
+                observation.validate()?;
+                ensure!(observation.account==self.account,"financial observation account mismatch");
+                if let Some(prior)=self.financial_latest.get(&observation.session){
+                    ensure!(prior.stream_id==observation.stream_id&&prior.ordinal<observation.ordinal
+                        &&prior.received_at<=observation.received_at,"financial stream chronology mismatch");
+                    ensure!(matches!(&prior.payload,FinancialPayload::Portfolio{..})==
+                        matches!(&observation.payload,FinancialPayload::Portfolio{..}),
+                        "financial stream family changed");
+                    if let (FinancialPayload::Update{effective_at:old,..},
+                        FinancialPayload::Update{effective_at:new,..})=(&prior.payload,&observation.payload){
+                        ensure!(new>=old,"financial operation clock regressed");
+                    }
+                }
+                if matches!(&observation.payload,FinancialPayload::Initial{..}){
+                    ensure!(!self.financial_latest.contains_key(&observation.session),
+                        "unexpected repeated initial positions snapshot");
+                }
+                if matches!(&observation.payload,FinancialPayload::Update{..}){
+                    ensure!(self.financial_initial.contains(&observation.session),
+                        "positions update precedes initial inventory");
+                }
+            }
             Record::PrivateState(state)=>{
                 state.validate()?;
                 ensure!(state.account==self.account,"private state account mismatch");
@@ -442,6 +483,12 @@ impl OrderJournal {
             Record::Costs { request_id, matched }=>{
                 self.entries.get_mut(&request_id).expect("validated costs").costs=Some(matched);
             }
+            Record::PrivateFinancial(observation)=>{
+                if matches!(&observation.payload,FinancialPayload::Initial{..}){
+                    self.financial_initial.insert(observation.session);
+                }
+                self.financial_latest.insert(observation.session,observation);
+            }
             Record::PrivateState(state)=>{
                 self.private_sessions.insert(state.session,(state.stream_id.clone(),state.ordinal,state.received_at));
                 for fact in &state.trades{
@@ -525,6 +572,32 @@ impl OrderJournal {
 mod tests {
     use super::*;
     use crate::orders::tests::prepared;
+
+    #[test]
+    fn financial_membership_survives_replay_and_rejects_missing_initial(){
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("financial.jsonl");
+        let positions=UUID4::new();
+        let portfolio=UUID4::new();
+        let mut journal=OrderJournal::create(&path,"a").unwrap();
+        let initial=FinancialObservation{session:positions,ordinal:2,stream_id:"p".into(),
+            account:"a".into(),received_at:10_u64.into(),
+            payload:FinancialPayload::Initial{money:vec![],blocked:vec![],holdings:vec![],loading:false}};
+        let update=FinancialObservation{ordinal:3,payload:FinancialPayload::Update{
+            wallets:vec![],holdings:vec![],effective_at:9_u64.into()},..initial.clone()};
+        assert!(journal.observe_financial(update.clone()).is_err());
+        journal.observe_financial(initial.clone()).unwrap();
+        assert!(journal.observe_financial(initial).is_err());
+        journal.observe_financial(update).unwrap();
+        let value=FinancialObservation{session:portfolio,ordinal:2,stream_id:"f".into(),
+            account:"a".into(),received_at:11_u64.into(),payload:FinancialPayload::Portfolio{
+                rows:vec![],total:None,virtual_count:0}};
+        journal.observe_financial(value).unwrap();
+        drop(journal);
+        let journal=OrderJournal::reopen(&path,"a").unwrap();
+        assert!(journal.verify_financial_membership(positions,portfolio).is_ok());
+        assert!(journal.verify_financial_membership(UUID4::new(),portfolio).is_err());
+    }
 
     #[test]
     fn retained_actual_costs_are_idempotent_and_immutable_after_restart(){
