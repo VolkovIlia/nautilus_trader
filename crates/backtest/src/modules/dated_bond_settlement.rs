@@ -510,6 +510,8 @@ pub struct DynamicBondSettlementModule {
     equity_sampling: Option<BondEquitySampling>,
     native_order_cache: RefCell<Option<Rc<RefCell<Cache>>>>,
     replay_depth: RefCell<Option<nautilus_execution::matching_engine::bond::BondReplayDepth>>,
+    automatic_replay: RefCell<Option<(BondCommandLane, Rc<dyn super::bond_strategy_route::BondStrategyEvidence>)>>,
+    last_automatic_match: std::cell::Cell<Option<UnixNanos>>,
 }
 
 const UTC_DAY_NS: u64 = 86_400_000_000_000;
@@ -628,7 +630,8 @@ impl DynamicBondSettlementModule {
         let projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![opening])?;
         Ok(Self { venue, account, opening, scope, book: TermsBook::new(terms)?, clock,
             state: RefCell::new(DynamicState { projection, pending: None, failed: false }),
-            equity_sampling: None, native_order_cache: RefCell::new(None), replay_depth: RefCell::new(None) })
+            equity_sampling: None, native_order_cache: RefCell::new(None), replay_depth: RefCell::new(None), automatic_replay: RefCell::new(None),
+            last_automatic_match: std::cell::Cell::new(None) })
     }
 
     /// Opt in to automatic native portfolio sampling at opening, UTC day
@@ -682,10 +685,80 @@ impl DynamicBondSettlementModule {
         Ok(())
     }
 
-    pub(crate) fn enable_registered_replay(&self, instrument: InstrumentId) {
+    pub(crate) fn enable_registered_replay(&self, instrument: InstrumentId,
+        lane: BondCommandLane, evidence: Rc<dyn super::bond_strategy_route::BondStrategyEvidence>) {
         *self.replay_depth.borrow_mut() = Some(
             nautilus_execution::matching_engine::bond::BondReplayDepth::new(instrument),
         );
+        *self.automatic_replay.borrow_mut() = Some((lane, evidence));
+    }
+
+    /// Run one deterministic matching pass after all source records at this
+    /// timestamp and due financial deadlines have been processed. Evidence
+    /// providers can decline an execution; no quote or fee is invented.
+    pub(crate) fn match_automatic_replay(&self, now: UnixNanos) -> anyhow::Result<()> {
+        use nautilus_model::{enums::OrderSide, identifiers::{ClientId, StrategyId, TraderId}, types::Price};
+        use super::bond_strategy_route::BondExecutionCandidate;
+        let Some((lane, evidence)) = self.automatic_replay.borrow().clone() else { return Ok(()); };
+        if self.last_automatic_match.get() == Some(now) { return Ok(()); }
+        let instrument = {
+            let slot = self.replay_depth.borrow();
+            let depth = slot.as_ref().context("missing automatic bond replay")?;
+            if depth.last_available() != Some(now) { return Ok(()); }
+            depth.book().instrument_id
+        };
+        ensure!(self.clock.borrow().timestamp_ns() == now, "automatic bond match clock mismatch");
+        self.last_automatic_match.set(Some(now));
+        let mut candidates = {
+            let state = self.state.borrow();
+            ensure!(!state.failed && state.pending.is_none(), "bond acknowledgement unresolved");
+            state.projection.reserved_bond_orders()
+                .filter(|(_, order)| order.bond.id() == instrument)
+                .map(|(key, order)| {
+                    let owner: (TraderId, StrategyId, Option<ClientId>, InstrumentId, ClientOrderId) =
+                        serde_json::from_str(key).context("invalid automatic bond order identity")?;
+                    ensure!((owner.0, owner.1, owner.2, owner.3) ==
+                        (lane.trader_id, lane.strategy_id, lane.client_id, instrument),
+                        "automatic bond order ownership mismatch");
+                    Ok((key.to_owned(), owner.4, order.delta > Decimal::ZERO,
+                        order.limit.clean_percent, order.reservation_sequence))
+                }).collect::<anyhow::Result<Vec<_>>>()?
+        };
+        // Buy and sell sides consume disjoint liquidity. Within each side,
+        // aggressive prices precede less aggressive prices, then admission FIFO.
+        candidates.sort_unstable_by(|a, b| {
+            b.2.cmp(&a.2).then_with(|| if a.2 { b.3.cmp(&a.3) } else { a.3.cmp(&b.3) })
+                .then_with(|| a.4.cmp(&b.4)).then_with(|| a.0.cmp(&b.0))
+        });
+        for (key, client_order_id, _, _, _) in candidates {
+            let Some(order) = self.state.borrow().projection.reserved_bond_order(&key).cloned()
+                else { continue; };
+            let price: Price = {
+                let slot = self.replay_depth.borrow();
+                let depth = slot.as_ref().context("missing automatic bond depth")?.book();
+                if let (Some(bid), Some(ask)) = (depth.best_bid_price(), depth.best_ask_price()) {
+                    ensure!(bid < ask, "locked or crossed automatic bond depth");
+                }
+                let side = if order.delta > Decimal::ZERO { OrderSide::Buy } else { OrderSide::Sell };
+                let best = if side == OrderSide::Buy { depth.best_ask_price() } else { depth.best_bid_price() };
+                let Some(price) = best else { continue; };
+                let limit = order.limit.clean_percent;
+                if (side == OrderSide::Buy && price.as_decimal() > limit)
+                    || (side == OrderSide::Sell && price.as_decimal() < limit) { continue; }
+                if depth.get_quantity_at_level(price, side, 0).as_decimal() < order.delta.abs() {
+                    continue;
+                }
+                price
+            };
+            let candidate = BondExecutionCandidate { instrument, client_order_id,
+                reservation: &order, clean_price: price, now };
+            let Some(execution) = evidence.execution(&candidate)? else { continue; };
+            ensure!(execution.instrument == instrument && execution.client_order_id == client_order_id
+                && execution.quote.clean_percent == price.as_decimal(),
+                "automatic bond evidence differs from candidate");
+            self.match_registered_replay(&lane, execution)?;
+        }
+        Ok(())
     }
 
     fn mirror_order_notifications(&self, notifications: &[super::bond_order_notifications::BondOrderNotification])
@@ -1148,6 +1221,7 @@ impl SimulationModule for DynamicBondSettlementModule {
             self.scope.clone(), CashAuthority::Calculated, vec![self.opening],
         )?;
         *self.state.borrow_mut() = DynamicState { projection, pending: None, failed: false };
+        self.last_automatic_match.set(None);
         if let Some(depth) = self.replay_depth.borrow_mut().as_mut() {
             *depth = nautilus_execution::matching_engine::bond::BondReplayDepth::new(depth.book().instrument_id);
         }
