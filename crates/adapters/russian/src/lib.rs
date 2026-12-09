@@ -20,6 +20,7 @@ pub mod private_stream;
 mod private_supervisor;
 pub mod reports;
 mod reconciliation;
+mod recovery;
 mod risk;
 pub mod tbank;
 

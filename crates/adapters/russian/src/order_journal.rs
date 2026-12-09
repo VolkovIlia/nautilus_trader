@@ -246,6 +246,36 @@ impl OrderJournal {
         Ok(result)
     }
 
+    /// Reject unresolved external private orders and trades before new admission.
+    /// Observation alone never authorizes automatic adoption of an external order.
+    pub(crate) fn verify_private_inventory(&self)->anyhow::Result<()>{
+        ensure!(self.private_states.keys().all(|venue|self.aliases.contains_key(venue)),
+            "unresolved private order inventory");
+        ensure!(self.private_trades.values().all(|trade|self.aliases.contains_key(&trade.venue_order_id)),
+            "unresolved private trade inventory");
+        for (id,entry) in &self.entries{
+            let obs=entry.latest.as_ref().context("unknown retained order outcome")?;
+            if let Some(state)=self.private_states.get(&obs.venue_order_id){
+                state.matches_order(&entry.order)?;
+                ensure!(!state.status.is_terminal()||(state.status==obs.status&&state.executed==obs.lots_executed),
+                    "private terminal status conflicts with recovered order");
+            }
+            let trades=self.private_trades_for(*id)?;
+            if !trades.is_empty(){
+                let costs=entry.costs.as_ref().context("private trades lack matched costs")?;
+                ensure!(trades.len()==costs.costs.len(),"incomplete retained private trade coverage");
+                let mut by_id:HashMap<_,_>=costs.costs.iter().map(|cost|(&cost.stage.trade_id,&cost.stage)).collect();
+                for trade in &trades{
+                    let stage=by_id.remove(&trade.trade_id).context("unmatched private trade")?;
+                    ensure!(trade.quantity==entry.order.native_units(stage.lots)?
+                        &&trade.quote_nanos==stage.price.amount_nanos&&trade.execution_at==stage.execution_at,
+                        "private trade differs from retained actual cost stage");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Original submissions with no valid terminal observation, including unknown outcomes.
     #[must_use]
     pub fn pending(&self) -> Vec<UUID4> {

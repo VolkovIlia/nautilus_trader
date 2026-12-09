@@ -217,7 +217,8 @@ impl ExecutionClient for TBankReconciliationClient{
         ensure!(self.private_health.is_healthy(),"private stream generation unavailable");
         ensure!(self.tasks.len()==0,"sandbox command already in progress");
         let health=self.private_health.clone();
-        let local_positions={
+        let (local_positions,prior_orders)={
+            let owner=self.inner.try_lock().context("another reconciliation in progress")?;
             let cache=mode.cache.try_borrow()?;
             ensure!(cache.account(&self.account).is_some(),"native account not initialized");
             let order=cache.try_order_owned(&cmd.client_order_id)?;
@@ -237,8 +238,16 @@ impl ExecutionClient for TBankReconciliationClient{
                         "split native position ownership not admitted");
                 }
             }
-            positions
+            let mut prior_orders=Vec::new();
+            for id in owner.journal().requests(){
+                let intent=owner.journal().order(id).context("missing retained intent")?;
+                let cached=cache.try_order_owned(&intent.client_order_id())?;
+                prior_orders.push((id,cached));
+            }
+            crate::recovery::verify_applied(owner.journal(),self.account,mode.trader,&prior_orders)?;
+            (positions,prior_orders)
         };
+        let trader=mode.trader;
         let manifest=self.instruments.iter().find(|v|v.manifest.mapping.instrument==cmd.instrument_id)
             .context("missing sandbox instrument manifest")?.manifest.clone();
         let instruments=self.instruments.clone();
@@ -260,6 +269,7 @@ impl ExecutionClient for TBankReconciliationClient{
                         "retained order requires recovery");
                     let prepared=async{
                         ensure!(health.is_healthy(),"private stream generation unavailable");
+                        crate::recovery::verify_applied(owner.journal(),account,trader,&prior_orders)?;
                         let before=owner.account_observation(&instruments).await?;
                         let order=owner.prepare_cash_command(&cmd,&manifest,&book,max_age).await?;
                         let after=owner.account_observation(&instruments).await?;
