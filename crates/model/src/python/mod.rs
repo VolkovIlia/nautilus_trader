@@ -122,6 +122,7 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::types::balance::MarginBalance>()?;
     m.add_class::<crate::python::common::EnumIterator>()?;
     m.add_function(wrap_pyfunction!(financial::moex_calculate_nanos, m)?)?;
+    m.add_class::<financial::PyMoexResearchProjection>()?;
     // Data
     m.add_class::<data::PyNautilusDataType>()?;
     m.add_class::<data::PyNautilusRecordType>()?;

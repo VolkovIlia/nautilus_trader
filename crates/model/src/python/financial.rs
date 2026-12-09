@@ -25,3 +25,99 @@ use crate::financial::calculate_published_terms;
 pub fn moex_calculate_nanos(terms_json: &str, request_json: &str) -> PyResult<i128> {
     calculate_published_terms(terms_json, request_json).map_err(to_pyvalue_err)
 }
+
+
+use pyo3::exceptions::PyValueError;
+use crate::{
+    financial::{CashAuthority, DatedTerms, ExactMoney, FinancialEvent, FinancialProjection,
+        FinancialScope, TermsBook, capture_financial_archive, restore_financial_archive},
+    types::Currency,
+};
+
+/// Offline research financial projection. This class has no trading or broker I/O.
+/// Source records must be authenticated by its caller; it is not a live engine.
+/// Money amounts returned to Python are exact signed integer nanounits.
+#[derive(Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")]
+#[pyclass(name = "MoexResearchProjection", module = "nautilus_trader.model")]
+pub struct PyMoexResearchProjection {
+    inner: FinancialProjection,
+    terms: TermsBook,
+}
+
+fn parse<T: serde::de::DeserializeOwned>(value: &str) -> PyResult<T> {
+    if value.len() > 128 * 1024 * 1024 {
+        return Err(PyValueError::new_err("research input exceeds size limit"));
+    }
+    serde_json::from_str(value).map_err(to_pyvalue_err)
+}
+
+fn research_scope(value: &str) -> PyResult<FinancialScope> {
+    let scope: FinancialScope = parse(value)?;
+    if scope.environment != "research" {
+        return Err(PyValueError::new_err("this projection admits offline research only"));
+    }
+    Ok(scope)
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyMoexResearchProjection {
+    /// Constructs a research-only ledger from explicit opening cash and native terms.
+    #[new]
+    fn py_new(scope_json: &str, opening_cash_json: &str, terms_json: &str) -> PyResult<Self> {
+        let scope = research_scope(scope_json)?;
+        let opening: Vec<ExactMoney> = parse(opening_cash_json)?;
+        let terms = TermsBook::new(parse::<Vec<DatedTerms>>(terms_json)?).map_err(to_pyvalue_err)?;
+        let inner = FinancialProjection::new(scope, CashAuthority::Calculated, opening)
+            .map_err(to_pyvalue_err)?;
+        Ok(Self { inner, terms })
+    }
+
+    /// Applies one already authenticated research event and returns its JSON receipt.
+    fn apply(&mut self, event_json: &str) -> PyResult<String> {
+        let event: FinancialEvent = parse(event_json)?;
+        let receipt = self.inner.apply(&self.terms, event).map_err(to_pyvalue_err)?;
+        serde_json::to_string(&receipt).map_err(to_pyvalue_err)
+    }
+
+    /// Current accepted revision.
+    #[getter]
+    fn revision(&self) -> u64 { self.inner.revision() }
+
+    /// Known currency balance, or None when no opening/observed amount exists.
+    fn balance(&self, currency: &str) -> PyResult<Option<i128>> {
+        let currency: Currency = currency.parse().map_err(to_pyvalue_err)?;
+        Ok(self.inner.balance(currency))
+    }
+
+    /// Quantity, original basis, clean basis, accrued basis and clearing basis.
+    fn position(&self, id: &str) -> Option<(String, i128, i128, i128, i128)> {
+        self.inner.position(id).map(|p| (p.quantity().to_string(), p.original_basis(),
+            p.clean_basis(), p.accrued_basis(), p.clearing_basis()))
+    }
+
+    /// Realized earnings for a retained position and explicit currency.
+    fn realized(&self, id: &str, currency: &str) -> PyResult<Option<i128>> {
+        let currency: Currency = currency.parse().map_err(to_pyvalue_err)?;
+        Ok(self.inner.position(id).map(|p| p.realized(currency)))
+    }
+
+    /// Canonical replay archive JSON, BLAKE3 digest, and accepted revision.
+    /// Persist these independently and atomically in a durable owner.
+    fn archive(&self) -> PyResult<(String, String, u64)> {
+        let result = capture_financial_archive(&self.inner, &self.terms).map_err(to_pyvalue_err)?;
+        let json = String::from_utf8(result.bytes).map_err(to_pyvalue_err)?;
+        Ok((json, result.blake3, result.revision))
+    }
+
+    /// Restore using the independently trusted digest, scope and revision.
+    #[staticmethod]
+    fn restore(archive_json: &str, expected_digest: &str, scope_json: &str,
+        expected_revision: u64) -> PyResult<Self> {
+        let scope = research_scope(scope_json)?;
+        let (inner, terms) = restore_financial_archive(archive_json.as_bytes(), expected_digest,
+            &scope, CashAuthority::Calculated, expected_revision).map_err(to_pyvalue_err)?;
+        Ok(Self { inner, terms })
+    }
+}
