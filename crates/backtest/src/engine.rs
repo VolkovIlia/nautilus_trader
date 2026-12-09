@@ -4336,6 +4336,136 @@ mod tests {
     }
 
     #[rstest]
+    fn moex_cash_schedule_strategy_bond_route_updates_native_cache_without_positions() {
+        use crate::modules::{
+            bond_strategy_route::{BondStrategyEvidence, BondSubmissionEvidence},
+            dated_bond_settlement::{DynamicBondSettlementModule, NativeBondExecution},
+        };
+        use nautilus_common::messages::execution::{CancelOrder, SubmitOrder, TradingCommand, bond::BondCommandLane};
+        use nautilus_model::{
+            data::order::BookOrder,
+            financial::{DatedTerms, ExactMoney, FinancialScope, MarginRates, MoneyTerms,
+                PublishedBondQuote, QuoteConvention, TermsBook},
+            identifiers::{Symbol, TradeId},
+            instruments::Bond,
+            orderbook::OrderBook,
+        };
+        use rust_decimal::Decimal;
+
+        struct Evidence { quote: PublishedBondQuote, fee: ExactMoney }
+        impl BondStrategyEvidence for Evidence {
+            fn submission(&self, command: &SubmitOrder, now: UnixNanos) -> anyhow::Result<BondSubmissionEvidence> {
+                anyhow::ensure!(now == self.quote.trade_at && command.instrument_id == self.quote.instrument,
+                    "test evidence unavailable");
+                Ok(BondSubmissionEvidence { quote: self.quote.clone(), fee_bound: self.fee,
+                    source_sha256: "c".repeat(64) })
+            }
+            fn cancellation(&self, _: &CancelOrder) -> anyhow::Result<String> { Ok("d".repeat(64)) }
+        }
+
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue = Venue::from("MOEX");
+        let account = AccountId::from("MOEX-001");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("OFZ.MOEX");
+        let start = UnixNanos::from(1_u64);
+        let trade = UnixNanos::from(2_u64);
+        let expiry = UnixNanos::from(4_u64);
+        let settlement = UnixNanos::from(5_u64);
+        let terms = DatedTerms {
+            id: "bond".into(), instrument, effective_from: start, effective_to: None,
+            available_at: start, source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                },
+            },
+        };
+        let book = TermsBook::new(vec![terms.clone()]).unwrap();
+        let bond = Bond::new(instrument, Symbol::from("OFZ"), start, 100_u64.into(),
+            start, start, 2, &book).unwrap();
+        let opening = ExactMoney { currency, amount_nanos: 4_000_000_000_000 };
+        let fee = ExactMoney { currency, amount_nanos: 1_000_000_000 };
+        let quote = PublishedBondQuote {
+            instrument, terms_id: "bond".into(), trade_at: trade,
+            settlement_at: settlement, available_at: trade,
+            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let module = Rc::new(DynamicBondSettlementModule::new(
+            venue, account, "strategy-route".into(), opening, vec![terms], engine.kernel.clock.clone(),
+        ).unwrap());
+        engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
+            .oms_type(OmsType::Netting).account_type(AccountType::Cash).book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("4000 RUB")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
+        let lane = BondCommandLane {
+            scope: FinancialScope { dataset: "strategy-route".into(), environment: "backtest".into(),
+                account: account.to_string() },
+            trader_id: engine.config.trader_id(), strategy_id: StrategyId::from("BOND-001"), client_id: None,
+        };
+        engine.register_bond_strategy_route(module.clone(), lane.clone(), bond, Rc::new(Evidence {
+            quote: quote.clone(), fee,
+        })).unwrap();
+        let risk = engine.kernel.risk_engine.clone();
+        let exec = engine.kernel.exec_engine.clone();
+        let cache = engine.kernel.cache.clone();
+        let handle = module.clone();
+        let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+            let mut ids = Vec::new();
+            for (name, pos) in [("O-FILL", "P-FILL"), ("O-CANCEL", "P-CANCEL"), ("O-EXPIRE", "P-EXPIRE")] {
+                let id = ClientOrderId::from(name);
+                let position_id = PositionId::from(pos);
+                let order = OrderTestBuilder::new(OrderType::Limit)
+                    .trader_id(lane.trader_id).strategy_id(lane.strategy_id)
+                    .instrument_id(instrument).client_order_id(id).side(OrderSide::Buy)
+                    .quantity(Quantity::from(1)).price(Price::from("99.00"))
+                    .time_in_force(TimeInForce::Gtd).expire_time(expiry).ts_init(trade).build();
+                let command = SubmitOrder::new(lane.trader_id, None, lane.strategy_id, instrument, id,
+                    order.init_event().clone(), None, Some(position_id), None, UUID4::new(), trade, None);
+                cache.borrow_mut().add_order(order, Some(position_id), None, false).unwrap();
+                risk.borrow_mut().execute(TradingCommand::SubmitOrder(command));
+                assert_eq!(cache.borrow().order(&id).unwrap().status(), OrderStatus::Accepted);
+                ids.push(id);
+            }
+            let venue_order = cache.borrow().order(&ids[1]).unwrap().venue_order_id();
+            exec.borrow().execute(TradingCommand::CancelOrder(CancelOrder::new(
+                lane.trader_id, None, lane.strategy_id, instrument, ids[1], venue_order,
+                UUID4::new(), trade, None, None,
+            )));
+            assert_eq!(cache.borrow().order(&ids[1]).unwrap().status(), OrderStatus::Canceled);
+            let mut depth = OrderBook::new(instrument, BookType::L3_MBO);
+            depth.add(BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(1), 1),
+                0, 1, trade);
+            depth.add(BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 2),
+                0, 2, trade);
+            handle.match_native_order(&lane, &mut depth, NativeBondExecution {
+                command_id: UUID4::new(), instrument, client_order_id: ids[0],
+                trade_id: TradeId::new("trade-1"),
+                quote: PublishedBondQuote { clean_percent: Decimal::from(98), ..quote.clone() },
+                commission: fee, source_sha256: "e".repeat(64), max_age_ns: 0,
+            }).unwrap().unwrap();
+            assert_eq!(cache.borrow().order(&ids[0]).unwrap().status(), OrderStatus::Filled);
+            assert!(cache.borrow().positions(None, None, None, Some(&account), None).is_empty());
+            assert_eq!(handle.projection().revision(), 5);
+        });
+        engine.kernel.clock.borrow_mut().set_time_alert_ns(
+            "test-bond-strategy-route", trade, Some(TimeEventCallback::from(callback)), Some(false),
+        ).unwrap();
+        engine.run(Some(start), Some(6_u64.into()), None, false).unwrap();
+        let cache = engine.kernel.cache.borrow();
+        assert_eq!(cache.order(&ClientOrderId::from("O-EXPIRE")).unwrap().status(), OrderStatus::Expired);
+        assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
+        assert_eq!(cache.account_for_venue(&venue).unwrap().balance(Some(currency)).unwrap().total,
+            Money::from("3202.66 RUB"));
+        assert_eq!(module.projection().revision(), 7);
+        assert_eq!(module.order_notifications_since(0).unwrap().len(), 6);
+    }
+
+    #[rstest]
     fn moex_cash_schedule_native_bond_gateway_checks_risk_and_commits_execution() {
         use crate::modules::dated_bond_settlement::{DynamicBondSettlementModule, NativeBondExecution};
         use nautilus_common::messages::execution::{CancelOrder, SubmitOrder, bond::BondCommandLane};

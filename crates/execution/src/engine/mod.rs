@@ -2260,9 +2260,13 @@ impl ExecutionEngine {
             log::debug!("{RECV}{CMD} {command}");
         }
 
+        let is_bond_cancel = match &command {
+            TradingCommand::CancelOrder(cmd) => self.cache.borrow().instrument(&cmd.instrument_id)
+                .is_some_and(|i| i.instrument_class() == nautilus_model::enums::InstrumentClass::Bond),
+            _ => false,
+        };
         if let TradingCommand::CancelOrder(cmd) = &command
-            && self.cache.borrow().instrument(&cmd.instrument_id).is_some_and(|i|
-                i.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
+            && is_bond_cancel
         {
             let result = self.bond_cancel_routes.get(&cmd.instrument_id)
                 .ok_or_else(|| anyhow::anyhow!("No dated bond cancel route"))

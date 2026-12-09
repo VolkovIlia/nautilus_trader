@@ -27,6 +27,7 @@ use anyhow::{Context, ensure};
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     accounts::Account,
+    orders::Order,
     data::Data,
     financial::{
         CashAuthority, ClaimPayment, DatedTerms, Entitlement, ExactMoney, FinancialAction, FinancialEvent,
@@ -734,6 +735,14 @@ impl DynamicBondSettlementModule {
         let now = self.clock.borrow().timestamp_ns();
         let mut state = self.state.borrow_mut();
         let clock = self.native_command_clock(lane, &state, now, source_sha256)?;
+        if let Some(cache) = self.native_order_cache.borrow().as_ref() {
+            let cache = cache.borrow();
+            let order = cache.order_owned(&command.client_order_id).context("missing native order mirror")?;
+            ensure!(order.init_event() == &command.order_init
+                && order.status() == nautilus_model::enums::OrderStatus::Initialized
+                && cache.position_id(&command.client_order_id).copied() == command.position_id,
+                "native order mirror differs from submit command");
+        }
         let event = lane.submit_event(command, bond, &self.book, quote.clone(), fee_bound, &clock)?;
         let mut staged = state.projection.clone();
         let receipt = staged.apply(&self.book, event)?;
