@@ -4343,12 +4343,12 @@ mod tests {
         };
         use nautilus_common::messages::execution::{CancelOrder, SubmitOrder, TradingCommand, bond::BondCommandLane};
         use nautilus_model::{
-            data::order::BookOrder,
+            data::{OrderBookDelta, order::BookOrder},
+            enums::BookAction,
             financial::{DatedTerms, ExactMoney, FinancialScope, MarginRates, MoneyTerms,
                 PublishedBondQuote, QuoteConvention, TermsBook},
             identifiers::{Symbol, TradeId},
             instruments::Bond,
-            orderbook::OrderBook,
         };
         use rust_decimal::Decimal;
 
@@ -4437,17 +4437,23 @@ mod tests {
                 UUID4::new(), trade, None, None,
             )));
             assert_eq!(cache.borrow().order(&ids[1]).unwrap().status(), OrderStatus::Canceled);
-            let mut depth = OrderBook::new(instrument, BookType::L3_MBO);
-            depth.add(BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(1), 1),
-                0, 1, trade);
-            depth.add(BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 2),
-                0, 2, trade);
-            handle.match_native_order(&lane, &mut depth, NativeBondExecution {
+            let mut depth = nautilus_execution::matching_engine::bond::BondReplayDepth::new(instrument);
+            depth.apply_delta(&OrderBookDelta::new(instrument, BookAction::Add,
+                BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(1), 1),
+                0, 1, trade, trade), trade).unwrap();
+            let ask = BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 2);
+            depth.apply_delta(&OrderBookDelta::new(instrument, BookAction::Add, ask,
+                0, 2, trade, trade), trade).unwrap();
+            handle.match_native_order_from_replay(&lane, &mut depth, NativeBondExecution {
                 command_id: UUID4::new(), instrument, client_order_id: ids[0],
                 trade_id: TradeId::new("trade-1"),
                 quote: PublishedBondQuote { clean_percent: Decimal::from(98), ..quote.clone() },
                 commission: fee, source_sha256: "e".repeat(64), max_age_ns: 0,
             }).unwrap().unwrap();
+            assert!(depth.book().best_ask_size().is_none());
+            depth.apply_delta(&OrderBookDelta::new(instrument, BookAction::Update, ask,
+                0, 3, trade, trade), trade).unwrap();
+            assert!(depth.book().best_ask_size().is_none());
             assert_eq!(cache.borrow().order(&ids[0]).unwrap().status(), OrderStatus::Filled);
             assert!(cache.borrow().positions(None, None, None, Some(&account), None).is_empty());
             assert_eq!(handle.projection().revision(), 5);
