@@ -428,6 +428,12 @@ impl DatedFuturesClearingModule {
         let contract = contract.as_ref().context("runtime futures lane not registered")?;
         ensure!(command.instrument_id == contract.id, "foreign futures cancellation");
         let id = lane.cancel_key(command, at)?;
+        if let Some(venue_order) = command.venue_order_id {
+            let cache = self.runtime_cache.borrow();
+            let cache = cache.as_ref().context("venue order ID requires native futures mirror")?.borrow();
+            let order = cache.order_owned(&command.client_order_id).context("missing futures order mirror")?;
+            ensure!(order.venue_order_id() == Some(venue_order), "futures cancellation venue ID mismatch");
+        }
         let mut next = state.committed.clone();
         let order = next.reservations.order(&id).context("unknown futures reservation")?.clone();
         next.reservations.cancel(&id, at)?;
