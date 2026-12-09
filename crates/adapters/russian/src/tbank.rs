@@ -135,6 +135,20 @@ impl TBankClient {
             self.timeout_secs).await
     }
 
+    /// Opens an acknowledged exchange candle stream.
+    pub async fn candle_stream(&self, mapping: BarMapping, uid: String)
+        -> anyhow::Result<crate::market_stream::MarketStream> {
+        crate::market_stream::MarketStream::candles(self.environment, self.token.clone(),
+            mapping, uid, self.timeout_secs).await
+    }
+
+    /// Opens an anonymous exchange trade stream, without synthesized trade identifiers.
+    pub async fn trade_stream(&self, mapping: crate::market::MarketMapping)
+        -> anyhow::Result<crate::market_stream::MarketStream> {
+        crate::market_stream::MarketStream::trades(self.environment, self.token.clone(),
+            mapping, self.timeout_secs).await
+    }
+
     /// Lists instruments for a supported asset class as provider JSON.
     /// Mapping into native instruments requires verified board, currency, lot
     /// and instrument terms; this method does not invent missing metadata.

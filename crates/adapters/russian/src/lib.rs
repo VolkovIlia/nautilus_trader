@@ -7,6 +7,7 @@
 pub mod data;
 pub mod grpc;
 pub mod market;
+pub mod market_stream;
 pub mod moex;
 pub mod provider;
 pub mod tbank;

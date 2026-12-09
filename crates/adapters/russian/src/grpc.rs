@@ -142,7 +142,7 @@ fn decimal(q: wire::Quotation) -> anyhow::Result<Decimal> {
     Ok(Decimal::from_i128_with_scale(i128::from(q.units) * 1_000_000_000 + i128::from(q.nano), 9))
 }
 
-fn timestamp(t: prost_types::Timestamp) -> anyhow::Result<UnixNanos> {
+pub(crate) fn timestamp(t: prost_types::Timestamp) -> anyhow::Result<UnixNanos> {
     ensure!(t.seconds >= 0 && (0..1_000_000_000).contains(&t.nanos), "invalid protobuf timestamp");
     let seconds = u64::try_from(t.seconds)?;
     let nanos = seconds.checked_mul(1_000_000_000)
@@ -226,6 +226,36 @@ impl Gate {
     }
 }
 
+// Shared fixed-endpoint TLS transport.
+pub(crate) async fn open_stream<Req, Resp>(
+    environment: Environment, token: SecretString, body: Req, duration: Duration,
+) -> anyhow::Result<Streaming<Resp>>
+where
+    Req: prost::Message + Default + Send + Sync + 'static,
+    Resp: prost::Message + Default + Send + Sync + 'static,
+{
+    let raw = token.expose_secret();
+    ensure!(!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_graphic()), "invalid API token");
+    let mut authorization: MetadataValue<_> = format!("Bearer {raw}").parse()
+        .map_err(|_| anyhow::anyhow!("invalid authorization metadata"))?;
+    authorization.set_sensitive(true);
+    let channel: Channel = Endpoint::from_static(endpoint(environment))
+        .connect_timeout(duration)
+        .tls_config(ClientTlsConfig::new().with_webpki_roots())?
+        .connect().await.map_err(|_| anyhow::anyhow!("T-Bank gRPC TLS connection failed"))?;
+    let mut client = Grpc::new(channel).max_decoding_message_size(MAX_MESSAGE)
+        .max_encoding_message_size(MAX_MESSAGE);
+    let mut req = Request::new(body);
+    req.metadata_mut().insert("authorization", authorization);
+    let response = tokio::time::timeout(duration, async {
+        client.ready().await.map_err(|_| anyhow::anyhow!("T-Bank gRPC channel unavailable"))?;
+        client.server_streaming(req, http::uri::PathAndQuery::from_static(PATH),
+            ProstCodec::<Req, Resp>::default())
+            .await.map_err(|status| anyhow::anyhow!("T-Bank gRPC stream failed: {:?}", status.code()))
+    }).await.context("T-Bank gRPC open timeout")??;
+    Ok(response.into_inner())
+}
+
 /// A single acknowledged exchange order book session. Dropping it cancels
 /// the HTTP/2 response stream. A timeout, EOF, rejection, or inconsistent
 /// snapshot permanently invalidates it; no previous quote is retained.
@@ -252,27 +282,9 @@ impl BookStream {
         depth: usize, timeout_secs: u64) -> anyhow::Result<Self> {
         ensure!((1..=120).contains(&timeout_secs), "stream timeout outside 1..=120 seconds");
         let body = request(&mapping, depth)?;
-        let raw = token.expose_secret();
-        ensure!(!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_graphic()), "invalid API token");
-        let mut authorization: MetadataValue<_> = format!("Bearer {raw}").parse()
-            .map_err(|_| anyhow::anyhow!("invalid authorization metadata"))?;
-        authorization.set_sensitive(true);
         let duration = Duration::from_secs(timeout_secs);
-        let channel: Channel = Endpoint::from_static(endpoint(environment))
-            .connect_timeout(duration)
-            .tls_config(ClientTlsConfig::new().with_webpki_roots())?
-            .connect().await.map_err(|_| anyhow::anyhow!("T-Bank gRPC TLS connection failed"))?;
-        let mut client = Grpc::new(channel).max_decoding_message_size(MAX_MESSAGE)
-            .max_encoding_message_size(MAX_MESSAGE);
-        let mut req = Request::new(body);
-        req.metadata_mut().insert("authorization", authorization);
-        let response = tokio::time::timeout(duration, async {
-            client.ready().await.map_err(|_| anyhow::anyhow!("T-Bank gRPC channel unavailable"))?;
-            client.server_streaming(req, http::uri::PathAndQuery::from_static(PATH),
-                ProstCodec::<wire::Request, wire::Response>::default())
-                .await.map_err(|status| anyhow::anyhow!("T-Bank gRPC stream failed: {:?}", status.code()))
-        }).await.context("T-Bank gRPC open timeout")??;
-        Ok(Self { stream: response.into_inner(), gate: Gate::new(mapping, depth), idle_timeout: duration })
+        let stream = open_stream(environment, token, body, duration).await?;
+        Ok(Self { stream, gate: Gate::new(mapping, depth), idle_timeout: duration })
     }
 
     /// Returns broker identity only after a successful exact acknowledgement.
