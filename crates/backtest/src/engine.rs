@@ -5181,9 +5181,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false)]
-    #[case(true)]
-    fn moex_cash_schedule_futures_margin_call_cancels_pending_orders(#[case] liquidate: bool) {
+    #[case(false, false)]
+    #[case(true, false)]
+    #[case(false, true)]
+    fn moex_cash_schedule_futures_margin_call_cancels_pending_orders(#[case] liquidate: bool, #[case] default: bool) {
         use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule,
             ScheduledFuturesFill, ScheduledFuturesOrderAction};
         use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesCashMarginStatus,
@@ -5220,7 +5221,7 @@ mod tests {
         };
         let session = FuturesClearingSession { id: "stress".into(), at: 4_u64.into(),
             marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
-                source_sha256: "a".repeat(64), available_at: 4_u64.into(), price: Decimal::from(140), formula }] };
+                source_sha256: "a".repeat(64), available_at: 4_u64.into(), price: Decimal::from(if default { 160 } else { 140 }), formula }] };
         let mut fills = vec![fill];
         let mut liquidation_ids = std::collections::BTreeSet::new();
         if liquidate {
@@ -5245,7 +5246,34 @@ mod tests {
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
             .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
         for _ in 0..2 {
-            engine.run(Some(1_u64.into()), Some(10_u64.into()), None, false).unwrap();
+            let result = engine.run(Some(1_u64.into()), Some(10_u64.into()), None, false);
+            if default {
+                assert!(format!("{:#}", result.unwrap_err()).contains("futures cash default"));
+                let outcome = module.cash_default().expect("retain actual default journal");
+                assert_eq!(outcome.at, 4_u64.into());
+                assert_eq!(outcome.acknowledged_revision, 1);
+                assert_eq!(outcome.projection.revision(), 2);
+                assert_eq!(outcome.collateral.cash, money(-100));
+                assert_eq!(outcome.collateral.cash_status(), FuturesCashMarginStatus::NegativeCash);
+                assert_eq!(outcome.collateral.order_reserve, money(0));
+                assert_eq!(outcome.projection.position("short").unwrap().quantity(), -Decimal::ONE);
+                assert_eq!(outcome.margin_calls.len(), 1);
+                assert_eq!(outcome.margin_calls[0].canceled_orders, vec!["pending".to_string()]);
+                // Native wallet and committed journal remain at the last
+                // acknowledged boundary, not a fictional zero-cash settlement.
+                assert_eq!(module.projection().revision(), 1);
+                {
+                    let cache = engine.kernel.cache.borrow();
+                    let native = cache.account_for_venue(&venue).unwrap();
+                    assert_eq!(native.balance(Some(currency)).unwrap().total, Money::from("500 RUB"));
+                }
+                engine.reset().unwrap();
+                assert!(module.cash_default().is_none());
+                assert_eq!(module.projection().revision(), 0);
+                continue;
+            }
+            result.unwrap();
+            assert!(module.cash_default().is_none());
             let calls = module.margin_calls();
             assert_eq!(calls.len(), 1);
             let call = &calls[0];
