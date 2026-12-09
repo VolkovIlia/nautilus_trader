@@ -108,3 +108,7 @@ A research-only bridge can replay a journal's immutable matched terminal spot ex
 ### Bounded cash sandbox command admission
 
 `submit_cash_command` is an explicit standalone path from a standard Nautilus SubmitOrder to a sandbox order RPC. It refreshes broker instrument metadata, requires full account access, no active or unresolved orders, RUB share/fund terms, and broker own-funds or own-position GetSandboxMaxLots limits. Margin capacity never substitutes for cash capacity. The final broker request disables margin consent. This is not an atomic risk reservation, nor is it registered as a trading ExecutionClient. External account actors remain a race; dedicated isolated sandbox use and authenticated integration tests are required.
+
+### Retained MOEX ISS history
+
+`MoexIssClient::history` retains the original response bytes, SHA-256, exact request URL, offset and receipt clock for each page including the terminal empty response. `IssHistory::replay` re-decodes all evidence and compares native bars before returning observed clocks or an explicitly assumed replay delay. Source integrity is not external authentication; historical terms, session completeness and data licensing remain separate. This API is memory-bounded and does not yet persist an archive or expose evidence via DataClient/Python.
