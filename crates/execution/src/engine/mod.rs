@@ -128,6 +128,9 @@ const TIMER_PURGE_ACCOUNT_EVENTS: &str = "ExecEngine_PURGE_ACCOUNT_EVENTS";
 /// later command fails validation. The record is process-local: a reset clears it, and it is
 /// absent after a restart, where a still-`Initialized` dispatched order is treated like any other
 /// unrouted order until it is resolved by the client's events or a venue cancel or expiry report.
+/// Explicit cancellation route owned by an isolated dated backtest ledger.
+pub type BondCancelRoute = Rc<dyn Fn(&CancelOrder) -> anyhow::Result<()>>;
+
 pub struct ExecutionEngine {
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
@@ -137,6 +140,7 @@ pub struct ExecutionEngine {
     routing_map: AHashMap<Venue, ClientId>,
     instrument_close_venues: AHashSet<Venue>,
     external_clients: HashSet<ClientId>,
+    bond_cancel_routes: AHashMap<InstrumentId, BondCancelRoute>,
     pos_id_generator: PositionIdGenerator,
     config: ExecutionEngineConfig,
     command_count: Cell<u64>,
@@ -198,6 +202,7 @@ impl ExecutionEngine {
             routing_map: AHashMap::new(),
             instrument_close_venues: AHashSet::new(),
             external_clients,
+            bond_cancel_routes: AHashMap::new(),
             pos_id_generator: PositionIdGenerator::new(trader_id, clock),
             config: config.unwrap_or_default(),
             command_count: Cell::new(0),
@@ -2213,11 +2218,59 @@ impl ExecutionEngine {
         log::info!("Disposed");
     }
 
+    /// Register an isolated dated bond cancellation route.
+    ///
+    /// # Errors
+    /// Rejects missing/non-bond instruments and duplicate registration.
+    pub fn register_bond_cancel_route(&mut self, instrument: InstrumentId, route: BondCancelRoute)
+        -> anyhow::Result<()> {
+        anyhow::ensure!(self.cache.borrow().instrument(&instrument).is_some_and(|i|
+            i.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
+            && !self.bond_cancel_routes.contains_key(&instrument), "invalid or duplicate bond cancel route");
+        self.bond_cancel_routes.insert(instrument, route);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn has_bond_cancel_route(&self, instrument: InstrumentId) -> bool {
+        self.bond_cancel_routes.contains_key(&instrument)
+    }
+
+    fn reject_bond_cancel(&self, command: &CancelOrder, reason: &str) {
+        let order = self.cache.borrow().order_owned(&command.client_order_id);
+        let Some(order) = order else { return; };
+        if !order.is_pending_cancel() || order.strategy_id() != command.strategy_id
+            || order.trader_id() != command.trader_id || order.instrument_id() != command.instrument_id {
+            return;
+        }
+        let now = self.clock.borrow().timestamp_ns();
+        let event = OrderEventAny::CancelRejected(nautilus_model::events::OrderCancelRejected::new(
+            order.trader_id(), order.strategy_id(), order.instrument_id(), order.client_order_id(),
+            reason.into(), UUID4::new(), now, now, false, order.venue_order_id(), order.account_id(),
+        ));
+        if self.update_cached_order(order.client_order_id(), &event, false).is_some() {
+            self.publish_order_event(&event);
+        }
+    }
+
     fn execute_command(&self, command: TradingCommand) {
         self.command_count.set(self.command_count.get() + 1);
 
         if self.config.debug {
             log::debug!("{RECV}{CMD} {command}");
+        }
+
+        if let TradingCommand::CancelOrder(cmd) = &command
+            && self.cache.borrow().instrument(&cmd.instrument_id).is_some_and(|i|
+                i.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
+        {
+            let result = self.bond_cancel_routes.get(&cmd.instrument_id)
+                .ok_or_else(|| anyhow::anyhow!("No dated bond cancel route"))
+                .and_then(|route| route(cmd));
+            if let Err(error) = result {
+                self.reject_bond_cancel(cmd, &format!("{error:#}"));
+            }
+            return;
         }
 
         match self.validate_submission(&command) {

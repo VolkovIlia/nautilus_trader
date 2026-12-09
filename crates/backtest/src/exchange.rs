@@ -359,6 +359,10 @@ impl SimulatedExchange {
         Ok(deadlines)
     }
 
+    pub(crate) fn contains_module(&self, module: &Rc<dyn super::modules::SimulationModule>) -> bool {
+        self.modules.iter().any(|handle| handle.shares(module))
+    }
+
     pub(crate) fn prepare_module_portfolios(&self, portfolio: &nautilus_portfolio::portfolio::Portfolio,
         start: UnixNanos, end: UnixNanos, streaming: bool) -> anyhow::Result<()> {
         for module in &self.modules {

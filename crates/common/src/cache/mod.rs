@@ -4763,6 +4763,59 @@ impl Cache {
         Ok(snapshot)
     }
 
+    /// An isolated bond account may contain native order-state mirrors, but no
+    /// generic positions, other instrument orders, or persistent order backing.
+    #[must_use]
+    pub fn is_isolated_bond_account(&self, account: &AccountId) -> bool {
+        self.database.is_none()
+            && self.positions(None, None, None, Some(account), None).is_empty()
+            && self.orders(None, None, None, Some(account), None).iter().all(|order|
+                self.instrument(&order.instrument_id()).is_some_and(|instrument|
+                    instrument.instrument_class() == InstrumentClass::Bond))
+    }
+
+    /// Apply committed dated-lane order notifications to the native order cache
+    /// without creating Position objects or applying cash. Only the owner of the
+    /// financial ledger may call this, after staging the corresponding transition.
+    ///
+    /// # Errors
+    /// Refuses persistent backing, unrelated orders, duplicate IDs, invalid
+    /// order-state transitions or conflicting account/venue identities.
+    pub fn apply_bond_order_observations(&mut self, account: AccountId,
+        events: &[OrderEventAny]) -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_isolated_bond_account(&account), "bond order cache is not isolated");
+        let mut clients = AHashSet::new();
+        let mut venues = AHashSet::new();
+        for event in events {
+            let id = event.client_order_id();
+            anyhow::ensure!(clients.insert(id) && event.account_id() == Some(account)
+                && self.instrument(&event.instrument_id()).is_some_and(|instrument|
+                    instrument.instrument_class() == InstrumentClass::Bond),
+                "bond observation identity mismatch");
+            anyhow::ensure!(matches!(event, OrderEventAny::Accepted(_) | OrderEventAny::Canceled(_)
+                | OrderEventAny::Expired(_) | OrderEventAny::Filled(_)), "unsupported bond observation");
+            let mut snapshot = self.order_owned(&id).ok_or_else(|| anyhow::anyhow!("missing bond order mirror"))?;
+            anyhow::ensure!(snapshot.instrument_id() == event.instrument_id()
+                && snapshot.account_id().is_none_or(|id| id == account),
+                "bond order mirror account/instrument mismatch");
+            if let OrderEventAny::Filled(fill) = event {
+                anyhow::ensure!(fill.position_id.is_some() && self.position_id(&id).copied() == fill.position_id
+                    && fill.last_qty == snapshot.leaves_qty(), "bond observation is not a full fill");
+            }
+            snapshot.apply(event.clone())?;
+            if let Some(venue_order) = snapshot.venue_order_id() {
+                anyhow::ensure!(venues.insert(venue_order), "duplicate bond venue order");
+                self.validate_venue_order_id_ownership(&id, &venue_order)?;
+            }
+        }
+        // Every order is distinct and preflighted; there is no persistence.
+        for event in events {
+            self.update_order(event)?;
+            self.clear_order_dispatch(&event.client_order_id());
+        }
+        Ok(())
+    }
+
     /// Records runtime activation on the cached trailing stop and in backends that support it.
     ///
     /// Activation preserves lifecycle events. Ignores other order types and logs an error if the

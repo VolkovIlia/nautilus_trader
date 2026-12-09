@@ -360,6 +360,47 @@ impl BacktestEngine {
         Ok(())
     }
 
+    /// Register a single scoped bond strategy route before a fresh run.
+    /// Submit/cancel use the ordinary strategy command queues; market-data
+    /// matching still requires the explicit typed L3 execution API.
+    ///
+    /// # Errors
+    /// Rejects a missing venue/module, wrong trader/scope, incompatible cache
+    /// or duplicate routes. The caller supplies point-in-time quote/fee evidence.
+    pub fn register_bond_strategy_route(
+        &mut self,
+        module: Rc<crate::modules::dated_bond_settlement::DynamicBondSettlementModule>,
+        lane: nautilus_common::messages::execution::bond::BondCommandLane,
+        bond: nautilus_model::instruments::Bond,
+        evidence: Rc<dyn crate::modules::bond_strategy_route::BondStrategyEvidence>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.run_id.is_none() && lane.trader_id == self.config.trader_id(),
+            "register bond route before running the owning trader");
+        let id = bond.id();
+        let exchange = self.venues.get(&id.venue).ok_or_else(|| anyhow::anyhow!("missing bond venue"))?;
+        let handle: Rc<dyn crate::modules::SimulationModule> = module.clone();
+        anyhow::ensure!(exchange.borrow().contains_module(&handle), "bond module is not attached to venue");
+        anyhow::ensure!(!self.kernel.risk_engine.borrow().has_bond_submit_route(id)
+            && !self.kernel.exec_engine.borrow().has_bond_cancel_route(id), "duplicate bond strategy route");
+        module.attach_native_order_cache(&lane, &bond, self.kernel.cache.clone())?;
+        let submit_module = module.clone();
+        let submit_lane = lane.clone();
+        let submit_evidence = evidence.clone();
+        self.kernel.risk_engine.borrow_mut().register_bond_submit_route(id, Rc::new(move |risk, cmd| {
+            let now = risk.clock().borrow().timestamp_ns();
+            let input = submit_evidence.submission(cmd, now)?;
+            submit_module.submit_native_order(risk, &submit_lane, cmd, &bond,
+                input.quote, input.fee_bound, input.source_sha256)?;
+            Ok(())
+        }))?;
+        self.kernel.exec_engine.borrow_mut().register_bond_cancel_route(id, Rc::new(move |cmd| {
+            let digest = evidence.cancellation(cmd)?;
+            module.cancel_native_order(&lane, cmd, digest)?;
+            Ok(())
+        }))?;
+        Ok(())
+    }
+
     /// Changes the fill model for the specified venue.
     pub fn change_fill_model(&mut self, venue: Venue, fill_model: FillModelHandle) {
         if let Some(exchange) = self.venues.get_mut(&venue) {

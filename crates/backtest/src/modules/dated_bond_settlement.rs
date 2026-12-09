@@ -18,7 +18,7 @@
 
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, HashSet}, rc::Rc};
 
-use nautilus_common::{clock::Clock, messages::execution::{CancelOrder, SubmitOrder,
+use nautilus_common::{cache::Cache, clock::Clock, msgbus, messages::execution::{CancelOrder, SubmitOrder,
     bond::{BondCommandClock, BondCommandLane}}};
 use nautilus_risk::engine::RiskEngine;
 use nautilus_portfolio::{bond::BondMark, portfolio::Portfolio};
@@ -507,6 +507,7 @@ pub struct DynamicBondSettlementModule {
     clock: Rc<RefCell<dyn Clock>>,
     state: RefCell<DynamicState>,
     equity_sampling: Option<BondEquitySampling>,
+    native_order_cache: RefCell<Option<Rc<RefCell<Cache>>>>,
 }
 
 const UTC_DAY_NS: u64 = 86_400_000_000_000;
@@ -625,7 +626,7 @@ impl DynamicBondSettlementModule {
         let projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![opening])?;
         Ok(Self { venue, account, opening, scope, book: TermsBook::new(terms)?, clock,
             state: RefCell::new(DynamicState { projection, pending: None, failed: false }),
-            equity_sampling: None })
+            equity_sampling: None, native_order_cache: RefCell::new(None) })
     }
 
     /// Opt in to automatic native portfolio sampling at opening, UTC day
@@ -654,6 +655,45 @@ impl DynamicBondSettlementModule {
                 "bond command beyond sampling window");
         }
         Ok(())
+    }
+
+    /// Attach the native order-state cache for a single explicit strategy lane.
+    /// All trading economics remain in this module.
+    ///
+    /// # Errors
+    /// Rejects wrong scope, existing trading state or incompatible cache.
+    pub(crate) fn attach_native_order_cache(&self, lane: &BondCommandLane, bond: &Bond,
+        cache: Rc<RefCell<Cache>>) -> anyhow::Result<()> {
+        ensure!(lane.scope == self.scope && bond.id().venue == self.venue
+            && bond.currency() == self.opening.currency && self.state.borrow().projection.revision() == 0
+            && self.native_order_cache.borrow().is_none(), "invalid native bond mirror registration");
+        {
+            let mut cache_ref = cache.borrow_mut();
+            ensure!(cache_ref.is_isolated_bond_account(&self.account), "bond cache is not isolated");
+            ensure!(cache_ref.instrument(&bond.id()).is_none_or(|current|
+                matches!(current, nautilus_model::instruments::InstrumentAny::Bond(value) if value == bond)),
+                "bond definition collides with cached instrument");
+            cache_ref.add_bond_definition(bond.clone(), &self.book)?;
+        }
+        *self.native_order_cache.borrow_mut() = Some(cache);
+        Ok(())
+    }
+
+    fn mirror_order_notifications(&self, notifications: &[super::bond_order_notifications::BondOrderNotification])
+        -> anyhow::Result<bool> {
+        let cache = self.native_order_cache.borrow();
+        let Some(cache) = cache.as_ref() else { return Ok(false); };
+        let events: Vec<_> = notifications.iter().map(|notification| notification.event.clone()).collect();
+        cache.borrow_mut().apply_bond_order_observations(self.account, &events)?;
+        Ok(true)
+    }
+
+    fn publish_native_notifications(notifications: &[super::bond_order_notifications::BondOrderNotification]) {
+        for notification in notifications {
+            let event = &notification.event;
+            let topic = msgbus::switchboard::get_event_order_topic(event.strategy_id());
+            msgbus::publish_order_event(topic, event);
+        }
     }
 
     fn native_command_clock(&self, lane: &BondCommandLane, state: &DynamicState,
@@ -701,7 +741,10 @@ impl DynamicBondSettlementModule {
             "native bond submit unexpectedly posts cash");
         let notification = self.one_native_notification(&staged, clock.expected_revision)?;
         risk.admit_bond_submit(self.account, &state.projection, command, bond, &self.book, &quote, fee_bound)?;
+        let mirrored = self.mirror_order_notifications(std::slice::from_ref(&notification))?;
         state.projection = staged;
+        drop(state);
+        if mirrored { Self::publish_native_notifications(std::slice::from_ref(&notification)); }
         Ok(notification)
     }
 
@@ -730,7 +773,10 @@ impl DynamicBondSettlementModule {
         ensure!(receipt.calculated_effects.is_empty() && !receipt.cash_applied,
             "native bond cancel unexpectedly posts cash");
         let notification = self.one_native_notification(&staged, clock.expected_revision)?;
+        let mirrored = self.mirror_order_notifications(std::slice::from_ref(&notification))?;
         state.projection = staged;
+        drop(state);
+        if mirrored { Self::publish_native_notifications(std::slice::from_ref(&notification)); }
         Ok(notification)
     }
 
@@ -756,8 +802,11 @@ impl DynamicBondSettlementModule {
             &mut staged_depth, &mut staged, &self.book, event, now, execution.max_age_ns,
         )? else { return Ok(None); };
         let notification = self.one_native_notification(&staged, clock.expected_revision)?;
+        let mirrored = self.mirror_order_notifications(std::slice::from_ref(&notification))?;
         state.projection = staged;
         *depth = staged_depth;
+        drop(state);
+        if mirrored { Self::publish_native_notifications(std::slice::from_ref(&notification)); }
         Ok(Some(notification))
     }
 
@@ -768,6 +817,7 @@ impl DynamicBondSettlementModule {
     /// # Errors
     /// Rejects unsupported actions, wrong clocks or any financial admission failure.
     pub fn apply_command(&self, event: FinancialEvent) -> anyhow::Result<()> {
+        ensure!(self.native_order_cache.borrow().is_none(), "native order mirrors require typed commands");
         let now = self.clock.borrow().timestamp_ns();
         self.check_sampling_command_clock(now)?;
         let mut state = self.state.borrow_mut();
@@ -805,6 +855,7 @@ impl DynamicBondSettlementModule {
         event: FinancialEvent,
         max_age_ns: u64,
     ) -> anyhow::Result<Option<nautilus_execution::matching_engine::bond::BondFillPreview>> {
+        ensure!(self.native_order_cache.borrow().is_none(), "native order mirrors require typed execution");
         let now = self.clock.borrow().timestamp_ns();
         self.check_sampling_command_clock(now)?;
         let mut state = self.state.borrow_mut();
@@ -921,9 +972,8 @@ impl SimulationModule for DynamicBondSettlementModule {
         let mut state = self.state.borrow_mut();
         ensure!(!state.failed && state.pending.is_none(), "dynamic bond acknowledgement unresolved");
         ensure!(ctx.venue == self.venue, "dynamic bond venue mismatch");
-        ensure!(ctx.cache.orders(None, None, None, Some(&self.account), None).is_empty()
-            && ctx.cache.positions(None, None, None, Some(&self.account), None).is_empty(),
-            "dynamic bond module requires isolated account without native execution");
+        ensure!(ctx.cache.is_isolated_bond_account(&self.account),
+            "dynamic bond module requires isolated account without generic positions");
         let account = ctx.cache.account_for_venue(&ctx.venue).context("dynamic bond account missing")?;
         ensure!(Account::id(&*account) == self.account && Account::is_cash_account(&*account),
             "dynamic bond account identity/type mismatch");
@@ -966,7 +1016,20 @@ impl SimulationModule for DynamicBondSettlementModule {
             state.failed = true;
             anyhow::bail!("dynamic bond cash application failed; reset required");
         }
+        let notifications = if self.native_order_cache.borrow().is_some() {
+            match super::bond_order_notifications::reconstruct(
+                &staged, &self.book, self.account, state.projection.revision(),
+            ).and_then(|events| {
+                self.mirror_order_notifications(&events)?;
+                Ok(events)
+            }) {
+                Ok(events) => events,
+                Err(error) => { state.failed = true; return Err(error); }
+            }
+        } else { Vec::new() };
         state.projection = staged;
+        drop(state);
+        Self::publish_native_notifications(&notifications);
         Ok(())
     }
 

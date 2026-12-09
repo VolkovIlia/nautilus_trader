@@ -351,8 +351,7 @@ impl Portfolio {
         let cache = self.cache.borrow();
         let account = cache.try_account(&account_id)?;
         anyhow::ensure!(account.is_cash_account() && account.id() == account_id
-            && cache.orders(None, None, None, Some(&account_id), None).is_empty()
-            && cache.positions(None, None, None, Some(&account_id), None).is_empty(),
+            && cache.is_isolated_bond_account(&account_id),
             "bond valuation requires an isolated native cash account");
         let currency: Currency = "RUB".parse()?;
         let balance = account.balance(Some(currency))

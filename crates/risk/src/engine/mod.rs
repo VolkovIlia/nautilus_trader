@@ -63,6 +63,8 @@ use ustr::Ustr;
 
 type SubmitCommandFn = Box<dyn Fn(TradingCommand)>;
 type ModifyOrderFn = Box<dyn Fn(ModifyOrder)>;
+/// Explicit backtest-owned dated bond admission route.
+pub type BondSubmitRoute = Rc<dyn Fn(&mut RiskEngine, &SubmitOrder) -> anyhow::Result<()>>;
 
 /// Central risk management engine that validates and controls trading operations.
 ///
@@ -81,6 +83,7 @@ pub struct RiskEngine {
     throttler_submit: Throttler<TradingCommand, SubmitCommandFn>,
     throttler_modify: Throttler<ModifyOrder, ModifyOrderFn>,
     reservations: Vec<Reservation>,
+    bond_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     command_count: u64,
     event_count: u64,
 }
@@ -123,6 +126,7 @@ impl RiskEngine {
             throttler_submit,
             throttler_modify,
             reservations: Vec::new(),
+            bond_submit_routes: AHashMap::new(),
             command_count: 0,
             event_count: 0,
         }
@@ -581,6 +585,24 @@ impl RiskEngine {
         }
     }
 
+    /// Register one explicit dated financial route for a cached bond.
+    /// The route owns financial admission and native order observation delivery.
+    ///
+    /// # Errors
+    /// Rejects missing/non-bond instruments and duplicate registration.
+    pub fn register_bond_submit_route(&mut self, instrument: InstrumentId, route: BondSubmitRoute)
+        -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_bond_instrument(instrument) && !self.bond_submit_routes.contains_key(&instrument),
+            "invalid or duplicate bond submit route");
+        self.bond_submit_routes.insert(instrument, route);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn has_bond_submit_route(&self, instrument: InstrumentId) -> bool {
+        self.bond_submit_routes.contains_key(&instrument)
+    }
+
     fn is_bond_instrument(&self, id: InstrumentId) -> bool {
         self.cache.borrow().instrument(&id).is_some_and(|instrument|
             instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
@@ -605,7 +627,6 @@ impl RiskEngine {
         quote: &nautilus_model::financial::PublishedBondQuote,
         fee_bound: nautilus_model::financial::ExactMoney,
     ) -> anyhow::Result<()> {
-        self.command_count += 1;
         anyhow::ensure!(self.trading_state == TradingState::Active,
             "bond submissions require active trading state");
         let now = self.clock.borrow().timestamp_ns();
@@ -630,8 +651,7 @@ impl RiskEngine {
             let account = cache.try_account(&account_id)?;
             anyhow::ensure!(matches!(&*account, AccountAny::Cash(cash) if !cash.allow_borrowing),
                 "bond lane requires a non-borrowing cash account");
-            anyhow::ensure!(cache.orders(None, None, None, Some(&account_id), None).is_empty()
-                && cache.positions(None, None, None, Some(&account_id), None).is_empty(),
+            anyhow::ensure!(cache.is_isolated_bond_account(&account_id),
                 "bond lane cannot share generic order or position accounting");
             let currency = bond.currency();
             let native = account.balance(Some(currency))
@@ -648,6 +668,12 @@ impl RiskEngine {
 
     fn handle_submit_order(&mut self, command: SubmitOrder) {
         if self.is_bond_instrument(command.instrument_id) {
+            if let Some(route) = self.bond_submit_routes.get(&command.instrument_id).cloned() {
+                if let Err(error) = route(self, &command) {
+                    self.deny_command(TradingCommand::SubmitOrder(command), &format!("Bond admission failed: {error:#}"));
+                }
+                return;
+            }
             self.deny_command(TradingCommand::SubmitOrder(command),
                 "Bond order requires explicit dated financial routing");
             return;
@@ -955,6 +981,11 @@ impl RiskEngine {
     }
 
     fn handle_modify_order(&mut self, command: ModifyOrder) {
+        if self.is_bond_instrument(command.instrument_id) {
+            let order = Self::get_existing_order(&self.cache, &command);
+            self.deny_modify_order(order.as_ref(), &command, "Bond modify requires cancel and new order");
+            return;
+        }
         if self.config.bypass {
             Self::send_to_execution(TradingCommand::ModifyOrder(command));
             return;
@@ -970,6 +1001,13 @@ impl RiskEngine {
     }
 
     fn handle_batch_modify_orders(&mut self, command: BatchModifyOrders) {
+        if command.modifies.iter().any(|modify| self.is_bond_instrument(modify.instrument_id)) {
+            for modify in &command.modifies {
+                let order = Self::get_existing_order(&self.cache, modify);
+                self.deny_modify_order(order.as_ref(), modify, "Bond batch modify unsupported");
+            }
+            return;
+        }
         if self.config.bypass {
             Self::send_to_execution(TradingCommand::ModifyOrders(command));
             return;

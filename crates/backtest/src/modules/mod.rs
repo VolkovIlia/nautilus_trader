@@ -16,6 +16,7 @@
 //! Simulation module trait for extending backtesting with custom venue behaviors.
 
 pub mod bond_order_notifications;
+pub mod bond_strategy_route;
 pub mod cfd_swap;
 pub mod dated_bond_settlement;
 pub mod dated_cash;
@@ -138,6 +139,8 @@ impl SimulationModuleHandle {
     pub fn from_rc(module: Rc<dyn SimulationModule>) -> Self {
         Self(module)
     }
+
+    pub(crate) fn shares(&self, module: &Rc<dyn SimulationModule>) -> bool { Rc::ptr_eq(&self.0, module) }
 }
 
 impl Debug for SimulationModuleHandle {
