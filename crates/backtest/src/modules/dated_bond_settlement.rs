@@ -206,6 +206,7 @@ impl DatedBondSettlementModule {
                 && principal.available_at <= principal.effective_at
                 && !principal.action_id.is_empty() && principal.action_id.len() <= 460
                 && ids.insert(principal.action_id.clone())
+                && !cutoffs.contains(&(principal.instrument, principal.effective_at))
                 && principal_cutoffs.insert((principal.instrument, principal.effective_at)),
                 "invalid or duplicate principal schedule");
             let terms = self.book.resolve(principal.instrument, principal.effective_at, principal.effective_at)?;
@@ -553,6 +554,139 @@ mod tests {
         module.reset().unwrap();
         assert_eq!(module.applied_count(), 0);
         assert!(module.position("position").is_none());
+    }
+
+    fn lifecycle_fixture() -> (
+        ExactMoney, Vec<DatedTerms>, ScheduledBondExecution, ScheduledBondCoupon,
+        Vec<ScheduledBondPrincipal>,
+    ) {
+        use nautilus_model::financial::{CouponAccrual, TitleMovement};
+        let (opening, mut attached, execution) = fixture();
+        attached.effective_to = Some(6_u64.into());
+        let ex = DatedTerms {
+            id: "ex".into(), effective_from: 6_u64.into(), effective_to: Some(10_u64.into()),
+            available_at: 6_u64.into(), source_sha256: "d".repeat(64),
+            supersedes: Some(attached.id.clone()), ..attached.clone()
+        };
+        let partial = DatedTerms {
+            id: "partial".into(), effective_from: 10_u64.into(), effective_to: Some(12_u64.into()),
+            available_at: 10_u64.into(), source_sha256: "e".repeat(64),
+            supersedes: Some(ex.id.clone()),
+            money: MoneyTerms {
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(600), nominal_currency: opening.currency, nominal_fx: None,
+                }, ..ex.money
+            }, ..ex.clone()
+        };
+        let redeemed = DatedTerms {
+            id: "redeemed".into(), effective_from: 12_u64.into(), effective_to: None,
+            available_at: 12_u64.into(), source_sha256: "f".repeat(64),
+            supersedes: Some(partial.id.clone()),
+            money: MoneyTerms {
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::ZERO, nominal_currency: opening.currency, nominal_fx: None,
+                }, ..partial.money
+            }, ..partial.clone()
+        };
+        let coupon = ScheduledBondCoupon {
+            source_sha256: ex.source_sha256.clone(), available_at: 6_u64.into(),
+            entitlement: Entitlement {
+                claim_id: "coupon".into(), instrument: attached.instrument, kind: RightKind::Coupon,
+                terms_id: ex.id.clone(), attached_terms_id: Some(attached.id.clone()),
+                accrual: Some(CouponAccrual {
+                    date: "2026-12-09".parse().unwrap(),
+                    attached_per_unit: Decimal::new(1234, 2), ex_per_unit: Decimal::ZERO,
+                }),
+                record_at: 6_u64.into(), ex_at: 6_u64.into(), payment_at: 8_u64.into(),
+                title_complete_through: 6_u64.into(), calendar_id: "fixture".into(),
+                titles: vec![TitleMovement {
+                    title_id: execution.trade_id.clone(), position_id: execution.position_id.clone(),
+                    quantity: execution.delta, acquired_basis_nanos: 24_680_000_000,
+                    trade_at: execution.quote.trade_at, settled_at: execution.quote.settlement_at,
+                }],
+                amount_per_unit: Some(Decimal::new(1234, 2)), unavailable_reason: None, funding: vec![],
+            },
+        };
+        let principal = |old: &DatedTerms, new: &DatedTerms, cash: i128| ScheduledBondPrincipal {
+            action_id: new.id.clone(), instrument: new.instrument,
+            previous_terms_id: old.id.clone(), terms_id: new.id.clone(),
+            source_sha256: new.source_sha256.clone(), effective_at: new.effective_from,
+            available_at: new.available_at,
+            payments: vec![(execution.position_id.clone(), ExactMoney {
+                currency: opening.currency, amount_nanos: cash,
+            })],
+        };
+        let principals = vec![principal(&ex, &partial, 400_000_000_000),
+            principal(&partial, &redeemed, 1_200_000_000_000)];
+        (opening, vec![attached, ex, partial, redeemed], execution, coupon, principals)
+    }
+
+    fn commit_boundary(module: &DatedBondSettlementModule, at: u64) -> Decimal {
+        let amount = {
+            let mut state = module.state.borrow_mut();
+            let (next, money, cursor) = module.stage(&state, at.into()).unwrap();
+            state.pending = Some((next, cursor));
+            money.as_decimal()
+        };
+        if amount.is_zero() {
+            module.acknowledge(&[]).unwrap();
+        } else {
+            module.acknowledge(&[AccountAdjustmentOutcome::Applied]).unwrap();
+        }
+        amount
+    }
+
+    #[test]
+    fn moex_cash_schedule_bond_coupon_amortization_redemption_lifecycle() {
+        let (opening, terms, execution, coupon, principals) = lifecycle_fixture();
+        let module = DatedBondSettlementModule::new(
+            Venue::from("MOEX"), AccountId::from("MOEX-001"), "fixture".into(),
+            opening, terms, vec![execution],
+        ).unwrap().with_lifecycle(vec![coupon], principals).unwrap();
+        assert_eq!(module.scheduled_deadlines(),
+            [2_u64, 4, 6, 8, 10, 12].into_iter().map(UnixNanos::from).collect::<Vec<_>>());
+        assert_eq!(commit_boundary(&module, 2), Decimal::ZERO);
+        assert_eq!(commit_boundary(&module, 4), Decimal::new(-160968, 2));
+        assert_eq!(commit_boundary(&module, 6), Decimal::ZERO);
+        assert_eq!(module.position("position").unwrap().accrued_basis(), 0);
+        assert_eq!(module.claim("coupon").unwrap().original_basis(), 24_680_000_000);
+        assert_eq!(commit_boundary(&module, 8), Decimal::new(2468, 2));
+        assert!(module.claim("coupon").unwrap().settled());
+        assert_eq!(commit_boundary(&module, 10), Decimal::from(400));
+        assert_eq!(module.position("position").unwrap().clean_basis(), 1_188_000_000_000);
+        assert_eq!(commit_boundary(&module, 12), Decimal::from(1200));
+        let position = module.position("position").unwrap();
+        assert_eq!(position.quantity(), Decimal::ZERO);
+        assert_eq!(position.clean_basis(), 0);
+        assert_eq!(position.realized(opening.currency), 15_000_000_000);
+        assert_eq!(module.state.borrow().projection.balance(opening.currency), Some(2_015_000_000_000));
+    }
+
+    #[test]
+    fn moex_cash_schedule_bond_incomplete_coupon_and_principal_are_rejected_atomically() {
+        let (opening, terms, execution, mut coupon, principals) = lifecycle_fixture();
+        coupon.entitlement.titles.clear();
+        let module = DatedBondSettlementModule::new(
+            Venue::from("MOEX"), AccountId::from("MOEX-001"), "fixture".into(),
+            opening, terms, vec![execution],
+        ).unwrap().with_lifecycle(vec![coupon], principals).unwrap();
+        commit_boundary(&module, 2);
+        commit_boundary(&module, 4);
+        assert!(module.stage(&module.state.borrow(), 6_u64.into()).is_err());
+        assert!(module.claim("coupon").is_none());
+        assert_eq!(module.position("position").unwrap().accrued_basis(), 24_680_000_000);
+        assert_eq!(module.applied_count(), 2);
+
+        let (opening, terms, execution, coupon, mut principals) = lifecycle_fixture();
+        principals[0].payments.clear();
+        let module = DatedBondSettlementModule::new(
+            Venue::from("MOEX"), AccountId::from("MOEX-001"), "fixture".into(),
+            opening, terms, vec![execution],
+        ).unwrap().with_lifecycle(vec![coupon], principals).unwrap();
+        for at in [2, 4, 6, 8] { commit_boundary(&module, at); }
+        assert!(module.stage(&module.state.borrow(), 10_u64.into()).is_err());
+        assert_eq!(module.position("position").unwrap().clean_basis(), 1_584_000_000_000);
+        assert_eq!(module.applied_count(), 4);
     }
 
     #[test]
