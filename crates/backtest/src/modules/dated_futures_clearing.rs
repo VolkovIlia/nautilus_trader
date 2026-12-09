@@ -24,7 +24,7 @@ use nautilus_core::UnixNanos;
 use nautilus_common::{cache::Cache, messages::execution::{SubmitOrder, CancelOrder, futures::FuturesCommandLane}};
 use nautilus_model::orders::Order;
 use nautilus_risk::engine::RiskEngine;
-use nautilus_execution::matching_engine::bond::{BondReplayDepth, FuturesFillPreview, preview_reserved_futures_limit};
+use nautilus_execution::matching_engine::bond::{BondReplayDepth, FuturesFillPreview, preview_reserved_futures_limit, preview_reserved_futures_slice};
 use nautilus_model::{
     accounts::AccountAny,
     data::{Data, OrderBookDelta, OrderBookDeltas},
@@ -94,6 +94,7 @@ pub trait FuturesReplayEvidence: Debug {
 struct MarketMatching {
     instrument: InstrumentId,
     max_age_ns: u64,
+    partial: bool,
     evidence: Rc<dyn FuturesReplayEvidence>,
 }
 
@@ -243,9 +244,17 @@ impl DatedFuturesClearingModule {
                 ScheduledFuturesOrderAction::Reserve(order) => order.instrument == instrument,
                 ScheduledFuturesOrderAction::Cancel { .. } => true,
             }), "market matching requires isolated single-instrument intents without confirmed fills");
-        self.matching = Some(MarketMatching { instrument, max_age_ns, evidence });
+        self.matching = Some(MarketMatching { instrument, max_age_ns, partial: false, evidence });
         self.initial.depth = Some(BondReplayDepth::new(instrument));
         self.state.get_mut().committed = self.initial.clone();
+        Ok(self)
+    }
+
+    /// Enable partial and multi-level taker fills for whole-contract lots.
+    /// The default remains full execution on one level. Each slice requires
+    /// distinct point-in-time fee/trade evidence.
+    pub fn with_partial_market_matching(mut self) -> anyhow::Result<Self> {
+        self.matching.as_mut().context("enable market matching first")?.partial = true;
         Ok(self)
     }
 
@@ -254,6 +263,8 @@ impl DatedFuturesClearingModule {
         ensure!(contract.id == config.instrument && contract.currency == self.opening.currency
             && contract.ts_event <= contract.ts_init && contract.activation_ns < contract.expiration_ns,
             "invalid native futures replay contract");
+        ensure!(!config.partial || contract.lot_size.as_decimal() == Decimal::ONE,
+            "partial futures matching currently requires one-contract lots");
         for action in &self.order_actions {
             if let ScheduledFuturesOrderAction::Reserve(order) = action {
                 let terms = self.book.resolve(contract.id, order.at, order.at)?;
@@ -481,12 +492,20 @@ impl DatedFuturesClearingModule {
                 .then_with(|| if buy { b.limit.cmp(&a.limit) } else { a.limit.cmp(&b.limit) })
                 .then_with(|| a.at.cmp(&b.at)).then_with(|| a.id.cmp(&b.id))
         });
-        for order in orders {
+        let mut slices = 0_usize;
+        for original in orders {
+            while let Some(order) = state.reservations.order(&original.id).cloned() {
             ensure!(order.instrument == config.instrument, "foreign futures reservation");
             let depth = state.depth.as_mut().context("missing futures executable depth")?;
-            let Some(preview) = preview_reserved_futures_limit(depth.book(), &order, at, config.max_age_ns)?
-                else { continue; };
-            let Some(evidence) = config.evidence.execution(&order, &preview, at)? else { continue; };
+            let preview = if config.partial {
+                preview_reserved_futures_slice(depth.book(), &order, at, config.max_age_ns)?
+            } else {
+                preview_reserved_futures_limit(depth.book(), &order, at, config.max_age_ns)?
+            };
+            let Some(preview) = preview else { break; };
+            let Some(evidence) = config.evidence.execution(&order, &preview, at)? else { break; };
+            ensure!(slices < 4096, "futures matching slice budget exceeded");
+            slices += 1;
             ensure!(!evidence.available_at.is_zero() && evidence.available_at <= at
                 && !evidence.trade_id.is_empty() && evidence.trade_id.len() <= 480,
                 "invalid or future futures execution evidence");
@@ -499,17 +518,24 @@ impl DatedFuturesClearingModule {
                 action: FinancialAction::Fill {
                     position_id: order.position_id.clone(), instrument: order.instrument,
                     terms_id: order.terms_id.clone(), treatment: PositionTreatment::Futures(order.formula),
-                    trade_id: evidence.trade_id.clone(), delta: if order.side == Side::Buy { order.quantity } else { -order.quantity },
+                    trade_id: evidence.trade_id.clone(), delta: if order.side == Side::Buy { preview.quantity.as_decimal() } else { -preview.quantity.as_decimal() },
                     price: preview.price.as_decimal(), accrued_per_bond: None, commission: evidence.commission,
                 },
             };
-            ensure!(depth.execute_futures(&mut state.reservations, &mut state.projection,
-                &self.book, &order.id, event, at, config.max_age_ns)?.is_some(),
-                "futures executable depth changed during staged match");
+            let matched = if config.partial {
+                depth.execute_futures_slice(&mut state.reservations, &mut state.projection,
+                    &self.book, &order.id, event, at, config.max_age_ns)?
+            } else {
+                depth.execute_futures(&mut state.reservations, &mut state.projection,
+                    &self.book, &order.id, event, at, config.max_age_ns)?
+            };
+            ensure!(matched.is_some(), "futures executable depth changed during staged match");
             self.observe(state, &order, at, Transition::Filled {
                 trade: &evidence.trade_id, price: preview.price, quantity: preview.quantity,
                 commission: evidence.commission,
             })?;
+            if !config.partial { break; }
+            }
         }
         state.last_market_match = Some(at);
         Ok(())
