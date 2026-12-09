@@ -4356,7 +4356,10 @@ mod tests {
     }
 
     #[rstest]
-    fn moex_cash_schedule_strategy_bond_route_updates_native_cache_without_positions() {
+    #[case(0)]
+    #[case(1)]
+    #[case(2)]
+    fn moex_cash_schedule_strategy_bond_route_updates_native_cache_without_positions(#[case] mode: u8) {
         use crate::modules::{
             bond_strategy_route::{BondExecutionCandidate, BondStrategyEvidence, BondSubmissionEvidence},
             dated_bond_settlement::{DynamicBondSettlementModule, NativeBondExecution},
@@ -4372,24 +4375,35 @@ mod tests {
         };
         use rust_decimal::Decimal;
 
-        struct Evidence { quote: PublishedBondQuote, fee: ExactMoney }
+        struct Evidence { quote: PublishedBondQuote, fee: ExactMoney, mode: u8 }
         impl BondStrategyEvidence for Evidence {
             fn submission(&self, command: &SubmitOrder, now: UnixNanos) -> anyhow::Result<BondSubmissionEvidence> {
                 anyhow::ensure!(now == self.quote.trade_at && command.instrument_id == self.quote.instrument,
                     "test evidence unavailable");
-                Ok(BondSubmissionEvidence { quote: self.quote.clone(), fee_bound: self.fee,
+                Ok(BondSubmissionEvidence { quote: self.quote.clone(), fee_bound: ExactMoney { amount_nanos: self.fee.amount_nanos * if self.mode == 0 { 1 } else { 2 }, ..self.fee },
                     source_sha256: "c".repeat(64) })
             }
             fn automatic_execution_enabled(&self) -> bool { true }
+            fn partial_execution_enabled(&self) -> bool { self.mode != 0 }
             fn execution(&self, candidate: &BondExecutionCandidate<'_>) -> anyhow::Result<Option<NativeBondExecution>> {
-                if candidate.client_order_id != ClientOrderId::from("O-FILL") || candidate.now != self.quote.trade_at {
-                    return Ok(None);
+                if candidate.client_order_id != ClientOrderId::from("O-FILL") { return Ok(None); }
+                assert_eq!(candidate.quantity, Decimal::ONE);
+                let first = candidate.clean_price == Price::from("98.00");
+                if first {
+                    assert_eq!(candidate.now, self.quote.trade_at);
+                    assert_eq!(candidate.reservation.delta, Decimal::from(if self.mode == 0 { 1 } else { 2 }));
+                } else {
+                    assert_ne!(self.mode, 0);
+                    assert_eq!(candidate.clean_price, Price::from("99.00"));
+                    assert_eq!(candidate.reservation.delta, Decimal::ONE);
+                    assert_eq!(candidate.now, if self.mode == 1 { self.quote.trade_at } else { 3_u64.into() });
                 }
-                assert_eq!(candidate.clean_price, Price::from("98.00"));
                 Ok(Some(NativeBondExecution {
-                    command_id: UUID4::from_bytes([7; 16]), instrument: candidate.instrument,
-                    client_order_id: candidate.client_order_id, trade_id: TradeId::new("trade-1"),
-                    quote: PublishedBondQuote { clean_percent: Decimal::from(98), ..self.quote.clone() },
+                    command_id: UUID4::from_bytes([if first { 7 } else { 8 }; 16]), instrument: candidate.instrument,
+                    client_order_id: candidate.client_order_id,
+                    trade_id: TradeId::new(if first { "trade-1" } else { "trade-2" }),
+                    quote: PublishedBondQuote { clean_percent: candidate.clean_price.as_decimal(),
+                        trade_at: candidate.now, available_at: candidate.now, ..self.quote.clone() },
                     commission: self.fee, source_sha256: "e".repeat(64), max_age_ns: 0,
                 }))
             }
@@ -4441,10 +4455,10 @@ mod tests {
             trader_id: engine.config.trader_id(), strategy_id: StrategyId::from("BOND-001"), client_id: None,
         };
         engine.register_bond_strategy_route(module.clone(), lane.clone(), bond, Rc::new(Evidence {
-            quote: quote.clone(), fee,
+            quote: quote.clone(), fee, mode,
         })).unwrap();
         let ask = BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 2);
-        engine.add_data(vec![
+        let mut rows = vec![
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add,
                 BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(1), 1),
                 0, 1, start, start)),
@@ -4452,9 +4466,21 @@ mod tests {
                 0, 2, start, start)),
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, ask,
                 0, 3, trade, trade)),
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, ask,
-                0, 4, 3_u64.into(), 3_u64.into())),
-        ], None, true, true).unwrap();
+        ];
+        if mode == 1 {
+            rows.push(Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add,
+                BookOrder::new(OrderSide::Sell, Price::from("99.00"), Quantity::from(1), 3),
+                0, 4, trade, trade)));
+        }
+        let update_seq = if mode == 1 { 5 } else { 4 };
+        rows.push(Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, ask,
+            0, update_seq, 3_u64.into(), 3_u64.into())));
+        if mode == 2 {
+            rows.push(Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add,
+                BookOrder::new(OrderSide::Sell, Price::from("99.00"), Quantity::from(1), 3),
+                0, 5, 3_u64.into(), 3_u64.into())));
+        }
+        engine.add_data(rows, None, true, true).unwrap();
         let risk = engine.kernel.risk_engine.clone();
         let exec = engine.kernel.exec_engine.clone();
         let cache = engine.kernel.cache.clone();
@@ -4467,7 +4493,7 @@ mod tests {
                 let order = OrderTestBuilder::new(OrderType::Limit)
                     .trader_id(lane.trader_id).strategy_id(lane.strategy_id)
                     .instrument_id(instrument).client_order_id(id).side(OrderSide::Buy)
-                    .quantity(Quantity::from(1)).price(Price::from("99.00"))
+                    .quantity(Quantity::from(if mode != 0 && name == "O-FILL" { 2_u64 } else { 1_u64 })).price(Price::from("99.00"))
                     .time_in_force(TimeInForce::Gtd).expire_time(expiry).ts_init(trade).build();
                 let command = SubmitOrder::new(lane.trader_id, None, lane.strategy_id, instrument, id,
                     order.init_event().clone(), None, Some(position_id), None, UUID4::new(), trade, None);
@@ -4492,15 +4518,15 @@ mod tests {
         ).unwrap();
         engine.run(Some(start), Some(6_u64.into()), None, false).unwrap();
         assert!(module.replay_book().unwrap().best_ask_size().is_none());
-        assert_eq!(module.replay_book().unwrap().sequence, 4);
+        assert_eq!(module.replay_book().unwrap().sequence, if mode == 0 { 4 } else { 5 });
         let cache = engine.kernel.cache.borrow();
         assert_eq!(cache.order(&ClientOrderId::from("O-FILL")).unwrap().status(), OrderStatus::Filled);
         assert_eq!(cache.order(&ClientOrderId::from("O-EXPIRE")).unwrap().status(), OrderStatus::Expired);
         assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
         assert_eq!(cache.account_for_venue(&venue).unwrap().balance(Some(currency)).unwrap().total,
-            Money::from("3202.66 RUB"));
-        assert_eq!(module.projection().revision(), 7);
-        assert_eq!(module.order_notifications_since(0).unwrap().len(), 6);
+            Money::from(if mode == 0 { "3202.66 RUB" } else { "2397.32 RUB" }));
+        assert_eq!(module.projection().revision(), if mode == 0 { 7 } else { 9 });
+        assert_eq!(module.order_notifications_since(0).unwrap().len(), if mode == 0 { 6 } else { 7 });
     }
 
     #[rstest]
