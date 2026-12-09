@@ -195,6 +195,7 @@ pub struct DatedFuturesClearingModule {
     fills: Vec<ScheduledFuturesFill>,
     order_actions: Vec<ScheduledFuturesOrderAction>,
     fill_orders: BTreeMap<String, String>,
+    liquidation_fills: BTreeSet<String>,
     deadlines: Vec<UnixNanos>,
     matching: Option<MarketMatching>,
     equity_sampling: Option<FuturesEquitySampling>,
@@ -254,7 +255,7 @@ impl DatedFuturesClearingModule {
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
             reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new() };
-        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
+        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), liquidation_fills: BTreeSet::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
     }
@@ -264,16 +265,28 @@ impl DatedFuturesClearingModule {
     /// precede fills, and clearing follows fills at a common timestamp.
     /// # Errors
     /// Rejects inconsistent order/fill links, clocks, and venue ownership.
-    pub fn with_order_schedule(mut self, mut actions: Vec<ScheduledFuturesOrderAction>,
+    pub fn with_order_schedule(self, actions: Vec<ScheduledFuturesOrderAction>,
         fill_orders: BTreeMap<String, String>) -> anyhow::Result<Self> {
-        ensure!(self.order_actions.is_empty() && self.fill_orders.is_empty()
-            && !actions.is_empty() && actions.len() <= 10_000
+        self.with_order_schedule_and_liquidations(actions, fill_orders, BTreeSet::new())
+    }
+
+    /// Replay explicitly sourced forced reductions alongside reserved fills.
+    /// Liquidation IDs must refer to preconfirmed fills, never inferred market
+    /// executions. Risk admission verifies a cash maintenance breach, no open
+    /// reservations and a strict reduction of the existing position.
+    ///
+    /// # Errors
+    /// Rejects missing, unknown or overlapping fill links and invalid schedules.
+    pub fn with_order_schedule_and_liquidations(mut self, mut actions: Vec<ScheduledFuturesOrderAction>,
+        fill_orders: BTreeMap<String, String>, liquidation_fills: BTreeSet<String>) -> anyhow::Result<Self> {
+        ensure!(self.order_actions.is_empty() && self.fill_orders.is_empty() && self.liquidation_fills.is_empty()
+            && self.matching.is_none() && !actions.is_empty() && actions.len() <= 10_000
             && self.state.borrow().committed.projection.revision() == 0
             && self.state.borrow().committed.next_order_action == 0,
             "invalid or repeated futures order schedule");
-        ensure!(fill_orders.len() == self.fills.len()
-            && self.fills.iter().all(|fill| fill_orders.contains_key(&fill.id)),
-            "every futures fill must reference a reservation");
+        ensure!(fill_orders.len().checked_add(liquidation_fills.len()) == Some(self.fills.len())
+            && self.fills.iter().all(|fill| fill_orders.contains_key(&fill.id) != liquidation_fills.contains(&fill.id)),
+            "every futures fill must reference exactly one reservation or sourced liquidation");
         let mut ids = HashSet::new();
         let mut deadlines: BTreeSet<_> = self.deadlines.iter().copied().collect();
         for action in &actions {
@@ -291,6 +304,7 @@ impl DatedFuturesClearingModule {
         actions.sort_by_key(ScheduledFuturesOrderAction::at);
         self.order_actions = actions;
         self.fill_orders = fill_orders;
+        self.liquidation_fills = liquidation_fills;
         self.deadlines = deadlines.into_iter().collect();
         Ok(self)
     }
@@ -745,7 +759,11 @@ impl DatedFuturesClearingModule {
                     accrued_per_bond: None, commission: fill.commission,
                 },
             };
-            if self.order_actions.is_empty() {
+            if self.liquidation_fills.contains(&fill.id) {
+                // Confirmed historical execution already supplies the fill evidence;
+                // the risk owner must still admit the forced reduction atomically.
+                next.reservations.execute_cash_liquidation(&mut next.projection, &self.book, event, at)?;
+            } else if self.order_actions.is_empty() {
                 next.projection.apply(&self.book, event)?;
             } else {
                 let order_id = self.fill_orders.get(&fill.id).context("missing futures reservation link")?;
