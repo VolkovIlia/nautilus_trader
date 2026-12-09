@@ -62,7 +62,8 @@ pub struct ScheduledFuturesFill {
 /// Explicit, preloaded order lifecycle for a deterministic historical replay.
 /// Historical reservations use the financial admission checks, not the live
 /// RiskEngine dispatch or submission-rate budget.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ScheduledFuturesOrderAction {
     Reserve(FuturesOrderIntent),
     Cancel { id: String, at: UnixNanos },
@@ -313,6 +314,89 @@ pub struct DatedFuturesClearingModule {
     publishing_notifications: Cell<bool>,
     initial: ReplayState,
     state: RefCell<State>,
+}
+
+/// Versioned, data-only configuration for historical futures executions.
+/// Source records must be authenticated by the caller before configuration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalFuturesReplayConfig {
+    pub schema: String,
+    pub venue: Venue,
+    pub dataset: String,
+    pub opening_cash_nanos: String,
+    pub terms: Vec<DatedTerms>,
+    pub fills: Vec<ScheduledFuturesFill>,
+    pub sessions: Vec<FuturesClearingSession>,
+    #[serde(default)]
+    pub order_actions: Vec<ScheduledFuturesOrderAction>,
+    #[serde(default)]
+    pub fill_orders: BTreeMap<String, String>,
+    #[serde(default)]
+    pub liquidation_fills: BTreeSet<String>,
+    #[serde(default)]
+    pub cancel_on_margin_call: bool,
+    pub equity_sampling: Option<HistoricalFuturesSamplingConfig>,
+}
+
+/// Independent valuation evidence, not inferred from execution prices.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalFuturesSamplingConfig {
+    pub marks: Vec<HistoricalFuturesMark>,
+    pub max_age_ns: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalFuturesMark {
+    pub instrument: InstrumentId,
+    pub terms_id: String,
+    pub source_sha256: String,
+    pub observed_at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub price: Decimal,
+    pub formula: VariationFormula,
+}
+
+impl HistoricalFuturesReplayConfig {
+    /// Build a fresh, isolated native replay before changing engine state.
+    ///
+    /// # Errors
+    /// Rejects unsupported schema, foreign terms and invalid replay evidence.
+    pub(crate) fn build(self) -> anyhow::Result<(DatedFuturesClearingModule, Money)> {
+        ensure!(self.schema == "nautilus-historical-futures-replay/v1",
+            "unsupported historical futures replay schema");
+        let currency = "RUB".parse()?;
+        let amount_nanos = self.opening_cash_nanos.parse::<i128>()
+            .context("invalid opening_cash_nanos integer string")?;
+        ensure!(self.terms.len() <= 100_000 && self.sessions.len() <= 10_000
+            && self.terms.iter().all(|terms| terms.instrument.venue == self.venue
+                && terms.money.currency == currency
+                && matches!(terms.money.quotation, QuoteConvention::Points { .. })),
+            "invalid historical futures term inventory");
+        let opening = ExactMoney { currency, amount_nanos };
+        let balance = native_money(opening)?;
+        let account = AccountId::from(format!("{}-001", self.venue).as_str());
+        let mut module = DatedFuturesClearingModule::new(
+            self.venue, account, self.dataset, opening, self.terms, self.fills, self.sessions)?;
+        if !self.order_actions.is_empty() || !self.fill_orders.is_empty() || !self.liquidation_fills.is_empty() {
+            module = module.with_order_schedule_and_liquidations(
+                self.order_actions, self.fill_orders, self.liquidation_fills)?;
+        }
+        if self.cancel_on_margin_call {
+            module = module.with_margin_call_cancellation();
+        }
+        if let Some(sampling) = self.equity_sampling {
+            let marks = sampling.marks.into_iter().map(|mark| FuturesMark {
+                instrument: mark.instrument, terms_id: mark.terms_id,
+                source_sha256: mark.source_sha256, observed_at: mark.observed_at,
+                available_at: mark.available_at, price: mark.price, formula: mark.formula,
+            }).collect();
+            module = module.with_equity_sampling(marks, sampling.max_age_ns)?;
+        }
+        Ok((module, balance))
+    }
 }
 
 fn native_money(value: ExactMoney) -> anyhow::Result<Money> {
