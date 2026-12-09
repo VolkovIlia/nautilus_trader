@@ -30,7 +30,7 @@ use nautilus_model::{
     data::{Data, OrderBookDelta, OrderBookDeltas},
     financial::{CashAuthority, DatedTerms, ExactMoney, FinancialAction, FinancialEvent,
         FinancialProjection, FinancialScope, FuturesClearingResult, FuturesClearingSchedule,
-        FuturesClearingSession, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula},
+        FuturesClearingSession, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula},
     identifiers::{AccountId, InstrumentId, Venue},
     types::Money,
     instruments::FuturesContract,
@@ -148,6 +148,18 @@ impl FuturesEquitySampling {
     }
 }
 
+/// A committed cash maintenance/initial breach at an explicit clearing
+/// boundary. This is not a continuous mark-to-market risk signal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FuturesMarginCall {
+    pub at: UnixNanos,
+    pub financial_revision: u64,
+    pub status: FuturesCashMarginStatus,
+    pub collateral_before_cancel: FuturesCollateral,
+    pub collateral_after_cancel: FuturesCollateral,
+    pub canceled_orders: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 struct ReplayState {
     projection: FinancialProjection,
@@ -160,6 +172,7 @@ struct ReplayState {
     depth: Option<BondReplayDepth>,
     last_market_match: Option<UnixNanos>,
     notifications: Vec<FuturesOrderNotification>,
+    margin_calls: Vec<FuturesMarginCall>,
 }
 
 #[derive(Debug)]
@@ -185,6 +198,7 @@ pub struct DatedFuturesClearingModule {
     deadlines: Vec<UnixNanos>,
     matching: Option<MarketMatching>,
     equity_sampling: Option<FuturesEquitySampling>,
+    cancel_on_margin_call: bool,
     runtime_contract: RefCell<Option<FuturesContract>>,
     runtime_cache: RefCell<Option<Rc<RefCell<Cache>>>>,
     runtime_open: Cell<bool>,
@@ -239,8 +253,8 @@ impl DatedFuturesClearingModule {
         let reservations = FuturesOrderReservations::new(scope.clone(), opening.currency)?;
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
-            reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new() };
-        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
+            reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new() };
+        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
     }
@@ -633,6 +647,40 @@ impl DatedFuturesClearingModule {
         portfolio.record_futures_snapshot(self.account, &projection, &reservations, &self.book, marks, max_age_ns)
     }
 
+    /// Opt in to canceling all active reservations on a clearing cash
+    /// shortfall. No deposit, credit or synthetic liquidation is inferred.
+    pub fn with_margin_call_cancellation(mut self) -> Self {
+        self.cancel_on_margin_call = true;
+        self
+    }
+
+    /// Committed clearing margin calls; reset clears the history.
+    pub fn margin_calls(&self) -> Vec<FuturesMarginCall> {
+        self.state.borrow().committed.margin_calls.clone()
+    }
+
+    fn assess_clearing_margin(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
+        let before = state.reservations.collateral(&state.projection, &self.book, at)?;
+        let status = before.cash_status();
+        if status == FuturesCashMarginStatus::Funded { return Ok(()); }
+        let mut canceled_orders = Vec::new();
+        if self.cancel_on_margin_call {
+            let orders: Vec<_> = state.reservations.orders().cloned().collect();
+            for order in orders {
+                state.reservations.cancel(&order.id, at)?;
+                self.observe(state, &order, at, Transition::Canceled)?;
+                canceled_orders.push(order.id);
+            }
+        }
+        let after = state.reservations.collateral(&state.projection, &self.book, at)?;
+        ensure!(state.margin_calls.len() < 10_000, "futures margin call history capacity exceeded");
+        state.margin_calls.push(FuturesMarginCall {
+            at, financial_revision: state.projection.revision(), status,
+            collateral_before_cancel: before, collateral_after_cancel: after, canceled_orders,
+        });
+        Ok(())
+    }
+
     /// Last acknowledged projection, including settled clearing basis.
     #[must_use]
     pub fn projection(&self) -> FinancialProjection { self.state.borrow().committed.projection.clone() }
@@ -707,6 +755,7 @@ impl DatedFuturesClearingModule {
         }
         if next.clearing.next_deadline() == Some(at) {
             next.last_clearing = Some(next.clearing.advance(&mut next.projection, &self.book, at)?);
+            self.assess_clearing_margin(&mut next, at)?;
         }
         self.match_market(&mut next, at)?;
         Ok(next)
