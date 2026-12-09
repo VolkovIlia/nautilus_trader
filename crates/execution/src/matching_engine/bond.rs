@@ -154,27 +154,41 @@ pub fn execute_reserved_limit(
     let Some(preview) = preview_limit_quantity(depth, order, terms, quote, *commission,
         partial.unwrap_or(order.delta.abs()), now, max_age_ns)? else { return Ok(None); };
 
+    let staged = stage_fifo_consumption(depth, preview.side, preview.clean_price, preview.quantity)?;
+    // FinancialProjection::apply is transactional. Once it succeeds the only
+    // remaining operation is an infallible move of the staged book.
+    let revision = projection.revision();
+    let receipt = projection.apply(terms, event)?;
+    ensure!(receipt.revision > revision, "duplicate bond execution cannot consume liquidity");
+    *depth = staged;
+    Ok(Some((preview, receipt)))
+}
+
+// Shared by bond and futures execution. This never updates the original book
+// or source clock; the financial admission must succeed before the swap.
+fn stage_fifo_consumption(depth: &OrderBook, side: OrderSide, price: Price, quantity: Quantity)
+    -> anyhow::Result<OrderBook> {
     // Stage the exact FIFO reductions using the same native price-level order
     // iteration as simulate_fills. Never advance the source timestamp or
     // sequence: a simulated consumption must not make stale market data fresh.
-    let mut remaining = preview.quantity.as_decimal();
+    let mut remaining = quantity.as_decimal();
     let mut changes = Vec::new();
-    for resting in depth.get_orders_at_level(preview.clean_price, preview.side) {
+    for resting in depth.get_orders_at_level(price, side) {
         if remaining.is_zero() { break; }
-        ensure!(resting.side == Some(preview.side.opposite())
-            && resting.price == preview.clean_price && resting.size.is_positive()
+        ensure!(resting.side == Some(side.opposite())
+            && resting.price == price && resting.size.is_positive()
             && resting.size.as_decimal().fract().is_zero(),
-            "invalid bond resting depth");
+            "invalid L3 resting depth");
         let taken = remaining.min(resting.size.as_decimal());
-        let left = resting.size.as_decimal().checked_sub(taken).context("bond depth underflow")?;
+        let left = resting.size.as_decimal().checked_sub(taken).context("L3 depth underflow")?;
         let size = Quantity::from_decimal_dp(left, resting.size.precision)?;
-        ensure!(size.as_decimal() == left, "inexact remaining bond depth");
+        ensure!(size.as_decimal() == left, "inexact remaining L3 depth");
         changes.push(BookOrder { size, ..resting });
-        remaining = remaining.checked_sub(taken).context("bond execution underflow")?;
+        remaining = remaining.checked_sub(taken).context("L3 execution underflow")?;
     }
-    ensure!(remaining.is_zero(), "bond FIFO depth differs from preview");
-    let count = u64::try_from(changes.len()).context("bond depth change count overflow")?;
-    depth.update_count.checked_add(count).context("bond book update count overflow")?;
+    ensure!(remaining.is_zero(), "L3 FIFO depth differs from preview");
+    let count = u64::try_from(changes.len()).context("L3 depth change count overflow")?;
+    depth.update_count.checked_add(count).context("L3 book update count overflow")?;
     let mut staged = depth.clone();
     for resting in changes {
         if resting.size.is_zero() {
@@ -183,11 +197,68 @@ pub fn execute_reserved_limit(
             staged.update(resting, 0, depth.sequence, depth.ts_last);
         }
     }
-    // FinancialProjection::apply is transactional. Once it succeeds the only
-    // remaining operation is an infallible move of the staged book.
-    let revision = projection.revision();
-    let receipt = projection.apply(terms, event)?;
-    ensure!(receipt.revision > revision, "duplicate bond execution cannot consume liquidity");
+    Ok(staged)
+}
+
+/// Native futures match observation in quotation points, not monetary notional.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FuturesFillPreview {
+    pub instrument: InstrumentId,
+    pub price: Price,
+    pub quantity: Quantity,
+    pub side: OrderSide,
+    pub source_sequence: u64,
+}
+
+/// Full-fill, single-level futures execution. Stage both depth and the
+/// financial reservation owner; a failed collateral or evidence check cannot
+/// consume historical liquidity. No native OrderFilled is dispatched here.
+///
+/// # Errors
+/// Rejects stale depth, invalid price/quantity, non-isolated ledger, incorrect
+/// execution evidence and insufficient collateral.
+pub fn execute_reserved_futures_limit(
+    depth: &mut OrderBook,
+    reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+    projection: &mut FinancialProjection,
+    terms: &TermsBook,
+    order_id: &str,
+    event: FinancialEvent,
+    now: UnixNanos,
+    max_age_ns: u64,
+) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+    use nautilus_model::financial::Side;
+    let order = reservations.order(order_id).context("unknown futures reservation")?;
+    ensure!(depth.instrument_id == order.instrument && depth.book_type == BookType::L3_MBO
+        && depth.update_count > 0 && !depth.ts_last.is_zero() && now < order.expires_at,
+        "invalid futures executable depth or order clock");
+    let age = now.as_u64().checked_sub(depth.ts_last.as_u64()).context("future-dated depth")?;
+    ensure!(age <= max_age_ns, "stale futures depth");
+    if let (Some(bid), Some(ask)) = (depth.best_bid_price(), depth.best_ask_price()) {
+        ensure!(bid < ask, "locked or crossed futures book");
+    }
+    let side = match order.side { Side::Buy => OrderSide::Buy, Side::Sell => OrderSide::Sell };
+    let best = if side == OrderSide::Buy { depth.best_ask_price() } else { depth.best_bid_price() };
+    let Some(price) = best else { return Ok(None); };
+    if (side == OrderSide::Buy && price.as_decimal() > order.limit)
+        || (side == OrderSide::Sell && price.as_decimal() < order.limit) { return Ok(None); }
+    let quantity = Quantity::from_decimal_dp(order.quantity, 0)?;
+    ensure!(quantity.as_decimal() == order.quantity && quantity.is_positive(),
+        "futures matching requires whole native contracts");
+    let limit = Price::from_decimal_dp(order.limit, price.precision)?;
+    ensure!(limit.as_decimal() == order.limit, "inexact futures limit");
+    let fills = depth.simulate_fills(&BookOrder::new(side, limit, quantity, 1));
+    if fills.is_empty() || fills.iter().any(|(px, _)| *px != price) { return Ok(None); }
+    let total = fills.iter().try_fold(Decimal::ZERO, |sum, (_, size)|
+        sum.checked_add(size.as_decimal()).context("futures fill quantity overflow"))?;
+    if total != order.quantity { return Ok(None); }
+    let FinancialAction::Fill { price: event_price, .. } = &event.action
+        else { anyhow::bail!("expected futures fill evidence"); };
+    ensure!(*event_price == price.as_decimal(), "futures fill evidence differs from executable price");
+    let staged = stage_fifo_consumption(depth, side, price, quantity)?;
+    let preview = FuturesFillPreview { instrument: order.instrument, price, quantity,
+        side, source_sequence: depth.sequence };
+    let receipt = reservations.execute(projection, terms, order_id, event, now)?;
     *depth = staged;
     Ok(Some((preview, receipt)))
 }
@@ -309,6 +380,19 @@ impl BondReplayDepth {
         event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
     ) -> anyhow::Result<Option<(BondFillPreview, FinancialReceipt)>> {
         execute_reserved_limit(&mut self.depth, projection, terms, event, now, max_age_ns)
+    }
+
+    /// Execute a futures reservation against the same source-debit-aware L3
+    /// owner. This initial replay owner supports positive quotation prices only.
+    /// # Errors
+    /// Propagates financial, source chronology and matching admission errors.
+    pub fn execute_futures(&mut self,
+        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        projection: &mut FinancialProjection, terms: &TermsBook, order_id: &str,
+        event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+        execute_reserved_futures_limit(&mut self.depth, reservations, projection, terms,
+            order_id, event, now, max_age_ns)
     }
 }
 
