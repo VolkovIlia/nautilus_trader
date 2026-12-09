@@ -18,6 +18,7 @@
 pub mod any;
 pub mod betting;
 pub mod binary_option;
+pub mod bond;
 pub mod cfd;
 pub mod commodity;
 pub mod crypto_future;
@@ -60,6 +61,7 @@ pub use crate::instruments::{
     any::InstrumentAny,
     betting::BettingInstrument,
     binary_option::BinaryOption,
+    bond::Bond,
     cfd::Cfd,
     commodity::Commodity,
     crypto_future::CryptoFuture,
