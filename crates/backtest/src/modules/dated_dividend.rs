@@ -382,7 +382,7 @@ mod tests {
             terms_id:other_terms.id.clone(),amount_per_unit:Decimal::from(2),..first.clone()};
         let module=DatedDividendModule::new(Venue::from("MOEX"),AccountId::from("MOEX-001"),
             "fixture".into(),vec![terms,other_terms],vec![other,first]).unwrap();
-        assert_eq!(module.scheduled_deadlines(),vec![7_u64.into(),10_u64.into()]);
+        assert_eq!(module.scheduled_deadlines(),vec![UnixNanos::from(7_u64), UnixNanos::from(10_u64)]);
         let titles=|_:&DatedDividend|Ok(vec![TitleMovement{title_id:"trade".into(),
             position_id:"p".into(),quantity:Decimal::from(10),acquired_basis_nanos:0,
             trade_at:2_u64.into(),settled_at:5_u64.into()}]);
