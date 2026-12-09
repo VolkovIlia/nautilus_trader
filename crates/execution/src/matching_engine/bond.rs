@@ -20,8 +20,8 @@
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::order::BookOrder,
-    enums::{BookType, OrderSide},
+    data::{OrderBookDelta, order::BookOrder},
+    enums::{BookAction, BookType, OrderSide},
     financial::{ExactMoney, FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt,
         PublishedBondQuote, QuantityUnit, ReservedBondOrder, TermsBook},
     identifiers::InstrumentId,
@@ -173,6 +173,121 @@ pub fn execute_reserved_limit(
     let receipt = projection.apply(terms, event)?;
     *depth = staged;
     Ok(Some((preview, receipt)))
+}
+
+/// Owns the executable L3 replay depth and retains source order sizes separately.
+/// Replaying an absolute size update must not restore simulated consumption.
+/// Strict single-record sequences are required; snapshots and ambiguous
+/// multi-record sequences are deliberately not admitted by this adapter.
+#[derive(Debug)]
+pub struct BondReplayDepth {
+    depth: OrderBook,
+    source: std::collections::BTreeMap<u64, BookOrder>,
+    debits: std::collections::BTreeMap<u64, Decimal>,
+    last_sequence: Option<u64>,
+    last_available: Option<UnixNanos>,
+}
+
+impl BondReplayDepth {
+    #[must_use]
+    pub fn new(instrument: InstrumentId) -> Self {
+        Self {
+            depth: OrderBook::new(instrument, BookType::L3_MBO),
+            source: std::collections::BTreeMap::new(),
+            debits: std::collections::BTreeMap::new(),
+            last_sequence: None,
+            last_available: None,
+        }
+    }
+
+    /// Returns executable depth, not the authoritative feed.
+    #[must_use]
+    pub const fn book(&self) -> &OrderBook { &self.depth }
+
+    /// Applies a visible, ordered source delta without restoring consumed size.
+    /// A clear is an explicit new source epoch; old sequence numbers are still
+    /// rejected. Unknown updates/deletes and side changes fail closed.
+    /// # Errors
+    /// Rejects inconsistent instrument, source clocks, sequence or order data.
+    pub fn apply_delta(&mut self, delta: &OrderBookDelta, now: UnixNanos) -> anyhow::Result<()> {
+        ensure!(delta.instrument_id == self.depth.instrument_id
+            && !delta.ts_event.is_zero() && delta.ts_event <= delta.ts_init && delta.ts_init <= now
+            && self.last_sequence.is_none_or(|seq| delta.sequence > seq)
+            && self.last_available.is_none_or(|at| delta.ts_init >= at)
+            && delta.ts_event >= self.depth.ts_last, "invalid bond replay identity or chronology");
+        self.depth.update_count.checked_add(2).context("bond replay update count overflow")?;
+        if delta.action == BookAction::Clear {
+            self.depth.clear(delta.sequence, delta.ts_event);
+            self.source.clear();
+            self.debits.clear();
+        } else {
+            let order = delta.order;
+            let side = order.side.context("bond replay requires explicit side")?;
+            ensure!(order.order_id != 0, "missing bond replay order ID");
+            let prior = self.source.get(&order.order_id).copied();
+            let remaining = prior.and_then(|old| {
+                self.depth.get_orders_at_level(old.price, side.opposite()).into_iter()
+                    .find(|resting| resting.order_id == old.order_id)
+            });
+            match delta.action {
+                BookAction::Add | BookAction::Update => {
+                    ensure!(order.price.as_decimal() > Decimal::ZERO
+                        && order.size.is_positive() && order.size.as_decimal().fract().is_zero(),
+                        "invalid bond replay price or size");
+                    ensure!((delta.action == BookAction::Add && prior.is_none())
+                        || (delta.action == BookAction::Update && prior.is_some_and(|old| old.side == order.side)),
+                        "duplicate add or unknown/changed-side bond update");
+                    let debit = self.debits.get(&order.order_id).copied().unwrap_or(Decimal::ZERO);
+                    let consumed = prior.map_or(Decimal::ZERO, |old| {
+                        let expected = (old.size.as_decimal() - debit).max(Decimal::ZERO);
+                        debit + expected - remaining.map_or(Decimal::ZERO, |rest| rest.size.as_decimal())
+                    });
+                    ensure!(consumed >= Decimal::ZERO, "bond replay depth exceeds source order");
+                    let left = (order.size.as_decimal() - consumed).max(Decimal::ZERO);
+                    let size = Quantity::from_decimal_dp(left, order.size.precision)?;
+                    ensure!(size.as_decimal() == left, "inexact bond replay quantity");
+                    if let Some(old) = remaining {
+                        if size.is_zero() {
+                            self.depth.delete(old, 0, delta.sequence, delta.ts_event);
+                        } else {
+                            self.depth.update(BookOrder { size, ..order }, 0, delta.sequence, delta.ts_event);
+                        }
+                    } else if !size.is_zero() {
+                        self.depth.add(BookOrder { size, ..order }, 0, delta.sequence, delta.ts_event);
+                    }
+                    self.source.insert(order.order_id, order);
+                    self.debits.insert(order.order_id, consumed);
+                }
+                BookAction::Delete => {
+                    ensure!(prior.is_some_and(|old| old.side == order.side),
+                        "unknown or changed-side bond delete");
+                    if let Some(old) = remaining {
+                        self.depth.delete(old, 0, delta.sequence, delta.ts_event);
+                    }
+                    self.source.remove(&order.order_id);
+                    self.debits.remove(&order.order_id);
+                }
+                BookAction::Clear => unreachable!(),
+            }
+            // Even a fully consumed order may receive a source update. Retain
+            // source chronology without introducing executable liquidity.
+            self.depth.sequence = delta.sequence;
+            self.depth.ts_last = delta.ts_event;
+        }
+        self.last_sequence = Some(delta.sequence);
+        self.last_available = Some(delta.ts_init);
+        Ok(())
+    }
+
+    /// Executes against the retained executable book and financial ledger.
+    /// # Errors
+    /// Propagates checked matching and financial admission errors atomically.
+    pub fn execute(
+        &mut self, projection: &mut FinancialProjection, terms: &TermsBook,
+        event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(BondFillPreview, FinancialReceipt)>> {
+        execute_reserved_limit(&mut self.depth, projection, terms, event, now, max_age_ns)
+    }
 }
 
 #[cfg(test)]
