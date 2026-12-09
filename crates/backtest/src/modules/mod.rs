@@ -148,6 +148,7 @@ impl Debug for SimulationModuleHandle {
 
 impl SimulationModule for SimulationModuleHandle {
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> { self.0.scheduled_deadlines() }
+    fn next_dynamic_deadline(&self) -> Option<UnixNanos> { self.0.next_dynamic_deadline() }
 
     fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
         self.0.pre_process(data)
@@ -268,6 +269,10 @@ pub trait SimulationModule {
     /// Explicit simulation-clock deadlines, including those with no market data.
     /// Existing data-driven modules need not declare deadlines.
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> { Vec::new() }
+
+    /// Earliest outstanding runtime deadline, refreshed after each completed timestamp.
+    /// A module must consume every due action at that timestamp before returning.
+    fn next_dynamic_deadline(&self) -> Option<UnixNanos> { None }
 
     /// Pre-processes market data before matching engine processing.
     ///
