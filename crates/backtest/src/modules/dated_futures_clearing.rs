@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AccountAdjustmentOutcome, ExchangeContext, IsolatedFuturesWalletUpdate, SimulationModule, SimulationModuleResult};
 use nautilus_model::accounts::Account;
-use nautilus_portfolio::{Portfolio, futures::{FuturesMark, FuturesAccountSnapshot}};
+use nautilus_portfolio::{Portfolio, futures::{FuturesMark, FuturesAccountSnapshot, FuturesEquityMarginStatus, value_account}};
 use super::futures_order_notifications::{FuturesOrderNotification, Transition, notification};
 
 /// Explicit historical execution, not a synthetic strategy fill.
@@ -181,6 +181,16 @@ pub struct FuturesMarginCall {
     pub canceled_orders: Vec<String>,
 }
 
+/// A point-in-time marked risk observation, independent of settled cash.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FuturesIntradayRiskRecord {
+    pub at: UnixNanos,
+    pub status: FuturesEquityMarginStatus,
+    pub before_cancel: FuturesAccountSnapshot,
+    pub after_cancel: FuturesAccountSnapshot,
+    pub canceled_orders: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 struct ReplayState {
     projection: FinancialProjection,
@@ -195,6 +205,9 @@ struct ReplayState {
     notifications: Vec<FuturesOrderNotification>,
     margin_calls: Vec<FuturesMarginCall>,
     liquidations: Vec<FuturesLiquidationRecord>,
+    next_risk_mark: usize,
+    risk_blocked: bool,
+    intraday_risk_records: Vec<FuturesIntradayRiskRecord>,
 }
 
 #[derive(Debug)]
@@ -220,6 +233,7 @@ pub struct DatedFuturesClearingModule {
     deadlines: Vec<UnixNanos>,
     matching: Option<MarketMatching>,
     equity_sampling: Option<FuturesEquitySampling>,
+    risk_deadlines: Vec<UnixNanos>,
     cancel_on_margin_call: bool,
     liquidation: Option<Rc<dyn FuturesLiquidationEvidence>>,
     runtime_contract: RefCell<Option<FuturesContract>>,
@@ -276,8 +290,8 @@ impl DatedFuturesClearingModule {
         let reservations = FuturesOrderReservations::new(scope.clone(), opening.currency)?;
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
-            reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new(), liquidations: Vec::new() };
-        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, liquidation: None, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
+            reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new(), liquidations: Vec::new(), next_risk_mark: 0, risk_blocked: false, intraday_risk_records: Vec::new() };
+        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, risk_deadlines: Vec::new(), cancel_on_margin_call: false, liquidation: None, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
     }
@@ -492,6 +506,7 @@ impl DatedFuturesClearingModule {
         let mut state = self.state.try_borrow_mut().context("futures state is borrowed")?;
         ensure!(!state.failed && state.pending.is_none(), "futures acknowledgement unresolved");
         self.check_runtime_clock(&state.committed, at)?;
+        ensure!(!state.committed.risk_blocked, "intraday futures equity deficit blocks admission");
         let contract = self.runtime_contract.borrow();
         let contract = contract.as_ref().context("runtime futures lane not registered")?;
         if let Some(cache) = self.runtime_cache.borrow().as_ref() {
@@ -571,6 +586,10 @@ impl DatedFuturesClearingModule {
     fn match_market(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
         if !self.market_due(state, at) { return Ok(()); }
         if self.liquidate_market(state, at)? {
+            state.last_market_match = Some(at);
+            return Ok(());
+        }
+        if state.risk_blocked {
             state.last_market_match = Some(at);
             return Ok(());
         }
@@ -672,6 +691,57 @@ impl DatedFuturesClearingModule {
             (state.committed.projection.clone(), state.committed.reservations.clone())
         };
         portfolio.record_futures_snapshot(self.account, &projection, &reservations, &self.book, marks, max_age_ns)
+    }
+
+    /// Evaluate marked economic equity at each independently published mark,
+    /// not only on clearing. A deficit cancels resting orders and blocks new
+    /// admissions until a later visible mark confirms recovery.
+    /// This does not authorize equity-based forced fills; the cash-liquidation
+    /// policy remains a separate explicitly enabled mechanism.
+    pub fn with_intraday_risk(mut self) -> anyhow::Result<Self> {
+        ensure!(self.risk_deadlines.is_empty(), "intraday risk already configured");
+        let sampling = self.equity_sampling.as_ref().context("intraday risk requires sourced valuation marks")?;
+        let deadlines: BTreeSet<_> = sampling.marks.values().flat_map(|series|
+            series.iter().map(|mark| mark.available_at)).collect();
+        ensure!(!deadlines.is_empty() && deadlines.len() <= 100_000,
+            "invalid intraday risk mark inventory");
+        self.risk_deadlines = deadlines.into_iter().collect();
+        Ok(self)
+    }
+
+    /// Committed observations, including recovery and funded marks.
+    pub fn intraday_risk_records(&self) -> Vec<FuturesIntradayRiskRecord> {
+        self.state.borrow().committed.intraday_risk_records.clone()
+    }
+
+    #[must_use]
+    pub fn intraday_risk_blocked(&self) -> bool {
+        self.state.borrow().committed.risk_blocked
+    }
+
+    fn assess_intraday_risk(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
+        let sampling = self.equity_sampling.as_ref().context("missing intraday risk mark source")?;
+        let marks = sampling.marks_at(&state.projection, at)?;
+        let before = value_account(&state.projection, &state.reservations, &self.book,
+            self.account, self.opening.currency, &marks, at, sampling.max_age_ns)?;
+        let status = before.equity_margin_status();
+        let mut canceled_orders = Vec::new();
+        if status != FuturesEquityMarginStatus::Funded {
+            let orders: Vec<_> = state.reservations.orders().cloned().collect();
+            for order in orders {
+                state.reservations.cancel(&order.id, at)?;
+                self.observe(state, &order, at, Transition::Canceled)?;
+                canceled_orders.push(order.id);
+            }
+        }
+        let after = value_account(&state.projection, &state.reservations, &self.book,
+            self.account, self.opening.currency, &marks, at, sampling.max_age_ns)?;
+        state.risk_blocked = after.equity_margin_status() != FuturesEquityMarginStatus::Funded;
+        ensure!(state.intraday_risk_records.len() < 200_000, "intraday risk history budget exceeded");
+        state.intraday_risk_records.push(FuturesIntradayRiskRecord {
+            at, status, before_cancel: before, after_cancel: after, canceled_orders,
+        });
+        Ok(())
     }
 
     /// Opt in to canceling all active reservations on a clearing cash
@@ -819,7 +889,8 @@ impl DatedFuturesClearingModule {
         self.fills.get(state.next_fill).map(|fill| fill.at).into_iter()
             .chain(state.clearing.next_deadline())
             .chain(self.order_actions.get(state.next_order_action).map(ScheduledFuturesOrderAction::at))
-            .chain(state.reservations.next_expiry()).min()
+            .chain(state.reservations.next_expiry())
+            .chain(self.risk_deadlines.get(state.next_risk_mark).copied()).min()
     }
 
     fn stage(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<ReplayState> {
@@ -834,6 +905,7 @@ impl DatedFuturesClearingModule {
             while let Some(action) = self.order_actions.get(next.next_order_action).filter(|action| action.at() == at) {
                 match action {
                     ScheduledFuturesOrderAction::Reserve(order) => {
+                        ensure!(!next.risk_blocked, "intraday futures equity deficit blocks scheduled admission");
                         next.reservations.reserve(&next.projection, &self.book, order.clone(), at)?;
                     }
                     ScheduledFuturesOrderAction::Cancel { id, .. } => next.reservations.cancel(id, at)?,
@@ -867,7 +939,16 @@ impl DatedFuturesClearingModule {
             next.last_clearing = Some(next.clearing.advance(&mut next.projection, &self.book, at)?);
             self.assess_clearing_margin(&mut next, at)?;
         }
+        let risk_due = self.risk_deadlines.get(next.next_risk_mark).copied() == Some(at);
+        if risk_due {
+            self.assess_intraday_risk(&mut next, at)?;
+            next.next_risk_mark += 1;
+        }
+        let revision = next.projection.revision();
         self.match_market(&mut next, at)?;
+        if risk_due && revision != next.projection.revision() {
+            self.assess_intraday_risk(&mut next, at)?;
+        }
         Ok(next)
     }
 }
@@ -875,11 +956,12 @@ impl DatedFuturesClearingModule {
 impl SimulationModule for DatedFuturesClearingModule {
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> {
         let mut deadlines = self.deadlines.clone();
+        deadlines.extend_from_slice(&self.risk_deadlines);
         if let Some(sampling) = &self.equity_sampling {
             deadlines.extend_from_slice(&sampling.schedule.borrow().deadlines);
-            deadlines.sort_unstable();
-            deadlines.dedup();
         }
+        deadlines.sort_unstable();
+        deadlines.dedup();
         deadlines
     }
 
@@ -888,6 +970,8 @@ impl SimulationModule for DatedFuturesClearingModule {
         let Some(sampling) = &self.equity_sampling else { return Ok(()); };
         ensure!(!streaming && self.state.borrow().committed.projection.revision() == 0,
             "futures sampling requires fresh non-streaming run");
+        ensure!(self.risk_deadlines.iter().all(|at| start < *at && *at <= end),
+            "intraday risk marks must fall within the explicit run window after opening");
         sampling.prepare(start, end)?;
         portfolio.register_futures_snapshot_account(self.account)
     }
