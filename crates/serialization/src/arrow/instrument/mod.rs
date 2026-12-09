@@ -49,6 +49,7 @@ use crate::arrow::{
 
 pub mod betting;
 pub mod binary_option;
+pub mod bond;
 pub mod cfd;
 pub mod commodity;
 pub mod crypto_future;
@@ -217,6 +218,7 @@ impl ArrowSchemaProvider for InstrumentAny {
             "OptionSpread" => OptionSpread::get_schema(metadata),
             "PerpetualContract" => PerpetualContract::get_schema(metadata),
             "TokenizedAsset" => TokenizedAsset::get_schema(metadata),
+            "Bond" => nautilus_model::instruments::Bond::get_schema(metadata),
             _ => {
                 // Fallback to CurrencyPair schema if type is unknown
                 CurrencyPair::get_schema(metadata)
@@ -261,6 +263,7 @@ impl EncodeToRecordBatch for InstrumentAny {
                 Self::Betting(_) => "BettingInstrument",
                 Self::PerpetualContract(_) => "PerpetualContract",
                 Self::TokenizedAsset(_) => "TokenizedAsset",
+                Self::Bond(_) => "Bond",
             };
             by_type
                 .entry(type_name.to_string())
@@ -276,6 +279,12 @@ impl EncodeToRecordBatch for InstrumentAny {
 
         let (type_name, instruments) = by_type.iter().next().unwrap();
         match type_name.as_str() {
+            "Bond" => {
+                let bonds: Vec<_> = instruments.iter().map(|i| {
+                    if let Self::Bond(bond) = i { bond.clone() } else { unreachable!() }
+                }).collect();
+                nautilus_model::instruments::Bond::encode_batch(metadata, &bonds)
+            }
             "Cfd" => {
                 let cfds: Vec<_> = instruments
                     .iter()
@@ -560,6 +569,7 @@ impl EncodeToRecordBatch for InstrumentAny {
             Self::Betting(_) => "BettingInstrument",
             Self::PerpetualContract(_) => "PerpetualContract",
             Self::TokenizedAsset(_) => "TokenizedAsset",
+                Self::Bond(_) => "Bond",
         };
 
         metadata.insert(KEY_TYPE_NAME.to_string(), type_name.to_string());
@@ -583,6 +593,8 @@ pub fn decode_instrument_any_batch(
         .ok_or_else(|| EncodingError::MissingMetadata(KEY_TYPE_NAME))?;
 
     match type_name {
+        "Bond" => bond::decode_bond_batch(metadata, record_batch)
+            .map(|rows| rows.into_iter().map(InstrumentAny::Bond).collect()),
         "Cfd" => {
             let cfds = cfd::decode_cfd_batch(metadata, record_batch)?;
             Ok(cfds.into_iter().map(InstrumentAny::Cfd).collect())
