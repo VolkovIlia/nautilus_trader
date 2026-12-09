@@ -89,6 +89,8 @@ struct PortfolioState {
     equity_curve_accounts: AHashSet<AccountId>,
     equity_curve_finalized: bool,
     portfolio_snapshots: AHashMap<AccountId, VecDeque<PortfolioSnapshot>>,
+    bond_snapshot_accounts: AHashSet<AccountId>,
+    bond_snapshot_revisions: AHashMap<AccountId, u64>,
     pre_position_fill_events: AHashSet<UUID4>,
     balance_error: Option<String>,
 }
@@ -223,6 +225,8 @@ impl PortfolioState {
             equity_curve_accounts: AHashSet::new(),
             equity_curve_finalized: false,
             portfolio_snapshots: AHashMap::new(),
+            bond_snapshot_accounts: AHashSet::new(),
+            bond_snapshot_revisions: AHashMap::new(),
             pre_position_fill_events: AHashSet::new(),
             balance_error: None,
         }
@@ -255,6 +259,8 @@ impl PortfolioState {
         self.equity_curve_accounts.clear();
         self.equity_curve_finalized = false;
         self.portfolio_snapshots.clear();
+        self.bond_snapshot_revisions.clear();
+        // Explicit account registration is configuration retained across backtest resets.
         self.pre_position_fill_events.clear();
         self.balance_error = None;
         self.analyzer.reset();
@@ -357,6 +363,83 @@ impl Portfolio {
             "native cash wallet diverges from bond projection");
         crate::bond::value_account(projection, book, account_id, currency, marks,
             self.clock.borrow().timestamp_ns(), max_age_ns)
+    }
+
+    /// Opt in an isolated bond account to explicit, checked equity sampling.
+    /// Must be called before the first generic snapshot is emitted.
+    ///
+    /// # Errors
+    /// Rejects accounts already sampled through the generic equity path.
+    pub fn register_bond_snapshot_account(&self, account_id: AccountId) -> anyhow::Result<()> {
+        let mut state = self.inner.borrow_mut();
+        if state.bond_snapshot_accounts.contains(&account_id) { return Ok(()); }
+        anyhow::ensure!(!state.portfolio_snapshots.contains_key(&account_id)
+            && !state.equity_curve_accounts.contains(&account_id)
+            && !state.equity_curve_finalized,
+            "register bond account before generic equity sampling starts");
+        state.bond_snapshot_accounts.insert(account_id);
+        Ok(())
+    }
+
+    /// Records a reconciled bond valuation using the native PortfolioSnapshot
+    /// representation and standard analyzer history. The caller supplies marks
+    /// at the opening, each desired sample, and the final simulation timestamp.
+    ///
+    /// # Errors
+    /// Rejects invalid wallet/marks, missing registration, missing opening
+    /// valuation, stale revisions/clocks, and inexact native money conversion.
+    pub fn record_bond_snapshot(
+        &self, account_id: AccountId,
+        projection: &nautilus_model::financial::FinancialProjection,
+        book: &nautilus_model::financial::TermsBook,
+        marks: &[crate::bond::BondMark], max_age_ns: u64,
+    ) -> anyhow::Result<crate::bond::BondAccountSnapshot> {
+        let exact = self.bond_account_snapshot(account_id, projection, book, marks, max_age_ns)?;
+        let money = |nanos| -> anyhow::Result<Money> {
+            let decimal = Decimal::try_from_i128_with_scale(nanos, 9)?;
+            let value = Money::from_decimal_exact(decimal, exact.currency)?;
+            anyhow::ensure!(value.as_decimal() == decimal, "inexact bond snapshot money");
+            Ok(value)
+        };
+        let equity = money(exact.equity_nanos)?;
+        let realized = money(exact.realized_nanos)?;
+        let unrealized = money(exact.unrealized_nanos)?;
+        let cache = self.cache.borrow();
+        let account = cache.try_account(&account_id)?;
+        let base_currency = account.base_currency();
+        let balances = account.balances().into_values().collect();
+        let mut state = self.inner.borrow_mut();
+        anyhow::ensure!(state.bond_snapshot_accounts.contains(&account_id),
+            "bond snapshot account is not registered");
+        let prior_revision = state.bond_snapshot_revisions.get(&account_id).copied();
+        let prior = state.portfolio_snapshots.get(&account_id).and_then(|ring| ring.back());
+        let registration = prior_revision.is_none();
+        if registration {
+            anyhow::ensure!(exact.revision == 0 && exact.exposures.is_empty()
+                && exact.equity_nanos == exact.cash_nanos,
+                "bond equity sampling requires opening ledger revision zero");
+        } else {
+            anyhow::ensure!(prior_revision.is_some_and(|revision| revision <= exact.revision)
+                && prior.is_some_and(|snapshot| snapshot.ts_event < exact.at),
+                "bond samples require increasing time and nondecreasing revision");
+        }
+        let mut snapshot = PortfolioSnapshot::new(
+            account_id, account.account_type(), base_currency, balances, vec![],
+            vec![unrealized], vec![realized], vec![equity],
+            (self.config.convert_to_account_base_currency && base_currency == Some(exact.currency))
+                .then_some(equity),
+            false, vec![], vec![], vec![], UUID4::new(), exact.at, exact.at,
+        );
+        snapshot.is_registration = registration;
+        // Never evict the opening valuation silently; report capacity exhaustion.
+        anyhow::ensure!(state.portfolio_snapshots.get(&account_id)
+            .is_none_or(|ring| ring.len() < SNAPSHOT_BUFFER_CAP), "bond equity sample capacity exceeded");
+        push_bounded(&mut state.portfolio_snapshots, account_id, snapshot.clone(), SNAPSHOT_BUFFER_CAP);
+        state.bond_snapshot_revisions.insert(account_id, exact.revision);
+        drop(state);
+        drop(cache);
+        msgbus::publish_portfolio_snapshot(format!("events.portfolio.{account_id}").into(), &snapshot);
+        Ok(exact)
     }
 
     /// Creates a shallow clone of the Portfolio that shares the same internal state.
@@ -1019,6 +1102,12 @@ impl Portfolio {
         account_id: AccountId,
         track_missing_prices: bool,
     ) -> Option<PortfolioSnapshot> {
+        // Never substitute a wallet-only sample for a registered bond account.
+        if self.inner.borrow().bond_snapshot_accounts.contains(&account_id) {
+            let now = self.clock.borrow().timestamp_ns();
+            return self.inner.borrow().portfolio_snapshots.get(&account_id)
+                .and_then(|ring| ring.back()).filter(|snapshot| snapshot.ts_event == now).cloned();
+        }
         let account_id = &account_id;
         // The snapshot reads only current balances and margins, so skip copying the account
         // event history, which grows with every account state
@@ -2429,6 +2518,14 @@ impl Portfolio {
     /// [`PortfolioAnalyzer::from_accounts_with_snapshots`]. Use [`Self::try_analyzer`] to receive an error.
     #[must_use]
     pub fn analyzer(&self) -> PortfolioAnalyzer {
+        if !self.inner.borrow().bond_snapshot_accounts.is_empty() {
+            return self.try_analyzer().unwrap_or_else(|error| {
+                log::error!("Cannot analyze registered bond account: {error}");
+                let mut analyzer = PortfolioAnalyzer::new();
+                analyzer.replace_statistics(self.inner.borrow().analyzer.statistics.clone());
+                analyzer
+            });
+        }
         self.build_analyzer(|accounts, positions, history, snapshots, pnls| {
             Ok::<_, Infallible>(PortfolioAnalyzer::from_accounts_with_snapshots(
                 accounts, positions, history, snapshots, pnls,
@@ -2443,12 +2540,37 @@ impl Portfolio {
     ///
     /// Returns an error if [`PortfolioAnalyzer::try_from_accounts_with_snapshots`] fails.
     pub fn try_analyzer(&self) -> anyhow::Result<PortfolioAnalyzer> {
-        let analyzer = self.build_analyzer(|accounts, positions, history, snapshots, pnls| {
+        let mut analyzer = self.build_analyzer(|accounts, positions, history, snapshots, pnls| {
             PortfolioAnalyzer::try_from_accounts_with_snapshots(
                 accounts, positions, history, snapshots, pnls,
             )
         })?;
 
+        let state = self.inner.borrow();
+        if !state.bond_snapshot_accounts.is_empty() {
+            // Restrict the checked analyzer to one isolated account for now.
+            // Avoid conflating trade-close statistics and external cash flows.
+            anyhow::ensure!(state.bond_snapshot_accounts.len() == 1
+                && self.cache.borrow().accounts_all_owned().len() == 1
+                && analyzer.positions.is_empty(), "mixed bond performance analysis unsupported");
+            let id = state.bond_snapshot_accounts.iter().next().unwrap();
+            let samples = state.portfolio_snapshots.get(id)
+                .ok_or_else(|| anyhow::anyhow!("missing bond equity samples"))?;
+            let first = samples.front().ok_or_else(|| anyhow::anyhow!("missing bond opening sample"))?;
+            let last = samples.back().ok_or_else(|| anyhow::anyhow!("missing bond final sample"))?;
+            anyhow::ensure!(first.is_registration && last.ts_event == self.clock.borrow().timestamp_ns()
+                && first.total_equity.len() == 1 && last.total_equity.len() == 1,
+                "bond analysis requires opening and current final valuations");
+            let start = first.total_equity[0];
+            let finish = last.total_equity[0];
+            anyhow::ensure!(start.currency == finish.currency
+                && analyzer.account_balances_starting.get(&start.currency) == Some(&start),
+                "bond opening equity differs from native starting cash");
+            // The standard total PnL uses account_balances - starting balances.
+            // For this isolated analysis, the ending economic equity replaces
+            // settled cash ONLY in the analyzer, never in the actual wallet.
+            analyzer.account_balances.insert(finish.currency, finish);
+        }
         Ok(analyzer)
     }
 
@@ -4804,7 +4926,7 @@ fn register_equity_curve_account(
     config: PortfolioConfig,
     account_id: AccountId,
 ) {
-    if !config.equity_curve {
+    if !config.equity_curve || inner.borrow().bond_snapshot_accounts.contains(&account_id) {
         return;
     }
 
@@ -4996,6 +5118,7 @@ fn emit_snapshot(
     ts_event: nautilus_core::UnixNanos,
     is_registration: bool,
 ) {
+    if inner.borrow().bond_snapshot_accounts.contains(&account_id) { return; }
     let mut portfolio = Portfolio {
         cache: Rc::clone(cache),
         clock: Rc::clone(clock),

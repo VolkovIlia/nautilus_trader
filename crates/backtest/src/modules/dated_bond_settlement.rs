@@ -617,6 +617,20 @@ impl DynamicBondSettlementModule {
         portfolio.bond_account_snapshot(self.account, &state.projection, &self.book, marks, max_age_ns)
     }
 
+    /// Append a checked native equity sample for this isolated account.
+    /// Register the account with Portfolio before the run starts.
+    ///
+    /// # Errors
+    /// Rejects unacknowledged state, inconsistent wallet or valuation evidence.
+    pub fn record_portfolio_snapshot(
+        &self, portfolio: &nautilus_portfolio::portfolio::Portfolio,
+        marks: &[nautilus_portfolio::bond::BondMark], max_age_ns: u64,
+    ) -> anyhow::Result<nautilus_portfolio::bond::BondAccountSnapshot> {
+        let state = self.state.borrow();
+        ensure!(!state.failed && state.pending.is_none(), "bond acknowledgement unresolved");
+        portfolio.record_bond_snapshot(self.account, &state.projection, &self.book, marks, max_age_ns)
+    }
+
     /// Returns a snapshot of the committed ledger, including reservations.
     #[must_use]
     pub fn projection(&self) -> FinancialProjection {
