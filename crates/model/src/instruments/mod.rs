@@ -108,6 +108,7 @@ pub enum NautilusInstrumentType {
     OptionSpread,
     PerpetualContract,
     TokenizedAsset,
+    Bond,
 }
 
 impl FromStr for NautilusInstrumentType {
@@ -133,6 +134,7 @@ impl FromStr for NautilusInstrumentType {
             "OptionSpread" | "option_spread" => Ok(Self::OptionSpread),
             "PerpetualContract" | "perpetual_contract" => Ok(Self::PerpetualContract),
             "TokenizedAsset" | "tokenized_asset" => Ok(Self::TokenizedAsset),
+            "Bond" | "bond" => Ok(Self::Bond),
             _ => anyhow::bail!("Invalid `NautilusInstrumentType`: '{s}'"),
         }
     }
