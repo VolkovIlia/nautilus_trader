@@ -109,8 +109,10 @@ pub fn value_account(
             && quote.trade_at <= at && quote.available_at <= quote.trade_at
             && at.as_u64() - quote.trade_at.as_u64() <= max_age_ns
             && quote.trade_at == quote.settlement_at,
-            "bond mark must be a visible same-day valuation observation");
+            "bond mark must be a visible same-instant valuation observation");
         mark.bond.consideration(book, quote, Decimal::ONE, QuantityUnit::Native)?;
+        ensure!(book.resolve(quote.instrument, at, at)?.id == quote.terms_id,
+            "bond mark predates a visible terms revision");
         ensure!(index.insert(quote.instrument, mark).is_none(), "duplicate bond valuation mark");
     }
     let mut values = BTreeMap::new();
@@ -183,4 +185,92 @@ pub fn value_account(
         realized_nanos: realized, unrealized_nanos: unrealized,
         exposures: values.into_values().collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_model::{
+        financial::{DatedTerms, FinancialAction, FinancialEvent, FinancialScope, MarginRates,
+            MoneyTerms, QuoteConvention},
+        identifiers::Symbol,
+    };
+
+    #[test]
+    fn everdeep_bond_portfolio_equity_continuous_across_settlement() {
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
+        let account = AccountId::from("MOEX-001");
+        let scope = FinancialScope { dataset: "fixture".into(), environment: "backtest".into(),
+            account: account.to_string() };
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "bond".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                },
+            },
+        }]).unwrap();
+        let bond = Bond::new(instrument, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
+            1_u64.into(), 1_u64.into(), 2, &book).unwrap();
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![ExactMoney { currency, amount_nanos: 2_000_000_000_000 }]).unwrap();
+        let quote = PublishedBondQuote {
+            instrument, terms_id: "bond".into(), trade_at: 2_u64.into(),
+            settlement_at: 5_u64.into(), available_at: 2_u64.into(),
+            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let fee = ExactMoney { currency, amount_nanos: 1_000_000_000 };
+        let event = |id: &str, rev: u64, at: u64, action: FinancialAction| FinancialEvent {
+            scope: scope.clone(), event_id: id.into(), source_sha256: "c".repeat(64),
+            effective_at: UnixNanos::from(at), available_at: UnixNanos::from(at),
+            sequence: rev + 1, expected_revision: rev, action,
+        };
+        projection.apply(&book, event("reserve", 0, 2, FinancialAction::ReserveBondOrder {
+            order_id: "o".into(), position_id: "p".into(), bond: bond.clone(),
+            limit: quote.clone(), delta: Decimal::from(2), fee_bound: fee,
+            expires_at: Some(4_u64.into()),
+        })).unwrap();
+        let reserved = value_account(&projection, &book, account, currency, &[], 2_u64.into(), 0).unwrap();
+        assert_eq!(reserved.equity_nanos, 2_000_000_000_000);
+        assert_eq!(reserved.available_cash_nanos, 390_320_000_000);
+        assert_eq!(reserved.order_reserve_nanos, 1_609_680_000_000);
+        assert!(reserved.exposures.is_empty());
+        projection.apply(&book, event("execute", 1, 2, FinancialAction::ExecuteReservedBondOrder {
+            order_id: "o".into(), trade_id: "trade".into(), quote: quote.clone(), commission: fee,
+        })).unwrap();
+        assert!(value_account(&projection, &book, account, currency, &[], 3_u64.into(), 0).is_err());
+        let mark = |at: u64| BondMark {
+            bond: bond.clone(), quote: PublishedBondQuote {
+                trade_at: at.into(), settlement_at: at.into(), available_at: at.into(),
+                clean_percent: Decimal::from(100), accrued_per_bond: Decimal::from(15),
+                ..quote.clone()
+            },
+        };
+        let pending = value_account(&projection, &book, account, currency, &[mark(3)],
+            3_u64.into(), 0).unwrap();
+        assert_eq!(pending.cash_nanos, 2_000_000_000_000);
+        assert_eq!(pending.settlement_reserve_nanos, 1_609_680_000_000);
+        assert_eq!(pending.exposures[0].settled_quantity, Decimal::ZERO);
+        assert_eq!(pending.exposures[0].unsettled_delta, Decimal::from(2));
+        assert_eq!(pending.equity_nanos, 2_020_320_000_000);
+        assert_eq!(pending.unrealized_nanos, 20_320_000_000);
+        assert!(value_account(&projection, &book, account, currency, &[mark(3)], 4_u64.into(), 0).is_err());
+        assert!(value_account(&projection, &book, account, currency, &[mark(4)], 3_u64.into(), 10).is_err());
+        assert!(value_account(&projection, &book, account, currency, &[mark(5)], 5_u64.into(), 0).is_err());
+        projection.advance_bond_deadline(&book, 5_u64.into()).unwrap();
+        let settled = value_account(&projection, &book, account, currency, &[mark(5)],
+            5_u64.into(), 0).unwrap();
+        assert_eq!(settled.equity_nanos, pending.equity_nanos);
+        assert_eq!(settled.cash_nanos, 390_320_000_000);
+        assert_eq!(settled.exposures[0].settled_quantity, Decimal::from(2));
+        assert_eq!(settled.exposures[0].unsettled_delta, Decimal::ZERO);
+        assert_eq!(settled.realized_nanos, -1_000_000_000);
+        assert_eq!(settled.unrealized_nanos, 21_320_000_000);
+        assert_eq!(settled.realized_nanos + settled.unrealized_nanos, pending.unrealized_nanos);
+    }
 }
