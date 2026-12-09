@@ -209,6 +209,8 @@ pub struct IsolatedFuturesWalletUpdate {
     pub account: AccountId,
     pub before_total: Money,
     pub before_margin: Option<(Money, Money)>,
+    /// Explicitly retain a signed debt on a dedicated margin wallet.
+    pub allow_negative_cash: bool,
     pub total: Money,
     pub initial: Money,
     pub maintenance: Money,
