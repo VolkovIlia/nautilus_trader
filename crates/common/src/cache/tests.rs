@@ -20179,3 +20179,41 @@ fn test_custom_data_reads_are_available_through_cache_facades() {
     assert_eq!(api.custom_data(data_type), None);
     assert_eq!(api.custom_data_history(data_type), Vec::<CustomData>::new());
 }
+
+#[test]
+fn everdeep_bond_definition_roundtrip_in_native_cache() {
+    use nautilus_model::{
+        financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
+        instruments::Bond,
+    };
+    let instrument = InstrumentId::from("OFZ.MOEX");
+    let currency: Currency = "RUB".parse().unwrap();
+    let terms = DatedTerms {
+        id: "bond".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+        available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+        money: MoneyTerms {
+            currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+            price_increment: dec!(0.01), margin: MarginRates::default(),
+            quotation: QuoteConvention::CleanPercent {
+                nominal: dec!(1000), nominal_currency: currency, nominal_fx: None,
+            },
+        },
+    };
+    let book = TermsBook::new(vec![terms.clone()]).unwrap();
+    let bond = Bond::new(instrument, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
+        2_u64.into(), 2_u64.into(), 2, &book).unwrap();
+    let mut cache = Cache::new(None, None);
+    let wrong = TermsBook::new(vec![DatedTerms {
+        money: MoneyTerms { lot_size: dec!(10), ..terms.money }, ..terms
+    }]).unwrap();
+    assert!(cache.add_bond_definition(bond.clone(), &wrong).is_err());
+    assert!(cache.instrument(&instrument).is_none());
+    cache.add_bond_definition(bond.clone(), &book).unwrap();
+    let Some(InstrumentAny::Bond(cached)) = cache.instrument(&instrument) else {
+        panic!("bond definition missing from cache");
+    };
+    assert_eq!(cached, &bond);
+    let mut persistent = Cache::new(None, Some(Box::new(SnapshotBlobTestDatabase::default())));
+    assert!(persistent.add_bond_definition(bond, &book).is_err());
+    assert!(persistent.instrument(&instrument).is_none());
+}
