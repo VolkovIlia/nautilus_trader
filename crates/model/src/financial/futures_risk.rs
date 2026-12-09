@@ -193,6 +193,10 @@ impl FuturesOrderReservations {
         Ok(())
     }
 
+    /// Retained order intent for a matching preflight.
+    #[must_use]
+    pub fn order(&self, id: &str) -> Option<&FuturesOrderIntent> { self.open.get(id) }
+
     /// Earliest active order expiration, for native simulation timers.
     #[must_use]
     pub fn next_expiry(&self) -> Option<UnixNanos> {
