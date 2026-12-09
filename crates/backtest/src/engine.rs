@@ -5329,7 +5329,7 @@ mod tests {
         let currency: Currency = "RUB".parse().unwrap();
         let instrument = InstrumentId::from("FUT.MOEX");
         let formula = VariationFormula::PriceDifferenceCurrentPointValue;
-        let money = |amount: i128| ExactMoney { currency, amount_nanos: amount * 1_000_000_000 };
+        let money = move |amount: i128| ExactMoney { currency, amount_nanos: amount * 1_000_000_000 };
         let terms = DatedTerms {
             id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
             available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
