@@ -254,6 +254,8 @@ pub struct PendingBondFill {
 /// Retained full-fill limit order collateral, separate from unsettled executions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReservedBondOrder {
+    /// Financial admission sequence used for deterministic price-time priority.
+    pub reservation_sequence: u64,
     pub source_sha256: String,
     pub position_id: String,
     pub bond: crate::instruments::Bond,
@@ -466,6 +468,11 @@ impl FinancialProjection {
         self.bond_orders.get(order_id)
     }
 
+    /// Iterate only active reservations; consumers must impose deterministic priority.
+    pub fn reserved_bond_orders(&self) -> impl Iterator<Item = (&str, &ReservedBondOrder)> {
+        self.bond_orders.iter().map(|(id, order)| (id.as_str(), order))
+    }
+
     /// Total collateral for unfilled bond orders in one currency.
     ///
     /// # Errors
@@ -661,6 +668,7 @@ impl FinancialProjection {
                 prior.prepare_fill(terms.money, order_id, limit.settlement_at, *delta,
                     limit.clean_percent, Some(limit.accrued_per_bond), *fee_bound)?;
                 order_add = Some((order_id.clone(), ReservedBondOrder {
+                    reservation_sequence: event.sequence,
                     source_sha256: event.source_sha256.clone(),
                     position_id: position_id.clone(), bond: bond.clone(), limit: limit.clone(),
                     delta: *delta, fee_bound: *fee_bound, expires_at: *expires_at,
