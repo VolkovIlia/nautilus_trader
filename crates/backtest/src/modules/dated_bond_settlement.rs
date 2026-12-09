@@ -16,7 +16,9 @@
 //! Scheduled replay of externally confirmed bond executions in a dedicated
 //! simulated cash account. No synthetic orders or native positions are emitted.
 
-use std::{cell::RefCell, collections::{BTreeMap, HashSet}};
+use std::{cell::RefCell, collections::{BTreeMap, HashSet}, rc::Rc};
+
+use nautilus_common::clock::Clock;
 
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
@@ -485,6 +487,163 @@ impl SimulationModule for DatedBondSettlementModule {
             self.scope.clone(), CashAuthority::Calculated, vec![self.opening],
         )?;
         *self.state.borrow_mut() = State { next: 0, projection, pending: None, failed: false };
+        Ok(())
+    }
+}
+
+/// Runtime financial bond lane for an isolated simulated account. Accepts
+/// prepared reservation/cancel/confirmed-execution events on the engine clock.
+/// Does not match orders or emit native order/position events.
+pub struct DynamicBondSettlementModule {
+    venue: Venue,
+    account: AccountId,
+    opening: ExactMoney,
+    scope: FinancialScope,
+    book: TermsBook,
+    clock: Rc<RefCell<dyn Clock>>,
+    state: RefCell<DynamicState>,
+}
+
+struct DynamicState {
+    projection: FinancialProjection,
+    pending: Option<(FinancialProjection, bool)>,
+    failed: bool,
+}
+
+impl std::fmt::Debug for DynamicBondSettlementModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicBondSettlementModule")
+            .field("venue", &self.venue).field("account", &self.account).finish_non_exhaustive()
+    }
+}
+
+impl DynamicBondSettlementModule {
+    /// Constructs an empty, isolated RUB projection driven by the supplied
+    /// BacktestEngine clock. All executions must be independently sourced.
+    ///
+    /// # Errors
+    /// Rejects invalid scope, opening cash or dated terms.
+    pub fn new(venue: Venue, account: AccountId, dataset: String, opening: ExactMoney,
+        terms: Vec<DatedTerms>, clock: Rc<RefCell<dyn Clock>>) -> anyhow::Result<Self> {
+        ensure!(opening.currency.code.as_str() == "RUB" && opening.amount_nanos >= 0,
+            "nonnegative RUB opening cash required");
+        native_money(opening)?;
+        let scope = FinancialScope { dataset, environment: "backtest".into(), account: account.to_string() };
+        let projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![opening])?;
+        Ok(Self { venue, account, opening, scope, book: TermsBook::new(terms)?, clock,
+            state: RefCell::new(DynamicState { projection, pending: None, failed: false }) })
+    }
+
+    /// The caller authenticates and prepares events using the current clock,
+    /// revision and sequence. Only cash-neutral order-lifecycle commands are
+    /// accepted. A due deadline has priority; retry after it has been processed.
+    ///
+    /// # Errors
+    /// Rejects unsupported actions, wrong clocks or any financial admission failure.
+    pub fn apply_command(&self, event: FinancialEvent) -> anyhow::Result<()> {
+        let now = self.clock.borrow().timestamp_ns();
+        let mut state = self.state.borrow_mut();
+        ensure!(!state.failed && state.pending.is_none(), "bond acknowledgement unresolved");
+        ensure!(event.effective_at == now && event.available_at == now,
+            "bond command is not on the simulation clock");
+        ensure!(state.projection.next_bond_deadline().is_none_or(|at| now < at),
+            "process due bond deadline before admitting commands");
+        match &event.action {
+            FinancialAction::ReserveBondOrder { bond, .. } => ensure!(
+                bond.id().venue == self.venue && bond.currency() == self.opening.currency,
+                "bond command outside isolated venue/currency"),
+            FinancialAction::ExecuteReservedBondOrder { quote, .. } => ensure!(
+                quote.instrument.venue == self.venue, "bond execution outside venue"),
+            FinancialAction::CancelBondOrder { .. } => (),
+            _ => anyhow::bail!("unsupported dynamic bond command"),
+        }
+        let mut staged = state.projection.clone();
+        let receipt = staged.apply(&self.book, event)?;
+        ensure!(receipt.calculated_effects.is_empty() && !receipt.cash_applied,
+            "dynamic bond command unexpectedly posts cash");
+        state.projection = staged;
+        Ok(())
+    }
+
+    /// Returns a snapshot of the committed ledger, including reservations.
+    #[must_use]
+    pub fn projection(&self) -> FinancialProjection {
+        self.state.borrow().projection.clone()
+    }
+}
+
+impl SimulationModule for DynamicBondSettlementModule {
+    fn next_dynamic_deadline(&self) -> Option<UnixNanos> {
+        self.state.borrow().projection.next_bond_deadline()
+    }
+
+    fn pre_process(&self, _: &Data) -> anyhow::Result<()> { Ok(()) }
+
+    fn process(&self, ts_now: UnixNanos, ctx: &ExchangeContext)
+        -> anyhow::Result<SimulationModuleResult> {
+        let mut state = self.state.borrow_mut();
+        ensure!(!state.failed && state.pending.is_none(), "dynamic bond acknowledgement unresolved");
+        ensure!(ctx.venue == self.venue, "dynamic bond venue mismatch");
+        ensure!(ctx.cache.orders(None, None, None, Some(&self.account), None).is_empty()
+            && ctx.cache.positions(None, None, None, Some(&self.account), None).is_empty(),
+            "dynamic bond module requires isolated account without native execution");
+        let account = ctx.cache.account_for_venue(&ctx.venue).context("dynamic bond account missing")?;
+        ensure!(Account::id(&*account) == self.account && Account::is_cash_account(&*account),
+            "dynamic bond account identity/type mismatch");
+        let currency = self.opening.currency;
+        let balance = account.balance(Some(currency)).context("missing native RUB wallet")?;
+        let before = state.projection.balance(currency).context("missing projected wallet")?;
+        let expected = native_money(ExactMoney { currency, amount_nanos: before })?;
+        ensure!(balance.total == expected && balance.free == expected,
+            "dynamic bond wallet drift or external lock");
+        let Some(at) = state.projection.next_bond_deadline() else {
+            return Ok(SimulationModuleResult::NotReady);
+        };
+        ensure!(ts_now <= at, "missed dynamic bond deadline");
+        if ts_now < at { return Ok(SimulationModuleResult::NotReady); }
+        let mut staged = state.projection.clone();
+        for receipt in staged.advance_bond_deadline(&self.book, at)? {
+            for effect in receipt.calculated_effects {
+                ensure!(effect.currency == currency, "non-RUB dynamic bond effect");
+                native_money(effect)?;
+            }
+        }
+        let after = staged.balance(currency).context("missing settled wallet")?;
+        ensure!(after >= 0, "negative dynamic bond cash");
+        native_money(ExactMoney { currency, amount_nanos: after })?;
+        let adjustment = native_money(ExactMoney { currency,
+            amount_nanos: after.checked_sub(before).context("dynamic cash overflow")? })?;
+        let changed = after != before;
+        state.pending = Some((staged, changed));
+        Ok(SimulationModuleResult::Completed(if changed { vec![adjustment] } else { vec![] }))
+    }
+
+    fn acknowledge(&self, outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
+        let mut state = self.state.borrow_mut();
+        let Some((staged, changed)) = state.pending.take() else {
+            state.failed = true;
+            anyhow::bail!("unexpected dynamic bond acknowledgement");
+        };
+        if state.failed || (changed && outcomes != [AccountAdjustmentOutcome::Applied])
+            || (!changed && !outcomes.is_empty()) {
+            state.failed = true;
+            anyhow::bail!("dynamic bond cash application failed; reset required");
+        }
+        state.projection = staged;
+        Ok(())
+    }
+
+    fn log_diagnostics(&self) -> anyhow::Result<()> {
+        let state = self.state.borrow();
+        ensure!(!state.failed && state.pending.is_none(), "unresolved dynamic bond acknowledgement");
+        Ok(())
+    }
+
+    fn reset(&self) -> anyhow::Result<()> {
+        let projection = FinancialProjection::new(
+            self.scope.clone(), CashAuthority::Calculated, vec![self.opening],
+        )?;
+        *self.state.borrow_mut() = DynamicState { projection, pending: None, failed: false };
         Ok(())
     }
 }
