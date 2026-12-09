@@ -339,6 +339,121 @@ pub struct HistoricalFuturesReplayConfig {
     pub equity_sampling: Option<HistoricalFuturesSamplingConfig>,
 }
 
+/// A sourced constant per-contract commission and variation convention for
+/// a bounded historical simulation interval. Not an actual broker execution.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FuturesStrategyFeePolicy {
+    pub source_sha256: String,
+    pub available_at: UnixNanos,
+    pub effective_from: UnixNanos,
+    pub effective_to: UnixNanos,
+    pub commission_per_contract: ExactMoney,
+    pub formula: VariationFormula,
+}
+
+impl FuturesStrategyFeePolicy {
+    pub(crate) fn validate(&self, currency: nautilus_model::types::Currency) -> anyhow::Result<()> {
+        ensure!(!self.available_at.is_zero() && !self.effective_from.is_zero()
+            && self.effective_from < self.effective_to
+            && self.commission_per_contract.currency == currency
+            && self.commission_per_contract.amount_nanos >= 0
+            && self.source_sha256.len() == 64 && self.source_sha256.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid sourced futures strategy fee policy");
+        Ok(())
+    }
+
+    fn visible(&self, at: UnixNanos) -> bool {
+        self.available_at <= at && self.effective_from <= at && at < self.effective_to
+    }
+
+    fn fee(&self, quantity: Decimal) -> anyhow::Result<ExactMoney> {
+        ensure!(quantity > Decimal::ZERO && quantity.fract().is_zero(),
+            "strategy fee requires positive whole contracts");
+        let count = quantity.normalize().to_string().parse::<i128>()?;
+        let amount_nanos = self.commission_per_contract.amount_nanos.checked_mul(count)
+            .context("futures strategy commission overflow")?;
+        Ok(ExactMoney { currency: self.commission_per_contract.currency, amount_nanos })
+    }
+
+    pub(crate) fn submission(&self, command: &SubmitOrder, at: UnixNanos)
+        -> anyhow::Result<(VariationFormula, ExactMoney)> {
+        let expiry = command.order_init.expire_time.context("missing futures expiration")?;
+        ensure!(self.visible(at) && expiry <= self.effective_to,
+            "futures fee policy not visible or does not cover order lifetime");
+        Ok((self.formula, self.fee(command.order_init.quantity.as_decimal())?))
+    }
+
+    fn simulated_fill(&self, kind: &str, id: &str, preview: &FuturesFillPreview, at: UnixNanos)
+        -> anyhow::Result<Option<FuturesReplayFillEvidence>> {
+        if !self.visible(at) { return Ok(None); }
+        // Stateless deterministic simulation identity; reset does not depend
+        // on a counter or fabricate a historical exchange trade identifier.
+        let key = serde_json::to_vec(&(kind, id, preview.instrument.to_string(),
+            at.as_u64(), preview.source_sequence, preview.price.as_decimal().normalize().to_string(),
+            preview.quantity.as_decimal().normalize().to_string()))?;
+        Ok(Some(FuturesReplayFillEvidence {
+            trade_id: format!("sim-{}", blake3::hash(&key).to_hex()),
+            source_sha256: self.source_sha256.clone(), available_at: self.available_at,
+            commission: self.fee(preview.quantity.as_decimal())?,
+        }))
+    }
+}
+
+impl FuturesReplayEvidence for FuturesStrategyFeePolicy {
+    fn execution(&self, order: &FuturesOrderIntent, preview: &FuturesFillPreview, at: UnixNanos)
+        -> anyhow::Result<Option<FuturesReplayFillEvidence>> {
+        ensure!(order.formula == self.formula, "futures strategy formula changed");
+        self.simulated_fill("order", &order.id, preview, at)
+    }
+
+    fn liquidation(&self, position_id: &str, preview: &FuturesFillPreview, at: UnixNanos)
+        -> anyhow::Result<Option<FuturesReplayFillEvidence>> {
+        self.simulated_fill("liquidation", position_id, preview, at)
+    }
+}
+
+/// Data-only configuration for one routed strategy and one native L3 contract.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FuturesStrategyReplayConfig {
+    pub schema: String,
+    pub historical: HistoricalFuturesReplayConfig,
+    pub strategy_id: nautilus_model::identifiers::StrategyId,
+    pub client_id: Option<nautilus_model::identifiers::ClientId>,
+    pub max_depth_age_ns: u64,
+    pub fee_policy: FuturesStrategyFeePolicy,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub liquidate: bool,
+}
+
+impl FuturesStrategyReplayConfig {
+    pub(crate) fn build(self, contract: &FuturesContract)
+        -> anyhow::Result<(DatedFuturesClearingModule, Money, Rc<FuturesStrategyFeePolicy>)> {
+        ensure!(self.schema == "nautilus-futures-strategy-replay/v1"
+            && self.historical.venue == contract.id.venue
+            && self.historical.fills.is_empty() && self.historical.order_actions.is_empty()
+            && self.historical.fill_orders.is_empty() && self.historical.liquidation_fills.is_empty()
+            && self.historical.terms.iter().all(|t| t.instrument == contract.id)
+            && self.historical.sessions.iter().flat_map(|s| &s.marks)
+                .all(|m| m.instrument == contract.id && m.formula == self.fee_policy.formula)
+            && self.historical.equity_sampling.as_ref().is_none_or(|s|
+                s.marks.iter().all(|m| m.instrument == contract.id && m.formula == self.fee_policy.formula)),
+            "invalid isolated futures strategy replay configuration");
+        self.fee_policy.validate(contract.currency)?;
+        let policy = Rc::new(self.fee_policy);
+        let (module, balance) = self.historical.build()?;
+        let mut module = module.with_market_matching(contract.id, self.max_depth_age_ns, policy.clone())?;
+        if self.partial { module = module.with_partial_market_matching()?; }
+        if self.liquidate { module = module.with_market_liquidation()?; }
+        module.validate_market_contract(contract)?;
+        Ok((module, balance, policy))
+    }
+}
+
 /// Independent valuation evidence, not inferred from execution prices.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
