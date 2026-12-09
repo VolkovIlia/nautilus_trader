@@ -1,0 +1,48 @@
+name: Russian market native checks
+
+# Fork-specific, credential-free tests on GitHub-hosted runners.
+on:
+  push:
+    branches:
+      - feat/native-moex-tbank
+  pull_request:
+    branches:
+      - develop
+    paths:
+      - crates/model/src/financial/**
+      - crates/model/src/python/financial.rs
+      - crates/adapters/russian/**
+      - crates/pyo3/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/russian-native.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: russian-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - name: Native monetary and dated terms tests
+        run: cargo test --locked -p nautilus-model --lib financial::
+      - name: Russian market adapter tests
+        run: cargo test --locked -p nautilus-russian
+      - name: Standard precision adapter tests
+        run: cargo test --locked -p nautilus-russian --no-default-features
+      - name: Python interface type check
+        run: cargo check --locked -p nautilus-russian --features python
