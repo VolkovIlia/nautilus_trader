@@ -359,6 +359,13 @@ impl SimulatedExchange {
         Ok(deadlines)
     }
 
+    pub(crate) fn next_dynamic_module_deadline(&self) -> anyhow::Result<Option<UnixNanos>> {
+        let next = self.modules.iter().filter_map(|module| module.next_dynamic_deadline()).min();
+        anyhow::ensure!(next.is_none() || !self.frozen_account,
+            "dynamic module deadlines cannot run on a frozen account");
+        Ok(next)
+    }
+
     #[must_use]
     pub(crate) const fn has_modules(&self) -> bool {
         !self.modules.is_empty()
