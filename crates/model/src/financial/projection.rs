@@ -769,7 +769,7 @@ impl FinancialProjection {
                     .try_fold(Decimal::ZERO, |sum, p| quantity_add(sum, p.delta))?;
                 let remaining_sale = order_add.as_ref().map_or(Decimal::ZERO, |(_, order)|
                     order.delta.min(Decimal::ZERO));
-                let required_title = quantity_add(quantity_add(pending_sales, delta.min(Decimal::ZERO)), remaining_sale)?;
+                let required_title = quantity_add(quantity_add(pending_sales, (*delta).min(Decimal::ZERO))?, remaining_sale)?;
                 ensure!(quantity_add(prior.quantity(), required_title)? >= Decimal::ZERO,
                     "aggregate bond sales exceed settled title");
                 // Validate the intended position transition without advancing the real ledger.
