@@ -124,6 +124,33 @@ impl FuturesRuntimeCommands {
         self.module.publish_committed_notifications()
     }
 
+    // RiskEngine already holds its own mutable borrow on standard dispatch.
+    // Never reborrow it or publish strategy events until the command drain.
+    fn submit_from_risk(&self, risk: &mut nautilus_risk::engine::RiskEngine,
+        command: &nautilus_common::messages::execution::SubmitOrder,
+        formula: nautilus_model::financial::VariationFormula,
+        fee_bound: nautilus_model::financial::ExactMoney) -> anyhow::Result<()> {
+        let now = risk.clock().try_borrow()?.timestamp_ns();
+        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("futures exchange dropped"))?;
+        let venue = exchange.try_borrow_mut()?;
+        venue.check_callback_error()?;
+        venue.set_clock_time(now);
+        let update = self.module.stage_runtime_submit(risk, &self.lane, command, formula, fee_bound, now)?;
+        Self::commit(&self.module, &venue, &update)
+    }
+
+    fn cancel_from_execution(&self, command: &nautilus_common::messages::execution::CancelOrder)
+        -> anyhow::Result<()> {
+        let clock = self.clock.upgrade().ok_or_else(|| anyhow::anyhow!("futures clock dropped"))?;
+        let now = clock.try_borrow()?.timestamp_ns();
+        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("futures exchange dropped"))?;
+        let venue = exchange.try_borrow_mut()?;
+        venue.check_callback_error()?;
+        venue.set_clock_time(now);
+        let update = self.module.stage_runtime_cancel(&self.lane, command, now)?;
+        Self::commit(&self.module, &venue, &update)
+    }
+
     /// Cancel an outstanding reservation, synchronizing released collateral.
     /// # Errors
     /// Rejects unknown ownership, expired command or wallet drift.
@@ -535,6 +562,35 @@ impl BacktestEngine {
         module.attach_runtime_cache(self.kernel.cache.clone())?;
         self.kernel.portfolio.borrow().register_dated_futures_observations(module.account_id(), instrument)?;
         Ok(runtime)
+    }
+
+    /// Register standard Strategy submit/cancel routing for a dedicated
+    /// dated futures contract. The evidence callback supplies the explicit
+    /// variation formula and fee ceiling at the current simulation clock.
+    /// Unsupported order types are denied, not sent to generic execution.
+    pub fn register_futures_strategy_route(
+        &mut self,
+        module: Rc<crate::modules::dated_futures_clearing::DatedFuturesClearingModule>,
+        contract: nautilus_model::instruments::FuturesContract,
+        lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
+        evidence: Rc<dyn Fn(&nautilus_common::messages::execution::SubmitOrder, UnixNanos)
+            -> anyhow::Result<(nautilus_model::financial::VariationFormula, nautilus_model::financial::ExactMoney)>>,
+    ) -> anyhow::Result<()> {
+        let instrument = contract.id;
+        anyhow::ensure!(!self.kernel.risk_engine.borrow().has_futures_submit_route(instrument)
+            && !self.kernel.exec_engine.borrow().has_futures_cancel_route(instrument),
+            "duplicate futures strategy route");
+        let runtime = self.register_futures_runtime_with_cache(module, contract, lane)?;
+        let submit = runtime.clone();
+        self.kernel.risk_engine.borrow_mut().register_futures_submit_route(instrument, Rc::new(move |risk, cmd| {
+            let at = risk.clock().try_borrow()?.timestamp_ns();
+            let (formula, fee_bound) = evidence(cmd, at)?;
+            submit.submit_from_risk(risk, cmd, formula, fee_bound)
+        }))?;
+        self.kernel.exec_engine.borrow_mut().register_futures_cancel_route(instrument, Rc::new(move |cmd| {
+            runtime.cancel_from_execution(cmd)
+        }))?;
+        Ok(())
     }
 
     /// Changes the fill model for the specified venue.
@@ -2882,6 +2938,13 @@ impl BacktestEngine {
             self.check_exchange_errors()?;
             self.drain_exec_client_events()?;
             self.check_balance_error()?;
+
+            // Standard futures routing commits under the risk/execution
+            // borrow; publish after both command queues have released it.
+            for exchange in self.venues.values() {
+                let futures = exchange.borrow().futures_replay_module();
+                if let Some(module) = futures { module.publish_committed_notifications()?; }
+            }
 
             let callbacks_pending = if actor::can_skip_callback_drain() {
                 false
