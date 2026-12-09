@@ -4783,32 +4783,66 @@ impl Cache {
     /// order-state transitions or conflicting account/venue identities.
     pub fn apply_bond_order_observations(&mut self, account: AccountId,
         events: &[OrderEventAny]) -> anyhow::Result<()> {
-        anyhow::ensure!(self.is_isolated_bond_account(&account), "bond order cache is not isolated");
+        self.apply_dated_order_observations(account, events, InstrumentClass::Bond, None, true)
+    }
+
+    fn is_isolated_dated_account(&self, account: &AccountId, class: InstrumentClass,
+        instrument_id: Option<InstrumentId>) -> bool {
+        self.database.is_none()
+            && self.positions(None, None, None, Some(account), None).is_empty()
+            && self.orders(None, None, None, Some(account), None).iter().all(|order|
+                self.instrument(&order.instrument_id()).is_some_and(|instrument|
+                    instrument.instrument_class() == class
+                        && instrument_id.is_none_or(|id| id == instrument.id())))
+    }
+
+    /// Dedicated native futures order mirrors, without generic positions.
+    #[must_use]
+    pub fn is_isolated_futures_account(&self, account: &AccountId, instrument: InstrumentId) -> bool {
+        self.is_isolated_dated_account(account, InstrumentClass::Future, Some(instrument))
+    }
+
+    /// Preflight a distinct-order batch before applying the financial wallet.
+    pub fn validate_futures_order_observations(&mut self, account: AccountId,
+        instrument: InstrumentId, events: &[OrderEventAny]) -> anyhow::Result<()> {
+        self.apply_dated_order_observations(account, events, InstrumentClass::Future, Some(instrument), false)
+    }
+
+    /// Mirror a preflighted batch without applying any position or cash effects.
+    pub fn apply_futures_order_observations(&mut self, account: AccountId,
+        instrument: InstrumentId, events: &[OrderEventAny]) -> anyhow::Result<()> {
+        self.apply_dated_order_observations(account, events, InstrumentClass::Future, Some(instrument), true)
+    }
+
+    fn apply_dated_order_observations(&mut self, account: AccountId,
+        events: &[OrderEventAny], class: InstrumentClass, instrument_id: Option<InstrumentId>, apply: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_isolated_dated_account(&account, class, instrument_id), "dated order cache is not isolated");
         let mut clients = AHashSet::new();
         let mut venues = AHashSet::new();
         for event in events {
             let id = event.client_order_id();
             anyhow::ensure!(clients.insert(id) && event.account_id() == Some(account)
                 && self.instrument(&event.instrument_id()).is_some_and(|instrument|
-                    instrument.instrument_class() == InstrumentClass::Bond),
-                "bond observation identity mismatch");
+                    instrument.instrument_class() == class && instrument_id.is_none_or(|id| id == instrument.id())),
+                "dated observation identity mismatch");
             anyhow::ensure!(matches!(event, OrderEventAny::Accepted(_) | OrderEventAny::Canceled(_)
-                | OrderEventAny::Expired(_) | OrderEventAny::Filled(_)), "unsupported bond observation");
-            let mut snapshot = self.order_owned(&id).ok_or_else(|| anyhow::anyhow!("missing bond order mirror"))?;
+                | OrderEventAny::Expired(_) | OrderEventAny::Filled(_)), "unsupported dated observation");
+            let mut snapshot = self.order_owned(&id).ok_or_else(|| anyhow::anyhow!("missing dated order mirror"))?;
             anyhow::ensure!(snapshot.instrument_id() == event.instrument_id()
                 && snapshot.account_id().is_none_or(|id| id == account),
-                "bond order mirror account/instrument mismatch");
+                "dated order mirror account/instrument mismatch");
             if let OrderEventAny::Filled(fill) = event {
                 anyhow::ensure!(fill.position_id.is_some() && self.position_id(&id).copied() == fill.position_id
-                    && fill.last_qty.is_positive() && fill.last_qty <= snapshot.leaves_qty(), "invalid bond observation fill quantity");
+                    && fill.last_qty.is_positive() && fill.last_qty <= snapshot.leaves_qty(), "invalid dated observation fill quantity");
             }
             snapshot.apply(event.clone())?;
             if let Some(venue_order) = snapshot.venue_order_id() {
-                anyhow::ensure!(venues.insert(venue_order), "duplicate bond venue order");
+                anyhow::ensure!(venues.insert(venue_order), "duplicate dated venue order");
                 self.validate_venue_order_id_ownership(&id, &venue_order)?;
             }
         }
         // Every order is distinct and preflighted; there is no persistence.
+        if !apply { return Ok(()); }
         for event in events {
             self.update_order(event)?;
             self.clear_order_dispatch(&event.client_order_id());
