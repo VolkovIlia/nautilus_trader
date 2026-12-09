@@ -193,6 +193,26 @@ pub struct FuturesIntradayRiskRecord {
     pub canceled_orders: Vec<String>,
 }
 
+/// Financial default state of the simulated account, not a legal bankruptcy finding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FuturesDefaultStatus {
+    #[default]
+    SolventCash,
+    NegativeCashWithExposure,
+    FlatWithDebt,
+}
+
+/// Acknowledged negative-cash transition. The debt is retained, not written off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FuturesDefaultRecord {
+    pub at: UnixNanos,
+    pub financial_revision: u64,
+    pub status: FuturesDefaultStatus,
+    pub cash: ExactMoney,
+    pub open_positions: usize,
+    pub canceled_orders: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 struct ReplayState {
     projection: FinancialProjection,
@@ -210,6 +230,8 @@ struct ReplayState {
     next_risk_mark: usize,
     risk_blocked: bool,
     intraday_risk_records: Vec<FuturesIntradayRiskRecord>,
+    default_status: FuturesDefaultStatus,
+    defaults: Vec<FuturesDefaultRecord>,
 }
 
 #[derive(Debug)]
@@ -239,6 +261,7 @@ pub struct DatedFuturesClearingModule {
     cancel_on_margin_call: bool,
     liquidation: Option<Rc<dyn FuturesLiquidationEvidence>>,
     equity_liquidation: bool,
+    allow_negative_cash: bool,
     runtime_contract: RefCell<Option<FuturesContract>>,
     runtime_cache: RefCell<Option<Rc<RefCell<Cache>>>>,
     runtime_open: Cell<bool>,
@@ -293,8 +316,8 @@ impl DatedFuturesClearingModule {
         let reservations = FuturesOrderReservations::new(scope.clone(), opening.currency)?;
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
-            reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new(), liquidations: Vec::new(), next_risk_mark: 0, risk_blocked: false, intraday_risk_records: Vec::new() };
-        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, risk_deadlines: Vec::new(), cancel_on_margin_call: false, liquidation: None, equity_liquidation: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
+            reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new(), liquidations: Vec::new(), next_risk_mark: 0, risk_blocked: false, intraday_risk_records: Vec::new(), default_status: FuturesDefaultStatus::SolventCash, defaults: Vec::new() };
+        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, risk_deadlines: Vec::new(), cancel_on_margin_call: false, liquidation: None, equity_liquidation: false, allow_negative_cash: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
     }
@@ -486,12 +509,14 @@ impl DatedFuturesClearingModule {
         let currency = self.opening.currency;
         let before = state.committed.projection.balance(currency).context("missing projected futures wallet")?;
         let after = next.projection.balance(currency).context("missing staged futures wallet")?;
-        ensure!(after >= 0, "negative futures cash requires a default handling policy");
+        ensure!(after >= 0 || self.allow_negative_cash, "negative futures cash requires a default handling policy");
+        self.assess_default(&mut next, at)?;
         let (initial, maintenance) = self.requirements(&next, at)?;
         let update = IsolatedFuturesWalletUpdate {
             account: self.account,
             before_total: native_money(ExactMoney { currency, amount_nanos: before })?,
             before_margin: state.committed.native_margin,
+            allow_negative_cash: self.allow_negative_cash,
             total: native_money(ExactMoney { currency, amount_nanos: after })?,
             initial, maintenance,
         };
@@ -509,7 +534,8 @@ impl DatedFuturesClearingModule {
         let mut state = self.state.try_borrow_mut().context("futures state is borrowed")?;
         ensure!(!state.failed && state.pending.is_none(), "futures acknowledgement unresolved");
         self.check_runtime_clock(&state.committed, at)?;
-        ensure!(!state.committed.risk_blocked, "intraday futures equity deficit blocks admission");
+        ensure!(!state.committed.risk_blocked && state.committed.default_status == FuturesDefaultStatus::SolventCash,
+            "futures equity deficit or default blocks admission");
         let contract = self.runtime_contract.borrow();
         let contract = contract.as_ref().context("runtime futures lane not registered")?;
         if let Some(cache) = self.runtime_cache.borrow().as_ref() {
@@ -592,7 +618,7 @@ impl DatedFuturesClearingModule {
             state.last_market_match = Some(at);
             return Ok(());
         }
-        if state.risk_blocked {
+        if state.risk_blocked || state.default_status != FuturesDefaultStatus::SolventCash {
             state.last_market_match = Some(at);
             return Ok(());
         }
@@ -915,6 +941,56 @@ impl DatedFuturesClearingModule {
         Ok(())
     }
 
+    /// Preserve negative settled cash in the native margin wallet. Cancel
+    /// active orders and deny new exposure; remaining positions may be closed
+    /// by the explicitly configured forced execution policy or future clearing.
+    /// No deposit, debt forgiveness or fabricated close is performed.
+    pub fn with_negative_cash_accounting(mut self) -> Self {
+        self.allow_negative_cash = true;
+        self
+    }
+
+    #[must_use]
+    pub fn default_status(&self) -> FuturesDefaultStatus {
+        self.state.borrow().committed.default_status
+    }
+
+    pub fn default_records(&self) -> Vec<FuturesDefaultRecord> {
+        self.state.borrow().committed.defaults.clone()
+    }
+
+    fn assess_default(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
+        if !self.allow_negative_cash { return Ok(()); }
+        let currency = self.opening.currency;
+        let cash = state.projection.balance(currency).context("missing default cash")?;
+        let open_positions = state.projection.positions().filter(|(_, position)| !position.quantity().is_zero()).count();
+        let status = if cash >= 0 {
+            FuturesDefaultStatus::SolventCash
+        } else if open_positions == 0 {
+            FuturesDefaultStatus::FlatWithDebt
+        } else {
+            FuturesDefaultStatus::NegativeCashWithExposure
+        };
+        let mut canceled_orders = Vec::new();
+        if cash < 0 {
+            let orders: Vec<_> = state.reservations.orders().cloned().collect();
+            for order in orders {
+                state.reservations.cancel(&order.id, at)?;
+                self.observe(state, &order, at, Transition::Canceled)?;
+                canceled_orders.push(order.id);
+            }
+        }
+        if status != state.default_status || !canceled_orders.is_empty() {
+            ensure!(state.defaults.len() < 10_000, "futures default history budget exceeded");
+            state.defaults.push(FuturesDefaultRecord {
+                at, financial_revision: state.projection.revision(), status,
+                cash: ExactMoney { currency, amount_nanos: cash }, open_positions, canceled_orders,
+            });
+            state.default_status = status;
+        }
+        Ok(())
+    }
+
     /// Last acknowledged projection, including settled clearing basis.
     #[must_use]
     pub fn projection(&self) -> FinancialProjection { self.state.borrow().committed.projection.clone() }
@@ -959,7 +1035,8 @@ impl DatedFuturesClearingModule {
             while let Some(action) = self.order_actions.get(next.next_order_action).filter(|action| action.at() == at) {
                 match action {
                     ScheduledFuturesOrderAction::Reserve(order) => {
-                        ensure!(!next.risk_blocked, "intraday futures equity deficit blocks scheduled admission");
+                        ensure!(!next.risk_blocked && next.default_status == FuturesDefaultStatus::SolventCash,
+                            "futures equity deficit or default blocks scheduled admission");
                         next.reservations.reserve(&next.projection, &self.book, order.clone(), at)?;
                     }
                     ScheduledFuturesOrderAction::Cancel { id, .. } => next.reservations.cancel(id, at)?,
@@ -968,6 +1045,8 @@ impl DatedFuturesClearingModule {
             }
         }
         while let Some(fill) = self.fills.get(next.next_fill).filter(|fill| fill.at == at) {
+            ensure!(next.default_status == FuturesDefaultStatus::SolventCash,
+                "defaulted futures wallet cannot accept scheduled fills; use explicit liquidation");
             let sequence = next.projection.last_sequence().unwrap_or(0).checked_add(1)
                 .context("futures replay sequence overflow")?;
             let event = FinancialEvent {
@@ -993,6 +1072,7 @@ impl DatedFuturesClearingModule {
             next.last_clearing = Some(next.clearing.advance(&mut next.projection, &self.book, at)?);
             self.assess_clearing_margin(&mut next, at)?;
         }
+        self.assess_default(&mut next, at)?;
         let risk_due = self.risk_deadlines.get(next.next_risk_mark).copied() == Some(at);
         if risk_due {
             self.assess_intraday_risk(&mut next, at)?;
@@ -1000,6 +1080,7 @@ impl DatedFuturesClearingModule {
         }
         let revision = next.projection.revision();
         self.match_market(&mut next, at)?;
+        self.assess_default(&mut next, at)?;
         if risk_due && revision != next.projection.revision() {
             self.assess_intraday_risk(&mut next, at)?;
         }
@@ -1092,7 +1173,7 @@ impl SimulationModule for DatedFuturesClearingModule {
         let balance = margin.balance(Some(currency)).context("missing native RUB balance")?;
         let required = prior_margin.map_or(Money::zero(currency), |(initial, maintenance)| initial.max(maintenance));
         ensure!(margin.account_margin(&currency).map(|m| (m.initial, m.maintenance)) == prior_margin
-            && balance.total == expected && balance.locked == required.min(expected)
+            && balance.total == expected && balance.locked == required.min(expected).max(Money::zero(currency))
             && balance.free.checked_add(balance.locked) == Some(expected),
             "native futures wallet drift");
         let due = self.next_boundary(&state.committed);
