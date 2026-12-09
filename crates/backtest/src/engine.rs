@@ -5415,6 +5415,67 @@ mod tests {
     }
 
     #[rstest]
+    fn moex_cash_schedule_historical_futures_json_configuration() {
+        use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig, ScheduledFuturesFill};
+        use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
+            FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula};
+        use rust_decimal::Decimal;
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("FUT.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let terms = DatedTerms {
+            id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
+                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+            },
+        };
+        let fill = |id: &str, at: u64, delta: i64, price: i64| ScheduledFuturesFill {
+            id: id.into(), source_sha256: "b".repeat(64), at: at.into(), available_at: at.into(),
+            position_id: "long".into(), instrument, terms_id: "future".into(), formula,
+            delta: Decimal::from(delta), price: Decimal::from(price), commission: money(2),
+        };
+        let config = HistoricalFuturesReplayConfig {
+            schema: "nautilus-historical-futures-replay/v1".into(), venue,
+            dataset: "json-fixture".into(), opening_cash_nanos: money(1000).amount_nanos.to_string(),
+            terms: vec![terms], fills: vec![fill("open", 2, 1, 100), fill("close", 5, -1, 120)],
+            sessions: vec![FuturesClearingSession { id: "day".into(), at: 3_u64.into(),
+                marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
+                    source_sha256: "a".repeat(64), available_at: 3_u64.into(), price: Decimal::from(110), formula }] }],
+            order_actions: vec![], fill_orders: Default::default(), liquidation_fills: Default::default(),
+            cancel_on_margin_call: true, equity_sampling: None,
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let mut bad = config.clone();
+        bad.schema = "unsupported".into();
+        assert!(engine.add_historical_futures_replay_json(&serde_json::to_string(&bad).unwrap()).is_err());
+        let mut bad = config;
+        bad.opening_cash_nanos = "-1".into();
+        assert!(engine.add_historical_futures_replay(bad).is_err());
+        assert!(engine.list_venues().is_empty());
+        engine.add_historical_futures_replay_json(&json).unwrap();
+        assert_eq!(engine.list_venues(), vec![venue]);
+        assert!(engine.add_historical_futures_replay_json(&json).is_err());
+        for _ in 0..2 {
+            engine.run(Some(1_u64.into()), Some(6_u64.into()), None, false).unwrap();
+            let wire: serde_json::Value = serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
+            let report = &wire["accounts"][0];
+            assert_eq!(report["account"], "MOEX-001");
+            assert_eq!(report["revision"], "3");
+            assert_eq!(report["collateral"]["cash_nanos"], "1196000000000");
+            assert_eq!(report["valuation"]["equity_nanos"], "1196000000000");
+            assert_eq!(report["residual"].as_array().unwrap().len(), 0);
+            engine.reset().unwrap();
+        }
+    }
+
+    #[rstest]
     fn moex_cash_schedule_futures_clearing_replays_wallet_and_resets() {
         use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule, ScheduledFuturesFill};
         use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
