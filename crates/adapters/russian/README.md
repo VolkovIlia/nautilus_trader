@@ -104,3 +104,7 @@ Matched terminal execution costs are now retained in journal v2 before any nativ
 ### Exact retained spot replay
 
 A research-only bridge can replay a journal's immutable matched terminal spot executions into the native financial projection using dated terms, explicit position ownership and stable event identities. The whole order batch is atomic and identical retries return the original receipts. This is not automatic live application, risk authorization, or chronological multi-order recovery; the caller must authenticate the retained source and supply original clocks/revisions. Derivatives and position flips need explicit lifecycle plans.
+
+### Bounded cash sandbox command admission
+
+`submit_cash_command` is an explicit standalone path from a standard Nautilus SubmitOrder to a sandbox order RPC. It refreshes broker instrument metadata, requires full account access, no active or unresolved orders, RUB share/fund terms, and broker own-funds or own-position GetSandboxMaxLots limits. Margin capacity never substitutes for cash capacity. The final broker request disables margin consent. This is not an atomic risk reservation, nor is it registered as a trading ExecutionClient. External account actors remain a race; dedicated isolated sandbox use and authenticated integration tests are required.

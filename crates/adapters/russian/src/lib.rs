@@ -19,6 +19,7 @@ pub mod provider;
 pub mod private_stream;
 pub mod reports;
 mod reconciliation;
+mod risk;
 pub mod tbank;
 
 mod common;

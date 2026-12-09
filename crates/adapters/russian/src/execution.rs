@@ -102,6 +102,32 @@ impl SandboxOrderClient {
         self.client.sandbox_observation(self.journal.account(), verified).await
     }
 
+    /// Bounded cash-equity sandbox submission with explicit native command,
+    /// refreshed instrument metadata and broker own-funds/position limits.
+    /// Only one unresolved order at a time is admitted. This is an opt-in
+    /// standalone command path, not a replacement for engine risk admission.
+    pub async fn submit_cash_command(&mut self,command:&nautilus_common::messages::execution::SubmitOrder,
+        manifest:&crate::provider::InstrumentManifest,book:&nautilus_model::financial::TermsBook,
+        max_age_ns:u64)->anyhow::Result<BrokerOrderObservation>{
+        use crate::provider::InstrumentFamily;
+        use nautilus_model::financial::QuoteConvention;
+        ensure!(matches!(manifest.family,InstrumentFamily::Share|InstrumentFamily::Fund),
+            "cash sandbox admission supports only shares and funds");
+        ensure!(self.journal.pending().is_empty(),"unresolved retained order blocks new admission");
+        ensure!(self.active_requests().await?.is_empty(),"active broker orders block new admission");
+        let access=self.account_access().await?;
+        ensure!(access.full_access,"sandbox account lacks full access");
+        let verified=self.client.verify_instrument(manifest,book).await?;
+        let at=now();
+        let terms=book.resolve(manifest.mapping.instrument,at,at)?;
+        ensure!(matches!(terms.money.quotation,QuoteConvention::CurrencyPerUnit)
+            &&terms.money.currency.code.as_str()=="RUB","only RUB spot cash orders admitted");
+        let order=PreparedOrder::from_command(self.journal.account(),command,&verified,terms,at,max_age_ns)?;
+        crate::risk::check_own_lots(&self.client,&order,terms.money.currency).await?;
+        ensure!(self.active_requests().await?.is_empty(),"active broker inventory changed during admission");
+        self.submit(order,max_age_ns).await
+    }
+
     /// Durably admit a prepared, externally risk-authorized sandbox order, then
     /// make one PostSandboxOrder attempt. A timeout or dropped future leaves the
     /// intent present; use recover, never issue a new submission for that order.
