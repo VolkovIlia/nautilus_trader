@@ -297,6 +297,14 @@ impl PyBacktestEngine {
         Ok(())
     }
 
+    /// Adds an isolated historical futures replay from a versioned JSON
+    /// configuration containing sourced terms, fills and clearing sessions.
+    /// No ordinary strategy orders are routed to this venue.
+    #[pyo3(name = "add_historical_futures_replay_json")]
+    fn py_add_historical_futures_replay_json(&mut self, config_json: &str) -> PyResult<()> {
+        self.0.add_historical_futures_replay_json(config_json).map_err(to_pyvalue_err)
+    }
+
     /// Changes the fill model for a venue.
     #[pyo3(name = "change_fill_model")]
     #[expect(clippy::needless_pass_by_value)]
