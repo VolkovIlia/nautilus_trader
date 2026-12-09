@@ -30,7 +30,7 @@ use nautilus_model::{
     data::{Data, OrderBookDelta, OrderBookDeltas},
     financial::{CashAuthority, DatedTerms, ExactMoney, FinancialAction, FinancialEvent,
         FinancialProjection, FinancialScope, FuturesClearingResult, FuturesClearingSchedule,
-        FuturesClearingSession, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula},
+        FuturesClearingSession, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations, FuturesRiskMark, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula},
     identifiers::{AccountId, InstrumentId, Venue},
     types::Money,
     instruments::FuturesContract,
@@ -110,6 +110,8 @@ pub struct FuturesLiquidationRecord {
     pub commission: ExactMoney,
     pub before: FuturesCollateral,
     pub after: FuturesCollateral,
+    pub marked_equity_before: Option<ExactMoney>,
+    pub marked_equity_after: Option<ExactMoney>,
 }
 
 #[derive(Clone, Debug)]
@@ -236,6 +238,7 @@ pub struct DatedFuturesClearingModule {
     risk_deadlines: Vec<UnixNanos>,
     cancel_on_margin_call: bool,
     liquidation: Option<Rc<dyn FuturesLiquidationEvidence>>,
+    equity_liquidation: bool,
     runtime_contract: RefCell<Option<FuturesContract>>,
     runtime_cache: RefCell<Option<Rc<RefCell<Cache>>>>,
     runtime_open: Cell<bool>,
@@ -291,7 +294,7 @@ impl DatedFuturesClearingModule {
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
             reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new(), liquidations: Vec::new(), next_risk_mark: 0, risk_blocked: false, intraday_risk_records: Vec::new() };
-        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, risk_deadlines: Vec::new(), cancel_on_margin_call: false, liquidation: None, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
+        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, risk_deadlines: Vec::new(), cancel_on_margin_call: false, liquidation: None, equity_liquidation: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
     }
@@ -762,6 +765,38 @@ impl DatedFuturesClearingModule {
         Ok(self)
     }
 
+    /// Enable marked-equity forced reductions as well as cash liquidation.
+    /// Requires risk marks and a configured L3 fee/identity policy. Equity
+    /// forced fills require a contemporaneous mark and visible L3 liquidity
+    /// at the same timestamp; an old risk mark never authorizes a forced fill.
+    pub fn with_equity_liquidation(mut self) -> anyhow::Result<Self> {
+        ensure!(self.liquidation.is_some() && !self.risk_deadlines.is_empty(),
+            "equity liquidation requires cash liquidation policy and intraday marks");
+        self.equity_liquidation = true;
+        Ok(self)
+    }
+
+    fn current_liquidation_marks(&self, state: &ReplayState, at: UnixNanos)
+        -> anyhow::Result<Option<Vec<FuturesRiskMark>>> {
+        if !self.equity_liquidation { return Ok(None); }
+        let sampling = self.equity_sampling.as_ref().context("missing equity liquidation mark source")?;
+        let instruments: BTreeSet<_> = state.projection.positions()
+            .filter(|(_, position)| !position.quantity().is_zero())
+            .map(|(_, position)| position.instrument()).collect();
+        if instruments.is_empty() { return Ok(None); }
+        let mut marks = Vec::new();
+        for instrument in instruments {
+            let Some(series) = sampling.marks.get(&instrument) else { return Ok(None); };
+            let visible = series.partition_point(|mark| mark.available_at <= at);
+            let Some(mark) = visible.checked_sub(1).and_then(|i| series.get(i)) else { return Ok(None); };
+            if mark.observed_at != at || mark.available_at != at { return Ok(None); }
+            marks.push(FuturesRiskMark { instrument, terms_id: mark.terms_id.clone(),
+                source_sha256: mark.source_sha256.clone(), observed_at: at, available_at: at,
+                price: mark.price, formula: mark.formula });
+        }
+        Ok(Some(marks))
+    }
+
     /// Acknowledged liquidation executions in deterministic matching order.
     pub fn liquidations(&self) -> Vec<FuturesLiquidationRecord> {
         self.state.borrow().committed.liquidations.clone()
@@ -773,7 +808,14 @@ impl DatedFuturesClearingModule {
         let initial = state.reservations.collateral(&state.projection, &self.book, at)?;
         let breached = |collateral: FuturesCollateral| matches!(collateral.cash_status(),
             FuturesCashMarginStatus::MaintenanceDeficit | FuturesCashMarginStatus::NegativeCash);
-        if !breached(initial) { return Ok(false); }
+        let marks = self.current_liquidation_marks(state, at)?;
+        let marked = |state: &ReplayState| -> anyhow::Result<Option<ExactMoney>> {
+            marks.as_ref().map(|marks| state.reservations.marked_equity(&state.projection,
+                &self.book, marks, at)).transpose()
+        };
+        let initial_equity = marked(state)?;
+        if !breached(initial) && !initial_equity.is_some_and(|equity|
+            equity.amount_nanos < initial.position_maintenance.amount_nanos) { return Ok(false); }
         // Never allow ordinary orders to consume scarce depth ahead of a
         // cash liquidation. The same staged state owns every cancellation.
         let orders: Vec<_> = state.reservations.orders().cloned().collect();
@@ -789,7 +831,10 @@ impl DatedFuturesClearingModule {
         for id in positions {
             loop {
                 let before = state.reservations.collateral(&state.projection, &self.book, at)?;
-                if !breached(before) { return Ok(true); }
+                let marked_equity_before = marked(state)?;
+                let equity_breach = marked_equity_before.is_some_and(|equity|
+                    equity.amount_nanos < before.position_maintenance.amount_nanos);
+                if !breached(before) && !equity_breach { return Ok(true); }
                 let position = state.projection.position(&id).context("missing liquidation position")?;
                 if position.quantity().is_zero() { break; }
                 ensure!(position.instrument() == config.instrument, "foreign liquidation position");
@@ -822,12 +867,21 @@ impl DatedFuturesClearingModule {
                         price: preview.price.as_decimal(), accrued_per_bond: None, commission: evidence.commission,
                     },
                 };
-                ensure!(depth.liquidate_futures(&mut state.reservations, &mut state.projection,
-                    &self.book, event, at, config.max_age_ns)?.is_some(), "liquidation depth changed");
+                let result = if equity_breach {
+                    depth.liquidate_futures_equity(&mut state.reservations, &mut state.projection,
+                        &self.book, event, at, config.max_age_ns,
+                        marks.as_deref().context("missing current liquidation marks")?)?
+                } else {
+                    depth.liquidate_futures(&mut state.reservations, &mut state.projection,
+                        &self.book, event, at, config.max_age_ns)?
+                };
+                ensure!(result.is_some(), "liquidation depth changed");
                 let after = state.reservations.collateral(&state.projection, &self.book, at)?;
+                let marked_equity_after = marked(state)?;
                 state.liquidations.push(FuturesLiquidationRecord {
                     at, financial_revision: state.projection.revision(), position_id: id.clone(),
                     trade_id: evidence.trade_id, preview, commission: evidence.commission, before, after,
+                    marked_equity_before, marked_equity_after,
                 });
             }
         }
