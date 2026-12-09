@@ -4,6 +4,7 @@
 //! includes a separate sandbox-only order RPC boundary, not a live ExecutionClient.
 #![deny(unsafe_code)]
 
+pub mod accounts;
 pub mod data;
 pub mod execution;
 pub mod grpc;

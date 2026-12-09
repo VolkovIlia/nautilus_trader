@@ -47,6 +47,17 @@ impl SandboxOrderClient {
     #[must_use]
     pub const fn journal(&self) -> &OrderJournal { &self.journal }
 
+    /// Read access for the configured sandbox account, without changing account state.
+    pub async fn account_access(&self) -> anyhow::Result<crate::accounts::AccountAccess> {
+        self.client.sandbox_access(self.journal.account()).await
+    }
+
+    /// Collect two explicit broker inventory sources for reconciliation.
+    pub async fn account_observation(&self, verified: &[crate::provider::VerifiedInstrument])
+        -> anyhow::Result<crate::accounts::AccountObservation> {
+        self.client.sandbox_observation(self.journal.account(), verified).await
+    }
+
     /// Durably admit a prepared, externally risk-authorized sandbox order, then
     /// make one PostSandboxOrder attempt. A timeout or dropped future leaves the
     /// intent present; use recover, never issue a new submission for that order.

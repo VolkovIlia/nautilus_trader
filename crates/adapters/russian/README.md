@@ -62,3 +62,7 @@ The native orders module validates explicit account, idempotency UUID, current i
 ## Durable sandbox execution boundary
 
 `SandboxOrderClient` exposes explicit sandbox-only submit, cancel, and GetOrderState recovery. It persists a single-owner account-bound intent before mutating RPCs, never retries a submission automatically, and refuses a malformed journal tail. Cancel acknowledgement is not a cancellation event. Actual broker observations retain cumulative lots and stage identities; no fills are synthesized. Storage is a trusted local file, not a distributed ledger. No production mutation, automatic account/risk admission, standard ExecutionClient integration, commission allocation, or authenticated sandbox run is claimed.
+
+## Account observations
+
+Sandbox access, Positions and Portfolio are now collected as scoped, timestamped read-only evidence. Explicit UID/family checks, portfolio/Positions agreement, bounded observation windows, two-read convergence and exact native position comparison are available. Reported currency quantities, money, blocked money and portfolio valuation remain distinct. No cash-total/free/locked equation, unknown acquisition history, option holdings, private-stream readiness or automatic account adoption is inferred.
