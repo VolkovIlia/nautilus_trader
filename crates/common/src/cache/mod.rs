@@ -4819,17 +4819,20 @@ impl Cache {
     fn validate_dated_order_observations(&self, account: AccountId,
         events: &[OrderEventAny], class: InstrumentClass, instrument_id: Option<InstrumentId>) -> anyhow::Result<()> {
         anyhow::ensure!(self.is_isolated_dated_account(&account, class, instrument_id), "dated order cache is not isolated");
-        let mut clients = AHashSet::new();
-        let mut venues = AHashSet::new();
+        let mut snapshots: AHashMap<ClientOrderId, OrderAny> = AHashMap::new();
+        let mut venues = AHashMap::new();
         for event in events {
             let id = event.client_order_id();
-            anyhow::ensure!(clients.insert(id) && event.account_id() == Some(account)
+            anyhow::ensure!(event.account_id() == Some(account)
                 && self.instrument(&event.instrument_id()).is_some_and(|instrument|
                     instrument.instrument_class() == class && instrument_id.is_none_or(|id| id == instrument.id())),
                 "dated observation identity mismatch");
             anyhow::ensure!(matches!(event, OrderEventAny::Accepted(_) | OrderEventAny::Canceled(_)
                 | OrderEventAny::Expired(_) | OrderEventAny::Filled(_)), "unsupported dated observation");
-            let mut snapshot = self.order_owned(&id).ok_or_else(|| anyhow::anyhow!("missing dated order mirror"))?;
+            let mut snapshot = match snapshots.remove(&id) {
+                Some(order) => order,
+                None => self.order_owned(&id).ok_or_else(|| anyhow::anyhow!("missing dated order mirror"))?,
+            };
             anyhow::ensure!(snapshot.instrument_id() == event.instrument_id()
                 && snapshot.account_id().is_none_or(|id| id == account),
                 "dated order mirror account/instrument mismatch");
@@ -4839,15 +4842,16 @@ impl Cache {
             }
             snapshot.apply(event.clone())?;
             if let Some(venue_order) = snapshot.venue_order_id() {
-                anyhow::ensure!(venues.insert(venue_order), "duplicate dated venue order");
+                anyhow::ensure!(venues.insert(venue_order, id).is_none_or(|prior| prior == id), "duplicate dated venue order");
                 self.validate_venue_order_id_ownership(&id, &venue_order)?;
             }
+            snapshots.insert(id, snapshot);
         }
         Ok(())
     }
 
     fn commit_dated_order_observations(&mut self, events: &[OrderEventAny]) -> anyhow::Result<()> {
-        // Every order is distinct and preflighted; there is no persistence.
+        // Every transition has been preflighted in order; there is no persistence.
         for event in events {
             self.update_order(event)?;
             self.clear_order_dispatch(&event.client_order_id());
