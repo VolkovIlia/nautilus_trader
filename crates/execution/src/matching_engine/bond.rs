@@ -227,8 +227,26 @@ pub fn execute_reserved_futures_limit(
     now: UnixNanos,
     max_age_ns: u64,
 ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
-    use nautilus_model::financial::Side;
     let order = reservations.order(order_id).context("unknown futures reservation")?;
+    let Some(preview) = preview_reserved_futures_limit(depth, order, now, max_age_ns)?
+        else { return Ok(None); };
+    let FinancialAction::Fill { price: event_price, .. } = &event.action
+        else { anyhow::bail!("expected futures fill evidence"); };
+    ensure!(*event_price == preview.price.as_decimal(), "futures fill evidence differs from executable price");
+    let staged = stage_fifo_consumption(depth, preview.side, preview.price, preview.quantity)?;
+    let receipt = reservations.execute(projection, terms, order_id, event, now)?;
+    *depth = staged;
+    Ok(Some((preview, receipt)))
+}
+
+/// Read-only native futures preflight, without soliciting fee evidence or consuming liquidity.
+/// # Errors
+/// Rejects invalid depth, order precision, clock or arithmetic.
+pub fn preview_reserved_futures_limit(
+    depth: &OrderBook, order: &nautilus_model::financial::FuturesOrderIntent,
+    now: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<Option<FuturesFillPreview>> {
+    use nautilus_model::financial::Side;
     ensure!(depth.instrument_id == order.instrument && depth.book_type == BookType::L3_MBO
         && depth.update_count > 0 && !depth.ts_last.is_zero() && now < order.expires_at,
         "invalid futures executable depth or order clock");
@@ -252,15 +270,8 @@ pub fn execute_reserved_futures_limit(
     let total = fills.iter().try_fold(Decimal::ZERO, |sum, (_, size)|
         sum.checked_add(size.as_decimal()).context("futures fill quantity overflow"))?;
     if total != order.quantity { return Ok(None); }
-    let FinancialAction::Fill { price: event_price, .. } = &event.action
-        else { anyhow::bail!("expected futures fill evidence"); };
-    ensure!(*event_price == price.as_decimal(), "futures fill evidence differs from executable price");
-    let staged = stage_fifo_consumption(depth, side, price, quantity)?;
-    let preview = FuturesFillPreview { instrument: order.instrument, price, quantity,
-        side, source_sequence: depth.sequence };
-    let receipt = reservations.execute(projection, terms, order_id, event, now)?;
-    *depth = staged;
-    Ok(Some((preview, receipt)))
+    Ok(Some(FuturesFillPreview { instrument: order.instrument, price, quantity,
+        side, source_sequence: depth.sequence }))
 }
 
 /// Owns the executable L3 replay depth and retains source order sizes separately.
