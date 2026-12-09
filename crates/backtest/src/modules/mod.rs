@@ -154,6 +154,9 @@ impl Debug for SimulationModuleHandle {
 }
 
 impl SimulationModule for SimulationModuleHandle {
+    fn futures_run_report(&self, at: UnixNanos) -> anyhow::Result<Option<dated_futures_clearing::FuturesRunReport>> {
+        self.0.futures_run_report(at)
+    }
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> { self.0.scheduled_deadlines() }
     fn next_dynamic_deadline(&self) -> Option<UnixNanos> { self.0.next_dynamic_deadline() }
 
@@ -301,6 +304,14 @@ pub enum AccountAdjustmentOutcome {
 /// Modules use interior mutability (`Cell`/`RefCell`) for state since they
 /// are stored inside `SimulatedExchange` and invoked through shared references.
 pub trait SimulationModule {
+    /// Optional exact financial report for dated futures modules.
+    ///
+    /// # Errors
+    /// Rejects inconsistent report clocks or financial state.
+    fn futures_run_report(&self, _at: UnixNanos) -> anyhow::Result<Option<dated_futures_clearing::FuturesRunReport>> {
+        Ok(None)
+    }
+
     /// Explicit simulation-clock deadlines, including those with no market data.
     /// Existing data-driven modules need not declare deadlines.
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> { Vec::new() }
