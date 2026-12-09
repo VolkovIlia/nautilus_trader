@@ -39,7 +39,7 @@ use nautilus_execution::matching_engine::OrderMatchingEngine;
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_model::{
     data::Data,
-    identifiers::{InstrumentId, Venue},
+    identifiers::{AccountId, InstrumentId, Venue},
     instruments::InstrumentAny,
     types::{Currency, Money},
 };
@@ -200,6 +200,19 @@ impl From<SimulationModuleAny> for SimulationModuleHandle {
     }
 }
 
+/// Absolute wallet transition for a dedicated dated futures replay account.
+/// Initial and maintenance are alternative gross requirements, not additive.
+/// The native account is reconciled against the prior state before replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IsolatedFuturesWalletUpdate {
+    pub account: AccountId,
+    pub before_total: Money,
+    pub before_margin: Option<(Money, Money)>,
+    pub total: Money,
+    pub initial: Money,
+    pub maintenance: Money,
+}
+
 /// Result of processing a simulation module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SimulationModuleResult {
@@ -207,6 +220,8 @@ pub enum SimulationModuleResult {
     NotReady,
     /// The module produced a complete batch, which may be empty.
     Completed(Vec<Money>),
+    /// Replace cash and gross collateral together on an isolated margin account.
+    IsolatedFuturesWallet(IsolatedFuturesWalletUpdate),
 }
 
 /// Failure applying an account adjustment produced by a simulation module.
