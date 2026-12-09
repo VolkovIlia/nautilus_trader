@@ -1750,6 +1750,130 @@ mod model_tests {
     };
 
     #[rstest]
+    fn moex_cash_schedule_python_strategy_round_trip() {
+        use nautilus_model::{
+            data::{OrderBookDelta, order::BookOrder},
+            enums::{BookAction, OrderSide, TimeInForce, AssetClass},
+            financial::{DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession,
+                MarginRates, MoneyTerms, QuoteConvention, VariationFormula},
+            identifiers::{InstrumentId, PositionId, StrategyId, Symbol},
+            instruments::FuturesContract,
+        };
+        use nautilus_trading::python::strategy::PyStrategy;
+        use rust_decimal::Decimal;
+        use crate::modules::dated_futures_clearing::{
+            FuturesStrategyReplayConfig, FuturesStrategyFeePolicy, HistoricalFuturesReplayConfig,
+        };
+
+        Python::initialize();
+        let mut engine =
+            super::PyBacktestEngine(BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("FUT.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let terms = DatedTerms {
+            id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
+                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+            },
+        };
+        let config = FuturesStrategyReplayConfig {
+            schema: "nautilus-futures-strategy-replay/v1".into(),
+            historical: HistoricalFuturesReplayConfig {
+                schema: "nautilus-historical-futures-replay/v1".into(), venue,
+                dataset: "python-round-trip".into(), opening_cash_nanos: money(1000).amount_nanos.to_string(),
+                terms: vec![terms], fills: vec![], order_actions: vec![],
+                fill_orders: Default::default(), liquidation_fills: Default::default(),
+                cancel_on_margin_call: true, equity_sampling: None,
+                sessions: vec![FuturesClearingSession { id: "day".into(), at: 5_u64.into(),
+                    marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
+                        source_sha256: "a".repeat(64), available_at: 5_u64.into(),
+                        price: Decimal::from(110), formula }] }],
+            },
+            strategy_id: StrategyId::from("PY-FUT-001"), client_id: None, max_depth_age_ns: 0,
+            fee_policy: FuturesStrategyFeePolicy { source_sha256: "b".repeat(64),
+                available_at: 1_u64.into(), effective_from: 1_u64.into(), effective_to: 100_u64.into(),
+                commission_per_contract: money(5), formula },
+            partial: true, liquidate: false,
+        };
+        let contract = FuturesContract::builder()
+            .instrument_id(instrument).raw_symbol(Symbol::from("FUT"))
+            .asset_class(AssetClass::Index).underlying(ustr::Ustr::from("INDEX"))
+            .activation_ns(1_u64.into()).expiration_ns(100_u64.into())
+            .currency(currency).price_precision(0).price_increment(Price::from("1"))
+            .multiplier(Quantity::from(1)).lot_size(Quantity::from(1))
+            .ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();
+
+        Python::attach(|py| {
+            let config_json = serde_json::to_string(&config).unwrap();
+            engine.py_add_futures_strategy_replay_json(py, &config_json, contract.into_py_any(py).unwrap()).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("Strategy", py.get_type::<PyStrategy>()).unwrap();
+            globals.set_item("instrument", instrument).unwrap();
+            globals.set_item("position", PositionId::from("PY-POS-001")).unwrap();
+            globals.set_item("buy", OrderSide::Buy).unwrap();
+            globals.set_item("sell", OrderSide::Sell).unwrap();
+            globals.set_item("gtd", TimeInForce::Gtd).unwrap();
+            globals.set_item("quantity", Quantity::from(1)).unwrap();
+            globals.set_item("entry_price", Price::from("100")).unwrap();
+            globals.set_item("exit_price", Price::from("120")).unwrap();
+
+            py.run(c_str!(r#"
+class RoundTrip(Strategy):
+    def on_start(self):
+        self.fills = []
+        self.clock.set_time_alert_ns("entry", 2)
+        self.clock.set_time_alert_ns("exit", 6)
+
+    def on_time_event(self, event):
+        is_entry = event.name == "entry"
+        order = self.order_factory.limit(
+            instrument, buy if is_entry else sell, quantity,
+            entry_price if is_entry else exit_price,
+            time_in_force=gtd, expire_time=9,
+        )
+        self.submit_order(order, position_id=position)
+
+    def on_order_filled(self, event):
+        self.fills.append(str(event.trade_id))
+
+strategy = RoundTrip(type("Cfg", (), {"strategy_id": "PY-FUT-001"})())
+"#), Some(&globals), None).unwrap();
+            let strategy = globals.get_item("strategy").unwrap().unwrap();
+            engine.py_add_strategy(&strategy).unwrap();
+
+            let ask = BookOrder::new(OrderSide::Sell, Price::from("100"), Quantity::from(1), 1);
+            let bid = BookOrder::new(OrderSide::Buy, Price::from("120"), Quantity::from(1), 2);
+            let data = vec![
+                OrderBookDelta::new(instrument, BookAction::Add, ask, 0, 1, 4_u64.into(), 4_u64.into()),
+                OrderBookDelta::new(instrument, BookAction::Delete, ask, 0, 2, 7_u64.into(), 7_u64.into()),
+                OrderBookDelta::new(instrument, BookAction::Add, bid, 0, 3, 8_u64.into(), 8_u64.into()),
+            ].into_iter().map(|delta| delta.into_py_any(py).unwrap()).collect();
+            engine.py_add_data(py, data, None, true, true).unwrap();
+
+            engine.py_run(Some(1), Some(10), None, false).unwrap();
+            let fills: Vec<String> = strategy.getattr("fills").unwrap().extract().unwrap();
+            assert_eq!(fills.len(), 2);
+            assert!(fills.iter().all(|id| id.starts_with("sim-") && id.len() <= 36));
+            assert_ne!(fills[0], fills[1]);
+            let wire: serde_json::Value = serde_json::from_str(&engine.py_futures_run_reports_json().unwrap()).unwrap();
+            let report = &wire["accounts"][0];
+            assert_eq!(report["revision"], "3");
+            assert_eq!(report["collateral"]["cash_nanos"], "1190000000000");
+            assert_eq!(report["valuation"]["equity_nanos"], "1190000000000");
+            assert_eq!(report["residual"].as_array().unwrap().len(), 0);
+            assert_eq!(report["cash_default"], false);
+            engine.py_dispose();
+        });
+    }
+
+    #[rstest]
     #[case::tick("TICK")]
     #[case::volume("VOLUME")]
     #[case::value("VALUE")]
