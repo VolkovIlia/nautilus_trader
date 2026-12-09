@@ -383,6 +383,10 @@ impl BacktestEngine {
         anyhow::ensure!(!self.kernel.risk_engine.borrow().has_bond_submit_route(id)
             && !self.kernel.exec_engine.borrow().has_bond_cancel_route(id), "duplicate bond strategy route");
         module.attach_native_order_cache(&lane, &bond, self.kernel.cache.clone())?;
+        if exchange.borrow().book_type() == BookType::L3_MBO {
+            exchange.borrow_mut().register_bond_replay_route(id, module.clone());
+        }
+        self.add_market_data_client_if_not_exists(id.venue);
         let submit_module = module.clone();
         let submit_lane = lane.clone();
         let submit_evidence = evidence.clone();
@@ -4398,7 +4402,7 @@ mod tests {
             venue, account, "strategy-route".into(), opening, vec![terms], engine.kernel.clock.clone(),
         ).unwrap());
         engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
-            .oms_type(OmsType::Netting).account_type(AccountType::Cash).book_type(BookType::L1_MBP)
+            .oms_type(OmsType::Netting).account_type(AccountType::Cash).book_type(BookType::L3_MBO)
             .starting_balances(vec![Money::from("4000 RUB")])
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
             .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
@@ -4410,6 +4414,16 @@ mod tests {
         engine.register_bond_strategy_route(module.clone(), lane.clone(), bond, Rc::new(Evidence {
             quote: quote.clone(), fee,
         })).unwrap();
+        let ask = BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 2);
+        engine.add_data(vec![
+            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add,
+                BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(1), 1),
+                0, 1, start, start)),
+            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add, ask,
+                0, 2, start, start)),
+            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, ask,
+                0, 3, 3_u64.into(), 3_u64.into())),
+        ], None, true, true).unwrap();
         let risk = engine.kernel.risk_engine.clone();
         let exec = engine.kernel.exec_engine.clone();
         let cache = engine.kernel.cache.clone();
@@ -4437,23 +4451,14 @@ mod tests {
                 UUID4::new(), trade, None, None,
             )));
             assert_eq!(cache.borrow().order(&ids[1]).unwrap().status(), OrderStatus::Canceled);
-            let mut depth = nautilus_execution::matching_engine::bond::BondReplayDepth::new(instrument);
-            depth.apply_delta(&OrderBookDelta::new(instrument, BookAction::Add,
-                BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(1), 1),
-                0, 1, trade, trade), trade).unwrap();
-            let ask = BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 2);
-            depth.apply_delta(&OrderBookDelta::new(instrument, BookAction::Add, ask,
-                0, 2, trade, trade), trade).unwrap();
-            handle.match_native_order_from_replay(&lane, &mut depth, NativeBondExecution {
+            assert_eq!(handle.replay_book().unwrap().best_ask_size(), Some(Quantity::from(1)));
+            handle.match_registered_replay(&lane, NativeBondExecution {
                 command_id: UUID4::new(), instrument, client_order_id: ids[0],
                 trade_id: TradeId::new("trade-1"),
                 quote: PublishedBondQuote { clean_percent: Decimal::from(98), ..quote.clone() },
-                commission: fee, source_sha256: "e".repeat(64), max_age_ns: 0,
+                commission: fee, source_sha256: "e".repeat(64), max_age_ns: 1,
             }).unwrap().unwrap();
-            assert!(depth.book().best_ask_size().is_none());
-            depth.apply_delta(&OrderBookDelta::new(instrument, BookAction::Update, ask,
-                0, 3, trade, trade), trade).unwrap();
-            assert!(depth.book().best_ask_size().is_none());
+            assert!(handle.replay_book().unwrap().best_ask_size().is_none());
             assert_eq!(cache.borrow().order(&ids[0]).unwrap().status(), OrderStatus::Filled);
             assert!(cache.borrow().positions(None, None, None, Some(&account), None).is_empty());
             assert_eq!(handle.projection().revision(), 5);
@@ -4462,6 +4467,8 @@ mod tests {
             "test-bond-strategy-route", trade, Some(TimeEventCallback::from(callback)), Some(false),
         ).unwrap();
         engine.run(Some(start), Some(6_u64.into()), None, false).unwrap();
+        assert!(module.replay_book().unwrap().best_ask_size().is_none());
+        assert_eq!(module.replay_book().unwrap().sequence, 3);
         let cache = engine.kernel.cache.borrow();
         assert_eq!(cache.order(&ClientOrderId::from("O-EXPIRE")).unwrap().status(), OrderStatus::Expired);
         assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
