@@ -3425,6 +3425,8 @@ impl Cache {
     /// Returns an error if the instrument or its currency identities conflict with existing state,
     /// or the backing reports a DeFi currency integrity error.
     pub fn add_instrument(&mut self, instrument: InstrumentAny) -> anyhow::Result<()> {
+        anyhow::ensure!(!matches!(&instrument, InstrumentAny::Bond(_)) || self.database.is_none(),
+            "persistent bond instrument storage is not yet supported");
         log::debug!("Adding `Instrument` {}", instrument.id());
 
         #[cfg(feature = "defi")]
@@ -3464,6 +3466,19 @@ impl Cache {
 
         self.instruments.insert(instrument.id(), instrument);
         Ok(())
+    }
+
+    /// Revalidates a bond against retained terms before caching its definition.
+    ///
+    /// # Errors
+    /// Rejects mismatched dated terms or unsupported persistent storage.
+    pub fn add_bond_definition(
+        &mut self,
+        bond: nautilus_model::instruments::Bond,
+        book: &nautilus_model::financial::TermsBook,
+    ) -> anyhow::Result<()> {
+        bond.validate_definition(book)?;
+        self.add_instrument(InstrumentAny::Bond(bond))
     }
 
     /// Adds the `synthetic` instrument to the cache.
