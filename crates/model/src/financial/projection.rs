@@ -100,6 +100,14 @@ pub enum FinancialAction {
     /// Settlement of an already executed long-only bond trade. Cash and
     /// financial ownership change at settlement, not at order acceptance.
     /// The original trade-time quotation and ACI evidence survive replay.
+    /// Reserve a confirmed long-only execution until its explicit settlement date.
+    ReserveBondFill {
+        position_id: String,
+        trade_id: String,
+        quote: super::PublishedBondQuote,
+        delta: Decimal,
+        commission: ExactMoney,
+    },
     SettledBondFill {
         position_id: String,
         trade_id: String,
@@ -209,6 +217,17 @@ struct PositionRecord {
     terms_id: String,
 }
 
+/// Immutable pending execution; cash and title are reserved but not posted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingBondFill {
+    pub position_id: String,
+    pub trade_id: String,
+    pub quote: super::PublishedBondQuote,
+    pub delta: Decimal,
+    pub commission: ExactMoney,
+    pub reserved_cash: ExactMoney,
+}
+
 /// A single-owner, in-memory projection. Stage all changes before committing them.
 /// Unknown opening balances are not silently treated as zero.
 #[derive(Clone, Debug)]
@@ -222,6 +241,7 @@ pub struct FinancialProjection {
     opening_cash: Vec<ExactMoney>,
     positions: HashMap<String, PositionRecord>,
     trades: HashMap<(InstrumentId, String), TradeFee>,
+    pending_bonds: HashMap<(InstrumentId, String), PendingBondFill>,
     claims: HashMap<String, FinancialClaim>,
     premiums: HashMap<String, DeferredPremium>,
     rights: HashSet<(InstrumentId, RightKind, UnixNanos, UnixNanos)>,
@@ -251,6 +271,31 @@ fn stage_cash(balances: &HashMap<Currency, i128>, changes: &[ExactMoney])
             .context("cash overflow")?);
     }
     Ok(staged)
+}
+
+// The same terms checks are used at reservation and settlement.
+fn bond_fill_terms<'a>(
+    book: &'a TermsBook, quote: &super::PublishedBondQuote, available_at: UnixNanos,
+    commission: ExactMoney,
+) -> anyhow::Result<&'a super::DatedTerms> {
+    let trade_terms = book.resolve(quote.instrument, quote.trade_at, quote.trade_at)?;
+    let terms = book.resolve(quote.instrument, quote.settlement_at, available_at)?;
+    ensure!(terms.id == quote.terms_id, "bond settlement terms changed after trade");
+    let QuoteConvention::CleanPercent { nominal: trade_nominal, nominal_currency, .. } =
+        trade_terms.money.quotation else { anyhow::bail!("trade terms are not bond terms"); };
+    let QuoteConvention::CleanPercent { nominal: settlement_nominal, nominal_currency: settlement_currency, .. } =
+        terms.money.quotation else { anyhow::bail!("settlement terms are not bond terms"); };
+    ensure!(trade_nominal > Decimal::ZERO && settlement_nominal > Decimal::ZERO
+        && nominal_currency == terms.money.currency && settlement_currency == terms.money.currency
+        && trade_terms.money.currency == terms.money.currency
+        && trade_terms.money.price_increment == terms.money.price_increment
+        && trade_terms.money.quantity_increment == Decimal::ONE
+        && terms.money.quantity_increment == Decimal::ONE
+        && trade_terms.money.lot_size == terms.money.lot_size
+        && terms.money.lot_size.fract().is_zero()
+        && commission.currency == terms.money.currency,
+        "unsupported bond settlement economics");
+    Ok(terms)
 }
 
 impl FinancialProjection {
@@ -287,7 +332,7 @@ impl FinancialProjection {
                 "duplicate opening cash currency");
         }
         Ok(Self { scope, authority, revision: 0, last_sequence: None, last_effective: None,
-            balances, opening_cash, positions: HashMap::new(), trades: HashMap::new(), claims: HashMap::new(), premiums: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
+            balances, opening_cash, positions: HashMap::new(), trades: HashMap::new(), pending_bonds: HashMap::new(), claims: HashMap::new(), premiums: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
     }
 
     // Serialize admitted events in receipt order, rather than arbitrary map order.
@@ -321,6 +366,22 @@ impl FinancialProjection {
         self.premiums.get(id)
     }
 
+    /// Read an unsettled bond execution, if retained.
+    #[must_use]
+    pub fn pending_bond(&self, instrument: InstrumentId, trade_id: &str) -> Option<&PendingBondFill> {
+        self.pending_bonds.get(&(instrument, trade_id.to_owned()))
+    }
+
+    /// Cash reserved by unsettled bonds, excluding other collateral mechanisms.
+    ///
+    /// # Errors
+    /// Rejects an overflowing aggregate.
+    pub fn reserved_bond_cash(&self, currency: Currency) -> anyhow::Result<i128> {
+        self.pending_bonds.values().filter(|p| p.reserved_cash.currency == currency)
+            .try_fold(0_i128, |total, p| total.checked_add(p.reserved_cash.amount_nanos)
+                .context("bond cash reserve overflow"))
+    }
+
     /// Applies a staged transition. Identical event replay returns its old receipt;
     /// conflicting event identity, stale revision, unknown terms or invalid cash fail
     /// without changing positions, cash, trade identities or receipt history.
@@ -344,6 +405,8 @@ impl FinancialProjection {
             "out-of-order source sequence");
         ensure!(self.last_effective.is_none_or(|last| event.effective_at >= last),
             "out-of-order financial event");
+        ensure!(self.pending_bonds.values().all(|p| event.effective_at <= p.quote.settlement_at),
+            "missed bond settlement deadline");
         let revision = self.revision.checked_add(1).context("projection revision overflow")?;
         let mut replacements = Vec::new();
         let mut trade = None;
@@ -351,6 +414,8 @@ impl FinancialProjection {
         let mut claim = None;
         let mut premium = None;
         let mut right = None;
+        let mut pending_add = None;
+        let mut pending_remove = None;
         let changes = match &event.action {
             FinancialAction::Fill { position_id, instrument, terms_id, treatment, trade_id,
                 delta, price, accrued_per_bond, commission } => {
@@ -370,6 +435,44 @@ impl FinancialProjection {
                     closing: None, remaining: position_id.clone(), whole: delta.abs() }));
                 effects(effect)
             }
+            FinancialAction::ReserveBondFill { position_id, trade_id, quote, delta, commission } => {
+                ensure!(self.authority == CashAuthority::Calculated,
+                    "bond reserves require calculated cash authority");
+                ensure!(valid_identity(position_id) && valid_identity(trade_id) && !delta.is_zero()
+                    && event.effective_at == quote.trade_at && quote.trade_at < quote.settlement_at
+                    && event.available_at < quote.settlement_at,
+                    "invalid pending bond identity or chronology");
+                let key = (quote.instrument, trade_id.clone());
+                ensure!(!self.trades.contains_key(&key) && !self.pending_bonds.contains_key(&key),
+                    "bond trade already retained");
+                ensure!(!self.pending_bonds.values().any(|p| p.position_id == *position_id),
+                    "only one unsettled execution per bond position cycle is supported");
+                let terms = bond_fill_terms(book, quote, quote.trade_at, *commission)?;
+                let consideration = quote.consideration(book, *delta, super::QuantityUnit::Native)?.dirty()?;
+                let empty = FinancialPosition::empty(quote.instrument, PositionTreatment::Bond, terms.money.currency);
+                let prior = self.positions.get(position_id).map_or(&empty, |r| &r.state);
+                ensure!(prior.instrument() == quote.instrument && prior.treatment() == PositionTreatment::Bond
+                    && prior.currency() == terms.money.currency && prior.quantity() >= Decimal::ZERO
+                    && quantity_add(prior.quantity(), *delta)? >= Decimal::ZERO,
+                    "unavailable settled title or mismatched bond position");
+                // Validate the intended position transition without advancing the real ledger.
+                // A prior position must already use the selected terms; corporate actions
+                // crossing an outstanding execution are deliberately unsupported.
+                if let Some(record) = self.positions.get(position_id) {
+                    ensure!(record.terms_id == terms.id, "pending bond terms transition");
+                }
+                prior.prepare_fill(terms.money, trade_id, quote.settlement_at,
+                    *delta, quote.clean_percent, Some(quote.accrued_per_bond), *commission)?;
+                // No anticipated sale proceeds or rebates fund another execution.
+                let reserve = consideration.amount_nanos.max(0)
+                    .checked_add(commission.amount_nanos.max(0)).context("bond reserve overflow")?;
+                pending_add = Some((key, PendingBondFill {
+                    position_id: position_id.clone(), trade_id: trade_id.clone(), quote: quote.clone(),
+                    delta: *delta, commission: *commission,
+                    reserved_cash: ExactMoney { currency: consideration.currency, amount_nanos: reserve },
+                }));
+                Vec::new()
+            }
             FinancialAction::SettledBondFill { position_id, trade_id, quote, delta, commission } => {
                 ensure!(valid_identity(position_id) && valid_identity(trade_id)
                     && !delta.is_zero(), "invalid settled bond fill identity or quantity");
@@ -377,26 +480,13 @@ impl FinancialProjection {
                     "bond financial fill must occur at settlement");
                 let key = (quote.instrument, trade_id.clone());
                 ensure!(!self.trades.contains_key(&key), "bond trade already applied");
-                // Select the same settlement economics both as known at trade
-                // time and as visible at posting. Corrections require an explicit
-                // reconciliation rather than silently repricing an execution.
-                let trade_terms = book.resolve(quote.instrument, quote.trade_at, quote.trade_at)?;
-                let terms = book.resolve(quote.instrument, quote.settlement_at, event.available_at)?;
-                ensure!(terms.id == quote.terms_id, "bond settlement terms changed after trade");
-                let QuoteConvention::CleanPercent { nominal: trade_nominal, nominal_currency, .. } =
-                    trade_terms.money.quotation else { anyhow::bail!("trade terms are not bond terms"); };
-                let QuoteConvention::CleanPercent { nominal: settlement_nominal, nominal_currency: settlement_currency, .. } =
-                    terms.money.quotation else { anyhow::bail!("settlement terms are not bond terms"); };
-                ensure!(trade_nominal > Decimal::ZERO && settlement_nominal > Decimal::ZERO
-                    && nominal_currency == terms.money.currency && settlement_currency == terms.money.currency
-                    && trade_terms.money.currency == terms.money.currency
-                    && trade_terms.money.price_increment == terms.money.price_increment
-                    && trade_terms.money.quantity_increment == Decimal::ONE
-                    && terms.money.quantity_increment == Decimal::ONE
-                    && trade_terms.money.lot_size == terms.money.lot_size
-                    && terms.money.lot_size.fract().is_zero()
-                    && commission.currency == terms.money.currency,
-                    "unsupported bond settlement economics");
+                if let Some(pending) = self.pending_bonds.get(&key) {
+                    ensure!(pending.position_id == *position_id && pending.quote == *quote
+                        && pending.delta == *delta && pending.commission == *commission,
+                        "settlement conflicts with retained bond execution");
+                    pending_remove = Some(key.clone());
+                }
+                let terms = bond_fill_terms(book, quote, event.available_at, *commission)?;
                 let consideration = quote.consideration(book, *delta, super::QuantityUnit::Native)?.dirty()?;
                 let empty = FinancialPosition::empty(quote.instrument, PositionTreatment::Bond, terms.money.currency);
                 if let Some(record) = self.positions.get(position_id) {
@@ -655,6 +745,30 @@ impl FinancialProjection {
         } else {
             HashMap::new()
         };
+        // Pending executions fence every other writer of their position and trade.
+        // Release only the exact reservation being settled by this event.
+        let retained = self.pending_bonds.iter().filter(|(key, _)| pending_remove.as_ref() != Some(*key));
+        let mut reserves: HashMap<Currency, i128> = HashMap::new();
+        for (key, pending) in retained.chain(pending_add.iter().map(|(key, pending)| (key, pending))) {
+            ensure!(!replacements.iter().any(|(id, _)| *id == pending.position_id)
+                && trade.as_ref().is_none_or(|(id, _)| id != key),
+                "financial transition conflicts with unsettled bond execution");
+            let total = reserves.entry(pending.reserved_cash.currency).or_default();
+            *total = total.checked_add(pending.reserved_cash.amount_nanos)
+                .context("aggregate bond reserve overflow")?;
+        }
+        for (currency, reserved) in reserves {
+            let remaining = staged.get(&currency).or_else(|| self.balances.get(&currency))
+                .context("opening cash unavailable for bond reserve")?;
+            ensure!(*remaining >= reserved, "insufficient cash after bond reserves");
+        }
+        if let Some(key) = &pending_remove {
+            let pending = self.pending_bonds.get(key).context("missing pending bond execution")?;
+            let currency = pending.reserved_cash.currency;
+            let remaining = staged.get(&currency).or_else(|| self.balances.get(&currency))
+                .context("opening cash unavailable for bond settlement")?;
+            ensure!(*remaining >= 0, "negative cash after reserved bond settlement");
+        }
         let cash_applied = reported.is_some() || !staged.is_empty();
 
         // Commit only after all fallible domain checks. No external I/O is performed.
@@ -672,6 +786,12 @@ impl FinancialProjection {
         }
         if let Some((id, state)) = premium {
             self.premiums.insert(id, state);
+        }
+        if let Some(key) = pending_remove {
+            self.pending_bonds.remove(&key);
+        }
+        if let Some((key, pending)) = pending_add {
+            self.pending_bonds.insert(key, pending);
         }
         self.balances.extend(staged);
         if let Some(money) = reported {
