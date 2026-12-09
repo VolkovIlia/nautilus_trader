@@ -64,8 +64,8 @@ jobs:
         run: cargo test --locked -p nautilus-russian --no-default-features
       - name: Native bond and futures matching and replay invariants
         run: cargo test --locked -p nautilus-execution --lib everdeep_
-      - name: Exact bond portfolio valuation
-        run: cargo test --locked -p nautilus-portfolio --lib everdeep_bond_portfolio
+      - name: Exact bond and futures portfolio valuation
+        run: cargo test --locked -p nautilus-portfolio --lib everdeep_
       - name: Native backtest dated cash integration
         run: cargo test --locked -p nautilus-backtest --lib moex_cash_schedule
       - name: Python interface type check
