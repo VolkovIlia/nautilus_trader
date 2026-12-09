@@ -17,7 +17,7 @@
 //! margin wallet. The financial projection owns all position basis and VM;
 //! no generic execution event or native Position is generated.
 
-use std::{cell::RefCell, collections::{BTreeSet, HashSet}};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, HashSet}};
 
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
@@ -26,7 +26,7 @@ use nautilus_model::{
     data::Data,
     financial::{CashAuthority, DatedTerms, ExactMoney, FinancialAction, FinancialEvent,
         FinancialProjection, FinancialScope, FuturesClearingResult, FuturesClearingSchedule,
-        FuturesClearingSession, MarginKind, PositionTreatment, QuantityUnit, QuoteConvention, Side, TermsBook, VariationFormula},
+        FuturesClearingSession, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, TermsBook, VariationFormula},
     identifiers::{AccountId, InstrumentId, Venue},
     types::Money,
 };
@@ -52,11 +52,27 @@ pub struct ScheduledFuturesFill {
     pub commission: ExactMoney,
 }
 
+/// Explicit, preloaded order lifecycle for a deterministic historical replay.
+/// These are not live order commands and do not bypass the generic RiskEngine.
+#[derive(Clone, Debug)]
+pub enum ScheduledFuturesOrderAction {
+    Reserve(FuturesOrderIntent),
+    Cancel { id: String, at: UnixNanos },
+}
+
+impl ScheduledFuturesOrderAction {
+    fn at(&self) -> UnixNanos {
+        match self { Self::Reserve(order) => order.at, Self::Cancel { at, .. } => *at }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ReplayState {
     projection: FinancialProjection,
     clearing: FuturesClearingSchedule,
     next_fill: usize,
+    next_order_action: usize,
+    reservations: FuturesOrderReservations,
     last_clearing: Option<FuturesClearingResult>,
     native_margin: Option<(Money, Money)>,
 }
@@ -79,6 +95,8 @@ pub struct DatedFuturesClearingModule {
     opening: ExactMoney,
     book: TermsBook,
     fills: Vec<ScheduledFuturesFill>,
+    order_actions: Vec<ScheduledFuturesOrderAction>,
+    fill_orders: BTreeMap<String, String>,
     deadlines: Vec<UnixNanos>,
     initial: ReplayState,
     state: RefCell<State>,
@@ -126,11 +144,49 @@ impl DatedFuturesClearingModule {
             deadlines.insert(session.at);
         }
         let clearing = FuturesClearingSchedule::new(scope.clone(), opening.currency, sessions)?;
+        let reservations = FuturesOrderReservations::new(scope.clone(), opening.currency)?;
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
-        let initial = ReplayState { projection, clearing, next_fill: 0, last_clearing: None, native_margin: None };
-        Ok(Self { venue, account, opening, book, fills, deadlines: deadlines.into_iter().collect(),
+        let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
+            reservations, last_clearing: None, native_margin: None };
+        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
+    }
+
+    /// Opt in to a preloaded reservation lifecycle. Every confirmed fill must
+    /// be linked to one unique reserved order. Expiry precedes actions, actions
+    /// precede fills, and clearing follows fills at a common timestamp.
+    /// # Errors
+    /// Rejects inconsistent order/fill links, clocks, and venue ownership.
+    pub fn with_order_schedule(mut self, mut actions: Vec<ScheduledFuturesOrderAction>,
+        fill_orders: BTreeMap<String, String>) -> anyhow::Result<Self> {
+        ensure!(self.order_actions.is_empty() && self.fill_orders.is_empty()
+            && !actions.is_empty() && actions.len() <= 10_000
+            && self.state.borrow().committed.projection.revision() == 0
+            && self.state.borrow().committed.next_order_action == 0,
+            "invalid or repeated futures order schedule");
+        ensure!(fill_orders.len() == self.fills.len()
+            && self.fills.iter().all(|fill| fill_orders.contains_key(&fill.id)),
+            "every futures fill must reference a reservation");
+        let mut ids = HashSet::new();
+        let mut deadlines: BTreeSet<_> = self.deadlines.iter().copied().collect();
+        for action in &actions {
+            ensure!(!action.at().is_zero(), "invalid futures order deadline");
+            deadlines.insert(action.at());
+            if let ScheduledFuturesOrderAction::Reserve(order) = action {
+                ensure!(order.instrument.venue == self.venue && order.at < order.expires_at
+                    && ids.insert(order.id.clone()), "invalid or duplicate scheduled futures order");
+                deadlines.insert(order.expires_at);
+            }
+        }
+        let mut linked = HashSet::new();
+        ensure!(fill_orders.values().all(|id| ids.contains(id) && linked.insert(id)),
+            "missing or multiply linked futures reservation");
+        actions.sort_by_key(ScheduledFuturesOrderAction::at);
+        self.order_actions = actions;
+        self.fill_orders = fill_orders;
+        self.deadlines = deadlines.into_iter().collect();
+        Ok(self)
     }
 
     /// Last acknowledged projection, including settled clearing basis.
@@ -148,31 +204,36 @@ impl DatedFuturesClearingModule {
 
     // Recompute gross requirements after every fill and clearing, so closing
     // positions releases locks even between clearing sessions.
-    fn requirements(&self, projection: &FinancialProjection, at: UnixNanos)
+    fn requirements(&self, state: &ReplayState, at: UnixNanos)
         -> anyhow::Result<(Money, Money)> {
-        let zero = ExactMoney { currency: self.opening.currency, amount_nanos: 0 };
-        let mut initial = zero;
-        let mut maintenance = zero;
-        for (_, position) in projection.positions().filter(|(_, position)| !position.quantity().is_zero()) {
-            let terms = self.book.resolve(position.instrument(), at, at)?;
-            ensure!(terms.money.currency == self.opening.currency
-                && matches!(terms.money.quotation, QuoteConvention::Points { .. }),
-                "invalid dated futures margin terms");
-            let side = if position.quantity() > Decimal::ZERO { Side::Buy } else { Side::Sell };
-            let qty = position.quantity().abs();
-            initial = initial.checked_add(terms.money.margin(side, MarginKind::Initial, qty, QuantityUnit::Native)?)?;
-            maintenance = maintenance.checked_add(terms.money.margin(side, MarginKind::Maintenance, qty, QuantityUnit::Native)?)?;
-        }
-        Ok((native_money(initial)?, native_money(maintenance)?))
+        let collateral = state.reservations.collateral(&state.projection, &self.book, at)?;
+        // Native account locks max(initial, maintenance); adding the reserve
+        // to both alternatives preserves exactly the conservative gross lock.
+        Ok((native_money(collateral.position_initial.checked_add(collateral.order_reserve)?)?,
+            native_money(collateral.position_maintenance.checked_add(collateral.order_reserve)?)?))
     }
 
     fn next_boundary(&self, state: &ReplayState) -> Option<UnixNanos> {
         self.fills.get(state.next_fill).map(|fill| fill.at).into_iter()
-            .chain(state.clearing.next_deadline()).min()
+            .chain(state.clearing.next_deadline())
+            .chain(self.order_actions.get(state.next_order_action).map(ScheduledFuturesOrderAction::at))
+            .chain(state.reservations.next_expiry()).min()
     }
 
     fn stage(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<ReplayState> {
         let mut next = state.clone();
+        if !self.order_actions.is_empty() {
+            next.reservations.expire(at)?;
+            while let Some(action) = self.order_actions.get(next.next_order_action).filter(|action| action.at() == at) {
+                match action {
+                    ScheduledFuturesOrderAction::Reserve(order) => {
+                        next.reservations.reserve(&next.projection, &self.book, order.clone(), at)?;
+                    }
+                    ScheduledFuturesOrderAction::Cancel { id, .. } => next.reservations.cancel(id, at)?,
+                }
+                next.next_order_action += 1;
+            }
+        }
         while let Some(fill) = self.fills.get(next.next_fill).filter(|fill| fill.at == at) {
             let sequence = next.projection.last_sequence().unwrap_or(0).checked_add(1)
                 .context("futures replay sequence overflow")?;
@@ -187,7 +248,12 @@ impl DatedFuturesClearingModule {
                     accrued_per_bond: None, commission: fill.commission,
                 },
             };
-            next.projection.apply(&self.book, event)?;
+            if self.order_actions.is_empty() {
+                next.projection.apply(&self.book, event)?;
+            } else {
+                let order_id = self.fill_orders.get(&fill.id).context("missing futures reservation link")?;
+                next.reservations.execute(&mut next.projection, &self.book, order_id, event, at)?;
+            }
             next.next_fill += 1;
         }
         if next.clearing.next_deadline() == Some(at) {
@@ -231,7 +297,7 @@ impl SimulationModule for DatedFuturesClearingModule {
         let after = next.projection.balance(currency).context("missing staged futures wallet")?;
         ensure!(after >= 0, "negative futures cash requires a default handling policy");
         let total = native_money(ExactMoney { currency, amount_nanos: after })?;
-        let (initial, maintenance) = self.requirements(&next.projection, at)?;
+        let (initial, maintenance) = self.requirements(&next, at)?;
         next.native_margin = if initial.is_zero() && maintenance.is_zero() {
             None
         } else { Some((initial, maintenance)) };
