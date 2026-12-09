@@ -359,6 +359,30 @@ impl SimulatedExchange {
         Ok(deadlines)
     }
 
+    pub(crate) fn prepare_module_portfolios(&self, portfolio: &nautilus_portfolio::portfolio::Portfolio,
+        start: UnixNanos, end: UnixNanos, streaming: bool) -> anyhow::Result<()> {
+        for module in &self.modules {
+            module.prepare_portfolio(portfolio, start, end, streaming)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open_module_portfolios(&self, portfolio: &nautilus_portfolio::portfolio::Portfolio,
+        at: UnixNanos) -> anyhow::Result<()> {
+        for module in &self.modules {
+            module.open_portfolio(portfolio, at)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sample_module_portfolios(&self, portfolio: &nautilus_portfolio::portfolio::Portfolio,
+        at: UnixNanos) -> anyhow::Result<()> {
+        for module in &self.modules {
+            module.sample_portfolio(portfolio, at)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn next_dynamic_module_deadline(&self) -> anyhow::Result<Option<UnixNanos>> {
         let next = self.modules.iter().filter_map(|module| module.next_dynamic_deadline()).min();
         anyhow::ensure!(next.is_none() || !self.frozen_account,

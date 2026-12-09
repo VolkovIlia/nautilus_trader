@@ -869,6 +869,12 @@ impl BacktestEngine {
         let clocks = self.collect_all_clocks();
         Self::set_all_clocks_time(&clocks, start_ns);
         if self.run_id.is_none() {
+            {
+                let portfolio = self.kernel.portfolio.borrow().clone_shallow();
+                for exchange in self.venues.values() {
+                    exchange.borrow().prepare_module_portfolios(&portfolio, start_ns, end_ns, streaming)?;
+                }
+            }
             self.initialize_run(start_ns, run_config_id, &clocks)?;
 
             if self.kernel.is_event_store_replay() {
@@ -877,6 +883,12 @@ impl BacktestEngine {
                 return Ok(());
             }
 
+            {
+                let portfolio = self.kernel.portfolio.borrow().clone_shallow();
+                for exchange in self.venues.values() {
+                    exchange.borrow().open_module_portfolios(&portfolio, start_ns)?;
+                }
+            }
             self.start_trader()?;
         }
 
@@ -2247,6 +2259,10 @@ impl BacktestEngine {
         self.run_venue_modules(ts_now, settlement_scope)?;
         self.run_venue_liquidations(ts_now, settlement_scope)?;
         if !self.kernel.is_shutdown_requested() {
+            let portfolio = self.kernel.portfolio.borrow().clone_shallow();
+            for exchange in self.venues.values() {
+                exchange.borrow().sample_module_portfolios(&portfolio, ts_now)?;
+            }
             self.refresh_dynamic_module_timers(ts_now, false)?;
         }
         Ok(())

@@ -34,6 +34,7 @@ use indexmap::IndexMap;
 use nautilus_common::cache::Cache;
 use nautilus_core::UnixNanos;
 use nautilus_execution::matching_engine::OrderMatchingEngine;
+use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_model::{
     data::Data,
     identifiers::{InstrumentId, Venue},
@@ -150,6 +151,19 @@ impl Debug for SimulationModuleHandle {
 impl SimulationModule for SimulationModuleHandle {
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> { self.0.scheduled_deadlines() }
     fn next_dynamic_deadline(&self) -> Option<UnixNanos> { self.0.next_dynamic_deadline() }
+
+    fn prepare_portfolio(&self, portfolio: &Portfolio, start: UnixNanos, end: UnixNanos,
+        streaming: bool) -> anyhow::Result<()> {
+        self.0.prepare_portfolio(portfolio, start, end, streaming)
+    }
+
+    fn open_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        self.0.open_portfolio(portfolio, at)
+    }
+
+    fn sample_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        self.0.sample_portfolio(portfolio, at)
+    }
 
     fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
         self.0.pre_process(data)
@@ -274,6 +288,27 @@ pub trait SimulationModule {
     /// Earliest outstanding runtime deadline, refreshed after each completed timestamp.
     /// A module must consume every due action at that timestamp before returning.
     fn next_dynamic_deadline(&self) -> Option<UnixNanos> { None }
+
+    /// Configure optional portfolio sampling before account initialization and
+    /// static timer registration. Existing modules need not implement it.
+    ///
+    /// # Errors
+    /// Rejects incompatible run configuration or account registration.
+    fn prepare_portfolio(&self, _portfolio: &Portfolio, _start: UnixNanos,
+        _end: UnixNanos, _streaming: bool) -> anyhow::Result<()> { Ok(()) }
+
+    /// Sample opening state after account initialization, before strategy start.
+    ///
+    /// # Errors
+    /// Rejects invalid opening valuation.
+    fn open_portfolio(&self, _portfolio: &Portfolio, _at: UnixNanos) -> anyhow::Result<()> { Ok(()) }
+
+    /// Sample after venue modules have acknowledged all financial adjustments
+    /// and after normal timestamp finalization. Called on timer-only timestamps too.
+    ///
+    /// # Errors
+    /// Rejects missed sampling deadlines or invalid valuation evidence.
+    fn sample_portfolio(&self, _portfolio: &Portfolio, _at: UnixNanos) -> anyhow::Result<()> { Ok(()) }
 
     /// Pre-processes market data before matching engine processing.
     ///

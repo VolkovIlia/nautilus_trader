@@ -16,9 +16,10 @@
 //! Scheduled replay of externally confirmed bond executions in a dedicated
 //! simulated cash account. No synthetic orders or native positions are emitted.
 
-use std::{cell::RefCell, collections::{BTreeMap, HashSet}, rc::Rc};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, HashSet}, rc::Rc};
 
 use nautilus_common::clock::Clock;
+use nautilus_portfolio::{bond::BondMark, portfolio::Portfolio};
 
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
@@ -502,6 +503,81 @@ pub struct DynamicBondSettlementModule {
     book: TermsBook,
     clock: Rc<RefCell<dyn Clock>>,
     state: RefCell<DynamicState>,
+    equity_sampling: Option<BondEquitySampling>,
+}
+
+const UTC_DAY_NS: u64 = 86_400_000_000_000;
+const MAX_EQUITY_SAMPLES: usize = 10_000;
+
+struct BondEquitySampling {
+    marks: BTreeMap<InstrumentId, Vec<BondMark>>,
+    max_age_ns: u64,
+    schedule: RefCell<BondSampleSchedule>,
+}
+
+#[derive(Default)]
+struct BondSampleSchedule {
+    start: Option<UnixNanos>,
+    deadlines: Vec<UnixNanos>,
+    next: usize,
+    opened: bool,
+}
+
+impl BondEquitySampling {
+    fn new(venue: Venue, currency: Currency, book: &TermsBook,
+        marks: Vec<BondMark>, max_age_ns: u64) -> anyhow::Result<Self> {
+        ensure!(marks.len() <= 1_000_000, "bond mark inventory limit exceeded");
+        let mut index: BTreeMap<InstrumentId, Vec<BondMark>> = BTreeMap::new();
+        for mark in marks {
+            let quote = &mark.quote;
+            ensure!(mark.bond.id().venue == venue && mark.bond.currency() == currency
+                && quote.instrument == mark.bond.id()
+                && quote.trade_at == quote.settlement_at && quote.available_at <= quote.trade_at,
+                "invalid bond sampling mark scope or clock");
+            mark.bond.consideration(book, quote, Decimal::ONE, nautilus_model::financial::QuantityUnit::Native)?;
+            index.entry(quote.instrument).or_default().push(mark);
+        }
+        for series in index.values_mut() {
+            series.sort_unstable_by_key(|mark| mark.quote.trade_at);
+            ensure!(series.windows(2).all(|pair| pair[0].quote.trade_at < pair[1].quote.trade_at),
+                "duplicate bond valuation timestamp");
+        }
+        Ok(Self { marks: index, max_age_ns, schedule: RefCell::new(BondSampleSchedule::default()) })
+    }
+
+    fn prepare(&self, start: UnixNanos, end: UnixNanos) -> anyhow::Result<()> {
+        ensure!(!start.is_zero() && start < end, "bond sampling requires a nonempty explicit run window");
+        let mut deadlines = Vec::new();
+        let first = start.as_u64() - start.as_u64() % UTC_DAY_NS;
+        let mut next = first.checked_add(UTC_DAY_NS);
+        while let Some(at) = next.filter(|at| *at < end.as_u64()) {
+            ensure!(deadlines.len() < MAX_EQUITY_SAMPLES - 1, "bond equity sampling budget exceeded");
+            deadlines.push(UnixNanos::from(at));
+            next = at.checked_add(UTC_DAY_NS);
+        }
+        deadlines.push(end);
+        *self.schedule.borrow_mut() = BondSampleSchedule {
+            start: Some(start), deadlines, next: 0, opened: false,
+        };
+        Ok(())
+    }
+
+    fn marks_at(&self, projection: &FinancialProjection, at: UnixNanos) -> anyhow::Result<Vec<BondMark>> {
+        let instruments: BTreeSet<_> = projection.positions()
+            .filter(|(_, position)| !position.quantity().is_zero())
+            .map(|(_, position)| position.instrument())
+            .chain(projection.pending_bond_fills().map(|fill| fill.quote.instrument))
+            .collect();
+        instruments.into_iter().map(|instrument| {
+            let series = self.marks.get(&instrument).context("missing bond mark series")?;
+            let past = series.partition_point(|mark| mark.quote.trade_at <= at);
+            let mark = past.checked_sub(1).and_then(|i| series.get(i))
+                .context("no visible bond mark at sampling timestamp")?;
+            ensure!(at.as_u64() - mark.quote.trade_at.as_u64() <= self.max_age_ns,
+                "bond sampling mark is stale");
+            Ok(mark.clone())
+        }).collect()
+    }
 }
 
 struct DynamicState {
@@ -531,7 +607,36 @@ impl DynamicBondSettlementModule {
         let scope = FinancialScope { dataset, environment: "backtest".into(), account: account.to_string() };
         let projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![opening])?;
         Ok(Self { venue, account, opening, scope, book: TermsBook::new(terms)?, clock,
-            state: RefCell::new(DynamicState { projection, pending: None, failed: false }) })
+            state: RefCell::new(DynamicState { projection, pending: None, failed: false }),
+            equity_sampling: None })
+    }
+
+    /// Opt in to automatic native portfolio sampling at opening, UTC day
+    /// boundaries and the configured run end. The caller supplies authenticated
+    /// historical marks; only observations visible at each sample may be used.
+    ///
+    /// # Errors
+    /// Rejects invalid or duplicate marks, or configuration after trading starts.
+    pub fn with_equity_sampling(mut self, marks: Vec<BondMark>, max_age_ns: u64)
+        -> anyhow::Result<Self> {
+        ensure!(self.state.borrow().projection.revision() == 0 && self.equity_sampling.is_none(),
+            "configure bond equity sampling before commands");
+        self.equity_sampling = Some(BondEquitySampling::new(
+            self.venue, self.opening.currency, &self.book, marks, max_age_ns,
+        )?);
+        Ok(self)
+    }
+
+    fn check_sampling_command_clock(&self, now: UnixNanos) -> anyhow::Result<()> {
+        if let Some(sampling) = &self.equity_sampling {
+            let schedule = sampling.schedule.borrow();
+            ensure!(schedule.opened, "record opening bond equity before trading");
+            ensure!(schedule.next == 0 || schedule.deadlines[schedule.next - 1] < now,
+                "cannot mutate bond ledger after sampling this timestamp");
+            ensure!(schedule.deadlines.last().is_some_and(|end| now <= *end),
+                "bond command beyond sampling window");
+        }
+        Ok(())
     }
 
     /// The caller authenticates and prepares events using the current clock,
@@ -542,6 +647,7 @@ impl DynamicBondSettlementModule {
     /// Rejects unsupported actions, wrong clocks or any financial admission failure.
     pub fn apply_command(&self, event: FinancialEvent) -> anyhow::Result<()> {
         let now = self.clock.borrow().timestamp_ns();
+        self.check_sampling_command_clock(now)?;
         let mut state = self.state.borrow_mut();
         ensure!(!state.failed && state.pending.is_none(), "bond acknowledgement unresolved");
         ensure!(event.effective_at == now && event.available_at == now,
@@ -578,6 +684,7 @@ impl DynamicBondSettlementModule {
         max_age_ns: u64,
     ) -> anyhow::Result<Option<nautilus_execution::matching_engine::bond::BondFillPreview>> {
         let now = self.clock.borrow().timestamp_ns();
+        self.check_sampling_command_clock(now)?;
         let mut state = self.state.borrow_mut();
         ensure!(!state.failed && state.pending.is_none(), "bond acknowledgement unresolved");
         ensure!(depth.instrument_id.venue == self.venue && event.scope == self.scope,
@@ -639,6 +746,48 @@ impl DynamicBondSettlementModule {
 }
 
 impl SimulationModule for DynamicBondSettlementModule {
+    fn scheduled_deadlines(&self) -> Vec<UnixNanos> {
+        self.equity_sampling.as_ref().map_or_else(Vec::new, |sampling|
+            sampling.schedule.borrow().deadlines.clone())
+    }
+
+    fn prepare_portfolio(&self, portfolio: &Portfolio, start: UnixNanos, end: UnixNanos,
+        streaming: bool) -> anyhow::Result<()> {
+        let Some(sampling) = &self.equity_sampling else { return Ok(()); };
+        ensure!(!streaming && self.state.borrow().projection.revision() == 0,
+            "automatic bond sampling requires a fresh non-streaming run");
+        sampling.prepare(start, end)?;
+        portfolio.register_bond_snapshot_account(self.account)
+    }
+
+    fn open_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        let Some(sampling) = &self.equity_sampling else { return Ok(()); };
+        {
+            let schedule = sampling.schedule.borrow();
+            ensure!(schedule.start == Some(at) && !schedule.opened, "invalid bond opening sample clock");
+        }
+        ensure!(portfolio.clock().borrow().timestamp_ns() == at, "portfolio opening clock mismatch");
+        self.record_portfolio_snapshot(portfolio, &[], sampling.max_age_ns)?;
+        sampling.schedule.borrow_mut().opened = true;
+        Ok(())
+    }
+
+    fn sample_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        let Some(sampling) = &self.equity_sampling else { return Ok(()); };
+        {
+            let schedule = sampling.schedule.borrow();
+            ensure!(schedule.opened, "missing opening bond equity sample");
+            let Some(due) = schedule.deadlines.get(schedule.next).copied() else { return Ok(()); };
+            ensure!(at <= due, "missed automatic bond equity sample");
+            if at < due { return Ok(()); }
+        }
+        ensure!(portfolio.clock().borrow().timestamp_ns() == at, "bond sample clock mismatch");
+        let marks = sampling.marks_at(&self.state.borrow().projection, at)?;
+        self.record_portfolio_snapshot(portfolio, &marks, sampling.max_age_ns)?;
+        sampling.schedule.borrow_mut().next += 1;
+        Ok(())
+    }
+
     fn next_dynamic_deadline(&self) -> Option<UnixNanos> {
         self.state.borrow().projection.next_bond_deadline()
     }
@@ -710,6 +859,9 @@ impl SimulationModule for DynamicBondSettlementModule {
             self.scope.clone(), CashAuthority::Calculated, vec![self.opening],
         )?;
         *self.state.borrow_mut() = DynamicState { projection, pending: None, failed: false };
+        if let Some(sampling) = &self.equity_sampling {
+            *sampling.schedule.borrow_mut() = BondSampleSchedule::default();
+        }
         Ok(())
     }
 }
