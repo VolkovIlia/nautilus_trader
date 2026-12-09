@@ -21,6 +21,8 @@ use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, HashSet}, fmt::Debug,
 
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
+use nautilus_common::messages::execution::{SubmitOrder, CancelOrder, futures::FuturesCommandLane};
+use nautilus_risk::engine::RiskEngine;
 use nautilus_execution::matching_engine::bond::{BondReplayDepth, FuturesFillPreview, preview_reserved_futures_limit};
 use nautilus_model::{
     accounts::AccountAny,
@@ -128,6 +130,7 @@ pub struct DatedFuturesClearingModule {
     fill_orders: BTreeMap<String, String>,
     deadlines: Vec<UnixNanos>,
     matching: Option<MarketMatching>,
+    runtime_contract: RefCell<Option<FuturesContract>>,
     initial: ReplayState,
     state: RefCell<State>,
 }
@@ -178,7 +181,7 @@ impl DatedFuturesClearingModule {
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
             reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None };
-        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None,
+        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, runtime_contract: RefCell::new(None),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
     }
@@ -257,6 +260,80 @@ impl DatedFuturesClearingModule {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn attach_runtime_contract(&self, contract: FuturesContract) -> anyhow::Result<()> {
+        self.validate_market_contract(&contract)?;
+        ensure!(self.order_actions.is_empty() && self.fills.is_empty()
+            && self.runtime_contract.borrow().is_none(), "runtime futures commands require exclusive unscheduled lane");
+        *self.runtime_contract.borrow_mut() = Some(contract);
+        Ok(())
+    }
+
+    fn check_runtime_clock(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<()> {
+        ensure!(self.next_boundary(state).is_none_or(|due| at < due),
+            "process due futures clearing or expiry before runtime command");
+        ensure!(state.last_market_match.is_none_or(|last| last < at),
+            "runtime command cannot change a finalized market timestamp");
+        Ok(())
+    }
+
+    fn stage_wallet(&self, state: &mut State, mut next: ReplayState, at: UnixNanos)
+        -> anyhow::Result<IsolatedFuturesWalletUpdate> {
+        let currency = self.opening.currency;
+        let before = state.committed.projection.balance(currency).context("missing projected futures wallet")?;
+        let after = next.projection.balance(currency).context("missing staged futures wallet")?;
+        ensure!(after >= 0, "negative futures cash requires a default handling policy");
+        let (initial, maintenance) = self.requirements(&next, at)?;
+        let update = IsolatedFuturesWalletUpdate {
+            account: self.account,
+            before_total: native_money(ExactMoney { currency, amount_nanos: before })?,
+            before_margin: state.committed.native_margin,
+            total: native_money(ExactMoney { currency, amount_nanos: after })?,
+            initial, maintenance,
+        };
+        next.native_margin = if initial.is_zero() && maintenance.is_zero() {
+            None
+        } else { Some((initial, maintenance)) };
+        state.pending = Some(next);
+        Ok(update)
+    }
+
+    pub(crate) fn stage_runtime_submit(&self, risk: &mut RiskEngine, lane: &FuturesCommandLane,
+        command: &SubmitOrder, formula: VariationFormula, fee_bound: ExactMoney, at: UnixNanos)
+        -> anyhow::Result<IsolatedFuturesWalletUpdate> {
+        let mut state = self.state.try_borrow_mut().context("futures state is borrowed")?;
+        ensure!(!state.failed && state.pending.is_none(), "futures acknowledgement unresolved");
+        self.check_runtime_clock(&state.committed, at)?;
+        let contract = self.runtime_contract.borrow();
+        let contract = contract.as_ref().context("runtime futures lane not registered")?;
+        let order = lane.submit_intent(command, &self.book, formula, fee_bound, at)?;
+        let terms = self.book.resolve(contract.id, at, at)?;
+        ensure!(order.instrument == contract.id && contract.ts_init <= at
+            && contract.activation_ns <= at && order.expires_at <= contract.expiration_ns
+            && terms.money.currency == contract.currency
+            && terms.money.price_increment == contract.price_increment.as_decimal()
+            && terms.money.quantity_increment == contract.size_increment.as_decimal()
+            && terms.money.lot_size == contract.lot_size.as_decimal(),
+            "runtime order differs from native futures contract");
+        let mut next = state.committed.clone();
+        risk.admit_futures_reservation(self.account, &next.projection, &self.book,
+            &mut next.reservations, order)?;
+        self.stage_wallet(&mut state, next, at)
+    }
+
+    pub(crate) fn stage_runtime_cancel(&self, lane: &FuturesCommandLane, command: &CancelOrder,
+        at: UnixNanos) -> anyhow::Result<IsolatedFuturesWalletUpdate> {
+        let mut state = self.state.try_borrow_mut().context("futures state is borrowed")?;
+        ensure!(!state.failed && state.pending.is_none(), "futures acknowledgement unresolved");
+        self.check_runtime_clock(&state.committed, at)?;
+        let contract = self.runtime_contract.borrow();
+        let contract = contract.as_ref().context("runtime futures lane not registered")?;
+        ensure!(command.instrument_id == contract.id, "foreign futures cancellation");
+        let id = lane.cancel_key(command, at)?;
+        let mut next = state.committed.clone();
+        next.reservations.cancel(&id, at)?;
+        self.stage_wallet(&mut state, next, at)
     }
 
     pub(crate) fn apply_market_delta(&self, delta: &OrderBookDelta, now: UnixNanos) -> anyhow::Result<()> {
@@ -407,6 +484,12 @@ impl DatedFuturesClearingModule {
 impl SimulationModule for DatedFuturesClearingModule {
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> { self.deadlines.clone() }
 
+    fn next_dynamic_deadline(&self) -> Option<UnixNanos> {
+        if self.runtime_contract.borrow().is_some() {
+            self.state.borrow().committed.reservations.next_expiry()
+        } else { None }
+    }
+
     fn pre_process(&self, _: &Data) -> anyhow::Result<()> { Ok(()) }
 
     fn process(&self, at: UnixNanos, ctx: &ExchangeContext) -> anyhow::Result<SimulationModuleResult> {
@@ -436,19 +519,8 @@ impl SimulationModule for DatedFuturesClearingModule {
         if due != Some(at) && !self.market_due(&state.committed, at) {
             return Ok(SimulationModuleResult::NotReady);
         }
-        let mut next = self.stage(&state.committed, at)?;
-        let after = next.projection.balance(currency).context("missing staged futures wallet")?;
-        ensure!(after >= 0, "negative futures cash requires a default handling policy");
-        let total = native_money(ExactMoney { currency, amount_nanos: after })?;
-        let (initial, maintenance) = self.requirements(&next, at)?;
-        next.native_margin = if initial.is_zero() && maintenance.is_zero() {
-            None
-        } else { Some((initial, maintenance)) };
-        state.pending = Some(next);
-        Ok(SimulationModuleResult::IsolatedFuturesWallet(IsolatedFuturesWalletUpdate {
-            account: self.account, before_total: expected, before_margin: prior_margin,
-            total, initial, maintenance,
-        }))
+        let next = self.stage(&state.committed, at)?;
+        Ok(SimulationModuleResult::IsolatedFuturesWallet(self.stage_wallet(&mut state, next, at)?))
     }
 
     fn acknowledge(&self, outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
