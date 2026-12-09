@@ -122,6 +122,7 @@ pub struct BacktestEngine {
     panicked: bool,
     last_ns: UnixNanos,
     last_module_ns: Option<UnixNanos>,
+    dynamic_module_timers: AHashMap<Venue, UnixNanos>,
     last_liquidation_ns: Option<UnixNanos>,
     end_ns: UnixNanos,
     run_started: Option<UnixNanos>,
@@ -200,6 +201,7 @@ impl BacktestEngine {
             panicked: false,
             last_ns: UnixNanos::default(),
             last_module_ns: None,
+            dynamic_module_timers: AHashMap::new(),
             last_liquidation_ns: None,
             end_ns: UnixNanos::default(),
             run_started: None,
@@ -878,6 +880,7 @@ impl BacktestEngine {
             self.start_trader()?;
         }
 
+        self.refresh_dynamic_module_timers(start_ns, true)?;
         self.log_run();
         self.replay_data(start_ns, end_ns, streaming)?;
         self.finish_replay(end_ns, streaming)?;
@@ -1527,6 +1530,7 @@ impl BacktestEngine {
         self.force_stop = false;
         self.last_ns = UnixNanos::default();
         self.last_module_ns = None;
+        self.dynamic_module_timers.clear();
         self.last_liquidation_ns = None;
         self.end_ns = UnixNanos::default();
         self.has_book_processed.clear();
@@ -2242,6 +2246,9 @@ impl BacktestEngine {
         self.settle_expired_option_variations(ts_now)?;
         self.run_venue_modules(ts_now, settlement_scope)?;
         self.run_venue_liquidations(ts_now, settlement_scope)?;
+        if !self.kernel.is_shutdown_requested() {
+            self.refresh_dynamic_module_timers(ts_now, false)?;
+        }
         Ok(())
     }
 
@@ -2330,6 +2337,39 @@ impl BacktestEngine {
             self.funding_error = Some(error.clone());
         }
         Err(anyhow::anyhow!(error))
+    }
+
+    // Keep at most one wakeup per venue. Reconcile both the clock and its
+    // accumulator, because a canceled alert may already have left the clock.
+    fn refresh_dynamic_module_timers(&mut self, now: UnixNanos, allow_equal: bool)
+        -> anyhow::Result<()> {
+        let mut next = Vec::with_capacity(self.venues.len());
+        for (venue, exchange) in &self.venues {
+            let at = exchange.borrow().next_dynamic_module_deadline()?;
+            anyhow::ensure!(at.is_none_or(|at| !at.is_zero()
+                && (at > now || (allow_equal && at == now))),
+                "dynamic module deadline not consumed or predates simulation clock on {venue}");
+            next.push((*venue, at));
+        }
+        let mut clock = self.kernel.clock.borrow_mut();
+        for (venue, at) in next {
+            let prior = self.dynamic_module_timers.get(&venue).copied();
+            if prior == at { continue; }
+            let name = format!("DYNAMIC-MODULE:{venue}");
+            if prior.is_some() {
+                if clock.timer_exists(&ustr::Ustr::from(name.as_str())) {
+                    clock.cancel_timer(&name);
+                }
+                self.accumulator.cancel_timer(&name);
+                self.dynamic_module_timers.remove(&venue);
+            }
+            if let Some(at) = at {
+                let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(|_| {});
+                clock.set_time_alert_ns(&name, at, Some(TimeEventCallback::from(callback)), Some(false))?;
+                self.dynamic_module_timers.insert(venue, at);
+            }
+        }
+        Ok(())
     }
 
     fn set_scheduled_module_timers(&self,start_ns:UnixNanos)->anyhow::Result<()>{
