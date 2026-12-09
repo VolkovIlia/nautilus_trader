@@ -1448,6 +1448,54 @@ mod tests {
         assert_eq!(p.balance(rub()), Some(405_320_000_000));
         assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 0);
         assert_eq!(p.position("bond-position").unwrap().quantity(), Decimal::from(2));
+
+        // Sell the settled title in two separate executions. No unsettled
+        // proceeds fund the order and cancellation cannot release filled title.
+        let sell_quote = super::super::PublishedBondQuote {
+            instrument: id(), terms_id: "bond".into(), trade_at: 6_u64.into(),
+            settlement_at: 9_u64.into(), available_at: 6_u64.into(),
+            accrual_source_sha256: "c".repeat(64), clean_percent: Decimal::from(97),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let sell = FinancialEvent {
+            scope: scope(), event_id: "sell".into(), source_sha256: "b".repeat(64),
+            effective_at: 6_u64.into(), available_at: 6_u64.into(),
+            sequence: 6, expected_revision: 5,
+            action: FinancialAction::ReserveBondOrder {
+                order_id: "sell-order".into(), position_id: "bond-position".into(),
+                bond, limit: sell_quote.clone(), delta: Decimal::from(-2),
+                fee_bound: money(rub(), 2_000_000_000), expires_at: Some(8_u64.into()),
+            },
+        };
+        p.apply(&book, sell.clone()).unwrap();
+        let sale = FinancialEvent {
+            event_id: "sell-partial".into(), sequence: 7, expected_revision: 6,
+            action: FinancialAction::PartiallyExecuteReservedBondOrder {
+                order_id: "sell-order".into(), trade_id: "sale-a".into(),
+                quote: sell_quote.clone(), quantity: Decimal::ONE, commission: money(rub(), 1_000_000_000),
+            }, ..sell.clone()
+        };
+        p.apply(&book, sale.clone()).unwrap();
+        assert_eq!(p.reserved_bond_order("sell-order").unwrap().delta, -Decimal::ONE);
+        assert_eq!(p.balance(rub()), Some(405_320_000_000));
+        assert_eq!(p.position("bond-position").unwrap().quantity(), Decimal::from(2));
+        let mut expired = p.clone();
+        expired.advance_bond_deadline(&book, 8_u64.into()).unwrap();
+        assert!(expired.reserved_bond_order("sell-order").is_none());
+        expired.advance_bond_deadline(&book, 9_u64.into()).unwrap();
+        assert_eq!(expired.position("bond-position").unwrap().quantity(), Decimal::ONE);
+        assert_eq!(expired.balance(rub()), Some(1_192_660_000_000));
+        let final_sale = FinancialEvent {
+            event_id: "sell-complete".into(), sequence: 8, expected_revision: 7,
+            action: FinancialAction::ExecuteReservedBondOrder {
+                order_id: "sell-order".into(), trade_id: "sale-b".into(),
+                quote: sell_quote, commission: money(rub(), 1_000_000_000),
+            }, ..sale
+        };
+        p.apply(&book, final_sale).unwrap();
+        p.advance_bond_deadline(&book, 9_u64.into()).unwrap();
+        assert_eq!(p.position("bond-position").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(p.balance(rub()), Some(1_980_000_000_000));
     }
 
     #[test]
