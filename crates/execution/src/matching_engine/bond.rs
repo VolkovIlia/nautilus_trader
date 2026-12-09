@@ -179,7 +179,7 @@ pub fn execute_reserved_limit(
 /// Replaying an absolute size update must not restore simulated consumption.
 /// Strict single-record sequences are required; snapshots and ambiguous
 /// multi-record sequences are deliberately not admitted by this adapter.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BondReplayDepth {
     depth: OrderBook,
     source: std::collections::BTreeMap<u64, BookOrder>,
