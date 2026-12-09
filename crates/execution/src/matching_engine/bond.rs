@@ -514,6 +514,38 @@ mod tests {
         };
         assert!(depth.execute_futures(&mut reservations, &mut projection, &terms, "order", fill(100, 5), now, 1)
             .unwrap().is_none());
+        // A separate replay proves that two price levels can execute as
+        // individual slices without losing the remaining order or its fee cap.
+        let mut sliced_depth = depth.clone();
+        let mut sliced_projection = projection.clone();
+        let mut sliced_orders = reservations.clone();
+        sliced_depth.apply_delta(&OrderBookDelta::new(instrument, BookAction::Add,
+            BookOrder::new(OrderSide::Sell, Price::from("101"), Quantity::from(1), 43),
+            0, 2, now, now), now).unwrap();
+        let mut first = fill(100, 2);
+        if let FinancialAction::Fill { delta, .. } = &mut first.action { *delta = Decimal::ONE; }
+        let mut second = fill(101, 3);
+        second.event_id = "second-fill".into();
+        second.sequence = 2;
+        second.expected_revision = 1;
+        if let FinancialAction::Fill { delta, trade_id, .. } = &mut second.action {
+            *delta = Decimal::ONE;
+            *trade_id = "second-trade".into();
+        }
+        let (first_preview, _) = sliced_depth.execute_futures_slice(&mut sliced_orders,
+            &mut sliced_projection, &terms, "order", first, now, 1).unwrap().unwrap();
+        assert_eq!(first_preview.price, Price::from("100"));
+        assert_eq!(first_preview.quantity, Quantity::from(1));
+        assert_eq!(sliced_orders.order("order").unwrap().quantity, Decimal::ONE);
+        assert_eq!(sliced_depth.book().best_ask_price(), Some(Price::from("101")));
+        let (last_preview, _) = sliced_depth.execute_futures_slice(&mut sliced_orders,
+            &mut sliced_projection, &terms, "order", second, now, 1).unwrap().unwrap();
+        assert_eq!(last_preview.price, Price::from("101"));
+        assert!(sliced_orders.order("order").is_none());
+        assert_eq!(sliced_projection.balance(currency), Some(money(995).amount_nanos));
+        assert_eq!(sliced_projection.position("position").unwrap().quantity(), Decimal::from(2));
+        assert!(sliced_depth.book().best_ask_size().is_none());
+
         depth.apply_delta(&delta(BookAction::Update, 2, 3, 3), now).unwrap();
         assert!(depth.execute_futures(&mut reservations, &mut projection, &terms, "order", fill(101, 5), now, 0).is_err());
         assert!(depth.execute_futures(&mut reservations, &mut projection, &terms, "order", fill(100, 6), now, 0).is_err());
