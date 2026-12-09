@@ -1,0 +1,12 @@
+//! Direct Rust market-data access for MOEX ISS and T-Bank Invest REST.
+//!
+//! This initial implementation covers read-only historical intraday bars. It
+//! intentionally does not implement order execution or claim stream completeness.
+#![deny(unsafe_code)]
+
+pub mod moex;
+pub mod tbank;
+
+mod common;
+
+pub use common::BarMapping;

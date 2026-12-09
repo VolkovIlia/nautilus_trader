@@ -22,6 +22,7 @@ members = [
   "crates/adapters/lighter",
   "crates/adapters/okx",
   "crates/adapters/polymarket",
+  "crates/adapters/russian",
   "crates/adapters/sandbox",
   "crates/adapters/tardis",
   "crates/analysis",
@@ -120,6 +121,7 @@ nautilus-kraken = { path = "crates/adapters/kraken", version = "0.70.0", default
 nautilus-lighter = { path = "crates/adapters/lighter", version = "0.70.0", default-features = false }
 nautilus-okx = { path = "crates/adapters/okx", version = "0.70.0", default-features = false }
 nautilus-polymarket = { path = "crates/adapters/polymarket", version = "0.70.0", default-features = false }
+nautilus-russian = { path = "crates/adapters/russian", version = "0.70.0", default-features = false }
 nautilus-sandbox = { path = "crates/adapters/sandbox", version = "0.70.0", default-features = false }
 nautilus-tardis = { path = "crates/adapters/tardis", version = "0.70.0", default-features = false }
 

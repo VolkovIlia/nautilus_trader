@@ -1,0 +1,31 @@
+[package]
+name = "nautilus-russian"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Native Russian market data adapters for MOEX ISS and T-Bank Invest"
+categories.workspace = true
+keywords.workspace = true
+documentation.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["high-precision"]
+high-precision = ["nautilus-model/high-precision"]
+
+[dependencies]
+anyhow = { workspace = true }
+jiff = { workspace = true }
+nautilus-core = { workspace = true }
+nautilus-model = { workspace = true }
+nautilus-network = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+url = { workspace = true }

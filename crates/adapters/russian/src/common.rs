@@ -1,0 +1,81 @@
+use anyhow::{Context, ensure};
+use jiff::Timestamp;
+use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
+use nautilus_model::{
+    data::{Bar, BarType},
+    enums::{BarAggregation, PriceType},
+    types::{Price, Quantity},
+};
+use nautilus_network::http::{HttpClient, HttpRedirectPolicy, create_standard_nautilus_headers};
+use rust_decimal::Decimal;
+
+/// Explicit mapping from a verified instrument definition. The multiplier
+/// converts source volume into Nautilus instrument units, not monetary value.
+#[derive(Clone, Copy, Debug)]
+pub struct BarMapping {
+    pub bar_type: BarType,
+    pub price_precision: u8,
+    pub size_precision: u8,
+    pub volume_multiplier: Decimal,
+}
+
+impl BarMapping {
+    /// Validates the supported bar specification and returns its length in minutes.
+    pub fn minutes(self) -> anyhow::Result<usize> {
+        let spec = self.bar_type.spec();
+        ensure!(self.bar_type.is_standard() && self.bar_type.is_externally_aggregated(),
+            "expected a standard external bar type");
+        ensure!(spec.price_type == PriceType::Last, "only LAST bars are supported");
+        ensure!(self.volume_multiplier > Decimal::ZERO, "volume multiplier must be positive");
+        match spec.aggregation {
+            BarAggregation::Minute => Ok(spec.step.get()),
+            BarAggregation::Hour => spec.step.get().checked_mul(60).context("bar interval overflow"),
+            _ => anyhow::bail!("only intraday minute/hour bars are supported"),
+        }
+    }
+
+    /// Converts a complete candle into a native Bar with no silent rounding.
+    ///
+    /// For historical data, availability is conservatively set to the supplied
+    /// receipt timestamp, never silently fabricated from the candle start.
+    pub(crate) fn convert(self, prices: [Decimal; 4], volume: Decimal,
+        end: Timestamp, received: UnixNanos) -> anyhow::Result<Bar> {
+        self.minutes()?;
+        let price = |value: Decimal| -> anyhow::Result<Price> {
+            let p = Price::from_decimal_dp(value, self.price_precision)?;
+            ensure!(p.as_decimal() == value, "price precision would lose information");
+            Ok(p)
+        };
+        let volume = volume.checked_mul(self.volume_multiplier).context("volume overflow")?;
+        let quantity = Quantity::from_decimal_dp(volume, self.size_precision)?;
+        ensure!(quantity.as_decimal() == volume, "quantity precision would lose information");
+        let end = try_datetime_to_unix_nanos(end)?;
+        ensure!(end <= received, "candle has not closed at receipt time");
+        Bar::new_checked(self.bar_type, price(prices[0])?, price(prices[1])?,
+            price(prices[2])?, price(prices[3])?, quantity, end, received)
+    }
+}
+
+pub(crate) fn transport(timeout_secs: u64) -> anyhow::Result<HttpClient> {
+    ensure!((1..=120).contains(&timeout_secs), "timeout outside 1..=120 seconds");
+    Ok(HttpClient::builder()
+        .headers(create_standard_nautilus_headers().into_iter().collect())
+        .timeout_secs(timeout_secs)
+        .redirect_policy(HttpRedirectPolicy::Reject)
+        .redact_url(true)
+        .use_system_proxy(false)
+        .build()?)
+}
+
+pub(crate) fn segment(s: &str) -> anyhow::Result<()> {
+    ensure!(!s.is_empty() && s.len() <= 128 &&
+        s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')) &&
+        !matches!(s, "." | ".."), "invalid instrument or path identifier");
+    Ok(())
+}
+
+pub(crate) fn ordered(bars: &[Bar]) -> anyhow::Result<()> {
+    ensure!(bars.windows(2).all(|pair| pair[0].ts_event < pair[1].ts_event),
+        "duplicate or out-of-order bars");
+    Ok(())
+}

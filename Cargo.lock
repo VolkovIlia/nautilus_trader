@@ -7039,6 +7039,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nautilus-russian"
+version = "0.70.0"
+dependencies = [
+ "anyhow",
+ "jiff",
+ "nautilus-core",
+ "nautilus-model",
+ "nautilus-network",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "nautilus-sandbox"
 version = "0.70.0"
 dependencies = [
