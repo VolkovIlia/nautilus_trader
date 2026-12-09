@@ -6,6 +6,7 @@ on:
     branches:
       - feat/native-moex-tbank
       - feat/native-bond-instrument-any
+      - feat/native-futures-liquidation
   pull_request:
     branches:
       - develop
