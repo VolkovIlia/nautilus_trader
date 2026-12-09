@@ -5483,10 +5483,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false)]
-    #[case(true)]
-    fn moex_cash_schedule_futures_l3_matching_updates_wallet_and_depth(#[case] liquidate: bool) {
-        use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule, ScheduledFuturesOrderAction, FuturesReplayEvidence, FuturesReplayFillEvidence};
+    #[case(false, true, true)]
+    #[case(true, true, true)]
+    #[case(true, false, true)]
+    #[case(true, true, false)]
+    fn moex_cash_schedule_futures_l3_matching_updates_wallet_and_depth(
+        #[case] liquidate: bool, #[case] has_bid: bool, #[case] has_evidence: bool,
+    ) {
+        use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule, ScheduledFuturesOrderAction, FuturesReplayEvidence, FuturesReplayFillEvidence, FuturesLiquidationStop};
         use nautilus_common::messages::execution::{SubmitOrder, futures::FuturesCommandLane};
         use nautilus_model::financial::{TermsBook, FuturesOrderIntent};
         use nautilus_model::{data::{OrderBookDelta, order::BookOrder}, enums::BookAction, instruments::FuturesContract};
@@ -5535,7 +5539,7 @@ mod tests {
             ScheduledFuturesOrderAction::Reserve(expires)];
         if !liquidate { actions.push(ScheduledFuturesOrderAction::Reserve(sell)); }
         #[derive(Debug)]
-        struct Evidence { currency: Currency }
+        struct Evidence { currency: Currency, has_evidence: bool }
         impl FuturesReplayEvidence for Evidence {
             fn execution(&self, order: &FuturesOrderIntent, preview: &FuturesFillPreview, at: UnixNanos)
                 -> anyhow::Result<Option<FuturesReplayFillEvidence>> {
@@ -5550,6 +5554,7 @@ mod tests {
                 assert_eq!(preview.quantity, Quantity::from(1));
                 assert_eq!(preview.side, OrderSide::Sell);
                 assert_eq!(preview.price, Price::from("60"));
+                if !self.has_evidence { return Ok(None); }
                 Ok(Some(FuturesReplayFillEvidence { trade_id: format!("forced-{}", preview.source_sequence),
                     source_sha256: "c".repeat(64), available_at: at,
                     commission: ExactMoney { currency: self.currency, amount_nanos: 0 } }))
@@ -5561,7 +5566,7 @@ mod tests {
         let module = DatedFuturesClearingModule::new(venue, account, "futures-test".into(),
             money(if liquidate { 500 } else { 1000 }), vec![terms], vec![], vec![session]).unwrap()
             .with_order_schedule(actions, std::collections::BTreeMap::new()).unwrap()
-            .with_market_matching(instrument, 0, Rc::new(Evidence { currency })).unwrap();
+            .with_market_matching(instrument, 0, Rc::new(Evidence { currency, has_evidence })).unwrap();
         let module = Rc::new(if liquidate { module.with_market_liquidation().unwrap() } else { module });
         engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
             .oms_type(OmsType::Netting).account_type(AccountType::Margin).book_type(BookType::L3_MBO)
@@ -5578,13 +5583,19 @@ mod tests {
         engine.register_futures_market_replay(module.clone(), contract).unwrap();
         let ask = BookOrder::new(OrderSide::Sell, Price::from("100"), Quantity::from(1), 1);
         let bid = BookOrder::new(OrderSide::Buy, Price::from(if liquidate { "60" } else { "120" }), Quantity::from(1), 2);
-        engine.add_data(vec![
+        let mut data = vec![
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add, ask, 0, 1, 4_u64.into(), 4_u64.into())),
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, ask, 0, 2, 6_u64.into(), 6_u64.into())),
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Delete, ask, 0, 3, 7_u64.into(), 7_u64.into())),
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add, bid, 0, 4, 8_u64.into(), 8_u64.into())),
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, bid, 0, 5, 9_u64.into(), 9_u64.into())),
-        ], None, true, true).unwrap();
+        ];
+        if has_bid {
+            data.extend([
+                Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add, bid, 0, 4, 8_u64.into(), 8_u64.into())),
+                Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, bid, 0, 5, 9_u64.into(), 9_u64.into())),
+            ]);
+        }
+        engine.add_data(data, None, true, true).unwrap();
+        let incomplete = liquidate && !(has_bid && has_evidence);
         for _ in 0..2 {
             for (at, total, locked) in if liquidate {
                 [(3_u64, "500 RUB", "340 RUB"), (7_u64, "50 RUB", "50 RUB")]
@@ -5604,24 +5615,54 @@ mod tests {
             }
             engine.run(Some(1_u64.into()), Some(10_u64.into()), None, false).unwrap();
             let depth = module.executable_book().unwrap();
-            assert_eq!(depth.sequence, 5);
-            assert!(depth.best_bid_size().is_none() && depth.best_ask_size().is_none());
+            assert_eq!(depth.sequence, if has_bid { 5 } else { 3 });
+            assert!(depth.best_ask_size().is_none());
+            assert_eq!(depth.best_bid_size(), if liquidate && has_bid && !has_evidence {
+                Some(Quantity::from(1))
+            } else { None });
             assert_eq!(module.applied_count(), 1);
             let report = module.last_clearing().unwrap();
             assert_eq!(report.variation, money(if liquidate { -450 } else { 100 }));
             assert_eq!(report.initial_margin, money(150));
-            assert_eq!(module.projection().revision(), 3);
-            assert_eq!(module.projection().position(&position_id).unwrap().quantity(), Decimal::ZERO);
+            assert_eq!(module.projection().revision(), if incomplete { 2 } else { 3 });
+            assert_eq!(module.projection().position(&position_id).unwrap().quantity(),
+                if incomplete { Decimal::ONE } else { Decimal::ZERO });
+            if liquidate {
+                let report = module.liquidation_report().unwrap();
+                let expected = if !has_bid { FuturesLiquidationStop::InsufficientExecutableDepth }
+                    else if !has_evidence { FuturesLiquidationStop::MissingExecutionEvidence }
+                    else { FuturesLiquidationStop::MaintenanceRestored };
+                assert_eq!(report.stop, expected);
+                assert_eq!(report.collateral_before.cash, money(50));
+                assert_eq!(report.collateral_after.cash, money(if incomplete { 50 } else { 100 }));
+                assert_eq!(report.executed_slices, usize::from(!incomplete));
+                assert_eq!(report.residual.len(), usize::from(incomplete));
+                if incomplete {
+                    assert_eq!(report.residual[0].position_id, position_id);
+                    assert_eq!(report.residual[0].quantity, Decimal::ONE);
+                    assert_eq!(report.residual[0].blocked_by, Some(expected));
+                    assert_eq!(report.collateral_after.position_maintenance, money(100));
+                }
+            } else {
+                assert!(module.liquidation_report().is_none());
+            }
             {
                 let cache = engine.kernel.cache.borrow();
                 assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
                 let native = cache.account_for_venue(&venue).unwrap();
                 let balance = native.balance(Some(currency)).unwrap();
-                assert_eq!(balance.total, Money::from(if liquidate { "100 RUB" } else { "1200 RUB" }));
-                assert_eq!(balance.free, balance.total);
-                assert!(balance.locked.is_zero());
+                assert_eq!(balance.total, Money::from(if incomplete { "50 RUB" }
+                    else if liquidate { "100 RUB" } else { "1200 RUB" }));
+                if incomplete {
+                    assert_eq!(balance.locked, balance.total);
+                    assert!(balance.free.is_zero());
+                } else {
+                    assert_eq!(balance.free, balance.total);
+                    assert!(balance.locked.is_zero());
+                }
             }
             engine.reset().unwrap();
+            assert!(module.liquidation_report().is_none());
             assert_eq!(module.applied_count(), 0);
             assert_eq!(module.projection().revision(), 0);
             assert_eq!(module.executable_book().unwrap().update_count, 0);
