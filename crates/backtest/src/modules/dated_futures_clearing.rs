@@ -53,7 +53,8 @@ pub struct ScheduledFuturesFill {
 }
 
 /// Explicit, preloaded order lifecycle for a deterministic historical replay.
-/// These are not live order commands and do not bypass the generic RiskEngine.
+/// Historical reservations use the financial admission checks, not the live
+/// RiskEngine dispatch or submission-rate budget.
 #[derive(Clone, Debug)]
 pub enum ScheduledFuturesOrderAction {
     Reserve(FuturesOrderIntent),
