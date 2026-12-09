@@ -15,7 +15,7 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::identifiers::ClientOrderId;
 use serde::{Deserialize, Serialize};
 
-use crate::{private_stream::{PrivateTrade,PrivateTradeBatch}, common::segment, orders::{BrokerOrderObservation, PreparedOrder, BrokerFillStage}};
+use crate::{private_stream::{PrivateTrade,PrivateTradeBatch,PrivateOrderState}, common::segment, orders::{BrokerOrderObservation, PreparedOrder, BrokerFillStage}};
 
 const VERSION: u32 = 2;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -28,6 +28,7 @@ enum Record {
     Submit(PreparedOrder),
     Observe(BrokerOrderObservation),
     PrivateTrades(PrivateTradeBatch),
+    PrivateState(PrivateOrderState),
     Cancel { request_id: UUID4, target: UUID4, at: UnixNanos },
     CancelAck { request_id: UUID4, at: UnixNanos },
 }
@@ -67,6 +68,7 @@ pub struct OrderJournal {
     cancelled_targets: HashSet<UUID4>,
     private_sessions: HashMap<UUID4,(String,u64,UnixNanos)>,
     private_trades: HashMap<(String,String),RetainedTrade>,
+    private_states:HashMap<String,PrivateOrderState>,
 }
 
 impl std::fmt::Debug for OrderJournal {
@@ -92,7 +94,7 @@ impl OrderJournal {
         Self { file, account: account.to_owned(), bytes: 0, poisoned: false,
             entries: HashMap::new(), clients: HashMap::new(), aliases: HashMap::new(),
             cancellations: HashMap::new(), cancelled_targets: HashSet::new(),
-            private_sessions:HashMap::new(),private_trades:HashMap::new() }
+            private_sessions:HashMap::new(),private_trades:HashMap::new(),private_states:HashMap::new() }
     }
 
     /// Create a new sandbox journal; never truncate or replace an existing one.
@@ -198,6 +200,15 @@ impl OrderJournal {
         self.commit(Record::PrivateTrades(batch))
     }
 
+    /// Retain private cumulative state without granting an alias or trading readiness.
+    pub fn observe_private_state(&mut self,state:PrivateOrderState)->anyhow::Result<()>{
+        self.commit(Record::PrivateState(state))
+    }
+
+    /// Latest retained private state for a venue order, including unresolved orders.
+    #[must_use]
+    pub fn private_state(&self,venue:&str)->Option<&PrivateOrderState>{self.private_states.get(venue)}
+
     /// Return genuine private trade facts matching the retained order identity.
     /// No currency conversion or commission is inferred.
     pub fn private_trades_for(&self,id:UUID4)->anyhow::Result<Vec<PrivateTrade>>{
@@ -239,6 +250,11 @@ impl OrderJournal {
             Record::Observe(obs) => {
                 let entry = self.entries.get(&obs.request_id).context("unknown order observation")?;
                 obs.validate_retained(&entry.order)?;
+                if let Some(state)=self.private_states.get(&obs.venue_order_id){
+                    state.matches_order(&entry.order)?;
+                    ensure!(!state.status.is_terminal()||(obs.status==state.status&&obs.lots_executed==state.executed),
+                        "unary observation conflicts with terminal private state");
+                }
                 ensure!(self.aliases.get(&obs.venue_order_id).is_none_or(|id| *id == obs.request_id),
                     "venue order alias already belongs to another request");
                 if let Some(prior) = &entry.latest { obs.follows(prior)?; }
@@ -257,6 +273,37 @@ impl OrderJournal {
                     }
                 }
                 ensure!(total <= obs.lots_executed, "retained stage total exceeds cumulative lots");
+            }
+            Record::PrivateState(state)=>{
+                state.validate()?;
+                ensure!(state.account==self.account,"private state account mismatch");
+                if let Some((stream,ordinal,received))=self.private_sessions.get(&state.session){
+                    ensure!(stream==&state.stream_id&&state.ordinal>*ordinal&&state.received_at>=*received,
+                        "private state session chronology mismatch");
+                }
+                if let Some(prior)=self.private_states.get(&state.venue_order_id){state.follows(prior)?;}
+                let by_request=state.request_id.as_ref().and_then(|s|self.entries.iter()
+                    .find(|(id,_)|id.as_str()==s).map(|(id,_)|*id));
+                let by_venue=self.aliases.get(&state.venue_order_id).copied();
+                ensure!(by_request.is_none()||by_venue.is_none()||by_request==by_venue,
+                    "private state alias conflict");
+                if let Some(request)=by_request.or(by_venue){
+                    let entry=self.entries.get(&request).context("missing order intent")?;
+                    state.matches_order(&entry.order)?;
+                    if let Some(prior)=&entry.latest{
+                        ensure!(prior.venue_order_id==state.venue_order_id,"private state venue alias mismatch");
+                        if prior.status.is_terminal(){
+                            ensure!(state.status==prior.status&&state.executed==prior.lots_executed,
+                                "private state conflicts with terminal unary observation");
+                        }
+                    }
+                }
+                for fact in &state.trades{
+                    if let Some(old)=self.private_trades.get(&(state.instrument_uid.clone(),fact.trade_id.clone())){
+                        ensure!(old.venue_order_id==state.venue_order_id&&old.side==state.side&&old.fact==*fact,
+                            "private order state trade conflict");
+                    }
+                }
             }
             Record::PrivateTrades(batch) => {
                 batch.validate()?;
@@ -311,6 +358,15 @@ impl OrderJournal {
                 let entry = self.entries.get_mut(&obs.request_id).expect("validated observation");
                 for stage in &obs.stages { entry.stages.insert(stage.trade_id.clone(), stage.clone()); }
                 entry.latest = Some(obs);
+            }
+            Record::PrivateState(state)=>{
+                self.private_sessions.insert(state.session,(state.stream_id.clone(),state.ordinal,state.received_at));
+                for fact in &state.trades{
+                    self.private_trades.entry((state.instrument_uid.clone(),fact.trade_id.clone()))
+                        .or_insert_with(||RetainedTrade{venue_order_id:state.venue_order_id.clone(),
+                            side:state.side,fact:fact.clone()});
+                }
+                self.private_states.insert(state.venue_order_id.clone(),state);
             }
             Record::PrivateTrades(batch) => {
                 self.private_sessions.insert(batch.session,(batch.stream_id,batch.ordinal,batch.received_at));

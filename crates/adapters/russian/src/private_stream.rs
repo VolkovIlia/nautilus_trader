@@ -9,7 +9,7 @@ use nautilus_core::{UUID4,UnixNanos,string::secret::SecretString,time::get_atomi
 use nautilus_model::enums::OrderSide;
 use serde::{Deserialize,Serialize};
 use tonic::Streaming;
-use crate::{common::segment,grpc::{StreamRpc,open_rpc_stream,timestamp},tbank::Environment};
+use crate::{orders::{BrokerOrderStatus,OrderInstruction,PreparedOrder},common::segment,grpc::{StreamRpc,open_rpc_stream,timestamp},tbank::Environment};
 
 mod wire {
     use prost::Message;
@@ -28,6 +28,50 @@ mod wire {
         pub(super) ping:Option<Ping>,
         #[prost(message,optional,tag="3")]
         pub(super) ack:Option<Ack>,
+    }
+    #[derive(Clone,PartialEq,Message)]
+    pub(super) struct StateResponse {
+        #[prost(message,optional,tag="1")]
+        pub(super) state:Option<OrderState>,
+        #[prost(message,optional,tag="2")]
+        pub(super) ping:Option<Ping>,
+        #[prost(message,optional,tag="3")]
+        pub(super) ack:Option<Ack>,
+    }
+    #[derive(Clone,PartialEq,Message)]
+    pub(super) struct OrderState {
+        #[prost(string,tag="1")]
+        pub(super) order_id:String,
+        #[prost(string,optional,tag="2")]
+        pub(super) request_id:Option<String>,
+        #[prost(message,optional,tag="4")]
+        pub(super) created_at:Option<prost_types::Timestamp>,
+        #[prost(int32,tag="5")]
+        pub(super) status:i32,
+        #[prost(int32,tag="9")]
+        pub(super) lot_size:i32,
+        #[prost(int32,tag="10")]
+        pub(super) direction:i32,
+        #[prost(int32,tag="11")]
+        pub(super) time_in_force:i32,
+        #[prost(int32,tag="12")]
+        pub(super) order_type:i32,
+        #[prost(string,tag="13")]
+        pub(super) account_id:String,
+        #[prost(int64,tag="27")]
+        pub(super) requested:i64,
+        #[prost(int64,tag="28")]
+        pub(super) executed:i64,
+        #[prost(int64,tag="29")]
+        pub(super) left:i64,
+        #[prost(int64,tag="30")]
+        pub(super) cancelled:i64,
+        #[prost(message,repeated,tag="33")]
+        pub(super) trades:Vec<Trade>,
+        #[prost(message,optional,tag="35")]
+        pub(super) completion_time:Option<prost_types::Timestamp>,
+        #[prost(string,tag="41")]
+        pub(super) instrument_uid:String,
     }
     #[derive(Clone,PartialEq,Message)]
     pub(super) struct Ack {
@@ -233,6 +277,178 @@ impl PrivateTradeStream{
             }
         }.await;
         if result.is_err(){self.gate.failed=true;self.gate.stream_id=None;}
+        result
+    }
+}
+
+
+/// Private cumulative order state. The order creation timestamp is not a
+/// status change timestamp. Receipt time and optional completion are separate.
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub struct PrivateOrderState {
+    pub session:UUID4,
+    pub ordinal:u64,
+    pub stream_id:String,
+    pub account:String,
+    pub venue_order_id:String,
+    pub request_id:Option<String>,
+    pub instrument_uid:String,
+    pub side:OrderSide,
+    pub status:BrokerOrderStatus,
+    pub order_type:i32,
+    pub time_in_force:i32,
+    pub lot_size:i32,
+    pub requested:i64,
+    pub executed:i64,
+    pub left:i64,
+    pub cancelled:i64,
+    pub created_at:UnixNanos,
+    pub completion_at:Option<UnixNanos>,
+    pub received_at:UnixNanos,
+    pub trades:Vec<PrivateTrade>,
+}
+
+impl PrivateOrderState {
+    pub(crate) fn validate(&self)->anyhow::Result<()>{
+        for value in [&self.stream_id,&self.account,&self.venue_order_id,&self.instrument_uid]{id(value)?;}
+        if let Some(request)=&self.request_id { id(request)?; }
+        ensure!(self.ordinal>0&&self.lot_size>0&&self.requested>0
+            &&self.executed>=0&&self.left>=0&&self.cancelled>=0,
+            "invalid private order quantities");
+        ensure!(self.executed.checked_add(self.left).and_then(|n|n.checked_add(self.cancelled))==Some(self.requested),
+            "private order lot accounting mismatch");
+        ensure!(match self.status{
+            BrokerOrderStatus::New=>self.executed==0&&self.cancelled==0,
+            BrokerOrderStatus::Partial=>self.executed>0&&self.executed<self.requested&&self.left>0,
+            BrokerOrderStatus::Filled=>self.executed==self.requested,
+            BrokerOrderStatus::Cancelled=>self.executed<self.requested&&self.left==0,
+            BrokerOrderStatus::Rejected=>self.executed==0&&self.left==0,
+        },"private order status inconsistent with lots");
+        ensure!(matches!(self.order_type,1..=3)&&matches!(self.time_in_force,0..=3),
+            "unsupported private order type or time in force");
+        ensure!(self.created_at.as_u64()>0&&self.created_at<=self.received_at
+            &&self.completion_at.is_none_or(|at|at>=self.created_at&&at<=self.received_at),
+            "invalid private order timestamps");
+        let mut seen=HashSet::new();
+        let mut units=0_i64;
+        for trade in &self.trades{
+            id(&trade.trade_id)?;
+            ensure!(seen.insert(&trade.trade_id)&&trade.quantity>0
+                &&trade.execution_at>=self.created_at&&trade.execution_at<=self.received_at
+                &&i64::try_from(trade.quote_nanos/1_000_000_000).is_ok(),"invalid private state trade");
+            units=units.checked_add(trade.quantity).context("private trade quantity overflow")?;
+        }
+        ensure!(units<=self.executed.checked_mul(i64::from(self.lot_size)).context("executed units overflow")?,
+            "private trades exceed executed native units");
+        Ok(())
+    }
+
+    pub(crate) fn matches_order(&self,order:&PreparedOrder)->anyhow::Result<()>{
+        ensure!(self.account==order.account()&&self.instrument_uid==order.uid()
+            &&self.side==order.side()&&self.requested==order.lots()
+            &&order.native_units(1)?==i64::from(self.lot_size)
+            &&self.created_at>=order.prepared_at(),"private state conflicts with order intent");
+        ensure!(self.request_id.as_ref().is_none_or(|id|id==&order.request_id().to_string()),
+            "private request identity mismatch");
+        let (kind,tif)=match order.instruction(){
+            OrderInstruction::Market=>(2,0),
+            OrderInstruction::LimitDay=>(1,1),
+            OrderInstruction::LimitIoc=>(1,2),
+            OrderInstruction::LimitFok=>(1,3),
+        };
+        ensure!(self.order_type==kind&&(self.time_in_force==tif||
+            (matches!(order.instruction(),OrderInstruction::Market|OrderInstruction::LimitDay)&&self.time_in_force<=1)),
+            "private order instruction mismatch");
+        Ok(())
+    }
+
+    pub(crate) fn follows(&self,prior:&Self)->anyhow::Result<()>{
+        ensure!(self.account==prior.account&&self.venue_order_id==prior.venue_order_id
+            &&self.instrument_uid==prior.instrument_uid&&self.side==prior.side
+            &&self.requested==prior.requested&&self.lot_size==prior.lot_size
+            &&self.order_type==prior.order_type&&self.time_in_force==prior.time_in_force
+            &&self.created_at==prior.created_at&&self.received_at>=prior.received_at
+            &&self.executed>=prior.executed&&self.cancelled>=prior.cancelled,
+            "private cumulative state regressed or changed identity");
+        ensure!(prior.request_id.is_none()||self.request_id.is_none()||self.request_id==prior.request_id,
+            "private request identity changed");
+        ensure!(!prior.status.is_terminal()||(self.status==prior.status&&self.executed==prior.executed),
+            "private terminal state changed");
+        ensure!(prior.completion_at.is_none()||self.completion_at.is_none()||self.completion_at==prior.completion_at,
+            "private completion timestamp changed");
+        Ok(())
+    }
+}
+
+fn decode_state(row:wire::OrderState,gate:&Gate,received:UnixNanos)->anyhow::Result<PrivateOrderState>{
+    ensure!(row.account_id==gate.account,"private order account mismatch");
+    let status=match row.status{
+        1=>BrokerOrderStatus::Filled,2=>BrokerOrderStatus::Rejected,3=>BrokerOrderStatus::Cancelled,
+        4=>BrokerOrderStatus::New,5=>BrokerOrderStatus::Partial,_=>anyhow::bail!("unknown private order status"),
+    };
+    let side=match row.direction{1=>OrderSide::Buy,2=>OrderSide::Sell,_=>anyhow::bail!("unknown private side")};
+    let mut trades=Vec::with_capacity(row.trades.len());
+    for trade in row.trades{
+        let q=trade.price.context("missing private trade price")?;
+        ensure!((-999_999_999..=999_999_999).contains(&q.nano)
+            &&(q.units==0||q.nano==0||(q.units>0)==(q.nano>0)),"invalid private quotation");
+        trades.push(PrivateTrade{trade_id:trade.trade_id,quantity:trade.quantity,
+            quote_nanos:i128::from(q.units)*1_000_000_000+i128::from(q.nano),
+            execution_at:timestamp(trade.time.context("missing execution time")?)?});
+    }
+    let state=PrivateOrderState{session:gate.session,ordinal:gate.ordinal,
+        stream_id:gate.stream_id.clone().context("private state before acknowledgement")?,
+        account:row.account_id,venue_order_id:row.order_id,request_id:row.request_id,
+        instrument_uid:row.instrument_uid,side,status,order_type:row.order_type,
+        time_in_force:row.time_in_force,lot_size:row.lot_size,requested:row.requested,
+        executed:row.executed,left:row.left,cancelled:row.cancelled,
+        created_at:timestamp(row.created_at.context("missing order creation")?)?,
+        completion_at:row.completion_time.map(timestamp).transpose()?,received_at:received,trades};
+    state.validate()?;
+    Ok(state)
+}
+
+/// Single-use private OrderStateStream. No automatic status publication.
+pub struct PrivateOrderStream {
+    stream:Streaming<wire::StateResponse>,
+    gate:Gate,
+}
+impl std::fmt::Debug for PrivateOrderStream{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.debug_struct("PrivateOrderStream").field("failed",&self.gate.failed).finish_non_exhaustive()
+    }
+}
+impl PrivateOrderStream{
+    pub(crate) async fn connect(account:String,token:SecretString,timeout_secs:u64)->anyhow::Result<Self>{
+        segment(&account)?;
+        ensure!((1..=120).contains(&timeout_secs),"invalid connection timeout");
+        let stream=open_rpc_stream(Environment::Sandbox,token,wire::Request{
+            accounts:vec![account.clone()],ping_delay_ms:Some(5000)},
+            Duration::from_secs(timeout_secs),StreamRpc::PrivateOrders).await?;
+        Ok(Self{stream,gate:Gate::new(account)})
+    }
+    pub(crate) fn invalidate(&mut self){self.gate.failed=true;self.gate.stream_id=None;}
+    /// Read one cumulative state, validating acknowledgement and heartbeat.
+    /// Dropping a pending read requires discarding the session.
+    pub async fn next_state(&mut self)->anyhow::Result<PrivateOrderState>{
+        ensure!(!self.gate.failed,"private order session invalidated");
+        let result=async{
+            loop{
+                let r=tokio::time::timeout(Duration::from_secs(15),self.stream.message()).await
+                    .context("private order heartbeat timeout")?
+                    .map_err(|s|anyhow::anyhow!("private order stream error: {:?}",s.code()))?
+                    .context("private order stream ended")?;
+                let received=get_atomic_clock_realtime().get_time_ns();
+                ensure!(usize::from(r.state.is_some())+usize::from(r.ack.is_some())+
+                    usize::from(r.ping.is_some())==1,"unexpected private order payload");
+                if let Some(row)=r.state{
+                    self.gate.ordinal=self.gate.ordinal.checked_add(1).context("ordinal overflow")?;
+                    return decode_state(row,&self.gate,received);
+                }
+                self.gate.accept(wire::Response{trades:None,ping:r.ping,ack:r.ack},received)?;
+            }
+        }.await;
+        if result.is_err(){self.invalidate();}
         result
     }
 }

@@ -155,6 +155,12 @@ impl TBankClient {
         crate::private_stream::PrivateTradeStream::connect(account,self.token.clone(),self.timeout_secs).await
     }
 
+    pub(crate) async fn sandbox_private_orders(&self,account:String)
+        ->anyhow::Result<crate::private_stream::PrivateOrderStream>{
+        ensure!(matches!(self.environment,Environment::Sandbox),"sandbox private orders only");
+        crate::private_stream::PrivateOrderStream::connect(account,self.token.clone(),self.timeout_secs).await
+    }
+
     /// Lists instruments for a supported asset class as provider JSON.
     /// Mapping into native instruments requires verified board, currency, lot
     /// and instrument terms; this method does not invent missing metadata.

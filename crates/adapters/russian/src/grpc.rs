@@ -241,6 +241,7 @@ where
 pub(crate) enum StreamRpc {
     Market,
     PrivateTrades,
+    PrivateOrders,
 }
 
 impl StreamRpc {
@@ -248,6 +249,7 @@ impl StreamRpc {
         match self {
             Self::Market => PATH,
             Self::PrivateTrades => "/tinkoff.public.invest.api.contract.v1.OrdersStreamService/TradesStream",
+            Self::PrivateOrders => "/tinkoff.public.invest.api.contract.v1.OrdersStreamService/OrderStateStream",
         }
     }
 }

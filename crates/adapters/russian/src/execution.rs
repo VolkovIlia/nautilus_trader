@@ -64,6 +64,22 @@ impl SandboxOrderClient {
         Ok(batch)
     }
 
+    /// Open a private OrderStateStream for this sandbox journal.
+    pub async fn private_order_stream(&self)->anyhow::Result<crate::private_stream::PrivateOrderStream>{
+        self.client.sandbox_private_orders(self.journal.account().to_owned()).await
+    }
+
+    /// Retain the next cumulative private state before returning it to a consumer.
+    pub async fn capture_private_state(&mut self,stream:&mut crate::private_stream::PrivateOrderStream)
+        ->anyhow::Result<crate::private_stream::PrivateOrderState>{
+        let state=stream.next_state().await?;
+        if let Err(error)=self.journal.observe_private_state(state.clone()){
+            stream.invalidate();
+            return Err(error);
+        }
+        Ok(state)
+    }
+
     /// Read access for the configured sandbox account, without changing account state.
     pub async fn account_access(&self) -> anyhow::Result<crate::accounts::AccountAccess> {
         self.client.sandbox_access(self.journal.account()).await

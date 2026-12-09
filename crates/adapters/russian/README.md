@@ -86,3 +86,7 @@ The sandbox-only TradesStream uses the pinned OrdersStreamService protobuf subse
 Private trade batches are now persisted in the sandbox order journal before release to a consumer. Repeated genuine trade IDs retain one immutable fact; changes in quantity, quotation, order identity or timestamp fail closed. Unmapped orders remain evidence, not adopted orders. This retains normalized observations, not original protobuf bytes. Journal format v2 intentionally refuses v1 files; no automatic migration is provided. Private facts are not yet applied to positions or used to authorize trading.
 
 When retained private trades are present, terminal spot recovery now checks their complete identity set, native units, prices and timestamps against unary order stages before operation/commission matching. Incomplete private capture is a reconciliation error. Orders predating private capture still use the independent unary-stage/operations proof. No fill is published automatically.
+
+### Private order states
+
+The pinned OrderStateStream subset now captures account-scoped cumulative order state, native trade facts and separate creation/completion/receipt clocks. Journal v2 accepts an additive PrivateState record; no automatic order adoption or event publication occurs. Conflicting terminal states, immutable intent mismatches and changed genuine trade facts fail closed. Unknown orders remain evidence. Live endpoint behavior is not verified.
