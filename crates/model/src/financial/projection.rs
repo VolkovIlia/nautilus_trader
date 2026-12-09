@@ -135,6 +135,8 @@ pub enum FinancialAction {
         quote: super::PublishedBondQuote,
         commission: ExactMoney,
     },
+    /// Clock-driven expiry at the exact published order deadline.
+    ExpireBondOrder { order_id: String },
 }
 
 /// A correction of retained actual trade cost, not a new order or fill.
@@ -240,6 +242,7 @@ struct PositionRecord {
 /// Immutable pending execution; cash and title are reserved but not posted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingBondFill {
+    pub source_sha256: String,
     pub position_id: String,
     pub trade_id: String,
     pub quote: super::PublishedBondQuote,
@@ -251,6 +254,7 @@ pub struct PendingBondFill {
 /// Retained full-fill limit order collateral, separate from unsettled executions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReservedBondOrder {
+    pub source_sha256: String,
     pub position_id: String,
     pub bond: crate::instruments::Bond,
     pub limit: super::PublishedBondQuote,
@@ -422,6 +426,65 @@ impl FinancialProjection {
                 .context("bond order reserve overflow"))
     }
 
+    /// Earliest retained expiry or settlement boundary. An external event
+    /// scheduler must query again after every admitted command or deadline.
+    #[must_use]
+    pub fn next_bond_deadline(&self) -> Option<UnixNanos> {
+        self.bond_orders.values().filter_map(|order| order.expires_at)
+            .chain(self.pending_bonds.values().map(|fill| fill.quote.settlement_at))
+            .min()
+    }
+
+    /// Processes every retained expiry and settlement due at the earliest exact
+    /// timestamp as one replayable batch. Expiries precede settlements; each
+    /// group is ordered by its immutable identity, not hash iteration order.
+    /// No new execution, quote, fee, calendar or broker evidence is inferred.
+    ///
+    /// # Errors
+    /// Rejects skipped/early deadlines, invalid economics, oversized batches,
+    /// or any failed transition, leaving all reservations and balances intact.
+    pub fn advance_bond_deadline(
+        &mut self, book: &TermsBook, at: UnixNanos,
+    ) -> anyhow::Result<Vec<FinancialReceipt>> {
+        ensure!(self.authority == CashAuthority::Calculated,
+            "automatic bond deadlines require calculated cash authority");
+        ensure!(self.next_bond_deadline() == Some(at), "not the earliest bond deadline");
+        let mut due: Vec<(u8, String, String, FinancialAction)> = Vec::new();
+        for (id, order) in &self.bond_orders {
+            if order.expires_at == Some(at) {
+                due.push((0, id.clone(), order.source_sha256.clone(),
+                    FinancialAction::ExpireBondOrder { order_id: id.clone() }));
+            }
+        }
+        for ((instrument, trade_id), fill) in &self.pending_bonds {
+            if fill.quote.settlement_at == at {
+                let identity = serde_json::to_string(&(instrument, trade_id))?;
+                due.push((1, identity, fill.source_sha256.clone(), FinancialAction::SettledBondFill {
+                    position_id: fill.position_id.clone(), trade_id: trade_id.clone(),
+                    quote: fill.quote.clone(), delta: fill.delta, commission: fill.commission,
+                }));
+            }
+        }
+        ensure!(!due.is_empty() && due.len() <= 4096, "invalid bond deadline batch size");
+        due.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut sequence = self.last_sequence.unwrap_or(0);
+        let mut revision = self.revision;
+        let mut events = Vec::with_capacity(due.len());
+        for (kind, identity, source_sha256, action) in due {
+            let key = serde_json::to_vec(&(at, kind, identity))?;
+            let event_id = format!("bond-clock:{}", blake3::hash(&key).to_hex());
+            ensure!(!self.receipts.contains_key(&event_id), "bond clock event identity collision");
+            sequence = sequence.checked_add(1).context("bond clock sequence overflow")?;
+            events.push(FinancialEvent {
+                scope: self.scope.clone(), event_id, source_sha256,
+                effective_at: at, available_at: at, sequence,
+                expected_revision: revision, action,
+            });
+            revision = revision.checked_add(1).context("bond clock revision overflow")?;
+        }
+        self.apply_batch(book, events)
+    }
+
     /// Cash reserved by unsettled bonds, excluding other collateral mechanisms.
     ///
     /// # Errors
@@ -548,6 +611,7 @@ impl FinancialProjection {
                 prior.prepare_fill(terms.money, order_id, limit.settlement_at, *delta,
                     limit.clean_percent, Some(limit.accrued_per_bond), *fee_bound)?;
                 order_add = Some((order_id.clone(), ReservedBondOrder {
+                    source_sha256: event.source_sha256.clone(),
                     position_id: position_id.clone(), bond: bond.clone(), limit: limit.clone(),
                     delta: *delta, fee_bound: *fee_bound, expires_at: *expires_at,
                     reserved_cash: economics.cash_required,
@@ -556,6 +620,15 @@ impl FinancialProjection {
             }
             FinancialAction::CancelBondOrder { order_id } => {
                 ensure!(self.bond_orders.contains_key(order_id), "unknown open bond order");
+                order_remove = Some(order_id.clone());
+                Vec::new()
+            }
+            FinancialAction::ExpireBondOrder { order_id } => {
+                let order = self.bond_orders.get(order_id).context("unknown open bond order")?;
+                ensure!(order.expires_at == Some(event.effective_at)
+                    && event.available_at == event.effective_at
+                    && order.source_sha256 == event.source_sha256,
+                    "invalid bond expiry clock or source");
                 order_remove = Some(order_id.clone());
                 Vec::new()
             }
@@ -594,6 +667,7 @@ impl FinancialProjection {
                 let reserve = consideration.amount_nanos.max(0)
                     .checked_add(commission.amount_nanos.max(0)).context("bond reserve overflow")?;
                 pending_add = Some((key, PendingBondFill {
+                    source_sha256: event.source_sha256.clone(),
                     position_id: position_id.clone(), trade_id: trade_id.clone(), quote: quote.clone(),
                     delta: *delta, commission: *commission,
                     reserved_cash: ExactMoney { currency: consideration.currency, amount_nanos: reserve },
@@ -1002,6 +1076,66 @@ mod tests {
                 terms_id: "t".into(), treatment: PositionTreatment::Spot, trade_id: "trade".into(),
                 delta: Decimal::ONE, price: Decimal::from(100), accrued_per_bond: None,
                 commission: money(fee_currency, 7) } }
+    }
+
+    #[test]
+    fn everdeep_bond_clock_expires_orders_and_settles_confirmed_fills_atomically() {
+        use crate::{identifiers::Symbol, instruments::Bond};
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "bond".into(), instrument: id(), effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency: rub(), lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE, price_increment: Decimal::new(1, 2),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: rub(), nominal_fx: None,
+                }, margin: MarginRates::default() },
+        }]).unwrap();
+        let bond = Bond::new(id(), Symbol::from("TEST"), 1_u64.into(),
+            100_u64.into(), 2_u64.into(), 2_u64.into(), 2, &book).unwrap();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 2_000_000_000_000)]).unwrap();
+        let quote = super::super::PublishedBondQuote {
+            instrument: id(), terms_id: "bond".into(), trade_at: 2_u64.into(),
+            settlement_at: 5_u64.into(), available_at: 2_u64.into(),
+            accrual_source_sha256: "c".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let fee = money(rub(), 1_000_000_000);
+        let first = FinancialEvent { action: FinancialAction::ReserveBondOrder {
+            order_id: "order".into(), position_id: "order-position".into(),
+            bond, limit: quote.clone(), delta: Decimal::ONE, fee_bound: fee,
+            expires_at: Some(5_u64.into()),
+        }, ..event(rub()) };
+        p.apply(&book, first.clone()).unwrap();
+        p.apply(&book, FinancialEvent { event_id: "execution".into(), sequence: 2,
+            expected_revision: 1, action: FinancialAction::ReserveBondFill {
+                position_id: "fill-position".into(), trade_id: "trade".into(),
+                quote, delta: Decimal::ONE, commission: fee,
+            }, ..first }).unwrap();
+        assert_eq!(p.next_bond_deadline(), Some(5_u64.into()));
+        assert!(p.advance_bond_deadline(&book, 4_u64.into()).is_err());
+        assert!(p.advance_bond_deadline(&book, 6_u64.into()).is_err());
+        assert_eq!(p.revision(), 2);
+        // Missing terms at settlement must roll back the preceding expiry too.
+        let missing = TermsBook::new(vec![]).unwrap();
+        assert!(p.advance_bond_deadline(&missing, 5_u64.into()).is_err());
+        assert!(p.reserved_bond_order("order").is_some());
+        assert_eq!(p.revision(), 2);
+        let receipts = p.advance_bond_deadline(&book, 5_u64.into()).unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert!(receipts[0].calculated_effects.is_empty());
+        assert!(p.reserved_bond_order("order").is_none());
+        assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 0);
+        assert_eq!(p.balance(rub()), Some(1_194_660_000_000));
+        assert_eq!(p.position("fill-position").unwrap().quantity(), Decimal::ONE);
+        assert_eq!(p.next_bond_deadline(), None);
+        let archive = super::super::capture_financial_archive(&p, &book).unwrap();
+        let (restored, _) = super::super::restore_financial_archive(
+            &archive.bytes, &archive.blake3, &scope(), CashAuthority::Calculated, p.revision(),
+        ).unwrap();
+        assert_eq!(restored.balance(rub()), p.balance(rub()));
+        assert_eq!(restored.next_bond_deadline(), None);
     }
 
     #[test]
