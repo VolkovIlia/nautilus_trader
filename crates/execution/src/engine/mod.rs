@@ -3259,6 +3259,9 @@ impl ExecutionEngine {
         // ledger. Never let a percent quote enter immediate fill accounting.
         if self.cache.borrow().instrument(&event.instrument_id()).is_some_and(|instrument|
             instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
+            && !matches!(event, OrderEventAny::Denied(_) | OrderEventAny::Rejected(_)
+                | OrderEventAny::CancelDenied(_) | OrderEventAny::ModifyDenied(_)
+                | OrderEventAny::CancelRejected(_) | OrderEventAny::ModifyRejected(_))
         {
             log::error!("Rejecting generic bond order event; dated financial routing required");
             return false;

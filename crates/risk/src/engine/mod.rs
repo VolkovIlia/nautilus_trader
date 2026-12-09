@@ -581,7 +581,77 @@ impl RiskEngine {
         }
     }
 
+    fn is_bond_instrument(&self, id: InstrumentId) -> bool {
+        self.cache.borrow().instrument(&id).is_some_and(|instrument|
+            instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
+    }
+
+    /// Admit a staged, explicit bond command to the isolated financial lane.
+    /// Uses the same configured monetary order limit and submission-rate
+    /// budget as native orders. The caller must commit its already validated
+    /// financial reservation immediately after success; this does not dispatch.
+    ///
+    /// # Errors
+    /// Rejects non-active trading state, wallet drift, non-cash accounts,
+    /// invalid quotation economics, exceeded notional or submission rate.
+    #[expect(clippy::too_many_arguments)]
+    pub fn admit_bond_submit(
+        &mut self,
+        account_id: AccountId,
+        projection: &nautilus_model::financial::FinancialProjection,
+        command: &SubmitOrder,
+        bond: &nautilus_model::instruments::Bond,
+        book: &nautilus_model::financial::TermsBook,
+        quote: &nautilus_model::financial::PublishedBondQuote,
+        fee_bound: nautilus_model::financial::ExactMoney,
+    ) -> anyhow::Result<()> {
+        self.command_count += 1;
+        anyhow::ensure!(self.trading_state == TradingState::Active,
+            "bond submissions require active trading state");
+        let now = self.clock.borrow().timestamp_ns();
+        anyhow::ensure!(command.instrument_id == bond.id() && command.ts_init <= now
+            && quote.trade_at == now && projection.scope().environment == "backtest"
+            && projection.scope().account == account_id.to_string()
+            && projection.cash_authority() == nautilus_model::financial::CashAuthority::Calculated
+            && projection.is_single_currency_bond_book(bond.currency()),
+            "bond risk scope, instrument or clock mismatch");
+        let economics = bond.order_economics(book, quote, command.order_init.order_side,
+            command.order_init.quantity.as_decimal(), fee_bound)?;
+        let value = economics.consideration.dirty()?;
+        anyhow::ensure!(value.currency == bond.currency() && value.amount_nanos > 0,
+            "invalid bond monetary notional");
+        if let Some(maximum) = self.max_notional_per_order.get(&bond.id()) {
+            let notional = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
+            anyhow::ensure!(*maximum > Decimal::ZERO && notional <= *maximum,
+                "bond order exceeds maximum monetary notional");
+        }
+        {
+            let cache = self.cache.borrow();
+            let account = cache.try_account(&account_id)?;
+            anyhow::ensure!(matches!(&*account, AccountAny::Cash(cash) if !cash.allow_borrowing),
+                "bond lane requires a non-borrowing cash account");
+            anyhow::ensure!(cache.orders(None, None, None, Some(&account_id), None).is_empty()
+                && cache.positions(None, None, None, Some(&account_id), None).is_empty(),
+                "bond lane cannot share generic order or position accounting");
+            let currency = bond.currency();
+            let native = account.balance(Some(currency))
+                .ok_or_else(|| anyhow::anyhow!("missing bond cash wallet"))?;
+            let projected = Decimal::try_from_i128_with_scale(projection.balance(currency)
+                .ok_or_else(|| anyhow::anyhow!("missing projected bond cash"))?, 9)?;
+            anyhow::ensure!(native.total.as_decimal() == projected && native.total == native.free,
+                "bond risk wallet diverges from projection");
+        }
+        // Never bypass the dated-lane risk budget, even in a bypass-enabled engine.
+        anyhow::ensure!(self.throttler_submit.try_reserve(1), "exceeded bond order submission rate");
+        Ok(())
+    }
+
     fn handle_submit_order(&mut self, command: SubmitOrder) {
+        if self.is_bond_instrument(command.instrument_id) {
+            self.deny_command(TradingCommand::SubmitOrder(command),
+                "Bond order requires explicit dated financial routing");
+            return;
+        }
         if self.config.bypass {
             Self::send_to_execution(TradingCommand::SubmitOrder(command));
             return;
@@ -772,6 +842,19 @@ impl RiskEngine {
     }
 
     fn handle_submit_order_list(&mut self, command: SubmitOrderList) {
+        let contains_bond = self.is_bond_instrument(command.instrument_id)
+            || command.order_inits.iter().any(|init| self.is_bond_instrument(init.instrument_id))
+            || {
+                let cache = self.cache.borrow();
+                command.order_list.client_order_ids.iter().any(|id| cache.order(id)
+                    .is_some_and(|order| cache.instrument(&order.instrument_id()).is_some_and(|instrument|
+                        instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)))
+            };
+        if contains_bond {
+            self.deny_command(TradingCommand::SubmitOrderList(command),
+                "Bond order lists require explicit dated financial routing");
+            return;
+        }
         if self.config.bypass {
             Self::send_to_execution(TradingCommand::SubmitOrderList(command));
             return;

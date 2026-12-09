@@ -432,6 +432,9 @@ impl FinancialProjection {
     pub const fn revision(&self) -> u64 { self.revision }
 
     #[must_use]
+    pub const fn last_sequence(&self) -> Option<u64> { self.last_sequence }
+
+    #[must_use]
     pub fn balance(&self, currency: Currency) -> Option<i128> {
         self.balances.get(&currency).copied()
     }

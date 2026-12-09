@@ -18,11 +18,13 @@
 
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, HashSet}, rc::Rc};
 
-use nautilus_common::clock::Clock;
+use nautilus_common::{clock::Clock, messages::execution::{CancelOrder, SubmitOrder,
+    bond::{BondCommandClock, BondCommandLane}}};
+use nautilus_risk::engine::RiskEngine;
 use nautilus_portfolio::{bond::BondMark, portfolio::Portfolio};
 
 use anyhow::{Context, ensure};
-use nautilus_core::UnixNanos;
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     accounts::Account,
     data::Data,
@@ -31,7 +33,8 @@ use nautilus_model::{
         FinancialPosition, FinancialProjection, FinancialScope, PublishedBondQuote, QuoteConvention,
         RightKind, TermsBook,
     },
-    identifiers::{AccountId, InstrumentId, Venue},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, Venue},
+    instruments::Bond,
     types::{Currency, Money},
 };
 use rust_decimal::Decimal;
@@ -580,6 +583,20 @@ impl BondEquitySampling {
     }
 }
 
+/// Explicit, independently sourced execution inputs. No market data or
+/// settlement terms are synthesized from a limit order.
+#[derive(Clone, Debug)]
+pub struct NativeBondExecution {
+    pub command_id: UUID4,
+    pub instrument: InstrumentId,
+    pub client_order_id: ClientOrderId,
+    pub trade_id: TradeId,
+    pub quote: PublishedBondQuote,
+    pub commission: ExactMoney,
+    pub source_sha256: String,
+    pub max_age_ns: u64,
+}
+
 struct DynamicState {
     projection: FinancialProjection,
     pending: Option<(FinancialProjection, bool)>,
@@ -637,6 +654,111 @@ impl DynamicBondSettlementModule {
                 "bond command beyond sampling window");
         }
         Ok(())
+    }
+
+    fn native_command_clock(&self, lane: &BondCommandLane, state: &DynamicState,
+        now: UnixNanos, source_sha256: String) -> anyhow::Result<BondCommandClock> {
+        ensure!(lane.scope == self.scope && !state.failed && state.pending.is_none(),
+            "native bond command outside lane or acknowledgement unresolved");
+        self.check_sampling_command_clock(now)?;
+        ensure!(state.projection.next_bond_deadline().is_none_or(|at| now < at),
+            "process due bond deadline before native command");
+        Ok(BondCommandClock { at: now,
+            sequence: state.projection.last_sequence().unwrap_or(0).checked_add(1)
+                .context("bond command sequence overflow")?,
+            expected_revision: state.projection.revision(), source_sha256 })
+    }
+
+    fn one_native_notification(&self, staged: &FinancialProjection, prior: u64)
+        -> anyhow::Result<super::bond_order_notifications::BondOrderNotification> {
+        let mut events = super::bond_order_notifications::reconstruct(staged, &self.book, self.account, prior)?;
+        ensure!(events.len() == 1, "expected exactly one native bond notification");
+        events.pop().context("missing native bond notification")
+    }
+
+    /// Admit a standard SubmitOrder directly to the isolated bond ledger.
+    /// The native risk engine enforces its monetary order limit, active state,
+    /// account reconciliation and submission-rate budget after financial staging.
+    /// No generic immediate-fill order is inserted into the cache.
+    ///
+    /// # Errors
+    /// Rejects unsupported command, wrong scope, insufficient collateral,
+    /// invalid financial evidence or failed native risk admission.
+    #[expect(clippy::too_many_arguments)]
+    pub fn submit_native_order(&self, risk: &mut RiskEngine, lane: &BondCommandLane,
+        command: &SubmitOrder, bond: &Bond, quote: PublishedBondQuote,
+        fee_bound: ExactMoney, source_sha256: String,
+    ) -> anyhow::Result<super::bond_order_notifications::BondOrderNotification> {
+        ensure!(Rc::ptr_eq(risk.clock(), &self.clock) && bond.id().venue == self.venue
+            && bond.currency() == self.opening.currency, "native bond risk clock or instrument mismatch");
+        let now = self.clock.borrow().timestamp_ns();
+        let mut state = self.state.borrow_mut();
+        let clock = self.native_command_clock(lane, &state, now, source_sha256)?;
+        let event = lane.submit_event(command, bond, &self.book, quote.clone(), fee_bound, &clock)?;
+        let mut staged = state.projection.clone();
+        let receipt = staged.apply(&self.book, event)?;
+        ensure!(receipt.calculated_effects.is_empty() && !receipt.cash_applied,
+            "native bond submit unexpectedly posts cash");
+        let notification = self.one_native_notification(&staged, clock.expected_revision)?;
+        risk.admit_bond_submit(self.account, &state.projection, command, bond, &self.book, &quote, fee_bound)?;
+        state.projection = staged;
+        Ok(notification)
+    }
+
+    /// Cancel a reserved native bond order, including when trading is halted.
+    /// An optional venue order ID must match the deterministic accepted ID.
+    ///
+    /// # Errors
+    /// Rejects an unknown or mismatched order, expired command or invalid evidence.
+    pub fn cancel_native_order(&self, lane: &BondCommandLane, command: &CancelOrder,
+        source_sha256: String,
+    ) -> anyhow::Result<super::bond_order_notifications::BondOrderNotification> {
+        ensure!(command.instrument_id.venue == self.venue, "native bond cancel outside venue");
+        let now = self.clock.borrow().timestamp_ns();
+        let mut state = self.state.borrow_mut();
+        let clock = self.native_command_clock(lane, &state, now, source_sha256)?;
+        let order_id = lane.financial_order_id(command.instrument_id, command.client_order_id)?;
+        if let Some(venue_order) = command.venue_order_id {
+            ensure!(venue_order == super::bond_order_notifications::native_venue_order_id(&self.scope, &order_id)?,
+                "native bond cancellation venue order ID mismatch");
+        }
+        let mut command = command.clone();
+        command.venue_order_id = None;
+        let event = lane.cancel_event(&command, &clock)?;
+        let mut staged = state.projection.clone();
+        let receipt = staged.apply(&self.book, event)?;
+        ensure!(receipt.calculated_effects.is_empty() && !receipt.cash_applied,
+            "native bond cancel unexpectedly posts cash");
+        let notification = self.one_native_notification(&staged, clock.expected_revision)?;
+        state.projection = staged;
+        Ok(notification)
+    }
+
+    /// Match a typed native order against an exclusively owned L3 simulation
+    /// book. Stage the book, financial transition and notification together.
+    ///
+    /// # Errors
+    /// Rejects inconsistent scope/evidence, invalid quote or unsupported fill.
+    /// Insufficient single-price liquidity returns None without changes.
+    pub fn match_native_order(&self, lane: &BondCommandLane,
+        depth: &mut nautilus_model::orderbook::OrderBook, execution: NativeBondExecution,
+    ) -> anyhow::Result<Option<super::bond_order_notifications::BondOrderNotification>> {
+        ensure!(execution.instrument.venue == self.venue && execution.instrument == depth.instrument_id,
+            "native bond match outside venue/instrument");
+        let now = self.clock.borrow().timestamp_ns();
+        let mut state = self.state.borrow_mut();
+        let clock = self.native_command_clock(lane, &state, now, execution.source_sha256)?;
+        let event = lane.execution_event(execution.command_id, execution.instrument,
+            execution.client_order_id, execution.trade_id, execution.quote, execution.commission, &clock)?;
+        let mut staged = state.projection.clone();
+        let mut staged_depth = depth.clone();
+        let Some(_) = nautilus_execution::matching_engine::bond::execute_reserved_limit(
+            &mut staged_depth, &mut staged, &self.book, event, now, execution.max_age_ns,
+        )? else { return Ok(None); };
+        let notification = self.one_native_notification(&staged, clock.expected_revision)?;
+        state.projection = staged;
+        *depth = staged_depth;
+        Ok(Some(notification))
     }
 
     /// The caller authenticates and prepares events using the current clock,

@@ -60,6 +60,12 @@ fn stable_id<T: serde::Serialize>(value: &T) -> anyhow::Result<UUID4> {
     Ok(UUID4::from_bytes(bytes))
 }
 
+pub(super) fn native_venue_order_id(scope: &nautilus_model::financial::FinancialScope, order_id: &str)
+    -> anyhow::Result<VenueOrderId> {
+    Ok(VenueOrderId::new_checked(format!("BOND-{}",
+        stable_id(&("bond-venue-order-v1", scope, order_id))?))?)
+}
+
 /// Reconstruct order-state observations strictly from committed events.
 /// Only reservations originating in BondCommandLane (bond-command prefix and
 /// typed tuple identity) participate. Historical imports remain silent.
@@ -85,8 +91,7 @@ pub fn reconstruct(
                 let position: PositionKey = serde_json::from_str(position_id).context("invalid native bond position key")?;
                 ensure!((key.0, key.1, key.2, key.3) == (position.0, position.1, position.2, position.3)
                     && key.3 == bond.id(), "native bond position ownership mismatch");
-                let venue_order = VenueOrderId::new_checked(format!("BOND-{}",
-                    stable_id(&("bond-venue-order-v1", &record.scope, order_id))?))?;
+                let venue_order = native_venue_order_id(&record.scope, order_id)?;
                 let event = OrderAccepted::new(key.0, key.1, key.3, key.4, venue_order,
                     account, event_id, at, record.available_at, false);
                 ensure!(open.insert(order_id.clone(), OpenOrder {

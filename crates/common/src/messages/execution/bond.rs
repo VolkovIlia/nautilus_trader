@@ -20,7 +20,7 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{OrderSide, OrderType, TimeInForce},
     financial::{ExactMoney, FinancialAction, FinancialEvent, FinancialScope, PublishedBondQuote, TermsBook},
-    identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId},
+    identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId},
     instruments::Bond,
 };
 
@@ -145,6 +145,25 @@ impl BondCommandLane {
             && command.venue_order_id.is_none(), "unsupported bond cancellation identity or clock");
         self.event(command.command_id, clock, FinancialAction::CancelBondOrder {
             order_id: self.order_key(command.instrument_id, command.client_order_id)?,
+        })
+    }
+
+    /// Translate a typed execution identity to the existing reserved-order
+    /// transition. The caller must supply confirmed execution evidence or
+    /// atomically consume simulated liquidity before committing it.
+    ///
+    /// # Errors
+    /// Rejects inconsistent instrument, clocks or invalid event identity.
+    #[expect(clippy::too_many_arguments)]
+    pub fn execution_event(
+        &self, command_id: UUID4, instrument: InstrumentId, client_order_id: ClientOrderId,
+        trade_id: TradeId, quote: PublishedBondQuote, commission: ExactMoney, clock: &BondCommandClock,
+    ) -> anyhow::Result<FinancialEvent> {
+        ensure!(quote.instrument == instrument && quote.trade_at == clock.at,
+            "native bond execution identity or clock mismatch");
+        self.event(command_id, clock, FinancialAction::ExecuteReservedBondOrder {
+            order_id: self.order_key(instrument, client_order_id)?,
+            trade_id: trade_id.to_string(), quote, commission,
         })
     }
 
