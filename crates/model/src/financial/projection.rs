@@ -595,6 +595,100 @@ mod tests {
     }
 
     #[test]
+    fn future_terminal_delivers_currency_without_double_posting_vm() {
+        use super::super::{DeliveryConvention, DeliveryTarget, PhysicalDelivery, SettlementMode,
+            TerminalContract, TerminalSettlement, VariationFormula};
+        let mut dated = book().get("t").unwrap().clone();
+        dated.money.quotation = QuoteConvention::Points { tick_value: Decimal::from(10) };
+        let book = TermsBook::new(vec![dated]).unwrap();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 1_000_000_000_000), money(usd(), 0)]).unwrap();
+        let base = event(rub());
+        let open = FinancialEvent { action: FinancialAction::Fill {
+            position_id: "future".into(), instrument: id(), terms_id: "t".into(),
+            treatment: PositionTreatment::Futures(VariationFormula::PriceDifferenceCurrentPointValue),
+            trade_id: "future-open".into(), delta: Decimal::ONE, price: Decimal::from(100),
+            accrued_per_bond: None, commission: money(rub(), 0),
+        }, ..base.clone() };
+        p.apply(&book, open).unwrap();
+        let clear = FinancialEvent { event_id: "clear".into(), sequence: 2, expected_revision: 1,
+            effective_at: 3_u64.into(), available_at: 3_u64.into(), source_sha256: "a".repeat(64),
+            action: FinancialAction::Clearing { position_id: "future".into(), instrument: id(),
+                terms_id: "t".into(), price: Decimal::from(110) }, ..base.clone() };
+        assert_eq!(p.apply(&book, clear).unwrap().calculated_effects, vec![money(rub(), 100_000_000_000)]);
+        let instruction = TerminalSettlement {
+            position_id: "future".into(), instrument: id(), terms_id: "t".into(),
+            authorization_id: "exchange-final".into(), settlement_at: 4_u64.into(),
+            mode: SettlementMode::Currency(usd()), settlement_fee_per_contract: Decimal::ONE,
+            contract: TerminalContract::Future { expiry: 4_u64.into(), settlement_price: Decimal::from(120) },
+            delivery: Some(PhysicalDelivery { target: DeliveryTarget::Currency { currency: usd() },
+                convention: DeliveryConvention::StrikeBasis, units_per_contract: Decimal::from(2),
+                basis_price: Decimal::from(90), underlying_point_value: Decimal::ONE }),
+        };
+        let terminal = FinancialEvent { event_id: "terminal".into(), sequence: 3, expected_revision: 2,
+            effective_at: 4_u64.into(), available_at: 4_u64.into(), source_sha256: "a".repeat(64),
+            action: FinancialAction::SettleDerivative(instruction.clone()), ..base };
+        let missing = FinancialEvent { action: FinancialAction::SettleDerivative(TerminalSettlement {
+            delivery: None, ..instruction }), ..terminal.clone() };
+        assert!(p.apply(&book, missing).is_err());
+        assert_eq!(p.revision(), 2);
+        let receipt = p.apply(&book, terminal.clone()).unwrap();
+        assert_eq!(receipt.calculated_effects, vec![money(rub(), 99_000_000_000),
+            money(usd(), 2_000_000_000), money(rub(), -180_000_000_000)]);
+        assert_eq!(p.balance(rub()), Some(1_019_000_000_000));
+        assert_eq!(p.position("future").unwrap().realized(rub()), 199_000_000_000);
+        assert_eq!(p.position("future").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(p.apply(&book, terminal).unwrap(), receipt);
+    }
+
+    #[test]
+    fn option_physical_strike_delivery_has_financial_origin_and_no_intrinsic_double_credit() {
+        use super::super::{DeliveryConvention, DeliveryTarget, ExerciseAction, ExerciseStyle,
+            OptionKind, PhysicalDelivery, SettlementMode, TerminalContract, TerminalSettlement};
+        let option = book().get("t").unwrap().clone();
+        let underlying_id: InstrumentId = "UNDERLYING.MOEX".parse().unwrap();
+        let underlying = DatedTerms { id: "u".into(), instrument: underlying_id, ..option.clone() };
+        let book = TermsBook::new(vec![option, underlying]).unwrap();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 1_000_000_000_000)]).unwrap();
+        let base = event(rub());
+        let open = FinancialEvent { action: FinancialAction::Fill {
+            position_id: "opt".into(), instrument: id(), terms_id: "t".into(),
+            treatment: PositionTreatment::PremiumOption, trade_id: "premium".into(),
+            delta: Decimal::ONE, price: Decimal::from(5),
+            accrued_per_bond: None, commission: money(rub(), 0),
+        }, ..base.clone() };
+        p.apply(&book, open).unwrap();
+        let instruction = TerminalSettlement {
+            position_id: "opt".into(), instrument: id(), terms_id: "t".into(),
+            authorization_id: "exercise".into(), settlement_at: 4_u64.into(),
+            mode: SettlementMode::Security(underlying_id), settlement_fee_per_contract: Decimal::ZERO,
+            contract: TerminalContract::Option { kind: OptionKind::Call, style: ExerciseStyle::European,
+                action: ExerciseAction::Exercise, decision_at: 4_u64.into(), cutoff: 4_u64.into(),
+                strike: Decimal::from(100), settlement_price: Decimal::from(120),
+                units_per_contract: Decimal::from(2), underlying_point_value: Decimal::ONE,
+                exercise_fee_per_contract: Decimal::ZERO },
+            delivery: Some(PhysicalDelivery { target: DeliveryTarget::Position {
+                position_id: "delivered".into(), instrument: underlying_id, terms_id: "u".into(),
+                treatment: PositionTreatment::Spot, expiry: None },
+                convention: DeliveryConvention::StrikeBasis, units_per_contract: Decimal::from(2),
+                basis_price: Decimal::from(100), underlying_point_value: Decimal::ONE }),
+        };
+        let terminal = FinancialEvent { event_id: "exercise".into(), sequence: 2, expected_revision: 1,
+            effective_at: 4_u64.into(), available_at: 4_u64.into(), source_sha256: "a".repeat(64),
+            action: FinancialAction::SettleDerivative(instruction), ..base };
+        let receipt = p.apply(&book, terminal).unwrap();
+        assert_eq!(receipt.calculated_effects, vec![money(rub(), 0), money(rub(), -200_000_000_000)]);
+        assert_eq!(p.balance(rub()), Some(795_000_000_000));
+        assert_eq!(p.position("opt").unwrap().realized(rub()), -5_000_000_000);
+        let delivered = p.position("delivered").unwrap();
+        assert_eq!(delivered.quantity(), Decimal::from(2));
+        assert_eq!(delivered.clean_basis(), 200_000_000_000);
+        assert_eq!(delivered.financial_origin(), Some("exercise"));
+        assert!(delivered.opening_trade().is_empty());
+    }
+
+    #[test]
     fn coupon_detachment_moves_basis_without_cash_and_redemption_requires_ex_terms() {
         let bond = MoneyTerms { currency: rub(), lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
             price_increment: Decimal::ONE, quotation: QuoteConvention::CleanPercent {

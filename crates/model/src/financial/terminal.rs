@@ -35,6 +35,14 @@ pub enum ExerciseAction { Exercise, Assignment, Lapse }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryConvention { StrikeBasis, FuturesBasis }
 
+/// Contract settlement mode, including the independently declared deliverable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SettlementMode {
+    Cash,
+    Security(InstrumentId),
+    Currency(Currency),
+}
+
 /// Physical delivery names a distinct position cycle or a currency balance.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeliveryTarget {
@@ -55,7 +63,7 @@ pub struct PhysicalDelivery {
 }
 
 /// Independently published expiry or exercise instruction.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TerminalContract {
     Future { expiry: UnixNanos, settlement_price: Decimal },
     Option { kind: OptionKind, style: ExerciseStyle, action: ExerciseAction,
@@ -71,6 +79,7 @@ pub struct TerminalSettlement {
     pub terms_id: String,
     pub authorization_id: String,
     pub settlement_at: UnixNanos,
+    pub mode: SettlementMode,
     pub settlement_fee_per_contract: Decimal,
     pub contract: TerminalContract,
     pub delivery: Option<PhysicalDelivery>,
@@ -91,6 +100,19 @@ impl TerminalSettlement {
         ensure!(pos.instrument() == self.instrument && !pos.quantity().is_zero(),
             "terminal position mismatch");
         ensure!(self.settlement_fee_per_contract >= Decimal::ZERO, "negative terminal fee");
+        let lapse = matches!(self.contract, TerminalContract::Option { action: ExerciseAction::Lapse, .. });
+        if lapse {
+            ensure!(self.delivery.is_none(), "lapse cannot deliver");
+        } else {
+            ensure!(match (self.mode, self.delivery.as_ref().map(|d| &d.target)) {
+                (SettlementMode::Cash, None) => true,
+                (SettlementMode::Security(expected), Some(DeliveryTarget::Position { instrument, .. })) =>
+                    expected == *instrument,
+                (SettlementMode::Currency(expected), Some(DeliveryTarget::Currency { currency })) =>
+                    expected == *currency,
+                _ => false,
+            }, "delivery missing or contradicts declared contract");
+        }
         let q = pos.quantity();
         let mut fee = scaled(&[self.settlement_fee_per_contract, q.abs()], &[], 9)?;
         let (payoff, delivery_quantity) = match self.contract {
