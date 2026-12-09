@@ -193,6 +193,12 @@ impl FuturesOrderReservations {
         Ok(())
     }
 
+    /// Earliest active order expiration, for native simulation timers.
+    #[must_use]
+    pub fn next_expiry(&self) -> Option<UnixNanos> {
+        self.open.values().map(|order| order.expires_at).min()
+    }
+
     /// Release every expired reservation in stable identity order.
     pub fn expire(&mut self, now: UnixNanos) -> anyhow::Result<Vec<String>> {
         ensure!(!now.is_zero() && self.last_at.is_none_or(|last| last <= now),
