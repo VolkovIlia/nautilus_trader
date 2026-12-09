@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 pub mod data;
+pub mod grpc;
 pub mod market;
 pub mod moex;
 pub mod provider;

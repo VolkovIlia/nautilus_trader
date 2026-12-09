@@ -29,6 +29,10 @@ nautilus-common = { workspace = true, features = ["live"] }
 nautilus-live = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 jiff = { workspace = true }
+http = { workspace = true }
+prost = "0.13.5"
+prost-types = "0.13.5"
+tonic = { workspace = true, features = ["prost", "codegen"] }
 nautilus-core = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-network = { workspace = true }

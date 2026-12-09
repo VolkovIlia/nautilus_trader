@@ -48,20 +48,27 @@ impl MarketMapping {
         Ok(())
     }
 
-    fn identity(&self, uid: &str) -> anyhow::Result<()> {
+    pub(crate) fn identity(&self, uid: &str) -> anyhow::Result<()> {
         ensure!(uid == self.uid, "T-Bank response UID does not match configured instrument");
         Ok(())
     }
 
     fn price(&self, value: &Quotation) -> anyhow::Result<Price> {
-        let decimal = value.decimal()?;
+        self.price_decimal(value.decimal()?)
+    }
+
+    pub(crate) fn price_decimal(&self, decimal: Decimal) -> anyhow::Result<Price> {
         let price = Price::from_decimal_dp(decimal, self.price_precision)?;
         ensure!(price.as_decimal() == decimal, "price precision would lose information");
         Ok(price)
     }
 
     fn quantity(&self, lots: &Value) -> anyhow::Result<Quantity> {
-        let lots = u64::try_from(integer(lots)?).context("negative market quantity")?;
+        self.quantity_lots(integer(lots)?)
+    }
+
+    pub(crate) fn quantity_lots(&self, lots: i64) -> anyhow::Result<Quantity> {
+        let lots = u64::try_from(lots).context("negative market quantity")?;
         ensure!(lots > 0, "market level or trade has zero quantity");
         let units = lots.checked_mul(u64::from(self.lot_size)).context("market quantity overflow")?;
         let value = Decimal::from(units);
@@ -215,6 +222,17 @@ fn decode_book(value: Value, mapping: &MarketMapping, depth: usize, received: Un
     let event = timestamp(wire.orderbook_ts, received)?;
     let bids = levels(mapping, wire.bids, OrderSide::Buy)?;
     let asks = levels(mapping, wire.asks, OrderSide::Sell)?;
+    native_snapshot(mapping, bids, asks, depth, event, received)
+}
+
+// Shared REST/gRPC snapshot boundary; provider sequence and order counts are absent.
+pub(crate) fn native_snapshot(mapping: &MarketMapping, bids: Vec<BookOrder>, asks: Vec<BookOrder>,
+    depth: usize, event: UnixNanos, received: UnixNanos) -> anyhow::Result<MarketSnapshot> {
+    ensure!(bids.len() <= depth && asks.len() <= depth, "snapshot exceeds configured depth");
+    ensure!(event.as_u64() > 0 && event <= received, "invalid exchange timestamp");
+    ensure!(bids.windows(2).all(|pair| pair[0].price > pair[1].price) &&
+        asks.windows(2).all(|pair| pair[0].price < pair[1].price),
+        "duplicate or unsorted market levels");
     let quote = match (bids.first(), asks.first()) {
         (Some(bid), Some(ask)) => {
             ensure!(bid.price < ask.price, "crossed or locked order book");

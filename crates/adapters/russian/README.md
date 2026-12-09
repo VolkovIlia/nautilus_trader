@@ -40,3 +40,7 @@ The native `market` module adds UID-checked REST L2 snapshots, optional two-side
 ## Explicit instrument authority
 
 The `provider` module implements the UID/board/currency/lot/tick cross-check pattern of the original Russian adapter work using native `TermsBook`. Current broker metadata is never substituted for historical publications. Shares, funds, currency, bonds and futures are supported at the metadata validation boundary; options, complete native instrument construction and live admission remain separate work. No Everdeep runtime or Python broker SDK is required.
+
+## Native gRPC book session
+
+`grpc::BookStream` uses tonic HTTP/2/TLS and an explicitly chosen endpoint. Its reduced protobuf schema is pinned to RussianInvestments/investAPI commit `3eaf23a25f598fe483c913184acdbd9132bc68d2`. Only exchange order-book server-side streams with fixed depth 1/10/20/30/40/50 are admitted. A matching successful acknowledgement, UID, source, depth, consistency flag and monotonic event time are required. Loss or malformed data invalidates the session. No automatic reconnect, trade/candle stream, DataClient subscription wiring, raw-frame retention, or authenticated endpoint smoke is claimed. No Python SDK or Everdeep dependency.

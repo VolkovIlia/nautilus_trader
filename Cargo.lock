@@ -7046,6 +7046,7 @@ version = "0.70.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "http",
  "jiff 0.2.46",
  "log",
  "nautilus-common",
@@ -7053,6 +7054,8 @@ dependencies = [
  "nautilus-live",
  "nautilus-model",
  "nautilus-network",
+ "prost 0.13.5",
+ "prost-types",
  "pyo3",
  "pyo3-async-runtimes",
  "pyo3-stub-gen",
@@ -7060,6 +7063,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tonic",
  "url",
 ]
 
