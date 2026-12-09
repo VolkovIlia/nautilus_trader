@@ -890,6 +890,7 @@ impl DatabaseQueries {
             InstrumentAny::TokenizedAsset(instrument) => {
                 Self::add_instrument(pool, "TOKENIZED_ASSET", Box::new(instrument)).await
             }
+            InstrumentAny::Bond(_) => anyhow::bail!("PostgreSQL bond instrument storage is not implemented"),
         }
     }
 
