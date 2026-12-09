@@ -168,6 +168,38 @@ pub struct FuturesMarginCall {
     pub canceled_orders: Vec<String>,
 }
 
+/// Outcome of an automatic liquidation attempt, not a broker default claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuturesLiquidationStop {
+    MaintenanceRestored,
+    AwaitingMarketUpdate,
+    InsufficientExecutableDepth,
+    MissingExecutionEvidence,
+    NoOpenPositions,
+}
+
+/// Signed residual exposure; opposite cycles must not cancel in the report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FuturesLiquidationResidual {
+    pub position_id: String,
+    pub instrument: InstrumentId,
+    pub quantity: Decimal,
+    pub blocked_by: Option<FuturesLiquidationStop>,
+}
+
+/// Latest acknowledged attempt (or separately retained default attempt).
+/// Cash collateral is not a continuous mark-to-market equity measure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FuturesLiquidationReport {
+    pub at: UnixNanos,
+    pub revision: u64,
+    pub collateral_before: FuturesCollateral,
+    pub collateral_after: FuturesCollateral,
+    pub executed_slices: usize,
+    pub stop: FuturesLiquidationStop,
+    pub residual: Vec<FuturesLiquidationResidual>,
+}
+
 /// Terminal negative-cash outcome. The staged projection contains the
 /// actual loss and residual positions, but was not acknowledged by the
 /// nonnegative native wallet. It must not be reported as a successful run.
@@ -178,6 +210,7 @@ pub struct FuturesCashDefault {
     pub collateral: FuturesCollateral,
     pub projection: FinancialProjection,
     pub margin_calls: Vec<FuturesMarginCall>,
+    pub liquidation_report: Option<FuturesLiquidationReport>,
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +226,7 @@ struct ReplayState {
     last_market_match: Option<UnixNanos>,
     notifications: Vec<FuturesOrderNotification>,
     margin_calls: Vec<FuturesMarginCall>,
+    liquidation_report: Option<FuturesLiquidationReport>,
 }
 
 #[derive(Debug)]
@@ -275,7 +309,7 @@ impl DatedFuturesClearingModule {
         let reservations = FuturesOrderReservations::new(scope.clone(), opening.currency)?;
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
-            reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new() };
+            reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new(), liquidation_report: None };
         Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), liquidation_fills: BTreeSet::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false, cash_default: None }),
             initial })
@@ -501,6 +535,7 @@ impl DatedFuturesClearingModule {
             state.cash_default = Some(FuturesCashDefault {
                 at, acknowledged_revision: state.committed.projection.revision(),
                 collateral, projection: next.projection, margin_calls: next.margin_calls,
+                liquidation_report: next.liquidation_report,
             });
             state.failed = true;
             self.runtime_open.set(false);
@@ -610,8 +645,39 @@ impl DatedFuturesClearingModule {
             | FuturesCashMarginStatus::NegativeCash))
     }
 
+    fn record_liquidation_report(&self, state: &mut ReplayState, at: UnixNanos,
+        before: FuturesCollateral, slices: usize, blocked: &BTreeMap<String, FuturesLiquidationStop>,
+        waiting: bool) -> anyhow::Result<()> {
+        let after = state.reservations.collateral(&state.projection, &self.book, at)?;
+        let mut residual: Vec<_> = state.projection.positions()
+            .filter(|(_, position)| !position.quantity().is_zero())
+            .map(|(id, position)| FuturesLiquidationResidual {
+                position_id: id.to_owned(), instrument: position.instrument(),
+                quantity: position.quantity(), blocked_by: blocked.get(id).copied(),
+            }).collect();
+        residual.sort_by(|a, b| a.position_id.cmp(&b.position_id));
+        let stop = if !matches!(after.cash_status(), FuturesCashMarginStatus::MaintenanceDeficit
+            | FuturesCashMarginStatus::NegativeCash) {
+            FuturesLiquidationStop::MaintenanceRestored
+        } else if residual.is_empty() {
+            FuturesLiquidationStop::NoOpenPositions
+        } else if waiting {
+            FuturesLiquidationStop::AwaitingMarketUpdate
+        } else if blocked.values().any(|reason| *reason == FuturesLiquidationStop::MissingExecutionEvidence) {
+            FuturesLiquidationStop::MissingExecutionEvidence
+        } else {
+            FuturesLiquidationStop::InsufficientExecutableDepth
+        };
+        state.liquidation_report = Some(FuturesLiquidationReport {
+            at, revision: state.projection.revision(), collateral_before: before,
+            collateral_after: after, executed_slices: slices, stop, residual,
+        });
+        Ok(())
+    }
+
     fn liquidate_market(&self, state: &mut ReplayState, config: &MarketMatching, at: UnixNanos)
         -> anyhow::Result<()> {
+        let before = state.reservations.collateral(&state.projection, &self.book, at)?;
         let orders: Vec<_> = state.reservations.orders().cloned().collect();
         for order in orders {
             state.reservations.cancel(&order.id, at)?;
@@ -621,6 +687,7 @@ impl DatedFuturesClearingModule {
             .filter(|(_, position)| !position.quantity().is_zero())
             .map(|(id, _)| id.to_owned()).collect();
         let mut slices = 0_usize;
+        let mut blocked = BTreeMap::new();
         for id in positions {
             while self.cash_maintenance_breach(state, at)? {
                 let position = state.projection.position(&id).context("missing liquidation position")?;
@@ -631,8 +698,14 @@ impl DatedFuturesClearingModule {
                 let terms = self.book.resolve(config.instrument, at, at)?;
                 let depth = state.depth.as_mut().context("missing futures executable depth")?;
                 let Some(preview) = preview_cash_futures_liquidation(depth.book(), &state.projection,
-                    &self.book, &id, at, config.max_age_ns)? else { break; };
-                let Some(evidence) = config.evidence.liquidation(&id, &preview, at)? else { break; };
+                    &self.book, &id, at, config.max_age_ns)? else {
+                        blocked.insert(id.clone(), FuturesLiquidationStop::InsufficientExecutableDepth);
+                        break;
+                    };
+                let Some(evidence) = config.evidence.liquidation(&id, &preview, at)? else {
+                    blocked.insert(id.clone(), FuturesLiquidationStop::MissingExecutionEvidence);
+                    break;
+                };
                 ensure!(slices < 4096, "futures liquidation slice budget exceeded");
                 slices += 1;
                 ensure!(!evidence.available_at.is_zero() && evidence.available_at <= at
@@ -659,7 +732,7 @@ impl DatedFuturesClearingModule {
                     "futures liquidation depth changed during staged match");
             }
         }
-        Ok(())
+        self.record_liquidation_report(state, at, before, slices, &blocked, false)
     }
 
     fn match_market(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
@@ -803,6 +876,13 @@ impl DatedFuturesClearingModule {
         Ok(())
     }
 
+    /// Latest acknowledged automatic liquidation outcome. A terminal failed
+    /// attempt, if any, is instead available through cash_default().
+    #[must_use]
+    pub fn liquidation_report(&self) -> Option<FuturesLiquidationReport> {
+        self.state.borrow().committed.liquidation_report.clone()
+    }
+
     /// Terminal negative-cash evidence, distinct from the last acknowledged
     /// projection and native wallet. Reset clears this record.
     #[must_use]
@@ -889,6 +969,11 @@ impl DatedFuturesClearingModule {
         if next.clearing.next_deadline() == Some(at) {
             next.last_clearing = Some(next.clearing.advance(&mut next.projection, &self.book, at)?);
             self.assess_clearing_margin(&mut next, at)?;
+            if self.matching.as_ref().is_some_and(|config| config.liquidate)
+                && self.cash_maintenance_breach(&next, at)? && !self.market_due(&next, at) {
+                let before = next.reservations.collateral(&next.projection, &self.book, at)?;
+                self.record_liquidation_report(&mut next, at, before, 0, &BTreeMap::new(), true)?;
+            }
         }
         self.match_market(&mut next, at)?;
         Ok(next)
