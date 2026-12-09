@@ -9,6 +9,7 @@ pub mod grpc;
 pub mod market;
 pub mod market_stream;
 pub mod moex;
+pub mod orders;
 pub mod provider;
 pub mod tbank;
 

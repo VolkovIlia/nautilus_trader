@@ -54,3 +54,7 @@ The T-Bank factory now admits native SubscribeQuotes and SubscribeBookDepth (L2_
 Native fixed gRPC streams require exchange-only source and matching ACK. Closed candle timestamps represent the interval end. Anonymous trades preserve multiplicity without fabricating stable venue IDs. Failure invalidates the session; reconnection cannot prove continuity. Standalone streams are not yet DataClient subscriptions or verified against an authenticated endpoint.
 
 Closed-candle SubscribeBars/UnsubscribeBars are now routed through the native DataClient and share the bounded stream budget. On a stream failure the bar consumer stops and requires explicit history repair plus unsubscribe/resubscribe. No automatic historical gap repair, no live anonymous TradeTick conversion, and no live endpoint verification are claimed.
+
+## Order preparation and broker observations
+
+The native orders module validates explicit account, idempotency UUID, current instrument terms, broker permissions, integral lots, price grid and exact protobuf nanounits. Market instructions are initially restricted to shares/funds, limit DAY/IOC/FOK are explicit, and margin consent is disabled. PostOrder/GetOrderState normalization retains actual stage IDs, reported money and cumulative status without manufacturing fills from average prices or estimated fees. This boundary performs no network I/O or execution admission.
