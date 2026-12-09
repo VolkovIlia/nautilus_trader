@@ -91,6 +91,16 @@ impl SandboxOrderClient {
         Ok(state)
     }
 
+    pub(crate) fn retain_private_trade(&mut self,batch:crate::private_stream::PrivateTradeBatch)
+        ->anyhow::Result<()>{
+        self.journal.observe_private(batch)
+    }
+
+    pub(crate) fn retain_private_order(&mut self,state:crate::private_stream::PrivateOrderState)
+        ->anyhow::Result<()>{
+        self.journal.observe_private_state(state)
+    }
+
     /// Read access for the configured sandbox account, without changing account state.
     pub async fn account_access(&self) -> anyhow::Result<crate::accounts::AccountAccess> {
         self.client.sandbox_access(self.journal.account()).await

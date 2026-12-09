@@ -17,6 +17,7 @@ pub mod order_journal;
 pub mod orders;
 pub mod provider;
 pub mod private_stream;
+mod private_supervisor;
 pub mod reports;
 mod reconciliation;
 mod risk;

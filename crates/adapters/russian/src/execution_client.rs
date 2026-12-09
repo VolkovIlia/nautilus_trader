@@ -50,6 +50,8 @@ pub struct TBankReconciliationClient {
     account:AccountId,
     inner:Arc<Mutex<SandboxOrderClient>>,
     tasks:TaskGroup,
+    private_tasks:TaskGroup,
+    private_health:crate::private_supervisor::PrivateHealth,
     instruments:Vec<VerifiedInstrument>,
     max_pages:usize,
     connected:bool,
@@ -68,7 +70,7 @@ impl TBankReconciliationClient {
         let account=AccountId::new_checked(format!("TBANK_SANDBOX-{}",config.broker_account))?;
         let inner=SandboxOrderClient::reopen(&config.journal_path,&config.broker_account,
             config.token.clone(),config.timeout_secs)?;
-        Ok(Self{id,account,inner:Arc::new(Mutex::new(inner)),tasks:TaskGroup::new(),instruments:config.instruments.clone(),
+        Ok(Self{id,account,inner:Arc::new(Mutex::new(inner)),tasks:TaskGroup::new(),private_tasks:TaskGroup::new(),private_health:Default::default(),instruments:config.instruments.clone(),
             max_pages:config.max_operation_pages,connected:false,sandbox:None})
     }
     fn with_sandbox(mut self,config:&TBankSandboxExecutionConfig,trader:TraderId,cache:CacheView)
@@ -132,23 +134,51 @@ impl ExecutionClient for TBankReconciliationClient{
     fn generate_account_state(&self,_:Vec<AccountBalance>,_:Vec<MarginBalance>,_:bool,
         _:UnixNanos,_:Option<Params>)->anyhow::Result<()>{blocked()}
     fn start(&mut self)->anyhow::Result<()>{Ok(())}
-    fn stop(&mut self)->anyhow::Result<()>{self.connected=false;self.tasks.abort();Ok(())}
+    fn stop(&mut self)->anyhow::Result<()>{
+        self.connected=false;
+        self.private_health.clear();
+        self.private_tasks.abort();
+        self.tasks.abort();
+        Ok(())
+    }
     fn reset(&mut self)->anyhow::Result<()>{self.stop()}
     fn dispose(&mut self)->anyhow::Result<()>{self.stop()}
     async fn connect(&mut self)->anyhow::Result<()>{
-        self.connected=false;
+        ensure!(!self.connected,"disconnect before opening a new private generation");
+        self.private_health.clear();
         if !self.tasks.is_open(){
             self.tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
             self.tasks.start_generation()?;
         }
         let access=self.inner.lock().await.account_access().await?;
-        if self.sandbox.is_some(){ensure!(access.full_access,"sandbox account lacks full access");}
+        if self.sandbox.is_some(){
+            ensure!(access.full_access,"sandbox account lacks full access");
+            if !self.private_tasks.is_open(){
+                self.private_tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
+                self.private_tasks.start_generation()?;
+            }
+            ensure!(self.private_tasks.is_empty(),"previous private generation still active");
+            let (mut trades,mut orders)={
+                let owner=self.inner.lock().await;
+                tokio::try_join!(owner.private_stream(),owner.private_order_stream())?
+            };
+            tokio::try_join!(trades.acknowledge(),orders.acknowledge())?;
+            // Do not reuse health across generations: a delayed old task drop
+            // must never clear a new generation.
+            self.private_health=Default::default();
+            self.private_tasks.spawn_named("tbank-private-supervisor",
+                crate::private_supervisor::supervise(Arc::clone(&self.inner),trades,orders,
+                    self.private_health.clone(),self.private_tasks.cancellation_token()))?;
+        }
         self.connected=true;
         Ok(())
     }
     async fn disconnect(&mut self)->anyhow::Result<()>{
         self.connected=false;
+        self.private_health.clear();
+        self.private_tasks.begin_shutdown();
         self.tasks.begin_shutdown();
+        self.private_tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
         self.tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
         Ok(())
     }
@@ -157,7 +187,9 @@ impl ExecutionClient for TBankReconciliationClient{
         let mode=self.sandbox.as_ref().context("read-only reconciliation mode")?;
         ensure!(cmd.trader_id==mode.trader&&cmd.client_id.is_none_or(|id|id==self.id),
             "sandbox command routing mismatch");
+        ensure!(self.private_health.is_healthy(),"private stream generation unavailable");
         ensure!(self.tasks.len()==0,"sandbox command already in progress");
+        let health=self.private_health.clone();
         let local_positions={
             let cache=mode.cache.try_borrow()?;
             ensure!(cache.account(&self.account).is_some(),"native account not initialized");
@@ -200,6 +232,7 @@ impl ExecutionClient for TBankReconciliationClient{
                     ensure!(owner.journal().request_for_client(cmd.client_order_id).is_none(),
                         "retained order requires recovery");
                     let prepared=async{
+                        ensure!(health.is_healthy(),"private stream generation unavailable");
                         let before=owner.account_observation(&instruments).await?;
                         let order=owner.prepare_cash_command(&cmd,&manifest,&book,max_age).await?;
                         let after=owner.account_observation(&instruments).await?;
@@ -207,6 +240,7 @@ impl ExecutionClient for TBankReconciliationClient{
                         before.verify_convergence(&after,now,max_age,max_age)?;
                         after.verify_positions(&local_positions)?;
                         ensure!(owner.active_requests().await?.is_empty(),"broker active inventory changed");
+                        ensure!(health.is_healthy(),"private stream generation lost during admission");
                         Ok::<_,anyhow::Error>(order)
                     }.await;
                     let order=match prepared{
@@ -223,6 +257,7 @@ impl ExecutionClient for TBankReconciliationClient{
                     };
                     let id=order.request_id();
                     owner.submit_after_admission(order,max_age,|at|{
+                        ensure!(health.is_healthy(),"private stream generation lost before RPC");
                         let event=OrderSubmitted::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,
                             cmd.client_order_id,account,UUID4::new(),at,at);
                         sender.send(ExecutionEvent::Order(OrderEventAny::Submitted(event)))

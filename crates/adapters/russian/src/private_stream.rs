@@ -259,6 +259,23 @@ impl PrivateTradeStream{
         self.gate.stream_id=None;
     }
 
+    // Read exactly the first response before admitting a supervised session.
+    pub(crate) async fn acknowledge(&mut self)->anyhow::Result<()>{
+        ensure!(!self.gate.failed&&self.gate.stream_id.is_none(),"invalid acknowledgement state");
+        let result=async{
+            let response=tokio::time::timeout(self.heartbeat_timeout,self.stream.message()).await
+                .context("private trade acknowledgement timeout")?
+                .map_err(|s|anyhow::anyhow!("private trade stream error: {:?}",s.code()))?
+                .context("private trade stream ended before acknowledgement")?;
+            ensure!(response.ack.is_some(),"first private trade response is not acknowledgement");
+            self.gate.accept(response,get_atomic_clock_realtime().get_time_ns())?;
+            ensure!(self.gate.stream_id.is_some(),"private trade acknowledgement missing");
+            Ok(())
+        }.await;
+        if result.is_err(){self.invalidate();}
+        result
+    }
+
     /// Read a trade observation, with valid heartbeats allowed during idle periods.
     /// Cancellation of this method by the caller requires discarding the session.
     pub async fn next_batch(&mut self)->anyhow::Result<PrivateTradeBatch>{
@@ -428,6 +445,24 @@ impl PrivateOrderStream{
         Ok(Self{stream,gate:Gate::new(account)})
     }
     pub(crate) fn invalidate(&mut self){self.gate.failed=true;self.gate.stream_id=None;}
+    pub(crate) async fn acknowledge(&mut self)->anyhow::Result<()>{
+        ensure!(!self.gate.failed&&self.gate.stream_id.is_none(),"invalid acknowledgement state");
+        let result=async{
+            let response=tokio::time::timeout(Duration::from_secs(15),self.stream.message()).await
+                .context("private order acknowledgement timeout")?
+                .map_err(|s|anyhow::anyhow!("private order stream error: {:?}",s.code()))?
+                .context("private order stream ended before acknowledgement")?;
+            ensure!(response.ack.is_some()&&response.state.is_none()&&response.ping.is_none(),
+                "first private order response is not acknowledgement");
+            self.gate.accept(wire::Response{trades:None,ping:None,ack:response.ack},
+                get_atomic_clock_realtime().get_time_ns())?;
+            ensure!(self.gate.stream_id.is_some(),"private order acknowledgement missing");
+            Ok(())
+        }.await;
+        if result.is_err(){self.invalidate();}
+        result
+    }
+
     /// Read one cumulative state, validating acknowledgement and heartbeat.
     /// Dropping a pending read requires discarding the session.
     pub async fn next_state(&mut self)->anyhow::Result<PrivateOrderState>{
