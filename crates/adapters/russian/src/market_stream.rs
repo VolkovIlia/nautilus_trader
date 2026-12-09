@@ -1,0 +1,413 @@
+//! Fixed acknowledged exchange candle and anonymous trade streams.
+//! Protocol: RussianInvestments/investAPI@3eaf23a25f598fe483c913184acdbd9132bc68d2.
+//! No stable venue trade IDs are supplied by the public trade stream.
+
+use std::time::Duration;
+use anyhow::{Context, ensure};
+use jiff::Timestamp;
+use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
+use nautilus_model::data::Bar;
+use rust_decimal::Decimal;
+use tonic::Streaming;
+use crate::{BarMapping, grpc::{SubscriptionIdentity, open_stream, timestamp},
+    market::{AnonymousTrade, MarketMapping, TradeDirection}, tbank::Environment};
+
+mod wire {
+    use prost::Message;
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct Request {
+        #[prost(message, optional, tag="1")]
+        pub(super) candles: Option<CandleRequest>,
+        #[prost(message, optional, tag="3")]
+        pub(super) trades: Option<TradeRequest>,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct CandleRequest {
+        #[prost(int32, tag="1")]
+        pub(super) action: i32,
+        #[prost(message, repeated, tag="2")]
+        pub(super) instruments: Vec<CandleInstrument>,
+        #[prost(bool, tag="3")]
+        pub(super) waiting_close: bool,
+        #[prost(int32, optional, tag="9")]
+        pub(super) source: Option<i32>,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct CandleInstrument {
+        #[prost(int32, tag="2")]
+        pub(super) interval: i32,
+        #[prost(string, tag="3")]
+        pub(super) uid: String,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct TradeRequest {
+        #[prost(int32, tag="1")]
+        pub(super) action: i32,
+        #[prost(message, repeated, tag="2")]
+        pub(super) instruments: Vec<TradeInstrument>,
+        #[prost(int32, tag="3")]
+        pub(super) source: i32,
+        #[prost(bool, tag="4")]
+        pub(super) with_open_interest: bool,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct TradeInstrument {
+        #[prost(string, tag="2")]
+        pub(super) uid: String,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct Response {
+        #[prost(message, optional, tag="1")]
+        pub(super) candle_ack: Option<CandleAck>,
+        #[prost(message, optional, tag="3")]
+        pub(super) trade_ack: Option<TradeAck>,
+        #[prost(message, optional, tag="5")]
+        pub(super) candle: Option<Candle>,
+        #[prost(message, optional, tag="6")]
+        pub(super) trade: Option<Trade>,
+        #[prost(message, optional, tag="9")]
+        pub(super) ping: Option<Ping>,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct Ping {}
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct CandleAck {
+        #[prost(message, repeated, tag="2")]
+        pub(super) subscriptions: Vec<CandleSubscription>,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct CandleSubscription {
+        #[prost(int32, tag="2")]
+        pub(super) interval: i32,
+        #[prost(int32, tag="3")]
+        pub(super) status: i32,
+        #[prost(string, tag="4")]
+        pub(super) uid: String,
+        #[prost(bool, tag="5")]
+        pub(super) waiting_close: bool,
+        #[prost(string, tag="6")]
+        pub(super) stream_id: String,
+        #[prost(string, tag="7")]
+        pub(super) subscription_id: String,
+        #[prost(int32, tag="8")]
+        pub(super) action: i32,
+        #[prost(int32, optional, tag="9")]
+        pub(super) source: Option<i32>,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct TradeAck {
+        #[prost(message, repeated, tag="2")]
+        pub(super) subscriptions: Vec<TradeSubscription>,
+        #[prost(int32, tag="3")]
+        pub(super) source: i32,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct TradeSubscription {
+        #[prost(int32, tag="2")]
+        pub(super) status: i32,
+        #[prost(string, tag="3")]
+        pub(super) uid: String,
+        #[prost(string, tag="4")]
+        pub(super) stream_id: String,
+        #[prost(string, tag="5")]
+        pub(super) subscription_id: String,
+        #[prost(bool, tag="6")]
+        pub(super) with_open_interest: bool,
+        #[prost(int32, tag="7")]
+        pub(super) action: i32,
+    }
+    #[derive(Clone, Copy, PartialEq, Message)]
+    pub(super) struct Quotation {
+        #[prost(int64, tag="1")]
+        pub(super) units: i64,
+        #[prost(int32, tag="2")]
+        pub(super) nano: i32,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct Candle {
+        #[prost(int32, tag="2")]
+        pub(super) interval: i32,
+        #[prost(message, optional, tag="3")]
+        pub(super) open: Option<Quotation>,
+        #[prost(message, optional, tag="4")]
+        pub(super) high: Option<Quotation>,
+        #[prost(message, optional, tag="5")]
+        pub(super) low: Option<Quotation>,
+        #[prost(message, optional, tag="6")]
+        pub(super) close: Option<Quotation>,
+        #[prost(int64, tag="7")]
+        pub(super) volume: i64,
+        #[prost(message, optional, tag="8")]
+        pub(super) time: Option<prost_types::Timestamp>,
+        #[prost(message, optional, tag="9")]
+        pub(super) last_trade: Option<prost_types::Timestamp>,
+        #[prost(string, tag="10")]
+        pub(super) uid: String,
+        #[prost(int32, tag="19")]
+        pub(super) source: i32,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct Trade {
+        #[prost(int32, tag="2")]
+        pub(super) direction: i32,
+        #[prost(message, optional, tag="3")]
+        pub(super) price: Option<Quotation>,
+        #[prost(int64, tag="4")]
+        pub(super) quantity: i64,
+        #[prost(message, optional, tag="5")]
+        pub(super) time: Option<prost_types::Timestamp>,
+        #[prost(string, tag="6")]
+        pub(super) uid: String,
+        #[prost(int32, tag="7")]
+        pub(super) source: i32,
+    }
+}
+const EXCHANGE: i32 = 1;
+pub(crate) fn interval(minutes: usize) -> anyhow::Result<i32> {
+    match minutes {
+        1 => Ok(1), 2 => Ok(6), 3 => Ok(7), 5 => Ok(2), 10 => Ok(8),
+        15 => Ok(3), 30 => Ok(9), 60 => Ok(4), 120 => Ok(10), 240 => Ok(11),
+        _ => anyhow::bail!("unsupported candle stream interval"),
+    }
+}
+fn decimal(q: Option<wire::Quotation>) -> anyhow::Result<Decimal> {
+    let q = q.context("missing quotation")?;
+    ensure!((-999_999_999..=999_999_999).contains(&q.nano), "invalid quotation nano");
+    ensure!(q.units == 0 || q.nano == 0 || (q.units > 0) == (q.nano > 0), "mixed-sign quotation");
+    Ok(Decimal::from_i128_with_scale(i128::from(q.units)*1_000_000_000+i128::from(q.nano), 9))
+}
+#[derive(Clone, Debug)]
+enum Selection { Candles(BarMapping, String), Trades(MarketMapping) }
+impl Selection {
+    fn request(&self) -> anyhow::Result<wire::Request> {
+        match self {
+            Self::Candles(mapping, uid) => {
+                crate::common::segment(uid)?;
+                ensure!(mapping.volume_multiplier.fract().is_zero(), "lot size must be integral");
+                Ok(wire::Request { candles: Some(wire::CandleRequest {
+                    action: 1, instruments: vec![wire::CandleInstrument {
+                        interval: interval(mapping.minutes()?)?, uid: uid.clone(),
+                    }], waiting_close: true, source: Some(EXCHANGE),
+                }), trades: None })
+            }
+            Self::Trades(mapping) => {
+                mapping.validate()?;
+                Ok(wire::Request { candles: None, trades: Some(wire::TradeRequest {
+                    action: 1, instruments: vec![wire::TradeInstrument { uid: mapping.uid.clone() }],
+                    source: EXCHANGE, with_open_interest: false,
+                }) })
+            }
+        }
+    }
+}
+/// One normalized market observation; trades remain anonymous.
+#[derive(Clone, Debug)]
+pub enum MarketObservation { Candle(Bar), Trade(AnonymousTrade) }
+#[derive(Debug)]
+struct Gate {
+    selection: Selection,
+    identity: Option<SubscriptionIdentity>,
+    last: Option<UnixNanos>,
+    failed: bool,
+}
+impl Gate {
+    fn new(selection: Selection) -> Self {
+        Self { selection, identity: None, last: None, failed: false }
+    }
+    fn acknowledge(&mut self, stream_id: String, subscription_id: String) -> anyhow::Result<()> {
+        ensure!(self.identity.is_none() && !stream_id.is_empty() && !subscription_id.is_empty(),
+            "invalid or duplicate acknowledgement");
+        self.identity = Some(SubscriptionIdentity { stream_id, subscription_id });
+        Ok(())
+    }
+    fn accept(&mut self, response: wire::Response, received: UnixNanos) -> anyhow::Result<Option<MarketObservation>> {
+        ensure!(!self.failed, "stream already invalidated");
+        let result = self.inner(response, received);
+        if result.is_err() { self.failed = true; self.identity = None; }
+        result
+    }
+    fn inner(&mut self, r: wire::Response, received: UnixNanos) -> anyhow::Result<Option<MarketObservation>> {
+        let count = usize::from(r.candle_ack.is_some()) + usize::from(r.trade_ack.is_some())
+            + usize::from(r.candle.is_some()) + usize::from(r.trade.is_some()) + usize::from(r.ping.is_some());
+        ensure!(count == 1, "unexpected or ambiguous stream response");
+        if r.ping.is_some() { return Ok(None); }
+        match &self.selection {
+            Selection::Candles(mapping, uid) => {
+                if let Some(mut ack) = r.candle_ack {
+                    ensure!(ack.subscriptions.len() == 1, "unexpected candle acknowledgement");
+                    let a = ack.subscriptions.pop().context("missing candle acknowledgement")?;
+                    ensure!(a.uid == *uid && a.interval == interval(mapping.minutes()?)?
+                        && a.waiting_close && a.source == Some(EXCHANGE) && a.status == 1
+                        && a.action == 1, "candle subscription refused or mismatched");
+                    self.acknowledge(a.stream_id, a.subscription_id)?;
+                    return Ok(None);
+                }
+                ensure!(self.identity.is_some(), "candle arrived before acknowledgement");
+                let c = r.candle.context("unexpected candle stream payload")?;
+                let minutes = mapping.minutes()?;
+                ensure!(c.uid == *uid && c.source == EXCHANGE && c.interval == interval(minutes)?
+                    && c.volume >= 0, "candle identity, source, interval or volume mismatch");
+                let start = timestamp(c.time.context("missing candle start")?)?;
+                let duration = u64::try_from(minutes)?.checked_mul(60_000_000_000).context("interval overflow")?;
+                let end = start.as_u64().checked_add(duration).context("candle end overflow")?;
+                let trade = timestamp(c.last_trade.context("missing candle last trade")?)?;
+                ensure!(start.as_u64() > 0 && trade >= start && trade.as_u64() < end
+                    && end <= received.as_u64(), "unfinished or inconsistent candle");
+                let bar = mapping.convert([decimal(c.open)?, decimal(c.high)?, decimal(c.low)?, decimal(c.close)?],
+                    Decimal::from(c.volume), Timestamp::from_nanosecond(i128::from(end))?, received)?;
+                ensure!(self.last.is_none_or(|last| bar.ts_event > last), "duplicate or regressed candle");
+                self.last = Some(bar.ts_event);
+                Ok(Some(MarketObservation::Candle(bar)))
+            }
+            Selection::Trades(mapping) => {
+                if let Some(mut ack) = r.trade_ack {
+                    ensure!(ack.source == EXCHANGE && ack.subscriptions.len() == 1, "unexpected trade acknowledgement");
+                    let a = ack.subscriptions.pop().context("missing trade acknowledgement")?;
+                    mapping.identity(&a.uid)?;
+                    ensure!(a.status == 1 && a.action == 1 && !a.with_open_interest, "trade acknowledgement mismatch");
+                    self.acknowledge(a.stream_id, a.subscription_id)?;
+                    return Ok(None);
+                }
+                ensure!(self.identity.is_some(), "trade arrived before acknowledgement");
+                let trade = r.trade.context("unexpected trade stream payload")?;
+                mapping.identity(&trade.uid)?;
+                ensure!(trade.source == EXCHANGE, "non-exchange trade");
+                let ts_event = timestamp(trade.time.context("missing trade timestamp")?)?;
+                ensure!(ts_event.as_u64() > 0 && ts_event <= received &&
+                    self.last.is_none_or(|last| ts_event >= last), "invalid or regressed trade timestamp");
+                let direction = match trade.direction {
+                    0 => Some(TradeDirection::Unspecified), 1 => Some(TradeDirection::Buy),
+                    2 => Some(TradeDirection::Sell), _ => anyhow::bail!("unknown trade direction"),
+                };
+                let observation = AnonymousTrade { instrument: mapping.instrument,
+                    price: mapping.price_decimal(decimal(trade.price)?)?, quantity: mapping.quantity_lots(trade.quantity)?,
+                    direction, ts_event, ts_init: received };
+                self.last = Some(ts_event);
+                Ok(Some(MarketObservation::Trade(observation)))
+            }
+        }
+    }
+}
+/// Fixed acknowledged session. No gap recovery is implied.
+pub struct MarketStream { stream: Streaming<wire::Response>, gate: Gate, timeout: Duration }
+impl std::fmt::Debug for MarketStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarketStream").field("gate", &self.gate).finish_non_exhaustive()
+    }
+}
+impl MarketStream {
+    async fn connect(environment: Environment, token: SecretString, selection: Selection, timeout_secs: u64)
+        -> anyhow::Result<Self> {
+        ensure!((1..=120).contains(&timeout_secs), "invalid stream timeout");
+        let timeout = Duration::from_secs(timeout_secs);
+        let stream = open_stream(environment, token, selection.request()?, timeout).await?;
+        Ok(Self { stream, gate: Gate::new(selection), timeout })
+    }
+    /// Subscribe to complete exchange intraday candles.
+    pub async fn candles(environment: Environment, token: SecretString, mapping: BarMapping,
+        uid: String, timeout_secs: u64) -> anyhow::Result<Self> {
+        Self::connect(environment, token, Selection::Candles(mapping, uid), timeout_secs).await
+    }
+    /// Subscribe to anonymous exchange trades.
+    pub async fn trades(environment: Environment, token: SecretString, mapping: MarketMapping,
+        timeout_secs: u64) -> anyhow::Result<Self> {
+        Self::connect(environment, token, Selection::Trades(mapping), timeout_secs).await
+    }
+    #[must_use]
+    pub fn identity(&self) -> Option<&SubscriptionIdentity> { self.gate.identity.as_ref() }
+    /// Read the next observation; pings do not extend the wait.
+    pub async fn next_observation(&mut self) -> anyhow::Result<MarketObservation> {
+        ensure!(!self.gate.failed, "stream already invalidated");
+        let result = tokio::time::timeout(self.timeout, async {
+            loop {
+                let response = self.stream.message().await
+                    .map_err(|status| anyhow::anyhow!("T-Bank stream failure: {:?}", status.code()))?
+                    .context("T-Bank stream ended")?;
+                if let Some(value) = self.gate.accept(response, get_atomic_clock_realtime().get_time_ns())? {
+                    return Ok(value);
+                }
+            }
+        }).await;
+        match result {
+            Ok(Ok(value)) => Ok(value),
+            failure => {
+                self.gate.failed = true; self.gate.identity = None;
+                match failure {
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => anyhow::bail!("T-Bank observation timeout"),
+                    Ok(Ok(_)) => unreachable!(),
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+    fn mapping() -> MarketMapping {
+        MarketMapping { instrument: "SBER.MOEX".parse().unwrap(), uid: "uid".into(),
+            price_precision: 2, size_precision: 0, lot_size: 10 }
+    }
+    fn bar_mapping() -> BarMapping {
+        BarMapping { bar_type: "SBER.MOEX-1-MINUTE-LAST-EXTERNAL".parse().unwrap(),
+            price_precision: 2, size_precision: 0, volume_multiplier: Decimal::from(10) }
+    }
+    fn trade_ack() -> wire::Response {
+        wire::Response { trade_ack: Some(wire::TradeAck { source: EXCHANGE,
+            subscriptions: vec![wire::TradeSubscription { status: 1, uid: "uid".into(),
+                stream_id: "s".into(), subscription_id: "sub".into(), with_open_interest: false, action: 1 }] }),
+            ..Default::default() }
+    }
+    fn trade() -> wire::Response {
+        wire::Response { trade: Some(wire::Trade { direction: 1, price: Some(wire::Quotation { units: 100, nano: 0 }),
+            quantity: 3, time: Some(prost_types::Timestamp { seconds: 10, nanos: 0 }),
+            uid: "uid".into(), source: EXCHANGE }), ..Default::default() }
+    }
+    fn candle_ack() -> wire::Response {
+        wire::Response { candle_ack: Some(wire::CandleAck { subscriptions: vec![wire::CandleSubscription {
+            interval: 1, status: 1, uid: "uid".into(), waiting_close: true,
+            stream_id: "s".into(), subscription_id: "sub".into(), action: 1, source: Some(EXCHANGE),
+        }] }), ..Default::default() }
+    }
+    fn candle() -> wire::Response {
+        let q = Some(wire::Quotation { units: 100, nano: 0 });
+        wire::Response { candle: Some(wire::Candle { interval: 1, open: q, high: q, low: q, close: q,
+            volume: 3, time: Some(prost_types::Timestamp { seconds: 60, nanos: 0 }),
+            last_trade: Some(prost_types::Timestamp { seconds: 119, nanos: 0 }), uid: "uid".into(),
+            source: EXCHANGE }), ..Default::default() }
+    }
+    #[test]
+    fn trades_preserve_equal_observations_and_refuse_before_ack() {
+        let received = 11_000_000_000_u64.into();
+        let mut gate = Gate::new(Selection::Trades(mapping()));
+        assert!(gate.accept(trade(), received).is_err());
+        let mut gate = Gate::new(Selection::Trades(mapping()));
+        assert!(gate.accept(trade_ack(), received).unwrap().is_none());
+        for _ in 0..2 {
+            let MarketObservation::Trade(value) = gate.accept(trade(), received).unwrap().unwrap() else { panic!("trade expected") };
+            assert_eq!(value.quantity.as_decimal(), Decimal::from(30));
+        }
+    }
+    #[test]
+    fn candle_close_timestamp_volume_and_duplicate_rejection() {
+        let mut gate = Gate::new(Selection::Candles(bar_mapping(), "uid".into()));
+        let received = 121_000_000_000_u64.into();
+        assert!(gate.accept(candle_ack(), received).unwrap().is_none());
+        let MarketObservation::Candle(bar) = gate.accept(candle(), received).unwrap().unwrap() else { panic!("bar expected") };
+        assert_eq!(bar.ts_event.as_u64(), 120_000_000_000);
+        assert_eq!(bar.volume.as_decimal(), Decimal::from(30));
+        assert!(gate.accept(candle(), received).is_err());
+        assert!(gate.identity.is_none());
+        let mut gate = Gate::new(Selection::Candles(bar_mapping(), "uid".into()));
+        gate.accept(candle_ack(), received).unwrap();
+        assert!(gate.accept(candle(), 119_000_000_000_u64.into()).is_err());
+    }
+    #[test]
+    fn subscription_wire_tags_pin_exchange_and_closed_candles() {
+        let req = Selection::Candles(bar_mapping(), "uid".into()).request().unwrap();
+        assert_eq!(req.encode_to_vec(), vec![0x0a,0x0f,0x08,1,0x12,7,0x10,1,0x1a,3,b'u',b'i',b'd',0x18,1,0x48,1]);
+        let req = Selection::Trades(mapping()).request().unwrap();
+        assert_eq!(req.encode_to_vec(), vec![0x1a,0x0b,0x08,1,0x12,5,0x12,3,b'u',b'i',b'd',0x18,1]);
+    }
+}

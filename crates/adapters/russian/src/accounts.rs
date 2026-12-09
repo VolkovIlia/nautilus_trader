@@ -1,0 +1,435 @@
+//! Account-scoped broker observations. No cash or position is invented from
+//! absent metadata, and portfolio valuation is not a cash balance.
+//! Protocol: RussianInvestments/investAPI@3eaf23a25f598fe483c913184acdbd9132bc68d2.
+
+use std::collections::{HashMap, HashSet};
+use anyhow::{Context, ensure};
+use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_model::{financial::ExactMoney, types::{Currency,Money,AccountBalance}, identifiers::InstrumentId};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{common::segment, provider::{InstrumentFamily, VerifiedInstrument},
+    tbank::{Quotation, TBankClient, integer}};
+
+/// Explicit receipt window, not a venue-effective account timestamp.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObservationWindow {
+    pub started_at: UnixNanos,
+    pub received_at: UnixNanos,
+}
+
+impl ObservationWindow {
+    fn validate(self, as_of: UnixNanos, max_age_ns: u64, max_rpc_ns: u64) -> anyhow::Result<()> {
+        ensure!(self.started_at <= self.received_at && self.received_at <= as_of &&
+            as_of.as_u64() - self.started_at.as_u64() <= max_age_ns &&
+            self.received_at.as_u64() - self.started_at.as_u64() <= max_rpc_ns,
+            "stale, future or excessively slow account observation");
+        Ok(())
+    }
+}
+
+/// Complete reported inventory row. Quantity is in native security units,
+/// not lots. Imported history and acquisition basis are deliberately unknown.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Holding {
+    pub instrument: InstrumentId,
+    pub uid: String,
+    pub position_uid: String,
+    pub terms_id: String,
+    pub unblocked: i64,
+    pub blocked: i64,
+    pub quantity: i64,
+}
+
+/// Portfolio currency rows are retained separately from reported currency money.
+/// Their instrument UID is not an ISO currency code.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReportedCurrency {
+    pub uid: String,
+    pub position_uid: String,
+    pub quantity: Decimal,
+}
+
+/// Current reported account access.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountAccess {
+    pub account: String,
+    pub full_access: bool,
+    pub window: ObservationWindow,
+}
+
+/// A pair of independently read broker responses. No atomic broker snapshot is implied.
+#[derive(Clone, Debug)]
+pub struct AccountObservation {
+    pub account: String,
+    pub positions_window: ObservationWindow,
+    pub portfolio_window: ObservationWindow,
+    pub holdings: Vec<Holding>,
+    pub money: Vec<ExactMoney>,
+    pub blocked_money: Vec<ExactMoney>,
+    pub currency_rows: Vec<ReportedCurrency>,
+    pub reported_portfolio_value: Option<ExactMoney>,
+}
+
+#[derive(Deserialize)]
+struct WireMoney {
+    currency: String,
+    #[serde(flatten)] value: Quotation,
+}
+impl WireMoney {
+    fn exact(self) -> anyhow::Result<ExactMoney> {
+        let d = self.value.decimal()?;
+        // Quotation decoding is exactly scale 9, not floating point.
+        ensure!(d.scale() == 9, "unexpected money precision");
+        Ok(ExactMoney { currency: self.currency.to_ascii_uppercase().parse::<Currency>()?,
+            amount_nanos: d.mantissa() })
+    }
+}
+#[derive(Deserialize)]
+struct Accounts {
+    #[serde(default)] accounts: Vec<WireAccount>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase")]
+struct WireAccount { id: String, status: String, access_level: String }
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase")]
+struct PositionRow {
+    instrument_uid: String,
+    position_uid: String,
+    balance: Option<Value>,
+    blocked: Option<Value>,
+    #[serde(default)] exchange_blocked: bool,
+    #[serde(default)] instrument_type: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase")]
+struct Positions {
+    account_id: String,
+    #[serde(default)] limits_loading_in_progress: bool,
+    #[serde(default)] money: Vec<WireMoney>,
+    #[serde(default)] blocked: Vec<WireMoney>,
+    #[serde(default)] securities: Vec<PositionRow>,
+    #[serde(default)] futures: Vec<PositionRow>,
+    #[serde(default)] options: Vec<PositionRow>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase")]
+struct PortfolioRow {
+    instrument_uid: String,
+    position_uid: String,
+    instrument_type: String,
+    quantity: Quotation,
+    #[serde(default)] blocked:bool,
+    blocked_lots:Option<Quotation>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase")]
+struct Portfolio {
+    account_id: String,
+    #[serde(default)] positions: Vec<PortfolioRow>,
+    #[serde(default)] virtual_positions: Vec<Value>,
+    total_amount_portfolio: Option<WireMoney>,
+}
+
+fn now() -> UnixNanos { get_atomic_clock_realtime().get_time_ns() }
+
+fn cash(rows: Vec<WireMoney>, blocked: bool) -> anyhow::Result<Vec<ExactMoney>> {
+    let mut seen = HashSet::new();
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        let m = row.exact()?;
+        ensure!(seen.insert(m.currency), "duplicate reported currency");
+        ensure!(!blocked || m.amount_nanos >= 0, "negative blocked money");
+        result.push(m);
+    }
+    result.sort_unstable_by(|a,b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
+    Ok(result)
+}
+
+fn access(account: &str, value: Value, window: ObservationWindow) -> anyhow::Result<AccountAccess> {
+    let response: Accounts = serde_json::from_value(value)?;
+    let mut seen = HashSet::new();
+    let mut result = None;
+    for row in response.accounts {
+        ensure!(!row.id.is_empty() && seen.insert(row.id.clone()), "duplicate or missing account identity");
+        if row.id == account {
+            ensure!(row.status == "ACCOUNT_STATUS_OPEN", "account is not open");
+            let full_access = match row.access_level.as_str() {
+                "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS" => true,
+                "ACCOUNT_ACCESS_LEVEL_READ_ONLY" => false,
+                _ => anyhow::bail!("account access unavailable"),
+            };
+            result = Some(AccountAccess { account: account.to_owned(), full_access, window });
+        }
+    }
+    result.context("configured sandbox account absent")
+}
+
+fn family_name(family: InstrumentFamily) -> &'static str {
+    match family {
+        InstrumentFamily::Share => "share",
+        InstrumentFamily::Fund => "etf",
+        InstrumentFamily::Currency => "currency",
+        InstrumentFamily::Bond => "bond",
+        InstrumentFamily::Future => "futures",
+    }
+}
+
+fn decode(account: &str, positions: Value, portfolio: Value, verified: &[VerifiedInstrument],
+    windows: (ObservationWindow, ObservationWindow)) -> anyhow::Result<AccountObservation> {
+    let p: Positions = serde_json::from_value(positions)?;
+    let f: Portfolio = serde_json::from_value(portfolio)?;
+    ensure!(p.account_id == account && f.account_id == account, "broker account echo mismatch");
+    ensure!(!p.limits_loading_in_progress && f.virtual_positions.is_empty(),
+        "incomplete limits or virtual positions");
+    ensure!(p.options.is_empty(), "option holdings lack verified instrument authority");
+    let mut by_uid = HashMap::new();
+    let mut native_ids = HashSet::new();
+    let mut position_ids = HashSet::new();
+    for item in verified {
+        ensure!(by_uid.insert(item.manifest.mapping.uid.as_str(), item).is_none() &&
+            native_ids.insert(item.manifest.mapping.instrument) &&
+            position_ids.insert(item.manifest.position_uid.as_str()), "duplicate verified identity");
+    }
+    let mut holdings = Vec::new();
+    let mut seen_uid = HashSet::new();
+    let mut seen_position = HashSet::new();
+    for (future, rows) in [(false, p.securities), (true, p.futures)] {
+        for row in rows {
+            let item = by_uid.get(row.instrument_uid.as_str()).context("unmapped broker holding")?;
+            ensure!(item.manifest.position_uid == row.position_uid &&
+                (item.manifest.family == InstrumentFamily::Future) == future &&
+                (row.instrument_type.is_empty() || row.instrument_type == family_name(item.manifest.family)),
+                "holding identity or family mismatch");
+            ensure!(!row.exchange_blocked, "exchange-blocked holding requires explicit handling");
+            ensure!(seen_uid.insert(row.instrument_uid.clone()) &&
+                seen_position.insert(row.position_uid.clone()), "duplicate broker holding");
+            // Proto3 JSON permits omission of zero scalar fields.
+            let unblocked = row.balance.as_ref().map(integer).transpose()?.unwrap_or(0);
+            let blocked = row.blocked.as_ref().map(integer).transpose()?.unwrap_or(0);
+            ensure!(blocked >= 0, "negative blocked holding");
+            let quantity = unblocked.checked_add(blocked).context("holding quantity overflow")?;
+            holdings.push(Holding { instrument: item.manifest.mapping.instrument, uid: row.instrument_uid,
+                position_uid: row.position_uid, terms_id: item.terms_id.clone(), unblocked, blocked, quantity });
+        }
+    }
+    let holdings_by_uid: HashMap<_,_> = holdings.iter().map(|h| (h.uid.as_str(), h)).collect();
+    let mut portfolio_uids = HashSet::new();
+    let mut portfolio_positions = HashSet::new();
+    let mut currency_rows = Vec::new();
+    for row in f.positions {
+        ensure!(!row.instrument_uid.is_empty() && !row.position_uid.is_empty() &&
+            portfolio_uids.insert(row.instrument_uid.clone()) &&
+            portfolio_positions.insert(row.position_uid.clone()), "duplicate or missing portfolio identity");
+        ensure!(!row.blocked && row.blocked_lots.as_ref().map(Quotation::decimal).transpose()?.is_none_or(|q|q.is_zero()),
+            "blocked portfolio row unsupported");
+        let quantity = row.quantity.decimal()?;
+        if row.instrument_type == "currency" {
+            ensure!(!seen_uid.contains(&row.instrument_uid) && !seen_position.contains(&row.position_uid),
+                "portfolio currency conflicts with security inventory");
+            currency_rows.push(ReportedCurrency { uid: row.instrument_uid, position_uid: row.position_uid, quantity });
+        } else {
+            let h = holdings_by_uid.get(row.instrument_uid.as_str()).context("portfolio holding lacks Positions authority")?;
+            let item = by_uid.get(row.instrument_uid.as_str()).context("unmapped portfolio row")?;
+            ensure!(row.position_uid == h.position_uid && quantity == Decimal::from(h.quantity) &&
+                row.instrument_type == family_name(item.manifest.family), "portfolio inventory disagrees with Positions");
+        }
+    }
+    for h in &holdings {
+        ensure!(h.quantity == 0 || portfolio_uids.contains(&h.uid), "nonzero holding absent from portfolio");
+    }
+    holdings.sort_unstable_by(|a,b| a.uid.cmp(&b.uid));
+    currency_rows.sort_unstable_by(|a,b| a.uid.cmp(&b.uid));
+    Ok(AccountObservation { account: account.into(), positions_window: windows.0, portfolio_window: windows.1,
+        holdings, money: cash(p.money,false)?, blocked_money: cash(p.blocked,true)?,
+        currency_rows, reported_portfolio_value: f.total_amount_portfolio.map(WireMoney::exact).transpose()? })
+}
+
+impl AccountObservation {
+    /// Compare two complete reads of the same account inside an explicit observation budget.
+    /// This is convergence evidence, not proof of atomicity or trading readiness.
+    pub fn verify_convergence(&self, later: &Self, as_of: UnixNanos,
+        max_age_ns: u64, max_rpc_ns: u64) -> anyhow::Result<()> {
+        ensure!(max_age_ns > 0 && max_rpc_ns > 0, "explicit observation budget required");
+        for w in [self.positions_window,self.portfolio_window,later.positions_window,later.portfolio_window] {
+            w.validate(as_of,max_age_ns,max_rpc_ns)?;
+        }
+        ensure!(self.account == later.account &&
+            self.positions_window.received_at <= self.portfolio_window.started_at &&
+            self.portfolio_window.received_at <= later.positions_window.started_at &&
+            later.positions_window.received_at <= later.portfolio_window.started_at,
+            "account observation scope or chronology mismatch");
+        ensure!(self.holdings == later.holdings && self.money == later.money &&
+            self.blocked_money == later.blocked_money && self.currency_rows == later.currency_rows,
+            "account inventory changed between observations");
+        Ok(())
+    }
+
+    /// Match nonzero native quantities exactly. No inferred historical basis is created.
+    pub fn verify_positions(&self, local: &HashMap<InstrumentId, Decimal>) -> anyhow::Result<()> {
+        let observed: HashMap<_,_> = self.holdings.iter().filter(|h| h.quantity != 0)
+            .map(|h| (h.instrument, Decimal::from(h.quantity))).collect();
+        let local: HashMap<_,_> = local.iter().filter(|(_,q)| !q.is_zero())
+            .map(|(id,q)| (*id,*q)).collect();
+        ensure!(observed == local, "native and broker position quantities disagree");
+        Ok(())
+    }
+}
+
+
+/// Independent withdrawal observation. These amounts are not assumed to be
+/// interchangeable with tradable cash when any encumbrance exists.
+#[derive(Clone,Debug)]
+pub(crate) struct WithdrawalObservation {
+    window:ObservationWindow,
+    money:Vec<ExactMoney>,
+    blocked:Vec<ExactMoney>,
+    guarantee:Vec<ExactMoney>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase")]
+struct Withdrawal {
+    #[serde(default)] money:Vec<WireMoney>,
+    #[serde(default)] blocked:Vec<WireMoney>,
+    #[serde(default)] blocked_guarantee:Vec<WireMoney>,
+}
+impl WithdrawalObservation {
+    fn decode(value:Value,window:ObservationWindow)->anyhow::Result<Self>{
+        let w:Withdrawal=serde_json::from_value(value)?;
+        Ok(Self{window,money:cash(w.money,false)?,blocked:cash(w.blocked,true)?,
+            guarantee:cash(w.blocked_guarantee,true)?})
+    }
+}
+
+/// Narrow bootstrap policy: one explicit RUB wallet, no security positions,
+/// no blocks, matching independent withdrawal balances and repeated reads.
+/// Caller separately verifies complete ordinary/stop inventory and scope.
+pub(crate) fn empty_cash_balance(before:&AccountObservation,left:&WithdrawalObservation,
+    after:&AccountObservation,right:&WithdrawalObservation,as_of:UnixNanos,max_age_ns:u64)
+    ->anyhow::Result<AccountBalance>{
+    ensure!(after.holdings.iter().all(|h|h.quantity==0&&h.blocked==0&&h.unblocked==0),
+        "existing holdings require explicit position adoption");
+    unencumbered_cash_balance(before,left,after,right,as_of,max_age_ns)
+}
+
+/// Current unencumbered RUB account check. Does not infer historical basis.
+pub(crate) fn unencumbered_cash_balance(before:&AccountObservation,left:&WithdrawalObservation,
+    after:&AccountObservation,right:&WithdrawalObservation,as_of:UnixNanos,max_age_ns:u64)
+    ->anyhow::Result<AccountBalance>{
+    before.verify_convergence(after,as_of,max_age_ns,max_age_ns)?;
+    left.window.validate(as_of,max_age_ns,max_age_ns)?;
+    right.window.validate(as_of,max_age_ns,max_age_ns)?;
+    ensure!(before.portfolio_window.received_at<=left.window.started_at
+        &&left.window.received_at<=after.positions_window.started_at
+        &&after.portfolio_window.received_at<=right.window.started_at,
+        "withdrawal/account observations out of order");
+    ensure!(after.holdings.iter().all(|h|h.quantity>=0&&h.blocked==0&&h.unblocked==h.quantity),
+        "short or encumbered holdings unsupported");
+    ensure!(after.currency_rows.iter().all(|row|row.quantity>=Decimal::ZERO),
+        "negative reported portfolio currency quantity");
+    ensure!(after.money.len()==1&&after.money[0].currency.code.as_str()=="RUB"
+        &&after.money[0].amount_nanos>=0,"one explicit nonnegative RUB wallet required");
+    ensure!(left.money==after.money&&right.money==after.money,
+        "Positions and WithdrawLimits money disagree");
+    let currency=after.money[0].currency;
+    for blocks in [&after.blocked_money,&left.blocked,&left.guarantee,&right.blocked,&right.guarantee]{
+        ensure!(blocks.iter().all(|m|m.currency==currency&&m.amount_nanos==0),
+            "cash or guarantee encumbrance present");
+    }
+    let amount=Decimal::try_from_i128_with_scale(after.money[0].amount_nanos,9)?;
+    let money=Money::from_decimal_exact(amount,currency)?;
+    ensure!(money.as_decimal()==amount,"cash amount not exactly representable");
+    Ok(AccountBalance::new_checked(money,Money::zero(currency),money)?)
+}
+
+impl TBankClient {
+    pub(crate) async fn sandbox_access(&self, account: &str) -> anyhow::Result<AccountAccess> {
+        segment(account)?;
+        let started_at = now();
+        let raw = self.post("SandboxService","GetSandboxAccounts",json!({})).await?;
+        access(account,raw,ObservationWindow { started_at, received_at: now() })
+    }
+
+    pub(crate) async fn sandbox_withdrawal(&self,account:&str)->anyhow::Result<WithdrawalObservation>{
+        segment(account)?;
+        let started_at=now();
+        let raw=self.post("SandboxService","GetSandboxWithdrawLimits",json!({"accountId":account})).await?;
+        WithdrawalObservation::decode(raw,ObservationWindow{started_at,received_at:now()})
+    }
+
+    pub(crate) async fn sandbox_no_stops(&self,account:&str)->anyhow::Result<()>{
+        segment(account)?;
+        let raw=self.post("SandboxService","GetSandboxStopOrders",
+            json!({"accountId":account,"status":"STOP_ORDER_STATUS_ACTIVE"})).await?;
+        ensure!(raw.is_object()&&raw.get("stopOrders").is_none_or(|v|
+            v.as_array().is_some_and(Vec::is_empty)),"active or malformed stop inventory");
+        Ok(())
+    }
+
+    pub(crate) async fn sandbox_observation(&self, account: &str, verified: &[VerifiedInstrument])
+        -> anyhow::Result<AccountObservation> {
+        segment(account)?;
+        let started_at = now();
+        let positions = self.post("SandboxService","GetSandboxPositions",json!({"accountId":account})).await?;
+        let positions_window = ObservationWindow { started_at, received_at: now() };
+        let started_at = now();
+        let portfolio = self.post("SandboxService","GetSandboxPortfolio",json!({"accountId":account})).await?;
+        let portfolio_window = ObservationWindow { started_at, received_at: now() };
+        decode(account,positions,portfolio,verified,(positions_window,portfolio_window))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn window(a:u64,b:u64)->ObservationWindow { ObservationWindow { started_at:a.into(), received_at:b.into() } }
+    #[test]
+    fn bootstrap_requires_explicit_agreeing_unencumbered_wallets(){
+        let p=json!({"accountId":"a","money":[{"currency":"rub","units":"100"}]});
+        let f=json!({"accountId":"a"});
+        let before=decode("a",p.clone(),f.clone(),&[],(window(1,2),window(2,3))).unwrap();
+        let after=decode("a",p,f,&[],(window(5,6),window(6,7))).unwrap();
+        let w=json!({"money":[{"currency":"rub","units":"100"}]});
+        let left=WithdrawalObservation::decode(w.clone(),window(3,4)).unwrap();
+        let right=WithdrawalObservation::decode(w,window(7,8)).unwrap();
+        let balance=empty_cash_balance(&before,&left,&after,&right,8_u64.into(),10).unwrap();
+        assert_eq!(balance.total.as_decimal(),Decimal::from(100));
+        assert_eq!(balance.free,balance.total);
+        assert!(balance.locked.as_decimal().is_zero());
+        let blocked=WithdrawalObservation::decode(json!({"money":[{"currency":"rub","units":"100"}],
+            "blockedGuarantee":[{"currency":"rub","units":"1"}]}),window(7,8)).unwrap();
+        assert!(empty_cash_balance(&before,&left,&after,&blocked,8_u64.into(),10).is_err());
+        let absent=WithdrawalObservation::decode(json!({}),window(7,8)).unwrap();
+        assert!(empty_cash_balance(&before,&left,&after,&absent,8_u64.into(),10).is_err());
+    }
+
+    #[test]
+    fn cash_preserves_reported_components_without_wallet_inference() {
+        let p=json!({"accountId":"a","money":[{"currency":"rub","units":"100"}],
+            "blocked":[{"currency":"rub","units":"10"}]});
+        let f=json!({"accountId":"a","totalAmountPortfolio":{"currency":"rub","units":"200"},
+            "positions":[{"instrumentUid":"fx","positionUid":"fx-pos","instrumentType":"currency",
+            "quantity":{"units":"100"}}]});
+        let before=decode("a",p.clone(),f.clone(),&[],(window(1,2),window(2,3))).unwrap();
+        let after=decode("a",p.clone(),f.clone(),&[],(window(4,5),window(5,6))).unwrap();
+        assert_eq!(before.money[0].amount_nanos,100_000_000_000);
+        assert_eq!(before.blocked_money[0].amount_nanos,10_000_000_000);
+        assert_eq!(before.currency_rows[0].quantity,Decimal::from(100));
+        assert!(before.verify_convergence(&after,6_u64.into(),10,2).is_ok());
+        assert!(before.verify_convergence(&after,6_u64.into(),2,2).is_err());
+        let mut changed=p;
+        changed["money"][0]["units"]=json!("90");
+        let changed=decode("a",changed,f,&[],(window(4,5),window(5,6))).unwrap();
+        assert!(before.verify_convergence(&changed,6_u64.into(),10,2).is_err());
+    }
+    #[test]
+    fn missing_scope_and_loading_never_admit_empty_inventory() {
+        let p=json!({"accountId":"a","limitsLoadingInProgress":true});
+        let f=json!({"accountId":"a"});
+        assert!(decode("a",p,f.clone(),&[],(window(1,2),window(2,3))).is_err());
+        assert!(decode("a",json!({"accountId":"other"}),f,&[],(window(1,2),window(2,3))).is_err());
+    }
+}

@@ -16,6 +16,9 @@
 //! Simulation module trait for extending backtesting with custom venue behaviors.
 
 pub mod cfd_swap;
+pub mod dated_bond_settlement;
+pub mod dated_cash;
+pub mod dated_dividend;
 pub mod fx_rollover;
 
 use std::{
@@ -144,6 +147,8 @@ impl Debug for SimulationModuleHandle {
 }
 
 impl SimulationModule for SimulationModuleHandle {
+    fn scheduled_deadlines(&self) -> Vec<UnixNanos> { self.0.scheduled_deadlines() }
+
     fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
         self.0.pre_process(data)
     }
@@ -260,6 +265,10 @@ pub enum AccountAdjustmentOutcome {
 /// Modules use interior mutability (`Cell`/`RefCell`) for state since they
 /// are stored inside `SimulatedExchange` and invoked through shared references.
 pub trait SimulationModule {
+    /// Explicit simulation-clock deadlines, including those with no market data.
+    /// Existing data-driven modules need not declare deadlines.
+    fn scheduled_deadlines(&self) -> Vec<UnixNanos> { Vec::new() }
+
     /// Pre-processes market data before matching engine processing.
     ///
     /// # Errors

@@ -1,0 +1,707 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+//! Scheduled replay of externally confirmed bond executions in a dedicated
+//! simulated cash account. No synthetic orders or native positions are emitted.
+
+use std::{cell::RefCell, collections::{BTreeMap, HashSet}};
+
+use anyhow::{Context, ensure};
+use nautilus_core::UnixNanos;
+use nautilus_model::{
+    accounts::Account,
+    data::Data,
+    financial::{
+        CashAuthority, ClaimPayment, DatedTerms, Entitlement, ExactMoney, FinancialAction, FinancialEvent,
+        FinancialPosition, FinancialProjection, FinancialScope, PublishedBondQuote, QuoteConvention,
+        RightKind, TermsBook,
+    },
+    identifiers::{AccountId, InstrumentId, Venue},
+    types::{Currency, Money},
+};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+use super::{AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleResult};
+
+/// Confirmed historical execution with explicit trade and settlement clocks.
+/// The owner authenticates all supplied source evidence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledBondExecution {
+    pub execution_id: String,
+    pub position_id: String,
+    pub trade_id: String,
+    pub source_sha256: String,
+    pub quote: PublishedBondQuote,
+    pub delta: Decimal,
+    pub commission: ExactMoney,
+}
+
+/// Published coupon terms with explicit, retained title and acquisition-basis evidence.
+/// Only coincident record/ex cutoffs and known gross payments are supported.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledBondCoupon {
+    pub source_sha256: String,
+    pub available_at: UnixNanos,
+    pub entitlement: Entitlement,
+}
+
+/// Explicit principal cash per financial position cycle, not an inferred nominal payment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledBondPrincipal {
+    pub action_id: String,
+    pub instrument: InstrumentId,
+    pub previous_terms_id: String,
+    pub terms_id: String,
+    pub source_sha256: String,
+    pub effective_at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub payments: Vec<(String, ExactMoney)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Boundary {
+    Reserve(usize),
+    Settle(usize),
+    DetachCoupon(usize),
+    PayCoupon(usize),
+    Principal(usize),
+}
+
+#[derive(Debug)]
+struct State {
+    next: usize,
+    projection: FinancialProjection,
+    pending: Option<(FinancialProjection, usize)>,
+    failed: bool,
+}
+
+/// Native simulation-clock adapter for the existing bond projection. Only an
+/// isolated RUB account without native orders or positions is supported: the
+/// projection owns bond title, and the exchange owns the mirrored cash wallet.
+#[derive(Debug)]
+pub struct DatedBondSettlementModule {
+    venue: Venue,
+    account: AccountId,
+    currency: Currency,
+    scope: FinancialScope,
+    opening: ExactMoney,
+    book: TermsBook,
+    executions: Vec<ScheduledBondExecution>,
+    coupons: Vec<ScheduledBondCoupon>,
+    principals: Vec<ScheduledBondPrincipal>,
+    schedule: Vec<(UnixNanos, Boundary)>,
+    state: RefCell<State>,
+}
+
+fn native_money(value: ExactMoney) -> anyhow::Result<Money> {
+    let decimal = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
+    let money = Money::from_decimal_exact(decimal, value.currency)?;
+    ensure!(money.as_decimal() == decimal, "inexact native bond cash amount");
+    Ok(money)
+}
+
+impl DatedBondSettlementModule {
+    /// Build immutable execution boundaries. Settlement precedes new reserves
+    /// at a shared timestamp; execution ID provides deterministic ordering.
+    ///
+    /// # Errors
+    /// Rejects malformed, duplicated or out-of-scope executions and opening cash.
+    pub fn new(
+        venue: Venue,
+        account: AccountId,
+        dataset: String,
+        opening: ExactMoney,
+        terms: Vec<DatedTerms>,
+        executions: Vec<ScheduledBondExecution>,
+    ) -> anyhow::Result<Self> {
+        ensure!(!executions.is_empty() && executions.len() <= 2048, "invalid bond execution schedule");
+        ensure!(opening.currency.code.as_str() == "RUB" && opening.amount_nanos >= 0,
+            "nonnegative RUB opening cash required");
+        native_money(opening)?;
+        let book = TermsBook::new(terms)?;
+        let scope = FinancialScope {
+            dataset, environment: "backtest".into(), account: account.to_string(),
+        };
+        let projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![opening])?;
+        let mut ids = HashSet::new();
+        let mut trades = HashSet::new();
+        let mut schedule = Vec::with_capacity(executions.len() * 2);
+        for (i, execution) in executions.iter().enumerate() {
+            let quote = &execution.quote;
+            ensure!(quote.instrument.venue == venue && !quote.trade_at.is_zero()
+                && quote.trade_at < quote.settlement_at && quote.available_at <= quote.trade_at
+                && execution.commission.currency == opening.currency && !execution.delta.is_zero(),
+                "invalid bond execution scope or chronology");
+            ensure!(!execution.execution_id.is_empty() && execution.execution_id.len() <= 480
+                && execution.execution_id.trim() == execution.execution_id
+                && !execution.execution_id.chars().any(char::is_control)
+                && ids.insert(&execution.execution_id)
+                && trades.insert((quote.instrument, &execution.trade_id)),
+                "duplicate or invalid bond execution identity");
+            schedule.push((quote.trade_at, Boundary::Reserve(i)));
+            schedule.push((quote.settlement_at, Boundary::Settle(i)));
+        }
+        schedule.sort_unstable_by(|(a, left), (b, right)| {
+            let key = |boundary: &Boundary| match boundary {
+                Boundary::Settle(i) => (0, executions[*i].execution_id.as_str()),
+                Boundary::Reserve(i) => (4, executions[*i].execution_id.as_str()),
+                _ => unreachable!("execution-only schedule"),
+            };
+            a.cmp(b).then_with(|| key(left).cmp(&key(right)))
+        });
+        Ok(Self {
+            venue, account, currency: opening.currency, scope, opening, book,
+            executions, coupons: Vec::new(), principals: Vec::new(), schedule, state: RefCell::new(State {
+                next: 0, projection, pending: None, failed: false,
+            }),
+        })
+    }
+
+    /// Extend the same calendar with sourced coupons and principal repayments.
+    /// All lifecycle events are staged in the existing financial projection.
+    ///
+    /// # Errors
+    /// Rejects incomplete or ambiguous cutoff schedules, unsupported coupon
+    /// types, duplicate identities, invalid publication clocks or principal terms.
+    pub fn with_lifecycle(
+        mut self, coupons: Vec<ScheduledBondCoupon>, mut principals: Vec<ScheduledBondPrincipal>,
+    ) -> anyhow::Result<Self> {
+        ensure!(self.state.borrow().next == 0 && self.coupons.is_empty() && self.principals.is_empty(),
+            "lifecycle must be configured once before replay");
+        ensure!(coupons.len() <= 2048 && principals.len() <= 2048, "bond lifecycle budget exceeded");
+        let mut ids = HashSet::new();
+        let mut cutoffs = HashSet::new();
+        for (i, coupon) in coupons.iter().enumerate() {
+            let e = &coupon.entitlement;
+            ensure!(e.instrument.venue == self.venue && e.kind == RightKind::Coupon
+                && !e.record_at.is_zero() && e.record_at == e.ex_at
+                && e.record_at < e.payment_at && coupon.available_at <= e.record_at
+                && e.title_complete_through == e.record_at && e.amount_per_unit.is_some()
+                && e.unavailable_reason.is_none() && e.funding.is_empty()
+                && !e.claim_id.is_empty() && e.claim_id.len() <= 460
+                && ids.insert(e.claim_id.clone()) && cutoffs.insert((e.instrument, e.record_at)),
+                "invalid or ambiguous scheduled coupon");
+            let terms = self.book.resolve(e.instrument, e.record_at, e.record_at)?;
+            ensure!(terms.id == e.terms_id && terms.source_sha256 == coupon.source_sha256
+                && terms.money.currency == self.currency, "coupon publication mismatch");
+            self.schedule.push((e.record_at, Boundary::DetachCoupon(i)));
+            self.schedule.push((e.payment_at, Boundary::PayCoupon(i)));
+        }
+        let mut principal_cutoffs = HashSet::new();
+        for (i, principal) in principals.iter_mut().enumerate() {
+            ensure!(principal.instrument.venue == self.venue && !principal.effective_at.is_zero()
+                && principal.available_at <= principal.effective_at
+                && !principal.action_id.is_empty() && principal.action_id.len() <= 460
+                && ids.insert(principal.action_id.clone())
+                && !cutoffs.contains(&(principal.instrument, principal.effective_at))
+                && principal_cutoffs.insert((principal.instrument, principal.effective_at)),
+                "invalid or duplicate principal schedule");
+            let terms = self.book.resolve(principal.instrument, principal.effective_at, principal.effective_at)?;
+            let old = self.book.get(&principal.previous_terms_id).context("missing prior principal terms")?;
+            ensure!(terms.id == principal.terms_id && terms.source_sha256 == principal.source_sha256
+                && terms.supersedes.as_ref() == Some(&old.id) && old.instrument == principal.instrument
+                && old.available_at <= principal.effective_at
+                && old.money.currency == self.currency && terms.money.currency == self.currency,
+                "principal publication mismatch");
+            ensure!(matches!((old.money.quotation, terms.money.quotation),
+                (QuoteConvention::CleanPercent { nominal: before, nominal_currency: a, .. },
+                 QuoteConvention::CleanPercent { nominal: after, nominal_currency: b, .. })
+                    if before > after && a == self.currency && b == self.currency),
+                "principal requires a same-currency nominal reduction");
+            principal.payments.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            ensure!(principal.payments.len() <= 2048
+                && principal.payments.windows(2).all(|p| p[0].0 != p[1].0)
+                && principal.payments.iter().all(|(_, m)| m.currency == self.currency && m.amount_nanos >= 0),
+                "invalid principal payment inventory");
+            self.schedule.push((principal.effective_at, Boundary::Principal(i)));
+        }
+        ensure!(self.schedule.len() <= 10_000, "bond deadline budget exceeded");
+        self.coupons = coupons;
+        self.principals = principals;
+        let executions = &self.executions;
+        let coupons = &self.coupons;
+        let principals = &self.principals;
+        self.schedule.sort_unstable_by(|(a, left), (b, right)| {
+            let key = |boundary: &Boundary| match boundary {
+                Boundary::Settle(i) => (0, executions[*i].execution_id.as_str()),
+                Boundary::DetachCoupon(i) => (1, coupons[*i].entitlement.claim_id.as_str()),
+                Boundary::PayCoupon(i) => (2, coupons[*i].entitlement.claim_id.as_str()),
+                Boundary::Principal(i) => (3, principals[*i].action_id.as_str()),
+                Boundary::Reserve(i) => (4, executions[*i].execution_id.as_str()),
+            };
+            a.cmp(b).then_with(|| key(left).cmp(&key(right)))
+        });
+        Ok(self)
+    }
+
+    /// Committed coupon claim snapshot, separate from the position.
+    #[must_use]
+    pub fn claim(&self, id: &str) -> Option<nautilus_model::financial::FinancialClaim> {
+        self.state.borrow().projection.claim(id).cloned()
+    }
+
+    /// Committed position snapshot, not a native execution-engine position.
+    #[must_use]
+    pub fn position(&self, id: &str) -> Option<FinancialPosition> {
+        self.state.borrow().projection.position(id).cloned()
+    }
+
+    /// Number of committed trade/settlement boundaries.
+    #[must_use]
+    pub fn applied_count(&self) -> usize { self.state.borrow().next }
+
+    /// Current exact reserved bond cash in nanounits.
+    ///
+    /// # Errors
+    /// Rejects aggregate overflow.
+    pub fn reserved_cash(&self) -> anyhow::Result<i128> {
+        self.state.borrow().projection.reserved_bond_cash(self.currency)
+    }
+
+    fn open_positions(&self, projection: &FinancialProjection, instrument: InstrumentId)
+        -> BTreeMap<String, FinancialPosition> {
+        self.executions.iter().filter(|e| e.quote.instrument == instrument)
+            .filter_map(|e| projection.position(&e.position_id)
+                .filter(|p| p.instrument() == instrument && p.quantity() > Decimal::ZERO)
+                .map(|p| (e.position_id.clone(), p.clone())))
+            .collect()
+    }
+
+    fn require_no_pending(&self, instrument: InstrumentId, at: UnixNanos) -> anyhow::Result<()> {
+        ensure!(!self.executions.iter().any(|e| e.quote.instrument == instrument
+            && e.quote.trade_at < at && at < e.quote.settlement_at),
+            "corporate action crosses unsettled bond trade");
+        Ok(())
+    }
+
+    fn check_coupon_titles(&self, projection: &FinancialProjection, e: &Entitlement)
+        -> anyhow::Result<()> {
+        self.require_no_pending(e.instrument, e.record_at)?;
+        let expected: BTreeMap<_, _> = self.executions.iter()
+            .filter(|x| x.quote.instrument == e.instrument && x.quote.trade_at < e.ex_at
+                && x.quote.settlement_at <= e.record_at)
+            .map(|x| (x.trade_id.as_str(), x)).collect();
+        ensure!(expected.len() == e.titles.len(), "incomplete coupon title evidence");
+        let mut seen = HashSet::new();
+        let mut totals: BTreeMap<String, (Decimal, i128)> = BTreeMap::new();
+        for row in &e.titles {
+            let execution = expected.get(row.title_id.as_str()).context("unknown coupon title movement")?;
+            ensure!(seen.insert(&row.title_id) && row.position_id == execution.position_id
+                && row.quantity == execution.delta && row.trade_at == execution.quote.trade_at
+                && row.settled_at == execution.quote.settlement_at,
+                "coupon title differs from confirmed execution");
+            let total = totals.entry(row.position_id.clone()).or_default();
+            total.0 = total.0.checked_add(row.quantity).context("coupon title overflow")?;
+            total.1 = total.1.checked_add(row.acquired_basis_nanos).context("coupon basis overflow")?;
+        }
+        let open = self.open_positions(projection, e.instrument);
+        for (id, (quantity, basis)) in &totals {
+            if let Some(position) = open.get(id) {
+                ensure!(*quantity == position.quantity() && *basis == position.accrued_basis(),
+                    "coupon title/basis does not cover the full settled position");
+            } else {
+                ensure!(quantity.is_zero() && *basis == 0, "coupon title refers to closed position");
+            }
+        }
+        ensure!(open.keys().all(|id| totals.contains_key(id)), "coupon omits an open position");
+        Ok(())
+    }
+
+    fn apply_action(&self, projection: &mut FinancialProjection, at: UnixNanos,
+        event_id: String, source_sha256: String, action: FinancialAction) -> anyhow::Result<()> {
+        let revision = projection.revision();
+        let receipt = projection.apply(&self.book, FinancialEvent {
+            scope: self.scope.clone(), event_id, source_sha256,
+            effective_at: at, available_at: at,
+            sequence: revision.checked_add(1).context("bond sequence overflow")?,
+            expected_revision: revision, action,
+        })?;
+        for effect in receipt.calculated_effects {
+            ensure!(effect.currency == self.currency, "non-RUB bond settlement effect");
+            native_money(effect)?;
+        }
+        Ok(())
+    }
+
+    fn stage(&self, state: &State, at: UnixNanos)
+        -> anyhow::Result<(FinancialProjection, Money, usize)> {
+        let mut next = state.projection.clone();
+        let mut cursor = state.next;
+        let before = next.balance(self.currency).context("missing opening RUB cash")?;
+        while let Some(&(deadline, boundary)) = self.schedule.get(cursor) {
+            if deadline != at { break; }
+            match boundary {
+                Boundary::Reserve(index) | Boundary::Settle(index) => {
+                    let settle = matches!(boundary, Boundary::Settle(_));
+                    let execution = &self.executions[index];
+                    let quote = execution.quote.clone();
+                    let action = if settle {
+                        ensure!(next.pending_bond(quote.instrument, &execution.trade_id).is_some(),
+                            "scheduled settlement lacks retained execution");
+                        FinancialAction::SettledBondFill {
+                            position_id: execution.position_id.clone(), trade_id: execution.trade_id.clone(),
+                            quote, delta: execution.delta, commission: execution.commission,
+                        }
+                    } else {
+                        FinancialAction::ReserveBondFill {
+                            position_id: execution.position_id.clone(), trade_id: execution.trade_id.clone(),
+                            quote, delta: execution.delta, commission: execution.commission,
+                        }
+                    };
+                    let suffix = if settle { "settle" } else { "reserve" };
+                    self.apply_action(&mut next, at, format!("{}:{suffix}", execution.execution_id),
+                        execution.source_sha256.clone(), action)?;
+                }
+                Boundary::DetachCoupon(index) => {
+                    let coupon = &self.coupons[index];
+                    let e = &coupon.entitlement;
+                    self.check_coupon_titles(&next, e)?;
+                    self.apply_action(&mut next, at, format!("coupon:{}:detach", e.claim_id),
+                        coupon.source_sha256.clone(), FinancialAction::DetachRight(e.clone()))?;
+                }
+                Boundary::PayCoupon(index) => {
+                    let coupon = &self.coupons[index];
+                    let e = &coupon.entitlement;
+                    let claim = next.claim(&e.claim_id).context("coupon not detached")?;
+                    ensure!(!claim.settled(), "coupon already settled");
+                    let total = claim.outstanding().context("coupon amount unavailable")?;
+                    self.apply_action(&mut next, at, format!("coupon:{}:pay", e.claim_id),
+                        coupon.source_sha256.clone(), FinancialAction::PayRight(ClaimPayment {
+                            claim_id: e.claim_id.clone(), instrument: e.instrument, kind: RightKind::Coupon,
+                            total, paid: total, tax: 0, final_payment: true, supersedes: None, funding: vec![],
+                        }))?;
+                }
+                Boundary::Principal(index) => {
+                    let principal = &self.principals[index];
+                    self.require_no_pending(principal.instrument, at)?;
+                    let open = self.open_positions(&next, principal.instrument);
+                    ensure!(open.len() == principal.payments.len()
+                        && principal.payments.iter().all(|(id, _)| open.contains_key(id)),
+                        "principal payment inventory does not cover open positions");
+                    for (ordinal, (id, paid)) in principal.payments.iter().enumerate() {
+                        self.apply_action(&mut next, at, format!("principal:{}:{ordinal}", principal.action_id),
+                            principal.source_sha256.clone(), FinancialAction::Principal {
+                                position_id: id.clone(), instrument: principal.instrument,
+                                previous_terms_id: principal.previous_terms_id.clone(),
+                                terms_id: principal.terms_id.clone(), paid: *paid,
+                            })?;
+                    }
+                }
+            }
+            cursor += 1;
+        }
+        ensure!(cursor > state.next, "no scheduled bond boundary");
+        let after = next.balance(self.currency).context("missing settled RUB cash")?;
+        let change = after.checked_sub(before).context("bond batch cash overflow")?;
+        native_money(ExactMoney { currency: self.currency, amount_nanos: after })?;
+        let money = native_money(ExactMoney { currency: self.currency, amount_nanos: change })?;
+        Ok((next, money, cursor))
+    }
+}
+
+impl SimulationModule for DatedBondSettlementModule {
+    fn scheduled_deadlines(&self) -> Vec<UnixNanos> {
+        let mut deadlines: Vec<_> = self.schedule.iter().map(|(at, _)| *at).collect();
+        deadlines.dedup();
+        deadlines
+    }
+
+    fn pre_process(&self, _: &Data) -> anyhow::Result<()> { Ok(()) }
+
+    fn process(&self, ts_now: UnixNanos, ctx: &ExchangeContext)
+        -> anyhow::Result<SimulationModuleResult> {
+        ensure!(ctx.venue == self.venue, "bond schedule venue mismatch");
+        let mut state = self.state.borrow_mut();
+        ensure!(!state.failed && state.pending.is_none(), "bond acknowledgement unresolved");
+        // No native fills are permitted on this dedicated account, including
+        // closed orders/positions: otherwise ownership and cash could be doubled.
+        ensure!(ctx.cache.orders(None, None, None, Some(&self.account), None).is_empty()
+            && ctx.cache.positions(None, None, None, Some(&self.account), None).is_empty(),
+            "bond schedule requires isolated account without native execution");
+        let account = ctx.cache.account_for_venue(&ctx.venue).context("bond schedule account missing")?;
+        ensure!(Account::id(&*account) == self.account && Account::is_cash_account(&*account),
+            "bond schedule account identity/type mismatch");
+        let balance = account.balance(Some(self.currency)).context("missing native RUB wallet")?;
+        let expected = native_money(ExactMoney {
+            currency: self.currency,
+            amount_nanos: state.projection.balance(self.currency).context("missing projected wallet")?,
+        })?;
+        ensure!(balance.total == expected && balance.free == expected,
+            "native bond wallet drift or external lock");
+        let Some(&(at, _)) = self.schedule.get(state.next) else {
+            return Ok(SimulationModuleResult::NotReady);
+        };
+        ensure!(ts_now <= at, "missed scheduled bond deadline");
+        if ts_now < at { return Ok(SimulationModuleResult::NotReady); }
+        let (next, money, cursor) = self.stage(&state, at)?;
+        let total = balance.total.checked_add(money).context("bond native total overflow")?;
+        let free = balance.free.checked_add(money).context("bond native free overflow")?;
+        ensure!(!total.is_negative() && !free.is_negative(), "bond native cash insufficient");
+        state.pending = Some((next, cursor));
+        Ok(SimulationModuleResult::Completed(
+            if money.as_decimal().is_zero() { vec![] } else { vec![money] }
+        ))
+    }
+
+    fn acknowledge(&self, outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
+        let mut state = self.state.borrow_mut();
+        let Some((next, cursor)) = state.pending.take() else {
+            state.failed = true;
+            anyhow::bail!("unexpected bond settlement acknowledgement");
+        };
+        let no_change = next.balance(self.currency) == state.projection.balance(self.currency);
+        if state.failed || (no_change && !outcomes.is_empty())
+            || (!no_change && outcomes != [AccountAdjustmentOutcome::Applied]) {
+            state.failed = true;
+            anyhow::bail!("bond cash application failed; reset required");
+        }
+        state.projection = next;
+        state.next = cursor;
+        Ok(())
+    }
+
+    fn log_diagnostics(&self) -> anyhow::Result<()> {
+        let state = self.state.borrow();
+        ensure!(!state.failed && state.pending.is_none(), "unresolved bond settlement acknowledgement");
+        log::info!("Bond replay: {} of {} boundaries processed", state.next, self.schedule.len());
+        Ok(())
+    }
+
+    fn reset(&self) -> anyhow::Result<()> {
+        let projection = FinancialProjection::new(
+            self.scope.clone(), CashAuthority::Calculated, vec![self.opening],
+        )?;
+        *self.state.borrow_mut() = State { next: 0, projection, pending: None, failed: false };
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_model::financial::{MarginRates, MoneyTerms, QuoteConvention};
+
+    fn fixture() -> (ExactMoney, DatedTerms, ScheduledBondExecution) {
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = "OFZ.MOEX".parse().unwrap();
+        let opening = ExactMoney { currency, amount_nanos: 2_000_000_000_000 };
+        let terms = DatedTerms {
+            id: "bond".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                },
+            },
+        };
+        let execution = ScheduledBondExecution {
+            execution_id: "buy".into(), position_id: "position".into(), trade_id: "trade".into(),
+            source_sha256: "b".repeat(64), delta: Decimal::from(2),
+            commission: ExactMoney { currency, amount_nanos: 1_000_000_000 },
+            quote: PublishedBondQuote {
+                instrument, terms_id: terms.id.clone(), trade_at: 2_u64.into(),
+                settlement_at: 4_u64.into(), available_at: 2_u64.into(),
+                accrual_source_sha256: "c".repeat(64), clean_percent: Decimal::from(99),
+                accrued_per_bond: Decimal::new(1234, 2),
+            },
+        };
+        (opening, terms, execution)
+    }
+
+    #[test]
+    fn moex_cash_schedule_bond_reserves_then_settles_on_acknowledgement() {
+        let (opening, terms, execution) = fixture();
+        let module = DatedBondSettlementModule::new(
+            Venue::from("MOEX"), AccountId::from("MOEX-001"), "fixture".into(),
+            opening, vec![terms], vec![execution],
+        ).unwrap();
+        assert_eq!(module.scheduled_deadlines(), vec![2_u64.into(), 4_u64.into()]);
+        {
+            let mut state = module.state.borrow_mut();
+            let (next, money, cursor) = module.stage(&state, 2_u64.into()).unwrap();
+            assert!(money.as_decimal().is_zero());
+            state.pending = Some((next, cursor));
+        }
+        module.acknowledge(&[]).unwrap();
+        assert_eq!(module.reserved_cash().unwrap(), 1_609_680_000_000);
+        assert!(module.position("position").is_none());
+        {
+            let mut state = module.state.borrow_mut();
+            let (next, money, cursor) = module.stage(&state, 4_u64.into()).unwrap();
+            assert_eq!(money.as_decimal(), Decimal::new(-160968, 2));
+            state.pending = Some((next, cursor));
+        }
+        assert!(module.position("position").is_none());
+        module.acknowledge(&[AccountAdjustmentOutcome::Applied]).unwrap();
+        assert_eq!(module.applied_count(), 2);
+        assert_eq!(module.reserved_cash().unwrap(), 0);
+        assert_eq!(module.position("position").unwrap().quantity(), Decimal::from(2));
+        module.reset().unwrap();
+        assert_eq!(module.applied_count(), 0);
+        assert!(module.position("position").is_none());
+    }
+
+    fn lifecycle_fixture() -> (
+        ExactMoney, Vec<DatedTerms>, ScheduledBondExecution, ScheduledBondCoupon,
+        Vec<ScheduledBondPrincipal>,
+    ) {
+        use nautilus_model::financial::{CouponAccrual, TitleMovement};
+        let (opening, mut attached, execution) = fixture();
+        attached.effective_to = Some(6_u64.into());
+        let ex = DatedTerms {
+            id: "ex".into(), effective_from: 6_u64.into(), effective_to: Some(10_u64.into()),
+            available_at: 6_u64.into(), source_sha256: "d".repeat(64),
+            supersedes: Some(attached.id.clone()), ..attached.clone()
+        };
+        let partial = DatedTerms {
+            id: "partial".into(), effective_from: 10_u64.into(), effective_to: Some(12_u64.into()),
+            available_at: 10_u64.into(), source_sha256: "e".repeat(64),
+            supersedes: Some(ex.id.clone()),
+            money: MoneyTerms {
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(600), nominal_currency: opening.currency, nominal_fx: None,
+                }, ..ex.money
+            }, ..ex.clone()
+        };
+        let redeemed = DatedTerms {
+            id: "redeemed".into(), effective_from: 12_u64.into(), effective_to: None,
+            available_at: 12_u64.into(), source_sha256: "f".repeat(64),
+            supersedes: Some(partial.id.clone()),
+            money: MoneyTerms {
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::ZERO, nominal_currency: opening.currency, nominal_fx: None,
+                }, ..partial.money
+            }, ..partial.clone()
+        };
+        let coupon = ScheduledBondCoupon {
+            source_sha256: ex.source_sha256.clone(), available_at: 6_u64.into(),
+            entitlement: Entitlement {
+                claim_id: "coupon".into(), instrument: attached.instrument, kind: RightKind::Coupon,
+                terms_id: ex.id.clone(), attached_terms_id: Some(attached.id.clone()),
+                accrual: Some(CouponAccrual {
+                    date: "2026-12-09".parse().unwrap(),
+                    attached_per_unit: Decimal::new(1234, 2), ex_per_unit: Decimal::ZERO,
+                }),
+                record_at: 6_u64.into(), ex_at: 6_u64.into(), payment_at: 8_u64.into(),
+                title_complete_through: 6_u64.into(), calendar_id: "fixture".into(),
+                titles: vec![TitleMovement {
+                    title_id: execution.trade_id.clone(), position_id: execution.position_id.clone(),
+                    quantity: execution.delta, acquired_basis_nanos: 24_680_000_000,
+                    trade_at: execution.quote.trade_at, settled_at: execution.quote.settlement_at,
+                }],
+                amount_per_unit: Some(Decimal::new(1234, 2)), unavailable_reason: None, funding: vec![],
+            },
+        };
+        let principal = |old: &DatedTerms, new: &DatedTerms, cash: i128| ScheduledBondPrincipal {
+            action_id: new.id.clone(), instrument: new.instrument,
+            previous_terms_id: old.id.clone(), terms_id: new.id.clone(),
+            source_sha256: new.source_sha256.clone(), effective_at: new.effective_from,
+            available_at: new.available_at,
+            payments: vec![(execution.position_id.clone(), ExactMoney {
+                currency: opening.currency, amount_nanos: cash,
+            })],
+        };
+        let principals = vec![principal(&ex, &partial, 400_000_000_000),
+            principal(&partial, &redeemed, 1_200_000_000_000)];
+        (opening, vec![attached, ex, partial, redeemed], execution, coupon, principals)
+    }
+
+    fn commit_boundary(module: &DatedBondSettlementModule, at: u64) -> Decimal {
+        let amount = {
+            let mut state = module.state.borrow_mut();
+            let (next, money, cursor) = module.stage(&state, at.into()).unwrap();
+            state.pending = Some((next, cursor));
+            money.as_decimal()
+        };
+        if amount.is_zero() {
+            module.acknowledge(&[]).unwrap();
+        } else {
+            module.acknowledge(&[AccountAdjustmentOutcome::Applied]).unwrap();
+        }
+        amount
+    }
+
+    #[test]
+    fn moex_cash_schedule_bond_coupon_amortization_redemption_lifecycle() {
+        let (opening, terms, execution, coupon, principals) = lifecycle_fixture();
+        let module = DatedBondSettlementModule::new(
+            Venue::from("MOEX"), AccountId::from("MOEX-001"), "fixture".into(),
+            opening, terms, vec![execution],
+        ).unwrap().with_lifecycle(vec![coupon], principals).unwrap();
+        assert_eq!(module.scheduled_deadlines(),
+            [2_u64, 4, 6, 8, 10, 12].into_iter().map(UnixNanos::from).collect::<Vec<_>>());
+        assert_eq!(commit_boundary(&module, 2), Decimal::ZERO);
+        assert_eq!(commit_boundary(&module, 4), Decimal::new(-160968, 2));
+        assert_eq!(commit_boundary(&module, 6), Decimal::ZERO);
+        assert_eq!(module.position("position").unwrap().accrued_basis(), 0);
+        assert_eq!(module.claim("coupon").unwrap().original_basis(), 24_680_000_000);
+        assert_eq!(commit_boundary(&module, 8), Decimal::new(2468, 2));
+        assert!(module.claim("coupon").unwrap().settled());
+        assert_eq!(commit_boundary(&module, 10), Decimal::from(400));
+        assert_eq!(module.position("position").unwrap().clean_basis(), 1_188_000_000_000);
+        assert_eq!(commit_boundary(&module, 12), Decimal::from(1200));
+        let position = module.position("position").unwrap();
+        assert_eq!(position.quantity(), Decimal::ZERO);
+        assert_eq!(position.clean_basis(), 0);
+        assert_eq!(position.realized(opening.currency), 15_000_000_000);
+        assert_eq!(module.state.borrow().projection.balance(opening.currency), Some(2_015_000_000_000));
+    }
+
+    #[test]
+    fn moex_cash_schedule_bond_incomplete_coupon_and_principal_are_rejected_atomically() {
+        let (opening, terms, execution, mut coupon, principals) = lifecycle_fixture();
+        coupon.entitlement.titles.clear();
+        let module = DatedBondSettlementModule::new(
+            Venue::from("MOEX"), AccountId::from("MOEX-001"), "fixture".into(),
+            opening, terms, vec![execution],
+        ).unwrap().with_lifecycle(vec![coupon], principals).unwrap();
+        commit_boundary(&module, 2);
+        commit_boundary(&module, 4);
+        assert!(module.stage(&module.state.borrow(), 6_u64.into()).is_err());
+        assert!(module.claim("coupon").is_none());
+        assert_eq!(module.position("position").unwrap().accrued_basis(), 24_680_000_000);
+        assert_eq!(module.applied_count(), 2);
+
+        let (opening, terms, execution, coupon, mut principals) = lifecycle_fixture();
+        principals[0].payments.clear();
+        let module = DatedBondSettlementModule::new(
+            Venue::from("MOEX"), AccountId::from("MOEX-001"), "fixture".into(),
+            opening, terms, vec![execution],
+        ).unwrap().with_lifecycle(vec![coupon], principals).unwrap();
+        for at in [2, 4, 6, 8] { commit_boundary(&module, at); }
+        assert!(module.stage(&module.state.borrow(), 10_u64.into()).is_err());
+        assert_eq!(module.position("position").unwrap().clean_basis(), 1_584_000_000_000);
+        assert_eq!(module.applied_count(), 4);
+    }
+
+    #[test]
+    fn moex_cash_schedule_bond_failed_batch_does_not_commit() {
+        let (opening, terms, first) = fixture();
+        let second = ScheduledBondExecution {
+            execution_id: "second".into(), position_id: "second".into(),
+            trade_id: "second".into(), ..first.clone()
+        };
+        let module = DatedBondSettlementModule::new(
+            Venue::from("MOEX"), AccountId::from("MOEX-001"), "fixture".into(),
+            opening, vec![terms], vec![second, first],
+        ).unwrap();
+        assert!(module.stage(&module.state.borrow(), 2_u64.into()).is_err());
+        assert_eq!(module.applied_count(), 0);
+        assert_eq!(module.reserved_cash().unwrap(), 0);
+    }
+}

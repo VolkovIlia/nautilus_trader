@@ -6688,6 +6688,7 @@ dependencies = [
  "alloy-primitives",
  "anyhow",
  "arrow",
+ "blake3",
  "bon",
  "codspeed-criterion-compat",
  "dashmap",
@@ -6989,6 +6990,7 @@ dependencies = [
  "nautilus-polymarket",
  "nautilus-portfolio",
  "nautilus-risk",
+ "nautilus-russian",
  "nautilus-sandbox",
  "nautilus-serialization",
  "nautilus-system",
@@ -7036,6 +7038,36 @@ dependencies = [
  "rust_decimal_macros",
  "serde",
  "ustr",
+]
+
+[[package]]
+name = "nautilus-russian"
+version = "0.70.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "http",
+ "jiff 0.2.46",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-live",
+ "nautilus-model",
+ "nautilus-network",
+ "prost 0.13.5",
+ "prost-types",
+ "pyo3",
+ "pyo3-async-runtimes",
+ "pyo3-stub-gen",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "url",
 ]
 
 [[package]]

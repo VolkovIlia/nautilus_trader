@@ -1,0 +1,326 @@
+//! Explicit sandbox-only native order RPC boundary.
+//! No production order submission, automatic retry, synthetic fill, or risk
+//! authorization is provided. A caller must apply its own risk and account policy.
+
+use std::path::Path;
+use anyhow::{Context, ensure};
+use jiff::Timestamp;
+use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos,
+    string::secret::SecretString, time::get_atomic_clock_realtime};
+use serde::Deserialize;
+use crate::{orders::{BrokerOrderObservation, PreparedOrder}, order_journal::OrderJournal,
+    tbank::{Environment, TBankClient}};
+
+/// A local durable owner and sandbox transport. Never falls back to production.
+#[derive(Debug)]
+pub struct SandboxOrderClient {
+    journal: OrderJournal,
+    client: TBankClient,
+}
+
+#[derive(Deserialize)]
+struct CancelResponse { time: Timestamp }
+
+fn now() -> UnixNanos { get_atomic_clock_realtime().get_time_ns() }
+
+impl SandboxOrderClient {
+    /// Explicitly create a new sandbox journal and transport, without network I/O.
+    ///
+    /// # Errors
+    /// Refuses an existing journal or invalid credentials/configuration.
+    pub fn create(path: &Path, account: &str, token: SecretString, timeout_secs: u64)
+        -> anyhow::Result<Self> {
+        let client = TBankClient::new(Environment::Sandbox, token, timeout_secs)?;
+        Ok(Self { journal: OrderJournal::create(path, account)?, client })
+    }
+
+    /// Reopen the same sandbox account journal after restart.
+    ///
+    /// # Errors
+    /// Refuses incomplete or inconsistent journal history.
+    pub fn reopen(path: &Path, account: &str, token: SecretString, timeout_secs: u64)
+        -> anyhow::Result<Self> {
+        let client = TBankClient::new(Environment::Sandbox, token, timeout_secs)?;
+        Ok(Self { journal: OrderJournal::reopen(path, account)?, client })
+    }
+
+    #[must_use]
+    pub const fn journal(&self) -> &OrderJournal { &self.journal }
+
+    /// Replay an already retained terminal spot execution into the research ledger.
+    /// This does not acknowledge delivery or application by a live ExecutionEngine.
+    pub fn replay_spot_order(&self,request_id:UUID4,
+        projection:&mut nautilus_model::financial::FinancialProjection,
+        book:&nautilus_model::financial::TermsBook,context:&crate::financial_bridge::SpotReplayContext)
+        ->anyhow::Result<Vec<nautilus_model::financial::FinancialReceipt>>{
+        let order=self.journal.order(request_id).context("unknown retained order")?;
+        let costs=self.journal.matched_costs(request_id).context("matched costs unavailable")?;
+        crate::financial_bridge::replay_spot_order(projection,book,order,costs,context)
+    }
+
+    /// Open one private trades session bound to this journal's account.
+    pub async fn private_stream(&self)->anyhow::Result<crate::private_stream::PrivateTradeStream>{
+        self.client.sandbox_private_trades(self.journal.account().to_owned()).await
+    }
+
+    /// Durably retain the next normalized private observation before returning it.
+    /// A storage failure invalidates this stream; recovery requires a fresh owner.
+    pub async fn capture_private(&mut self,stream:&mut crate::private_stream::PrivateTradeStream)
+        ->anyhow::Result<crate::private_stream::PrivateTradeBatch>{
+        let batch=stream.next_batch().await?;
+        if let Err(error)=self.journal.observe_private(batch.clone()){
+            stream.invalidate();
+            return Err(error);
+        }
+        Ok(batch)
+    }
+
+    /// Open a private OrderStateStream for this sandbox journal.
+    pub async fn private_order_stream(&self)->anyhow::Result<crate::private_stream::PrivateOrderStream>{
+        self.client.sandbox_private_orders(self.journal.account().to_owned()).await
+    }
+
+    /// Retain the next cumulative private state before returning it to a consumer.
+    pub async fn capture_private_state(&mut self,stream:&mut crate::private_stream::PrivateOrderStream)
+        ->anyhow::Result<crate::private_stream::PrivateOrderState>{
+        let state=stream.next_state().await?;
+        if let Err(error)=self.journal.observe_private_state(state.clone()){
+            stream.invalidate();
+            return Err(error);
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn retain_private_trade(&mut self,batch:crate::private_stream::PrivateTradeBatch)
+        ->anyhow::Result<()>{
+        self.journal.observe_private(batch)
+    }
+
+    pub(crate) fn retain_private_order(&mut self,state:crate::private_stream::PrivateOrderState)
+        ->anyhow::Result<()>{
+        self.journal.observe_private_state(state)
+    }
+
+    /// Fresh, empty sandbox account bootstrap only. Existing order history
+    /// requires explicit recovery; no historical positions are synthesized.
+    pub(crate) async fn bootstrap_cash(&self,verified:&[crate::provider::VerifiedInstrument],
+        max_age_ns:u64)->anyhow::Result<(nautilus_model::types::AccountBalance,UnixNanos)>{
+        ensure!(self.journal.requests().is_empty(),"nonempty journal requires recovery, not bootstrap");
+        ensure!(self.account_access().await?.full_access,"sandbox full access required");
+        ensure!(self.active_requests().await?.is_empty(),"active orders prevent cash bootstrap");
+        self.client.sandbox_no_stops(self.journal.account()).await?;
+        let before=self.account_observation(verified).await?;
+        let left=self.client.sandbox_withdrawal(self.journal.account()).await?;
+        let after=self.account_observation(verified).await?;
+        let right=self.client.sandbox_withdrawal(self.journal.account()).await?;
+        ensure!(self.active_requests().await?.is_empty(),"active orders changed during bootstrap");
+        self.client.sandbox_no_stops(self.journal.account()).await?;
+        let at=now();
+        let balance=crate::accounts::empty_cash_balance(&before,&left,&after,&right,at,max_age_ns)?;
+        Ok((balance,at))
+    }
+
+    /// Open and acknowledge a private financial stream for this account.
+    pub async fn financial_stream(&self,positions:bool)
+        ->anyhow::Result<crate::financial_stream::FinancialStream>{
+        let mut stream=self.client.sandbox_financial_stream(self.journal.account().to_owned(),positions).await?;
+        stream.acknowledge().await?;
+        Ok(stream)
+    }
+
+    pub(crate) fn retain_financial(&mut self,observation:crate::financial_stream::FinancialObservation)
+        ->anyhow::Result<()>{
+        self.journal.observe_financial(observation)
+    }
+
+    /// Capture and persist a normalized financial observation before release.
+    pub async fn capture_financial(&mut self,stream:&mut crate::financial_stream::FinancialStream)
+        ->anyhow::Result<crate::financial_stream::FinancialObservation>{
+        let observation=stream.next_observation().await?;
+        if let Err(error)=self.retain_financial(observation.clone()){
+            stream.invalidate();
+            return Err(error);
+        }
+        Ok(observation)
+    }
+
+    /// Read access for the configured sandbox account, without changing account state.
+    pub async fn account_access(&self) -> anyhow::Result<crate::accounts::AccountAccess> {
+        self.client.sandbox_access(self.journal.account()).await
+    }
+
+    /// Collect two explicit broker inventory sources for reconciliation.
+    pub async fn account_observation(&self, verified: &[crate::provider::VerifiedInstrument])
+        -> anyhow::Result<crate::accounts::AccountObservation> {
+        self.client.sandbox_observation(self.journal.account(), verified).await
+    }
+
+    pub(crate) async fn withdrawal_observation(&self)->anyhow::Result<crate::accounts::WithdrawalObservation>{
+        self.client.sandbox_withdrawal(self.journal.account()).await
+    }
+    pub(crate) async fn verify_no_stops(&self)->anyhow::Result<()>{
+        self.client.sandbox_no_stops(self.journal.account()).await
+    }
+
+    // A fresh unencumbered cash cut for account refresh, with the same strict
+    // private/REST and native position identity rules as command admission.
+    pub(crate) async fn refresh_cash(&self,verified:&[crate::provider::VerifiedInstrument],
+        sessions:(UUID4,UUID4),
+        local_positions:&std::collections::HashMap<nautilus_model::identifiers::InstrumentId,rust_decimal::Decimal>,
+        max_age_ns:u64)->anyhow::Result<(nautilus_model::types::AccountBalance,UnixNanos)>{
+        ensure!(self.account_access().await?.full_access,"sandbox full access required");
+        ensure!(self.active_requests().await?.is_empty(),"active orders prevent cash refresh");
+        self.verify_no_stops().await?;
+        let before=self.account_observation(verified).await?;
+        let left=self.withdrawal_observation().await?;
+        let after=self.account_observation(verified).await?;
+        let right=self.withdrawal_observation().await?;
+        ensure!(self.active_requests().await?.is_empty(),"active inventory changed during cash refresh");
+        self.verify_no_stops().await?;
+        let at=now();
+        let balance=crate::accounts::unencumbered_cash_balance(&before,&left,&after,&right,at,max_age_ns)?;
+        self.journal.verify_financial_inventory(sessions.0,sessions.1,&after)?;
+        after.verify_positions(local_positions)?;
+        Ok((balance,at))
+    }
+
+    /// Bounded cash-equity sandbox submission with explicit native command,
+    /// refreshed instrument metadata and broker own-funds/position limits.
+    /// Only one unresolved order at a time is admitted. This is an opt-in
+    /// standalone command path, not a replacement for engine risk admission.
+    pub async fn submit_cash_command(&mut self,command:&nautilus_common::messages::execution::SubmitOrder,
+        manifest:&crate::provider::InstrumentManifest,book:&nautilus_model::financial::TermsBook,
+        max_age_ns:u64)->anyhow::Result<BrokerOrderObservation>{
+        let order=self.prepare_cash_command(command,manifest,book,max_age_ns).await?;
+        self.submit(order,max_age_ns).await
+    }
+
+    pub(crate) async fn prepare_cash_command(&self,command:&nautilus_common::messages::execution::SubmitOrder,
+        manifest:&crate::provider::InstrumentManifest,book:&nautilus_model::financial::TermsBook,
+        max_age_ns:u64)->anyhow::Result<PreparedOrder>{
+        use crate::provider::InstrumentFamily;
+        use nautilus_model::financial::QuoteConvention;
+        ensure!(self.journal.request_for_client(command.client_order_id).is_none(),
+            "existing submission must be recovered");
+        ensure!(self.journal.requests().iter().all(|id|self.journal.latest(*id).is_some_and(|o|
+            o.status.is_terminal()&&(o.lots_executed==0||self.journal.matched_costs(*id).is_some()))),
+            "unresolved execution costs block new admission");
+        ensure!(matches!(manifest.family,InstrumentFamily::Share|InstrumentFamily::Fund),
+            "cash sandbox admission supports only shares and funds");
+        ensure!(self.journal.pending().is_empty(),"unresolved retained order blocks new admission");
+        ensure!(self.active_requests().await?.is_empty(),"active broker orders block new admission");
+        let access=self.account_access().await?;
+        ensure!(access.full_access,"sandbox account lacks full access");
+        let verified=self.client.verify_instrument(manifest,book).await?;
+        let at=now();
+        let terms=book.resolve(manifest.mapping.instrument,at,at)?;
+        ensure!(matches!(terms.money.quotation,QuoteConvention::CurrencyPerUnit)
+            &&terms.money.currency.code.as_str()=="RUB","only RUB spot cash orders admitted");
+        let order=PreparedOrder::from_command(self.journal.account(),command,&verified,terms,at,max_age_ns)?;
+        crate::risk::check_own_lots(&self.client,&order,terms.money.currency).await?;
+        ensure!(self.active_requests().await?.is_empty(),"active broker inventory changed during admission");
+        Ok(order)
+    }
+
+    /// Durably admit a prepared, externally risk-authorized sandbox order, then
+    /// make one PostSandboxOrder attempt. A timeout or dropped future leaves the
+    /// intent present; use recover, never issue a new submission for that order.
+    ///
+    /// # Errors
+    /// Refuses duplicate/stale intents and ambiguous/invalid broker responses.
+    pub async fn submit(&mut self, order: PreparedOrder, max_age_ns: u64)
+        -> anyhow::Result<BrokerOrderObservation> {
+        self.submit_after_admission(order,max_age_ns,|_|Ok(())).await
+    }
+
+    // The callback may dispatch a native Submitted event only after durable
+    // intent admission. Failure leaves the intent unresolved and sends no RPC.
+    pub(crate) async fn submit_after_admission<F>(&mut self,order:PreparedOrder,max_age_ns:u64,
+        admitted:F)->anyhow::Result<BrokerOrderObservation>
+    where F:FnOnce(UnixNanos)->anyhow::Result<()>+Send {
+        let at = now();
+        ensure!(max_age_ns > 0 && order.prepared_at() <= at &&
+            at.as_u64() - order.prepared_at().as_u64() <= max_age_ns, "stale prepared order");
+        let body = order.request_body()?;
+        self.journal.admit_submit(order.clone())?;
+        admitted(at)?;
+        let raw = self.client.post("SandboxService", "PostSandboxOrder", body).await
+            .context("sandbox submission outcome unknown; recover original request")?;
+        let obs = BrokerOrderObservation::decode(&order, raw, now())
+            .context("sandbox submission observation unresolved; recover original request")?;
+        self.journal.observe(obs.clone())?;
+        Ok(obs)
+    }
+
+    /// Read broker state by the retained idempotency UUID. Does not submit or replace.
+    ///
+    /// # Errors
+    /// Leaves the original intent unresolved if the response is absent or inconsistent.
+    pub async fn recover(&mut self, request_id: UUID4) -> anyhow::Result<BrokerOrderObservation> {
+        let order = self.journal.order(request_id).context("unknown original request")?.clone();
+        let raw = self.client.post("SandboxService", "GetSandboxOrderState", order.query_body()).await?;
+        let obs = BrokerOrderObservation::decode(&order, raw, now())?;
+        self.journal.observe(obs.clone())?;
+        Ok(obs)
+    }
+
+    /// Recover the original order and construct a native status report.
+    /// Its last clock is receipt time, not an invented execution timestamp.
+    pub async fn recover_report(&mut self, account: nautilus_model::identifiers::AccountId,
+        request_id: UUID4) -> anyhow::Result<nautilus_model::reports::OrderStatusReport> {
+        let obs = self.recover(request_id).await?;
+        let order = self.journal.order(request_id).context("unknown original request")?;
+        crate::reports::order_report(account,order,&obs)
+    }
+
+    /// Collect actual-cost reports for a terminal spot order from authenticated
+    /// sandbox operations, requiring complete pagination and exact stage matching.
+    pub async fn recover_fills(&mut self,account:nautilus_model::identifiers::AccountId,
+        request_id:UUID4,verified:&crate::provider::VerifiedInstrument,max_pages:usize)
+        ->anyhow::Result<Vec<nautilus_model::reports::FillReport>>{
+        let obs=self.recover(request_id).await?;
+        self.fills_for_observation(account,request_id,&obs,verified,max_pages).await
+    }
+
+    // Build reports from exactly the same cumulative observation as the order
+    // report; do not perform a second state read between order and fill reports.
+    pub(crate) async fn fills_for_observation(&mut self,account:nautilus_model::identifiers::AccountId,
+        request_id:UUID4,obs:&BrokerOrderObservation,verified:&crate::provider::VerifiedInstrument,
+        max_pages:usize)->anyhow::Result<Vec<nautilus_model::reports::FillReport>>{
+        if obs.lots_executed==0 {return Ok(Vec::new());}
+        let order=self.journal.order(request_id).context("unknown original request")?;
+        let stages=self.journal.stages(request_id).context("missing stage inventory")?;
+        let private=self.journal.private_trades_for(request_id)?;
+        // Historic orders may predate private capture. Where private evidence
+        // exists, require complete agreement, never ignore a conflicting prefix.
+        if !private.is_empty(){
+            crate::reports::verify_private_spot(order,&stages,&private,verified)?;
+        }
+        let matched=crate::reconciliation::terminal_costs(&self.client,order,obs,&stages,verified,max_pages).await?;
+        let reports=crate::reports::fill_reports(account,order,obs,&matched)?;
+        self.journal.retain_costs(request_id,matched)?;
+        Ok(reports)
+    }
+
+    pub(crate) async fn active_requests(&self)->anyhow::Result<std::collections::HashSet<String>>{
+        crate::reconciliation::active_requests(&self.client,self.journal.account()).await
+    }
+
+    /// Submit one cancellation for an observed active sandbox order. The
+    /// cancellation acknowledgement is not a terminal order observation.
+    ///
+    /// # Errors
+    /// Refuses unknown/terminal orders or repeated cancel intent; recover the original order.
+    pub async fn cancel(&mut self, request_id: UUID4, target: UUID4) -> anyhow::Result<UnixNanos> {
+        let order = self.journal.order(target).context("unknown cancel target")?.clone();
+        let at = now();
+        self.journal.admit_cancel(request_id, target, at)?;
+        let raw = self.client.post("SandboxService", "CancelSandboxOrder", order.cancel_body()).await
+            .context("sandbox cancel outcome unknown; recover original request")?;
+        let response: CancelResponse = serde_json::from_value(raw)?;
+        let timestamp = try_datetime_to_unix_nanos(response.time)?;
+        ensure!(timestamp >= at && timestamp <= now(), "invalid cancel timestamp");
+        self.journal.acknowledge_cancel(request_id, timestamp)?;
+        Ok(timestamp)
+    }
+}

@@ -1,0 +1,184 @@
+# Russian market integration (initial development)
+
+Native Rust, using Nautilus network transport and model types. No OsEngine runtime,
+Python broker SDK, subprocess, or external trading engine is required.
+
+| Capability | Status |
+|---|---|
+| MOEX ISS board-specific intraday historical bars | Initial implementation |
+| T-Bank REST instrument lists and intraday historical bars | Initial implementation |
+| Rust historical DataClient factories | Initial implementation, explicit preloaded instruments |
+| Python bindings | Initial standalone async history clients (not Python TradingNode factories) |
+| T-Bank gRPC market and private streams | Not implemented |
+| Order execution, account reconciliation, sandbox admission | Not implemented |
+| MOEX direct FIX/FAST/TWIME or Algopack | Not implemented |
+
+Use explicit instrument IDs and dated instrument terms to construct BarMapping.
+No assumption that MOEX ticker alone is unique. T-Bank volume is in lots and
+must be converted to instrument units. ISS volume semantics depend on the market.
+Prices are source quotation units; bonds and futures require instrument-specific
+economic models, not naive equity cash arithmetic. This initial history API
+supports minute/hour candles only, with UTC windows and receipt-time ts_init.
+It does not establish point-in-time historical availability or replay completeness.
+
+Sources:
+- https://developer.tbank.ru/invest/intro/developer/protocols/
+- https://developer.tbank.ru/invest/services/quotes/marketdata
+- https://docshub.moex.com/docs/protocols/ISS/developer_guide/getting_started
+- https://www.moex.com/a2920
+
+Implementation is original, not a port of third-party C# source.
+Register `MoexDataClientFactory` or `TBankDataClientFactory` from the `data` module in a Rust node; each requires explicit bar mappings and UTC request bounds. There is no implicit default routing, live subscription or execution. HTTP connect opens local request admission only.\n\nRun `cargo test -p nautilus-russian` and `cargo test -p nautilus-russian --no-default-features`.
+Local compilation, formatting, CI and authenticated endpoint verification are pending. The fixture tests are source-level only until executed. Do not use for live trading.
+
+The V2 wheel exposes `nautilus_trader.adapters.russian` with `RussianBarMapping`, `MoexSecurity`, `MoexHistoryClient`, and `TBankHistoryClient`. These return native Bar values via asynchronous Rust HTTP requests; Python only provides configuration. No connection or order submission occurs on construction.
+
+## T-Bank current market data
+
+The native `market` module adds UID-checked REST L2 snapshots, optional two-sided QuoteTick, last exchange price, recent anonymous trades and trading status. A native DataClient book snapshot request returns a Nautilus OrderBook. No streaming completeness, continuous quote subscription or stable trade identity is claimed. Lot size and precision must come from authenticated current terms; the adapter rejects ambiguous mappings. The fork is independent of Everdeep and OsEngine at runtime.
+
+## Explicit instrument authority
+
+The `provider` module implements the UID/board/currency/lot/tick cross-check pattern of the original Russian adapter work using native `TermsBook`. Current broker metadata is never substituted for historical publications. Shares, funds, currency, bonds and futures are supported at the metadata validation boundary; options, complete native instrument construction and live admission remain separate work. No Everdeep runtime or Python broker SDK is required.
+
+## Native gRPC book session
+
+`grpc::BookStream` uses tonic HTTP/2/TLS and an explicitly chosen endpoint. Its reduced protobuf schema is pinned to RussianInvestments/investAPI commit `3eaf23a25f598fe483c913184acdbd9132bc68d2`. Only exchange order-book server-side streams with fixed depth 1/10/20/30/40/50 are admitted. A matching successful acknowledgement, UID, source, depth, consistency flag and monotonic event time are required. Loss or malformed data invalidates the session. No automatic reconnect, trade/candle stream, DataClient subscription wiring, raw-frame retention, or authenticated endpoint smoke is claimed. No Python SDK or Everdeep dependency.
+
+## DataClient live snapshots
+
+The T-Bank factory now admits native SubscribeQuotes and SubscribeBookDepth (L2_MBP) through bounded, independently owned fixed-depth streams. One quote and one depth consumer may coexist without sharing depth settings. Each new session waits for an exact ACK and consistent full book; at most three reconnects use bounded exponential delay. Unsubscribe fences further enqueues (already queued messages can remain). Request failures are reported through DataRequestFailed. This is snapshot recovery, not historical gap repair. The engine's cached quote is not invalidated by this implementation; strategies must enforce freshness. No trade/candle streams, trading readiness, or live execution is claimed.
+
+## Exchange candle and trade streams
+
+Native fixed gRPC streams require exchange-only source and matching ACK. Closed candle timestamps represent the interval end. Anonymous trades preserve multiplicity without fabricating stable venue IDs. Failure invalidates the session; reconnection cannot prove continuity. Standalone streams are not yet DataClient subscriptions or verified against an authenticated endpoint.
+
+Closed-candle SubscribeBars/UnsubscribeBars are now routed through the native DataClient and share the bounded stream budget. On a stream failure the bar consumer stops and requires explicit history repair plus unsubscribe/resubscribe. No automatic historical gap repair, no live anonymous TradeTick conversion, and no live endpoint verification are claimed.
+
+## Order preparation and broker observations
+
+The native orders module validates explicit account, idempotency UUID, current instrument terms, broker permissions, integral lots, price grid and exact protobuf nanounits. Market instructions are initially restricted to shares/funds, limit DAY/IOC/FOK are explicit, and margin consent is disabled. PostOrder/GetOrderState normalization retains actual stage IDs, reported money and cumulative status without manufacturing fills from average prices or estimated fees. This boundary performs no network I/O or execution admission.
+
+## Durable sandbox execution boundary
+
+`SandboxOrderClient` exposes explicit sandbox-only submit, cancel, and GetOrderState recovery. It persists a single-owner account-bound intent before mutating RPCs, never retries a submission automatically, and refuses a malformed journal tail. Cancel acknowledgement is not a cancellation event. Actual broker observations retain cumulative lots and stage identities; no fills are synthesized. Storage is a trusted local file, not a distributed ledger. No production mutation, automatic account/risk admission, standard ExecutionClient integration, commission allocation, or authenticated sandbox run is claimed.
+
+## Account observations
+
+Sandbox access, Positions and Portfolio are now collected as scoped, timestamped read-only evidence. Explicit UID/family checks, portfolio/Positions agreement, bounded observation windows, two-read convergence and exact native position comparison are available. Reported currency quantities, money, blocked money and portfolio valuation remain distinct. No cash-total/free/locked equation, unknown acquisition history, option holdings, private-stream readiness or automatic account adoption is inferred.
+
+## Native reconciliation reports
+
+The reports module constructs native OrderStatusReport only with broker order date evidence. It matches terminal spot order stages against executed operation trade IDs, native units, prices, dates, and actual aggregate commissions. Deterministic largest-remainder allocation preserves the exact signed total; the result is explicitly allocated actual cost, not a per-trade broker fee. Unknown timestamps, incomplete stages, unsupported families, sandbox quantity dialect mismatches, or unrepresentable native money fail closed. These reports are not yet published through the standard ExecutionClient; the supplied operation must come from an authenticated account read. No synthetic fills or production orders are enabled.
+
+### Authenticated sandbox cost collection
+
+Terminal spot fill recovery now reads bounded GetSandboxOperationsByCursor pages, checks scope and cursor/operation identity, and requires a unique complete matching operation before constructing native reports. The operation aggregate must agree with the order observation. Partial or ambiguous history is rejected. No production submission or automatic report publication is enabled.
+
+### Native read-only ExecutionClient
+
+`TBankReconciliationFactory` registers `TBANK_SANDBOX_RECONCILE` for a preexisting sandbox journal. It exposes targeted order/fill reports and active-order inventory only after matching two active-order reads and all retained requests. The standard ExecutionClient is intentionally read-only: mutations, account-state adoption, mass status and incomplete bulk history fail explicitly. Authoritative fills and retention of unresolved submissions are required. It is not a runnable TradingNode execution venue until complete account/recovery and durable event application are integrated.
+
+### Private execution observations
+
+The sandbox-only TradesStream uses the pinned OrdersStreamService protobuf subset, requires successful account-scoped acknowledgement, validates heartbeat identity and real trade timestamps, and retains native-unit quantities and exact quotation nanounits. No automatic reconnect or synthetic fee/status is supplied. The session is not proof of recovery or trading readiness.
+
+Private trade batches are now persisted in the sandbox order journal before release to a consumer. Repeated genuine trade IDs retain one immutable fact; changes in quantity, quotation, order identity or timestamp fail closed. Unmapped orders remain evidence, not adopted orders. This retains normalized observations, not original protobuf bytes. Journal format v2 intentionally refuses v1 files; no automatic migration is provided. Private facts are not yet applied to positions or used to authorize trading.
+
+When retained private trades are present, terminal spot recovery now checks their complete identity set, native units, prices and timestamps against unary order stages before operation/commission matching. Incomplete private capture is a reconciliation error. Orders predating private capture still use the independent unary-stage/operations proof. No fill is published automatically.
+
+### Private order states
+
+The pinned OrderStateStream subset now captures account-scoped cumulative order state, native trade facts and separate creation/completion/receipt clocks. Journal v2 accepts an additive PrivateState record; no automatic order adoption or event publication occurs. Conflicting terminal states, immutable intent mismatches and changed genuine trade facts fail closed. Unknown orders remain evidence. Live endpoint behavior is not verified.
+
+### Native query dispatch
+
+The read-only ExecutionClient now accepts scoped QueryOrder commands, collects a single recovered order observation and its matched terminal fill costs in an owned, bounded task, and sends a combined OrderWithFills report to the native execution event channel. Partial executions without terminal actual cost coverage are withheld. The journal persists order observations before dispatch. Delivery is not a durable execution-engine acknowledgement; repeated queries may return the same genuine Trade IDs. No submit/cancel command routing, account adoption, or live trading readiness is enabled.
+
+Matched terminal execution costs are now retained in journal v2 before any native report dispatch. Repeated equal evidence is idempotent; changed fees or operation identity are refused until an explicit correction path exists. This retains normalized costs, not original operation response bytes, and does not acknowledge application by the engine.
+
+### Native command translation and atomic financial batches
+
+`PreparedOrder::from_command` validates the standard SubmitOrder identity and rejects unrepresentable execution flags rather than silently changing semantics. The financial projection now accepts bounded atomic event batches, also exposed to research Python. This is a clone-based correctness baseline, not a benchmarked hot path or integrated engine transaction. No live submission is enabled by these changes.
+
+### Exact retained spot replay
+
+A research-only bridge can replay a journal's immutable matched terminal spot executions into the native financial projection using dated terms, explicit position ownership and stable event identities. The whole order batch is atomic and identical retries return the original receipts. This is not automatic live application, risk authorization, or chronological multi-order recovery; the caller must authenticate the retained source and supply original clocks/revisions. Derivatives and position flips need explicit lifecycle plans.
+
+### Bounded cash sandbox command admission
+
+`submit_cash_command` is an explicit standalone path from a standard Nautilus SubmitOrder to a sandbox order RPC. It refreshes broker instrument metadata, requires full account access, no active or unresolved orders, RUB share/fund terms, and broker own-funds or own-position GetSandboxMaxLots limits. Margin capacity never substitutes for cash capacity. The final broker request disables margin consent. This is not an atomic risk reservation, nor is it registered as a trading ExecutionClient. External account actors remain a race; dedicated isolated sandbox use and authenticated integration tests are required.
+
+### Retained MOEX ISS history
+
+`MoexIssClient::history` retains the original response bytes, SHA-256, exact request URL, offset and receipt clock for each page including the terminal empty response. `IssHistory::replay` re-decodes all evidence and compares native bars before returning observed clocks or an explicitly assumed replay delay. Source integrity is not external authentication; historical terms, session completeness and data licensing remain separate. This API is memory-bounded and does not yet persist an archive or expose evidence via DataClient/Python.
+
+### Experimental native sandbox command routing
+
+Separate `TBANK_SANDBOX_EXECUTION` factory admits native SubmitOrder/CancelOrder commands for an explicitly initialized native account, with sourced terms, exact cached order identity, broker own-lot limits, two-read position convergence, and no unresolved prior costs or active orders at new admission. Submitted is dispatched only after durable journal admission and before the RPC; ambiguous post-admission failures never synthesize rejection. Cancellation is recovered by the original request, not assumed final from an ACK. This remains experimental: no account bootstrap, mass reconciliation, durable engine application receipt, private-stream lifecycle integration or authenticated sandbox test yet. The default reconciliation factory is read-only; no production RPC is exposed.
+
+### Owned private observation lifecycle
+
+The experimental sandbox factory opens and acknowledges both private streams before accepting new submissions. A separate owned supervisor persists trade/state observations, cancels both readers on either failure, and clears a generation-scoped health flag on task drop. New submissions require that flag before and after admission and at the durable-intent callback. Reader persistence waits are bounded; contention with long command RPCs can invalidate the generation. No blind reconnect, gap repair, atomic external account reservation or engine receipt is implied. Queries and cancellation remain available after stream loss while the explicit connection is retained. Account bootstrap remains intentionally blocked pending a sourced cash-balance interpretation.
+
+### Narrow empty-account bootstrap
+
+When the experimental sandbox client has no cached account, it can dispatch a native Cash AccountState from two matching full Positions/Portfolio and WithdrawLimits reads, with explicit RUB cash, zero monetary/guarantee blocks, no nonzero securities, empty ordinary/active-stop inventories before and after, and an empty journal. No existing account is overwritten, no position basis is invented. Native account dispatch is not an engine acknowledgement; submission still requires the account in cache. This is an unencumbered-account policy, not a general balance equation. Position/portfolio private-stream coverage and durable source retention remain missing; equal reads do not prove an atomic cut. The path is sandbox-only and has not been tested against a real broker.
+
+### Native cache recovery fence
+
+Before new sandbox admission, every retained order must have a matching terminal native cached order and exact genuine fill events (trade IDs, amounts, prices, actual allocated commissions and event times). Missing events, duplicated fills, void corrections and unresolved private order/trade inventory block admission. This check is repeated under the journal lock after capturing the native snapshots on the core thread. It observes cached application, not a durable engine receipt or a complete financial-history proof. Imported positions and historical cache reconstruction remain unsupported; position quantities are separately compared with fresh broker inventory.
+
+### Private financial stream decoding
+
+PositionsStream and PortfolioStream now have separate pinned protobuf response types and account-scoped ACK/heartbeat validation. Initial cash and holdings, incremental available/blocked wallet observations, derivative holdings and portfolio quantity/valuation rows remain distinct normalized payloads. Missing monetary fields and mismatched accounts fail closed. This is a read-only decoder; the new streams are not yet automatically supervised or used to authorize cash adoption. Original protobuf bytes and nonessential valuation fields are not retained.
+
+The experimental supervisor now owns all four acknowledged private streams and persists normalized financial observations in additive journal v2 records. New submissions additionally require a retained initial Positions snapshot and a Portfolio observation from the current session pair. Session family, chronology and initial-before-update are checked during replay. This is membership/observation evidence only; no full wallet convergence, freshness proof, automatic balance update or position adoption is inferred. A real sandbox may omit initial account echo or ACK fields; such ambiguity is currently refused. All four readers fail closed together.
+
+### Unencumbered cash admission convergence
+
+New native sandbox submissions require exact agreement between materialized current-session Positions rows, the independent Portfolio observation, two REST Positions/Portfolio and WithdrawLimits cuts, and the cached native RUB cash balance/positions. Incremental updates preserve omitted rows; blocked or unsupported holdings and active stop orders are refused. Pending private observations block admission while waiting for persistence. This is deliberately conservative: decoded messages may still be in flight, no atomic broker snapshot or durable engine application receipt is proven, and account cash changes are not automatically adopted. No production trading support is enabled.
+
+### Explicit native cash refresh
+
+The sandbox ExecutionClient now handles scoped QueryAccount commands. It requires a reported-only RUB cash account, an idle command lane, current private financial observations, exact cached application of every retained terminal execution, matching native positions, and repeated unencumbered REST/withdrawal inventory. Only a changed authoritative balance is dispatched as a reported AccountState. A locally calculated account is refused rather than silently switching cash authority. This is an explicit refresh, not automatic post-fill cash synchronization or a durable application acknowledgement; snapshots can still race an external account actor. Active orders, incomplete recovery, encumbrances and unsupported currencies remain fail-closed.
+
+### Automatic recovery of known native orders
+
+The experimental sandbox factory installs a 15-second owner-clock timer. It captures existing native account/order/position snapshots on the core thread, runs at most one read-only recovery worker at a time, and queries the original retained request UUID. Existing fill events must be an exact prefix/subset of genuine cost-matched reports; conflicting or closed local orders are refused. After every retained terminal execution is observed in the native cache, it refreshes the reported cash balance and waits for that balance to be visible in cache before skipping future refreshes for the same request inventory. The timer and tasks are generation-owned; no order submission or cancellation is retried automatically. This is bounded to 128 retained orders, requires existing cache identities and all four streams, and is not complete startup mass reconciliation, position reconstruction, or a durable engine receipt. Nonterminal fills without actual costs wait for terminal reconciliation. Production is not enabled.
+
+### Native dated cash simulation
+
+The native BacktestEngine now supports explicit scheduled module deadlines even between market-data rows. `DatedCashModule`, installed through a venue's `SimulationModuleHandle`, books sourced RUB taxes and external transfers into the simulated cash account, checks publication availability and native precision, and advances its cursor only after the exchange acknowledges the single adjustment. Deadlines before the run must be reflected in opening cash; missed deadlines and ambiguous acknowledgements fail closed. Each timestamp permits one adjustment per module. This is a native cash-leg integration, not a full Russian settlement model: coupon/dividend title, bond basis, derivatives clearing, risk and dynamic strategy-dependent tax assessment still require separate integration. Source digests identify caller-supplied inputs and do not authenticate them. Rust-only configuration at this stage.
+
+### Native settled-title dividends
+
+`DatedDividendModule` uses the existing exact financial claim ledger and native scheduled simulation module path. At the later of the ex and record timestamps it reconstructs title movements from retained native equity fills, reconciles their signed net quantity with native positions, and resolves each execution using an explicit settlement window. Entitled shares are those traded strictly before ex and settled by record. Payment uses the detached claim even after a subsequent sale; cash application commits the staged claim only after one exchange acknowledgement. Supports gross RUB long-only equity dividends, with caller-supplied publication/terms and settlement intervals, initially flat inventory and complete retained order history. No automatic withholding, short dividend liability, bond coupon basis, source authentication, or reconstruction of purged histories is implied. Simultaneous boundaries in one module are staged in deterministic claim order and committed together; all payments at a timestamp are combined into one exact native cash adjustment. A failed claim, unrepresentable cash amount or failed acknowledgement cannot advance the claim ledger. Configure one module per account to avoid duplicated rights. Tests share the moex_cash_schedule CI filter.
+
+### Point-in-time bond quotation bridge
+
+`PublishedBondQuote` resolves the explicit settlement-time nominal using only terms published by trade time, binds independently sourced accrued interest to the quotation, and returns exact clean/ACI/dirty consideration for native units or lots. `dirty_unit_price` rejects rounding at the requested native price precision. This is a financial-model boundary, not a native Bond instrument or matching-engine integration. The caller supplies the settlement clock and authenticates the quote/ACI evidence. Negative ACI, unknown terms, stale term IDs and nonrepresentable prices fail closed. No automatic coupon, amortization cash payment, or redemption of a native position is implied.
+
+### Checked native bond definition
+
+The model exports `instruments::Bond` as a distinct checked Rust definition with `InstrumentClass::Bond`, explicit activation/maturity, identity, lot and quoted tick. Its consideration method checks both trade and settlement terms, allows outstanding nominal revisions, and refuses changes to currency, lot or tick without a new definition. `VerifiedInstrument::bond_definition` revalidates retained T-Bank nominal/identity evidence before construction; activation and maturity still require an independent source. Current observations cannot be used for earlier trades. Same-currency, integral bonds only; settlement at or after maturity is refused pending a redemption lifecycle. This type is deliberately not yet an `InstrumentAny` variant and cannot enter the matching engine, account or portfolio until clean-percent matching and dirty cash settlement are wired end to end. No equity surrogate, production trading or coupon/redemption cash posting is enabled.
+
+### Settled bond fill and valuation boundary
+
+`FinancialAction::SettledBondFill` retains the published clean quotation, accrued-interest evidence and trade/settlement clocks in the replayable financial event. It posts exact dirty cash and signed commission at settlement, maintains separate clean and accrued acquisition basis, rejects short positions, duplicate trades, changed settlement terms and unapplied coupon/principal transitions. `Bond::settled_fill_action` validates instrument identity and lifecycle before creating the event; `Bond::unrealized` marks a settled long position without changing cash. The existing financial projection is reused. This is not a pending settlement ledger or a matching-engine execution path: unsettled cash reservations, native position lifecycle, order routing, automatic coupon/principal schedules and Portfolio integration still require implementation. The projection alone does not enforce order admission or cash sufficiency.
+
+### Deferred bond settlement reservations
+
+`ReserveBondFill` retains a confirmed deferred execution in the same replayable financial projection, reserves exact dirty buy consideration and nonnegative commissions, and does not yet post cash or title. Sells reserve settled title and their commission without counting future proceeds as available. `SettledBondFill` matches the retained execution exactly and releases its reservation only after the staged financial transition succeeds. Other cash and position mutations cannot consume the retained reserve; outstanding deferred premium collateral is counted in the same currency. Archive replay restores the pending inventory and reservations. One pending execution per financial position cycle is supported; missed deadlines, changes to pending title, and coupon cutoffs for pending instruments fail closed. The previous direct settled-fill path remains available for explicit historical imports. This is calculated-account research functionality, not a broker reservation or order-admission mechanism; automatic exchange scheduling, native matching integration, partial settlement and settlement cancellation/correction remain unsupported.
+
+### Native simulation-clock bond replay
+
+`DatedBondSettlementModule` is installed via `SimulationModuleHandle::new` and declares all supplied confirmed execution trade/settlement deadlines using the existing BacktestEngine scheduler. Each timestamp is staged in the financial projection; settlements precede new reserves, ties are ordered by execution identity, and one exact net RUB cash adjustment is acknowledged before committing state. Zero cash changes use an empty acknowledged batch. The module checks native wallet equality and refuses native orders/positions on its dedicated account; it is a historical execution replay adapter, not a strategy-generated bond matching path. Bond title and reserves remain in the financial projection, not the native Portfolio or native free/locked balance. Use an isolated account with no other cash modules or execution, a run window covering the supplied boundaries, and independently authenticated execution evidence. No synthetic orders, coupon/principal schedules, partial settlement, or production execution are enabled. Tests use the existing moex_cash_schedule filter.
+
+### Bond replay coupon and principal lifecycle
+
+`DatedBondSettlementModule::with_lifecycle` adds coupon detachment/payment and sourced principal cash per position to the same scheduled financial projection. At a shared deadline, existing settlements precede coupon detachment, coupon payments, principal changes, and new execution reserves. All boundaries stage one exact net RUB wallet adjustment and commit after acknowledgement. Coupon title rows must match the complete eligible confirmed execution history by trade identity, quantity and settlement clock; the supplied acquisition basis must reconcile with the full settled position. Only coincident ex/record cutoffs, known gross coupons, full accrued-basis transfer and no outstanding execution crossing the cutoff are supported. Principal schedules require explicit superseding terms, a declining same-currency nominal and a complete payment inventory for open position cycles; no nominal-derived payment is invented. Same-instrument simultaneous principal reduction and coupon detachment are refused. Final redemption extinguishes the financial position only when no accrued basis remains. This remains an isolated historical execution replay module, not native strategy matching, portfolio or tax accounting. Added regression vectors for a complete coupon/amortization/redemption lifecycle and failure on incomplete title/payment inventory; CI execution remains to be verified.
+
+### Bond order economics and core admission fences
+
+`Bond::order_economics` derives exact dirty consideration, required cash and settled-title quantity for whole board-lot orders at an explicitly supplied candidate execution price and settlement clock. A nonnegative fee bound is required; anticipated sale proceeds cannot fund orders. `BondOrderEconomics::check_available` checks supplied free cash/title, but is not an atomic reservation or a RiskEngine admission. Generic notional and quantity conversion, cash-account fill/reservation, standard risk order checks, matching validation and native Position construction reject the bond class until dated settlement is integrated. The exchange also rejects unsupported replay updates before touching the cache. This is a preparatory contract and fail-closed boundary: `Bond` is not yet an `InstrumentAny` variant, native strategy bond orders are not enabled, and Portfolio integration remains unfinished. Regression vectors cover percent-as-money refusal and exact cash/title requirements. No production execution is enabled.

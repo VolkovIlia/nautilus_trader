@@ -281,6 +281,8 @@ impl OrderMatchingEngine {
         account_type: AccountType,
         instrument: &InstrumentAny,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(instrument.instrument_class() != nautilus_model::enums::InstrumentClass::Bond,
+            "bond matching requires explicit dated settlement integration");
         if account_type == AccountType::Cash
             && matches!(
                 instrument,
@@ -1488,6 +1490,8 @@ impl OrderMatchingEngine {
     ///
     /// Returns an error if `instrument.id()` does not match this engines instrument ID.
     pub fn update_instrument(&mut self, instrument: InstrumentAny) -> anyhow::Result<()> {
+        anyhow::ensure!(instrument.instrument_class() != nautilus_model::enums::InstrumentClass::Bond,
+            "bond matching requires explicit dated settlement integration");
         if instrument.id() != self.instrument.id() {
             anyhow::bail!(
                 "Cannot update instrument {} with {}",

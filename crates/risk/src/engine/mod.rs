@@ -1151,6 +1151,10 @@ impl RiskEngine {
         order: &OrderAny,
         full_position_exit: bool,
     ) -> bool {
+        if instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond {
+            self.deny_order(order, "Bond order requires dated settlement economics");
+            return false;
+        }
         if !self.check_order_price(instrument, order)
             || !self.check_order_quantity(instrument, order, full_position_exit)
         {

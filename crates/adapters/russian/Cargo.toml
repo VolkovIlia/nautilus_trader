@@ -1,0 +1,51 @@
+[package]
+name = "nautilus-russian"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Native Russian market data adapters for MOEX ISS and T-Bank Invest"
+categories.workspace = true
+keywords.workspace = true
+documentation.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["high-precision"]
+high-precision = ["nautilus-model/high-precision"]
+python = ["dep:pyo3", "dep:pyo3-async-runtimes", "dep:pyo3-stub-gen", "nautilus-model/python", "nautilus-core/python"]
+extension-module = ["python", "pyo3/extension-module"]
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+log = { workspace = true }
+nautilus-common = { workspace = true, features = ["live"] }
+nautilus-live = { workspace = true }
+tokio = { workspace = true, features = ["macros", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+jiff = { workspace = true }
+http = { workspace = true }
+prost = "0.13.5"
+prost-types = "0.13.5"
+tonic = { workspace = true, features = ["prost", "codegen"] }
+nautilus-core = { workspace = true }
+nautilus-model = { workspace = true }
+nautilus-network = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+sha2 = "0.10.9"
+url = { workspace = true }
+
+pyo3 = { workspace = true, optional = true }
+pyo3-async-runtimes = { workspace = true, optional = true }
+pyo3-stub-gen = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

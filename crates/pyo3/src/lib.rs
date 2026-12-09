@@ -291,6 +291,14 @@ fn _libnautilus(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     #[cfg(feature = "adapters")]
     {
+        let n = "russian";
+        let submodule = pyo3::wrap_pymodule!(nautilus_russian::python::russian);
+        m.add_wrapped(submodule)?;
+        sys_modules.set_item(format!("{module_name}.{n}"), m.getattr(n)?)?;
+    }
+
+    #[cfg(feature = "adapters")]
+    {
         let n = "finfeed";
         let submodule = pyo3::wrap_pymodule!(nautilus_finfeed::python::finfeed);
         m.add_wrapped(submodule)?;
