@@ -205,8 +205,8 @@ impl BondReplayDepth {
     pub const fn book(&self) -> &OrderBook { &self.depth }
 
     /// Applies a visible, ordered source delta without restoring consumed size.
-    /// A clear is an explicit new source epoch; old sequence numbers are still
-    /// rejected. Unknown updates/deletes and side changes fail closed.
+    /// An initial clear is allowed, but midstream resets require a new replay.
+    /// Unknown updates/deletes and side changes fail closed.
     /// # Errors
     /// Rejects inconsistent instrument, source clocks, sequence or order data.
     pub fn apply_delta(&mut self, delta: &OrderBookDelta, now: UnixNanos) -> anyhow::Result<()> {
@@ -217,6 +217,7 @@ impl BondReplayDepth {
             && delta.ts_event >= self.depth.ts_last, "invalid bond replay identity or chronology");
         self.depth.update_count.checked_add(2).context("bond replay update count overflow")?;
         if delta.action == BookAction::Clear {
+            ensure!(self.last_sequence.is_none(), "midstream bond replay reset unsupported");
             self.depth.clear(delta.sequence, delta.ts_event);
             self.source.clear();
             self.debits.clear();
@@ -238,11 +239,11 @@ impl BondReplayDepth {
                         || (delta.action == BookAction::Update && prior.is_some_and(|old| old.side == order.side)),
                         "duplicate add or unknown/changed-side bond update");
                     let debit = self.debits.get(&order.order_id).copied().unwrap_or(Decimal::ZERO);
-                    let consumed = prior.map_or(Decimal::ZERO, |old| {
-                        let expected = (old.size.as_decimal() - debit).max(Decimal::ZERO);
-                        debit + expected - remaining.map_or(Decimal::ZERO, |rest| rest.size.as_decimal())
-                    });
-                    ensure!(consumed >= Decimal::ZERO, "bond replay depth exceeds source order");
+                    let expected = prior.map_or(Decimal::ZERO, |old|
+                        (old.size.as_decimal() - debit).max(Decimal::ZERO));
+                    let live = remaining.map_or(Decimal::ZERO, |rest| rest.size.as_decimal());
+                    ensure!(live <= expected, "bond replay depth exceeds source order");
+                    let consumed = debit.checked_add(expected - live).context("bond replay debit overflow")?;
                     let left = (order.size.as_decimal() - consumed).max(Decimal::ZERO);
                     let size = Quantity::from_decimal_dp(left, order.size.precision)?;
                     ensure!(size.as_decimal() == left, "inexact bond replay quantity");
@@ -297,6 +298,41 @@ mod tests {
         financial::{CashAuthority, DatedTerms, FinancialScope, MarginRates, MoneyTerms, QuoteConvention},
         identifiers::Symbol, instruments::Bond,
     };
+
+    #[test]
+    fn everdeep_bond_replay_depth_does_not_restore_consumed_orders() {
+        let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
+        let mut replay = BondReplayDepth::new(instrument);
+        let price = Price::from("98.00");
+        let delta = |action, sequence: u64, size: u64, at: u64| {
+            OrderBookDelta::new(instrument, action,
+                BookOrder::new(OrderSide::Sell, price, Quantity::from(size), 42),
+                0, sequence, at.into(), at.into())
+        };
+        let add = delta(BookAction::Add, 1, 5, 1);
+        replay.apply_delta(&add, 1_u64.into()).unwrap();
+        // Simulate the same book reduction performed by execute_reserved_limit.
+        replay.depth.update(BookOrder::new(OrderSide::Sell, price, Quantity::from(2), 42),
+            0, 1, 1_u64.into());
+        let update = delta(BookAction::Update, 2, 5, 2);
+        replay.apply_delta(&update, 2_u64.into()).unwrap();
+        assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(2)));
+        assert!(replay.apply_delta(&update, 2_u64.into()).is_err());
+        assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(2)));
+        let shrink = delta(BookAction::Update, 3, 1, 3);
+        assert!(replay.apply_delta(&shrink, 2_u64.into()).is_err());
+        replay.apply_delta(&shrink, 3_u64.into()).unwrap();
+        assert!(replay.book().best_ask_size().is_none());
+        replay.apply_delta(&delta(BookAction::Update, 4, 5, 4), 4_u64.into()).unwrap();
+        assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(2)));
+        assert!(replay.apply_delta(&delta(BookAction::Add, 5, 5, 5), 5_u64.into()).is_err());
+        assert!(replay.apply_delta(&OrderBookDelta::clear(instrument, 5, 5_u64.into(), 5_u64.into()),
+            5_u64.into()).is_err());
+        replay.apply_delta(&delta(BookAction::Delete, 5, 5, 5), 5_u64.into()).unwrap();
+        assert!(replay.book().best_ask_size().is_none());
+        replay.apply_delta(&delta(BookAction::Add, 6, 5, 6), 6_u64.into()).unwrap();
+        assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(5)));
+    }
 
     #[test]
     fn everdeep_bond_matching_preview_uses_native_depth_without_consuming_it() {
