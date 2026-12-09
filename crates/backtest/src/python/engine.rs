@@ -529,6 +529,13 @@ impl PyBacktestEngine {
         self.0.try_get_result().map_err(to_pyruntime_err)
     }
 
+    /// Returns versioned futures reports as JSON, preserving exact monetary
+    /// nanos and decimal quantities as strings. Available after a cash default.
+    #[pyo3(name = "futures_run_reports_json")]
+    fn py_futures_run_reports_json(&self) -> PyResult<String> {
+        self.0.futures_run_reports_json().map_err(to_pyruntime_err)
+    }
+
     /// Clears all data from the engine.
     #[pyo3(name = "clear_data")]
     fn py_clear_data(&mut self) {
