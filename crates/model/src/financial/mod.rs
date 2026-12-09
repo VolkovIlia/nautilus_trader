@@ -20,12 +20,14 @@
 
 mod accrual;
 mod arithmetic;
+mod claims;
 mod position;
 mod projection;
 mod terms;
 mod wire;
 
 pub use accrual::DayCount;
+pub use claims::{ClaimPayment, Entitlement, FinancialClaim, RightKind, TitleMovement};
 pub use position::{FinancialPosition, PositionEffects, PositionTreatment};
 pub use projection::{CashAuthority, CashReason, FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope};
 pub use terms::{

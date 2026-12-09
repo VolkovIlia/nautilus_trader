@@ -143,6 +143,23 @@ pub(super) fn quantity_add(left: Decimal, right: Decimal) -> anyhow::Result<Deci
     Ok(result)
 }
 
+// Exact cumulative basis allocation for full i128 nanounit payment ratios.
+pub(super) fn allocate_ratio(nanos: i128, part: u128, whole: u128) -> anyhow::Result<i128> {
+    ensure!(whole > 0 && part <= whole, "invalid payment fraction");
+    if part == whole { return Ok(nanos); }
+    if part == 0 || nanos == 0 { return Ok(0); }
+    let mut top = [nanos.unsigned_abs(), part];
+    let mut bottom = [whole];
+    reduce(&mut top, &mut bottom);
+    let n = multiply(&top)?;
+    let d = bottom[0];
+    let quotient = n / d;
+    let remainder = n % d;
+    let round_up = remainder > d - remainder ||
+        (remainder == d - remainder && quotient % 2 == 1);
+    signed(quotient.checked_add(u128::from(round_up)).context("basis overflow")?, nanos < 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

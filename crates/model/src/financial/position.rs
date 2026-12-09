@@ -300,6 +300,23 @@ impl FinancialPosition {
         Ok((next, PositionEffects { consideration: gain, commission: None }))
     }
 
+    /// Moves historical purchased ACI into a detached claim without cash or PnL.
+    pub(super) fn detach_accrual(&self, quantity: Decimal, basis: i128, at: UnixNanos)
+        -> anyhow::Result<Self> {
+        ensure!(self.treatment == PositionTreatment::Bond && at >= self.last_at,
+            "invalid bond detachment");
+        ensure!(quantity.is_zero() || (!self.quantity.is_zero() &&
+            quantity.is_sign_negative() == self.quantity.is_sign_negative() &&
+            quantity.abs() <= self.quantity.abs()), "title exceeds current bond position");
+        ensure!(basis == 0 || (!quantity.is_zero() && self.accrued_basis != 0 &&
+            basis.signum() == self.accrued_basis.signum() &&
+            basis.unsigned_abs() <= self.accrued_basis.unsigned_abs()), "title basis exceeds attached ACI");
+        let mut next = self.clone();
+        next.accrued_basis = sub(self.accrued_basis, basis)?;
+        next.last_at = at;
+        Ok(next)
+    }
+
     /// Prepares sourced partial principal repayment or redemption.
     /// The payment is actual signed cash, not an inferred amount from nominal.
     ///

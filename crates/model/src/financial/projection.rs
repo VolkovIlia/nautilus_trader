@@ -18,7 +18,7 @@
 //! This is not the live execution engine or a durable broker journal. The caller
 //! must authenticate source evidence before admission and persist events itself.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
@@ -26,7 +26,7 @@ use rust_decimal::Decimal;
 
 use crate::{identifiers::InstrumentId, types::Currency};
 
-use super::{ExactMoney, FinancialPosition, PositionEffects, PositionTreatment, TermsBook, arithmetic::quantity_add};
+use super::{ClaimPayment, Entitlement, FinancialClaim, RightKind, QuoteConvention, claims::title_totals, ExactMoney, FinancialPosition, PositionEffects, PositionTreatment, TermsBook, arithmetic::quantity_add};
 
 /// Authority over account cash. Calculated deltas never overwrite broker cash.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,6 +82,8 @@ pub enum FinancialAction {
         terms_id: String,
         paid: ExactMoney,
     },
+    DetachRight(Entitlement),
+    PayRight(ClaimPayment),
     /// A sourced external cash transfer or tax debit; not a trade or coupon event.
     ExternalCash {
         money: ExactMoney,
@@ -140,6 +142,8 @@ pub struct FinancialProjection {
     balances: HashMap<Currency, i128>,
     positions: HashMap<String, PositionRecord>,
     trades: HashMap<(InstrumentId, String), String>,
+    claims: HashMap<String, FinancialClaim>,
+    rights: HashSet<(InstrumentId, RightKind, UnixNanos, UnixNanos)>,
     receipts: HashMap<String, (FinancialEvent, FinancialReceipt)>,
 }
 
@@ -183,7 +187,7 @@ impl FinancialProjection {
                 "duplicate opening cash currency");
         }
         Ok(Self { scope, authority, revision: 0, last_sequence: None, last_effective: None,
-            balances, positions: HashMap::new(), trades: HashMap::new(), receipts: HashMap::new() })
+            balances, positions: HashMap::new(), trades: HashMap::new(), claims: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
     }
 
     #[must_use]
@@ -197,6 +201,11 @@ impl FinancialProjection {
     #[must_use]
     pub fn position(&self, id: &str) -> Option<&FinancialPosition> {
         self.positions.get(id).map(|record| &record.state)
+    }
+
+    #[must_use]
+    pub fn claim(&self, id: &str) -> Option<&FinancialClaim> {
+        self.claims.get(id)
     }
 
     /// Applies a staged transition. Identical event replay returns its old receipt;
@@ -226,6 +235,8 @@ impl FinancialProjection {
         let mut replacements = Vec::new();
         let mut trade = None;
         let mut reported = None;
+        let mut claim = None;
+        let mut right = None;
         let changes = match &event.action {
             FinancialAction::Fill { position_id, instrument, terms_id, treatment, trade_id,
                 delta, price, accrued_per_bond, commission } => {
@@ -303,6 +314,58 @@ impl FinancialProjection {
                 replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
                 effects(effect)
             }
+            FinancialAction::DetachRight(e) => {
+                ensure!(!self.claims.contains_key(&e.claim_id), "claim already detached");
+                let key = (e.instrument, e.kind, e.record_at, e.ex_at);
+                ensure!(!self.rights.contains(&key), "right already detached for cutoff");
+                let terms = book.resolve(e.instrument, event.effective_at, event.available_at)?;
+                ensure!(terms.id == e.terms_id && terms.source_sha256 == event.source_sha256,
+                    "entitlement terms/source mismatch");
+                let totals = title_totals(e, terms.money.quantity_increment, event.effective_at)?;
+                match e.kind {
+                    RightKind::Dividend => {
+                        ensure!(e.attached_terms_id.is_none() &&
+                            matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit),
+                            "dividend requires per-security terms");
+                    }
+                    RightKind::Coupon => {
+                        let prior_id = e.attached_terms_id.as_ref().context("missing attached terms")?;
+                        let attached = book.get(prior_id).context("unknown attached terms")?;
+                        ensure!(attached.instrument == e.instrument &&
+                            attached.available_at <= event.available_at &&
+                            terms.supersedes.as_ref() == Some(prior_id),
+                            "coupon requires explicit ex terms revision");
+                        let QuoteConvention::CleanPercent { nominal: before, nominal_currency: old_currency, .. } = attached.money.quotation
+                            else { anyhow::bail!("attached terms are not bond terms") };
+                        let QuoteConvention::CleanPercent { nominal: after, nominal_currency: new_currency, .. } = terms.money.quotation
+                            else { anyhow::bail!("ex terms are not bond terms") };
+                        ensure!(before > Decimal::ZERO && before == after && old_currency == new_currency &&
+                            attached.money.currency == terms.money.currency &&
+                            attached.money.lot_size == terms.money.lot_size &&
+                            attached.money.quantity_increment == terms.money.quantity_increment,
+                            "detachment cannot change principal, currency or quantity units");
+                        for (id, (quantity, basis)) in &totals {
+                            if quantity.is_zero() && *basis == 0 { continue; }
+                            let pos = self.positions.get(id).context("missing coupon title position")?;
+                            ensure!(pos.state.instrument() == e.instrument && &pos.terms_id == prior_id,
+                                "coupon title position/terms mismatch");
+                            let state = pos.state.detach_accrual(*quantity, *basis, event.effective_at)?;
+                            replacements.push((id.clone(), PositionRecord { state, terms_id: e.terms_id.clone() }));
+                        }
+                    }
+                }
+                let detached = FinancialClaim::detach(e, terms.money.currency, &totals,
+                    event.effective_at, event.available_at)?;
+                claim = Some((e.claim_id.clone(), detached));
+                right = Some(key);
+                Vec::new()
+            }
+            FinancialAction::PayRight(p) => {
+                let current = self.claims.get(&p.claim_id).context("missing detached claim")?;
+                let (next, money) = current.payment(p, &event.event_id, event.effective_at, event.available_at)?;
+                claim = Some((p.claim_id.clone(), next));
+                vec![money]
+            }
             FinancialAction::ExternalCash { money, reason } => {
                 ensure!(*reason != CashReason::Tax || money.amount_nanos <= 0, "tax debit must not be positive");
                 vec![*money]
@@ -327,6 +390,12 @@ impl FinancialProjection {
         }
         if let Some(key) = trade {
             self.trades.insert(key, event.event_id.clone());
+        }
+        if let Some((id, state)) = claim {
+            self.claims.insert(id, state);
+        }
+        if let Some(key) = right {
+            self.rights.insert(key);
         }
         self.balances.extend(staged);
         if let Some(money) = reported {
@@ -421,6 +490,54 @@ mod tests {
         assert_eq!(p.balance(rub()), Some(1_229_999_999_988));
         assert_eq!(p.apply(&book, flip).unwrap(), receipt);
         assert_eq!(p.revision(), 2);
+    }
+
+    #[test]
+    fn dividend_title_survives_sale_and_cumulative_tax_is_not_double_posted() {
+        let book = book();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 1_000_000_000_000)]).unwrap();
+        let base = event(rub());
+        p.apply(&book, base.clone()).unwrap();
+        let detach = FinancialEvent { event_id: "right".into(), source_sha256: "a".repeat(64),
+            effective_at: 4_u64.into(), available_at: 4_u64.into(), sequence: 2, expected_revision: 1,
+            action: FinancialAction::DetachRight(Entitlement {
+                claim_id: "div".into(), instrument: id(), kind: RightKind::Dividend,
+                terms_id: "t".into(), attached_terms_id: None, record_at: 4_u64.into(),
+                ex_at: 4_u64.into(), payment_at: 10_u64.into(), title_complete_through: 4_u64.into(),
+                calendar_id: "c".into(), titles: vec![super::super::TitleMovement {
+                    title_id: "title".into(), position_id: "p1".into(), quantity: Decimal::ONE,
+                    acquired_basis_nanos: 0, trade_at: 2_u64.into(), settled_at: 3_u64.into(),
+                }], amount_per_unit: Some(Decimal::from(20)), unavailable_reason: None, funding: vec![],
+            }), ..base.clone() };
+        assert!(p.apply(&book, detach).unwrap().calculated_effects.is_empty());
+        assert_eq!(p.claim("div").unwrap().outstanding(), Some(20_000_000_000));
+        let close = FinancialEvent { event_id: "sell".into(), effective_at: 5_u64.into(),
+            available_at: 5_u64.into(), sequence: 3, expected_revision: 2,
+            action: FinancialAction::Fill { position_id: "p1".into(), instrument: id(), terms_id: "t".into(),
+                treatment: PositionTreatment::Spot, trade_id: "sell".into(), delta: -Decimal::ONE,
+                price: Decimal::from(100), accrued_per_bond: None, commission: money(rub(), 0) },
+            ..base.clone() };
+        p.apply(&book, close).unwrap();
+        let payment = ClaimPayment { claim_id: "div".into(), instrument: id(), kind: RightKind::Dividend,
+            total: 20_000_000_000, paid: 10_000_000_000, tax: 0, final_payment: false,
+            supersedes: None, funding: vec![] };
+        let partial = FinancialEvent { event_id: "part".into(), effective_at: 10_u64.into(),
+            available_at: 10_u64.into(), sequence: 4, expected_revision: 3,
+            action: FinancialAction::PayRight(payment.clone()), ..base.clone() };
+        p.apply(&book, partial.clone()).unwrap();
+        let final_event = FinancialEvent { event_id: "final".into(), sequence: 5, expected_revision: 4,
+            action: FinancialAction::PayRight(ClaimPayment { paid: payment.total, final_payment: true,
+                tax: 2_000_000_000, ..payment.clone() }), ..partial.clone() };
+        let receipt = p.apply(&book, final_event.clone()).unwrap();
+        assert_eq!(receipt.calculated_effects, vec![money(rub(), 8_000_000_000)]);
+        assert_eq!(p.apply(&book, final_event.clone()).unwrap(), receipt);
+        let correction = FinancialEvent { event_id: "tax".into(), sequence: 6, expected_revision: 5,
+            action: FinancialAction::PayRight(ClaimPayment { paid: payment.total, final_payment: true,
+                tax: 3_000_000_000, supersedes: Some("final".into()), ..payment }), ..final_event };
+        assert_eq!(p.apply(&book, correction).unwrap().calculated_effects, vec![money(rub(), -1_000_000_000)]);
+        assert_eq!(p.claim("div").unwrap().realized(), 17_000_000_000);
+        assert_eq!(p.balance(rub()), Some(1_016_999_999_993));
     }
 
     #[test]
