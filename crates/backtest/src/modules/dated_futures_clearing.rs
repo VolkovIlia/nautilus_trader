@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AccountAdjustmentOutcome, ExchangeContext, IsolatedFuturesWalletUpdate, SimulationModule, SimulationModuleResult};
 use nautilus_model::accounts::Account;
+use nautilus_portfolio::{Portfolio, futures::{FuturesMark, FuturesAccountSnapshot}};
 use super::futures_order_notifications::{FuturesOrderNotification, Transition, notification};
 
 /// Explicit historical execution, not a synthetic strategy fill.
@@ -98,6 +99,55 @@ struct MarketMatching {
     evidence: Rc<dyn FuturesReplayEvidence>,
 }
 
+#[derive(Debug)]
+struct FuturesEquitySampling {
+    marks: BTreeMap<InstrumentId, Vec<FuturesMark>>,
+    max_age_ns: u64,
+    schedule: RefCell<FuturesSampleSchedule>,
+}
+
+#[derive(Debug, Default)]
+struct FuturesSampleSchedule {
+    start: Option<UnixNanos>,
+    deadlines: Vec<UnixNanos>,
+    next: usize,
+    opened: bool,
+}
+
+impl FuturesEquitySampling {
+    fn prepare(&self, start: UnixNanos, end: UnixNanos) -> anyhow::Result<()> {
+        const DAY: u64 = 86_400_000_000_000;
+        ensure!(!start.is_zero() && start < end, "futures sampling requires explicit nonempty run window");
+        let mut deadlines = Vec::new();
+        let mut next = (start.as_u64() - start.as_u64() % DAY).checked_add(DAY);
+        while let Some(at) = next.filter(|at| *at < end.as_u64()) {
+            ensure!(deadlines.len() < 9_999, "futures sampling budget exceeded");
+            deadlines.push(UnixNanos::from(at));
+            next = at.checked_add(DAY);
+        }
+        deadlines.push(end);
+        *self.schedule.borrow_mut() = FuturesSampleSchedule {
+            start: Some(start), deadlines, next: 0, opened: false,
+        };
+        Ok(())
+    }
+
+    fn marks_at(&self, projection: &FinancialProjection, at: UnixNanos) -> anyhow::Result<Vec<FuturesMark>> {
+        let instruments: BTreeSet<_> = projection.positions().filter(|(_, position)| !position.quantity().is_zero())
+            .map(|(_, position)| position.instrument()).collect();
+        instruments.into_iter().map(|instrument| {
+            let series = self.marks.get(&instrument).context("missing futures mark series")?;
+            // Availability is monotonic by construction: only visible records
+            // can be selected, even when observation and publication differ.
+            let visible = series.partition_point(|mark| mark.available_at <= at);
+            let mark = visible.checked_sub(1).and_then(|i| series.get(i))
+                .context("no visible futures valuation mark")?;
+            ensure!(at.as_u64() - mark.observed_at.as_u64() <= self.max_age_ns, "stale futures sampling mark");
+            Ok(mark.clone())
+        }).collect()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ReplayState {
     projection: FinancialProjection,
@@ -134,6 +184,7 @@ pub struct DatedFuturesClearingModule {
     fill_orders: BTreeMap<String, String>,
     deadlines: Vec<UnixNanos>,
     matching: Option<MarketMatching>,
+    equity_sampling: Option<FuturesEquitySampling>,
     runtime_contract: RefCell<Option<FuturesContract>>,
     runtime_cache: RefCell<Option<Rc<RefCell<Cache>>>>,
     runtime_open: Cell<bool>,
@@ -189,7 +240,7 @@ impl DatedFuturesClearingModule {
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
             reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new() };
-        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
+        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
     }
@@ -541,6 +592,47 @@ impl DatedFuturesClearingModule {
         Ok(())
     }
 
+    /// Enable native economic equity sampling using independently sourced marks.
+    /// Opening and final samples are mandatory; UTC day boundaries are sampled
+    /// between them, including when there are no market events at the boundary.
+    pub fn with_equity_sampling(mut self, marks: Vec<FuturesMark>, max_age_ns: u64) -> anyhow::Result<Self> {
+        ensure!(self.equity_sampling.is_none() && marks.len() <= 1_000_000,
+            "invalid futures sampling configuration");
+        let mut index: BTreeMap<InstrumentId, Vec<FuturesMark>> = BTreeMap::new();
+        for mark in marks {
+            ensure!(mark.instrument.venue == self.venue && !mark.observed_at.is_zero()
+                && mark.observed_at <= mark.available_at
+                && mark.source_sha256.len() == 64 && mark.source_sha256.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "invalid futures sampling mark");
+            let terms = self.book.resolve(mark.instrument, mark.observed_at, mark.available_at)?;
+            ensure!(terms.id == mark.terms_id && terms.money.currency == self.opening.currency
+                && matches!(terms.money.quotation, QuoteConvention::Points { .. }),
+                "futures sampling mark terms mismatch");
+            index.entry(mark.instrument).or_default().push(mark);
+        }
+        for series in index.values_mut() {
+            series.sort_unstable_by_key(|mark| mark.observed_at);
+            ensure!(series.windows(2).all(|pair| pair[0].observed_at < pair[1].observed_at
+                && pair[0].available_at <= pair[1].available_at), "ambiguous futures mark series");
+        }
+        self.equity_sampling = Some(FuturesEquitySampling {
+            marks: index, max_age_ns, schedule: RefCell::new(FuturesSampleSchedule::default()),
+        });
+        Ok(self)
+    }
+
+    /// Reconcile the current committed projection with the native margin wallet.
+    pub fn record_portfolio_snapshot(&self, portfolio: &Portfolio, marks: &[FuturesMark], max_age_ns: u64)
+        -> anyhow::Result<FuturesAccountSnapshot> {
+        let (projection, reservations) = {
+            let state = self.state.borrow();
+            ensure!(!state.failed && state.pending.is_none(), "futures acknowledgement unresolved");
+            (state.committed.projection.clone(), state.committed.reservations.clone())
+        };
+        portfolio.record_futures_snapshot(self.account, &projection, &reservations, &self.book, marks, max_age_ns)
+    }
+
     /// Last acknowledged projection, including settled clearing basis.
     #[must_use]
     pub fn projection(&self) -> FinancialProjection { self.state.borrow().committed.projection.clone() }
@@ -622,10 +714,52 @@ impl DatedFuturesClearingModule {
 }
 
 impl SimulationModule for DatedFuturesClearingModule {
-    fn scheduled_deadlines(&self) -> Vec<UnixNanos> { self.deadlines.clone() }
+    fn scheduled_deadlines(&self) -> Vec<UnixNanos> {
+        let mut deadlines = self.deadlines.clone();
+        if let Some(sampling) = &self.equity_sampling {
+            deadlines.extend_from_slice(&sampling.schedule.borrow().deadlines);
+            deadlines.sort_unstable();
+            deadlines.dedup();
+        }
+        deadlines
+    }
 
-    fn open_portfolio(&self, _: &nautilus_portfolio::Portfolio, _: UnixNanos) -> anyhow::Result<()> {
+    fn prepare_portfolio(&self, portfolio: &Portfolio, start: UnixNanos, end: UnixNanos,
+        streaming: bool) -> anyhow::Result<()> {
+        let Some(sampling) = &self.equity_sampling else { return Ok(()); };
+        ensure!(!streaming && self.state.borrow().committed.projection.revision() == 0,
+            "futures sampling requires fresh non-streaming run");
+        sampling.prepare(start, end)?;
+        portfolio.register_futures_snapshot_account(self.account)
+    }
+
+    fn open_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        if let Some(sampling) = &self.equity_sampling {
+            {
+                let schedule = sampling.schedule.borrow();
+                ensure!(schedule.start == Some(at) && !schedule.opened, "invalid futures opening sample");
+            }
+            ensure!(portfolio.clock().borrow().timestamp_ns() == at, "futures portfolio clock mismatch");
+            self.record_portfolio_snapshot(portfolio, &[], sampling.max_age_ns)?;
+            sampling.schedule.borrow_mut().opened = true;
+        }
         self.runtime_open.set(self.runtime_contract.borrow().is_some());
+        Ok(())
+    }
+
+    fn sample_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        let Some(sampling) = &self.equity_sampling else { return Ok(()); };
+        {
+            let schedule = sampling.schedule.borrow();
+            ensure!(schedule.opened, "missing opening futures valuation");
+            let Some(due) = schedule.deadlines.get(schedule.next).copied() else { return Ok(()); };
+            ensure!(at <= due, "missed futures valuation deadline");
+            if at < due { return Ok(()); }
+        }
+        ensure!(portfolio.clock().borrow().timestamp_ns() == at, "futures portfolio clock mismatch");
+        let marks = sampling.marks_at(&self.state.borrow().committed.projection, at)?;
+        self.record_portfolio_snapshot(portfolio, &marks, sampling.max_age_ns)?;
+        sampling.schedule.borrow_mut().next += 1;
         Ok(())
     }
 
@@ -702,6 +836,9 @@ impl SimulationModule for DatedFuturesClearingModule {
         self.runtime_open.set(false);
         self.published_notifications.set(0);
         self.publishing_notifications.set(false);
+        if let Some(sampling) = &self.equity_sampling {
+            *sampling.schedule.borrow_mut() = FuturesSampleSchedule::default();
+        }
         *self.state.borrow_mut() = State { committed: self.initial.clone(), pending: None, failed: false };
         Ok(())
     }
