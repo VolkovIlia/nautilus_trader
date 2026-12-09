@@ -91,7 +91,8 @@ struct PortfolioState {
     portfolio_snapshots: AHashMap<AccountId, VecDeque<PortfolioSnapshot>>,
     bond_snapshot_accounts: AHashSet<AccountId>,
     dated_futures_observation_accounts: AHashMap<AccountId, InstrumentId>,
-    bond_snapshot_revisions: AHashMap<AccountId, u64>,
+    dated_snapshot_revisions: AHashMap<AccountId, u64>,
+    futures_snapshot_accounts: AHashSet<AccountId>,
     pre_position_fill_events: AHashSet<UUID4>,
     balance_error: Option<String>,
 }
@@ -228,7 +229,8 @@ impl PortfolioState {
             portfolio_snapshots: AHashMap::new(),
             bond_snapshot_accounts: AHashSet::new(),
             dated_futures_observation_accounts: AHashMap::new(),
-            bond_snapshot_revisions: AHashMap::new(),
+            dated_snapshot_revisions: AHashMap::new(),
+            futures_snapshot_accounts: AHashSet::new(),
             pre_position_fill_events: AHashSet::new(),
             balance_error: None,
         }
@@ -261,7 +263,7 @@ impl PortfolioState {
         self.equity_curve_accounts.clear();
         self.equity_curve_finalized = false;
         self.portfolio_snapshots.clear();
-        self.bond_snapshot_revisions.clear();
+        self.dated_snapshot_revisions.clear();
         // Explicit account registration is configuration retained across backtest resets.
         self.pre_position_fill_events.clear();
         self.balance_error = None;
@@ -392,12 +394,123 @@ impl Portfolio {
     pub fn register_bond_snapshot_account(&self, account_id: AccountId) -> anyhow::Result<()> {
         let mut state = self.inner.borrow_mut();
         if state.bond_snapshot_accounts.contains(&account_id) { return Ok(()); }
-        anyhow::ensure!(!state.portfolio_snapshots.contains_key(&account_id)
+        anyhow::ensure!(!state.futures_snapshot_accounts.contains(&account_id)
+            && !state.portfolio_snapshots.contains_key(&account_id)
             && !state.equity_curve_accounts.contains(&account_id)
             && !state.equity_curve_finalized,
             "register bond account before generic equity sampling starts");
         state.bond_snapshot_accounts.insert(account_id);
         Ok(())
+    }
+
+    /// Register an isolated futures account before generic equity sampling starts.
+    /// The caller must provide opening, intermediate and current final valuations.
+    pub fn register_futures_snapshot_account(&self, account_id: AccountId) -> anyhow::Result<()> {
+        let mut state = self.inner.borrow_mut();
+        if state.futures_snapshot_accounts.contains(&account_id) { return Ok(()); }
+        anyhow::ensure!(!state.bond_snapshot_accounts.contains(&account_id)
+            && !state.portfolio_snapshots.contains_key(&account_id)
+            && !state.equity_curve_accounts.contains(&account_id)
+            && !state.equity_curve_finalized, "register futures account before generic equity sampling");
+        state.futures_snapshot_accounts.insert(account_id);
+        Ok(())
+    }
+
+    /// Reconcile the dated projection and reservations against the native wallet.
+    /// Returns exact unsettled VM and economic equity without booking cash.
+    pub fn futures_account_snapshot(
+        &self, account_id: AccountId,
+        projection: &nautilus_model::financial::FinancialProjection,
+        reservations: &nautilus_model::financial::FuturesOrderReservations,
+        book: &nautilus_model::financial::TermsBook,
+        marks: &[crate::futures::FuturesMark], max_age_ns: u64,
+    ) -> anyhow::Result<crate::futures::FuturesAccountSnapshot> {
+        let currency: Currency = "RUB".parse()?;
+        let exact = crate::futures::value_account(projection, reservations, book,
+            account_id, currency, marks, self.clock.borrow().timestamp_ns(), max_age_ns)?;
+        let cache = self.cache.borrow();
+        let account = cache.try_account(&account_id)?;
+        let AccountAny::Margin(margin) = &*account else { anyhow::bail!("expected isolated futures margin account"); };
+        let owner = self.inner.borrow().dated_futures_observation_accounts.get(&account_id).copied();
+        let isolated = if let Some(instrument) = owner {
+            cache.is_isolated_futures_account(&account_id, instrument)
+                && exact.exposures.iter().all(|exposure| exposure.instrument == instrument)
+        } else {
+            cache.orders(None, None, None, Some(&account_id), None).is_empty()
+                && cache.positions(None, None, None, Some(&account_id), None).is_empty()
+        };
+        anyhow::ensure!(isolated && margin.balances().len() == 1 && margin.margins.is_empty(),
+            "futures valuation requires isolated native margin account");
+        let balance = margin.balance(Some(currency)).ok_or_else(|| anyhow::anyhow!("missing native RUB wallet"))?;
+        let decimal = |nanos| Decimal::try_from_i128_with_scale(nanos, 9);
+        let initial = decimal(exact.initial_margin_nanos.checked_add(exact.order_reserve_nanos)
+            .ok_or_else(|| anyhow::anyhow!("futures initial collateral overflow"))?)?;
+        let maintenance = decimal(exact.maintenance_margin_nanos.checked_add(exact.order_reserve_nanos)
+            .ok_or_else(|| anyhow::anyhow!("futures maintenance collateral overflow"))?)?;
+        let expected = if initial.is_zero() && maintenance.is_zero() { None } else { Some((initial, maintenance)) };
+        anyhow::ensure!(margin.account_margins.len() == usize::from(expected.is_some())
+            && margin.account_margin(&currency).map(|m| (m.initial.as_decimal(), m.maintenance.as_decimal())) == expected
+            && balance.total.as_decimal() == decimal(exact.cash_nanos)?
+            && balance.locked.as_decimal() == decimal(exact.required_collateral_nanos.min(exact.cash_nanos).max(0))?
+            && balance.free.checked_add(balance.locked) == Some(balance.total),
+            "native futures wallet or collateral diverges from projection");
+        Ok(exact)
+    }
+
+    /// Record a reconciled futures valuation in the native equity curve.
+    pub fn record_futures_snapshot(
+        &self, account_id: AccountId,
+        projection: &nautilus_model::financial::FinancialProjection,
+        reservations: &nautilus_model::financial::FuturesOrderReservations,
+        book: &nautilus_model::financial::TermsBook,
+        marks: &[crate::futures::FuturesMark], max_age_ns: u64,
+    ) -> anyhow::Result<crate::futures::FuturesAccountSnapshot> {
+        let exact = self.futures_account_snapshot(account_id, projection, reservations, book, marks, max_age_ns)?;
+        let money = |nanos| -> anyhow::Result<Money> {
+            let decimal = Decimal::try_from_i128_with_scale(nanos, 9)?;
+            let value = Money::from_decimal_exact(decimal, exact.currency)?;
+            anyhow::ensure!(value.as_decimal() == decimal, "inexact futures snapshot money");
+            Ok(value)
+        };
+        let equity = money(exact.equity_nanos)?;
+        let realized = money(exact.realized_nanos)?;
+        let unrealized = money(exact.unrealized_nanos)?;
+        let cache = self.cache.borrow();
+        let account = cache.try_account(&account_id)?;
+        let base_currency = account.base_currency();
+        let balances = account.balances().into_values().collect();
+        let mut state = self.inner.borrow_mut();
+        anyhow::ensure!(state.futures_snapshot_accounts.contains(&account_id),
+            "futures snapshot account is not registered");
+        let prior_revision = state.dated_snapshot_revisions.get(&account_id).copied();
+        let prior = state.portfolio_snapshots.get(&account_id).and_then(|ring| ring.back());
+        let registration = prior_revision.is_none();
+        if registration {
+            anyhow::ensure!(exact.revision == 0 && exact.exposures.is_empty()
+                && exact.equity_nanos == exact.cash_nanos && exact.order_reserve_nanos == 0,
+                "futures sampling requires unencumbered opening ledger");
+        } else {
+            anyhow::ensure!(prior_revision.is_some_and(|revision| revision <= exact.revision)
+                && prior.is_some_and(|snapshot| snapshot.ts_event < exact.at),
+                "futures samples require increasing time and nondecreasing revision");
+        }
+        let mut snapshot = PortfolioSnapshot::new(
+            account_id, account.account_type(), base_currency, balances, vec![],
+            vec![unrealized], vec![realized], vec![equity],
+            (self.config.convert_to_account_base_currency && base_currency == Some(exact.currency))
+                .then_some(equity),
+            false, vec![], vec![], vec![], UUID4::new(), exact.at, exact.at,
+        );
+        snapshot.is_registration = registration;
+        anyhow::ensure!(state.portfolio_snapshots.get(&account_id)
+            .is_none_or(|ring| ring.len() < SNAPSHOT_BUFFER_CAP), "futures equity sample capacity exceeded");
+        push_bounded(&mut state.portfolio_snapshots, account_id, snapshot.clone(), SNAPSHOT_BUFFER_CAP);
+        state.dated_snapshot_revisions.insert(account_id, exact.revision);
+        drop(state);
+        drop(account);
+        drop(cache);
+        msgbus::publish_portfolio_snapshot(format!("events.portfolio.{account_id}").into(), &snapshot);
+        Ok(exact)
     }
 
     /// Records a reconciled bond valuation using the native PortfolioSnapshot
@@ -434,7 +547,7 @@ impl Portfolio {
         let mut state = self.inner.borrow_mut();
         anyhow::ensure!(state.bond_snapshot_accounts.contains(&account_id),
             "bond snapshot account is not registered");
-        let prior_revision = state.bond_snapshot_revisions.get(&account_id).copied();
+        let prior_revision = state.dated_snapshot_revisions.get(&account_id).copied();
         let prior = state.portfolio_snapshots.get(&account_id).and_then(|ring| ring.back());
         let registration = prior_revision.is_none();
         if registration {
@@ -458,7 +571,7 @@ impl Portfolio {
         anyhow::ensure!(state.portfolio_snapshots.get(&account_id)
             .is_none_or(|ring| ring.len() < SNAPSHOT_BUFFER_CAP), "bond equity sample capacity exceeded");
         push_bounded(&mut state.portfolio_snapshots, account_id, snapshot.clone(), SNAPSHOT_BUFFER_CAP);
-        state.bond_snapshot_revisions.insert(account_id, exact.revision);
+        state.dated_snapshot_revisions.insert(account_id, exact.revision);
         drop(state);
         drop(account);
         drop(cache);
@@ -1127,7 +1240,8 @@ impl Portfolio {
         track_missing_prices: bool,
     ) -> Option<PortfolioSnapshot> {
         // Never substitute a wallet-only sample for a registered bond account.
-        if self.inner.borrow().bond_snapshot_accounts.contains(&account_id) {
+        if { let state = self.inner.borrow(); state.bond_snapshot_accounts.contains(&account_id)
+            || state.futures_snapshot_accounts.contains(&account_id) } {
             let now = self.clock.borrow().timestamp_ns();
             return self.inner.borrow().portfolio_snapshots.get(&account_id)
                 .and_then(|ring| ring.back()).filter(|snapshot| snapshot.ts_event == now).cloned();
@@ -2542,7 +2656,8 @@ impl Portfolio {
     /// [`PortfolioAnalyzer::from_accounts_with_snapshots`]. Use [`Self::try_analyzer`] to receive an error.
     #[must_use]
     pub fn analyzer(&self) -> PortfolioAnalyzer {
-        if !self.inner.borrow().bond_snapshot_accounts.is_empty() {
+        if { let state = self.inner.borrow(); !state.bond_snapshot_accounts.is_empty()
+            || !state.futures_snapshot_accounts.is_empty() } {
             return self.try_analyzer().unwrap_or_else(|error| {
                 log::error!("Cannot analyze registered bond account: {error}");
                 let mut analyzer = PortfolioAnalyzer::new();
@@ -2571,13 +2686,13 @@ impl Portfolio {
         })?;
 
         let state = self.inner.borrow();
-        if !state.bond_snapshot_accounts.is_empty() {
+        if !state.bond_snapshot_accounts.is_empty() || !state.futures_snapshot_accounts.is_empty() {
             // Restrict the checked analyzer to one isolated account for now.
             // Avoid conflating trade-close statistics and external cash flows.
-            anyhow::ensure!(state.bond_snapshot_accounts.len() == 1
+            anyhow::ensure!(state.bond_snapshot_accounts.len() + state.futures_snapshot_accounts.len() == 1
                 && self.cache.borrow().accounts_all_owned().len() == 1
                 && analyzer.positions.is_empty(), "mixed bond performance analysis unsupported");
-            let id = state.bond_snapshot_accounts.iter().next().unwrap();
+            let id = state.bond_snapshot_accounts.iter().chain(&state.futures_snapshot_accounts).next().unwrap();
             let samples = state.portfolio_snapshots.get(id)
                 .ok_or_else(|| anyhow::anyhow!("missing bond equity samples"))?;
             let first = samples.front().ok_or_else(|| anyhow::anyhow!("missing bond opening sample"))?;
@@ -4957,7 +5072,8 @@ fn register_equity_curve_account(
     config: PortfolioConfig,
     account_id: AccountId,
 ) {
-    if !config.equity_curve || inner.borrow().bond_snapshot_accounts.contains(&account_id) {
+    if !config.equity_curve || { let state = inner.borrow(); state.bond_snapshot_accounts.contains(&account_id)
+        || state.futures_snapshot_accounts.contains(&account_id) } {
         return;
     }
 
@@ -5149,7 +5265,8 @@ fn emit_snapshot(
     ts_event: nautilus_core::UnixNanos,
     is_registration: bool,
 ) {
-    if inner.borrow().bond_snapshot_accounts.contains(&account_id) { return; }
+    if { let state = inner.borrow(); state.bond_snapshot_accounts.contains(&account_id)
+        || state.futures_snapshot_accounts.contains(&account_id) } { return; }
     let mut portfolio = Portfolio {
         cache: Rc::clone(cache),
         clock: Rc::clone(clock),
