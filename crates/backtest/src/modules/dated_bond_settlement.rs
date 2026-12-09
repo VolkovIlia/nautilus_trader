@@ -689,7 +689,7 @@ mod tests {
             Venue::from("MOEX"), AccountId::from("MOEX-001"), "fixture".into(),
             opening, vec![terms], vec![execution],
         ).unwrap();
-        assert_eq!(module.scheduled_deadlines(), vec![2_u64.into(), 4_u64.into()]);
+        assert_eq!(module.scheduled_deadlines(), vec![UnixNanos::from(2_u64), UnixNanos::from(4_u64)]);
         {
             let mut state = module.state.borrow_mut();
             let (next, money, cursor) = module.stage(&state, 2_u64.into()).unwrap();
