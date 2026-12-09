@@ -1171,6 +1171,11 @@ impl SimulatedExchange {
 
     pub(crate) const fn has_futures_replay(&self) -> bool { self.futures_replay.is_some() }
 
+    pub(crate) fn futures_replay_module(&self)
+        -> Option<Rc<super::modules::dated_futures_clearing::DatedFuturesClearingModule>> {
+        self.futures_replay.as_ref().map(|(_, module)| Rc::clone(module))
+    }
+
     pub(crate) fn register_futures_replay(&mut self, contract: nautilus_model::instruments::FuturesContract,
         module: Rc<super::modules::dated_futures_clearing::DatedFuturesClearingModule>) -> anyhow::Result<()> {
         let handle: Rc<dyn SimulationModule> = module.clone();
