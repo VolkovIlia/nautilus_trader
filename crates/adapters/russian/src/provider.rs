@@ -188,6 +188,35 @@ fn verify(value: Value, manifest: &InstrumentManifest, terms: &DatedTerms, obser
         buy_available: row.buy_available_flag, sell_available: row.sell_available_flag, source: value })
 }
 
+impl VerifiedInstrument {
+    /// Constructs a checked bond definition from retained broker metadata and
+    /// independently sourced activation and maturity dates. This does not admit
+    /// orders or register an InstrumentAny in the engine.
+    ///
+    /// # Errors
+    /// Rejects non-bonds, changed retained evidence, unsupported bond economics
+    /// and lifecycle dates inconsistent with the observation timestamp.
+    pub fn bond_definition(
+        &self,
+        book: &TermsBook,
+        activation_at: UnixNanos,
+        maturity_at: UnixNanos,
+    ) -> anyhow::Result<nautilus_model::instruments::Bond> {
+        ensure!(self.manifest.family == InstrumentFamily::Bond, "not a verified bond");
+        let terms = book.resolve(self.manifest.mapping.instrument, self.observed_at, self.observed_at)?;
+        ensure!(terms.id == self.terms_id, "bond observation terms identity changed");
+        let retained = verify(self.source.clone(), &self.manifest, terms, self.observed_at)?;
+        ensure!(retained.min_price_increment == self.min_price_increment,
+            "bond observation tick changed");
+        nautilus_model::instruments::Bond::new(
+            self.manifest.mapping.instrument,
+            nautilus_model::identifiers::Symbol::from(self.manifest.ticker.as_str()),
+            activation_at, maturity_at, self.observed_at, self.observed_at,
+            self.manifest.mapping.price_precision, book,
+        )
+    }
+}
+
 impl TBankClient {
     /// Verifies one explicitly selected current instrument using the relevant
     /// typed broker endpoint and published native terms.
@@ -230,6 +259,28 @@ mod tests {
         json!({"instrument":{"uid":"uid","positionUid":"position","ticker":"SBER","classCode":"TQBR",
             "exchange":"MOEX","currency":"rub","lot":10,"isin":"RU0009029540",
             "minPriceIncrement":{"nano":10000000},"apiTradeAvailableFlag":true}})
+    }
+
+    #[test]
+    fn verified_bond_builds_native_definition_without_equity_surrogate() {
+        let mut manifest = manifest();
+        manifest.family = InstrumentFamily::Bond;
+        let mut terms = terms();
+        terms.money.quotation = QuoteConvention::CleanPercent {
+            nominal: Decimal::from(1000), nominal_currency: terms.money.currency, nominal_fx: None,
+        };
+        let mut source = share();
+        source["instrument"]["nominal"] = json!({"currency":"rub","units":"1000","nano":0});
+        let observed = 10_u64.into();
+        let verified = verify(source, &manifest, &terms, observed).unwrap();
+        let book = TermsBook::new(vec![terms]).unwrap();
+        let bond = verified.bond_definition(&book, 1_u64.into(), 20_u64.into()).unwrap();
+        assert_eq!(bond.id(), manifest.mapping.instrument);
+        assert_eq!(bond.lot_size(), Decimal::from(10));
+        assert!(verified.bond_definition(&book, 1_u64.into(), 10_u64.into()).is_err());
+        let mut changed = verified.clone();
+        changed.source["instrument"]["nominal"]["units"] = json!("800");
+        assert!(changed.bond_definition(&book, 1_u64.into(), 20_u64.into()).is_err());
     }
 
     #[test]
