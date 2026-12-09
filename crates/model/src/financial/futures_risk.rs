@@ -549,6 +549,42 @@ mod tests {
             FuturesCashMarginStatus::Funded);
         assert!(forced.execute_cash_liquidation(&mut stressed, &book, exit, 5_u64.into()).is_err());
 
+        // Before clearing the same short has funded cash but distressed equity.
+        // A stale/favorable risk mark must never authorize the reduction.
+        let mut marked = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(200)]).unwrap();
+        let mut forced = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
+        marked.apply(&book, event(100, 0)).unwrap();
+        let now = UnixNanos::from(4_u64);
+        let mut mark = FuturesRiskMark { instrument, terms_id: "future".into(),
+            source_sha256: "c".repeat(64), observed_at: now, available_at: now,
+            price: Decimal::from(110), formula };
+        let mut exit = event(110, 1);
+        exit.event_id = "equity-close".into();
+        exit.effective_at = now;
+        exit.available_at = now;
+        exit.sequence = 2;
+        exit.expected_revision = 1;
+        if let FinancialAction::Fill { delta, trade_id, .. } = &mut exit.action {
+            *delta = Decimal::ONE;
+            *trade_id = "equity-trade".into();
+        }
+        assert_eq!(forced.collateral(&marked, &book, now).unwrap().cash_status(),
+            FuturesCashMarginStatus::Funded);
+        assert_eq!(forced.marked_equity(&marked, &book, &[mark.clone()], now).unwrap(), money(100));
+        assert!(forced.execute_cash_liquidation(&mut marked, &book, exit.clone(), now).is_err());
+        mark.observed_at = 3_u64.into();
+        assert!(forced.execute_equity_liquidation(&mut marked, &book, exit.clone(), &[mark.clone()], now).is_err());
+        mark.observed_at = now;
+        mark.price = Decimal::from(100);
+        assert!(forced.execute_equity_liquidation(&mut marked, &book, exit.clone(), &[mark.clone()], now).is_err());
+        assert_eq!(marked.revision(), 1);
+        assert_eq!(marked.balance(currency), Some(money(200).amount_nanos));
+        mark.price = Decimal::from(110);
+        forced.execute_equity_liquidation(&mut marked, &book, exit, &[mark.clone()], now).unwrap();
+        assert_eq!(marked.balance(currency), Some(money(99).amount_nanos));
+        assert_eq!(forced.marked_equity(&marked, &book, &[mark], now).unwrap(), money(99));
+        assert_eq!(marked.position("short").unwrap().quantity(), Decimal::ZERO);
+
         let mut other = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
         let empty = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(300)]).unwrap();
         other.reserve(&empty, &book, intent("expiring", "long", Side::Buy), 2_u64.into()).unwrap();
