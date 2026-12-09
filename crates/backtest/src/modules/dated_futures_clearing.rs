@@ -168,6 +168,18 @@ pub struct FuturesMarginCall {
     pub canceled_orders: Vec<String>,
 }
 
+/// Terminal negative-cash outcome. The staged projection contains the
+/// actual loss and residual positions, but was not acknowledged by the
+/// nonnegative native wallet. It must not be reported as a successful run.
+#[derive(Clone, Debug)]
+pub struct FuturesCashDefault {
+    pub at: UnixNanos,
+    pub acknowledged_revision: u64,
+    pub collateral: FuturesCollateral,
+    pub projection: FinancialProjection,
+    pub margin_calls: Vec<FuturesMarginCall>,
+}
+
 #[derive(Clone, Debug)]
 struct ReplayState {
     projection: FinancialProjection,
@@ -188,6 +200,7 @@ struct State {
     committed: ReplayState,
     pending: Option<ReplayState>,
     failed: bool,
+    cash_default: Option<FuturesCashDefault>,
 }
 
 /// Replays explicit futures executions and clearing sessions at native engine
@@ -264,7 +277,7 @@ impl DatedFuturesClearingModule {
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
             reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new() };
         Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), liquidation_fills: BTreeSet::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
-            state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
+            state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false, cash_default: None }),
             initial })
     }
 
@@ -480,7 +493,19 @@ impl DatedFuturesClearingModule {
         let currency = self.opening.currency;
         let before = state.committed.projection.balance(currency).context("missing projected futures wallet")?;
         let after = next.projection.balance(currency).context("missing staged futures wallet")?;
-        ensure!(after >= 0, "negative futures cash requires a default handling policy");
+        if after < 0 {
+            // A native AccountBalance cannot represent a negative total.
+            // Retain the full attempted financial journal separately and stop
+            // before emitting an inconsistent or fictitiously funded wallet.
+            let collateral = next.reservations.collateral(&next.projection, &self.book, at)?;
+            state.cash_default = Some(FuturesCashDefault {
+                at, acknowledged_revision: state.committed.projection.revision(),
+                collateral, projection: next.projection, margin_calls: next.margin_calls,
+            });
+            state.failed = true;
+            self.runtime_open.set(false);
+            anyhow::bail!("futures cash default at {at}: {after} nanos; native wallet unchanged; reset required");
+        }
         let (initial, maintenance) = self.requirements(&next, at)?;
         let update = IsolatedFuturesWalletUpdate {
             account: self.account,
@@ -778,6 +803,13 @@ impl DatedFuturesClearingModule {
         Ok(())
     }
 
+    /// Terminal negative-cash evidence, distinct from the last acknowledged
+    /// projection and native wallet. Reset clears this record.
+    #[must_use]
+    pub fn cash_default(&self) -> Option<FuturesCashDefault> {
+        self.state.borrow().cash_default.clone()
+    }
+
     /// Last acknowledged projection, including settled clearing basis.
     #[must_use]
     pub fn projection(&self) -> FinancialProjection { self.state.borrow().committed.projection.clone() }
@@ -978,6 +1010,7 @@ impl SimulationModule for DatedFuturesClearingModule {
     fn log_diagnostics(&self) -> anyhow::Result<()> {
         self.runtime_open.set(false);
         let state = self.state.borrow();
+        ensure!(state.cash_default.is_none(), "futures cash default; run did not complete successfully");
         ensure!(!state.failed && state.pending.is_none(), "unresolved futures acknowledgement");
         Ok(())
     }
@@ -989,7 +1022,7 @@ impl SimulationModule for DatedFuturesClearingModule {
         if let Some(sampling) = &self.equity_sampling {
             *sampling.schedule.borrow_mut() = FuturesSampleSchedule::default();
         }
-        *self.state.borrow_mut() = State { committed: self.initial.clone(), pending: None, failed: false };
+        *self.state.borrow_mut() = State { committed: self.initial.clone(), pending: None, failed: false, cash_default: None };
         Ok(())
     }
 }
