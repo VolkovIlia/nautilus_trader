@@ -947,7 +947,8 @@ impl SimulatedExchange {
         let currency = update.total.currency;
         anyhow::ensure!(currency.code.as_str() == "RUB"
             && update.before_total.currency == currency && update.initial.currency == currency
-            && update.maintenance.currency == currency && !update.total.is_negative()
+            && update.maintenance.currency == currency
+            && (update.allow_negative_cash || (!update.total.is_negative() && !update.before_total.is_negative()))
             && !update.initial.is_negative() && !update.maintenance.is_negative(),
             "invalid isolated futures wallet values");
         let verify = |total: Money, expected: Option<(Money, Money)>| -> anyhow::Result<()> {
@@ -969,13 +970,13 @@ impl SimulatedExchange {
                 "isolated futures collateral state mismatch");
             let required = expected.map_or(Money::zero(currency), |(initial, maintenance)| initial.max(maintenance));
             let balance = margin.balance(Some(currency)).ok_or_else(|| anyhow::anyhow!("missing RUB balance"))?;
-            anyhow::ensure!(balance.total == total && balance.locked == required.min(total)
+            anyhow::ensure!(balance.total == total && balance.locked == required.min(total).max(Money::zero(currency))
                 && balance.free.checked_add(balance.locked) == Some(total),
                 "isolated futures wallet balance mismatch");
             Ok(())
         };
         verify(update.before_total, update.before_margin)?;
-        let locked = update.initial.max(update.maintenance).min(update.total);
+        let locked = update.initial.max(update.maintenance).min(update.total).max(Money::zero(currency));
         let free = update.total.checked_sub(locked).ok_or_else(|| anyhow::anyhow!("futures free balance overflow"))?;
         let balance = AccountBalance::new_checked(update.total, locked, free)?;
         let next_margin = if update.initial.is_zero() && update.maintenance.is_zero() {
