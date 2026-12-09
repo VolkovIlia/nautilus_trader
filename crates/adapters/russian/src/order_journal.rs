@@ -15,7 +15,7 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::identifiers::ClientOrderId;
 use serde::{Deserialize, Serialize};
 
-use crate::{private_stream::{PrivateTrade,PrivateTradeBatch,PrivateOrderState}, common::segment, orders::{BrokerOrderObservation, PreparedOrder, BrokerFillStage}};
+use crate::{reports::MatchedCosts,private_stream::{PrivateTrade,PrivateTradeBatch,PrivateOrderState}, common::segment, orders::{BrokerOrderObservation, PreparedOrder, BrokerFillStage}};
 
 const VERSION: u32 = 2;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -29,6 +29,7 @@ enum Record {
     Observe(BrokerOrderObservation),
     PrivateTrades(PrivateTradeBatch),
     PrivateState(PrivateOrderState),
+    Costs { request_id:UUID4, matched:MatchedCosts },
     Cancel { request_id: UUID4, target: UUID4, at: UnixNanos },
     CancelAck { request_id: UUID4, at: UnixNanos },
 }
@@ -38,6 +39,7 @@ struct Entry {
     order: PreparedOrder,
     latest: Option<BrokerOrderObservation>,
     stages: HashMap<String, BrokerFillStage>,
+    costs:Option<MatchedCosts>,
 }
 
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -175,6 +177,16 @@ impl OrderJournal {
         })
     }
 
+    /// Persist matched costs before dispatch; identical re-observations are
+    /// idempotent. A change requires an explicit fee-correction path.
+    pub(crate) fn retain_costs(&mut self,request_id:UUID4,matched:MatchedCosts)->anyhow::Result<()>{
+        if let Some(prior)=self.entries.get(&request_id).and_then(|entry|entry.costs.as_ref()){
+            ensure!(prior==&matched,"retained cost evidence changed; correction required");
+            return Ok(());
+        }
+        self.commit(Record::Costs { request_id, matched })
+    }
+
     /// Immutable original request IDs, in deterministic order.
     #[must_use]
     pub fn requests(&self) -> Vec<UUID4> {
@@ -251,6 +263,10 @@ impl OrderJournal {
             Record::Observe(obs) => {
                 let entry = self.entries.get(&obs.request_id).context("unknown order observation")?;
                 obs.validate_retained(&entry.order)?;
+                if entry.costs.is_some(){
+                    let prior=entry.latest.as_ref().context("missing prior cost observation")?;
+                    ensure!(obs.actual_commission==prior.actual_commission,"retained commission changed; explicit correction required");
+                }
                 ensure!(self.private_request_aliases.get(obs.request_id.as_str())
                     .is_none_or(|venue|venue==&obs.venue_order_id),
                     "unary alias conflicts with retained private request");
@@ -277,6 +293,25 @@ impl OrderJournal {
                     }
                 }
                 ensure!(total <= obs.lots_executed, "retained stage total exceeds cumulative lots");
+            }
+            Record::Costs { request_id, matched }=>{
+                let entry=self.entries.get(request_id).context("unknown cost request")?;
+                let obs=entry.latest.as_ref().context("missing cost observation")?;
+                ensure!(obs.status.is_terminal()&&obs.lots_executed>0&&!matched.operation_id.is_empty(),
+                    "terminal cost evidence required");
+                let actual=obs.actual_commission.context("actual commission unavailable")?;
+                ensure!(entry.costs.is_none(),"cost evidence already retained");
+                ensure!(matched.costs.len()==entry.stages.len(),"incomplete cost stage coverage");
+                let mut seen=HashSet::new();
+                let mut sum=0_i128;
+                let mut lots=0_i64;
+                for cost in &matched.costs{
+                    ensure!(seen.insert(&cost.stage.trade_id)&&entry.stages.get(&cost.stage.trade_id)==Some(&cost.stage)
+                        &&cost.commission.currency==actual.currency,"cost stage identity mismatch");
+                    sum=sum.checked_add(cost.commission.amount_nanos).context("cost overflow")?;
+                    lots=lots.checked_add(cost.stage.lots).context("lot overflow")?;
+                }
+                ensure!(sum==actual.amount_nanos&&lots==obs.lots_executed,"cost totals mismatch");
             }
             Record::PrivateState(state)=>{
                 state.validate()?;
@@ -360,13 +395,16 @@ impl OrderJournal {
             Record::Header { .. } => {}
             Record::Submit(order) => {
                 self.clients.insert(order.client_order_id(), order.request_id());
-                self.entries.insert(order.request_id(), Entry { order, latest: None, stages: HashMap::new() });
+                self.entries.insert(order.request_id(), Entry { order, latest: None, stages: HashMap::new(), costs:None });
             }
             Record::Observe(obs) => {
                 self.aliases.insert(obs.venue_order_id.clone(), obs.request_id);
                 let entry = self.entries.get_mut(&obs.request_id).expect("validated observation");
                 for stage in &obs.stages { entry.stages.insert(stage.trade_id.clone(), stage.clone()); }
                 entry.latest = Some(obs);
+            }
+            Record::Costs { request_id, matched }=>{
+                self.entries.get_mut(&request_id).expect("validated costs").costs=Some(matched);
             }
             Record::PrivateState(state)=>{
                 self.private_sessions.insert(state.session,(state.stream_id.clone(),state.ordinal,state.received_at));
@@ -451,6 +489,39 @@ impl OrderJournal {
 mod tests {
     use super::*;
     use crate::orders::tests::prepared;
+
+    #[test]
+    fn retained_actual_costs_are_idempotent_and_immutable_after_restart(){
+        use crate::orders::BrokerOrderStatus;
+        use crate::reports::AllocatedTradeCost;
+        use nautilus_model::financial::ExactMoney;
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("costs.jsonl");
+        let order=prepared();
+        let mut journal=OrderJournal::create(&path,order.account()).unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        let money=|n|ExactMoney{currency:"RUB".parse().unwrap(),amount_nanos:n};
+        let stage=BrokerFillStage{trade_id:"trade".into(),lots:2,price:money(100_250_000_000),
+            execution_at:12_u64.into()};
+        let obs=BrokerOrderObservation{request_id:order.request_id(),venue_order_id:"venue".into(),
+            status:BrokerOrderStatus::Filled,lots_requested:2,lots_executed:2,
+            actual_commission:Some(money(7)),stages:vec![stage.clone()],
+            observed_at:13_u64.into(),order_date:Some(11_u64.into())};
+        journal.observe(obs.clone()).unwrap();
+        let matched=MatchedCosts{operation_id:"operation".into(),
+            costs:vec![AllocatedTradeCost{stage,commission:money(7)}]};
+        journal.retain_costs(order.request_id(),matched.clone()).unwrap();
+        journal.retain_costs(order.request_id(),matched.clone()).unwrap();
+        drop(journal);
+        let mut journal=OrderJournal::reopen(&path,order.account()).unwrap();
+        journal.retain_costs(order.request_id(),matched.clone()).unwrap();
+        let mut changed=matched;
+        changed.costs[0].commission=money(8);
+        assert!(journal.retain_costs(order.request_id(),changed).is_err());
+        let changed=BrokerOrderObservation{actual_commission:Some(money(8)),
+            observed_at:14_u64.into(),..obs};
+        assert!(journal.observe(changed).is_err());
+    }
 
     #[test]
     fn private_order_state_checks_identity_and_terminal_conflicts_after_replay(){

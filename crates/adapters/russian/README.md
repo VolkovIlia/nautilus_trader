@@ -94,3 +94,5 @@ The pinned OrderStateStream subset now captures account-scoped cumulative order 
 ### Native query dispatch
 
 The read-only ExecutionClient now accepts scoped QueryOrder commands, collects a single recovered order observation and its matched terminal fill costs in an owned, bounded task, and sends a combined OrderWithFills report to the native execution event channel. Partial executions without terminal actual cost coverage are withheld. The journal persists order observations before dispatch. Delivery is not a durable execution-engine acknowledgement; repeated queries may return the same genuine Trade IDs. No submit/cancel command routing, account adoption, or live trading readiness is enabled.
+
+Matched terminal execution costs are now retained in journal v2 before any native report dispatch. Repeated equal evidence is idempotent; changed fees or operation identity are refused until an explicit correction path exists. This retains normalized costs, not original operation response bytes, and does not acknowledge application by the engine.

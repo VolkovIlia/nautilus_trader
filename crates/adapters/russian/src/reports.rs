@@ -14,7 +14,7 @@ use nautilus_model::{
     types::{Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize,Serialize};
 use serde_json::Value;
 use crate::{orders::{BrokerFillStage, BrokerOrderObservation, BrokerOrderStatus, OrderInstruction, PreparedOrder},
     tbank::{Quotation, integer}, provider::{InstrumentFamily, VerifiedInstrument}};
@@ -102,13 +102,13 @@ struct Operation {
 
 /// Matched actual terminal cost authority; separate from the native report,
 /// since an aggregate allocated fee is not an individually broker-reported fee.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllocatedTradeCost {
     pub stage: BrokerFillStage,
     pub commission: ExactMoney,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatchedCosts {
     pub operation_id: String,
     pub costs: Vec<AllocatedTradeCost>,

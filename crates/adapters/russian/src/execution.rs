@@ -144,7 +144,7 @@ impl SandboxOrderClient {
 
     // Build reports from exactly the same cumulative observation as the order
     // report; do not perform a second state read between order and fill reports.
-    pub(crate) async fn fills_for_observation(&self,account:nautilus_model::identifiers::AccountId,
+    pub(crate) async fn fills_for_observation(&mut self,account:nautilus_model::identifiers::AccountId,
         request_id:UUID4,obs:&BrokerOrderObservation,verified:&crate::provider::VerifiedInstrument,
         max_pages:usize)->anyhow::Result<Vec<nautilus_model::reports::FillReport>>{
         if obs.lots_executed==0 {return Ok(Vec::new());}
@@ -157,7 +157,9 @@ impl SandboxOrderClient {
             crate::reports::verify_private_spot(order,&stages,&private,verified)?;
         }
         let matched=crate::reconciliation::terminal_costs(&self.client,order,obs,&stages,verified,max_pages).await?;
-        crate::reports::fill_reports(account,order,obs,&matched)
+        let reports=crate::reports::fill_reports(account,order,obs,&matched)?;
+        self.journal.retain_costs(request_id,matched)?;
+        Ok(reports)
     }
 
     pub(crate) async fn active_requests(&self)->anyhow::Result<std::collections::HashSet<String>>{
