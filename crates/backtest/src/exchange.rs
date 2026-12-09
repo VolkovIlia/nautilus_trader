@@ -186,6 +186,7 @@ pub struct SimulatedExchange {
     option_variation_expirations: BTreeSet<(UnixNanos, InstrumentId)>,
     leverages: AHashMap<InstrumentId, Decimal>,
     modules: Vec<SimulationModuleHandle>,
+    bond_replay_routes: AHashMap<InstrumentId, Rc<super::modules::dated_bond_settlement::DynamicBondSettlementModule>>,
     callback_error: Option<String>,
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
@@ -280,6 +281,7 @@ impl SimulatedExchange {
             option_variation_expirations: BTreeSet::new(),
             leverages: config.leverages,
             modules: config.modules,
+            bond_replay_routes: AHashMap::new(),
             callback_error: None,
             clock,
             cache,
@@ -1104,6 +1106,11 @@ impl SimulatedExchange {
         }
     }
 
+    pub(crate) fn register_bond_replay_route(&mut self, instrument: InstrumentId,
+        module: Rc<super::modules::dated_bond_settlement::DynamicBondSettlementModule>) {
+        self.bond_replay_routes.insert(instrument, module);
+    }
+
     /// Processes a single order book delta.
     ///
     /// # Errors
@@ -1111,6 +1118,9 @@ impl SimulatedExchange {
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_delta(&mut self, delta: OrderBookDelta) -> anyhow::Result<()> {
         self.pre_process_modules(&Data::BookDelta(delta))?;
+        if let Some(module) = self.bond_replay_routes.get(&delta.instrument_id) {
+            return module.apply_replay_delta(&delta);
+        }
         self.dispatch_market_data(delta.instrument_id, |matching_engine| {
             matching_engine.process_order_book_delta(&delta)?;
             Ok(())
@@ -1124,6 +1134,9 @@ impl SimulatedExchange {
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
         self.pre_process_modules(&Data::BookDeltas(Box::new(deltas.clone())))?;
+        if let Some(module) = self.bond_replay_routes.get(&deltas.instrument_id) {
+            return module.apply_replay_deltas(deltas);
+        }
         self.dispatch_market_data(deltas.instrument_id, |matching_engine| {
             matching_engine.process_order_book_deltas(deltas)?;
             Ok(())
