@@ -225,24 +225,69 @@ impl FuturesOrderReservations {
     /// No liquidity is consumed here; a matching engine must stage its book.
     pub fn execute(&mut self, projection: &mut FinancialProjection, book: &TermsBook,
         id: &str, event: FinancialEvent, now: UnixNanos) -> anyhow::Result<FinancialReceipt> {
+        self.execute_quantity(projection, book, id, event, now, false)
+    }
+
+    /// Apply a positive partial execution and retain the unused fee ceiling
+    /// and directional collateral for the remaining native contracts.
+    /// Full fills retain the separate strict execute API.
+    /// # Errors
+    /// Rejects invalid size, stale terms, limit, commission and cash deficits.
+    pub fn execute_partial(&mut self, projection: &mut FinancialProjection, book: &TermsBook,
+        id: &str, event: FinancialEvent, now: UnixNanos) -> anyhow::Result<FinancialReceipt> {
+        self.execute_quantity(projection, book, id, event, now, true)
+    }
+
+    fn execute_quantity(&mut self, projection: &mut FinancialProjection, book: &TermsBook,
+        id: &str, event: FinancialEvent, now: UnixNanos, partial: bool) -> anyhow::Result<FinancialReceipt> {
         self.check(projection, now)?;
         let order = self.open.get(id).context("unknown futures reservation")?;
         self.order_margin(book, order, now)?;
         let FinancialAction::Fill { position_id, instrument, terms_id, treatment,
             delta, price, accrued_per_bond, commission, .. } = &event.action
-            else { anyhow::bail!("expected full futures fill"); };
+            else { anyhow::bail!("expected futures fill"); };
+        let quantity = delta.abs();
+        let terms = book.resolve(order.instrument, now, now)?;
+        ensure!(quantity > Decimal::ZERO && quantity.checked_rem(terms.money.lot_size).is_some_and(|r| r.is_zero())
+            && if partial { quantity < order.quantity } else { quantity == order.quantity },
+            "invalid futures execution quantity");
         ensure!(event.effective_at == now && event.available_at == now
             && position_id == &order.position_id && *instrument == order.instrument
             && terms_id == &order.terms_id && *treatment == PositionTreatment::Futures(order.formula)
-            && *delta == signed(order.side, order.quantity) && accrued_per_bond.is_none()
+            && *delta == signed(order.side, quantity) && accrued_per_bond.is_none()
             && commission.currency == self.currency && commission.amount_nanos <= order.fee_bound.amount_nanos
             && match order.side { Side::Buy => *price <= order.limit, Side::Sell => *price >= order.limit },
             "futures fill differs from reservation");
+        // Recompute the position direction on every slice: an unrelated
+        // writer may have changed the cycle since reservation.
+        if let Some(position) = projection.position(&order.position_id) {
+            ensure!(position.instrument() == order.instrument
+                && position.treatment() == PositionTreatment::Futures(order.formula)
+                && !position.quantity().is_zero(), "invalid retained futures cycle");
+            let next_qty = position.quantity().checked_add(*delta).context("futures quantity overflow")?;
+            ensure!(next_qty.is_zero() || next_qty.is_sign_negative() == position.quantity().is_sign_negative(),
+                "futures position flip requires explicit split");
+            if partial {
+                let remainder = order.quantity.checked_sub(quantity).context("futures remainder overflow")?;
+                let final_qty = next_qty.checked_add(signed(order.side, remainder)).context("futures final quantity overflow")?;
+                ensure!(!next_qty.is_zero() && (final_qty.is_zero()
+                    || final_qty.is_sign_negative() == next_qty.is_sign_negative()),
+                    "partial execution would strand or reverse a position cycle");
+            }
+        }
+        let fee_used = commission.amount_nanos.max(0);
         let mut staged_projection = projection.clone();
         let receipt = staged_projection.apply(book, event)?;
         ensure!(receipt.revision > projection.revision(), "duplicate futures execution");
         let mut staged = self.clone();
-        staged.open.remove(id);
+        if partial {
+            let remainder = staged.open.get_mut(id).context("missing staged futures reservation")?;
+            remainder.quantity = remainder.quantity.checked_sub(quantity).context("futures remainder overflow")?;
+            remainder.fee_bound.amount_nanos = remainder.fee_bound.amount_nanos.checked_sub(fee_used)
+                .context("futures fee ceiling overflow")?;
+        } else {
+            staged.open.remove(id);
+        }
         staged.last_at = Some(now);
         ensure!(staged.collateral(&staged_projection, book, now)?.available()?.amount_nanos >= 0,
             "insufficient futures collateral after execution");
@@ -308,6 +353,35 @@ mod tests {
         assert_eq!(after.position_maintenance, money(120));
         assert_eq!(after.available().unwrap(), money(115));
         assert!(orders.execute(&mut projection, &book, "second", event(100, 5), 3_u64.into()).is_err());
+
+        // Two separate trades consume one reservation and its cumulative fee
+        // ceiling. A repeated event must not reduce the remaining quantity.
+        let mut partial = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
+        let mut wallet = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(1000)]).unwrap();
+        let mut order = intent("partial", "short", Side::Sell);
+        order.quantity = Decimal::from(2);
+        partial.reserve(&wallet, &book, order, 2_u64.into()).unwrap();
+        let slice = event(100, 2);
+        partial.execute_partial(&mut wallet, &book, "partial", slice.clone(), 3_u64.into()).unwrap();
+        let remainder = partial.order("partial").unwrap();
+        assert_eq!(remainder.quantity, Decimal::ONE);
+        assert_eq!(remainder.fee_bound, money(3));
+        let snapshot = partial.collateral(&wallet, &book, 3_u64.into()).unwrap();
+        assert_eq!(snapshot.order_reserve, money(183));
+        assert_eq!(snapshot.position_initial, money(180));
+        assert!(partial.execute(&mut wallet, &book, "partial", slice, 3_u64.into()).is_err());
+        assert_eq!(partial.collateral(&wallet, &book, 3_u64.into()).unwrap(), snapshot);
+        let mut last = event(100, 4);
+        last.event_id = "last".into();
+        last.sequence = 2;
+        last.expected_revision = 1;
+        if let FinancialAction::Fill { trade_id, .. } = &mut last.action { *trade_id = "last-trade".into(); }
+        assert!(partial.execute(&mut wallet, &book, "partial", last.clone(), 3_u64.into()).is_err());
+        if let FinancialAction::Fill { commission, .. } = &mut last.action { *commission = money(3); }
+        partial.execute(&mut wallet, &book, "partial", last, 3_u64.into()).unwrap();
+        assert_eq!(wallet.balance(currency), Some(money(995).amount_nanos));
+        assert_eq!(wallet.position("short").unwrap().quantity(), Decimal::from(-2));
+        assert!(partial.order("partial").is_none());
 
         let mut other = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
         let empty = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(300)]).unwrap();
