@@ -71,16 +71,11 @@ struct Request {
     available_at_ns: u64,
     quantity: String,
     unit: String,
-    #[serde(flatten)]
-    operation: Operation,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case")]
-enum Operation {
-    Consideration { price: String },
-    DirtyBond { price: String, accrual_date: String },
-    Margin { side: String, kind: String },
+    operation: String,
+    price: Option<String>,
+    accrual_date: Option<String>,
+    side: Option<String>,
+    kind: Option<String>,
 }
 
 fn decimal(text: &str) -> anyhow::Result<Decimal> {
@@ -176,22 +171,29 @@ pub fn calculate_published_terms(terms_json: &str, request_json: &str) -> anyhow
     let unit = terms.admit(&request)?;
     let money = terms.money()?;
     let quantity = decimal(&request.quantity)?;
-    let amount = match request.operation {
-        Operation::Consideration { price } => money.consideration(decimal(&price)?, quantity, unit)?,
-        Operation::DirtyBond { price, accrual_date } => {
+    let amount = match request.operation.as_str() {
+        "consideration" => {
+            ensure!(request.accrual_date.is_none() && request.side.is_none() && request.kind.is_none(),
+                "unexpected consideration arguments");
+            money.consideration(required(request.price.as_deref(), "price")?, quantity, unit)?
+        }
+        "dirty_bond" => {
+            ensure!(request.side.is_none() && request.kind.is_none(), "unexpected bond arguments");
+            let accrual_date = request.accrual_date.as_deref().context("missing accrual date")?;
             let _: jiff::civil::Date = accrual_date.parse()?;
-            ensure!(terms.economics.accrued_on.as_deref() == Some(accrual_date.as_str()),
+            ensure!(terms.economics.accrued_on.as_deref() == Some(accrual_date),
                 "published ACI is not available for the requested date");
             let accrued = required(terms.economics.accrued_interest.as_deref(), "accrued_interest")?;
-            money.bond_consideration(decimal(&price)?, quantity, unit, accrued)?.dirty()?
+            money.bond_consideration(required(request.price.as_deref(), "price")?, quantity, unit, accrued)?.dirty()?
         }
-        Operation::Margin { side, kind } => {
-            let side = match side.as_str() {
+        "margin" => {
+            ensure!(request.price.is_none() && request.accrual_date.is_none(), "unexpected margin arguments");
+            let side = match request.side.as_deref().context("missing side")? {
                 "buy" => Side::Buy,
                 "sell" => Side::Sell,
                 _ => anyhow::bail!("invalid side"),
             };
-            let kind = match kind.as_str() {
+            let kind = match request.kind.as_deref().context("missing margin kind")? {
                 "initial" => MarginKind::Initial,
                 "maintenance" => MarginKind::Maintenance,
                 _ => anyhow::bail!("invalid margin kind"),
@@ -201,6 +203,7 @@ pub fn calculate_published_terms(terms_json: &str, request_json: &str) -> anyhow
                 "unsupported margin operation");
             money.margin(side, kind, quantity, unit)?
         }
+        _ => anyhow::bail!("unsupported calculation operation"),
     };
     Ok(amount.amount_nanos)
 }
