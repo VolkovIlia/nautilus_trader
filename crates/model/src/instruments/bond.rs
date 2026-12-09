@@ -15,20 +15,22 @@
 
 //! Checked fixed-income instrument identity and economic admission.
 //!
-//! Intentionally not an InstrumentAny variant until matching, account and
-//! portfolio settlement paths can represent clean quotations without treating
-//! them as currency-per-unit prices.
+//! InstrumentAny carries the definition for Rust metadata transport only.
+//! Generic matching and monetary accounting remain blocked for the bond class.
 
 use anyhow::ensure;
-use nautilus_core::UnixNanos;
+use nautilus_core::{Params, UnixNanos};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use ustr::Ustr;
+
+use super::{Instrument, InstrumentAny};
 
 use crate::{
-    enums::{InstrumentClass, OrderSide},
+    enums::{AssetClass, InstrumentClass, OptionKind, OrderSide},
     financial::{BondConsideration, ExactMoney, PublishedBondQuote, QuantityUnit, QuoteConvention, TermsBook},
     identifiers::{InstrumentId, Symbol},
-    types::{Currency, Price, Quantity},
+    types::{Currency, Money, Price, Quantity},
 };
 
 /// A dated bond definition, independent of changing outstanding nominal.
@@ -329,6 +331,44 @@ impl Bond {
     }
 }
 
+impl Instrument for Bond {
+    fn into_any(self) -> InstrumentAny { InstrumentAny::Bond(self) }
+    fn id(&self) -> InstrumentId { self.id }
+    fn raw_symbol(&self) -> Symbol { self.raw_symbol }
+    fn asset_class(&self) -> AssetClass { AssetClass::Debt }
+    fn instrument_class(&self) -> InstrumentClass { InstrumentClass::Bond }
+    fn underlying(&self) -> Option<Ustr> { None }
+    fn base_currency(&self) -> Option<Currency> { None }
+    fn quote_currency(&self) -> Currency { self.currency }
+    fn settlement_currency(&self) -> Currency { self.currency }
+    fn isin(&self) -> Option<Ustr> { None }
+    fn option_kind(&self) -> Option<OptionKind> { None }
+    fn exchange(&self) -> Option<Ustr> { None }
+    fn strike_price(&self) -> Option<Price> { None }
+    fn activation_ns(&self) -> Option<UnixNanos> { Some(self.activation_at) }
+    // Maturity is not derivative expiration; never route it to the generic
+    // contract-expiry handler. The financial lifecycle owns redemption.
+    fn expiration_ns(&self) -> Option<UnixNanos> { None }
+    fn is_inverse(&self) -> bool { false }
+    fn price_precision(&self) -> u8 { self.price_increment.precision }
+    fn size_precision(&self) -> u8 { 0 }
+    fn price_increment(&self) -> Price { self.price_increment }
+    fn size_increment(&self) -> Quantity { Quantity::from(1) }
+    fn multiplier(&self) -> Quantity { Quantity::from(1) }
+    fn lot_size(&self) -> Option<Quantity> {
+        Quantity::from_decimal_dp(self.lot_size, 0).ok()
+    }
+    fn max_quantity(&self) -> Option<Quantity> { None }
+    fn min_quantity(&self) -> Option<Quantity> { None }
+    fn max_notional(&self) -> Option<Money> { None }
+    fn min_notional(&self) -> Option<Money> { None }
+    fn max_price(&self) -> Option<Price> { None }
+    fn min_price(&self) -> Option<Price> { None }
+    fn info(&self) -> Option<&Params> { None }
+    fn ts_event(&self) -> UnixNanos { self.effective_at }
+    fn ts_init(&self) -> UnixNanos { self.effective_at.max(self.available_at) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +474,18 @@ mod tests {
         let restored: Bond = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(restored, bond);
         restored.validate_definition(&book).unwrap();
+        let instrument = restored.clone().into_any();
+        assert_eq!(instrument.asset_class(), AssetClass::Debt);
+        assert_eq!(instrument.instrument_class(), InstrumentClass::Bond);
+        assert_eq!(instrument.lot_size(), Some(Quantity::from(10)));
+        assert_eq!(instrument.expiration_ns(), None);
+        let encoded = serde_json::to_vec(&instrument).unwrap();
+        let decoded: InstrumentAny = serde_json::from_slice(&encoded).unwrap();
+        assert!(instrument.same_definition(&decoded));
+        assert!(decoded.try_calculate_notional_value(Quantity::from(10), Price::from("99"), None).is_err());
+        assert!(decoded.try_calculate_base_quantity(Quantity::from(10), Price::from("99")).is_err());
+        let InstrumentAny::Bond(decoded) = decoded else { panic!("bond variant lost"); };
+        decoded.validate_definition(&book).unwrap();
         let mut malformed = value.clone();
         malformed["lot_size"] = serde_json::json!("-10");
         assert!(serde_json::from_value::<Bond>(malformed).is_err());
