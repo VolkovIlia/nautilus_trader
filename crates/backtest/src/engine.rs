@@ -5438,6 +5438,15 @@ mod tests {
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, bid, 0, 5, 9_u64.into(), 9_u64.into())),
         ], None, true, true).unwrap();
         assert!(runtime.submit(&buy, formula, money(5)).is_err());
+        let published = Rc::new(RefCell::new(Vec::new()));
+        let received = published.clone();
+        msgbus::subscribe_order_events(
+            get_event_order_topic(StrategyId::from("FUTURES-001")).into(),
+            TypedHandler::from(move |event: &nautilus_model::events::OrderEventAny| {
+                received.borrow_mut().push(event.clone());
+            }),
+            Some(0),
+        );
         let mut previous_notifications = None;
         for _ in 0..2 {
             let buy = buy.clone();
@@ -5502,6 +5511,12 @@ mod tests {
             assert!(depth.best_bid_size().is_none() && depth.best_ask_size().is_none());
             let notifications = module.order_notifications_since(0).unwrap();
             assert_eq!(notifications.len(), 8);
+            if mirror {
+                assert_eq!(*published.borrow(), notifications.iter().map(|n| n.event.clone()).collect::<Vec<_>>());
+            } else {
+                assert!(published.borrow().is_empty());
+            }
+            published.borrow_mut().clear();
             use nautilus_model::events::OrderEventAny;
             assert!(matches!(&notifications[0].event, OrderEventAny::Accepted(_)));
             assert!(matches!(&notifications[3].event, OrderEventAny::Canceled(_)));
