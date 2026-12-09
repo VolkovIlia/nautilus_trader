@@ -80,6 +80,7 @@
 #![allow(clippy::clone_on_copy)]
 
 pub mod bond;
+pub mod futures;
 pub mod config;
 pub mod manager;
 pub mod portfolio;
