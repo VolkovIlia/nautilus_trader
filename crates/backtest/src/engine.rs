@@ -5181,7 +5181,9 @@ mod tests {
     }
 
     #[rstest]
-    fn moex_cash_schedule_futures_margin_call_cancels_pending_orders() {
+    #[case(false)]
+    #[case(true)]
+    fn moex_cash_schedule_futures_margin_call_cancels_pending_orders(#[case] liquidate: bool) {
         use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule,
             ScheduledFuturesFill, ScheduledFuturesOrderAction};
         use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesCashMarginStatus,
@@ -5219,12 +5221,23 @@ mod tests {
         let session = FuturesClearingSession { id: "stress".into(), at: 4_u64.into(),
             marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
                 source_sha256: "a".repeat(64), available_at: 4_u64.into(), price: Decimal::from(140), formula }] };
+        let mut fills = vec![fill];
+        let mut liquidation_ids = std::collections::BTreeSet::new();
+        if liquidate {
+            fills.push(ScheduledFuturesFill {
+                id: "forced-close".into(), source_sha256: "c".repeat(64), at: 5_u64.into(),
+                available_at: 5_u64.into(), position_id: "short".into(), instrument,
+                terms_id: "future".into(), formula, delta: Decimal::ONE,
+                price: Decimal::from(140), commission: money(1),
+            });
+            liquidation_ids.insert("forced-close".into());
+        }
         let module = Rc::new(DatedFuturesClearingModule::new(venue, account, "margin-call".into(),
-            money(500), vec![terms], vec![fill], vec![session]).unwrap()
-            .with_order_schedule(vec![
+            money(500), vec![terms], fills, vec![session]).unwrap()
+            .with_order_schedule_and_liquidations(vec![
                 ScheduledFuturesOrderAction::Reserve(order("open", "short", Side::Sell)),
                 ScheduledFuturesOrderAction::Reserve(order("pending", "other", Side::Buy)),
-            ], std::collections::BTreeMap::from([("short-fill".into(), "open".into())])).unwrap()
+            ], std::collections::BTreeMap::from([("short-fill".into(), "open".into())]), liquidation_ids).unwrap()
             .with_margin_call_cancellation());
         engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
             .oms_type(OmsType::Netting).account_type(AccountType::Margin).book_type(BookType::L1_MBP)
@@ -5243,14 +5256,21 @@ mod tests {
             assert_eq!(call.collateral_after_cancel.order_reserve, money(0));
             assert_eq!(call.collateral_after_cancel.position_maintenance, money(120));
             assert_eq!(call.canceled_orders, vec!["pending".to_string()]);
-            assert_eq!(module.projection().position("short").unwrap().quantity(), -Decimal::ONE);
+            assert_eq!(module.projection().position("short").unwrap().quantity(),
+                if liquidate { Decimal::ZERO } else { -Decimal::ONE });
             {
                 let cache = engine.kernel.cache.borrow();
                 let native = cache.account_for_venue(&venue).unwrap();
                 let balance = native.balance(Some(currency)).unwrap();
-                assert_eq!(balance.total, Money::from("100 RUB"));
-                assert_eq!(balance.locked, balance.total);
-                assert!(balance.free.is_zero());
+                if liquidate {
+                    assert_eq!(balance.total, Money::from("99 RUB"));
+                    assert!(balance.locked.is_zero());
+                    assert_eq!(balance.free, balance.total);
+                } else {
+                    assert_eq!(balance.total, Money::from("100 RUB"));
+                    assert_eq!(balance.locked, balance.total);
+                    assert!(balance.free.is_zero());
+                }
             }
             engine.reset().unwrap();
             assert!(module.margin_calls().is_empty());
