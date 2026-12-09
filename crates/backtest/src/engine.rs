@@ -4295,6 +4295,149 @@ mod tests {
     }
 
     #[rstest]
+    fn moex_cash_schedule_native_bond_gateway_checks_risk_and_commits_execution() {
+        use crate::modules::dated_bond_settlement::{DynamicBondSettlementModule, NativeBondExecution};
+        use nautilus_common::messages::execution::{CancelOrder, SubmitOrder, bond::BondCommandLane};
+        use nautilus_model::{
+            data::order::BookOrder,
+            events::OrderInitialized,
+            financial::{DatedTerms, ExactMoney, FinancialScope, MarginRates, MoneyTerms,
+                PublishedBondQuote, QuoteConvention, TermsBook},
+            identifiers::{Symbol, TradeId},
+            instruments::Bond,
+            orderbook::OrderBook,
+        };
+        use rust_decimal::Decimal;
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue = Venue::from("MOEX");
+        let account = AccountId::from("MOEX-001");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("OFZ.MOEX");
+        let start = UnixNanos::from(1_u64);
+        let trade = UnixNanos::from(2_u64);
+        let settlement = UnixNanos::from(5_u64);
+        let terms = DatedTerms {
+            id: "bond".into(), instrument, effective_from: start, effective_to: None,
+            available_at: start, source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                },
+            },
+        };
+        let book = TermsBook::new(vec![terms.clone()]).unwrap();
+        let bond = Bond::new(instrument, Symbol::from("OFZ"), start, 100_u64.into(),
+            start, start, 2, &book).unwrap();
+        let opening = ExactMoney { currency, amount_nanos: 3_000_000_000_000 };
+        let fee = ExactMoney { currency, amount_nanos: 1_000_000_000 };
+        let quote = PublishedBondQuote {
+            instrument, terms_id: "bond".into(), trade_at: trade,
+            settlement_at: settlement, available_at: trade,
+            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let module = Rc::new(DynamicBondSettlementModule::new(
+            venue, account, "native-gateway".into(), opening, vec![terms], engine.kernel.clock.clone(),
+        ).unwrap());
+        let config = SimulatedVenueConfig::builder().venue(venue)
+            .oms_type(OmsType::Netting).account_type(AccountType::Cash).book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("3000 RUB")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap();
+        engine.add_venue(config).unwrap();
+        let lane = BondCommandLane {
+            scope: FinancialScope {
+                dataset: "native-gateway".into(), environment: "backtest".into(), account: account.to_string(),
+            },
+            trader_id: engine.config.trader_id(),
+            strategy_id: StrategyId::from("BOND-001"),
+            client_id: None,
+        };
+        let make_submit = |id: &str, position: &str, quantity: u32| {
+            let client_order_id = ClientOrderId::from(id);
+            let mut init = OrderInitialized::default();
+            init.trader_id = lane.trader_id;
+            init.strategy_id = lane.strategy_id;
+            init.instrument_id = instrument;
+            init.client_order_id = client_order_id;
+            init.order_side = OrderSide::Buy;
+            init.order_type = OrderType::Limit;
+            init.quantity = Quantity::from(u64::from(quantity));
+            init.time_in_force = TimeInForce::Gtd;
+            init.price = Some(Price::from("99.00"));
+            init.expire_time = Some(4_u64.into());
+            init.ts_event = trade;
+            init.ts_init = trade;
+            SubmitOrder::new(lane.trader_id, None, lane.strategy_id, instrument, client_order_id,
+                init, None, Some(PositionId::from(position)), None, UUID4::new(), trade, None)
+        };
+        let oversized = make_submit("too-large", "p-large", 2);
+        let buy = make_submit("buy", "p-buy", 1);
+        let cancel = make_submit("cancel", "p-cancel", 1);
+        let risk = engine.kernel.risk_engine.clone();
+        let handle = module.clone();
+        let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+            let mut risk = risk.borrow_mut();
+            risk.set_max_notional_per_order(instrument, Decimal::from(1000));
+            let rejected = handle.submit_native_order(&mut risk, &lane, &oversized, &bond,
+                quote.clone(), fee, "c".repeat(64)).unwrap_err();
+            assert!(format!("{rejected:#}").contains("maximum monetary notional"));
+            assert_eq!(handle.projection().revision(), 0);
+            let accepted = handle.submit_native_order(&mut risk, &lane, &buy, &bond,
+                quote.clone(), fee, "c".repeat(64)).unwrap();
+            assert!(matches!(accepted.event, OrderEventAny::Accepted(_)));
+            let second = handle.submit_native_order(&mut risk, &lane, &cancel, &bond,
+                quote.clone(), fee, "c".repeat(64)).unwrap();
+            let OrderEventAny::Accepted(second) = second.event else { panic!("missing acceptance"); };
+            drop(risk);
+            let cancellation = CancelOrder::new(lane.trader_id, None, lane.strategy_id, instrument,
+                cancel.client_order_id, Some(second.venue_order_id), UUID4::new(), trade, None, None);
+            let mut wrong = cancellation.clone();
+            wrong.venue_order_id = Some(VenueOrderId::new("incorrect"));
+            assert!(handle.cancel_native_order(&lane, &wrong, "d".repeat(64)).is_err());
+            let canceled = handle.cancel_native_order(&lane, &cancellation, "d".repeat(64)).unwrap();
+            assert!(matches!(canceled.event, OrderEventAny::Canceled(_)));
+            let mut depth = OrderBook::new(instrument, BookType::L3_MBO);
+            depth.add(BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(1), 1),
+                0, 1, trade);
+            depth.add(BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(2), 2),
+                0, 2, trade);
+            let execution = NativeBondExecution {
+                command_id: UUID4::new(), instrument, client_order_id: buy.client_order_id,
+                trade_id: TradeId::new("trade-1"),
+                quote: PublishedBondQuote { clean_percent: Decimal::from(98), ..quote.clone() },
+                commission: fee, source_sha256: "e".repeat(64), max_age_ns: 0,
+            };
+            let filled = handle.match_native_order(&lane, &mut depth, execution.clone()).unwrap().unwrap();
+            assert!(matches!(filled.event, OrderEventAny::Filled(_)));
+            assert_eq!(filled.dirty_consideration.unwrap().amount_nanos, 796_340_000_000);
+            assert_eq!(depth.best_ask_size(), Some(Quantity::from(1)));
+            assert!(handle.match_native_order(&lane, &mut depth, execution).is_err());
+            assert_eq!(depth.best_ask_size(), Some(Quantity::from(1)));
+            assert_eq!(handle.projection().revision(), 4);
+        });
+        engine.kernel.clock.borrow_mut().set_time_alert_ns(
+            "test-native-bond-gateway", trade, Some(TimeEventCallback::from(callback)), Some(false),
+        ).unwrap();
+        engine.run(Some(start), Some(6_u64.into()), None, false).unwrap();
+        let ledger = module.projection();
+        assert_eq!(ledger.revision(), 5);
+        assert_eq!(ledger.balance(currency), Some(2_202_660_000_000));
+        assert_eq!(ledger.reserved_bond_cash(currency).unwrap(), 0);
+        let events = module.order_notifications_since(0).unwrap();
+        assert_eq!(events.len(), 4);
+        assert!(matches!(events[0].event, OrderEventAny::Accepted(_)));
+        assert!(matches!(events[1].event, OrderEventAny::Accepted(_)));
+        assert!(matches!(events[2].event, OrderEventAny::Canceled(_)));
+        assert!(matches!(events[3].event, OrderEventAny::Filled(_)));
+        let cache = engine.kernel.cache.borrow();
+        assert_eq!(cache.account_for_venue(&venue).unwrap().balance(Some(currency)).unwrap().total,
+            Money::from("2202.66 RUB"));
+    }
+
+    #[rstest]
     #[case(false)]
     #[case(true)]
     fn moex_cash_schedule_automatic_bond_equity_without_market_data(#[case] future_only: bool) {
