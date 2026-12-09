@@ -73,7 +73,7 @@ use nautilus_model::{
     orders::{Order, OrderAny},
     position::Position,
     types::{
-        AccountBalance, Currency, Money, Price, Quantity,
+        AccountBalance, Currency, MarginBalance, Money, Price, Quantity,
         fixed::{check_float_precision, fixed_i128_to_f64},
     },
 };
@@ -84,7 +84,7 @@ use ustr::Ustr;
 use crate::{
     config::SimulatedVenueConfig,
     modules::{
-        AccountAdjustmentError, AccountAdjustmentOutcome, ExchangeContext, SimulationModule,
+        AccountAdjustmentError, AccountAdjustmentOutcome, ExchangeContext, IsolatedFuturesWalletUpdate, SimulationModule,
         SimulationModuleHandle, SimulationModuleResult,
     },
 };
@@ -929,6 +929,57 @@ impl SimulatedExchange {
             .generate_account_state(balances, margins, true, ts_event, None)
             .map_err(|e| AccountAdjustmentError::AccountStateGeneration(e.to_string()))?;
         Ok(())
+    }
+
+    // This path is intentionally not a generic margin calculation. MOEX
+    // initial and maintenance requirements are alternatives for the same
+    // position inventory; lock their maximum, not their sum.
+    fn apply_isolated_futures_wallet(&self, update: &IsolatedFuturesWalletUpdate)
+        -> anyhow::Result<()> {
+        anyhow::ensure!(!self.frozen_account && self.modules.len() == 1
+            && self.instruments.is_empty() && self.matching_engines.is_empty(),
+            "isolated futures wallet requires exclusive dedicated venue");
+        let exec_client = self.exec_client.as_ref().ok_or_else(|| anyhow::anyhow!("missing futures execution client"))?;
+        let currency = update.total.currency;
+        anyhow::ensure!(currency.code.as_str() == "RUB"
+            && update.before_total.currency == currency && update.initial.currency == currency
+            && update.maintenance.currency == currency && !update.total.is_negative()
+            && !update.initial.is_negative() && !update.maintenance.is_negative(),
+            "invalid isolated futures wallet values");
+        let verify = |total: Money, expected: Option<(Money, Money)>| -> anyhow::Result<()> {
+            let cache = self.cache.borrow();
+            anyhow::ensure!(cache.orders(None, None, None, Some(&update.account), None).is_empty()
+                && cache.positions(None, None, None, Some(&update.account), None).is_empty(),
+                "generic execution on isolated futures wallet");
+            let account = cache.account_for_venue(&self.id)
+                .ok_or_else(|| anyhow::anyhow!("missing futures wallet account"))?;
+            let AccountAny::Margin(margin) = &*account else { anyhow::bail!("expected margin account"); };
+            anyhow::ensure!(margin.id() == update.account && margin.margins.is_empty()
+                && margin.balances().len() == 1
+                && margin.account_margins.len() == usize::from(expected.is_some())
+                && margin.account_margin(&currency).map(|m| (m.initial, m.maintenance)) == expected,
+                "isolated futures collateral state mismatch");
+            let required = expected.map_or(Money::zero(currency), |(initial, maintenance)| initial.max(maintenance));
+            let balance = margin.balance(Some(currency)).ok_or_else(|| anyhow::anyhow!("missing RUB balance"))?;
+            anyhow::ensure!(balance.total == total && balance.locked == required.min(total)
+                && balance.free.checked_add(balance.locked) == Some(total),
+                "isolated futures wallet balance mismatch");
+            Ok(())
+        };
+        verify(update.before_total, update.before_margin)?;
+        let locked = update.initial.max(update.maintenance).min(update.total);
+        let free = update.total.checked_sub(locked).ok_or_else(|| anyhow::anyhow!("futures free balance overflow"))?;
+        let balance = AccountBalance::new_checked(update.total, locked, free)?;
+        let next_margin = if update.initial.is_zero() && update.maintenance.is_zero() {
+            None
+        } else { Some((update.initial, update.maintenance)) };
+        let margins = next_margin.map(|(initial, maintenance)| MarginBalance::new(initial, maintenance, None))
+            .into_iter().collect();
+        exec_client.generate_account_state(vec![balance], margins, true,
+            self.clock.borrow().timestamp_ns(), None)?;
+        // generate_account_state dispatches through Portfolio; verify that the
+        // cache actually accepted it before acknowledging the financial journal.
+        verify(update.total, next_margin)
     }
 
     /// Returns whether there are pending commands at or before `ts_now`.
@@ -1894,18 +1945,24 @@ impl SimulatedExchange {
         };
 
         for (module_index, result) in results {
-            if let SimulationModuleResult::Completed(adjustments) = result {
-                let outcomes = adjustments
+            let outcomes = match result {
+                SimulationModuleResult::NotReady => continue,
+                SimulationModuleResult::Completed(adjustments) => adjustments
                     .into_iter()
                     .map(|adjustment| match self.try_adjust_account(adjustment) {
                         Ok(()) => AccountAdjustmentOutcome::Applied,
                         Err(e) => AccountAdjustmentOutcome::Failed(e),
                     })
-                    .collect::<Vec<_>>();
-
-                if let Err(e) = self.modules[module_index].acknowledge(&outcomes) {
-                    return Err(self.store_module_error(module_index, "acknowledge", &e));
-                }
+                    .collect::<Vec<_>>(),
+                SimulationModuleResult::IsolatedFuturesWallet(update) => vec![
+                    match self.apply_isolated_futures_wallet(&update) {
+                        Ok(()) => AccountAdjustmentOutcome::Applied,
+                        Err(e) => AccountAdjustmentOutcome::Failed(AccountAdjustmentError::AccountStateGeneration(e.to_string())),
+                    }
+                ],
+            };
+            if let Err(e) = self.modules[module_index].acknowledge(&outcomes) {
+                return Err(self.store_module_error(module_index, "acknowledge", &e));
             }
         }
         Ok(())
