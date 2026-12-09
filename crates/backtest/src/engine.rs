@@ -929,6 +929,7 @@ impl BacktestEngine {
         clocks: &ClockSnapshot,
     ) -> anyhow::Result<()> {
         self.set_instrument_expiration_timers()?;
+        self.set_scheduled_module_timers(start_ns)?;
 
         {
             let cache = self.kernel.cache.borrow();
@@ -2329,6 +2330,25 @@ impl BacktestEngine {
             self.funding_error = Some(error.clone());
         }
         Err(anyhow::anyhow!(error))
+    }
+
+    fn set_scheduled_module_timers(&self,start_ns:UnixNanos)->anyhow::Result<()>{
+        // Validate all deadlines before registering any timers. Past cash
+        // obligations must be modeled in opening cash, not silently replayed.
+        let mut deadlines=Vec::new();
+        for (venue,exchange) in &self.venues{
+            for at in exchange.borrow().scheduled_module_deadlines()?{
+                anyhow::ensure!(at>=start_ns&&!at.is_zero(),"scheduled module deadline predates run");
+                deadlines.push((*venue,at));
+            }
+        }
+        let mut clock=self.kernel.clock.borrow_mut();
+        for (venue,at) in deadlines{
+            let name=format!("SCHEDULED-MODULE:{venue}:{at}");
+            let callback:Rc<dyn Fn(TimeEvent)>=Rc::new(|_|{});
+            clock.set_time_alert_ns(&name,at,Some(TimeEventCallback::from(callback)),Some(false))?;
+        }
+        Ok(())
     }
 
     fn set_instrument_expiration_timers(&self) -> anyhow::Result<()> {
@@ -4216,6 +4236,36 @@ mod tests {
         );
         assert!(end_result.is_ok(), "{end_result:?}");
         assert_eq!(status, OrderStatus::Initialized);
+    }
+
+    #[rstest]
+    fn moex_cash_schedule_runs_without_market_data_and_resets(){
+        use crate::modules::dated_cash::{DatedCashAdjustment,DatedCashModule};
+        use nautilus_model::financial::{CashReason,ExactMoney};
+        let mut engine=BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue=Venue::from("MOEX");
+        let currency:Currency="RUB".parse().unwrap();
+        let event=DatedCashAdjustment{event_id:"tax-1".into(),source_sha256:"a".repeat(64),
+            effective_at:3_u64.into(),available_at:1_u64.into(),reason:CashReason::Tax,
+            amount:ExactMoney{currency,amount_nanos:-10_000_000_000}};
+        let module=Rc::new(DatedCashModule::new(venue,AccountId::from("MOEX-001"),vec![event]).unwrap());
+        let config=SimulatedVenueConfig::builder().venue(venue)
+            .oms_type(OmsType::Netting).account_type(AccountType::Cash).book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("100 RUB")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap();
+        engine.add_venue(config).unwrap();
+        for _ in 0..2{
+            engine.run(Some(1_u64.into()),Some(5_u64.into()),None,false).unwrap();
+            assert_eq!(module.applied_count(),1);
+            {
+                let cache=engine.kernel.cache.borrow();
+                let account=cache.account_for_venue(&venue).unwrap();
+                assert_eq!(account.balance(Some(currency)).unwrap().total,Money::from("90 RUB"));
+            }
+            engine.reset().unwrap();
+            assert_eq!(module.applied_count(),0);
+        }
     }
 
     #[rstest]

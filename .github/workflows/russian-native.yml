@@ -12,6 +12,7 @@ on:
       - crates/model/src/financial/**
       - crates/model/src/python/financial.rs
       - crates/adapters/russian/**
+      - crates/backtest/src/**
       - crates/pyo3/**
       - Cargo.toml
       - Cargo.lock
@@ -44,6 +45,8 @@ jobs:
         run: cargo test --locked -p nautilus-russian
       - name: Standard precision adapter tests
         run: cargo test --locked -p nautilus-russian --no-default-features
+      - name: Native backtest dated cash integration
+        run: cargo test --locked -p nautilus-backtest --lib moex_cash_schedule
       - name: Python interface type check
         run: |
           cargo check --locked -p nautilus-russian --features python

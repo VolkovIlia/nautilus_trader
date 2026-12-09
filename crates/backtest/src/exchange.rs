@@ -349,6 +349,16 @@ impl SimulatedExchange {
         self.latency_model = Some(latency_model);
     }
 
+    pub(crate) fn scheduled_module_deadlines(&self) -> anyhow::Result<Vec<UnixNanos>> {
+        let mut deadlines:Vec<_>=self.modules.iter().flat_map(|module|module.scheduled_deadlines()).collect();
+        deadlines.sort_unstable();
+        deadlines.dedup();
+        anyhow::ensure!(deadlines.is_empty()||!self.frozen_account,
+            "scheduled cash adjustments cannot run on a frozen account");
+        anyhow::ensure!(deadlines.len()<=10_000,"simulation module deadline budget exceeded");
+        Ok(deadlines)
+    }
+
     #[must_use]
     pub(crate) const fn has_modules(&self) -> bool {
         !self.modules.is_empty()
