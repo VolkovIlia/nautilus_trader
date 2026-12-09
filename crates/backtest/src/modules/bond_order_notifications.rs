@@ -112,18 +112,27 @@ pub fn reconstruct(
                 };
                 (event, None, None)
             }
-            FinancialAction::ExecuteReservedBondOrder { order_id, trade_id, quote, commission } => {
-                let Some(order) = open.remove(order_id) else { continue; };
+            FinancialAction::ExecuteReservedBondOrder { order_id, trade_id, quote, commission }
+            | FinancialAction::PartiallyExecuteReservedBondOrder { order_id, trade_id, quote, commission, .. } => {
+                let partial = match &record.action {
+                    FinancialAction::PartiallyExecuteReservedBondOrder { quantity, .. } => Some(*quantity),
+                    _ => None,
+                };
+                let Some(order) = open.get_mut(order_id) else { continue; };
+                let remaining = order.delta.abs();
+                let quantity = partial.unwrap_or(remaining);
+                ensure!(quantity > Decimal::ZERO && partial.is_none_or(|qty| qty < remaining),
+                    "invalid partial bond notification quantity");
                 let (trader, strategy, _, instrument, client_order) = order.key;
                 ensure!(quote.instrument == instrument, "native bond execution identity mismatch");
-                let qty = Quantity::from_decimal_dp(order.delta.abs(), 0)?;
+                let qty = Quantity::from_decimal_dp(quantity, 0)?;
                 let price = Price::from_decimal_dp(quote.clean_percent, order.precision)?;
-                ensure!(qty.as_decimal() == order.delta.abs() && price.as_decimal() == quote.clean_percent,
+                ensure!(qty.as_decimal() == quantity && price.as_decimal() == quote.clean_percent,
                     "inexact native bond execution notification");
                 let fee = Decimal::try_from_i128_with_scale(commission.amount_nanos, 9)?;
                 let money = Money::from_decimal_exact(fee, commission.currency)?;
                 ensure!(money.as_decimal() == fee, "inexact native bond commission");
-                let dirty = quote.consideration(book, order.delta.abs(), QuantityUnit::Native)?.dirty()?;
+                let dirty = quote.consideration(book, quantity, QuantityUnit::Native)?.dirty()?;
                 ensure!(dirty.currency == commission.currency, "native bond execution currency mismatch");
                 // Liquidity ownership is not available in a generic journal entry.
                 // NoLiquiditySide preserves that uncertainty instead of inventing a maker/taker flag.
@@ -132,6 +141,12 @@ pub fn reconstruct(
                     if order.delta > Decimal::ZERO { OrderSide::Buy } else { OrderSide::Sell },
                     OrderType::Limit, qty, price, dirty.currency, LiquiditySide::NoLiquiditySide,
                     event_id, at, record.available_at, false, Some(order.position), Some(money), None);
+                if partial.is_some() {
+                    let signed = if order.delta > Decimal::ZERO { quantity } else { -quantity };
+                    order.delta = order.delta.checked_sub(signed).context("partial bond notification overflow")?;
+                } else {
+                    open.remove(order_id);
+                }
                 (OrderEventAny::Filled(event), Some(quote.clone()), Some(dirty))
             }
             _ => continue,
