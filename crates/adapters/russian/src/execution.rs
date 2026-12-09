@@ -101,6 +101,25 @@ impl SandboxOrderClient {
         self.journal.observe_private_state(state)
     }
 
+    /// Fresh, empty sandbox account bootstrap only. Existing order history
+    /// requires explicit recovery; no historical positions are synthesized.
+    pub(crate) async fn bootstrap_cash(&self,verified:&[crate::provider::VerifiedInstrument],
+        max_age_ns:u64)->anyhow::Result<(nautilus_model::types::AccountBalance,UnixNanos)>{
+        ensure!(self.journal.requests().is_empty(),"nonempty journal requires recovery, not bootstrap");
+        ensure!(self.account_access().await?.full_access,"sandbox full access required");
+        ensure!(self.active_requests().await?.is_empty(),"active orders prevent cash bootstrap");
+        self.client.sandbox_no_stops(self.journal.account()).await?;
+        let before=self.account_observation(verified).await?;
+        let left=self.client.sandbox_withdrawal(self.journal.account()).await?;
+        let after=self.account_observation(verified).await?;
+        let right=self.client.sandbox_withdrawal(self.journal.account()).await?;
+        ensure!(self.active_requests().await?.is_empty(),"active orders changed during bootstrap");
+        self.client.sandbox_no_stops(self.journal.account()).await?;
+        let at=now();
+        let balance=crate::accounts::empty_cash_balance(&before,&left,&after,&right,at,max_age_ns)?;
+        Ok((balance,at))
+    }
+
     /// Read access for the configured sandbox account, without changing account state.
     pub async fn account_access(&self) -> anyhow::Result<crate::accounts::AccountAccess> {
         self.client.sandbox_access(self.journal.account()).await

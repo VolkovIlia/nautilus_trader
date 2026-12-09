@@ -16,8 +16,8 @@ use nautilus_common::{
 };
 use nautilus_core::{Params,UUID4,UnixNanos,string::secret::SecretString,time::get_atomic_clock_realtime};
 use nautilus_model::{
-    accounts::AccountAny,enums::{OmsType,OrderStatus},
-    events::{OrderDenied,OrderEventAny,OrderSubmitted},
+    accounts::AccountAny,enums::{AccountType,OmsType,OrderStatus},
+    events::{AccountState,OrderDenied,OrderEventAny,OrderSubmitted},
     financial::{DatedTerms,TermsBook},orders::Order,
     identifiers::{AccountId,ClientId,InstrumentId,TraderId,Venue,ClientOrderId,VenueOrderId},
     reports::{OrderStatusReport,FillReport,PositionStatusReport,ExecutionMassStatus},
@@ -151,7 +151,7 @@ impl ExecutionClient for TBankReconciliationClient{
             self.tasks.start_generation()?;
         }
         let access=self.inner.lock().await.account_access().await?;
-        if self.sandbox.is_some(){
+        if let Some(mode)=&self.sandbox{
             ensure!(access.full_access,"sandbox account lacks full access");
             if !self.private_tasks.is_open(){
                 self.private_tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
@@ -163,12 +163,39 @@ impl ExecutionClient for TBankReconciliationClient{
                 tokio::try_join!(owner.private_stream(),owner.private_order_stream())?
             };
             tokio::try_join!(trades.acknowledge(),orders.acknowledge())?;
+            // Bootstrap only when no native account is present, never overwrite
+            // a recovered account or invent existing acquisition history.
+            let needs_bootstrap={
+                let cache=mode.cache.try_borrow()?;
+                ensure!(cache.account(&self.account).is_none()||
+                    cache.account(&self.account).is_some_and(|a|matches!(&*a,AccountAny::Cash(_))),
+                    "native sandbox account must be cash");
+                if cache.account(&self.account).is_none(){
+                    ensure!(cache.positions(None,None,None,Some(&self.account),None).is_empty(),
+                        "existing native positions require explicit recovery");
+                    true
+                }else{false}
+            };
+            let bootstrap=if needs_bootstrap{
+                let sender=try_get_exec_event_sender().context("execution event sender unavailable")?;
+                let (balance,at)=self.inner.lock().await.bootstrap_cash(&self.instruments,mode.max_age_ns).await?;
+                let currency=balance.currency;
+                Some((sender,AccountState::new(self.account,AccountType::Cash,vec![balance],vec![],
+                    true,UUID4::new(),at,at,Some(currency))))
+            }else{None};
             // Do not reuse health across generations: a delayed old task drop
             // must never clear a new generation.
             self.private_health=Default::default();
             self.private_tasks.spawn_named("tbank-private-supervisor",
                 crate::private_supervisor::supervise(Arc::clone(&self.inner),trades,orders,
                     self.private_health.clone(),self.private_tasks.cancellation_token()))?;
+            if let Some((sender,event))=bootstrap{
+                if sender.send(ExecutionEvent::Account(event)).is_err(){
+                    self.private_health.clear();
+                    self.private_tasks.abort();
+                    anyhow::bail!("account state receiver closed");
+                }
+            }
         }
         self.connected=true;
         Ok(())
