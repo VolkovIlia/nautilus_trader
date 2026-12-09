@@ -15,6 +15,7 @@
 
 //! Execution specific messages such as order commands.
 
+pub mod bond;
 pub mod cancel;
 pub mod modify;
 pub mod query;
