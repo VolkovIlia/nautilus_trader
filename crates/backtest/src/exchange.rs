@@ -1111,6 +1111,14 @@ impl SimulatedExchange {
         self.bond_replay_routes.insert(instrument, module);
     }
 
+    pub(crate) fn automatic_bond_routes(&self)
+        -> Vec<Rc<super::modules::dated_bond_settlement::DynamicBondSettlementModule>> {
+        if self.frozen_account || self.exec_client.is_none() { return Vec::new(); }
+        let mut routes: Vec<_> = self.bond_replay_routes.iter().collect();
+        routes.sort_unstable_by_key(|(id, _)| **id);
+        routes.into_iter().map(|(_, module)| Rc::clone(module)).collect()
+    }
+
     /// Processes a single order book delta.
     ///
     /// # Errors
