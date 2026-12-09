@@ -690,7 +690,9 @@ impl DynamicBondSettlementModule {
         *self.replay_depth.borrow_mut() = Some(
             nautilus_execution::matching_engine::bond::BondReplayDepth::new(instrument),
         );
-        *self.automatic_replay.borrow_mut() = Some((lane, evidence));
+        if evidence.automatic_execution_enabled() {
+            *self.automatic_replay.borrow_mut() = Some((lane, evidence));
+        }
     }
 
     /// Run one deterministic matching pass after all source records at this
@@ -756,7 +758,7 @@ impl DynamicBondSettlementModule {
             ensure!(execution.instrument == instrument && execution.client_order_id == client_order_id
                 && execution.quote.clean_percent == price.as_decimal(),
                 "automatic bond evidence differs from candidate");
-            self.match_registered_replay(&lane, execution)?;
+            let _ = self.match_registered_replay(&lane, execution)?;
         }
         Ok(())
     }
