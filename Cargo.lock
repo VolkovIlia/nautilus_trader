@@ -6688,6 +6688,7 @@ dependencies = [
  "alloy-primitives",
  "anyhow",
  "arrow",
+ "blake3",
  "bon",
  "codspeed-criterion-compat",
  "dashmap",

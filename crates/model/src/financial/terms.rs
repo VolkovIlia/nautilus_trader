@@ -25,7 +25,7 @@ use crate::{identifiers::InstrumentId, types::Currency};
 use super::{accrual::{DayCount, count_days}, arithmetic::{allocate, scaled}};
 
 /// Exact settlement money in integer nanounits, independent of currency display precision.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExactMoney {
     pub currency: Currency,
     pub amount_nanos: i128,
@@ -62,14 +62,14 @@ impl ExactMoney {
 }
 
 /// Quantity is either in the instrument's canonical units or explicitly in lots.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum QuantityUnit {
     Native,
     Lots,
 }
 
 /// Explicit quote convention. A missing conversion factor is not replaced by one.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum QuoteConvention {
     /// Currency per security unit (shares/funds).
     CurrencyPerUnit,
@@ -82,21 +82,21 @@ pub enum QuoteConvention {
 }
 
 /// Explicit direction for collateral calculations.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Side {
     Buy,
     Sell,
 }
 
 /// Initial or maintenance margin, which need not be identical.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MarginKind {
     Initial,
     Maintenance,
 }
 
 /// Monetary margin per native unit. None means unavailable, not zero.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MarginRates {
     pub initial_buy: Option<Decimal>,
     pub initial_sell: Option<Decimal>,
@@ -122,7 +122,7 @@ impl BondConsideration {
 }
 
 /// Dated economic parameters; no inferred leverage, lot size, FX or monetary margin.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MoneyTerms {
     pub currency: Currency,
     pub lot_size: Decimal,
@@ -256,7 +256,7 @@ impl MoneyTerms {
 }
 
 /// Exchange-specific variation margin convention; must be sourced, not inferred.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum VariationFormula {
     PriceDifferenceCurrentPointValue,
     DifferenceOfMonetaryValues,
@@ -291,7 +291,7 @@ pub fn variation_margin(prior: MoneyTerms, current: MoneyTerms, prior_price: Dec
 
 /// Immutable sourced economic version with half-open effective interval and publication clock.
 /// The caller authenticates source bytes and supplies their verified digest.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DatedTerms {
     pub id: String,
     pub instrument: InstrumentId,
@@ -339,6 +339,13 @@ impl TermsBook {
             }
         }
         Ok(Self { versions: index })
+    }
+
+    // Deterministic ordering for replay archives; no hash-map iteration leaks into the wire.
+    pub(super) fn ordered_versions(&self) -> Vec<DatedTerms> {
+        let mut versions: Vec<_> = self.versions.values().cloned().collect();
+        versions.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        versions
     }
 
     /// Retrieves an explicitly named historical version without a new as-of lookup.

@@ -23,6 +23,7 @@ mod arithmetic;
 mod claims;
 mod position;
 mod projection;
+mod replay;
 mod terms;
 mod terminal;
 mod wire;
@@ -31,6 +32,7 @@ pub use accrual::DayCount;
 pub use claims::{ClaimPayment, CouponAccrual, Entitlement, FinancialClaim, RightKind, TitleMovement};
 pub use position::{FinancialPosition, PositionEffects, PositionTreatment};
 pub use projection::{CashAuthority, CashReason, FeeCorrection, FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope};
+pub use replay::{FinancialArchive, capture_financial_archive, restore_financial_archive};
 pub use terms::{
     BondConsideration, DatedTerms, ExactMoney, MarginKind, MarginRates, MoneyTerms, QuantityUnit,
     QuoteConvention, Side, TermsBook, VariationFormula, variation_margin,

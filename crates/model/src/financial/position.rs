@@ -29,7 +29,7 @@ use super::{
 };
 
 /// Explicit financial treatment of a position. Premium options currently settle on fill.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum PositionTreatment {
     Spot,
     Bond,

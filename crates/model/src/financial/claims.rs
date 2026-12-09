@@ -28,14 +28,14 @@ use super::arithmetic::{allocate_ratio, quantity_add, scaled};
 use super::ExactMoney;
 
 /// Coupon or dividend entitlement. Rights survive subsequent sale of the instrument.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RightKind {
     Coupon,
     Dividend,
 }
 
 /// One sourced, signed movement of settled title; a sell is a negative movement.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TitleMovement {
     pub title_id: String,
     pub position_id: String,
@@ -47,7 +47,7 @@ pub struct TitleMovement {
 
 /// Explicit, independently sourced per-unit ACI before and after the ex boundary.
 /// The caller authenticates these values against their published terms.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CouponAccrual {
     pub date: jiff::civil::Date,
     pub attached_per_unit: Decimal,
@@ -55,7 +55,7 @@ pub struct CouponAccrual {
 }
 
 /// Complete publication required to detach a right. Empty funding is explicit zero.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Entitlement {
     pub claim_id: String,
     pub instrument: InstrumentId,
@@ -76,7 +76,7 @@ pub struct Entitlement {
 }
 
 /// Cumulative payment facts, never a second posting of already recognized cash.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClaimPayment {
     pub claim_id: String,
     pub instrument: InstrumentId,

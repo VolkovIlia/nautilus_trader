@@ -29,14 +29,14 @@ use crate::{identifiers::InstrumentId, types::Currency};
 use super::{ClaimPayment, Entitlement, FinancialClaim, RightKind, QuoteConvention, claims::title_totals, ExactMoney, FinancialPosition, PositionEffects, PositionTreatment, TermsBook, arithmetic::quantity_add};
 
 /// Authority over account cash. Calculated deltas never overwrite broker cash.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CashAuthority {
     Calculated,
     BrokerReported,
 }
 
 /// An isolated account and dataset. Neither sandbox nor production can share receipts.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FinancialScope {
     pub dataset: String,
     pub environment: String,
@@ -44,7 +44,7 @@ pub struct FinancialScope {
 }
 
 /// Explicit event payload. A fill represents a single financial position cycle.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FinancialAction {
     Fill {
         position_id: String,
@@ -99,7 +99,7 @@ pub enum FinancialAction {
 
 /// A correction of retained actual trade cost, not a new order or fill.
 /// The caller must authenticate the broker observation and its account ownership.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FeeCorrection {
     pub instrument: InstrumentId,
     pub trade_id: String,
@@ -129,14 +129,14 @@ impl TradeFee {
 }
 
 /// Only explicitly supported non-trade cash movements.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CashReason {
     Transfer,
     Tax,
 }
 
 /// Scoped, ordered financial input. A structural digest is not source authentication.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FinancialEvent {
     pub scope: FinancialScope,
     pub event_id: String,
@@ -149,7 +149,7 @@ pub struct FinancialEvent {
 }
 
 /// Immutable receipt of an accepted transition.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FinancialReceipt {
     pub event_id: String,
     pub revision: u64,
@@ -173,6 +173,7 @@ pub struct FinancialProjection {
     last_sequence: Option<u64>,
     last_effective: Option<UnixNanos>,
     balances: HashMap<Currency, i128>,
+    opening_cash: Vec<ExactMoney>,
     positions: HashMap<String, PositionRecord>,
     trades: HashMap<(InstrumentId, String), TradeFee>,
     claims: HashMap<String, FinancialClaim>,
@@ -215,12 +216,22 @@ impl FinancialProjection {
         ensure!(valid_identity(&scope.dataset) && valid_identity(&scope.account) &&
             valid_identity(&scope.environment), "invalid account scope");
         let mut balances = HashMap::new();
-        for money in opening {
+        let mut opening_cash = opening;
+        opening_cash.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
+        for money in &opening_cash {
             ensure!(balances.insert(money.currency, money.amount_nanos).is_none(),
                 "duplicate opening cash currency");
         }
         Ok(Self { scope, authority, revision: 0, last_sequence: None, last_effective: None,
-            balances, positions: HashMap::new(), trades: HashMap::new(), claims: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
+            balances, opening_cash, positions: HashMap::new(), trades: HashMap::new(), claims: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
+    }
+
+    // Serialize admitted events in receipt order, rather than arbitrary map order.
+    pub(super) fn replay_parts(&self) -> (FinancialScope, CashAuthority, Vec<ExactMoney>,
+        Vec<(FinancialEvent, FinancialReceipt)>) {
+        let mut events: Vec<_> = self.receipts.values().cloned().collect();
+        events.sort_unstable_by_key(|(_, receipt)| receipt.revision);
+        (self.scope.clone(), self.authority, self.opening_cash.clone(), events)
     }
 
     #[must_use]
@@ -540,6 +551,29 @@ mod tests {
                 terms_id: "t".into(), treatment: PositionTreatment::Spot, trade_id: "trade".into(),
                 delta: Decimal::ONE, price: Decimal::from(100), accrued_per_bond: None,
                 commission: money(fee_currency, 7) } }
+    }
+
+    #[test]
+    fn financial_archive_replays_cash_positions_and_receipts_and_refuses_tampering() {
+        use super::super::{capture_financial_archive, restore_financial_archive};
+        let book = book();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(usd(), 0), money(rub(), 1_000_000_000_000)]).unwrap();
+        let e = event(rub());
+        let receipt = p.apply(&book, e.clone()).unwrap();
+        let archive = capture_financial_archive(&p, &book).unwrap();
+        let (mut restored, terms) = restore_financial_archive(&archive.bytes, &archive.blake3,
+            &scope(), CashAuthority::Calculated, archive.revision).unwrap();
+        assert_eq!(restored.balance(rub()), p.balance(rub()));
+        assert_eq!(restored.position("p1"), p.position("p1"));
+        assert_eq!(restored.apply(&terms, e).unwrap(), receipt);
+        assert_eq!(capture_financial_archive(&restored, &terms).unwrap().bytes, archive.bytes);
+        assert!(restore_financial_archive(&archive.bytes[..archive.bytes.len()-1], &archive.blake3,
+            &scope(), CashAuthority::Calculated, archive.revision).is_err());
+        assert!(restore_financial_archive(&archive.bytes, &archive.blake3, &scope(),
+            CashAuthority::BrokerReported, archive.revision).is_err());
+        assert!(restore_financial_archive(&archive.bytes, &archive.blake3, &scope(),
+            CashAuthority::Calculated, 2).is_err());
     }
 
     #[test]

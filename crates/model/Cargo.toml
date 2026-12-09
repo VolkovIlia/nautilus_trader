@@ -46,6 +46,7 @@ nautilus-macros = { workspace = true }
 
 ahash = { workspace = true }
 anyhow = { workspace = true }
+blake3 = { workspace = true }
 bon = { workspace = true }
 dashmap.workspace = true
 derive_builder = { workspace = true }

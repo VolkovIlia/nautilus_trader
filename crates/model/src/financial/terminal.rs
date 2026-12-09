@@ -24,19 +24,19 @@ use super::{ExactMoney, FinancialPosition, MoneyTerms, PositionTreatment, Quanti
     arithmetic::{quantity_add, scaled, quantity_mul}};
 
 /// Underlying direction and exercise timing are explicit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum OptionKind { Call, Put }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ExerciseStyle { American, European }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ExerciseAction { Exercise, Assignment, Lapse }
 
 /// Delivery at the contractual strike or at a separately declared futures basis.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DeliveryConvention { StrikeBasis, FuturesBasis }
 
 /// Contract settlement mode, including the independently declared deliverable.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SettlementMode {
     Cash,
     Security(InstrumentId),
@@ -44,7 +44,7 @@ pub enum SettlementMode {
 }
 
 /// Physical delivery names a distinct position cycle or a currency balance.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DeliveryTarget {
     Position { position_id: String, instrument: InstrumentId, terms_id: String,
         treatment: PositionTreatment, expiry: Option<UnixNanos> },
@@ -53,7 +53,7 @@ pub enum DeliveryTarget {
 
 /// Physical delivery inputs in settlement currency, after explicit source conversion.
 /// No implied currency conversion or multiplier is used.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PhysicalDelivery {
     pub target: DeliveryTarget,
     pub convention: DeliveryConvention,
@@ -63,7 +63,7 @@ pub struct PhysicalDelivery {
 }
 
 /// Independently published expiry or exercise instruction.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TerminalContract {
     Future { expiry: UnixNanos, settlement_price: Decimal },
     Option { kind: OptionKind, style: ExerciseStyle, action: ExerciseAction,
@@ -72,7 +72,7 @@ pub enum TerminalContract {
         underlying_point_value: Decimal, exercise_fee_per_contract: Decimal },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TerminalSettlement {
     pub position_id: String,
     pub instrument: InstrumentId,
