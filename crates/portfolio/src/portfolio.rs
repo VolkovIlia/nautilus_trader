@@ -90,6 +90,7 @@ struct PortfolioState {
     equity_curve_finalized: bool,
     portfolio_snapshots: AHashMap<AccountId, VecDeque<PortfolioSnapshot>>,
     bond_snapshot_accounts: AHashSet<AccountId>,
+    dated_futures_observation_accounts: AHashMap<AccountId, InstrumentId>,
     bond_snapshot_revisions: AHashMap<AccountId, u64>,
     pre_position_fill_events: AHashSet<UUID4>,
     balance_error: Option<String>,
@@ -226,6 +227,7 @@ impl PortfolioState {
             equity_curve_finalized: false,
             portfolio_snapshots: AHashMap::new(),
             bond_snapshot_accounts: AHashSet::new(),
+            dated_futures_observation_accounts: AHashMap::new(),
             bond_snapshot_revisions: AHashMap::new(),
             pre_position_fill_events: AHashSet::new(),
             balance_error: None,
@@ -362,6 +364,24 @@ impl Portfolio {
             "native cash wallet diverges from bond projection");
         crate::bond::value_account(projection, book, account_id, currency, marks,
             self.clock.borrow().timestamp_ns(), max_age_ns)
+    }
+
+    /// Register the dedicated financial owner of futures order observations.
+    /// The native order topic remains available to strategies, but Portfolio
+    /// must not treat these observations as a second cash or margin writer.
+    /// Registration persists across backtest resets.
+    ///
+    /// # Errors
+    /// Rejects inconsistent instrument or account ownership.
+    pub fn register_dated_futures_observations(&self, account: AccountId,
+        instrument: InstrumentId) -> anyhow::Result<()> {
+        anyhow::ensure!(self.cache.borrow().is_isolated_futures_account(&account, instrument),
+            "futures observation account is not isolated");
+        let mut state = self.inner.borrow_mut();
+        anyhow::ensure!(state.dated_futures_observation_accounts.get(&account)
+            .is_none_or(|id| *id == instrument), "conflicting futures observation owner");
+        state.dated_futures_observation_accounts.insert(account, instrument);
+        Ok(())
     }
 
     /// Opt in an isolated bond account to explicit, checked equity sampling.
@@ -3931,6 +3951,13 @@ fn update_order(
         instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
     {
         log::error!("Ignoring generic bond portfolio order event; dated financial accounting required");
+        return;
+    }
+    if event.account_id().is_some_and(|account| {
+        inner.borrow().dated_futures_observation_accounts.get(&account) == Some(&event.instrument_id())
+    }) {
+        // The dated owner already applied the wallet and cache transition.
+        // Never recalculate margin or book cash from these topic observations.
         return;
     }
     let mut mark_pre_position_fill_event = None;
