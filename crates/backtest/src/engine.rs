@@ -85,6 +85,71 @@ use crate::{
 
 const CALLBACK_DRAIN_BUDGET: usize = 1024;
 
+/// Explicit strategy-side handle for an isolated dated futures venue.
+/// The normal generic order cache is deliberately not mutated by this API.
+/// Call from strategy or timer callbacks on the simulation thread.
+#[derive(Clone)]
+pub struct FuturesRuntimeCommands {
+    module: Rc<crate::modules::dated_futures_clearing::DatedFuturesClearingModule>,
+    exchange: Weak<RefCell<SimulatedExchange>>,
+    risk: Weak<RefCell<nautilus_risk::engine::RiskEngine>>,
+    clock: Weak<RefCell<dyn Clock>>,
+    lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
+}
+
+impl FuturesRuntimeCommands {
+    /// Submit a standard explicit-position limit command with sourced terms
+    /// and a fee bound. Success means collateral is committed, not filled.
+    ///
+    /// # Errors
+    /// Rejects unsupported commands, risk limits, unavailable state or wallet drift.
+    pub fn submit(&self, command: &nautilus_common::messages::execution::SubmitOrder,
+        formula: nautilus_model::financial::VariationFormula,
+        fee_bound: nautilus_model::financial::ExactMoney) -> anyhow::Result<()> {
+        let clock = self.clock.upgrade().ok_or_else(|| anyhow::anyhow!("futures clock dropped"))?;
+        let now = clock.try_borrow()?.timestamp_ns();
+        let risk = self.risk.upgrade().ok_or_else(|| anyhow::anyhow!("futures risk engine dropped"))?;
+        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("futures exchange dropped"))?;
+        // Obtain the exchange before staging so a reentrant command cannot
+        // leave a pending transaction that was never offered to the wallet.
+        let venue = exchange.try_borrow_mut()?;
+        venue.check_callback_error()?;
+        venue.set_clock_time(now);
+        let update = {
+            let mut risk = risk.try_borrow_mut()?;
+            self.module.stage_runtime_submit(&mut risk, &self.lane, command, formula, fee_bound, now)?
+        };
+        Self::commit(&self.module, &venue, &update)
+    }
+
+    /// Cancel an outstanding reservation, synchronizing released collateral.
+    /// # Errors
+    /// Rejects unknown ownership, expired command or wallet drift.
+    pub fn cancel(&self, command: &nautilus_common::messages::execution::CancelOrder) -> anyhow::Result<()> {
+        let clock = self.clock.upgrade().ok_or_else(|| anyhow::anyhow!("futures clock dropped"))?;
+        let now = clock.try_borrow()?.timestamp_ns();
+        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("futures exchange dropped"))?;
+        let venue = exchange.try_borrow_mut()?;
+        venue.check_callback_error()?;
+        venue.set_clock_time(now);
+        let update = self.module.stage_runtime_cancel(&self.lane, command, now)?;
+        Self::commit(&self.module, &venue, &update)
+    }
+
+    fn commit(module: &crate::modules::dated_futures_clearing::DatedFuturesClearingModule,
+        venue: &SimulatedExchange, update: &crate::modules::IsolatedFuturesWalletUpdate) -> anyhow::Result<()> {
+        use crate::modules::{AccountAdjustmentError, AccountAdjustmentOutcome, SimulationModule};
+        let result = venue.apply_isolated_futures_wallet(update);
+        let outcome = match &result {
+            Ok(()) => AccountAdjustmentOutcome::Applied,
+            Err(e) => AccountAdjustmentOutcome::Failed(AccountAdjustmentError::AccountStateGeneration(e.to_string())),
+        };
+        let ack = module.acknowledge(&[outcome]);
+        result.and(ack)
+    }
+}
+
+
 /// Core backtesting engine for running event-driven strategy backtests on historical data.
 ///
 /// The `BacktestEngine` provides a high-fidelity simulation environment that processes
@@ -423,6 +488,30 @@ impl BacktestEngine {
         exchange.borrow_mut().register_futures_replay(contract, module)?;
         self.add_market_data_client_if_not_exists(venue);
         Ok(())
+    }
+
+    /// Register an explicit runtime futures command lane for callbacks. The
+    /// generic SubmitOrder dispatch is intentionally not enabled on this venue.
+    /// # Errors
+    /// Rejects scheduled fills, incompatible definitions, duplicate routes or owner mismatch.
+    pub fn register_futures_runtime(
+        &mut self,
+        module: Rc<crate::modules::dated_futures_clearing::DatedFuturesClearingModule>,
+        contract: nautilus_model::instruments::FuturesContract,
+        lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
+    ) -> anyhow::Result<FuturesRuntimeCommands> {
+        anyhow::ensure!(self.run_id.is_none() && lane.trader_id == self.config.trader_id(),
+            "register futures runtime before running the owning trader");
+        let venue = contract.id.venue;
+        let exchange = self.venues.get(&venue).cloned().ok_or_else(|| anyhow::anyhow!("missing futures venue"))?;
+        module.attach_runtime_contract(contract.clone())?;
+        exchange.borrow_mut().register_futures_replay(contract, module.clone())?;
+        self.add_market_data_client_if_not_exists(venue);
+        Ok(FuturesRuntimeCommands {
+            module, exchange: Rc::downgrade(&exchange),
+            risk: Rc::downgrade(&self.kernel.risk_engine),
+            clock: Rc::downgrade(&self.kernel.clock), lane,
+        })
     }
 
     /// Changes the fill model for the specified venue.
