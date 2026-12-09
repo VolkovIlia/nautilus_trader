@@ -17,6 +17,7 @@
 
 pub mod cfd_swap;
 pub mod dated_cash;
+pub mod dated_dividend;
 pub mod fx_rollover;
 
 use std::{
