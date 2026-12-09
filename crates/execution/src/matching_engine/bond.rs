@@ -365,6 +365,24 @@ pub fn execute_futures_liquidation(
     projection: &mut FinancialProjection, terms: &TermsBook, event: FinancialEvent,
     now: UnixNanos, max_age_ns: u64,
 ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+    execute_futures_forced_slice(depth, reservations, projection, terms, event, now, max_age_ns, None)
+}
+
+/// Consume an executable slice only after the model verifies marked maintenance breach.
+pub fn execute_futures_equity_liquidation(
+    depth: &mut OrderBook, reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+    projection: &mut FinancialProjection, terms: &TermsBook, event: FinancialEvent,
+    now: UnixNanos, max_age_ns: u64, marks: &[nautilus_model::financial::FuturesRiskMark],
+) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+    execute_futures_forced_slice(depth, reservations, projection, terms, event, now, max_age_ns, Some(marks))
+}
+
+#[expect(clippy::too_many_arguments)]
+fn execute_futures_forced_slice(
+    depth: &mut OrderBook, reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+    projection: &mut FinancialProjection, terms: &TermsBook, event: FinancialEvent,
+    now: UnixNanos, max_age_ns: u64, marks: Option<&[nautilus_model::financial::FuturesRiskMark]>,
+) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
     let FinancialAction::Fill { position_id, instrument, delta, price, .. } = &event.action
         else { anyhow::bail!("expected sourced liquidation fill"); };
     let Some(preview) = preview_futures_liquidation(depth, projection, terms, position_id, now, max_age_ns)?
@@ -374,7 +392,11 @@ pub fn execute_futures_liquidation(
         && (*delta > Decimal::ZERO) == (preview.side == OrderSide::Buy),
         "liquidation evidence differs from executable slice");
     let staged = stage_fifo_consumption(depth, preview.side, preview.price, preview.quantity)?;
-    let receipt = reservations.execute_cash_liquidation(projection, terms, event, now)?;
+    let receipt = if let Some(marks) = marks {
+        reservations.execute_equity_liquidation(projection, terms, event, marks, now)?
+    } else {
+        reservations.execute_cash_liquidation(projection, terms, event, now)?
+    };
     *depth = staged;
     Ok(Some((preview, receipt)))
 }
@@ -527,6 +549,14 @@ impl BondReplayDepth {
         now: UnixNanos, max_age_ns: u64,
     ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
         execute_futures_liquidation(&mut self.depth, reservations, projection, terms, event, now, max_age_ns)
+    }
+
+    /// Consume real replay depth for a marked-equity forced reduction.
+    pub fn liquidate_futures_equity(&mut self, reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        projection: &mut FinancialProjection, terms: &TermsBook, event: FinancialEvent,
+        now: UnixNanos, max_age_ns: u64, marks: &[nautilus_model::financial::FuturesRiskMark],
+    ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+        execute_futures_equity_liquidation(&mut self.depth, reservations, projection, terms, event, now, max_age_ns, marks)
     }
 }
 
