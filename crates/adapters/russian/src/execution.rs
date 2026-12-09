@@ -109,8 +109,20 @@ impl SandboxOrderClient {
     pub async fn submit_cash_command(&mut self,command:&nautilus_common::messages::execution::SubmitOrder,
         manifest:&crate::provider::InstrumentManifest,book:&nautilus_model::financial::TermsBook,
         max_age_ns:u64)->anyhow::Result<BrokerOrderObservation>{
+        let order=self.prepare_cash_command(command,manifest,book,max_age_ns).await?;
+        self.submit(order,max_age_ns).await
+    }
+
+    pub(crate) async fn prepare_cash_command(&self,command:&nautilus_common::messages::execution::SubmitOrder,
+        manifest:&crate::provider::InstrumentManifest,book:&nautilus_model::financial::TermsBook,
+        max_age_ns:u64)->anyhow::Result<PreparedOrder>{
         use crate::provider::InstrumentFamily;
         use nautilus_model::financial::QuoteConvention;
+        ensure!(self.journal.request_for_client(command.client_order_id).is_none(),
+            "existing submission must be recovered");
+        ensure!(self.journal.requests().iter().all(|id|self.journal.latest(*id).is_some_and(|o|
+            o.status.is_terminal()&&(o.lots_executed==0||self.journal.matched_costs(*id).is_some()))),
+            "unresolved execution costs block new admission");
         ensure!(matches!(manifest.family,InstrumentFamily::Share|InstrumentFamily::Fund),
             "cash sandbox admission supports only shares and funds");
         ensure!(self.journal.pending().is_empty(),"unresolved retained order blocks new admission");
@@ -125,7 +137,7 @@ impl SandboxOrderClient {
         let order=PreparedOrder::from_command(self.journal.account(),command,&verified,terms,at,max_age_ns)?;
         crate::risk::check_own_lots(&self.client,&order,terms.money.currency).await?;
         ensure!(self.active_requests().await?.is_empty(),"active broker inventory changed during admission");
-        self.submit(order,max_age_ns).await
+        Ok(order)
     }
 
     /// Durably admit a prepared, externally risk-authorized sandbox order, then
@@ -136,11 +148,20 @@ impl SandboxOrderClient {
     /// Refuses duplicate/stale intents and ambiguous/invalid broker responses.
     pub async fn submit(&mut self, order: PreparedOrder, max_age_ns: u64)
         -> anyhow::Result<BrokerOrderObservation> {
+        self.submit_after_admission(order,max_age_ns,|_|Ok(())).await
+    }
+
+    // The callback may dispatch a native Submitted event only after durable
+    // intent admission. Failure leaves the intent unresolved and sends no RPC.
+    pub(crate) async fn submit_after_admission<F>(&mut self,order:PreparedOrder,max_age_ns:u64,
+        admitted:F)->anyhow::Result<BrokerOrderObservation>
+    where F:FnOnce(UnixNanos)->anyhow::Result<()>+Send {
         let at = now();
         ensure!(max_age_ns > 0 && order.prepared_at() <= at &&
             at.as_u64() - order.prepared_at().as_u64() <= max_age_ns, "stale prepared order");
         let body = order.request_body()?;
         self.journal.admit_submit(order.clone())?;
+        admitted(at)?;
         let raw = self.client.post("SandboxService", "PostSandboxOrder", body).await
             .context("sandbox submission outcome unknown; recover original request")?;
         let obs = BrokerOrderObservation::decode(&order, raw, now())

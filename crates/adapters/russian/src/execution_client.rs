@@ -2,7 +2,7 @@
 //! Explicitly read-only until account/risk authority and durable fill application
 //! are integrated. Incomplete venue coverage is an error, not a flat inventory.
 
-use std::{any::Any,cell::RefCell,rc::Rc,path::PathBuf,collections::HashSet,sync::Arc,time::Duration};
+use std::{any::Any,cell::RefCell,rc::Rc,path::PathBuf,collections::{HashMap,HashSet},sync::Arc,time::Duration};
 use anyhow::{Context,ensure};
 use async_trait::async_trait;
 use nautilus_common::{
@@ -14,14 +14,17 @@ use nautilus_common::{
         CancelOrder,CancelAllOrders,BatchCancelOrders,QueryOrder,QueryAccount,
         GenerateOrderStatusReport,GenerateOrderStatusReports,GenerateFillReports,GeneratePositionStatusReports},
 };
-use nautilus_core::{Params,UUID4,UnixNanos,string::secret::SecretString};
+use nautilus_core::{Params,UUID4,UnixNanos,string::secret::SecretString,time::get_atomic_clock_realtime};
 use nautilus_model::{
-    accounts::AccountAny,enums::OmsType,
+    accounts::AccountAny,enums::{OmsType,OrderStatus},
+    events::{OrderDenied,OrderEventAny,OrderSubmitted},
+    financial::{DatedTerms,TermsBook},orders::Order,
     identifiers::{AccountId,ClientId,InstrumentId,TraderId,Venue,ClientOrderId,VenueOrderId},
     reports::{OrderStatusReport,FillReport,PositionStatusReport,ExecutionMassStatus},
     types::{AccountBalance,MarginBalance},
 };
 use tokio::sync::Mutex;
+use rust_decimal::Decimal;
 use nautilus_live::task::TaskGroup;
 use crate::{execution::SandboxOrderClient,provider::VerifiedInstrument};
 
@@ -50,6 +53,7 @@ pub struct TBankReconciliationClient {
     instruments:Vec<VerifiedInstrument>,
     max_pages:usize,
     connected:bool,
+    sandbox:Option<SandboxMode>,
 }
 impl TBankReconciliationClient {
     /// Construct without network calls, and exclusively lock the existing journal.
@@ -65,8 +69,18 @@ impl TBankReconciliationClient {
         let inner=SandboxOrderClient::reopen(&config.journal_path,&config.broker_account,
             config.token.clone(),config.timeout_secs)?;
         Ok(Self{id,account,inner:Arc::new(Mutex::new(inner)),tasks:TaskGroup::new(),instruments:config.instruments.clone(),
-            max_pages:config.max_operation_pages,connected:false})
+            max_pages:config.max_operation_pages,connected:false,sandbox:None})
     }
+    fn with_sandbox(mut self,config:&TBankSandboxExecutionConfig,trader:TraderId,cache:CacheView)
+        ->anyhow::Result<Self>{
+        ensure!(config.max_age_ns>0&&config.max_age_ns<=120_000_000_000,
+            "invalid sandbox freshness budget");
+        ensure!(!config.reconciliation.instruments.is_empty(),"explicit instrument manifests required");
+        self.sandbox=Some(SandboxMode{trader,cache,book:Arc::new(TermsBook::new(config.terms.clone())?),
+            max_age_ns:config.max_age_ns});
+        Ok(self)
+    }
+
     fn ready(&self)->anyhow::Result<()>{
         ensure!(self.connected,"sandbox reconciliation client disconnected");
         Ok(())
@@ -107,7 +121,11 @@ impl ExecutionClient for TBankReconciliationClient{
     fn account_id(&self)->AccountId{self.account}
     fn venue(&self)->Venue{Venue::from("MOEX")}
     fn oms_type(&self)->OmsType{OmsType::Netting}
-    fn get_account(&self)->Option<AccountAny>{None}
+    fn get_account(&self)->Option<AccountAny>{
+        let mode=self.sandbox.as_ref()?;
+        let cache=mode.cache.try_borrow().ok()?;
+        cache.account(&self.account).map(|account|account.cloned())
+    }
     fn retain_unresolved_submissions(&self)->bool{true}
     fn requires_authoritative_fills(&self)->bool{true}
     fn provides_bulk_position_coverage(&self,_:InstrumentId)->bool{false}
@@ -123,7 +141,8 @@ impl ExecutionClient for TBankReconciliationClient{
             self.tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
             self.tasks.start_generation()?;
         }
-        self.inner.lock().await.account_access().await?;
+        let access=self.inner.lock().await.account_access().await?;
+        if self.sandbox.is_some(){ensure!(access.full_access,"sandbox account lacks full access");}
         self.connected=true;
         Ok(())
     }
@@ -133,11 +152,147 @@ impl ExecutionClient for TBankReconciliationClient{
         self.tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
         Ok(())
     }
-    fn submit_order(&self,_:SubmitOrder)->anyhow::Result<()>{blocked()}
+    fn submit_order(&self,cmd:SubmitOrder)->anyhow::Result<()>{
+        self.ready()?;
+        let mode=self.sandbox.as_ref().context("read-only reconciliation mode")?;
+        ensure!(cmd.trader_id==mode.trader&&cmd.client_id.is_none_or(|id|id==self.id),
+            "sandbox command routing mismatch");
+        ensure!(self.tasks.len()==0,"sandbox command already in progress");
+        let local_positions={
+            let cache=mode.cache.try_borrow()?;
+            ensure!(cache.account(&self.account).is_some(),"native account not initialized");
+            let order=cache.try_order_owned(&cmd.client_order_id)?;
+            ensure!(matches!(order.status(),OrderStatus::Initialized|OrderStatus::Released)
+                &&order.trader_id()==cmd.trader_id&&order.strategy_id()==cmd.strategy_id
+                &&order.instrument_id()==cmd.instrument_id
+                &&order.account_id().is_none_or(|id|id==self.account)
+                &&order.order_type()==cmd.order_init.order_type&&order.order_side()==cmd.order_init.order_side
+                &&order.quantity()==cmd.order_init.quantity&&order.price()==cmd.order_init.price
+                &&order.time_in_force()==cmd.order_init.time_in_force
+                &&!order.is_post_only()&&!order.is_reduce_only()&&!order.is_quote_quantity(),
+                "native cached order differs from command");
+            let mut positions=HashMap::<InstrumentId,Decimal>::new();
+            for position in cache.positions(None,None,None,Some(&self.account),None){
+                if !position.signed_qty.is_zero(){
+                    ensure!(positions.insert(position.instrument_id,position.signed_qty).is_none(),
+                        "split native position ownership not admitted");
+                }
+            }
+            positions
+        };
+        let manifest=self.instruments.iter().find(|v|v.manifest.mapping.instrument==cmd.instrument_id)
+            .context("missing sandbox instrument manifest")?.manifest.clone();
+        let instruments=self.instruments.clone();
+        let book=Arc::clone(&mode.book);
+        let max_age=mode.max_age_ns;
+        let account=self.account;
+        let pages=self.max_pages;
+        let inner=Arc::clone(&self.inner);
+        let sender=try_get_exec_event_sender().context("execution event sender unavailable")?;
+        let cancel=self.tasks.cancellation_token();
+        self.tasks.spawn(async move{
+            let result=tokio::select!{
+                biased;
+                ()=cancel.cancelled()=>return,
+                result=async{
+                    let mut owner=inner.lock().await;
+                    // Never deny a retained submission based on a later local check.
+                    ensure!(owner.journal().request_for_client(cmd.client_order_id).is_none(),
+                        "retained order requires recovery");
+                    let prepared=async{
+                        let before=owner.account_observation(&instruments).await?;
+                        let order=owner.prepare_cash_command(&cmd,&manifest,&book,max_age).await?;
+                        let after=owner.account_observation(&instruments).await?;
+                        let now=get_atomic_clock_realtime().get_time_ns();
+                        before.verify_convergence(&after,now,max_age,max_age)?;
+                        after.verify_positions(&local_positions)?;
+                        ensure!(owner.active_requests().await?.is_empty(),"broker active inventory changed");
+                        Ok::<_,anyhow::Error>(order)
+                    }.await;
+                    let order=match prepared{
+                        Ok(order)=>order,
+                        Err(error)=>{
+                            let at=get_atomic_clock_realtime().get_time_ns();
+                            let event=OrderDenied::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,
+                                cmd.client_order_id,"VALIDATION_FAILED: sandbox admission refused".into(),
+                                UUID4::new(),at,at);
+                            sender.send(ExecutionEvent::Order(OrderEventAny::Denied(event)))
+                                .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
+                            return Err(error);
+                        }
+                    };
+                    let id=order.request_id();
+                    owner.submit_after_admission(order,max_age,|at|{
+                        let event=OrderSubmitted::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,
+                            cmd.client_order_id,account,UUID4::new(),at,at);
+                        sender.send(ExecutionEvent::Order(OrderEventAny::Submitted(event)))
+                            .map_err(|_|anyhow::anyhow!("execution receiver closed"))
+                    }).await?;
+                    let obs=owner.recover(id).await?;
+                    let retained=owner.journal().order(id).context("missing admitted order")?;
+                    let report=crate::reports::order_report(account,retained,&obs)?;
+                    let verified=instruments.iter().find(|v|v.manifest.mapping.instrument==cmd.instrument_id)
+                        .context("missing verified execution instrument")?;
+                    let fills=owner.fills_for_observation(account,id,&obs,verified,pages).await?;
+                    sender.send(ExecutionEvent::Report(ExecutionReport::OrderWithFills(Box::new(report),fills)))
+                        .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
+                    Ok::<(),anyhow::Error>(())
+                }=>result,
+            };
+            if let Err(error)=result{log::warn!("sandbox submission/reconciliation stopped: {error:#}");}
+        })?;
+        Ok(())
+    }
     fn submit_order_list(&self,_:SubmitOrderList)->anyhow::Result<()>{blocked()}
     fn modify_order(&self,_:ModifyOrder)->anyhow::Result<()>{blocked()}
     fn batch_modify_orders(&self,_:BatchModifyOrders)->anyhow::Result<()>{blocked()}
-    fn cancel_order(&self,_:CancelOrder)->anyhow::Result<()>{blocked()}
+    fn cancel_order(&self,cmd:CancelOrder)->anyhow::Result<()>{
+        self.ready()?;
+        let mode=self.sandbox.as_ref().context("read-only reconciliation mode")?;
+        ensure!(cmd.trader_id==mode.trader&&cmd.client_id.is_none_or(|id|id==self.id)
+            &&cmd.params.is_none(),"unsupported cancel routing");
+        ensure!(self.tasks.len()==0,"sandbox command already in progress");
+        {
+            let cache=mode.cache.try_borrow()?;
+            let order=cache.try_order_owned(&cmd.client_order_id)?;
+            ensure!(order.trader_id()==cmd.trader_id&&order.strategy_id()==cmd.strategy_id
+                &&order.instrument_id()==cmd.instrument_id&&order.account_id()==Some(self.account)
+                &&order.venue_order_id()==cmd.venue_order_id&&!order.is_closed(),"cancel cache identity mismatch");
+        }
+        let owner=self.inner.try_lock().context("another reconciliation in progress")?;
+        let id=self.find(&owner,Some(cmd.client_order_id),cmd.venue_order_id)?;
+        ensure!(owner.journal().order(id).is_some_and(|o|o.instrument()==cmd.instrument_id),
+            "cancel instrument mismatch");
+        drop(owner);
+        let verified=self.instruments.iter().find(|v|v.manifest.mapping.instrument==cmd.instrument_id)
+            .context("missing cancel instrument")?.clone();
+        let sender=try_get_exec_event_sender().context("execution event sender unavailable")?;
+        let inner=Arc::clone(&self.inner);
+        let account=self.account;
+        let pages=self.max_pages;
+        let cancel=self.tasks.cancellation_token();
+        self.tasks.spawn(async move{
+            let result=tokio::select!{
+                biased;
+                ()=cancel.cancelled()=>return,
+                result=async{
+                    let mut owner=inner.lock().await;
+                    ensure!(owner.account_access().await?.full_access,"sandbox account lacks full access");
+                    let prior=owner.recover(id).await?;
+                    if !prior.status.is_terminal(){owner.cancel(cmd.command_id,id).await?;}
+                    let obs=owner.recover(id).await?;
+                    let order=owner.journal().order(id).context("missing cancellation target")?;
+                    let report=crate::reports::order_report(account,order,&obs)?;
+                    let fills=owner.fills_for_observation(account,id,&obs,&verified,pages).await?;
+                    sender.send(ExecutionEvent::Report(ExecutionReport::OrderWithFills(Box::new(report),fills)))
+                        .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
+                    Ok::<(),anyhow::Error>(())
+                }=>result,
+            };
+            if let Err(error)=result{log::warn!("sandbox cancel/reconciliation stopped: {error:#}");}
+        })?;
+        Ok(())
+    }
     fn cancel_all_orders(&self,_:CancelAllOrders)->anyhow::Result<()>{blocked()}
     fn batch_cancel_orders(&self,_:BatchCancelOrders)->anyhow::Result<()>{blocked()}
     fn query_account(&self,_:QueryAccount)->anyhow::Result<()>{blocked()}
@@ -243,5 +398,41 @@ impl ExecutionClientFactory for TBankReconciliationFactory{
     }
     fn name(&self)->&str{"TBANK_SANDBOX_RECONCILE"}
     fn config_type(&self)->&str{"TBankReconciliationConfig"}
+    fn requires_order_retention_on_command_timeout(&self)->bool{true}
+}
+
+/// Explicit experimental sandbox command routing. The native account must
+/// already be initialized and the supplied terms must be independently sourced.
+#[derive(Clone,Debug)]
+pub struct TBankSandboxExecutionConfig{
+    pub reconciliation:TBankReconciliationConfig,
+    pub terms:Vec<DatedTerms>,
+    pub max_age_ns:u64,
+}
+impl ClientConfig for TBankSandboxExecutionConfig{
+    fn as_any(&self)->&dyn Any{self}
+}
+#[derive(Debug)]
+struct SandboxMode{
+    trader:TraderId,
+    cache:CacheView,
+    book:Arc<TermsBook>,
+    max_age_ns:u64,
+}
+
+/// Separate opt-in factory; the existing reconciliation factory remains read-only.
+#[derive(Clone,Copy,Debug,Default)]
+pub struct TBankSandboxExecutionFactory;
+impl ExecutionClientFactory for TBankSandboxExecutionFactory{
+    fn create(&self,trader:TraderId,name:&str,config:&dyn ClientConfig,cache:CacheView,
+        _:Rc<RefCell<dyn Clock>>)->anyhow::Result<Box<dyn ExecutionClient>>{
+        let config=config.as_any().downcast_ref::<TBankSandboxExecutionConfig>()
+            .context("expected TBankSandboxExecutionConfig")?;
+        let client=TBankReconciliationClient::new(ClientId::from(name),&config.reconciliation)?
+            .with_sandbox(config,trader,cache)?;
+        Ok(Box::new(client))
+    }
+    fn name(&self)->&str{"TBANK_SANDBOX_EXECUTION"}
+    fn config_type(&self)->&str{"TBankSandboxExecutionConfig"}
     fn requires_order_retention_on_command_timeout(&self)->bool{true}
 }

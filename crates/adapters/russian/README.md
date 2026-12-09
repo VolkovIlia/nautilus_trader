@@ -112,3 +112,7 @@ A research-only bridge can replay a journal's immutable matched terminal spot ex
 ### Retained MOEX ISS history
 
 `MoexIssClient::history` retains the original response bytes, SHA-256, exact request URL, offset and receipt clock for each page including the terminal empty response. `IssHistory::replay` re-decodes all evidence and compares native bars before returning observed clocks or an explicitly assumed replay delay. Source integrity is not external authentication; historical terms, session completeness and data licensing remain separate. This API is memory-bounded and does not yet persist an archive or expose evidence via DataClient/Python.
+
+### Experimental native sandbox command routing
+
+Separate `TBANK_SANDBOX_EXECUTION` factory admits native SubmitOrder/CancelOrder commands for an explicitly initialized native account, with sourced terms, exact cached order identity, broker own-lot limits, two-read position convergence, and no unresolved prior costs or active orders at new admission. Submitted is dispatched only after durable journal admission and before the RPC; ambiguous post-admission failures never synthesize rejection. Cancellation is recovered by the original request, not assumed final from an ACK. This remains experimental: no account bootstrap, mass reconciliation, durable engine application receipt, private-stream lifecycle integration or authenticated sandbox test yet. The default reconciliation factory is read-only; no production RPC is exposed.
