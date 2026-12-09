@@ -210,6 +210,11 @@ impl PrivateTradeStream{
         Ok(Self{stream,gate:Gate::new(account),heartbeat_timeout:Duration::from_secs(15)})
     }
 
+    pub(crate) fn invalidate(&mut self){
+        self.gate.failed=true;
+        self.gate.stream_id=None;
+    }
+
     /// Read a trade observation, with valid heartbeats allowed during idle periods.
     /// Cancellation of this method by the caller requires discarding the session.
     pub async fn next_batch(&mut self)->anyhow::Result<PrivateTradeBatch>{

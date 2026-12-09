@@ -82,3 +82,5 @@ Terminal spot fill recovery now reads bounded GetSandboxOperationsByCursor pages
 ### Private execution observations
 
 The sandbox-only TradesStream uses the pinned OrdersStreamService protobuf subset, requires successful account-scoped acknowledgement, validates heartbeat identity and real trade timestamps, and retains native-unit quantities and exact quotation nanounits. No automatic reconnect or synthetic fee/status is supplied. The session is not proof of recovery or trading readiness.
+
+Private trade batches are now persisted in the sandbox order journal before release to a consumer. Repeated genuine trade IDs retain one immutable fact; changes in quantity, quotation, order identity or timestamp fail closed. Unmapped orders remain evidence, not adopted orders. This retains normalized observations, not original protobuf bytes. Journal format v2 intentionally refuses v1 files; no automatic migration is provided. Private facts are not yet applied to positions or used to authorize trading.

@@ -47,6 +47,23 @@ impl SandboxOrderClient {
     #[must_use]
     pub const fn journal(&self) -> &OrderJournal { &self.journal }
 
+    /// Open one private trades session bound to this journal's account.
+    pub async fn private_stream(&self)->anyhow::Result<crate::private_stream::PrivateTradeStream>{
+        self.client.sandbox_private_trades(self.journal.account().to_owned()).await
+    }
+
+    /// Durably retain the next normalized private observation before returning it.
+    /// A storage failure invalidates this stream; recovery requires a fresh owner.
+    pub async fn capture_private(&mut self,stream:&mut crate::private_stream::PrivateTradeStream)
+        ->anyhow::Result<crate::private_stream::PrivateTradeBatch>{
+        let batch=stream.next_batch().await?;
+        if let Err(error)=self.journal.observe_private(batch.clone()){
+            stream.invalidate();
+            return Err(error);
+        }
+        Ok(batch)
+    }
+
     /// Read access for the configured sandbox account, without changing account state.
     pub async fn account_access(&self) -> anyhow::Result<crate::accounts::AccountAccess> {
         self.client.sandbox_access(self.journal.account()).await
