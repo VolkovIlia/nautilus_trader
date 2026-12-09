@@ -18,10 +18,12 @@
 //! These are pure calculations, not authorization to change a broker balance.
 //! The execution, portfolio and event-store integration is a separate boundary.
 
+mod accrual;
 mod arithmetic;
 mod terms;
 mod wire;
 
+pub use accrual::DayCount;
 pub use terms::{
     BondConsideration, DatedTerms, ExactMoney, MarginKind, MarginRates, MoneyTerms, QuantityUnit,
     QuoteConvention, Side, TermsBook, VariationFormula, variation_margin,

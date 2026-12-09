@@ -22,7 +22,7 @@ use serde::Deserialize;
 
 use crate::types::Currency;
 
-use super::{MarginKind, MarginRates, MoneyTerms, QuantityUnit, QuoteConvention, Side};
+use super::{DayCount, MarginKind, MarginRates, MoneyTerms, QuantityUnit, QuoteConvention, Side};
 
 #[derive(Deserialize)]
 struct Publication {
@@ -61,6 +61,11 @@ struct Economics {
     maintenance_margin_sell: Option<String>,
     accrued_interest: Option<String>,
     accrued_on: Option<String>,
+    coupon_kind: Option<String>,
+    coupon_rate: Option<String>,
+    coupon_start: Option<String>,
+    coupon_end: Option<String>,
+    day_count: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -180,11 +185,28 @@ pub fn calculate_published_terms(terms_json: &str, request_json: &str) -> anyhow
         "dirty_bond" => {
             ensure!(request.side.is_none() && request.kind.is_none(), "unexpected bond arguments");
             let accrual_date = request.accrual_date.as_deref().context("missing accrual date")?;
-            let _: jiff::civil::Date = accrual_date.parse()?;
-            ensure!(terms.economics.accrued_on.as_deref() == Some(accrual_date),
-                "published ACI is not available for the requested date");
-            let accrued = required(terms.economics.accrued_interest.as_deref(), "accrued_interest")?;
-            money.bond_consideration(required(request.price.as_deref(), "price")?, quantity, unit, accrued)?.dirty()?
+            let on: jiff::civil::Date = accrual_date.parse()?;
+            let price = required(request.price.as_deref(), "price")?;
+            let e = &terms.economics;
+            if e.accrued_on.as_deref() == Some(accrual_date) && e.accrued_interest.is_some() {
+                let accrued = required(e.accrued_interest.as_deref(), "accrued_interest")?;
+                money.bond_consideration(price, quantity, unit, accrued)?.dirty()?
+            } else {
+                ensure!(e.coupon_kind.as_deref() == Some("fixed"),
+                    "published ACI is required for a non-fixed coupon");
+                let convention = match e.day_count.as_deref() {
+                    Some("ACT/365F") => DayCount::Actual365Fixed,
+                    Some("ACT/360") => DayCount::Actual360,
+                    Some("30E/360") => DayCount::ThirtyEuropean360,
+                    _ => anyhow::bail!("unsupported or missing day count"),
+                };
+                let start = e.coupon_start.as_deref().context("missing coupon start")?.parse()?;
+                let end = e.coupon_end.as_deref().context("missing coupon end")?.parse()?;
+                let rate = required(e.coupon_rate.as_deref(), "coupon_rate")?;
+                let clean = money.consideration(price, quantity, unit)?;
+                let accrued = money.fixed_accrual(quantity, unit, rate, convention, start, on, end)?;
+                clean.checked_add(accrued)?
+            }
         }
         "margin" => {
             ensure!(request.price.is_none() && request.accrual_date.is_none(), "unexpected margin arguments");

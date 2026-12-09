@@ -16,12 +16,13 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, ensure};
+use jiff::civil::Date;
 use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
 
 use crate::{identifiers::InstrumentId, types::Currency};
 
-use super::arithmetic::{allocate, scaled};
+use super::{accrual::{DayCount, count_days}, arithmetic::{allocate, scaled}};
 
 /// Exact settlement money in integer nanounits, independent of currency display precision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -210,11 +211,29 @@ impl MoneyTerms {
         accrued_per_bond: Decimal) -> anyhow::Result<BondConsideration> {
         ensure!(matches!(self.quotation, QuoteConvention::CleanPercent { nominal, .. }
             if nominal > Decimal::ZERO), "positive outstanding bond nominal required");
-        ensure!(accrued_per_bond >= Decimal::ZERO, "negative accrued interest");
         let clean = self.consideration(price, quantity, unit)?;
         let [quantity, factor] = self.quantity_factors(quantity, unit)?;
         let accrued = self.amount(&[accrued_per_bond, quantity, factor], &[])?;
         Ok(BondConsideration { clean, accrued })
+    }
+
+    /// Calculates simple fixed-coupon ACI in settlement currency for the supplied quantity.
+    ///
+    /// # Errors
+    /// Rejects invalid dates, foreign nominal without FX, non-bonds and inexact money.
+    #[expect(clippy::too_many_arguments)]
+    pub fn fixed_accrual(self, quantity: Decimal, unit: QuantityUnit, annual_rate: Decimal,
+        convention: DayCount, start: Date, on: Date, end: Date) -> anyhow::Result<ExactMoney> {
+        self.validate()?;
+        let QuoteConvention::CleanPercent { nominal, nominal_currency, nominal_fx } = self.quotation
+            else { anyhow::bail!("fixed accrual requires bond nominal") };
+        ensure!(nominal > Decimal::ZERO, "positive outstanding bond nominal required");
+        let fx = if nominal_currency == self.currency { Decimal::ONE }
+            else { nominal_fx.context("missing nominal FX")? };
+        let [quantity, factor] = self.quantity_factors(quantity, unit)?;
+        let (days, denominator) = count_days(convention, start, on, end)?;
+        self.amount(&[nominal, fx, annual_rate, Decimal::from(days), quantity, factor],
+            &[Decimal::from(denominator)])
     }
 
     /// Calculates explicit directional monetary collateral; not price times leverage.
@@ -256,11 +275,16 @@ pub fn variation_margin(prior: MoneyTerms, current: MoneyTerms, prior_price: Dec
     ensure!(matches!(prior.quotation, QuoteConvention::Points { .. }) &&
         matches!(current.quotation, QuoteConvention::Points { .. }), "clearing requires point quotes");
     let value = current.consideration(clearing_price, contracts, QuantityUnit::Native)?;
+    let old_value = prior.consideration(prior_price, contracts, QuantityUnit::Native)?;
     let basis = match formula {
-        VariationFormula::PriceDifferenceCurrentPointValue =>
-            current.consideration(prior_price, contracts, QuantityUnit::Native)?,
-        VariationFormula::DifferenceOfMonetaryValues =>
-            prior.consideration(prior_price, contracts, QuantityUnit::Native)?,
+        VariationFormula::PriceDifferenceCurrentPointValue => {
+            let QuoteConvention::Points { tick_value } = current.quotation else {
+                anyhow::bail!("current clearing terms require points");
+            };
+            // A historical price need not lie on the newly published tick grid.
+            current.amount(&[prior_price, contracts, tick_value], &[current.price_increment])?
+        }
+        VariationFormula::DifferenceOfMonetaryValues => old_value,
     };
     value.checked_sub(basis)
 }
