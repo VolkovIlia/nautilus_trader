@@ -4,14 +4,42 @@
 
 use std::collections::{HashMap,HashSet};
 use anyhow::{Context,ensure};
-use nautilus_core::UUID4;
+use nautilus_core::{UUID4,UnixNanos};
 use nautilus_model::{
-    events::{OrderEventAny,OrderFilled},
+    accounts::{Account,AccountAny},
+    enums::AccountType,
+    events::{AccountState,OrderEventAny,OrderFilled},
     identifiers::{AccountId,TradeId,TraderId},
     orders::{Order,OrderAny},
     reports::FillReport,
+    types::AccountBalance,
 };
 use crate::{order_journal::OrderJournal,reports::{order_report,fill_reports}};
+
+// Do not apply an absolute broker cash observation to a locally calculated
+// account: that would mix authorities and could double-count cash deltas.
+pub(crate) fn verify_reported_cash_account(account:&AccountAny)->anyhow::Result<()>{
+    ensure!(matches!(account,AccountAny::Cash(_))&&!Account::calculated_account_state(account),
+        "broker refresh requires a reported-only native cash account");
+    let balances=account.balances();
+    ensure!(balances.len()==1&&balances.values().all(|b|
+        b.currency.code.as_str()=="RUB"&&b.locked.as_decimal().is_zero()&&b.total==b.free),
+        "native cash account is not an unencumbered RUB wallet");
+    Ok(())
+}
+pub(crate) fn cash_refresh_event(account:&AccountAny,balance:AccountBalance,at:UnixNanos)
+    ->anyhow::Result<Option<AccountState>>{
+    verify_reported_cash_account(account)?;
+    let prior=account.last_event().context("native account has no state event")?;
+    ensure!(at>=prior.ts_event&&at>=prior.ts_init,"broker cash observation predates native account state");
+    ensure!(account.base_currency()==Some(balance.currency)&&balance.currency.code.as_str()=="RUB"
+        &&balance.locked.as_decimal().is_zero()&&balance.total==balance.free,
+        "cash refresh changes account currency or encumbrance policy");
+    if account.balance(Some(balance.currency))==Some(&balance){return Ok(None);}
+    let currency=balance.currency;
+    Ok(Some(AccountState::new(Account::id(account),AccountType::Cash,vec![balance],vec![],
+        true,UUID4::new(),at,at,Some(currency))))
+}
 
 fn match_fill(actual:&OrderFilled,expected:&FillReport)->anyhow::Result<()>{
     ensure!(actual.account_id==expected.account_id
@@ -83,6 +111,26 @@ mod tests{
     use nautilus_model::{enums::{LiquiditySide,OrderSide,OrderType},
         identifiers::{ClientOrderId,InstrumentId,StrategyId,VenueOrderId},
         types::{Currency,Money,Price,Quantity}};
+    #[test]
+    fn cash_refresh_never_mixes_authority_or_reapplies_unchanged_cash(){
+        let rub:Currency="RUB".parse().unwrap();
+        let make_balance=|amount:&str|{
+            let money=Money::from_decimal_exact(amount.parse().unwrap(),rub).unwrap();
+            AccountBalance::new_checked(money,Money::zero(rub),money).unwrap()
+        };
+        let initial=make_balance("100");
+        let state=AccountState::new(AccountId::from("TBANK_SANDBOX-1"),AccountType::Cash,
+            vec![initial.clone()],vec![],true,UUID4::new(),10_u64.into(),10_u64.into(),Some(rub));
+        let mut account=AccountAny::from(state);
+        assert!(cash_refresh_event(&account,initial,11_u64.into()).unwrap().is_none());
+        assert!(cash_refresh_event(&account,make_balance("90"),9_u64.into()).is_err());
+        let event=cash_refresh_event(&account,make_balance("90"),11_u64.into()).unwrap().unwrap();
+        assert_eq!(event.balances,vec![make_balance("90")]);
+        assert!(event.is_reported);
+        account.set_calculate_account_state(true);
+        assert!(cash_refresh_event(&account,make_balance("90"),11_u64.into()).is_err());
+    }
+
     #[test]
     fn matching_fill_requires_exact_cost_and_source_clock(){
         let account=AccountId::from("TBANK_SANDBOX-1");

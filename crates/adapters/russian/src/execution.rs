@@ -162,6 +162,28 @@ impl SandboxOrderClient {
         self.client.sandbox_no_stops(self.journal.account()).await
     }
 
+    // A fresh unencumbered cash cut for account refresh, with the same strict
+    // private/REST and native position identity rules as command admission.
+    pub(crate) async fn refresh_cash(&self,verified:&[crate::provider::VerifiedInstrument],
+        sessions:(UUID4,UUID4),
+        local_positions:&std::collections::HashMap<nautilus_model::identifiers::InstrumentId,rust_decimal::Decimal>,
+        max_age_ns:u64)->anyhow::Result<(nautilus_model::types::AccountBalance,UnixNanos)>{
+        ensure!(self.account_access().await?.full_access,"sandbox full access required");
+        ensure!(self.active_requests().await?.is_empty(),"active orders prevent cash refresh");
+        self.verify_no_stops().await?;
+        let before=self.account_observation(verified).await?;
+        let left=self.withdrawal_observation().await?;
+        let after=self.account_observation(verified).await?;
+        let right=self.withdrawal_observation().await?;
+        ensure!(self.active_requests().await?.is_empty(),"active inventory changed during cash refresh");
+        self.verify_no_stops().await?;
+        let at=now();
+        let balance=crate::accounts::unencumbered_cash_balance(&before,&left,&after,&right,at,max_age_ns)?;
+        self.journal.verify_financial_inventory(sessions.0,sessions.1,&after)?;
+        after.verify_positions(local_positions)?;
+        Ok((balance,at))
+    }
+
     /// Bounded cash-equity sandbox submission with explicit native command,
     /// refreshed instrument metadata and broker own-funds/position limits.
     /// Only one unresolved order at a time is admitted. This is an opt-in

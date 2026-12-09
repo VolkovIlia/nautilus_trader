@@ -16,7 +16,7 @@ use nautilus_common::{
 };
 use nautilus_core::{Params,UUID4,UnixNanos,string::secret::SecretString,time::get_atomic_clock_realtime};
 use nautilus_model::{
-    accounts::{Account,AccountAny},enums::{AccountType,OmsType,OrderStatus},
+    accounts::AccountAny,enums::{AccountType,OmsType,OrderStatus},
     events::{AccountState,OrderDenied,OrderEventAny,OrderSubmitted},
     financial::{DatedTerms,TermsBook},orders::Order,
     identifiers::{AccountId,ClientId,InstrumentId,TraderId,Venue,ClientOrderId,VenueOrderId},
@@ -386,7 +386,64 @@ impl ExecutionClient for TBankReconciliationClient{
     }
     fn cancel_all_orders(&self,_:CancelAllOrders)->anyhow::Result<()>{blocked()}
     fn batch_cancel_orders(&self,_:BatchCancelOrders)->anyhow::Result<()>{blocked()}
-    fn query_account(&self,_:QueryAccount)->anyhow::Result<()>{blocked()}
+    fn query_account(&self,cmd:QueryAccount)->anyhow::Result<()>{
+        self.ready()?;
+        let mode=self.sandbox.as_ref().context("read-only reconciliation mode")?;
+        ensure!(cmd.trader_id==mode.trader&&cmd.account_id==self.account
+            &&cmd.client_id.is_none_or(|id|id==self.id)&&cmd.params.is_none(),
+            "account query scope mismatch");
+        ensure!(self.tasks.is_empty()&&self.private_health.is_healthy(),"account refresh unavailable");
+        let sessions=self.financial_sessions.context("financial sessions unavailable")?;
+        let (native,positions,orders)={
+            let owner=self.inner.try_lock().context("another reconciliation in progress")?;
+            let cache=mode.cache.try_borrow()?;
+            let native=cache.account(&self.account).context("native account not initialized")?.cloned();
+            crate::recovery::verify_reported_cash_account(&native)?;
+            let mut positions=HashMap::<InstrumentId,Decimal>::new();
+            for position in cache.positions(None,None,None,Some(&self.account),None){
+                if !position.signed_qty.is_zero(){
+                    ensure!(positions.insert(position.instrument_id,position.signed_qty).is_none(),
+                        "split native position ownership not admitted");
+                }
+            }
+            let mut orders=Vec::new();
+            for id in owner.journal().requests(){
+                let intent=owner.journal().order(id).context("missing retained intent")?;
+                orders.push((id,cache.try_order_owned(&intent.client_order_id())?));
+            }
+            crate::recovery::verify_applied(owner.journal(),self.account,mode.trader,&orders)?;
+            owner.journal().verify_financial_membership(sessions.0,sessions.1)?;
+            (native,positions,orders)
+        };
+        let inner=Arc::clone(&self.inner);
+        let health=self.private_health.clone();
+        let trader=mode.trader;
+        let account=self.account;
+        let max_age=mode.max_age_ns;
+        let instruments=self.instruments.clone();
+        let sender=try_get_exec_event_sender().context("execution event sender unavailable")?;
+        let cancel=self.tasks.cancellation_token();
+        self.tasks.spawn(async move{
+            let result=tokio::select!{
+                biased;
+                ()=cancel.cancelled()=>return,
+                result=async{
+                    let owner=inner.lock().await;
+                    ensure!(health.is_healthy(),"private stream generation unavailable");
+                    crate::recovery::verify_applied(owner.journal(),account,trader,&orders)?;
+                    let (balance,at)=owner.refresh_cash(&instruments,sessions,&positions,max_age).await?;
+                    ensure!(health.is_healthy(),"private stream generation changed during refresh");
+                    if let Some(event)=crate::recovery::cash_refresh_event(&native,balance,at)?{
+                        sender.send(ExecutionEvent::Account(event))
+                            .map_err(|_|anyhow::anyhow!("account state receiver closed"))?;
+                    }
+                    Ok::<(),anyhow::Error>(())
+                }=>result,
+            };
+            if let Err(error)=result{log::warn!("sandbox cash refresh withheld: {error:#}");}
+        })?;
+        Ok(())
+    }
     fn query_order(&self,cmd:QueryOrder)->anyhow::Result<()>{
         self.ready()?;
         ensure!(cmd.params.is_none()&&cmd.client_id.is_none_or(|id|id==self.id),
