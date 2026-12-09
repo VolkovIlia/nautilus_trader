@@ -1,0 +1,190 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+//! Read-only bond matching preflight using the existing native order-book ladder.
+//! The caller must own liquidity and confirm execution atomically before posting
+//! an execution event. No order lifecycle or market-data ownership is inferred.
+
+use anyhow::{Context, ensure};
+use nautilus_core::UnixNanos;
+use nautilus_model::{
+    data::order::BookOrder,
+    enums::{BookType, OrderSide},
+    financial::{ExactMoney, PublishedBondQuote, QuantityUnit, ReservedBondOrder, TermsBook},
+    identifiers::InstrumentId,
+    orderbook::OrderBook,
+    types::{Price, Quantity},
+};
+use rust_decimal::Decimal;
+
+/// A snapshot observation, not an accepted or executed order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BondFillPreview {
+    pub instrument: InstrumentId,
+    pub side: OrderSide,
+    pub clean_price: Price,
+    pub quantity: Quantity,
+    pub dirty_consideration: ExactMoney,
+    pub commission: ExactMoney,
+    pub observed_at: UnixNanos,
+    pub book_timestamp: UnixNanos,
+    pub book_sequence: u64,
+    pub book_update_count: u64,
+}
+
+/// Preview a marketable, fully fillable, single-price limit order using native
+/// OrderBook::simulate_fills. Multiple orders at one level may contribute;
+/// multiple price levels and partial fills are not yet supported by the ledger.
+///
+/// # Errors
+/// Rejects invalid identity, timestamps, book type, quote, lot, fee or collateral.
+/// A lack of sufficient single-price liquidity returns None. Never changes the
+/// book, the order, or the financial projection.
+pub fn preview_limit_execution(
+    depth: &OrderBook,
+    order: &ReservedBondOrder,
+    terms: &TermsBook,
+    quote: &PublishedBondQuote,
+    commission: ExactMoney,
+    now: UnixNanos,
+    max_age_ns: u64,
+) -> anyhow::Result<Option<BondFillPreview>> {
+    ensure!(depth.instrument_id == order.bond.id() && quote.instrument == depth.instrument_id
+        && order.limit.instrument == depth.instrument_id, "bond book identity mismatch");
+    ensure!(matches!(depth.book_type, BookType::L2_MBP | BookType::L3_MBO)
+        && depth.update_count > 0 && !depth.ts_last.is_zero(), "published bond depth required");
+    let age = now.as_u64().checked_sub(depth.ts_last.as_u64())
+        .context("bond depth is from the future")?;
+    ensure!(age <= max_age_ns, "stale bond book depth");
+    if let (Some(bid), Some(ask)) = (depth.best_bid_price(), depth.best_ask_price()) {
+        ensure!(bid < ask, "locked or crossed bond book");
+    }
+    ensure!(quote.trade_at == now && quote.available_at <= now && now >= order.limit.trade_at
+        && order.expires_at.is_none_or(|at| now < at)
+        && quote.trade_at < quote.settlement_at
+        && quote.settlement_at == order.limit.settlement_at && quote.terms_id == order.limit.terms_id,
+        "bond quote outside reserved order clocks or terms");
+    ensure!(commission.currency == order.fee_bound.currency
+        && commission.amount_nanos <= order.fee_bound.amount_nanos,
+        "bond commission exceeds reservation");
+    let side = if order.delta > Decimal::ZERO { OrderSide::Buy } else { OrderSide::Sell };
+    let qty = order.delta.abs();
+    order.bond.order_economics(terms, &order.limit, side, qty, order.fee_bound)?;
+    let precision = order.bond.price_increment().precision;
+    let limit = Price::from_decimal_dp(order.limit.clean_percent, precision)?;
+    let quantity = Quantity::from_decimal_dp(qty, 0)?;
+    ensure!(limit.as_decimal() == order.limit.clean_percent && quantity.as_decimal() == qty,
+        "bond order precision mismatch");
+    let fills = depth.simulate_fills(&BookOrder::new(side, limit, quantity, 1));
+    let Some(&(price, _)) = fills.first() else { return Ok(None); };
+    if fills.iter().any(|(px, _)| *px != price) {
+        return Ok(None);
+    }
+    let total = fills.iter().try_fold(Decimal::ZERO, |sum, (_, size)| {
+        sum.checked_add(size.as_decimal()).context("bond preview quantity overflow")
+    })?;
+    if total != qty { return Ok(None); }
+    ensure!(quote.clean_percent == price.as_decimal(),
+        "published execution quote differs from native book price");
+    let dirty = order.bond.consideration(terms, quote, qty, QuantityUnit::Native)?.dirty()?;
+    let required = if side == OrderSide::Buy { dirty.amount_nanos } else { 0 }
+        .checked_add(commission.amount_nanos.max(0)).context("bond preview collateral overflow")?;
+    ensure!(dirty.currency == order.reserved_cash.currency && required <= order.reserved_cash.amount_nanos,
+        "bond preview exceeds reserved cash");
+    Ok(Some(BondFillPreview {
+        instrument: depth.instrument_id, side, clean_price: price, quantity,
+        dirty_consideration: dirty, commission, observed_at: now,
+        book_timestamp: depth.ts_last, book_sequence: depth.sequence,
+        book_update_count: depth.update_count,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_model::{
+        financial::{CashAuthority, DatedTerms, FinancialAction, FinancialEvent, FinancialProjection,
+            FinancialScope, MarginRates, MoneyTerms, QuoteConvention},
+        identifiers::Symbol, instruments::Bond,
+    };
+
+    #[test]
+    fn everdeep_bond_matching_preview_uses_native_depth_without_consuming_it() {
+        let currency = "RUB".parse().unwrap();
+        let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
+        let terms = TermsBook::new(vec![DatedTerms {
+            id: "bond".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                },
+            },
+        }]).unwrap();
+        let bond = Bond::new(instrument, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
+            1_u64.into(), 1_u64.into(), 2, &terms).unwrap();
+        let fee = ExactMoney { currency, amount_nanos: 1_000_000_000 };
+        let limit = PublishedBondQuote {
+            instrument, terms_id: "bond".into(), trade_at: 2_u64.into(),
+            settlement_at: 6_u64.into(), available_at: 2_u64.into(),
+            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let scope = FinancialScope { dataset: "fixture".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![ExactMoney { currency, amount_nanos: 2_000_000_000_000 }]).unwrap();
+        projection.apply(&terms, FinancialEvent {
+            scope, event_id: "order".into(), source_sha256: "c".repeat(64),
+            effective_at: 2_u64.into(), available_at: 2_u64.into(), sequence: 1,
+            expected_revision: 0, action: FinancialAction::ReserveBondOrder {
+                order_id: "o".into(), position_id: "p".into(), bond, limit: limit.clone(),
+                delta: Decimal::from(2), fee_bound: fee, expires_at: Some(5_u64.into()),
+            },
+        }).unwrap();
+        let order = projection.reserved_bond_order("o").unwrap();
+        let mut depth = OrderBook::new(instrument, BookType::L3_MBO);
+        depth.add(BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(3), 1),
+            0, 1, 3_u64.into());
+        depth.add(BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 2),
+            0, 2, 3_u64.into());
+        let quote = PublishedBondQuote { trade_at: 3_u64.into(), available_at: 3_u64.into(),
+            clean_percent: Decimal::from(98), ..limit };
+        let now = UnixNanos::from(3_u64);
+        assert!(preview_limit_execution(&depth, order, &terms, &quote, fee, now, 0).unwrap().is_none());
+        depth.add(BookOrder::new(OrderSide::Sell, Price::from("99.00"), Quantity::from(1), 3),
+            0, 3, now);
+        assert!(preview_limit_execution(&depth, order, &terms, &quote, fee, now, 0).unwrap().is_none());
+        depth.add(BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 4),
+            0, 4, now);
+        let preview = preview_limit_execution(&depth, order, &terms, &quote, fee, now, 0)
+            .unwrap().unwrap();
+        assert_eq!(preview.clean_price, Price::from("98.00"));
+        assert_eq!(preview.quantity, Quantity::from(2));
+        assert_eq!(preview.dirty_consideration.amount_nanos, 1_592_680_000_000);
+        assert_eq!(preview.book_sequence, 4);
+        assert_eq!(depth.best_ask_size(), Some(Quantity::from(2)));
+        assert_eq!(projection.revision(), 1);
+        assert_eq!(projection.reserved_bond_order_cash(currency).unwrap(), 1_609_680_000_000);
+        let incorrect = PublishedBondQuote { clean_percent: Decimal::from(99), ..quote.clone() };
+        assert!(preview_limit_execution(&depth, order, &terms, &incorrect, fee, now, 0).is_err());
+        let later = PublishedBondQuote { trade_at: 4_u64.into(), available_at: 4_u64.into(), ..quote.clone() };
+        assert!(preview_limit_execution(&depth, order, &terms, &later, fee, 4_u64.into(), 0).is_err());
+        let expired = PublishedBondQuote { trade_at: 5_u64.into(), available_at: 5_u64.into(), ..quote };
+        assert!(preview_limit_execution(&depth, order, &terms, &expired, fee, 5_u64.into(), 2).is_err());
+    }
+}
