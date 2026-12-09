@@ -209,3 +209,100 @@ impl FuturesClearingSchedule {
         Ok(result)
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::financial::{DatedTerms, MarginRates, MoneyTerms};
+
+    fn money(amount: i128) -> ExactMoney {
+        ExactMoney { currency: "RUB".parse().unwrap(), amount_nanos: amount * 1_000_000_000 }
+    }
+
+    fn fixture() -> (FinancialScope, InstrumentId, TermsBook) {
+        let scope = FinancialScope { dataset: "fixture".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let instrument = "FUT.MOEX".parse().unwrap();
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "future".into(), instrument, effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(), source_sha256: "a".repeat(64),
+            supersedes: None, money: MoneyTerms {
+                currency: money(0).currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::TEN },
+                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+            },
+        }]).unwrap();
+        (scope, instrument, book)
+    }
+
+    fn fill(scope: &FinancialScope, instrument: InstrumentId, sequence: u64,
+        at: u64, id: &str, delta: i64, price: i64) -> FinancialEvent {
+        FinancialEvent { scope: scope.clone(), event_id: format!("fill-{sequence}"),
+            source_sha256: "b".repeat(64), effective_at: at.into(), available_at: at.into(),
+            sequence, expected_revision: sequence - 1,
+            action: FinancialAction::Fill { position_id: id.into(), instrument, terms_id: "future".into(),
+                treatment: PositionTreatment::Futures(VariationFormula::PriceDifferenceCurrentPointValue),
+                trade_id: format!("trade-{sequence}"), delta: Decimal::from(delta), price: Decimal::from(price),
+                accrued_per_bond: None, commission: money(0) },
+        }
+    }
+
+    fn session(instrument: InstrumentId, at: u64, price: i64) -> FuturesClearingSession {
+        FuturesClearingSession { id: format!("session-{at}"), at: at.into(),
+            marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
+                source_sha256: "a".repeat(64), available_at: at.into(), price: Decimal::from(price),
+                formula: VariationFormula::PriceDifferenceCurrentPointValue }] }
+    }
+
+    #[test]
+    fn everdeep_futures_clearing_rebases_without_double_counting_cash() {
+        let (scope, instrument, book) = fixture();
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(1000)]).unwrap();
+        projection.apply(&book, fill(&scope, instrument, 1, 2, "long", 1, 100)).unwrap();
+        let mut schedule = FuturesClearingSchedule::new(scope.clone(), money(0).currency,
+            vec![session(instrument, 3, 110)]).unwrap();
+        assert_eq!(projection.balance(money(0).currency), Some(money(1000).amount_nanos));
+        let result = schedule.advance(&mut projection, &book, 3_u64.into()).unwrap();
+        assert_eq!(result.variation, money(100));
+        assert_eq!(result.cash_after, money(1100));
+        assert_eq!(result.initial_margin, money(150));
+        assert_eq!(result.maintenance_margin, money(100));
+        assert_eq!(result.maintenance_deficit, money(0));
+        assert_eq!(schedule.next_deadline(), None);
+        assert!(schedule.advance(&mut projection, &book, 3_u64.into()).is_err());
+        let mut duplicate = FuturesClearingSchedule::new(scope.clone(), money(0).currency,
+            vec![session(instrument, 3, 110)]).unwrap();
+        assert!(duplicate.advance(&mut projection, &book, 3_u64.into()).is_err());
+        projection.apply(&book, fill(&scope, instrument, 3, 4, "long", -1, 120)).unwrap();
+        assert_eq!(projection.balance(money(0).currency), Some(money(1200).amount_nanos));
+        assert_eq!(projection.position("long").unwrap().quantity(), Decimal::ZERO);
+    }
+
+    #[test]
+    fn everdeep_futures_clearing_reports_directional_deficit_and_rolls_back_invalid_session() {
+        let (scope, instrument, book) = fixture();
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(200)]).unwrap();
+        projection.apply(&book, fill(&scope, instrument, 1, 2, "short", -1, 100)).unwrap();
+        let mut invalid = session(instrument, 3, 110);
+        invalid.marks[0].formula = VariationFormula::DifferenceOfMonetaryValues;
+        let mut schedule = FuturesClearingSchedule::new(scope.clone(), money(0).currency, vec![invalid]).unwrap();
+        assert!(schedule.advance(&mut projection, &book, 3_u64.into()).is_err());
+        assert_eq!(schedule.applied_count(), 0);
+        assert_eq!(projection.revision(), 1);
+        assert_eq!(projection.balance(money(0).currency), Some(money(200).amount_nanos));
+
+        let mut schedule = FuturesClearingSchedule::new(scope, money(0).currency,
+            vec![session(instrument, 3, 110)]).unwrap();
+        assert!(schedule.advance(&mut projection, &book, 4_u64.into()).is_err());
+        let result = schedule.advance(&mut projection, &book, 3_u64.into()).unwrap();
+        assert_eq!(result.variation, money(-100));
+        assert_eq!(result.cash_after, money(100));
+        assert_eq!(result.initial_margin, money(180));
+        assert_eq!(result.maintenance_margin, money(120));
+        assert_eq!(result.initial_deficit, money(80));
+        assert_eq!(result.maintenance_deficit, money(20));
+        assert_eq!(projection.revision(), 2);
+    }
+}
