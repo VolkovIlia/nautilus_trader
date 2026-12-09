@@ -24,7 +24,7 @@ use nautilus_core::UnixNanos;
 use nautilus_common::{cache::Cache, messages::execution::{SubmitOrder, CancelOrder, futures::FuturesCommandLane}};
 use nautilus_model::orders::Order;
 use nautilus_risk::engine::RiskEngine;
-use nautilus_execution::matching_engine::bond::{BondReplayDepth, FuturesFillPreview, preview_reserved_futures_limit, preview_reserved_futures_slice};
+use nautilus_execution::matching_engine::bond::{BondReplayDepth, FuturesFillPreview, preview_reserved_futures_limit, preview_reserved_futures_slice, preview_futures_liquidation};
 use nautilus_model::{
     accounts::AccountAny,
     data::{Data, OrderBookDelta, OrderBookDeltas},
@@ -89,6 +89,27 @@ pub struct FuturesReplayFillEvidence {
 pub trait FuturesReplayEvidence: Debug {
     fn execution(&self, order: &FuturesOrderIntent, preview: &FuturesFillPreview, at: UnixNanos)
         -> anyhow::Result<Option<FuturesReplayFillEvidence>>;
+}
+
+/// Fee and trade identity policy for a forced execution, independently of
+/// normal order admission. Returning None leaves the exposure outstanding.
+pub trait FuturesLiquidationEvidence: Debug {
+    fn execution(&self, position_id: &str, preview: &FuturesFillPreview, at: UnixNanos)
+        -> anyhow::Result<Option<FuturesReplayFillEvidence>>;
+}
+
+/// Acknowledged forced execution; these are financial lifecycle observations,
+/// not fabricated strategy orders.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FuturesLiquidationRecord {
+    pub at: UnixNanos,
+    pub financial_revision: u64,
+    pub position_id: String,
+    pub trade_id: String,
+    pub preview: FuturesFillPreview,
+    pub commission: ExactMoney,
+    pub before: FuturesCollateral,
+    pub after: FuturesCollateral,
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +194,7 @@ struct ReplayState {
     last_market_match: Option<UnixNanos>,
     notifications: Vec<FuturesOrderNotification>,
     margin_calls: Vec<FuturesMarginCall>,
+    liquidations: Vec<FuturesLiquidationRecord>,
 }
 
 #[derive(Debug)]
@@ -199,6 +221,7 @@ pub struct DatedFuturesClearingModule {
     matching: Option<MarketMatching>,
     equity_sampling: Option<FuturesEquitySampling>,
     cancel_on_margin_call: bool,
+    liquidation: Option<Rc<dyn FuturesLiquidationEvidence>>,
     runtime_contract: RefCell<Option<FuturesContract>>,
     runtime_cache: RefCell<Option<Rc<RefCell<Cache>>>>,
     runtime_open: Cell<bool>,
@@ -253,8 +276,8 @@ impl DatedFuturesClearingModule {
         let reservations = FuturesOrderReservations::new(scope.clone(), opening.currency)?;
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
-            reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new() };
-        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
+            reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new(), liquidations: Vec::new() };
+        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, liquidation: None, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
     }
@@ -547,6 +570,10 @@ impl DatedFuturesClearingModule {
 
     fn match_market(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
         if !self.market_due(state, at) { return Ok(()); }
+        if self.liquidate_market(state, at)? {
+            state.last_market_match = Some(at);
+            return Ok(());
+        }
         let config = self.matching.as_ref().context("missing futures matching config")?;
         let mut orders: Vec<_> = state.reservations.orders().cloned().collect();
         // Sides consume disjoint books. More aggressive price then admission
@@ -652,6 +679,89 @@ impl DatedFuturesClearingModule {
     pub fn with_margin_call_cancellation(mut self) -> Self {
         self.cancel_on_margin_call = true;
         self
+    }
+
+    /// Enable explicit cash-based forced reductions on fresh executable L3
+    /// observations after a clearing maintenance breach. Open order reserves
+    /// are canceled first. No additional broker credit is assumed.
+    pub fn with_cash_liquidation(mut self, evidence: Rc<dyn FuturesLiquidationEvidence>) -> anyhow::Result<Self> {
+        ensure!(self.matching.is_some() && self.liquidation.is_none(),
+            "cash liquidation requires a dedicated L3 market replay");
+        self.cancel_on_margin_call = true;
+        self.liquidation = Some(evidence);
+        Ok(self)
+    }
+
+    /// Acknowledged liquidation executions in deterministic matching order.
+    pub fn liquidations(&self) -> Vec<FuturesLiquidationRecord> {
+        self.state.borrow().committed.liquidations.clone()
+    }
+
+    fn liquidate_market(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<bool> {
+        let Some(policy) = &self.liquidation else { return Ok(false); };
+        let config = self.matching.as_ref().context("missing liquidation market replay")?;
+        let initial = state.reservations.collateral(&state.projection, &self.book, at)?;
+        let breached = |collateral: FuturesCollateral| matches!(collateral.cash_status(),
+            FuturesCashMarginStatus::MaintenanceDeficit | FuturesCashMarginStatus::NegativeCash);
+        if !breached(initial) { return Ok(false); }
+        // Never allow ordinary orders to consume scarce depth ahead of a
+        // cash liquidation. The same staged state owns every cancellation.
+        let orders: Vec<_> = state.reservations.orders().cloned().collect();
+        for order in orders {
+            state.reservations.cancel(&order.id, at)?;
+            self.observe(state, &order, at, Transition::Canceled)?;
+        }
+        let mut positions: Vec<_> = state.projection.positions()
+            .filter(|(_, position)| !position.quantity().is_zero())
+            .map(|(id, _)| id.to_owned()).collect();
+        positions.sort_unstable();
+        let mut slices = 0_usize;
+        for id in positions {
+            loop {
+                let before = state.reservations.collateral(&state.projection, &self.book, at)?;
+                if !breached(before) { return Ok(true); }
+                let position = state.projection.position(&id).context("missing liquidation position")?;
+                if position.quantity().is_zero() { break; }
+                ensure!(position.instrument() == config.instrument, "foreign liquidation position");
+                let PositionTreatment::Futures(formula) = position.treatment()
+                    else { anyhow::bail!("non-futures liquidation position"); };
+                let depth = state.depth.as_mut().context("missing liquidation depth")?;
+                let Some(preview) = preview_futures_liquidation(depth.book(), &state.projection,
+                    &self.book, &id, at, config.max_age_ns)? else { break; };
+                let Some(evidence) = policy.execution(&id, &preview, at)? else { break; };
+                ensure!(slices < 4096 && state.liquidations.len() < 100_000,
+                    "futures liquidation slice or history budget exceeded");
+                slices += 1;
+                ensure!(!evidence.available_at.is_zero() && evidence.available_at <= at
+                    && !evidence.trade_id.is_empty() && evidence.trade_id.len() <= 480,
+                    "invalid or future liquidation evidence");
+                let terms = self.book.resolve(config.instrument, at, at)?;
+                let quantity = preview.quantity.as_decimal();
+                let sequence = state.projection.last_sequence().unwrap_or(0).checked_add(1)
+                    .context("liquidation sequence overflow")?;
+                let event = FinancialEvent {
+                    scope: state.projection.scope().clone(), event_id: format!("futures-liquidation:{}", evidence.trade_id),
+                    source_sha256: evidence.source_sha256, effective_at: at, available_at: at,
+                    sequence, expected_revision: state.projection.revision(),
+                    action: FinancialAction::Fill {
+                        position_id: id.clone(), instrument: config.instrument,
+                        terms_id: terms.id.clone(), treatment: PositionTreatment::Futures(formula),
+                        trade_id: evidence.trade_id.clone(), delta: if preview.side == nautilus_model::enums::OrderSide::Buy {
+                            quantity
+                        } else { -quantity },
+                        price: preview.price.as_decimal(), accrued_per_bond: None, commission: evidence.commission,
+                    },
+                };
+                ensure!(depth.liquidate_futures(&mut state.reservations, &mut state.projection,
+                    &self.book, event, at, config.max_age_ns)?.is_some(), "liquidation depth changed");
+                let after = state.reservations.collateral(&state.projection, &self.book, at)?;
+                state.liquidations.push(FuturesLiquidationRecord {
+                    at, financial_revision: state.projection.revision(), position_id: id.clone(),
+                    trade_id: evidence.trade_id, preview, commission: evidence.commission, before, after,
+                });
+            }
+        }
+        Ok(true)
     }
 
     /// Committed clearing margin calls; reset clears the history.
