@@ -938,7 +938,7 @@ impl SimulatedExchange {
     // This path is intentionally not a generic margin calculation. MOEX
     // initial and maintenance requirements are alternatives for the same
     // position inventory; lock their maximum, not their sum.
-    fn apply_isolated_futures_wallet(&self, update: &IsolatedFuturesWalletUpdate)
+    pub(crate) fn apply_isolated_futures_wallet(&self, update: &IsolatedFuturesWalletUpdate)
         -> anyhow::Result<()> {
         anyhow::ensure!(!self.frozen_account && self.modules.len() == 1
             && self.instruments.is_empty() && self.matching_engines.is_empty(),
