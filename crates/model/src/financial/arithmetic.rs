@@ -1,0 +1,132 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+use anyhow::{Context, ensure};
+use rust_decimal::Decimal;
+
+fn gcd(mut left: u128, mut right: u128) -> u128 {
+    while right != 0 {
+        (left, right) = (right, left % right);
+    }
+    left
+}
+
+fn power(scale: u32) -> anyhow::Result<u128> {
+    10_u128.checked_pow(scale).context("decimal scale overflow")
+}
+
+fn signed(value: u128, negative: bool) -> anyhow::Result<i128> {
+    if negative && value == (1_u128 << 127) {
+        return Ok(i128::MIN);
+    }
+    let value = i128::try_from(value)?;
+    Ok(if negative { -value } else { value })
+}
+
+// Cancel before multiplying; Decimal multiplication/division can round silently.
+// Bounded u128 overflow is an explicit refusal, never an approximation.
+fn reduce(top: &mut [u128], bottom: &mut [u128]) {
+    for n in top {
+        for d in &mut *bottom {
+            let factor = gcd(*n, *d);
+            *n /= factor;
+            *d /= factor;
+        }
+    }
+}
+
+fn multiply(values: &[u128]) -> anyhow::Result<u128> {
+    values.iter().try_fold(1_u128, |acc, value| {
+        acc.checked_mul(*value).context("exact arithmetic overflow")
+    })
+}
+
+pub(super) fn scaled(
+    numerator: &[Decimal],
+    denominator: &[Decimal],
+    scale: u32,
+) -> anyhow::Result<i128> {
+    ensure!(denominator.iter().all(|d| !d.is_zero()), "zero denominator");
+    if numerator.iter().any(Decimal::is_zero) {
+        return Ok(0);
+    }
+
+    let mut negative = false;
+    let mut top = vec![power(scale)?];
+    let mut bottom = Vec::new();
+    for n in numerator {
+        negative ^= n.is_sign_negative();
+        top.push(n.mantissa().unsigned_abs());
+        bottom.push(power(n.scale())?);
+    }
+    for d in denominator {
+        negative ^= d.is_sign_negative();
+        top.push(power(d.scale())?);
+        bottom.push(d.mantissa().unsigned_abs());
+    }
+    reduce(&mut top, &mut bottom);
+    ensure!(bottom.iter().all(|d| *d == 1), "result requires explicit rounding");
+    signed(multiply(&top)?, negative)
+}
+
+// Allocate an existing integer basis by a fraction with ties-to-even. The
+// caller subtracts the returned allocation and the final close consumes the
+// remaining basis. No Decimal context or floating-point operations are used.
+pub(super) fn allocate(nanos: i128, part: Decimal, whole: Decimal) -> anyhow::Result<i128> {
+    ensure!(whole > Decimal::ZERO && part >= Decimal::ZERO && part <= whole,
+        "invalid basis allocation fraction");
+    if part == whole {
+        return Ok(nanos);
+    }
+    if part.is_zero() || nanos == 0 {
+        return Ok(0);
+    }
+
+    let mut top = [nanos.unsigned_abs(), part.mantissa().unsigned_abs(), power(whole.scale())?];
+    let mut bottom = [whole.mantissa().unsigned_abs(), power(part.scale())?];
+    reduce(&mut top, &mut bottom);
+    let n = multiply(&top)?;
+    let d = multiply(&bottom)?;
+    let quotient = n / d;
+    let remainder = n % d;
+    // Compare without doubling remainder, which could overflow.
+    let round_up = remainder > d - remainder ||
+        (remainder == d - remainder && quotient % 2 == 1);
+    let result = quotient.checked_add(u128::from(round_up)).context("basis overflow")?;
+    signed(result, nanos < 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_money_rejects_subnano_and_nonterminating_values() {
+        assert_eq!(scaled(&[Decimal::new(156552, 4)], &[], 9).unwrap(), 15_655_200_000);
+        assert!(scaled(&[Decimal::ONE], &[Decimal::from(3)], 9).is_err());
+        assert!(scaled(&[Decimal::new(1, 10)], &[], 9).is_err());
+        assert_eq!(scaled(&[Decimal::from(3)], &[Decimal::from(3)], 9).unwrap(), 1_000_000_000);
+    }
+
+    #[test]
+    fn allocation_is_signed_ties_to_even_and_consumes_residual() {
+        let two = Decimal::from(2);
+        assert_eq!(allocate(1, Decimal::ONE, two).unwrap(), 0);
+        assert_eq!(allocate(3, Decimal::ONE, two).unwrap(), 2);
+        assert_eq!(allocate(-3, Decimal::ONE, two).unwrap(), -2);
+        assert_eq!(allocate(i128::MIN, two, two).unwrap(), i128::MIN);
+        assert!(allocate(1, two, Decimal::ONE).is_err());
+    }
+}
