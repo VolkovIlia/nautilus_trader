@@ -577,6 +577,8 @@ impl SimulatedExchange {
 
     /// Applies replay definitions using the existing matching engine lifecycle.
     pub(crate) fn update_instrument(&mut self, instrument: &InstrumentAny) -> anyhow::Result<()> {
+        anyhow::ensure!(instrument.instrument_class() != nautilus_model::enums::InstrumentClass::Bond,
+            "bond instrument update requires dated settlement integration");
         let instrument_id = instrument.id();
         self.validate_option_variation_instrument(instrument)?;
 
