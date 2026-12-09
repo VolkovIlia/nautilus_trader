@@ -650,6 +650,57 @@ mod tests {
         assert_eq!(depth.book().best_ask_size(), Some(Quantity::from(1)));
         depth.apply_delta(&delta(BookAction::Update, 3, 3, 4), 4_u64.into()).unwrap();
         assert_eq!(depth.book().best_ask_size(), Some(Quantity::from(1)));
+
+        // Independently sourced opening fill leaves an underfunded long.
+        // Forced reductions must use bids, never consume depth on rejection,
+        // and must retain the financial cycle after a partial close.
+        let mut distressed = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![money(90)]).unwrap();
+        distressed.apply(&terms, fill(100, 5)).unwrap();
+        let mut liquidation_orders = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
+        let mut liquidation_depth = BondReplayDepth::new(instrument);
+        let bid = |action, seq: u64, px: i64, id: u64, at: UnixNanos| OrderBookDelta::new(
+            instrument, action, BookOrder::new(OrderSide::Buy,
+                Price::from(px.to_string().as_str()), Quantity::from(1), id),
+            0, seq, at, at);
+        liquidation_depth.apply_delta(&bid(BookAction::Add, 1, 99, 51, now), now).unwrap();
+        liquidation_depth.apply_delta(&bid(BookAction::Add, 2, 98, 52, now), now).unwrap();
+        let forced = |px: i64, seq: u64| {
+            let mut event = fill(px, 1);
+            event.event_id = format!("forced-{seq}");
+            event.sequence = seq;
+            event.expected_revision = seq - 1;
+            if let FinancialAction::Fill { delta, trade_id, .. } = &mut event.action {
+                *delta = -Decimal::ONE;
+                *trade_id = format!("forced-trade-{seq}");
+            }
+            event
+        };
+        let preview = preview_cash_futures_liquidation(liquidation_depth.book(),
+            &distressed, &terms, "position", now, 0).unwrap().unwrap();
+        assert_eq!(preview.price, Price::from("99"));
+        assert_eq!(preview.quantity, Quantity::from(1));
+        assert_eq!(preview.side, OrderSide::Sell);
+        assert!(liquidation_depth.execute_futures_liquidation(&mut liquidation_orders,
+            &mut distressed, &terms, forced(98, 2), now, 0).is_err());
+        assert_eq!(distressed.revision(), 1);
+        assert_eq!(liquidation_depth.book().best_bid_size(), Some(Quantity::from(1)));
+        // A funded account cannot use the forced reduction bypass.
+        assert!(liquidation_depth.execute_futures_liquidation(&mut liquidation_orders,
+            &mut projection, &terms, forced(99, 2), now, 0).is_err());
+        assert_eq!(projection.revision(), 1);
+        assert_eq!(liquidation_depth.book().best_bid_price(), Some(Price::from("99")));
+        liquidation_depth.execute_futures_liquidation(&mut liquidation_orders,
+            &mut distressed, &terms, forced(99, 2), now, 0).unwrap().unwrap();
+        assert_eq!(distressed.position("position").unwrap().quantity(), Decimal::ONE);
+        assert_eq!(liquidation_depth.book().best_bid_price(), Some(Price::from("98")));
+        liquidation_depth.execute_futures_liquidation(&mut liquidation_orders,
+            &mut distressed, &terms, forced(98, 3), now, 0).unwrap().unwrap();
+        assert_eq!(distressed.position("position").unwrap().quantity(), Decimal::ZERO);
+        assert!(liquidation_depth.book().best_bid_price().is_none());
+        let later = UnixNanos::from(4_u64);
+        liquidation_depth.apply_delta(&bid(BookAction::Update, 3, 99, 51, later), later).unwrap();
+        assert!(liquidation_depth.book().best_bid_price().is_none());
     }
 
     #[test]
