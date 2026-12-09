@@ -113,6 +113,7 @@ fn instrument_type_name(instrument: &InstrumentAny) -> &'static str {
         InstrumentAny::OptionSpread(_) => "OptionSpread",
         InstrumentAny::PerpetualContract(_) => "PerpetualContract",
         InstrumentAny::TokenizedAsset(_) => "TokenizedAsset",
+        InstrumentAny::Bond(_) => "Bond",
     }
 }
 
