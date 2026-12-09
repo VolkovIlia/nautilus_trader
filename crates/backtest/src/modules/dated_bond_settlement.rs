@@ -732,33 +732,57 @@ impl DynamicBondSettlementModule {
             b.2.cmp(&a.2).then_with(|| if a.2 { b.3.cmp(&a.3) } else { a.3.cmp(&b.3) })
                 .then_with(|| a.4.cmp(&b.4)).then_with(|| a.0.cmp(&b.0))
         });
+        let allow_partial = evidence.partial_execution_enabled();
+        // Bound per-order work at a timestamp. Every successful slice consumes
+        // a price level or completes the order. Residual orders remain open.
+        const MAX_SLICES_PER_ORDER: usize = 64;
         for (key, client_order_id, _, _, _) in candidates {
-            let Some(order) = self.state.borrow().projection.reserved_bond_order(&key).cloned()
-                else { continue; };
-            let price: Price = {
-                let slot = self.replay_depth.borrow();
-                let depth = slot.as_ref().context("missing automatic bond depth")?.book();
-                if let (Some(bid), Some(ask)) = (depth.best_bid_price(), depth.best_ask_price()) {
-                    ensure!(bid < ask, "locked or crossed automatic bond depth");
-                }
-                let side = if order.delta > Decimal::ZERO { OrderSide::Buy } else { OrderSide::Sell };
-                let best = if side == OrderSide::Buy { depth.best_ask_price() } else { depth.best_bid_price() };
-                let Some(price) = best else { continue; };
-                let limit = order.limit.clean_percent;
-                if (side == OrderSide::Buy && price.as_decimal() > limit)
-                    || (side == OrderSide::Sell && price.as_decimal() < limit) { continue; }
-                if depth.get_quantity_at_level(price, side, 0).as_decimal() < order.delta.abs() {
-                    continue;
-                }
-                price
-            };
-            let candidate = BondExecutionCandidate { instrument, client_order_id,
-                reservation: &order, clean_price: price, now };
-            let Some(execution) = evidence.execution(&candidate)? else { continue; };
-            ensure!(execution.instrument == instrument && execution.client_order_id == client_order_id
-                && execution.quote.clean_percent == price.as_decimal(),
-                "automatic bond evidence differs from candidate");
-            let _ = self.match_registered_replay(&lane, execution)?;
+            for _ in 0..MAX_SLICES_PER_ORDER {
+                let Some(order) = self.state.borrow().projection.reserved_bond_order(&key).cloned()
+                    else { break; };
+                let (price, quantity): (Price, Decimal) = {
+                    let slot = self.replay_depth.borrow();
+                    let depth = slot.as_ref().context("missing automatic bond depth")?.book();
+                    if let (Some(bid), Some(ask)) = (depth.best_bid_price(), depth.best_ask_price()) {
+                        ensure!(bid < ask, "locked or crossed automatic bond depth");
+                    }
+                    let side = if order.delta > Decimal::ZERO { OrderSide::Buy } else { OrderSide::Sell };
+                    let best = if side == OrderSide::Buy { depth.best_ask_price() } else { depth.best_bid_price() };
+                    let Some(price) = best else { break; };
+                    let limit = order.limit.clean_percent;
+                    if (side == OrderSide::Buy && price.as_decimal() > limit)
+                        || (side == OrderSide::Sell && price.as_decimal() < limit) { break; }
+                    // Sum only up to the requested amount; do not aggregate into
+                    // a native Quantity that may overflow on deep books.
+                    let remaining = order.delta.abs();
+                    let mut available = Decimal::ZERO;
+                    for resting in depth.get_orders_at_level(price, side) {
+                        ensure!(resting.size.is_positive() && resting.size.as_decimal().fract().is_zero(),
+                            "invalid automatic bond depth size");
+                        available = available.checked_add(resting.size.as_decimal().min(remaining - available))
+                            .context("automatic bond depth overflow")?;
+                        if available == remaining { break; }
+                    }
+                    if !allow_partial && available < remaining { break; }
+                    let lot = order.bond.lot_size();
+                    let quantity = available - available.checked_rem(lot).context("invalid bond lot")?;
+                    if quantity.is_zero() { break; }
+                    (price, quantity)
+                };
+                let candidate = BondExecutionCandidate { instrument, client_order_id,
+                    reservation: &order, clean_price: price, quantity, now };
+                let Some(execution) = evidence.execution(&candidate)? else { break; };
+                ensure!(execution.instrument == instrument && execution.client_order_id == client_order_id
+                    && execution.quote.clean_percent == price.as_decimal(),
+                    "automatic bond evidence differs from candidate");
+                let partial = quantity < order.delta.abs();
+                let result = if partial {
+                    self.match_registered_partial(&lane, execution, quantity)?
+                } else {
+                    self.match_registered_replay(&lane, execution)?
+                };
+                if result.is_none() || !partial { break; }
+            }
         }
         Ok(())
     }
