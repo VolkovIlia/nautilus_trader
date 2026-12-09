@@ -1947,6 +1947,23 @@ impl BacktestEngine {
         }
     }
 
+    /// Exact dated futures reports for every simulation module, including
+    /// historical fill-only modules and terminal unacknowledged defaults.
+    /// Unlike generic native results, these retain residual exposure and debt.
+    ///
+    /// # Errors
+    /// Rejects uninitialized run clocks or inconsistent financial report state.
+    pub fn futures_run_reports(&self)
+        -> anyhow::Result<Vec<crate::modules::dated_futures_clearing::FuturesRunReport>> {
+        let at = self.kernel.clock.borrow().timestamp_ns();
+        let mut reports = Vec::new();
+        for exchange in self.venues.values() {
+            reports.extend(exchange.borrow().futures_run_reports(at)?);
+        }
+        reports.sort_by_key(|report| report.account.to_string());
+        Ok(reports)
+    }
+
     /// Return the backtest result from the last run.
     ///
     /// Logs and omits portfolio analysis inputs with unrepresentable balance totals or
