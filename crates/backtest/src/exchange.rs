@@ -952,9 +952,13 @@ impl SimulatedExchange {
             "invalid isolated futures wallet values");
         let verify = |total: Money, expected: Option<(Money, Money)>| -> anyhow::Result<()> {
             let cache = self.cache.borrow();
-            anyhow::ensure!(cache.orders(None, None, None, Some(&update.account), None).is_empty()
-                && cache.positions(None, None, None, Some(&update.account), None).is_empty(),
-                "generic execution on isolated futures wallet");
+            let isolated = if let Some((instrument, _)) = &self.futures_replay {
+                cache.is_isolated_futures_account(&update.account, *instrument)
+            } else {
+                cache.orders(None, None, None, Some(&update.account), None).is_empty()
+                    && cache.positions(None, None, None, Some(&update.account), None).is_empty()
+            };
+            anyhow::ensure!(isolated, "generic execution on isolated futures wallet");
             let account = cache.account_for_venue(&self.id)
                 .ok_or_else(|| anyhow::anyhow!("missing futures wallet account"))?;
             let AccountAny::Margin(margin) = &*account else { anyhow::bail!("expected margin account"); };
