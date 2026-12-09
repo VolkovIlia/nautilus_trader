@@ -25,8 +25,8 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 
 use crate::{
-    enums::InstrumentClass,
-    financial::{BondConsideration, PublishedBondQuote, QuantityUnit, QuoteConvention, TermsBook},
+    enums::{InstrumentClass, OrderSide},
+    financial::{BondConsideration, ExactMoney, PublishedBondQuote, QuantityUnit, QuoteConvention, TermsBook},
     identifiers::{InstrumentId, Symbol},
     types::{Currency, Price},
 };
@@ -44,6 +44,32 @@ pub struct Bond {
     maturity_at: UnixNanos,
     effective_at: UnixNanos,
     available_at: UnixNanos,
+}
+
+/// Pre-trade valuation in settlement money, never the raw clean-percent quote.
+/// Cash and title reservations are requirements, not mutations or authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BondOrderEconomics {
+    pub consideration: BondConsideration,
+    pub cash_required: ExactMoney,
+    pub title_required: Decimal,
+}
+
+impl BondOrderEconomics {
+    /// Checks an explicit snapshot of unreserved funds and settled title.
+    /// Sale proceeds and commission rebates do not fund another order.
+    ///
+    /// # Errors
+    /// Rejects insufficient funds/title or inconsistent currency.
+    pub fn check_available(
+        &self, free_cash: ExactMoney, free_title: Decimal,
+    ) -> anyhow::Result<()> {
+        ensure!(free_cash.currency == self.cash_required.currency
+            && free_cash.amount_nanos >= self.cash_required.amount_nanos
+            && free_title >= self.title_required,
+            "insufficient available bond cash or settled title");
+        Ok(())
+    }
 }
 
 impl Bond {
@@ -141,6 +167,36 @@ impl Bond {
             );
         }
         quote.consideration(book, quantity, unit)
+    }
+
+    /// Derives pre-trade requirements for a candidate execution at a supplied
+    /// clean price, settlement timestamp and explicitly bounded commission.
+    /// A caller must reserve the resulting amounts atomically before admission;
+    /// this calculation does not approve or match orders.
+    ///
+    /// # Errors
+    /// Rejects unavailable quotation economics, off-grid quantity, non-integral
+    /// board lots, negative fee bounds, or unsupported currency.
+    pub fn order_economics(
+        &self,
+        book: &TermsBook,
+        quote: &PublishedBondQuote,
+        side: OrderSide,
+        quantity: Decimal,
+        fee_bound: ExactMoney,
+    ) -> anyhow::Result<BondOrderEconomics> {
+        ensure!(fee_bound.currency == self.currency && fee_bound.amount_nanos >= 0,
+            "explicit nonnegative bond fee bound required");
+        ensure!(quantity > Decimal::ZERO
+            && quantity.checked_rem(self.lot_size).is_some_and(|r| r.is_zero()),
+            "bond order must contain whole board lots");
+        let consideration = self.consideration(book, quote, quantity, QuantityUnit::Native)?;
+        let (cash_required, title_required) = match side {
+            OrderSide::Buy => (consideration.dirty()?.checked_add(fee_bound)?, Decimal::ZERO),
+            OrderSide::Sell => (fee_bound, quantity),
+            _ => anyhow::bail!("invalid bond order side"),
+        };
+        Ok(BondOrderEconomics { consideration, cash_required, title_required })
     }
 
     /// Prepares a settlement event payload from a checked bond and signed
@@ -264,6 +320,18 @@ mod tests {
         };
         let value = bond.consideration(&book, &quote, Decimal::ONE, QuantityUnit::Lots).unwrap();
         assert_eq!(value.dirty().unwrap().amount_nanos, 8_043_400_000_000);
+        let fee_bound = ExactMoney { currency: bond.currency(), amount_nanos: 1_000_000_000 };
+        let buy = bond.order_economics(&book, &quote, OrderSide::Buy, d("10"), fee_bound).unwrap();
+        assert_eq!(buy.cash_required.amount_nanos, 8_044_400_000_000);
+        assert!(buy.check_available(ExactMoney {
+            currency: bond.currency(), amount_nanos: 8_044_399_999_999,
+        }, Decimal::ZERO).is_err());
+        buy.check_available(buy.cash_required, Decimal::ZERO).unwrap();
+        let sell = bond.order_economics(&book, &quote, OrderSide::Sell, d("10"), fee_bound).unwrap();
+        assert_eq!(sell.cash_required, fee_bound);
+        assert_eq!(sell.title_required, d("10"));
+        assert!(sell.check_available(fee_bound, d("9")).is_err());
+        assert!(bond.order_economics(&book, &quote, OrderSide::Buy, d("9"), fee_bound).is_err());
         let fee = crate::financial::ExactMoney { currency: bond.currency(), amount_nanos: 0 };
         let action = bond.settled_fill_action(&book, quote.clone(), "p".into(), "trade".into(),
             Decimal::ONE, fee).unwrap();
