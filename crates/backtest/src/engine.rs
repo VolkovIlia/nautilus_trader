@@ -628,6 +628,60 @@ impl BacktestEngine {
         Ok(())
     }
 
+    /// Configure an isolated native strategy lane using an explicit fee
+    /// policy and L3 market data. The ordinary Strategy submit/cancel routes
+    /// remain subject to the dated financial risk and order cache owners.
+    ///
+    /// # Errors
+    /// Rejects invalid configuration, cache/route ownership or venue conflicts.
+    pub fn add_futures_strategy_replay(
+        &mut self,
+        config: crate::modules::dated_futures_clearing::FuturesStrategyReplayConfig,
+        contract: nautilus_model::instruments::FuturesContract,
+    ) -> anyhow::Result<()> {
+        use nautilus_common::messages::execution::futures::FuturesCommandLane;
+        use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+        use crate::modules::SimulationModuleHandle;
+        let instrument = contract.id;
+        let venue = instrument.venue;
+        anyhow::ensure!(self.run_id.is_none() && !self.venues.contains_key(&venue)
+            && !self.kernel.risk_engine.borrow().has_futures_submit_route(instrument)
+            && !self.kernel.exec_engine.borrow().has_futures_cancel_route(instrument),
+            "configure a new isolated futures strategy venue before running");
+        let account = AccountId::from(format!("{venue}-001").as_str());
+        {
+            let cache = self.kernel.cache.borrow();
+            anyhow::ensure!(cache.is_isolated_futures_account(&account, instrument)
+                && cache.instrument(&instrument).is_none(),
+                "futures strategy replay requires a fresh isolated in-memory cache");
+        }
+        let lane = FuturesCommandLane { trader_id: self.config.trader_id(),
+            strategy_id: config.strategy_id, client_id: config.client_id };
+        let (module, balance, policy) = config.build(&contract)?;
+        let module = Rc::new(module);
+        let venue_config = SimulatedVenueConfig::builder().venue(venue)
+            .oms_type(nautilus_model::enums::OmsType::Netting)
+            .account_type(nautilus_model::enums::AccountType::Margin)
+            .book_type(BookType::L3_MBO)
+            .starting_balances(vec![balance])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build()?;
+        self.add_venue(venue_config)?;
+        self.register_futures_strategy_route(module, contract, lane,
+            Rc::new(move |command, at| policy.submission(command, at)))
+    }
+
+    /// Parse the versioned strategy replay configuration.
+    ///
+    /// # Errors
+    /// Rejects oversized/invalid JSON and incompatible native contracts.
+    pub fn add_futures_strategy_replay_json(&mut self, config_json: &str,
+        contract: nautilus_model::instruments::FuturesContract) -> anyhow::Result<()> {
+        anyhow::ensure!(config_json.len() <= 128 * 1024 * 1024,
+            "futures strategy configuration size limit exceeded");
+        self.add_futures_strategy_replay(serde_json::from_str(config_json)?, contract)
+    }
+
     /// Changes the fill model for the specified venue.
     pub fn change_fill_model(&mut self, venue: Venue, fill_model: FillModelHandle) {
         if let Some(exchange) = self.venues.get_mut(&venue) {
