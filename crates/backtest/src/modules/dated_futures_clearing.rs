@@ -1067,6 +1067,7 @@ impl DatedFuturesClearingModule {
                 next.reservations.execute(&mut next.projection, &self.book, order_id, event, at)?;
             }
             next.next_fill += 1;
+            self.assess_default(&mut next, at)?;
         }
         if next.clearing.next_deadline() == Some(at) {
             next.last_clearing = Some(next.clearing.advance(&mut next.projection, &self.book, at)?);
