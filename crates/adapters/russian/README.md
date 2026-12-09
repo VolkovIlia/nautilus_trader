@@ -52,3 +52,5 @@ The T-Bank factory now admits native SubscribeQuotes and SubscribeBookDepth (L2_
 ## Exchange candle and trade streams
 
 Native fixed gRPC streams require exchange-only source and matching ACK. Closed candle timestamps represent the interval end. Anonymous trades preserve multiplicity without fabricating stable venue IDs. Failure invalidates the session; reconnection cannot prove continuity. Standalone streams are not yet DataClient subscriptions or verified against an authenticated endpoint.
+
+Closed-candle SubscribeBars/UnsubscribeBars are now routed through the native DataClient and share the bounded stream budget. On a stream failure the bar consumer stops and requires explicit history repair plus unsubscribe/resubscribe. No automatic historical gap repair, no live anonymous TradeTick conversion, and no live endpoint verification are claimed.

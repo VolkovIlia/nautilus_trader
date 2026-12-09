@@ -10,10 +10,10 @@ use anyhow::{Context, ensure};
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
 use nautilus_core::UnixNanos;
 use nautilus_live::task::{TaskGroup, TaskRef};
-use nautilus_model::{data::Data, identifiers::InstrumentId};
+use nautilus_model::{data::{BarType, Data}, identifiers::InstrumentId};
 use tokio_util::sync::CancellationToken;
 
-use crate::{market::{MarketMapping, MarketSnapshot}, tbank::TBankClient};
+use crate::{BarMapping, market::{MarketMapping, MarketSnapshot}, market_stream::{MarketObservation, interval}, tbank::TBankClient};
 
 const MAX_STREAMS: usize = 16;
 const MAX_RECONNECTS: u32 = 3;
@@ -82,6 +82,7 @@ impl OwnedStream {
 pub(crate) struct Subscriptions {
     tasks: TaskGroup,
     streams: HashMap<(InstrumentId, Consumer), OwnedStream>,
+    candles: HashMap<BarType, OwnedStream>,
 }
 
 impl Subscriptions {
@@ -99,7 +100,7 @@ impl Subscriptions {
             prior.release();
             self.streams.remove(&key);
         }
-        ensure!(self.streams.len() < MAX_STREAMS, "stream capacity exhausted");
+        ensure!(self.streams.len() + self.candles.len() < MAX_STREAMS && self.tasks.len() < MAX_STREAMS, "stream capacity exhausted");
         let cancel = self.tasks.cancellation_token();
         let publication = Arc::new(Mutex::new(Publication::new()));
         let task = self.tasks.spawn_named("tbank-book-stream", run(client, mapping, consumer, depth,
@@ -115,11 +116,38 @@ impl Subscriptions {
         Ok(())
     }
 
+    pub(crate) fn subscribe_candles(&mut self, client: TBankClient, mapping: BarMapping,
+        uid: String, sender: EventSender<DataEvent>) -> anyhow::Result<()> {
+        crate::common::segment(&uid)?;
+        interval(mapping.minutes()?)?;
+        ensure!(mapping.volume_multiplier.fract().is_zero(), "lot size must be integral");
+        let key = mapping.bar_type;
+        if let Some(prior) = self.candles.get(&key) {
+            if prior.task.is_active() { return Ok(()); }
+            // A gap requires explicit unsubscribe/backfill/resubscribe, not a silent retry.
+            anyhow::bail!("candle session failed; repair history and release before resubscribing");
+        }
+        ensure!(self.streams.len() + self.candles.len() < MAX_STREAMS &&
+            self.tasks.len() < MAX_STREAMS, "stream capacity exhausted");
+        let cancel = self.tasks.cancellation_token();
+        let publication = Arc::new(Mutex::new(Publication::new()));
+        let task = self.tasks.spawn_named("tbank-candle-stream", run_candles(client, mapping,
+            uid, sender, cancel.clone(), Arc::clone(&publication)))?;
+        self.candles.insert(key, OwnedStream { depth: 0, cancel, publication, task });
+        Ok(())
+    }
+
+    pub(crate) fn unsubscribe_candles(&mut self, bar_type: BarType) -> anyhow::Result<()> {
+        if let Some(stream) = self.candles.remove(&bar_type) { stream.release(); }
+        Ok(())
+    }
+
     pub(crate) fn stop(&mut self) {
-        for stream in self.streams.values() {
+        for stream in self.streams.values().chain(self.candles.values()) {
             stream.release();
         }
         self.streams.clear();
+        self.candles.clear();
         self.tasks.abort();
     }
 
@@ -132,10 +160,11 @@ impl Subscriptions {
     }
 
     pub(crate) async fn disconnect(&mut self) -> anyhow::Result<()> {
-        for stream in self.streams.values() {
+        for stream in self.streams.values().chain(self.candles.values()) {
             stream.release();
         }
         self.streams.clear();
+        self.candles.clear();
         self.tasks.begin_shutdown();
         self.tasks.finish_shutdown(Duration::from_secs(1), Duration::from_secs(2)).await?;
         Ok(())
@@ -145,6 +174,41 @@ impl Subscriptions {
 impl Drop for Subscriptions {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+// A candle stream stops at the first discontinuity. Reconnecting without
+// historical coverage can silently omit a bar, so unlike book snapshots no
+// automatic recovery is allowed.
+async fn run_candles(client: TBankClient, mapping: BarMapping, uid: String,
+    sender: EventSender<DataEvent>, cancel: CancellationToken, publication: Arc<Mutex<Publication>>) {
+    let result: anyhow::Result<()> = async {
+        let mut stream = client.candle_stream(mapping, uid).await?;
+        loop {
+            let observation = stream.next_observation().await?;
+            let MarketObservation::Candle(bar) = observation else {
+                anyhow::bail!("unexpected candle stream observation");
+            };
+            let mut state = publication.lock().map_err(|_| anyhow::anyhow!("publication lock poisoned"))?;
+            if cancel.is_cancelled() || state.state == Readiness::Released { return Ok(()); }
+            ensure!(state.last_event.is_none_or(|last| bar.ts_event > last), "duplicate candle");
+            state.last_event = Some(bar.ts_event);
+            state.state = Readiness::Ready;
+            sender.send(DataEvent::Data(Data::Bar(bar)))
+                .map_err(|_| anyhow::anyhow!("market data receiver closed"))?;
+        }
+    };
+    // Cancellation drops the in-flight gRPC operation; release also fences send.
+    let result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return,
+        result = result => result,
+    };
+    if let Err(error) = result {
+        if let Ok(mut state) = publication.lock() {
+            if state.state != Readiness::Released { state.state = Readiness::Failed; }
+        }
+        log::error!("T-Bank candle stream stopped; history repair required: {error:#}");
     }
 }
 

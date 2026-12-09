@@ -10,7 +10,7 @@ use anyhow::{Context, ensure};
 use async_trait::async_trait;
 use nautilus_common::{
     cache::CacheView,
-    clients::{DataClient, execute_instrument_subscriptions},
+    clients::{DataClient, execute_instrument_subscriptions, execute_bar_subscriptions},
     clock::Clock,
     factories::{ClientConfig, DataClientFactory},
     live::{runner::try_get_data_event_sender, sender::EventSender},
@@ -331,8 +331,17 @@ impl DataClient for RussianHistoryDataClient {
         anyhow::bail!("historical-only client does not support subscriptions")
     }
 
-    fn subscribe_bars(&mut self, _cmd: SubscribeBars) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
+        ensure!(self.connected && cmd.params.is_none(), "invalid candle subscription");
+        let Provider::TBank(client) = &self.provider else {
+            anyhow::bail!("MOEX ISS streaming is unsupported");
+        };
+        let client = client.clone();
+        execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            let Selection::TBank(mapping, uid) = self.selections.get(&bar_type)
+                .context("unmapped T-Bank bar type")? else { anyhow::bail!("provider mismatch"); };
+            self.streams.subscribe_candles(client.clone(), *mapping, uid.clone(), self.sender.clone())
+        })
     }
 
     fn subscribe_instrument_status(&mut self, _cmd: SubscribeInstrumentStatus) -> anyhow::Result<()> {
@@ -389,8 +398,9 @@ impl DataClient for RussianHistoryDataClient {
         anyhow::bail!("historical-only client does not support subscriptions")
     }
 
-    fn unsubscribe_bars(&mut self, _cmd: &UnsubscribeBars) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
+        ensure!(cmd.params.is_none(), "provider-specific unsubscribe params are unsupported");
+        execute_bar_subscriptions(&cmd.bar_types, |bar_type| self.streams.unsubscribe_candles(bar_type))
     }
 
     fn unsubscribe_instrument_status(&mut self, _cmd: &UnsubscribeInstrumentStatus) -> anyhow::Result<()> {
