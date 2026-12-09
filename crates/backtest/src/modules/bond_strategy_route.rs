@@ -52,6 +52,10 @@ pub trait BondStrategyEvidence {
     /// Returns an error when the evidence is absent or not applicable.
     fn submission(&self, command: &SubmitOrder, now: UnixNanos) -> anyhow::Result<BondSubmissionEvidence>;
 
+    /// Explicit opt-in; existing manual providers are not inspected by the
+    /// automatic scheduler, even when registered on an L3 venue.
+    fn automatic_execution_enabled(&self) -> bool { false }
+
     /// Opt in to automatic execution using independently sourced settlement
     /// quote, fees and stable execution identities. None leaves the order open.
     /// The default preserves explicit/manual execution for existing providers.
