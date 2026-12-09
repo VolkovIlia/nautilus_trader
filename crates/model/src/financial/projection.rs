@@ -427,6 +427,17 @@ impl FinancialProjection {
         self.pending_bonds.values()
     }
 
+    /// Isolated single-currency futures book, without other outstanding claims
+    /// or collateral. Used by explicit futures clearing schedules.
+    #[must_use]
+    pub fn is_isolated_futures_book(&self, currency: Currency) -> bool {
+        self.balances.len() == 1 && self.balances.contains_key(&currency)
+            && self.premiums.is_empty() && self.claims.is_empty()
+            && self.pending_bonds.is_empty() && self.bond_orders.is_empty()
+            && self.positions.values().all(|p| p.state.currency() == currency
+                && matches!(p.state.treatment(), PositionTreatment::Futures(_)))
+    }
+
     /// Refuses mixed financial books: bond snapshots cannot silently omit
     /// another currency, derivative premium or non-bond position.
     #[must_use]
