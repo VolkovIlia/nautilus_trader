@@ -234,13 +234,20 @@ mod tests {
         assert!(preview_limit_execution(&depth, order, &terms, &quote, fee, now, 0).unwrap().is_none());
         depth.add(BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(3), 4),
             0, 4, now);
+        // In L3, best_ask_size is the first resting order, not the level total.
+        let level = Price::from("98.00");
+        let before = depth.get_orders_at_level(level, OrderSide::Buy);
+        assert_eq!(before.iter().map(|o| (o.order_id, o.size)).collect::<Vec<_>>(),
+            vec![(2, Quantity::from(1)), (4, Quantity::from(3))]);
         let preview = preview_limit_execution(&depth, order, &terms, &quote, fee, now, 0)
             .unwrap().unwrap();
         assert_eq!(preview.clean_price, Price::from("98.00"));
         assert_eq!(preview.quantity, Quantity::from(2));
         assert_eq!(preview.dirty_consideration.amount_nanos, 1_592_680_000_000);
         assert_eq!(preview.book_sequence, 4);
-        assert_eq!(depth.best_ask_size(), Some(Quantity::from(4)));
+        assert_eq!(depth.best_ask_size(), Some(Quantity::from(1)));
+        assert_eq!(depth.get_quantity_at_level(level, OrderSide::Buy, 0), Quantity::from(4));
+        assert_eq!(depth.get_orders_at_level(level, OrderSide::Buy), before);
         assert_eq!(projection.revision(), 1);
         assert_eq!(projection.reserved_bond_order_cash(currency).unwrap(), 1_609_680_000_000);
         let incorrect = PublishedBondQuote { clean_percent: Decimal::from(99), ..quote.clone() };
@@ -261,7 +268,9 @@ mod tests {
         let stale = FinancialEvent { expected_revision: 0, ..execution.clone() };
         assert!(execute_reserved_limit(&mut depth, &mut projection, &terms, stale, now, 0).is_err());
         assert_eq!(projection.revision(), 1);
-        assert_eq!(depth.best_ask_size(), Some(Quantity::from(4)));
+        assert_eq!(depth.best_ask_size(), Some(Quantity::from(1)));
+        assert_eq!(depth.get_quantity_at_level(level, OrderSide::Buy, 0), Quantity::from(4));
+        assert_eq!(depth.get_orders_at_level(level, OrderSide::Buy), before);
         assert_eq!(depth.update_count, 4);
         let (_, receipt) = execute_reserved_limit(&mut depth, &mut projection, &terms,
             execution.clone(), now, 0).unwrap().unwrap();
@@ -270,6 +279,8 @@ mod tests {
         assert_eq!(projection.reserved_bond_cash(currency).unwrap(), 1_593_680_000_000);
         assert_eq!(projection.balance(currency), Some(2_000_000_000_000));
         assert_eq!(depth.best_ask_size(), Some(Quantity::from(2)));
+        assert_eq!(depth.get_quantity_at_level(level, OrderSide::Buy, 0), Quantity::from(2));
+        assert_eq!(depth.get_quantity_at_level(Price::from("99.00"), OrderSide::Buy, 0), Quantity::from(1));
         let rest = depth.get_orders_at_level(Price::from("98.00"), OrderSide::Buy);
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].order_id, 4);
@@ -279,6 +290,8 @@ mod tests {
         assert!(execute_reserved_limit(&mut depth, &mut projection, &terms,
             execution, now, 0).is_err());
         assert_eq!(depth.best_ask_size(), Some(Quantity::from(2)));
+        assert_eq!(depth.get_quantity_at_level(level, OrderSide::Buy, 0), Quantity::from(2));
+        assert_eq!(depth.get_quantity_at_level(Price::from("99.00"), OrderSide::Buy, 0), Quantity::from(1));
         projection.advance_bond_deadline(&terms, 6_u64.into()).unwrap();
         assert_eq!(projection.balance(currency), Some(406_320_000_000));
         assert_eq!(projection.position("p").unwrap().quantity(), Decimal::from(2));
