@@ -84,6 +84,7 @@ pub enum FinancialAction {
     },
     DetachRight(Entitlement),
     PayRight(ClaimPayment),
+    CorrectFee(FeeCorrection),
     /// A sourced external cash transfer or tax debit; not a trade or coupon event.
     ExternalCash {
         money: ExactMoney,
@@ -93,6 +94,37 @@ pub enum FinancialAction {
     ReportedBalance {
         money: ExactMoney,
     },
+}
+
+/// A correction of retained actual trade cost, not a new order or fill.
+/// The caller must authenticate the broker observation and its account ownership.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeeCorrection {
+    pub instrument: InstrumentId,
+    pub trade_id: String,
+    pub supersedes: String,
+    pub previous: ExactMoney,
+    pub corrected: ExactMoney,
+}
+
+#[derive(Clone, Debug)]
+struct TradeFee {
+    latest_event: String,
+    total: ExactMoney,
+    closing: Option<(String, Decimal)>,
+    remaining: String,
+    whole: Decimal,
+}
+
+impl TradeFee {
+    fn allocations(&self, cost: ExactMoney) -> anyhow::Result<Vec<(String, ExactMoney)>> {
+        if let Some((id, quantity)) = &self.closing {
+            let close = cost.allocate(*quantity, self.whole)?;
+            Ok(vec![(id.clone(), close), (self.remaining.clone(), cost.checked_sub(close)?)])
+        } else {
+            Ok(vec![(self.remaining.clone(), cost)])
+        }
+    }
 }
 
 /// Only explicitly supported non-trade cash movements.
@@ -141,7 +173,7 @@ pub struct FinancialProjection {
     last_effective: Option<UnixNanos>,
     balances: HashMap<Currency, i128>,
     positions: HashMap<String, PositionRecord>,
-    trades: HashMap<(InstrumentId, String), String>,
+    trades: HashMap<(InstrumentId, String), TradeFee>,
     claims: HashMap<String, FinancialClaim>,
     rights: HashSet<(InstrumentId, RightKind, UnixNanos, UnixNanos)>,
     receipts: HashMap<String, (FinancialEvent, FinancialReceipt)>,
@@ -252,7 +284,8 @@ impl FinancialProjection {
                 let (state, effect) = prior.prepare_fill(terms.money, trade_id, event.effective_at,
                     *delta, *price, *accrued_per_bond, *commission)?;
                 replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
-                trade = Some(key);
+                trade = Some((key, TradeFee { latest_event: event.event_id.clone(), total: *commission,
+                    closing: None, remaining: position_id.clone(), whole: delta.abs() }));
                 effects(effect)
             }
             FinancialAction::FlipFill { closing_position_id, opening_position_id, instrument,
@@ -286,7 +319,9 @@ impl FinancialProjection {
                     .checked_add(open_effect.commission.context("missing open fee")?)?;
                 replacements.push((closing_position_id.clone(), PositionRecord { state: closed, terms_id: terms_id.clone() }));
                 replacements.push((opening_position_id.clone(), PositionRecord { state: opened, terms_id: terms_id.clone() }));
-                trade = Some(key);
+                trade = Some((key, TradeFee { latest_event: event.event_id.clone(), total: *commission,
+                    closing: Some((closing_position_id.clone(), close_delta.abs())),
+                    remaining: opening_position_id.clone(), whole: delta.abs() }));
                 vec![cash, fee]
             }
             FinancialAction::Clearing { position_id, instrument, terms_id, price } => {
@@ -366,6 +401,29 @@ impl FinancialProjection {
                 claim = Some((p.claim_id.clone(), next));
                 vec![money]
             }
+            FinancialAction::CorrectFee(correction) => {
+                let key = (correction.instrument, correction.trade_id.clone());
+                let prior = self.trades.get(&key).context("unknown fee trade")?;
+                ensure!(prior.latest_event == correction.supersedes && prior.total == correction.previous,
+                    "fee correction predecessor or cost mismatch");
+                ensure!(correction.corrected.currency == prior.total.currency &&
+                    correction.corrected != prior.total, "fee currency changed or no correction");
+                let old = prior.allocations(prior.total)?;
+                let new = prior.allocations(correction.corrected)?;
+                for ((id, previous), (_, corrected)) in old.into_iter().zip(new) {
+                    let pos = self.positions.get(&id).context("missing retained fee position")?;
+                    ensure!(pos.state.instrument() == correction.instrument, "fee position instrument mismatch");
+                    let delta = corrected.checked_sub(previous)?;
+                    let state = pos.state.correct_fee(delta, event.effective_at)?;
+                    replacements.push((id, PositionRecord { state, terms_id: pos.terms_id.clone() }));
+                }
+                let cash = correction.previous.checked_sub(correction.corrected)?;
+                let mut next = prior.clone();
+                next.latest_event = event.event_id.clone();
+                next.total = correction.corrected;
+                trade = Some((key, next));
+                vec![cash]
+            }
             FinancialAction::ExternalCash { money, reason } => {
                 ensure!(*reason != CashReason::Tax || money.amount_nanos <= 0, "tax debit must not be positive");
                 vec![*money]
@@ -388,8 +446,8 @@ impl FinancialProjection {
         for (id, state) in replacements {
             self.positions.insert(id, state);
         }
-        if let Some(key) = trade {
-            self.trades.insert(key, event.event_id.clone());
+        if let Some((key, record)) = trade {
+            self.trades.insert(key, record);
         }
         if let Some((id, state)) = claim {
             self.claims.insert(id, state);
@@ -490,6 +548,39 @@ mod tests {
         assert_eq!(p.balance(rub()), Some(1_229_999_999_988));
         assert_eq!(p.apply(&book, flip).unwrap(), receipt);
         assert_eq!(p.revision(), 2);
+    }
+
+    #[test]
+    fn fee_correction_reallocates_total_over_original_flip_targets() {
+        let book = book();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 1_000_000_000_000)]).unwrap();
+        let e = event(rub());
+        p.apply(&book, e.clone()).unwrap();
+        let flip = FinancialEvent { event_id: "flip".into(), sequence: 2, expected_revision: 1,
+            action: FinancialAction::FlipFill {
+                closing_position_id: "p1".into(), opening_position_id: "p2".into(),
+                instrument: id(), terms_id: "t".into(), trade_id: "flip-trade".into(),
+                delta: Decimal::from(-3), price: Decimal::from(110),
+                accrued_per_bond: None, commission: money(rub(), 5),
+            }, ..e };
+        p.apply(&book, flip.clone()).unwrap();
+        let correction = FinancialEvent { event_id: "correction".into(), sequence: 3, expected_revision: 2,
+            action: FinancialAction::CorrectFee(FeeCorrection {
+                instrument: id(), trade_id: "flip-trade".into(), supersedes: "flip".into(),
+                previous: money(rub(), 5), corrected: money(rub(), 8),
+            }), ..flip };
+        let receipt = p.apply(&book, correction.clone()).unwrap();
+        assert_eq!(receipt.calculated_effects, vec![money(rub(), -3)]);
+        // Original 5 splits 2/3; corrected total 8 splits 3/5.
+        assert_eq!(p.position("p1").unwrap().realized(rub()), 10_000_000_000 - 7 - 3);
+        assert_eq!(p.position("p2").unwrap().realized(rub()), -5);
+        assert_eq!(p.balance(rub()), Some(1_229_999_999_985));
+        assert_eq!(p.apply(&book, correction.clone()).unwrap(), receipt);
+        let invalid = FinancialEvent { event_id: "invalid".into(), sequence: 4, expected_revision: 3,
+            ..correction };
+        assert!(p.apply(&book, invalid).is_err());
+        assert_eq!(p.revision(), 3);
     }
 
     #[test]

@@ -29,7 +29,7 @@ mod wire;
 pub use accrual::DayCount;
 pub use claims::{ClaimPayment, Entitlement, FinancialClaim, RightKind, TitleMovement};
 pub use position::{FinancialPosition, PositionEffects, PositionTreatment};
-pub use projection::{CashAuthority, CashReason, FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope};
+pub use projection::{CashAuthority, CashReason, FeeCorrection, FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope};
 pub use terms::{
     BondConsideration, DatedTerms, ExactMoney, MarginKind, MarginRates, MoneyTerms, QuantityUnit,
     QuoteConvention, Side, TermsBook, VariationFormula, variation_margin,

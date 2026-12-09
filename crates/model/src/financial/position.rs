@@ -300,6 +300,16 @@ impl FinancialPosition {
         Ok((next, PositionEffects { consideration: gain, commission: None }))
     }
 
+    // Actual fees are retained by execution identity, not repriced as a fill.
+    pub(super) fn correct_fee(&self, delta: ExactMoney, at: UnixNanos) -> anyhow::Result<Self> {
+        ensure!(at >= self.last_at && !self.opening_trade.is_empty(), "invalid fee correction target");
+        let mut next = self.clone();
+        let amount_nanos = neg(delta.amount_nanos)?;
+        next.add_realized(ExactMoney { amount_nanos, ..delta })?;
+        next.last_at = at;
+        Ok(next)
+    }
+
     /// Moves historical purchased ACI into a detached claim without cash or PnL.
     pub(super) fn detach_accrual(&self, quantity: Decimal, basis: i128, at: UnixNanos)
         -> anyhow::Result<Self> {
