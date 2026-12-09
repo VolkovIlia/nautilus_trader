@@ -31,7 +31,8 @@ use super::{
 };
 
 /// Explicit full-fill limit intent in native contract units.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FuturesOrderIntent {
     pub id: String,
     pub position_id: String,
