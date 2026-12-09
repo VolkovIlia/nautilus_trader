@@ -666,6 +666,59 @@ impl RiskEngine {
         Ok(())
     }
 
+    /// Explicit admission for an isolated futures reservation owner.
+    /// No generic SubmitOrder is dispatched, and the caller must mirror
+    /// the returned collateral into its dedicated account before trading.
+    ///
+    /// # Errors
+    /// Rejects halted/reducing state, clock or wallet mismatch, stale terms,
+    /// monetary limit, insufficient collateral or exceeded submit budget.
+    pub fn admit_futures_reservation(
+        &mut self,
+        account_id: AccountId,
+        projection: &nautilus_model::financial::FinancialProjection,
+        book: &nautilus_model::financial::TermsBook,
+        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        order: nautilus_model::financial::FuturesOrderIntent,
+    ) -> anyhow::Result<nautilus_model::financial::FuturesCollateral> {
+        use nautilus_model::financial::QuantityUnit;
+        anyhow::ensure!(self.trading_state == TradingState::Active,
+            "futures reservations require active trading state");
+        let now = self.clock.borrow().timestamp_ns();
+        anyhow::ensure!(order.at == now && projection.scope().account == account_id.to_string(),
+            "futures risk account or clock mismatch");
+        let prior = reservations.collateral(projection, book, now)?;
+        let terms = book.resolve(order.instrument, now, now)?;
+        let notional = terms.money.consideration(order.limit, order.quantity, QuantityUnit::Native)?;
+        if let Some(maximum) = self.max_notional_per_order.get(&order.instrument) {
+            let magnitude = notional.amount_nanos.checked_abs()
+                .ok_or_else(|| anyhow::anyhow!("futures notional overflow"))?;
+            let value = Decimal::try_from_i128_with_scale(magnitude, 9)?;
+            anyhow::ensure!(*maximum > Decimal::ZERO && value <= *maximum,
+                "futures order exceeds maximum monetary notional");
+        }
+        {
+            let cache = self.cache.borrow();
+            let account = cache.try_account(&account_id)?;
+            anyhow::ensure!(account.is_margin_account()
+                && cache.orders(None, None, None, Some(&account_id), None).is_empty()
+                && cache.positions(None, None, None, Some(&account_id), None).is_empty(),
+                "futures risk requires dedicated margin account");
+            let native = account.balance(Some(prior.cash.currency))
+                .ok_or_else(|| anyhow::anyhow!("missing futures wallet"))?;
+            let total = Decimal::try_from_i128_with_scale(prior.cash.amount_nanos, 9)?;
+            let locked = Decimal::try_from_i128_with_scale(
+                prior.required.amount_nanos.min(prior.cash.amount_nanos).max(0), 9)?;
+            anyhow::ensure!(native.total.as_decimal() == total && native.locked.as_decimal() == locked,
+                "native futures wallet diverges from reservation owner");
+        }
+        let mut staged = reservations.clone();
+        let result = staged.reserve(projection, book, order, now)?;
+        anyhow::ensure!(self.throttler_submit.try_reserve(1), "exceeded futures submission rate");
+        *reservations = staged;
+        Ok(result)
+    }
+
     fn handle_submit_order(&mut self, command: SubmitOrder) {
         if self.is_bond_instrument(command.instrument_id) {
             if let Some(route) = self.bond_submit_routes.get(&command.instrument_id).cloned() {
