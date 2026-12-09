@@ -84,6 +84,7 @@ pub enum FinancialAction {
     },
     DetachRight(Entitlement),
     PayRight(ClaimPayment),
+    SettleDerivative(super::TerminalSettlement),
     CorrectFee(FeeCorrection),
     /// A sourced external cash transfer or tax debit; not a trade or coupon event.
     ExternalCash {
@@ -428,6 +429,44 @@ impl FinancialProjection {
                 next.total = correction.corrected;
                 trade = Some((key, next));
                 vec![cash]
+            }
+            FinancialAction::SettleDerivative(instruction) => {
+                let prior = self.positions.get(&instruction.position_id).context("missing derivative position")?;
+                let terms = book.resolve(instruction.instrument, event.effective_at, event.available_at)?;
+                ensure!(terms.id == instruction.terms_id && terms.source_sha256 == event.source_sha256,
+                    "terminal terms/source mismatch");
+                let amounts = instruction.amounts(&prior.state, terms.money, event.effective_at)?;
+                let (state, terminal_cash) = prior.state.prepare_terminal(terms.money, event.effective_at,
+                    amounts.payoff, amounts.fee)?;
+                replacements.push((instruction.position_id.clone(), PositionRecord {
+                    state, terms_id: instruction.terms_id.clone() }));
+                let mut cash = vec![terminal_cash];
+                if let Some(delivery) = &instruction.delivery {
+                    let quantity = amounts.delivery_quantity.context("missing delivery quantity")?;
+                    match &delivery.target {
+                        super::DeliveryTarget::Position { position_id, instrument, terms_id, treatment, .. } => {
+                            ensure!(valid_identity(position_id) && position_id != &instruction.position_id &&
+                                *instrument != instruction.instrument, "invalid delivered position identity");
+                            let underlying = book.resolve(*instrument, event.effective_at, event.available_at)?;
+                            ensure!(&underlying.id == terms_id && underlying.money.currency == terms.money.currency,
+                                "underlying terms/currency mismatch");
+                            super::terminal::validate_delivery(delivery, underlying.money, event.effective_at)?;
+                            let empty = FinancialPosition::empty(*instrument, *treatment, underlying.money.currency);
+                            let old = self.positions.get(position_id).map_or(&empty, |r| &r.state);
+                            ensure!(old.instrument() == *instrument && old.treatment() == *treatment,
+                                "underlying position ownership mismatch");
+                            let (state, consideration) = old.prepare_delivery(underlying.money, &event.event_id,
+                                event.effective_at, quantity, delivery.basis_price)?;
+                            replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                            cash.push(consideration);
+                        }
+                        super::DeliveryTarget::Currency { currency } => {
+                            cash.extend(super::terminal::currency_delivery(delivery, *currency,
+                                terms.money.currency, quantity)?);
+                        }
+                    }
+                }
+                cash
             }
             FinancialAction::ExternalCash { money, reason } => {
                 ensure!(*reason != CashReason::Tax || money.amount_nanos <= 0, "tax debit must not be positive");

@@ -24,6 +24,7 @@ mod claims;
 mod position;
 mod projection;
 mod terms;
+mod terminal;
 mod wire;
 
 pub use accrual::DayCount;
@@ -35,4 +36,5 @@ pub use terms::{
     QuoteConvention, Side, TermsBook, VariationFormula, variation_margin,
 };
 
+pub use terminal::{DeliveryConvention, DeliveryTarget, ExerciseAction, ExerciseStyle, OptionKind, PhysicalDelivery, TerminalContract, TerminalSettlement};
 pub use wire::calculate_published_terms;

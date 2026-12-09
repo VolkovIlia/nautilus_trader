@@ -143,6 +143,15 @@ pub(super) fn quantity_add(left: Decimal, right: Decimal) -> anyhow::Result<Deci
     Ok(result)
 }
 
+// Check decimal multiplication against its exact scaled integer representation.
+pub(super) fn quantity_mul(left: Decimal, right: Decimal) -> anyhow::Result<Decimal> {
+    let result = left.checked_mul(right).context("quantity multiplication overflow")?;
+    // Rescaling to the result's precision rejects a rounded product.
+    ensure!(scaled(&[left, right], &[], result.scale())? == result.mantissa(),
+        "inexact quantity multiplication");
+    Ok(result)
+}
+
 // Exact cumulative basis allocation for full i128 nanounit payment ratios.
 pub(super) fn allocate_ratio(nanos: i128, part: u128, whole: u128) -> anyhow::Result<i128> {
     ensure!(whole > 0 && part <= whole, "invalid payment fraction");

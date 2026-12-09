@@ -28,12 +28,14 @@ use super::{
     arithmetic::{allocate, quantity_add, rescale, scaled},
 };
 
-/// Explicit financial treatment of a position. Options are not admitted by this model.
+/// Explicit financial treatment of a position. Premium options currently settle on fill.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PositionTreatment {
     Spot,
     Bond,
     Futures(VariationFormula),
+    PremiumOption,
+    MarginedOption(VariationFormula),
 }
 
 /// Independent money effects; commissions retain their actual currency.
@@ -57,6 +59,7 @@ pub struct FinancialPosition {
     clearing_tick: Option<(Decimal, Decimal)>,
     realized: HashMap<Currency, i128>,
     opening_trade: String,
+    financial_origin: Option<String>,
     opened_at: UnixNanos,
     last_at: UnixNanos,
 }
@@ -107,7 +110,8 @@ fn validate_treatment(treatment: PositionTreatment, terms: MoneyTerms) -> anyhow
             QuoteConvention::CurrencyPerUnit | QuoteConvention::CurrencyPerQuoteNominal { .. }),
         PositionTreatment::Bond => matches!(terms.quotation,
             QuoteConvention::CleanPercent { nominal, .. } if nominal > Decimal::ZERO),
-        PositionTreatment::Futures(_) => matches!(terms.quotation, QuoteConvention::Points { .. }),
+        PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_) => matches!(terms.quotation, QuoteConvention::Points { .. }),
+        PositionTreatment::PremiumOption => matches!(terms.quotation, QuoteConvention::Points { .. } | QuoteConvention::CurrencyPerUnit),
     }, "terms/treatment mismatch");
     Ok(())
 }
@@ -119,7 +123,7 @@ impl FinancialPosition {
         Self {
             instrument, treatment, currency, quantity: Decimal::ZERO,
             original_basis: 0, clean_basis: 0, accrued_basis: 0, clearing_basis: 0,
-            clearing_tick: None, realized: HashMap::new(), opening_trade: String::new(),
+            clearing_tick: None, realized: HashMap::new(), opening_trade: String::new(), financial_origin: None,
             opened_at: UnixNanos::default(), last_at: UnixNanos::default(),
         }
     }
@@ -151,6 +155,14 @@ impl FinancialPosition {
         self.realized.get(&currency).copied().unwrap_or(0)
     }
 
+    /// Financial delivery origin, distinct from an executed trade.
+    #[must_use]
+    pub fn financial_origin(&self) -> Option<&str> { self.financial_origin.as_deref() }
+
+    fn has_origin(&self) -> bool {
+        !self.opening_trade.is_empty() || self.financial_origin.is_some()
+    }
+
     fn money(&self, amount_nanos: i128) -> ExactMoney {
         ExactMoney { currency: self.currency, amount_nanos }
     }
@@ -170,8 +182,9 @@ impl FinancialPosition {
     }
 
     fn current_clearing_basis(&self, terms: MoneyTerms) -> anyhow::Result<i128> {
-        let PositionTreatment::Futures(formula) = self.treatment else {
-            anyhow::bail!("clearing requires futures");
+        let formula = match self.treatment {
+            PositionTreatment::Futures(formula) | PositionTreatment::MarginedOption(formula) => formula,
+            _ => anyhow::bail!("clearing requires margined derivatives"),
         };
         if self.quantity.is_zero() {
             ensure!(self.clearing_basis == 0, "flat futures retain clearing basis");
@@ -201,7 +214,7 @@ impl FinancialPosition {
         commission: ExactMoney) -> anyhow::Result<(Self, PositionEffects)> {
         self.admit(terms, at)?;
         ensure!(!trade.is_empty() && !delta.is_zero(), "empty trade identity or quantity");
-        ensure!(self.quantity != Decimal::ZERO || self.opening_trade.is_empty(),
+        ensure!(self.quantity != Decimal::ZERO || !self.has_origin(),
             "closed cycle must not reopen");
         let quantity = quantity_add(self.quantity, delta)?;
         ensure!(self.quantity.is_zero() || quantity.is_zero() ||
@@ -215,9 +228,9 @@ impl FinancialPosition {
                     accrued_per_bond.context("missing dated ACI")?)?;
                 (parts.clean.amount_nanos, parts.accrued.amount_nanos)
             }
-            PositionTreatment::Spot | PositionTreatment::Futures(_) => {
+            PositionTreatment::Spot | PositionTreatment::Futures(_) | PositionTreatment::PremiumOption | PositionTreatment::MarginedOption(_) => {
                 ensure!(accrued_per_bond.is_none(), "unexpected ACI");
-                if self.treatment == PositionTreatment::Spot {
+                if !matches!(self.treatment, PositionTreatment::Futures(_)) {
                     ensure!(price >= Decimal::ZERO, "negative spot price");
                 }
                 (terms.consideration(price, delta, QuantityUnit::Native)?.amount_nanos, 0)
@@ -228,7 +241,7 @@ impl FinancialPosition {
         next.clean_basis = clean_basis;
         next.accrued_basis = accrued_basis;
         let (gain, cash) = match self.treatment {
-            PositionTreatment::Futures(_) => {
+            PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_) => {
                 let clearing = self.current_clearing_basis(terms)?;
                 let (basis, gain) = change_basis(self.quantity, delta, clearing, clean)?;
                 next.clearing_basis = basis;
@@ -240,7 +253,7 @@ impl FinancialPosition {
         let fee = ExactMoney { amount_nanos: neg(commission.amount_nanos)?, ..commission };
         next.add_realized(self.money(gain))?;
         next.add_realized(fee)?;
-        if self.opening_trade.is_empty() {
+        if !self.has_origin() {
             next.opening_trade = trade.to_owned();
             next.opened_at = at;
             next.original_basis = add(clean, accrued)?;
@@ -262,8 +275,11 @@ impl FinancialPosition {
     pub fn unrealized(&self, terms: MoneyTerms, at: UnixNanos, price: Decimal,
         accrued_per_bond: Option<Decimal>) -> anyhow::Result<ExactMoney> {
         self.admit(terms, at)?;
+        if matches!(self.treatment, PositionTreatment::PremiumOption | PositionTreatment::MarginedOption(_)) {
+            ensure!(price >= Decimal::ZERO, "negative option mark");
+        }
         let amount = match self.treatment {
-            PositionTreatment::Futures(_) => {
+            PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_) => {
                 ensure!(accrued_per_bond.is_none(), "unexpected ACI");
                 let value = terms.consideration(price, self.quantity, QuantityUnit::Native)?;
                 sub(value.amount_nanos, self.current_clearing_basis(terms)?)?
@@ -274,7 +290,7 @@ impl FinancialPosition {
                     accrued_per_bond.context("missing dated ACI")?)?.dirty()?;
                 sub(dirty.amount_nanos, add(self.clean_basis, self.accrued_basis)?)?
             }
-            PositionTreatment::Spot => {
+            PositionTreatment::Spot | PositionTreatment::PremiumOption => {
                 ensure!(accrued_per_bond.is_none() && price >= Decimal::ZERO, "invalid spot mark");
                 let value = terms.consideration(price, self.quantity, QuantityUnit::Native)?;
                 sub(value.amount_nanos, self.clean_basis)?
@@ -289,8 +305,8 @@ impl FinancialPosition {
     /// Rejects flat/non-futures positions, incompatible terms and inexact arithmetic.
     pub fn prepare_clearing(&self, terms: MoneyTerms, at: UnixNanos, price: Decimal)
         -> anyhow::Result<(Self, PositionEffects)> {
-        ensure!(!self.quantity.is_zero() && matches!(self.treatment, PositionTreatment::Futures(_)),
-            "clearing requires an open futures position");
+        ensure!(!self.quantity.is_zero() && matches!(self.treatment, PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)),
+            "clearing requires an open margined derivative");
         let gain = self.unrealized(terms, at, price, None)?;
         let mut next = self.clone();
         next.clearing_basis = terms.consideration(price, self.quantity, QuantityUnit::Native)?.amount_nanos;
@@ -300,9 +316,47 @@ impl FinancialPosition {
         Ok((next, PositionEffects { consideration: gain, commission: None }))
     }
 
+    // Delivery is a financial lifecycle transition, not a fabricated venue fill.
+    pub(super) fn prepare_delivery(&self, terms: MoneyTerms, origin: &str, at: UnixNanos,
+        delta: Decimal, price: Decimal) -> anyhow::Result<(Self, ExactMoney)> {
+        ensure!(matches!(self.treatment, PositionTreatment::Spot | PositionTreatment::Futures(_)),
+            "unsupported delivery target");
+        let new_cycle = !self.has_origin();
+        let (mut next, effects) = self.prepare_fill(terms, origin, at, delta, price, None, self.money(0))?;
+        if new_cycle {
+            next.opening_trade.clear();
+            next.financial_origin = Some(origin.to_owned());
+        }
+        Ok((next, effects.consideration))
+    }
+
+    // Terminal payoff is actual signed settlement money. Premium basis and
+    // uncleared VM are different accounting treatments.
+    pub(super) fn prepare_terminal(&self, terms: MoneyTerms, at: UnixNanos,
+        payoff: i128, fee: i128) -> anyhow::Result<(Self, ExactMoney)> {
+        self.admit(terms, at)?;
+        ensure!(!self.quantity.is_zero() && fee >= 0, "invalid terminal position or fee");
+        let (cash, gain) = match self.treatment {
+            PositionTreatment::PremiumOption => (payoff, sub(payoff, self.clean_basis)?),
+            PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_) => {
+                let vm = sub(payoff, self.current_clearing_basis(terms)?)?;
+                (vm, vm)
+            }
+            _ => anyhow::bail!("terminal settlement requires a derivative"),
+        };
+        let mut next = self.clone();
+        next.quantity = Decimal::ZERO;
+        next.clean_basis = 0;
+        next.clearing_basis = 0;
+        next.accrued_basis = 0;
+        next.last_at = at;
+        next.add_realized(self.money(sub(gain, fee)?))?;
+        Ok((next, self.money(sub(cash, fee)?)))
+    }
+
     // Actual fees are retained by execution identity, not repriced as a fill.
     pub(super) fn correct_fee(&self, delta: ExactMoney, at: UnixNanos) -> anyhow::Result<Self> {
-        ensure!(at >= self.last_at && !self.opening_trade.is_empty(), "invalid fee correction target");
+        ensure!(at >= self.last_at && self.has_origin(), "invalid fee correction target");
         let mut next = self.clone();
         let amount_nanos = neg(delta.amount_nanos)?;
         next.add_realized(ExactMoney { amount_nanos, ..delta })?;
