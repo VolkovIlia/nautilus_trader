@@ -84,6 +84,7 @@ pub struct RiskEngine {
     throttler_modify: Throttler<ModifyOrder, ModifyOrderFn>,
     reservations: Vec<Reservation>,
     bond_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
+    futures_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     command_count: u64,
     event_count: u64,
 }
@@ -127,6 +128,7 @@ impl RiskEngine {
             throttler_modify,
             reservations: Vec::new(),
             bond_submit_routes: AHashMap::new(),
+            futures_submit_routes: AHashMap::new(),
             command_count: 0,
             event_count: 0,
         }
@@ -603,6 +605,25 @@ impl RiskEngine {
         self.bond_submit_routes.contains_key(&instrument)
     }
 
+    /// Register an explicit dated futures submission route; generic futures
+    /// elsewhere retain their existing risk and execution path.
+    pub fn register_futures_submit_route(&mut self, instrument: InstrumentId, route: BondSubmitRoute)
+        -> anyhow::Result<()> {
+        anyhow::ensure!(self.cache.borrow().instrument(&instrument).is_some_and(|i|
+            i.instrument_class() == nautilus_model::enums::InstrumentClass::Future)
+            && !self.futures_submit_routes.contains_key(&instrument), "invalid or duplicate futures route");
+        self.futures_submit_routes.insert(instrument, route);
+        Ok(())
+    }
+
+    pub fn has_futures_submit_route(&self, instrument: InstrumentId) -> bool {
+        self.futures_submit_routes.contains_key(&instrument)
+    }
+
+    fn is_dated_instrument(&self, instrument: InstrumentId) -> bool {
+        self.has_futures_submit_route(instrument) || self.is_bond_instrument(instrument)
+    }
+
     fn is_bond_instrument(&self, id: InstrumentId) -> bool {
         self.cache.borrow().instrument(&id).is_some_and(|instrument|
             instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
@@ -719,6 +740,12 @@ impl RiskEngine {
     }
 
     fn handle_submit_order(&mut self, command: SubmitOrder) {
+        if let Some(route) = self.futures_submit_routes.get(&command.instrument_id).cloned() {
+            if let Err(error) = route(self, &command) {
+                self.deny_command(TradingCommand::SubmitOrder(command), &format!("Futures admission failed: {error:#}"));
+            }
+            return;
+        }
         if self.is_bond_instrument(command.instrument_id) {
             if let Some(route) = self.bond_submit_routes.get(&command.instrument_id).cloned() {
                 if let Err(error) = route(self, &command) {
@@ -920,13 +947,14 @@ impl RiskEngine {
     }
 
     fn handle_submit_order_list(&mut self, command: SubmitOrderList) {
-        let contains_bond = self.is_bond_instrument(command.instrument_id)
-            || command.order_inits.iter().any(|init| self.is_bond_instrument(init.instrument_id))
+        let contains_bond = self.is_dated_instrument(command.instrument_id)
+            || command.order_inits.iter().any(|init| self.is_dated_instrument(init.instrument_id))
             || {
                 let cache = self.cache.borrow();
                 command.order_list.client_order_ids.iter().any(|id| cache.order(id)
                     .is_some_and(|order| cache.instrument(&order.instrument_id()).is_some_and(|instrument|
-                        instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)))
+                        instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond
+                            || self.has_futures_submit_route(order.instrument_id()))))
             };
         if contains_bond {
             self.deny_command(TradingCommand::SubmitOrderList(command),
@@ -1033,7 +1061,7 @@ impl RiskEngine {
     }
 
     fn handle_modify_order(&mut self, command: ModifyOrder) {
-        if self.is_bond_instrument(command.instrument_id) {
+        if self.is_dated_instrument(command.instrument_id) {
             let order = Self::get_existing_order(&self.cache, &command);
             self.deny_modify_order(order.as_ref(), &command, "Bond modify requires cancel and new order");
             return;
@@ -1053,7 +1081,7 @@ impl RiskEngine {
     }
 
     fn handle_batch_modify_orders(&mut self, command: BatchModifyOrders) {
-        if command.modifies.iter().any(|modify| self.is_bond_instrument(modify.instrument_id)) {
+        if command.modifies.iter().any(|modify| self.is_dated_instrument(modify.instrument_id)) {
             for modify in &command.modifies {
                 let order = Self::get_existing_order(&self.cache, modify);
                 self.deny_modify_order(order.as_ref(), modify, "Bond batch modify unsupported");
