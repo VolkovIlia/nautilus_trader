@@ -5455,7 +5455,9 @@ mod tests {
     }
 
     #[rstest]
-    fn moex_cash_schedule_futures_l3_matching_updates_wallet_and_depth() {
+    #[case(false)]
+    #[case(true)]
+    fn moex_cash_schedule_futures_l3_matching_updates_wallet_and_depth(#[case] liquidate: bool) {
         use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule, ScheduledFuturesOrderAction, FuturesReplayEvidence, FuturesReplayFillEvidence};
         use nautilus_common::messages::execution::{SubmitOrder, futures::FuturesCommandLane};
         use nautilus_model::financial::{TermsBook, FuturesOrderIntent};
@@ -5501,8 +5503,9 @@ mod tests {
         let sell = submit("SELL", "P", 6, 9, OrderSide::Sell, "120");
         let expires = submit("EXPIRE", "OTHER", 2, 4, OrderSide::Sell, "100");
         let position_id = buy.position_id.clone();
-        let actions = vec![ScheduledFuturesOrderAction::Reserve(buy),
-            ScheduledFuturesOrderAction::Reserve(expires), ScheduledFuturesOrderAction::Reserve(sell)];
+        let mut actions = vec![ScheduledFuturesOrderAction::Reserve(buy),
+            ScheduledFuturesOrderAction::Reserve(expires)];
+        if !liquidate { actions.push(ScheduledFuturesOrderAction::Reserve(sell)); }
         #[derive(Debug)]
         struct Evidence { currency: Currency }
         impl FuturesReplayEvidence for Evidence {
@@ -5514,17 +5517,27 @@ mod tests {
                     source_sha256: "b".repeat(64), available_at: at,
                     commission: ExactMoney { currency: self.currency, amount_nanos: 0 } }))
             }
+            fn liquidation(&self, _position_id: &str, preview: &FuturesFillPreview, at: UnixNanos)
+                -> anyhow::Result<Option<FuturesReplayFillEvidence>> {
+                assert_eq!(preview.quantity, Quantity::from(1));
+                assert_eq!(preview.side, OrderSide::Sell);
+                assert_eq!(preview.price, Price::from("60"));
+                Ok(Some(FuturesReplayFillEvidence { trade_id: format!("forced-{}", preview.source_sequence),
+                    source_sha256: "c".repeat(64), available_at: at,
+                    commission: ExactMoney { currency: self.currency, amount_nanos: 0 } }))
+            }
         }
         let session = FuturesClearingSession { id: "day".into(), at: 5_u64.into(),
             marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
-                source_sha256: "a".repeat(64), available_at: 5_u64.into(), price: Decimal::from(110), formula }] };
-        let module = Rc::new(DatedFuturesClearingModule::new(venue, account, "futures-test".into(),
-            money(1000), vec![terms], vec![], vec![session]).unwrap()
+                source_sha256: "a".repeat(64), available_at: 5_u64.into(), price: Decimal::from(if liquidate { 55 } else { 110 }), formula }] };
+        let module = DatedFuturesClearingModule::new(venue, account, "futures-test".into(),
+            money(if liquidate { 500 } else { 1000 }), vec![terms], vec![], vec![session]).unwrap()
             .with_order_schedule(actions, std::collections::BTreeMap::new()).unwrap()
-            .with_market_matching(instrument, 0, Rc::new(Evidence { currency })).unwrap());
+            .with_market_matching(instrument, 0, Rc::new(Evidence { currency })).unwrap();
+        let module = Rc::new(if liquidate { module.with_market_liquidation().unwrap() } else { module });
         engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
             .oms_type(OmsType::Netting).account_type(AccountType::Margin).book_type(BookType::L3_MBO)
-            .starting_balances(vec![Money::from("1000 RUB")])
+            .starting_balances(vec![Money::from(if liquidate { "500 RUB" } else { "1000 RUB" })])
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
             .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
         let contract = FuturesContract::builder()
@@ -5536,7 +5549,7 @@ mod tests {
             .ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();
         engine.register_futures_market_replay(module.clone(), contract).unwrap();
         let ask = BookOrder::new(OrderSide::Sell, Price::from("100"), Quantity::from(1), 1);
-        let bid = BookOrder::new(OrderSide::Buy, Price::from("120"), Quantity::from(1), 2);
+        let bid = BookOrder::new(OrderSide::Buy, Price::from(if liquidate { "60" } else { "120" }), Quantity::from(1), 2);
         engine.add_data(vec![
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add, ask, 0, 1, 4_u64.into(), 4_u64.into())),
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, ask, 0, 2, 6_u64.into(), 6_u64.into())),
@@ -5545,7 +5558,9 @@ mod tests {
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, bid, 0, 5, 9_u64.into(), 9_u64.into())),
         ], None, true, true).unwrap();
         for _ in 0..2 {
-            for (at, total, locked) in [(3_u64, "1000 RUB", "340 RUB"), (7_u64, "1100 RUB", "335 RUB")] {
+            for (at, total, locked) in if liquidate {
+                [(3_u64, "500 RUB", "340 RUB"), (7_u64, "50 RUB", "50 RUB")]
+            } else { [(3_u64, "1000 RUB", "340 RUB"), (7_u64, "1100 RUB", "335 RUB")] } {
             let cache = engine.kernel.cache.clone();
             let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
                 let cache = cache.borrow();
@@ -5565,7 +5580,7 @@ mod tests {
             assert!(depth.best_bid_size().is_none() && depth.best_ask_size().is_none());
             assert_eq!(module.applied_count(), 1);
             let report = module.last_clearing().unwrap();
-            assert_eq!(report.variation, money(100));
+            assert_eq!(report.variation, money(if liquidate { -450 } else { 100 }));
             assert_eq!(report.initial_margin, money(150));
             assert_eq!(module.projection().revision(), 3);
             assert_eq!(module.projection().position(&position_id).unwrap().quantity(), Decimal::ZERO);
@@ -5574,7 +5589,7 @@ mod tests {
                 assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
                 let native = cache.account_for_venue(&venue).unwrap();
                 let balance = native.balance(Some(currency)).unwrap();
-                assert_eq!(balance.total, Money::from("1200 RUB"));
+                assert_eq!(balance.total, Money::from(if liquidate { "100 RUB" } else { "1200 RUB" }));
                 assert_eq!(balance.free, balance.total);
                 assert!(balance.locked.is_zero());
             }
