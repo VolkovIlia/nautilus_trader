@@ -4361,6 +4361,18 @@ mod tests {
                 let account = cache.account_for_venue(&venue).unwrap();
                 assert_eq!(account.balance(Some(currency)).unwrap().total, Money::from("1194.66 RUB"));
             }
+            let at = engine.kernel.clock.borrow().timestamp_ns();
+            let mark = nautilus_portfolio::bond::BondMark {
+                bond: bond.clone(), quote: PublishedBondQuote {
+                    trade_at: at, settlement_at: at, available_at: at,
+                    clean_percent: Decimal::from(100), accrued_per_bond: Decimal::from(15),
+                    ..quote.clone()
+                },
+            };
+            let snapshot = module.portfolio_snapshot(&engine.kernel.portfolio.borrow(), &[mark], 0).unwrap();
+            assert_eq!(snapshot.equity_nanos, 2_009_660_000_000);
+            assert_eq!(snapshot.available_cash_nanos, 1_194_660_000_000);
+            assert_eq!(snapshot.exposures[0].settled_quantity, Decimal::ONE);
             engine.reset().unwrap();
             assert_eq!(module.projection().revision(), 0);
         }

@@ -604,6 +604,19 @@ impl DynamicBondSettlementModule {
         )
     }
 
+    /// Reconcile the committed bond ledger with the native Portfolio wallet.
+    ///
+    /// # Errors
+    /// Rejects unacknowledged state, account drift or missing valuation evidence.
+    pub fn portfolio_snapshot(
+        &self, portfolio: &nautilus_portfolio::portfolio::Portfolio,
+        marks: &[nautilus_portfolio::bond::BondMark], max_age_ns: u64,
+    ) -> anyhow::Result<nautilus_portfolio::bond::BondAccountSnapshot> {
+        let state = self.state.borrow();
+        ensure!(!state.failed && state.pending.is_none(), "bond acknowledgement unresolved");
+        portfolio.bond_account_snapshot(self.account, &state.projection, &self.book, marks, max_age_ns)
+    }
+
     /// Returns a snapshot of the committed ledger, including reservations.
     #[must_use]
     pub fn projection(&self) -> FinancialProjection {
