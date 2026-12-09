@@ -136,6 +136,8 @@ pub struct DatedFuturesClearingModule {
     runtime_contract: RefCell<Option<FuturesContract>>,
     runtime_cache: RefCell<Option<Rc<RefCell<Cache>>>>,
     runtime_open: Cell<bool>,
+    published_notifications: Cell<usize>,
+    publishing_notifications: Cell<bool>,
     initial: ReplayState,
     state: RefCell<State>,
 }
@@ -186,7 +188,7 @@ impl DatedFuturesClearingModule {
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
             reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new() };
-        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false),
+        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
     }
@@ -322,6 +324,36 @@ impl DatedFuturesClearingModule {
         let cursor = usize::try_from(after)?;
         ensure!(cursor <= state.committed.notifications.len(), "futures notification cursor ahead of state");
         Ok(state.committed.notifications[cursor..].to_vec())
+    }
+
+    pub(crate) const fn account_id(&self) -> AccountId { self.account }
+
+    /// Publish only acknowledged, cache-mirrored observations, in sequence.
+    /// Call outside exchange/risk borrows. Reentrant callbacks can append
+    /// observations; the outer publisher drains them in order.
+    pub(crate) fn publish_committed_notifications(&self) -> anyhow::Result<()> {
+        if self.runtime_cache.borrow().is_none() || self.publishing_notifications.get() {
+            return Ok(());
+        }
+        struct PublishingGuard<'a>(&'a Cell<bool>);
+        impl Drop for PublishingGuard<'_> {
+            fn drop(&mut self) { self.0.set(false); }
+        }
+        self.publishing_notifications.set(true);
+        let _guard = PublishingGuard(&self.publishing_notifications);
+        loop {
+            let notification = {
+                let state = self.state.borrow();
+                ensure!(!state.failed, "failed futures observation owner");
+                state.committed.notifications.get(self.published_notifications.get()).cloned()
+            };
+            let Some(notification) = notification else { break; };
+            self.published_notifications.set(self.published_notifications.get() + 1);
+            let event = &notification.event;
+            let topic = nautilus_common::msgbus::switchboard::get_event_order_topic(event.strategy_id());
+            nautilus_common::msgbus::publish_order_event(topic, event);
+        }
+        Ok(())
     }
 
     fn check_runtime_clock(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<()> {
@@ -636,6 +668,8 @@ impl SimulationModule for DatedFuturesClearingModule {
 
     fn reset(&self) -> anyhow::Result<()> {
         self.runtime_open.set(false);
+        self.published_notifications.set(0);
+        self.publishing_notifications.set(false);
         *self.state.borrow_mut() = State { committed: self.initial.clone(), pending: None, failed: false };
         Ok(())
     }
