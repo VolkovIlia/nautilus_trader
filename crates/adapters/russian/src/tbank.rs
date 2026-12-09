@@ -79,7 +79,7 @@ struct Response {
     candles: Vec<Candle>,
 }
 
-fn interval(minutes: usize) -> anyhow::Result<&'static str> {
+pub(crate) fn interval(minutes: usize) -> anyhow::Result<&'static str> {
     match minutes {
         1 => Ok("CANDLE_INTERVAL_1_MIN"),
         5 => Ok("CANDLE_INTERVAL_5_MIN"),

@@ -4,6 +4,7 @@
 //! intentionally does not implement order execution or claim stream completeness.
 #![deny(unsafe_code)]
 
+pub mod data;
 pub mod moex;
 pub mod tbank;
 

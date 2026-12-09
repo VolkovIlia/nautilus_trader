@@ -7043,13 +7043,18 @@ name = "nautilus-russian"
 version = "0.70.0"
 dependencies = [
  "anyhow",
- "jiff",
+ "async-trait",
+ "jiff 0.2.46",
+ "log",
+ "nautilus-common",
  "nautilus-core",
+ "nautilus-live",
  "nautilus-model",
  "nautilus-network",
  "rust_decimal",
  "serde",
  "serde_json",
+ "tokio",
  "url",
 ]
 

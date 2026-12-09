@@ -23,10 +23,15 @@ pub struct Security {
 }
 
 impl Security {
-    fn url(&self) -> anyhow::Result<Url> {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
         for s in [&self.engine, &self.market, &self.board, &self.secid] {
             segment(s)?;
         }
+        Ok(())
+    }
+
+    fn url(&self) -> anyhow::Result<Url> {
+        self.validate()?;
         Ok(Url::parse(&format!(
             "{BASE}engines/{}/markets/{}/boards/{}/securities/{}/candles.json",
             self.engine, self.market, self.board, self.secid))?)
@@ -122,7 +127,7 @@ impl MoexIssClient {
         let last = to.to_zoned(tz).date().to_string();
         ensure!(first.as_str() >= "2015-01-01", "ISS pre-2015 history is unsupported");
         let mut offset = 0usize;
-        let mut all = Vec::new();
+        let mut all: Vec<Bar> = Vec::new();
         for _ in 0..max_pages {
             let mut url = security.url()?;
             url.query_pairs_mut().append_pair("iss.meta","off")
@@ -139,8 +144,10 @@ impl MoexIssClient {
                 return Ok(all);
             }
             offset = offset.checked_add(count).context("ISS pagination overflow")?;
+            if let (Some(previous), Some(next)) = (all.last(), bars.first()) {
+                ensure!(previous.ts_event < next.ts_event, "duplicate/out-of-order ISS pages");
+            }
             all.append(&mut bars);
-            ordered(&all)?;
         }
         anyhow::bail!("ISS page budget exhausted before terminal empty page")
     }

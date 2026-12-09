@@ -21,6 +21,11 @@ high-precision = ["nautilus-model/high-precision"]
 
 [dependencies]
 anyhow = { workspace = true }
+async-trait = { workspace = true }
+log = { workspace = true }
+nautilus-common = { workspace = true, features = ["live"] }
+nautilus-live = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }
 jiff = { workspace = true }
 nautilus-core = { workspace = true }
 nautilus-model = { workspace = true }
