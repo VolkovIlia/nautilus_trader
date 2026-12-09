@@ -4295,6 +4295,126 @@ mod tests {
     }
 
     #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn moex_cash_schedule_automatic_bond_equity_without_market_data(#[case] future_only: bool) {
+        use crate::modules::dated_bond_settlement::DynamicBondSettlementModule;
+        use nautilus_model::{
+            financial::{DatedTerms, ExactMoney, FinancialAction, FinancialEvent, FinancialScope,
+                MarginRates, MoneyTerms, PublishedBondQuote, QuoteConvention, TermsBook},
+            identifiers::Symbol,
+            instruments::Bond,
+        };
+        use nautilus_portfolio::bond::BondMark;
+        use rust_decimal::Decimal;
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue = Venue::from("MOEX");
+        let account = AccountId::from("MOEX-001");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("OFZ.MOEX");
+        let day = 86_400_000_000_000_u64;
+        let start = UnixNanos::from(day + 1);
+        let trade = UnixNanos::from(day + 2);
+        let middle = UnixNanos::from(2 * day);
+        let settlement = UnixNanos::from(2 * day + 1);
+        let end = UnixNanos::from(3 * day);
+        let terms = DatedTerms {
+            id: "bond".into(), instrument, effective_from: start, effective_to: None,
+            available_at: start, source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                },
+            },
+        };
+        let book = TermsBook::new(vec![terms.clone()]).unwrap();
+        let bond = Bond::new(instrument, Symbol::from("OFZ"), start, (10 * day).into(),
+            start, start, 2, &book).unwrap();
+        let opening = ExactMoney { currency, amount_nanos: 2_000_000_000_000 };
+        let fee = ExactMoney { currency, amount_nanos: 1_000_000_000 };
+        let quote = PublishedBondQuote {
+            instrument, terms_id: "bond".into(), trade_at: trade,
+            settlement_at: settlement, available_at: trade,
+            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let mark = |at| BondMark {
+            bond: bond.clone(), quote: PublishedBondQuote {
+                trade_at: at, settlement_at: at, available_at: at,
+                clean_percent: Decimal::from(100), accrued_per_bond: Decimal::from(15),
+                ..quote.clone()
+            },
+        };
+        let marks = if future_only { vec![mark(end)] } else { vec![mark(end), mark(middle)] };
+        let module = Rc::new(DynamicBondSettlementModule::new(
+            venue, account, "auto-equity".into(), opening, vec![terms], engine.kernel.clock.clone(),
+        ).unwrap().with_equity_sampling(marks, 0).unwrap());
+        let config = SimulatedVenueConfig::builder().venue(venue)
+            .oms_type(OmsType::Netting).account_type(AccountType::Cash).book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("2000 RUB")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap();
+        engine.add_venue(config).unwrap();
+        let scope = FinancialScope {
+            dataset: "auto-equity".into(), environment: "backtest".into(), account: account.to_string(),
+        };
+        let event = |id: &str, sequence: u64, action: FinancialAction| FinancialEvent {
+            scope: scope.clone(), event_id: id.into(), source_sha256: "c".repeat(64),
+            effective_at: trade, available_at: trade, sequence, expected_revision: sequence - 1, action,
+        };
+        for _ in 0..2 {
+            let events = [
+                event("order", 1, FinancialAction::ReserveBondOrder {
+                    order_id: "o".into(), position_id: "p".into(), bond: bond.clone(),
+                    limit: quote.clone(), delta: Decimal::ONE, fee_bound: fee,
+                    expires_at: Some(middle),
+                }),
+                event("execution", 2, FinancialAction::ExecuteReservedBondOrder {
+                    order_id: "o".into(), trade_id: "trade".into(), quote: quote.clone(), commission: fee,
+                }),
+            ];
+            let handle = module.clone();
+            let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+                for event in &events { handle.apply_command(event.clone()).unwrap(); }
+            });
+            engine.kernel.clock.borrow_mut().set_time_alert_ns(
+                "test-bond-trade", trade, Some(TimeEventCallback::from(callback)), Some(false),
+            ).unwrap();
+            let result = engine.run(Some(start), Some(end), None, false);
+            if future_only {
+                let error = result.unwrap_err();
+                assert!(format!("{error:#}").contains("no visible bond mark"), "{error:#}");
+                assert_eq!(module.projection().revision(), 2);
+                return;
+            }
+            result.unwrap();
+            let ledger = module.projection();
+            assert_eq!(ledger.revision(), 3);
+            assert_eq!(ledger.balance(currency), Some(1_194_660_000_000));
+            {
+                let portfolio = engine.kernel.portfolio.borrow();
+                let samples = portfolio.snapshots(&account);
+                assert_eq!(samples.len(), 3);
+                assert!(samples[0].is_registration);
+                assert_eq!(samples[0].ts_event, start);
+                assert_eq!(samples[1].ts_event, middle);
+                assert_eq!(samples[2].ts_event, end);
+                assert_eq!(samples[0].total_equity, vec![Money::from("2000 RUB")]);
+                assert_eq!(samples[1].total_equity, vec![Money::from("2009.66 RUB")]);
+                assert_eq!(samples[2].total_equity, samples[1].total_equity);
+                let analyzer = portfolio.try_analyzer().unwrap();
+                assert!((analyzer.total_pnl(Some(&currency), None).unwrap() - 9.66).abs() < 1e-8);
+                assert!(!analyzer.portfolio_returns().is_empty());
+            }
+            engine.reset().unwrap();
+            assert_eq!(module.projection().revision(), 0);
+            assert!(engine.kernel.portfolio.borrow().snapshots(&account).is_empty());
+        }
+    }
+
+    #[rstest]
     fn moex_cash_schedule_dynamic_bond_deadlines_rearm_without_market_data() {
         use crate::modules::dated_bond_settlement::DynamicBondSettlementModule;
         use nautilus_model::{
