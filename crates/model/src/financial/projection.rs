@@ -751,6 +751,16 @@ impl FinancialProjection {
                     && prior.currency() == terms.money.currency && prior.quantity() >= Decimal::ZERO
                     && quantity_add(prior.quantity(), *delta)? >= Decimal::ZERO,
                     "unavailable settled title or mismatched bond position");
+                // Include every unsettled sale and the unexecuted remainder when
+                // testing title. Never let a pending buy finance a sale.
+                let pending_sales = self.pending_bonds.values()
+                    .filter(|p| p.position_id == *position_id && p.delta < Decimal::ZERO)
+                    .try_fold(Decimal::ZERO, |sum, p| quantity_add(sum, p.delta))?;
+                let remaining_sale = order_add.as_ref().map_or(Decimal::ZERO, |(_, order)|
+                    order.delta.min(Decimal::ZERO));
+                let required_title = quantity_add(quantity_add(pending_sales, delta.min(Decimal::ZERO)), remaining_sale)?;
+                ensure!(quantity_add(prior.quantity(), required_title)? >= Decimal::ZERO,
+                    "aggregate bond sales exceed settled title");
                 // Validate the intended position transition without advancing the real ledger.
                 // A prior position must already use the selected terms; corporate actions
                 // crossing an outstanding execution are deliberately unsupported.
