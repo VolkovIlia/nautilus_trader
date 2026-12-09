@@ -74,8 +74,8 @@ pub(super) fn notification(
         Transition::Expired => OrderEventAny::Expired(OrderExpired::new(
             trader, strategy, instrument, id, event_id, at, at, false, Some(venue), Some(account))),
         Transition::Filled { trade, price, quantity, commission } => {
-            ensure!(quantity.as_decimal() == order.quantity && commission.currency == order.fee_bound.currency,
-                "futures notification differs from full reservation");
+            ensure!(quantity.is_positive() && quantity.as_decimal() <= order.quantity && commission.currency == order.fee_bound.currency,
+                "futures notification exceeds remaining reservation");
             let fee = Decimal::try_from_i128_with_scale(commission.amount_nanos, 9)?;
             let money = Money::from_decimal_exact(fee, commission.currency)?;
             ensure!(money.as_decimal() == fee, "inexact native futures commission");
