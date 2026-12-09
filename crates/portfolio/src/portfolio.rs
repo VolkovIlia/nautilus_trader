@@ -3801,6 +3801,12 @@ fn update_order(
     event: &OrderEventAny,
     source: OrderUpdateSource,
 ) {
+    if cache.borrow().instrument(&event.instrument_id()).is_some_and(|instrument|
+        instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
+    {
+        log::error!("Ignoring generic bond portfolio order event; dated financial accounting required");
+        return;
+    }
     let mut mark_pre_position_fill_event = None;
 
     update_recorded_closes_for_order(cache, inner, config, event);
