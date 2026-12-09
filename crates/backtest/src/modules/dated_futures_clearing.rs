@@ -361,6 +361,7 @@ impl FuturesStrategyFeePolicy {
             && self.source_sha256.len() == 64 && self.source_sha256.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "invalid sourced futures strategy fee policy");
+        native_money(self.commission_per_contract)?;
         Ok(())
     }
 
@@ -393,8 +394,11 @@ impl FuturesStrategyFeePolicy {
         let key = serde_json::to_vec(&(kind, id, preview.instrument.to_string(),
             at.as_u64(), preview.source_sequence, preview.price.as_decimal().normalize().to_string(),
             preview.quantity.as_decimal().normalize().to_string()))?;
+        // Native TradeId is limited to 36 ASCII bytes. Retain 128 hash bits.
+        let digest = blake3::hash(&key).to_hex();
+        let trade_id = format!("sim-{}", &digest.as_str()[..32]);
         Ok(Some(FuturesReplayFillEvidence {
-            trade_id: format!("sim-{}", blake3::hash(&key).to_hex()),
+            trade_id,
             source_sha256: self.source_sha256.clone(), available_at: self.available_at,
             commission: self.fee(preview.quantity.as_decimal())?,
         }))
