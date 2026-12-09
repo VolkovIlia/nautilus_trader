@@ -1,0 +1,99 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+//! Checked translation of native commands into an isolated futures order lane.
+
+use anyhow::{Context, ensure};
+use nautilus_core::UnixNanos;
+use nautilus_model::{
+    enums::{OrderSide, OrderType, TimeInForce},
+    financial::{ExactMoney, FuturesOrderIntent, Side, TermsBook, VariationFormula},
+    identifiers::{ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId},
+};
+
+use super::{CancelOrder, SubmitOrder};
+
+/// Explicit owner identity for an isolated simulated futures account.
+#[derive(Clone, Debug)]
+pub struct FuturesCommandLane {
+    pub trader_id: TraderId,
+    pub strategy_id: StrategyId,
+    pub client_id: Option<ClientId>,
+}
+
+impl FuturesCommandLane {
+    fn order_key(&self, instrument: InstrumentId, id: ClientOrderId) -> anyhow::Result<String> {
+        let key = serde_json::to_string(&(self.trader_id, self.strategy_id, self.client_id, instrument, id))?;
+        ensure!(key.len() <= 480, "futures order identity too long");
+        Ok(key)
+    }
+
+    /// Translate a native explicit-position GTD limit instruction. No defaults
+    /// are inferred for terms, variation formula or fees.
+    /// # Errors
+    /// Rejects unsupported instructions, wrong ownership, clocks and terms.
+    pub fn submit_intent(&self, command: &SubmitOrder, book: &TermsBook, formula: VariationFormula,
+        fee_bound: ExactMoney, now: UnixNanos) -> anyhow::Result<FuturesOrderIntent> {
+        let init = &command.order_init;
+        ensure!(command.trader_id == self.trader_id && command.strategy_id == self.strategy_id
+            && command.client_id == self.client_id && init.trader_id == command.trader_id
+            && init.strategy_id == command.strategy_id && init.instrument_id == command.instrument_id
+            && init.client_order_id == command.client_order_id,
+            "futures command ownership mismatch");
+        ensure!(!now.is_zero() && init.ts_event <= init.ts_init && init.ts_init <= command.ts_init
+            && command.ts_init <= now, "invalid futures command clock");
+        ensure!(init.order_type == OrderType::Limit && init.time_in_force == TimeInForce::Gtd
+            && command.params.is_none() && command.exec_algorithm_id.is_none()
+            && !init.reconciliation && !init.post_only && !init.reduce_only && !init.quote_quantity
+            && init.activation_price.is_none() && init.trigger_price.is_none()
+            && init.trigger_type.is_none() && init.limit_offset.is_none()
+            && init.trailing_offset.is_none() && init.trailing_offset_type.is_none()
+            && init.display_qty.is_none() && init.emulation_trigger.is_none()
+            && init.trigger_instrument_id.is_none() && init.contingency_type.is_none()
+            && init.order_list_id.is_none() && init.linked_order_ids.as_ref().is_none_or(Vec::is_empty)
+            && init.parent_order_id.is_none() && init.exec_algorithm_id.is_none()
+            && init.exec_algorithm_params.is_none() && init.exec_spawn_id.is_none(),
+            "unsupported native futures instructions");
+        let expires_at = init.expire_time.context("missing futures expiration")?;
+        ensure!(now < expires_at, "expired futures instruction");
+        let position = command.position_id.context("explicit futures position cycle required")?;
+        let position_id = serde_json::to_string(&(self.trader_id, self.strategy_id, self.client_id,
+            command.instrument_id, position))?;
+        ensure!(position_id.len() <= 480, "futures position identity too long");
+        let terms = book.resolve(command.instrument_id, now, now)?;
+        ensure!(matches!(terms.money.quotation, nautilus_model::financial::QuoteConvention::Points { .. })
+            && terms.money.currency == fee_bound.currency && fee_bound.amount_nanos >= 0,
+            "invalid futures quotation or fee ceiling");
+        Ok(FuturesOrderIntent {
+            id: self.order_key(command.instrument_id, command.client_order_id)?,
+            position_id, instrument: command.instrument_id, terms_id: terms.id.clone(),
+            source_sha256: terms.source_sha256.clone(), formula,
+            side: match init.order_side { OrderSide::Buy => Side::Buy, OrderSide::Sell => Side::Sell },
+            quantity: init.quantity.as_decimal(), limit: init.price.context("missing futures limit")?.as_decimal(),
+            fee_bound, at: now, expires_at,
+        })
+    }
+
+    /// Translate cancellation without interpreting a broker acknowledgement.
+    /// # Errors
+    /// Rejects mismatched owner, clock or unsupported cancellation flags.
+    pub fn cancel_key(&self, command: &CancelOrder, now: UnixNanos) -> anyhow::Result<String> {
+        ensure!(!now.is_zero() && command.ts_init <= now && command.trader_id == self.trader_id
+            && command.strategy_id == self.strategy_id && command.client_id == self.client_id
+            && command.params.is_none() && command.venue_order_id.is_none(),
+            "invalid futures cancellation identity or clock");
+        self.order_key(command.instrument_id, command.client_order_id)
+    }
+}
