@@ -701,8 +701,7 @@ impl RiskEngine {
             let cache = self.cache.borrow();
             let account = cache.try_account(&account_id)?;
             anyhow::ensure!(account.is_margin_account()
-                && cache.orders(None, None, None, Some(&account_id), None).is_empty()
-                && cache.positions(None, None, None, Some(&account_id), None).is_empty(),
+                && cache.is_isolated_futures_account(&account_id, order.instrument),
                 "futures risk requires dedicated margin account");
             let native = account.balance(Some(prior.cash.currency))
                 .ok_or_else(|| anyhow::anyhow!("missing futures wallet"))?;
