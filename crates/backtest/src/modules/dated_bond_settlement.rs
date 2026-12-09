@@ -678,8 +678,14 @@ impl DynamicBondSettlementModule {
             cache_ref.add_bond_definition(bond.clone(), &self.book)?;
         }
         *self.native_order_cache.borrow_mut() = Some(cache);
-        *self.replay_depth.borrow_mut() = Some(nautilus_execution::matching_engine::bond::BondReplayDepth::new(bond.id()));
+
         Ok(())
+    }
+
+    pub(crate) fn enable_registered_replay(&self, instrument: InstrumentId) {
+        *self.replay_depth.borrow_mut() = Some(
+            nautilus_execution::matching_engine::bond::BondReplayDepth::new(instrument),
+        );
     }
 
     fn mirror_order_notifications(&self, notifications: &[super::bond_order_notifications::BondOrderNotification])
@@ -800,6 +806,7 @@ impl DynamicBondSettlementModule {
     pub fn match_native_order(&self, lane: &BondCommandLane,
         depth: &mut nautilus_model::orderbook::OrderBook, execution: NativeBondExecution,
     ) -> anyhow::Result<Option<super::bond_order_notifications::BondOrderNotification>> {
+        ensure!(self.replay_depth.borrow().is_none(), "registered bond replay requires its owned depth");
         ensure!(execution.instrument.venue == self.venue && execution.instrument == depth.instrument_id,
             "native bond match outside venue/instrument");
         let now = self.clock.borrow().timestamp_ns();
@@ -876,6 +883,7 @@ impl DynamicBondSettlementModule {
         depth: &mut nautilus_execution::matching_engine::bond::BondReplayDepth,
         execution: NativeBondExecution,
     ) -> anyhow::Result<Option<super::bond_order_notifications::BondOrderNotification>> {
+        ensure!(self.replay_depth.borrow().is_none(), "registered bond replay requires its owned depth");
         let result = self.stage_replay_match(lane, depth, execution)?;
         if let Some((notification, mirrored)) = result {
             if mirrored { Self::publish_native_notifications(std::slice::from_ref(&notification)); }
