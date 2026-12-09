@@ -212,10 +212,10 @@ mod tests {
         let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
             vec![ExactMoney { currency, amount_nanos: 2_000_000_000_000 }]).unwrap();
         projection.apply(&terms, FinancialEvent {
-            scope, event_id: "order".into(), source_sha256: "c".repeat(64),
+            scope: scope.clone(), event_id: "order".into(), source_sha256: "c".repeat(64),
             effective_at: 2_u64.into(), available_at: 2_u64.into(), sequence: 1,
             expected_revision: 0, action: FinancialAction::ReserveBondOrder {
-                order_id: "o".into(), position_id: "p".into(), bond, limit: limit.clone(),
+                order_id: "o".into(), position_id: "p".into(), bond: bond.clone(), limit: limit.clone(),
                 delta: Decimal::from(2), fee_bound: fee, expires_at: Some(5_u64.into()),
             },
         }).unwrap();
@@ -302,5 +302,55 @@ mod tests {
         projection.advance_bond_deadline(&terms, 6_u64.into()).unwrap();
         assert_eq!(projection.balance(currency), Some(406_320_000_000));
         assert_eq!(projection.position("p").unwrap().quantity(), Decimal::from(2));
+
+        // Round trip: sell settled title against bid-side depth, not the asks.
+        // An oversized sell must fail without reserving or consuming anything.
+        let now = UnixNanos::from(7_u64);
+        let settlement = UnixNanos::from(9_u64);
+        let sell_limit = PublishedBondQuote {
+            instrument, terms_id: "bond".into(), trade_at: now,
+            settlement_at: settlement, available_at: now,
+            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(96),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let reserve = |delta| FinancialEvent {
+            scope: scope.clone(), event_id: "sell-order".into(),
+            source_sha256: "e".repeat(64), effective_at: now, available_at: now,
+            sequence: 4, expected_revision: 3,
+            action: FinancialAction::ReserveBondOrder {
+                order_id: "sell".into(), position_id: "p".into(), bond: bond.clone(),
+                limit: sell_limit.clone(), delta, fee_bound: fee, expires_at: None,
+            },
+        };
+        assert!(projection.apply(&terms, reserve(Decimal::from(-3))).is_err());
+        assert_eq!(projection.revision(), 3);
+        assert!(projection.reserved_bond_order("sell").is_none());
+        projection.apply(&terms, reserve(Decimal::from(-1))).unwrap();
+        let mut sell_depth = OrderBook::new(instrument, BookType::L3_MBO);
+        sell_depth.add(BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(3), 10),
+            0, 1, now);
+        sell_depth.add(BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 11),
+            0, 2, now);
+        let sale = FinancialEvent {
+            scope, event_id: "sell-execution".into(), source_sha256: "f".repeat(64),
+            effective_at: now, available_at: now, sequence: 5, expected_revision: 4,
+            action: FinancialAction::ExecuteReservedBondOrder {
+                order_id: "sell".into(), trade_id: "sell-trade".into(),
+                quote: PublishedBondQuote { clean_percent: Decimal::from(97), ..sell_limit },
+                commission: fee,
+            },
+        };
+        let (preview, receipt) = execute_reserved_limit(&mut sell_depth, &mut projection,
+            &terms, sale, now, 0).unwrap().unwrap();
+        assert_eq!(receipt.revision, 5);
+        assert_eq!(preview.side, OrderSide::Sell);
+        assert_eq!(preview.dirty_consideration.amount_nanos, 788_340_000_000);
+        assert_eq!(sell_depth.best_bid_size(), Some(Quantity::from(2)));
+        assert_eq!(sell_depth.best_ask_size(), Some(Quantity::from(1)));
+        assert_eq!(projection.position("p").unwrap().quantity(), Decimal::from(2));
+        assert_eq!(projection.balance(currency), Some(406_320_000_000));
+        projection.advance_bond_deadline(&terms, settlement).unwrap();
+        assert_eq!(projection.position("p").unwrap().quantity(), Decimal::ONE);
+        assert_eq!(projection.balance(currency), Some(1_193_660_000_000));
     }
 }
