@@ -235,3 +235,68 @@ impl FuturesOrderReservations {
         Ok(receipt)
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::financial::{DatedTerms, MarginRates, MoneyTerms};
+
+    #[test]
+    fn everdeep_futures_reservation_is_atomic_and_releases_on_fill_or_cancel() {
+        let currency: Currency = "RUB".parse().unwrap();
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let instrument: InstrumentId = "FUT.MOEX".parse().unwrap();
+        let scope = FinancialScope { dataset: "fixture".into(), environment: "backtest".into(), account: "MOEX-001".into() };
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "future".into(), instrument, effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
+                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) } },
+        }]).unwrap();
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(300)]).unwrap();
+        let mut orders = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let intent = |id: &str, position_id: &str, side| FuturesOrderIntent {
+            id: id.into(), position_id: position_id.into(), instrument, terms_id: "future".into(),
+            source_sha256: "a".repeat(64), formula, side, quantity: Decimal::ONE,
+            limit: Decimal::from(100), fee_bound: money(5), at: 2_u64.into(), expires_at: 5_u64.into(),
+        };
+        let first = intent("first", "long", Side::Buy);
+        let second = intent("second", "short", Side::Sell);
+        let snapshot = orders.reserve(&projection, &book, first.clone(), 2_u64.into()).unwrap();
+        assert_eq!(snapshot.order_reserve, money(155));
+        assert_eq!(snapshot.available().unwrap(), money(145));
+        assert!(orders.reserve(&projection, &book, second.clone(), 2_u64.into()).is_err());
+        assert_eq!(orders.collateral(&projection, &book, 2_u64.into()).unwrap(), snapshot);
+        orders.cancel("first", 2_u64.into()).unwrap();
+        assert!(orders.reserve(&projection, &book, first, 2_u64.into()).is_err());
+        assert_eq!(orders.reserve(&projection, &book, second, 2_u64.into()).unwrap().order_reserve, money(185));
+        let event = |price: i64, fee: i128| FinancialEvent {
+            scope: scope.clone(), event_id: "fill".into(), source_sha256: "b".repeat(64),
+            effective_at: 3_u64.into(), available_at: 3_u64.into(), sequence: 1, expected_revision: 0,
+            action: FinancialAction::Fill { position_id: "short".into(), instrument, terms_id: "future".into(),
+                treatment: PositionTreatment::Futures(formula), trade_id: "trade".into(),
+                delta: -Decimal::ONE, price: Decimal::from(price), accrued_per_bond: None, commission: money(fee) },
+        };
+        assert!(orders.execute(&mut projection, &book, "second", event(99, 5), 3_u64.into()).is_err());
+        assert!(orders.execute(&mut projection, &book, "second", event(100, 6), 3_u64.into()).is_err());
+        assert_eq!(projection.revision(), 0);
+        orders.execute(&mut projection, &book, "second", event(100, 5), 3_u64.into()).unwrap();
+        let after = orders.collateral(&projection, &book, 3_u64.into()).unwrap();
+        assert_eq!(after.cash, money(295));
+        assert_eq!(after.order_reserve, money(0));
+        assert_eq!(after.position_initial, money(180));
+        assert_eq!(after.position_maintenance, money(120));
+        assert_eq!(after.available().unwrap(), money(115));
+        assert!(orders.execute(&mut projection, &book, "second", event(100, 5), 3_u64.into()).is_err());
+
+        let mut other = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
+        let empty = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(300)]).unwrap();
+        other.reserve(&empty, &book, intent("expiring", "long", Side::Buy), 2_u64.into()).unwrap();
+        assert_eq!(other.expire(5_u64.into()).unwrap(), vec!["expiring".to_string()]);
+        assert_eq!(other.collateral(&empty, &book, 5_u64.into()).unwrap().order_reserve, money(0));
+    }
+}
