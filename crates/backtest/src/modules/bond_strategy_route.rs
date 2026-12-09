@@ -17,7 +17,22 @@
 
 use nautilus_common::messages::execution::{CancelOrder, SubmitOrder};
 use nautilus_core::UnixNanos;
-use nautilus_model::financial::{ExactMoney, PublishedBondQuote};
+use nautilus_model::{
+    financial::{ExactMoney, PublishedBondQuote, ReservedBondOrder},
+    identifiers::{ClientOrderId, InstrumentId},
+    types::Price,
+};
+
+use super::dated_bond_settlement::NativeBondExecution;
+
+/// A marketable reserved order at a single fully executable price.
+pub struct BondExecutionCandidate<'a> {
+    pub instrument: InstrumentId,
+    pub client_order_id: ClientOrderId,
+    pub reservation: &'a ReservedBondOrder,
+    pub clean_price: Price,
+    pub now: UnixNanos,
+}
 
 /// Independently supplied settlement-date quote and fee ceiling.
 #[derive(Clone, Debug)]
@@ -36,6 +51,15 @@ pub trait BondStrategyEvidence {
     /// # Errors
     /// Returns an error when the evidence is absent or not applicable.
     fn submission(&self, command: &SubmitOrder, now: UnixNanos) -> anyhow::Result<BondSubmissionEvidence>;
+
+    /// Opt in to automatic execution using independently sourced settlement
+    /// quote, fees and stable execution identities. None leaves the order open.
+    /// The default preserves explicit/manual execution for existing providers.
+    /// # Errors
+    /// Returns an error when the evidence source detects invalid data.
+    fn execution(&self, _candidate: &BondExecutionCandidate<'_>) -> anyhow::Result<Option<NativeBondExecution>> {
+        Ok(None)
+    }
 
     /// Provide the retained source digest for a cancellation command.
     ///
