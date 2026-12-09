@@ -103,7 +103,7 @@ enum Boundary {Detach(usize),Pay(usize)}
 struct State {
     next:usize,
     projection:FinancialProjection,
-    pending:Option<FinancialProjection>,
+    pending:Option<(FinancialProjection,usize)>,
     failed:bool,
 }
 
@@ -126,7 +126,7 @@ impl DatedDividendModule {
     /// Build a bounded, deterministic calendar and a separate exact claim ledger.
     ///
     /// # Errors
-    /// Rejects overlapping deadlines, duplicate rights, unknown terms, invalid
+    /// Rejects duplicate rights, unknown terms, invalid
     /// settlement windows and malformed publication clocks. No network access.
     pub fn new(venue:Venue,account:AccountId,dataset:String,terms:Vec<DatedTerms>,
         events:Vec<DatedDividend>)->anyhow::Result<Self>{
@@ -145,9 +145,15 @@ impl DatedDividendModule {
             schedule.push((event.detach_at(),Boundary::Detach(index)));
             schedule.push((event.payment_at,Boundary::Pay(index)));
         }
-        schedule.sort_unstable_by_key(|(at,_)|*at);
-        ensure!(schedule.windows(2).all(|w|w[0].0<w[1].0),
-            "simultaneous dividend deadlines require a multi-claim transaction");
+        // Detach before payment at equal timestamps; claim identity gives a
+        // deterministic order independent of the caller's input order.
+        schedule.sort_unstable_by(|(a,ab),(b,bb)|{
+            let key=|boundary:&Boundary|match boundary{
+                Boundary::Detach(i)=>(0,events[*i].claim_id.as_str()),
+                Boundary::Pay(i)=>(1,events[*i].claim_id.as_str()),
+            };
+            a.cmp(b).then_with(||key(ab).cmp(&key(bb)))
+        });
         Ok(Self{venue,account,scope,book,currency,events,schedule,
             state:RefCell::new(State{next:0,projection,pending:None,failed:false})})
     }
@@ -243,45 +249,63 @@ impl DatedDividendModule {
         ensure!(money.as_decimal()==amount,"dividend cannot be represented exactly");
         Ok((next,money))
     }
+
+    // Stage the complete timestamp against a private projection. A failed
+    // claim or an overflowing aggregate leaves the committed ledger untouched.
+    fn stage_batch<F>(&self,state:&State,at:UnixNanos,mut titles:F)
+        ->anyhow::Result<(FinancialProjection,Money,usize)>
+    where F:FnMut(&DatedDividend)->anyhow::Result<Vec<TitleMovement>>{
+        let mut next=state.projection.clone();
+        let mut total=Money::from_decimal_exact(Decimal::ZERO,self.currency)?;
+        let mut cursor=state.next;
+        while let Some(&(deadline,boundary))=self.schedule.get(cursor){
+            if deadline!=at{break;}
+            match boundary{
+                Boundary::Detach(index)=>{
+                    let dividend=&self.events[index];
+                    self.detach(&mut next,dividend,titles(dividend)?)?;
+                }
+                Boundary::Pay(index)=>{
+                    let (paid,money)=self.payment(&next,&self.events[index])?;
+                    total=total.checked_add(money).context("aggregate dividend overflow")?;
+                    next=paid;
+                }
+            }
+            cursor+=1;
+        }
+        ensure!(cursor>state.next,"no dividend boundary at requested timestamp");
+        Ok((next,total,cursor))
+    }
 }
 
 impl SimulationModule for DatedDividendModule {
-    fn scheduled_deadlines(&self)->Vec<UnixNanos>{self.schedule.iter().map(|(at,_)|*at).collect()}
+    fn scheduled_deadlines(&self)->Vec<UnixNanos>{
+        let mut deadlines:Vec<_>=self.schedule.iter().map(|(at,_)|*at).collect();
+        deadlines.dedup();
+        deadlines
+    }
     fn pre_process(&self,_:&Data)->anyhow::Result<()>{Ok(())}
     fn process(&self,ts_now:UnixNanos,ctx:&ExchangeContext)->anyhow::Result<SimulationModuleResult>{
         ensure!(ctx.venue==self.venue,"dividend venue mismatch");
         let mut state=self.state.borrow_mut();
         ensure!(!state.failed&&state.pending.is_none(),"dividend acknowledgement unresolved");
-        let Some(&(at,boundary))=self.schedule.get(state.next) else{return Ok(SimulationModuleResult::NotReady);};
+        let Some(&(at,_))=self.schedule.get(state.next) else{return Ok(SimulationModuleResult::NotReady);};
         ensure!(ts_now<=at,"missed dividend deadline");
         if ts_now<at{return Ok(SimulationModuleResult::NotReady);}
         let account=ctx.cache.account_for_venue(&ctx.venue).context("dividend account missing")?;
         ensure!(Account::id(&*account)==self.account&&Account::is_cash_account(&*account),
             "dividend account identity/type mismatch");
-        match boundary{
-            Boundary::Detach(index)=>{
-                let dividend=&self.events[index];
-                let titles=self.titles(ctx,dividend,at)?;
-                let mut next=state.projection.clone();
-                self.detach(&mut next,dividend,titles)?;
-                state.projection=next;
-                state.next+=1;
-                Ok(SimulationModuleResult::NotReady)
-            }
-            Boundary::Pay(index)=>{
-                let (next,money)=self.payment(&state.projection,&self.events[index])?;
-                let balance=account.balance(Some(self.currency)).context("RUB dividend wallet missing")?;
-                balance.total.checked_add(money).context("dividend balance overflow")?;
-                balance.free.checked_add(money).context("dividend free balance overflow")?;
-                if money.as_decimal().is_zero(){
-                    state.projection=next;
-                    state.next+=1;
-                    return Ok(SimulationModuleResult::NotReady);
-                }
-                state.pending=Some(next);
-                Ok(SimulationModuleResult::Completed(vec![money]))
-            }
+        let (next,money,cursor)=self.stage_batch(&state,at,|dividend|self.titles(ctx,dividend,at))?;
+        if money.as_decimal().is_zero(){
+            state.projection=next;
+            state.next=cursor;
+            return Ok(SimulationModuleResult::NotReady);
         }
+        let balance=account.balance(Some(self.currency)).context("RUB dividend wallet missing")?;
+        balance.total.checked_add(money).context("dividend balance overflow")?;
+        balance.free.checked_add(money).context("dividend free balance overflow")?;
+        state.pending=Some((next,cursor));
+        Ok(SimulationModuleResult::Completed(vec![money]))
     }
     fn acknowledge(&self,outcomes:&[AccountAdjustmentOutcome])->anyhow::Result<()>{
         let mut state=self.state.borrow_mut();
@@ -289,8 +313,9 @@ impl SimulationModule for DatedDividendModule {
             state.failed=true;
             anyhow::bail!("dividend cash application failed; reset required");
         }
-        state.projection=state.pending.take().context("dividend pending state missing")?;
-        state.next+=1;
+        let (next,cursor)=state.pending.take().context("dividend pending state missing")?;
+        state.projection=next;
+        state.next=cursor;
         Ok(())
     }
     fn log_diagnostics(&self)->anyhow::Result<()>{
@@ -346,6 +371,50 @@ mod tests {
         assert!(paid.claim("div").unwrap().settled());
         assert!(module.payment(&paid,&dividend).is_err());
         assert!(dividend.settled_at(8_u64.into()).is_err());
+    }
+    #[test]
+    fn moex_cash_schedule_dividend_batches_shared_deadlines_atomically(){
+        let (terms,first)=fixture();
+        let mut other_terms=terms.clone();
+        other_terms.id="other-terms".into();
+        other_terms.instrument="OTHER.MOEX".parse().unwrap();
+        let other=DatedDividend{claim_id:"other".into(),instrument:other_terms.instrument,
+            terms_id:other_terms.id.clone(),amount_per_unit:Decimal::from(2),..first.clone()};
+        let module=DatedDividendModule::new(Venue::from("MOEX"),AccountId::from("MOEX-001"),
+            "fixture".into(),vec![terms,other_terms],vec![other,first]).unwrap();
+        assert_eq!(module.scheduled_deadlines(),vec![7_u64.into(),10_u64.into()]);
+        let titles=|_:&DatedDividend|Ok(vec![TitleMovement{title_id:"trade".into(),
+            position_id:"p".into(),quantity:Decimal::from(10),acquired_basis_nanos:0,
+            trade_at:2_u64.into(),settled_at:5_u64.into()}]);
+        {
+            let mut state=module.state.borrow_mut();
+            // The second detach fails after the first was staged.
+            assert!(module.stage_batch(&state,7_u64.into(),|d|{
+                ensure!(d.claim_id!="other","missing second title history");
+                titles(d)
+            }).is_err());
+            assert_eq!(state.next,0);
+            assert!(state.projection.claim("div").is_none());
+            let (next,money,cursor)=module.stage_batch(&state,7_u64.into(),titles).unwrap();
+            assert_eq!(money.as_decimal(),Decimal::ZERO);
+            assert_eq!(cursor,2);
+            state.projection=next;
+            state.next=cursor;
+            let (paid,total,cursor)=module.stage_batch(&state,10_u64.into(),|_|{
+                anyhow::bail!("payment must not require title history")
+            }).unwrap();
+            assert_eq!(total.as_decimal(),Decimal::new(325,1));
+            assert_eq!(cursor,4);
+            assert!(!state.projection.claim("div").unwrap().settled());
+            state.pending=Some((paid,cursor));
+        }
+        module.acknowledge(&[AccountAdjustmentOutcome::Applied]).unwrap();
+        assert_eq!(module.state.borrow().next,4);
+        assert!(module.claim("div").unwrap().2);
+        assert!(module.claim("other").unwrap().2);
+        module.reset().unwrap();
+        assert!(module.claim("div").is_none());
+        assert_eq!(module.state.borrow().next,0);
     }
     #[test]
     fn moex_cash_schedule_dividend_rejects_unknown_calendar_and_lookahead(){
