@@ -440,6 +440,7 @@ impl Portfolio {
         push_bounded(&mut state.portfolio_snapshots, account_id, snapshot.clone(), SNAPSHOT_BUFFER_CAP);
         state.bond_snapshot_revisions.insert(account_id, exact.revision);
         drop(state);
+        drop(account);
         drop(cache);
         msgbus::publish_portfolio_snapshot(format!("events.portfolio.{account_id}").into(), &snapshot);
         Ok(exact)
