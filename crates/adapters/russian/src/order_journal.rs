@@ -69,6 +69,7 @@ pub struct OrderJournal {
     private_sessions: HashMap<UUID4,(String,u64,UnixNanos)>,
     private_trades: HashMap<(String,String),RetainedTrade>,
     private_states:HashMap<String,PrivateOrderState>,
+    private_request_aliases:HashMap<String,String>,
 }
 
 impl std::fmt::Debug for OrderJournal {
@@ -94,7 +95,7 @@ impl OrderJournal {
         Self { file, account: account.to_owned(), bytes: 0, poisoned: false,
             entries: HashMap::new(), clients: HashMap::new(), aliases: HashMap::new(),
             cancellations: HashMap::new(), cancelled_targets: HashSet::new(),
-            private_sessions:HashMap::new(),private_trades:HashMap::new(),private_states:HashMap::new() }
+            private_sessions:HashMap::new(),private_trades:HashMap::new(),private_states:HashMap::new(),private_request_aliases:HashMap::new() }
     }
 
     /// Create a new sandbox journal; never truncate or replace an existing one.
@@ -250,6 +251,9 @@ impl OrderJournal {
             Record::Observe(obs) => {
                 let entry = self.entries.get(&obs.request_id).context("unknown order observation")?;
                 obs.validate_retained(&entry.order)?;
+                ensure!(self.private_request_aliases.get(obs.request_id.as_str())
+                    .is_none_or(|venue|venue==&obs.venue_order_id),
+                    "unary alias conflicts with retained private request");
                 if let Some(state)=self.private_states.get(&obs.venue_order_id){
                     state.matches_order(&entry.order)?;
                     ensure!(!state.status.is_terminal()||(obs.status==state.status&&obs.lots_executed==state.executed),
@@ -282,6 +286,11 @@ impl OrderJournal {
                         "private state session chronology mismatch");
                 }
                 if let Some(prior)=self.private_states.get(&state.venue_order_id){state.follows(prior)?;}
+                if let Some(request)=&state.request_id{
+                    ensure!(self.private_request_aliases.get(request)
+                        .is_none_or(|venue|venue==&state.venue_order_id),
+                        "private request has conflicting venue identities");
+                }
                 let by_request=state.request_id.as_ref().and_then(|s|self.entries.iter()
                     .find(|(id,_)|id.as_str()==s).map(|(id,_)|*id));
                 let by_venue=self.aliases.get(&state.venue_order_id).copied();
@@ -366,6 +375,9 @@ impl OrderJournal {
                         .or_insert_with(||RetainedTrade{venue_order_id:state.venue_order_id.clone(),
                             side:state.side,fact:fact.clone()});
                 }
+                if let Some(request)=&state.request_id{
+                    self.private_request_aliases.insert(request.clone(),state.venue_order_id.clone());
+                }
                 self.private_states.insert(state.venue_order_id.clone(),state);
             }
             Record::PrivateTrades(batch) => {
@@ -439,6 +451,51 @@ impl OrderJournal {
 mod tests {
     use super::*;
     use crate::orders::tests::prepared;
+
+    #[test]
+    fn private_order_state_checks_identity_and_terminal_conflicts_after_replay(){
+        use crate::orders::BrokerOrderStatus;
+        use nautilus_model::enums::OrderSide;
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("states.jsonl");
+        let order=prepared();
+        let mut journal=OrderJournal::create(&path,order.account()).unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        let state=PrivateOrderState{session:UUID4::new(),ordinal:2,stream_id:"orders".into(),
+            account:order.account().into(),venue_order_id:"venue".into(),
+            request_id:Some(order.request_id().to_string()),instrument_uid:order.uid().into(),
+            side:OrderSide::Buy,status:BrokerOrderStatus::New,order_type:1,time_in_force:1,
+            lot_size:10,requested:2,executed:0,left:2,cancelled:0,
+            created_at:12_u64.into(),completion_at:None,received_at:13_u64.into(),trades:vec![]};
+        journal.observe_private_state(state.clone()).unwrap();
+        assert!(journal.request_for_venue("venue").is_none());
+        let mut conflict=state.clone();
+        conflict.ordinal=3;
+        conflict.venue_order_id="another".into();
+        assert!(journal.observe_private_state(conflict).is_err());
+        let mut filled=state;
+        filled.ordinal=3;
+        filled.status=BrokerOrderStatus::Filled;
+        filled.executed=2;
+        filled.left=0;
+        filled.completion_at=Some(14_u64.into());
+        filled.received_at=15_u64.into();
+        filled.trades=vec![PrivateTrade{trade_id:"actual".into(),quantity:20,
+            quote_nanos:100_250_000_000,execution_at:14_u64.into()}];
+        journal.observe_private_state(filled.clone()).unwrap();
+        drop(journal);
+        let mut journal=OrderJournal::reopen(&path,order.account()).unwrap();
+        assert_eq!(journal.private_state("venue"),Some(&filled));
+        let mut obs=BrokerOrderObservation{request_id:order.request_id(),venue_order_id:"venue".into(),
+            status:BrokerOrderStatus::Cancelled,lots_requested:2,lots_executed:0,
+            actual_commission:None,stages:vec![],observed_at:16_u64.into(),
+            order_date:Some(12_u64.into())};
+        assert!(journal.observe(obs.clone()).is_err());
+        obs.status=BrokerOrderStatus::Filled;
+        obs.lots_executed=2;
+        journal.observe(obs).unwrap();
+        assert_eq!(journal.private_trades_for(order.request_id()).unwrap(),filled.trades);
+    }
 
     #[test]
     fn private_trades_survive_restart_and_conflicting_ids_are_refused(){

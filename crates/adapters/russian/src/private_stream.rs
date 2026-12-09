@@ -487,6 +487,25 @@ mod tests{
         assert!(gate.accept(trades(),now).is_err());
     }
     #[test]
+    fn private_state_preserves_separate_creation_and_completion_clocks(){
+        let mut gate=Gate::new("a".into());
+        let now=13_000_000_000_u64.into();
+        gate.accept(ack(),now).unwrap();
+        let row=wire::OrderState{order_id:"venue".into(),request_id:Some("request".into()),
+            created_at:ts(10),status:1,lot_size:10,direction:1,time_in_force:1,order_type:1,
+            account_id:"a".into(),requested:2,executed:2,left:0,cancelled:0,
+            completion_time:ts(12),instrument_uid:"uid".into(),trades:vec![wire::Trade{
+                time:ts(12),price:Some(wire::Quotation{units:100,nano:0}),quantity:20,trade_id:"trade".into()}]};
+        let state=decode_state(row.clone(),&gate,now).unwrap();
+        assert_eq!(state.created_at.as_u64(),10_000_000_000);
+        assert_eq!(state.completion_at.unwrap().as_u64(),12_000_000_000);
+        assert_eq!(state.trades[0].quantity,20);
+        let mut wrong=row;
+        wrong.left=1;
+        assert!(decode_state(wrong,&gate,now).is_err());
+    }
+
+    #[test]
     fn request_uses_account_and_pinned_heartbeat_field(){
         assert_eq!(wire::Request{accounts:vec!["a".into()],ping_delay_ms:Some(5000)}.encode_to_vec(),
             vec![0x0a,1,b'a',0x78,0x88,0x27]);
