@@ -2,12 +2,14 @@
 //! Explicitly read-only until account/risk authority and durable fill application
 //! are integrated. Incomplete venue coverage is an error, not a flat inventory.
 
-use std::{any::Any,cell::RefCell,rc::Rc,path::PathBuf,collections::HashSet};
+use std::{any::Any,cell::RefCell,rc::Rc,path::PathBuf,collections::HashSet,sync::Arc,time::Duration};
 use anyhow::{Context,ensure};
 use async_trait::async_trait;
 use nautilus_common::{
     cache::CacheView,clock::Clock,clients::ExecutionClient,
     factories::{ClientConfig,ExecutionClientFactory},
+    live::runner::try_get_exec_event_sender,
+    messages::{ExecutionEvent,execution::ExecutionReport},
     messages::execution::{SubmitOrder,SubmitOrderList,ModifyOrder,BatchModifyOrders,
         CancelOrder,CancelAllOrders,BatchCancelOrders,QueryOrder,QueryAccount,
         GenerateOrderStatusReport,GenerateOrderStatusReports,GenerateFillReports,GeneratePositionStatusReports},
@@ -20,6 +22,7 @@ use nautilus_model::{
     types::{AccountBalance,MarginBalance},
 };
 use tokio::sync::Mutex;
+use nautilus_live::task::TaskGroup;
 use crate::{execution::SandboxOrderClient,provider::VerifiedInstrument};
 
 /// Read-only sandbox reconciliation configuration; the journal must already exist.
@@ -42,7 +45,8 @@ impl ClientConfig for TBankReconciliationConfig {
 pub struct TBankReconciliationClient {
     id:ClientId,
     account:AccountId,
-    inner:Mutex<SandboxOrderClient>,
+    inner:Arc<Mutex<SandboxOrderClient>>,
+    tasks:TaskGroup,
     instruments:Vec<VerifiedInstrument>,
     max_pages:usize,
     connected:bool,
@@ -60,7 +64,7 @@ impl TBankReconciliationClient {
         let account=AccountId::new_checked(format!("TBANK_SANDBOX-{}",config.broker_account))?;
         let inner=SandboxOrderClient::reopen(&config.journal_path,&config.broker_account,
             config.token.clone(),config.timeout_secs)?;
-        Ok(Self{id,account,inner:Mutex::new(inner),instruments:config.instruments.clone(),
+        Ok(Self{id,account,inner:Arc::new(Mutex::new(inner)),tasks:TaskGroup::new(),instruments:config.instruments.clone(),
             max_pages:config.max_operation_pages,connected:false})
     }
     fn ready(&self)->anyhow::Result<()>{
@@ -110,16 +114,25 @@ impl ExecutionClient for TBankReconciliationClient{
     fn generate_account_state(&self,_:Vec<AccountBalance>,_:Vec<MarginBalance>,_:bool,
         _:UnixNanos,_:Option<Params>)->anyhow::Result<()>{blocked()}
     fn start(&mut self)->anyhow::Result<()>{Ok(())}
-    fn stop(&mut self)->anyhow::Result<()>{self.connected=false;Ok(())}
+    fn stop(&mut self)->anyhow::Result<()>{self.connected=false;self.tasks.abort();Ok(())}
     fn reset(&mut self)->anyhow::Result<()>{self.stop()}
     fn dispose(&mut self)->anyhow::Result<()>{self.stop()}
     async fn connect(&mut self)->anyhow::Result<()>{
         self.connected=false;
-        self.inner.get_mut().account_access().await?;
+        if !self.tasks.is_open(){
+            self.tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
+            self.tasks.start_generation()?;
+        }
+        self.inner.lock().await.account_access().await?;
         self.connected=true;
         Ok(())
     }
-    async fn disconnect(&mut self)->anyhow::Result<()>{self.stop()}
+    async fn disconnect(&mut self)->anyhow::Result<()>{
+        self.connected=false;
+        self.tasks.begin_shutdown();
+        self.tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
+        Ok(())
+    }
     fn submit_order(&self,_:SubmitOrder)->anyhow::Result<()>{blocked()}
     fn submit_order_list(&self,_:SubmitOrderList)->anyhow::Result<()>{blocked()}
     fn modify_order(&self,_:ModifyOrder)->anyhow::Result<()>{blocked()}
@@ -128,7 +141,50 @@ impl ExecutionClient for TBankReconciliationClient{
     fn cancel_all_orders(&self,_:CancelAllOrders)->anyhow::Result<()>{blocked()}
     fn batch_cancel_orders(&self,_:BatchCancelOrders)->anyhow::Result<()>{blocked()}
     fn query_account(&self,_:QueryAccount)->anyhow::Result<()>{blocked()}
-    fn query_order(&self,_:QueryOrder)->anyhow::Result<()>{blocked()}
+    fn query_order(&self,cmd:QueryOrder)->anyhow::Result<()>{
+        self.ready()?;
+        ensure!(cmd.params.is_none()&&cmd.client_id.is_none_or(|id|id==self.id),
+            "unsupported query parameters or client identity");
+        ensure!(self.tasks.len()<4,"execution query capacity exhausted");
+        // Validate scope on the core thread before starting an owned worker.
+        let inner=self.inner.try_lock().context("another reconciliation is in progress")?;
+        let id=self.find(&inner,Some(cmd.client_order_id),cmd.venue_order_id)?;
+        let order=inner.journal().order(id).context("missing original request")?;
+        ensure!(order.instrument()==cmd.instrument_id,"query instrument mismatch");
+        let verified=self.instruments.iter().find(|v|v.manifest.mapping.instrument==cmd.instrument_id)
+            .context("missing verified instrument")?.clone();
+        drop(inner);
+        let sender=try_get_exec_event_sender().context("execution event sender unavailable")?;
+        let inner=Arc::clone(&self.inner);
+        let account=self.account;
+        let pages=self.max_pages;
+        let cancel=self.tasks.cancellation_token();
+        self.tasks.spawn(async move {
+            let result=tokio::select!{
+                biased;
+                ()=cancel.cancelled()=>return,
+                result=async{
+                    let mut owner=inner.lock().await;
+                    let obs=owner.recover(id).await?;
+                    let order=owner.journal().order(id).context("missing retained request")?;
+                    let report=crate::reports::order_report(account,order,&obs)?;
+                    // Incomplete partial fills are not fabricated from the
+                    // cumulative quantity. Wait for actual terminal costs.
+                    let fills=owner.fills_for_observation(account,id,&obs,&verified,pages).await?;
+                    Ok::<_,anyhow::Error>((report,fills))
+                }=>result,
+            };
+            match result{
+                Ok((report,fills)) if !cancel.is_cancelled()=>{
+                    let event=ExecutionEvent::Report(ExecutionReport::OrderWithFills(Box::new(report),fills));
+                    if sender.send(event).is_err(){log::error!("execution report receiver closed");}
+                }
+                Err(error)=>log::warn!("T-Bank order reconciliation withheld: {error:#}"),
+                _=>{}
+            }
+        })?;
+        Ok(())
+    }
     async fn generate_order_status_report(&self,cmd:&GenerateOrderStatusReport)
         ->anyhow::Result<Option<OrderStatusReport>>{
         self.ready()?;

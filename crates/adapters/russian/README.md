@@ -90,3 +90,7 @@ When retained private trades are present, terminal spot recovery now checks thei
 ### Private order states
 
 The pinned OrderStateStream subset now captures account-scoped cumulative order state, native trade facts and separate creation/completion/receipt clocks. Journal v2 accepts an additive PrivateState record; no automatic order adoption or event publication occurs. Conflicting terminal states, immutable intent mismatches and changed genuine trade facts fail closed. Unknown orders remain evidence. Live endpoint behavior is not verified.
+
+### Native query dispatch
+
+The read-only ExecutionClient now accepts scoped QueryOrder commands, collects a single recovered order observation and its matched terminal fill costs in an owned, bounded task, and sends a combined OrderWithFills report to the native execution event channel. Partial executions without terminal actual cost coverage are withheld. The journal persists order observations before dispatch. Delivery is not a durable execution-engine acknowledgement; repeated queries may return the same genuine Trade IDs. No submit/cancel command routing, account adoption, or live trading readiness is enabled.

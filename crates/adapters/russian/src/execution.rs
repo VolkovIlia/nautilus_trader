@@ -139,6 +139,14 @@ impl SandboxOrderClient {
         request_id:UUID4,verified:&crate::provider::VerifiedInstrument,max_pages:usize)
         ->anyhow::Result<Vec<nautilus_model::reports::FillReport>>{
         let obs=self.recover(request_id).await?;
+        self.fills_for_observation(account,request_id,&obs,verified,max_pages).await
+    }
+
+    // Build reports from exactly the same cumulative observation as the order
+    // report; do not perform a second state read between order and fill reports.
+    pub(crate) async fn fills_for_observation(&self,account:nautilus_model::identifiers::AccountId,
+        request_id:UUID4,obs:&BrokerOrderObservation,verified:&crate::provider::VerifiedInstrument,
+        max_pages:usize)->anyhow::Result<Vec<nautilus_model::reports::FillReport>>{
         if obs.lots_executed==0 {return Ok(Vec::new());}
         let order=self.journal.order(request_id).context("unknown original request")?;
         let stages=self.journal.stages(request_id).context("missing stage inventory")?;
@@ -148,8 +156,8 @@ impl SandboxOrderClient {
         if !private.is_empty(){
             crate::reports::verify_private_spot(order,&stages,&private,verified)?;
         }
-        let matched=crate::reconciliation::terminal_costs(&self.client,order,&obs,&stages,verified,max_pages).await?;
-        crate::reports::fill_reports(account,order,&obs,&matched)
+        let matched=crate::reconciliation::terminal_costs(&self.client,order,obs,&stages,verified,max_pages).await?;
+        crate::reports::fill_reports(account,order,obs,&matched)
     }
 
     pub(crate) async fn active_requests(&self)->anyhow::Result<std::collections::HashSet<String>>{
