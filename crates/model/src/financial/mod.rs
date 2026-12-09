@@ -20,8 +20,11 @@
 
 mod arithmetic;
 mod terms;
+mod wire;
 
 pub use terms::{
     BondConsideration, DatedTerms, ExactMoney, MarginKind, MarginRates, MoneyTerms, QuantityUnit,
     QuoteConvention, Side, TermsBook, VariationFormula, variation_margin,
 };
+
+pub use wire::calculate_published_terms;
