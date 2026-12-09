@@ -24,7 +24,7 @@ use nautilus_core::UnixNanos;
 use nautilus_common::{cache::Cache, messages::execution::{SubmitOrder, CancelOrder, futures::FuturesCommandLane}};
 use nautilus_model::orders::Order;
 use nautilus_risk::engine::RiskEngine;
-use nautilus_execution::matching_engine::bond::{BondReplayDepth, FuturesFillPreview, preview_reserved_futures_limit, preview_reserved_futures_slice};
+use nautilus_execution::matching_engine::bond::{BondReplayDepth, FuturesFillPreview, preview_reserved_futures_limit, preview_reserved_futures_slice, preview_cash_futures_liquidation};
 use nautilus_model::{
     accounts::AccountAny,
     data::{Data, OrderBookDelta, OrderBookDeltas},
@@ -89,6 +89,13 @@ pub struct FuturesReplayFillEvidence {
 pub trait FuturesReplayEvidence: Debug {
     fn execution(&self, order: &FuturesOrderIntent, preview: &FuturesFillPreview, at: UnixNanos)
         -> anyhow::Result<Option<FuturesReplayFillEvidence>>;
+
+    /// Evidence for a forced reduction is separate from strategy order fills.
+    /// The default never invents an execution or fee.
+    fn liquidation(&self, _position_id: &str, _preview: &FuturesFillPreview, _at: UnixNanos)
+        -> anyhow::Result<Option<FuturesReplayFillEvidence>> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +103,7 @@ struct MarketMatching {
     instrument: InstrumentId,
     max_age_ns: u64,
     partial: bool,
+    liquidate: bool,
     evidence: Rc<dyn FuturesReplayEvidence>,
 }
 
@@ -323,7 +331,7 @@ impl DatedFuturesClearingModule {
                 ScheduledFuturesOrderAction::Reserve(order) => order.instrument == instrument,
                 ScheduledFuturesOrderAction::Cancel { .. } => true,
             }), "market matching requires isolated single-instrument intents without confirmed fills");
-        self.matching = Some(MarketMatching { instrument, max_age_ns, partial: false, evidence });
+        self.matching = Some(MarketMatching { instrument, max_age_ns, partial: false, liquidate: false, evidence });
         self.initial.depth = Some(BondReplayDepth::new(instrument));
         self.state.get_mut().committed = self.initial.clone();
         Ok(self)
@@ -334,6 +342,18 @@ impl DatedFuturesClearingModule {
     /// distinct point-in-time fee/trade evidence.
     pub fn with_partial_market_matching(mut self) -> anyhow::Result<Self> {
         self.matching.as_mut().context("enable market matching first")?.partial = true;
+        Ok(self)
+    }
+
+    /// Opt in to cash maintenance liquidation on visible L3 updates.
+    /// Every best-level slice requires independently supplied execution evidence;
+    /// funded/initial-only deficits never trigger this policy.
+    ///
+    /// # Errors
+    /// Requires an isolated market replay configuration.
+    pub fn with_market_liquidation(mut self) -> anyhow::Result<Self> {
+        self.matching.as_mut().context("enable market matching first")?.liquidate = true;
+        self.cancel_on_margin_call = true;
         Ok(self)
     }
 
@@ -559,9 +579,72 @@ impl DatedFuturesClearingModule {
             && state.last_market_match != Some(at)
     }
 
+    fn cash_maintenance_breach(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<bool> {
+        let status = state.reservations.collateral(&state.projection, &self.book, at)?.cash_status();
+        Ok(matches!(status, FuturesCashMarginStatus::MaintenanceDeficit
+            | FuturesCashMarginStatus::NegativeCash))
+    }
+
+    fn liquidate_market(&self, state: &mut ReplayState, config: &MarketMatching, at: UnixNanos)
+        -> anyhow::Result<()> {
+        let orders: Vec<_> = state.reservations.orders().cloned().collect();
+        for order in orders {
+            state.reservations.cancel(&order.id, at)?;
+            self.observe(state, &order, at, Transition::Canceled)?;
+        }
+        let positions: BTreeSet<_> = state.projection.positions()
+            .filter(|(_, position)| !position.quantity().is_zero())
+            .map(|(id, _)| id.to_owned()).collect();
+        let mut slices = 0_usize;
+        for id in positions {
+            while self.cash_maintenance_breach(state, at)? {
+                let position = state.projection.position(&id).context("missing liquidation position")?;
+                if position.quantity().is_zero() { break; }
+                ensure!(position.instrument() == config.instrument, "foreign liquidation position");
+                let PositionTreatment::Futures(formula) = position.treatment()
+                    else { anyhow::bail!("non-futures liquidation position"); };
+                let terms = self.book.resolve(config.instrument, at, at)?;
+                let depth = state.depth.as_mut().context("missing futures executable depth")?;
+                let Some(preview) = preview_cash_futures_liquidation(depth.book(), &state.projection,
+                    &self.book, &id, at, config.max_age_ns)? else { break; };
+                let Some(evidence) = config.evidence.liquidation(&id, &preview, at)? else { break; };
+                ensure!(slices < 4096, "futures liquidation slice budget exceeded");
+                slices += 1;
+                ensure!(!evidence.available_at.is_zero() && evidence.available_at <= at
+                    && !evidence.trade_id.is_empty() && evidence.trade_id.len() <= 480,
+                    "invalid or future liquidation evidence");
+                let quantity = preview.quantity.as_decimal();
+                let delta = if position.quantity().is_sign_negative() { quantity } else { -quantity };
+                let event = FinancialEvent {
+                    scope: state.projection.scope().clone(),
+                    event_id: format!("futures-liquidation:{}", evidence.trade_id),
+                    source_sha256: evidence.source_sha256, effective_at: at, available_at: at,
+                    sequence: state.projection.last_sequence().unwrap_or(0).checked_add(1)
+                        .context("futures liquidation sequence overflow")?,
+                    expected_revision: state.projection.revision(),
+                    action: FinancialAction::Fill {
+                        position_id: id.clone(), instrument: config.instrument,
+                        terms_id: terms.id.clone(), treatment: PositionTreatment::Futures(formula),
+                        trade_id: evidence.trade_id, delta, price: preview.price.as_decimal(),
+                        accrued_per_bond: None, commission: evidence.commission,
+                    },
+                };
+                ensure!(depth.execute_futures_liquidation(&mut state.reservations,
+                    &mut state.projection, &self.book, event, at, config.max_age_ns)?.is_some(),
+                    "futures liquidation depth changed during staged match");
+            }
+        }
+        Ok(())
+    }
+
     fn match_market(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
         if !self.market_due(state, at) { return Ok(()); }
         let config = self.matching.as_ref().context("missing futures matching config")?;
+        if config.liquidate && self.cash_maintenance_breach(state, at)? {
+            self.liquidate_market(state, config, at)?;
+            state.last_market_match = Some(at);
+            return Ok(());
+        }
         let mut orders: Vec<_> = state.reservations.orders().cloned().collect();
         // Sides consume disjoint books. More aggressive price then admission
         // time and stable identity within each side; no passive queue fills.
