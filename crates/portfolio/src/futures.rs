@@ -71,6 +71,32 @@ pub struct FuturesAccountSnapshot {
     pub exposures: Vec<FuturesExposure>,
 }
 
+/// Economic risk status, distinct from settled-cash admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuturesEquityMarginStatus {
+    Funded,
+    InitialDeficit,
+    MaintenanceDeficit,
+    NegativeEquity,
+}
+
+impl FuturesAccountSnapshot {
+    /// Compare marked equity against gross collateral requirements. Pending
+    /// order reserves affect admission but never economic equity itself.
+    #[must_use]
+    pub fn equity_margin_status(&self) -> FuturesEquityMarginStatus {
+        if self.equity_nanos < 0 {
+            FuturesEquityMarginStatus::NegativeEquity
+        } else if self.equity_nanos < self.maintenance_margin_nanos {
+            FuturesEquityMarginStatus::MaintenanceDeficit
+        } else if self.equity_nanos < self.required_collateral_nanos {
+            FuturesEquityMarginStatus::InitialDeficit
+        } else {
+            FuturesEquityMarginStatus::Funded
+        }
+    }
+}
+
 fn add(a: i128, b: i128) -> anyhow::Result<i128> { a.checked_add(b).context("futures valuation overflow") }
 fn sub(a: i128, b: i128) -> anyhow::Result<i128> { a.checked_sub(b).context("futures valuation overflow") }
 
@@ -199,6 +225,16 @@ mod tests {
         assert_eq!(before.realized_nanos, money(-2).amount_nanos);
         assert_eq!(before.equity_nanos, money(1098).amount_nanos);
         assert_eq!(before.exposures[0].gross_notional_nanos, money(1100).amount_nanos);
+        assert_eq!(before.equity_margin_status(), FuturesEquityMarginStatus::Funded);
+        let stressed = value_account(&projection, &reservations, &book, account, currency,
+            &[mark(3, 5)], 3_u64.into(), 0).unwrap();
+        assert_eq!(stressed.cash_nanos, money(998).amount_nanos);
+        assert_eq!(stressed.equity_nanos, money(48).amount_nanos);
+        assert_eq!(stressed.equity_margin_status(), FuturesEquityMarginStatus::MaintenanceDeficit);
+        let insolvent = value_account(&projection, &reservations, &book, account, currency,
+            &[mark(3, 0)], 3_u64.into(), 0).unwrap();
+        assert_eq!(insolvent.equity_nanos, money(-2).amount_nanos);
+        assert_eq!(insolvent.equity_margin_status(), FuturesEquityMarginStatus::NegativeEquity);
         assert!(value_account(&projection, &reservations, &book, account, currency, &[], 3_u64.into(), 0).is_err());
         assert!(value_account(&projection, &reservations, &book, account, currency, &[mark(4, 110)], 3_u64.into(), 10).is_err());
         let mut clearing = FuturesClearingSchedule::new(scope.clone(), currency, vec![FuturesClearingSession {
