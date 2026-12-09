@@ -31,7 +31,7 @@ mod wire;
 pub use accrual::DayCount;
 pub use claims::{ClaimPayment, CouponAccrual, Entitlement, FinancialClaim, RightKind, TitleMovement};
 pub use position::{FinancialPosition, PositionEffects, PositionTreatment};
-pub use projection::{CashAuthority, CashReason, FeeCorrection, FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope};
+pub use projection::{CashAuthority, CashReason, DeferredOptionFill, DeferredPremium, PremiumFunding, FeeCorrection, FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope};
 pub use replay::{FinancialArchive, capture_financial_archive, restore_financial_archive};
 pub use terms::{
     BondConsideration, DatedTerms, ExactMoney, MarginKind, MarginRates, MoneyTerms, QuantityUnit,

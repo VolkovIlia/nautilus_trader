@@ -85,6 +85,8 @@ pub enum FinancialAction {
     DetachRight(Entitlement),
     PayRight(ClaimPayment),
     SettleDerivative(super::TerminalSettlement),
+    DeferredOptionFill(DeferredOptionFill),
+    PayPremium { claim_id: String, instrument: InstrumentId },
     CorrectFee(FeeCorrection),
     /// A sourced external cash transfer or tax debit; not a trade or coupon event.
     ExternalCash {
@@ -126,6 +128,40 @@ impl TradeFee {
             Ok(vec![(self.remaining.clone(), cost)])
         }
     }
+}
+
+/// Funding policy must be explicit for a deferred premium obligation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum PremiumFunding {
+    FullCash,
+    ExplicitCredit,
+}
+
+/// Genuine premium option fill whose consideration is payable later.
+/// Crossing zero requires a separate, explicit multi-cycle event (not yet supported).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DeferredOptionFill {
+    pub claim_id: String,
+    pub position_id: String,
+    pub instrument: InstrumentId,
+    pub terms_id: String,
+    pub trade_id: String,
+    pub delta: Decimal,
+    pub price: Decimal,
+    pub commission: ExactMoney,
+    pub payment_at: UnixNanos,
+    pub funding: PremiumFunding,
+}
+
+/// Retained premium payable or receivable, separate from earnings and attached position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeferredPremium {
+    pub instrument: InstrumentId,
+    pub amount: ExactMoney,
+    pub payment_at: UnixNanos,
+    pub reserved_cash: ExactMoney,
+    pub settled: bool,
+    available_at: UnixNanos,
 }
 
 /// Only explicitly supported non-trade cash movements.
@@ -177,6 +213,7 @@ pub struct FinancialProjection {
     positions: HashMap<String, PositionRecord>,
     trades: HashMap<(InstrumentId, String), TradeFee>,
     claims: HashMap<String, FinancialClaim>,
+    premiums: HashMap<String, DeferredPremium>,
     rights: HashSet<(InstrumentId, RightKind, UnixNanos, UnixNanos)>,
     receipts: HashMap<String, (FinancialEvent, FinancialReceipt)>,
 }
@@ -223,7 +260,7 @@ impl FinancialProjection {
                 "duplicate opening cash currency");
         }
         Ok(Self { scope, authority, revision: 0, last_sequence: None, last_effective: None,
-            balances, opening_cash, positions: HashMap::new(), trades: HashMap::new(), claims: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
+            balances, opening_cash, positions: HashMap::new(), trades: HashMap::new(), claims: HashMap::new(), premiums: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
     }
 
     // Serialize admitted events in receipt order, rather than arbitrary map order.
@@ -250,6 +287,11 @@ impl FinancialProjection {
     #[must_use]
     pub fn claim(&self, id: &str) -> Option<&FinancialClaim> {
         self.claims.get(id)
+    }
+
+    #[must_use]
+    pub fn premium(&self, id: &str) -> Option<&DeferredPremium> {
+        self.premiums.get(id)
     }
 
     /// Applies a staged transition. Identical event replay returns its old receipt;
@@ -280,6 +322,7 @@ impl FinancialProjection {
         let mut trade = None;
         let mut reported = None;
         let mut claim = None;
+        let mut premium = None;
         let mut right = None;
         let changes = match &event.action {
             FinancialAction::Fill { position_id, instrument, terms_id, treatment, trade_id,
@@ -362,7 +405,7 @@ impl FinancialProjection {
                 effects(effect)
             }
             FinancialAction::DetachRight(e) => {
-                ensure!(!self.claims.contains_key(&e.claim_id), "claim already detached");
+                ensure!(!self.claims.contains_key(&e.claim_id) && !self.premiums.contains_key(&e.claim_id), "claim already detached");
                 let key = (e.instrument, e.kind, e.record_at, e.ex_at);
                 ensure!(!self.rights.contains(&key), "right already detached for cutoff");
                 let terms = book.resolve(e.instrument, event.effective_at, event.available_at)?;
@@ -441,6 +484,48 @@ impl FinancialProjection {
                 trade = Some((key, next));
                 vec![cash]
             }
+            FinancialAction::DeferredOptionFill(f) => {
+                ensure!(valid_identity(&f.claim_id) && valid_identity(&f.position_id) &&
+                    valid_identity(&f.trade_id), "invalid deferred fill identity");
+                ensure!(event.effective_at <= f.payment_at &&
+                    !self.premiums.contains_key(&f.claim_id) && !self.claims.contains_key(&f.claim_id),
+                    "invalid premium schedule or duplicate claim");
+                let key = (f.instrument, f.trade_id.clone());
+                ensure!(!self.trades.contains_key(&key), "trade already applied");
+                let terms = book.resolve(f.instrument, event.effective_at, event.available_at)?;
+                ensure!(terms.id == f.terms_id, "deferred premium terms mismatch");
+                let empty = FinancialPosition::empty(f.instrument, PositionTreatment::PremiumOption, terms.money.currency);
+                let prior = self.positions.get(&f.position_id).map_or(&empty, |r| &r.state);
+                ensure!(prior.instrument() == f.instrument && prior.treatment() == PositionTreatment::PremiumOption,
+                    "premium position identity/treatment mismatch");
+                let (state, effect) = prior.prepare_fill(terms.money, &f.trade_id, event.effective_at,
+                    f.delta, f.price, None, f.commission)?;
+                let amount = effect.consideration;
+                let reserved = if f.funding == PremiumFunding::FullCash && amount.amount_nanos < 0 {
+                    amount.amount_nanos.checked_neg().context("premium funding overflow")?
+                } else { 0 };
+                premium = Some((f.claim_id.clone(), DeferredPremium {
+                    instrument: f.instrument, amount, payment_at: f.payment_at,
+                    reserved_cash: ExactMoney { currency: amount.currency, amount_nanos: reserved },
+                    settled: false, available_at: event.available_at,
+                }));
+                replacements.push((f.position_id.clone(), PositionRecord { state, terms_id: f.terms_id.clone() }));
+                trade = Some((key, TradeFee { latest_event: event.event_id.clone(), total: f.commission,
+                    closing: None, remaining: f.position_id.clone(), whole: f.delta.abs() }));
+                // Actual commission posts at the fill; premium cash is deferred.
+                vec![effect.commission.context("missing actual fee")?]
+            }
+            FinancialAction::PayPremium { claim_id, instrument } => {
+                let prior = self.premiums.get(claim_id).context("missing deferred premium")?;
+                ensure!(!prior.settled && prior.instrument == *instrument &&
+                    event.effective_at >= prior.payment_at && event.available_at >= prior.available_at,
+                    "premium payment ownership, status or schedule mismatch");
+                let mut next = prior.clone();
+                next.settled = true;
+                next.reserved_cash.amount_nanos = 0;
+                premium = Some((claim_id.clone(), next));
+                vec![prior.amount]
+            }
             FinancialAction::SettleDerivative(instruction) => {
                 let prior = self.positions.get(&instruction.position_id).context("missing derivative position")?;
                 let terms = book.resolve(instruction.instrument, event.effective_at, event.available_at)?;
@@ -509,6 +594,9 @@ impl FinancialProjection {
         }
         if let Some(key) = right {
             self.rights.insert(key);
+        }
+        if let Some((id, state)) = premium {
+            self.premiums.insert(id, state);
         }
         self.balances.extend(staged);
         if let Some(money) = reported {
@@ -626,6 +714,41 @@ mod tests {
         assert_eq!(p.balance(rub()), Some(1_229_999_999_988));
         assert_eq!(p.apply(&book, flip).unwrap(), receipt);
         assert_eq!(p.revision(), 2);
+    }
+
+    #[test]
+    fn deferred_premium_payment_posts_once_and_replays_after_restart() {
+        use super::super::{capture_financial_archive, restore_financial_archive};
+        let book = book();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 1_000_000_000_000)]).unwrap();
+        let base = event(rub());
+        let fill = FinancialEvent { action: FinancialAction::DeferredOptionFill(DeferredOptionFill {
+            claim_id: "premium".into(), position_id: "opt".into(), instrument: id(),
+            terms_id: "t".into(), trade_id: "opt-open".into(), delta: Decimal::from(2),
+            price: Decimal::from(5), commission: money(rub(), 7),
+            payment_at: 10_u64.into(), funding: PremiumFunding::FullCash,
+        }), ..base.clone() };
+        assert_eq!(p.apply(&book, fill).unwrap().calculated_effects, vec![money(rub(), -7)]);
+        assert_eq!(p.balance(rub()), Some(999_999_999_993));
+        assert_eq!(p.premium("premium").unwrap().reserved_cash.amount_nanos, 10_000_000_000);
+        let pay = FinancialEvent { event_id: "pay-premium".into(), sequence: 2, expected_revision: 1,
+            effective_at: 10_u64.into(), available_at: 10_u64.into(),
+            action: FinancialAction::PayPremium { claim_id: "premium".into(), instrument: id() },
+            ..base };
+        let early = FinancialEvent { effective_at: 9_u64.into(), ..pay.clone() };
+        assert!(p.apply(&book, early).is_err());
+        let receipt = p.apply(&book, pay.clone()).unwrap();
+        assert_eq!(receipt.calculated_effects, vec![money(rub(), -10_000_000_000)]);
+        assert_eq!(p.position("opt").unwrap().realized(rub()), -7);
+        assert_eq!(p.balance(rub()), Some(989_999_999_993));
+        assert!(p.premium("premium").unwrap().settled);
+        let archive = capture_financial_archive(&p, &book).unwrap();
+        let (mut restored, terms) = restore_financial_archive(&archive.bytes, &archive.blake3,
+            &scope(), CashAuthority::Calculated, archive.revision).unwrap();
+        assert_eq!(restored.premium("premium"), p.premium("premium"));
+        assert_eq!(restored.apply(&terms, pay).unwrap(), receipt);
+        assert_eq!(restored.balance(rub()), p.balance(rub()));
     }
 
     #[test]
