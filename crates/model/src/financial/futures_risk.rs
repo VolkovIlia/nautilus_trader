@@ -65,6 +65,31 @@ impl FuturesCollateral {
     }
 }
 
+/// Cash-based collateral classification. Between clearing boundaries this
+/// is not a mark-to-market equity assessment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuturesCashMarginStatus {
+    Funded,
+    InitialDeficit,
+    MaintenanceDeficit,
+    NegativeCash,
+}
+
+impl FuturesCollateral {
+    #[must_use]
+    pub fn cash_status(self) -> FuturesCashMarginStatus {
+        if self.cash.amount_nanos < 0 {
+            FuturesCashMarginStatus::NegativeCash
+        } else if self.cash.amount_nanos < self.position_maintenance.amount_nanos {
+            FuturesCashMarginStatus::MaintenanceDeficit
+        } else if self.cash.amount_nanos < self.required.amount_nanos {
+            FuturesCashMarginStatus::InitialDeficit
+        } else {
+            FuturesCashMarginStatus::Funded
+        }
+    }
+}
+
 /// In-memory reservation owner. Intents and cancellations are not journaled
 /// by FinancialProjection; this book is not a durable recovery mechanism.
 #[derive(Clone, Debug)]
@@ -218,6 +243,49 @@ impl FuturesOrderReservations {
         for id in &ids { self.open.remove(id); }
         self.last_at = Some(now);
         Ok(ids)
+    }
+
+    /// Apply a sourced forced reduction on an underfunded cash account.
+    /// All active orders must be canceled first. No additional reserve is
+    /// required to close risk, and the remaining account may still be in deficit.
+    /// The matching owner must separately stage actual executable liquidity.
+    ///
+    /// # Errors
+    /// Rejects funded/initial-only deficits, risk increases, flips, stale terms,
+    /// mismatched evidence or duplicate trades. Financial state is atomic.
+    pub fn execute_cash_liquidation(&mut self, projection: &mut FinancialProjection,
+        book: &TermsBook, event: FinancialEvent, now: UnixNanos) -> anyhow::Result<FinancialReceipt> {
+        self.check(projection, now)?;
+        ensure!(self.open.is_empty(), "cancel all active orders before futures liquidation");
+        let before = self.collateral(projection, book, now)?;
+        ensure!(matches!(before.cash_status(), FuturesCashMarginStatus::MaintenanceDeficit
+            | FuturesCashMarginStatus::NegativeCash), "no cash maintenance breach");
+        let FinancialAction::Fill { position_id, instrument, terms_id, treatment,
+            delta, price, accrued_per_bond, commission, .. } = &event.action
+            else { anyhow::bail!("liquidation requires explicit futures fill"); };
+        let position = projection.position(position_id).context("missing liquidation position")?;
+        let terms = book.resolve(*instrument, now, now)?;
+        let quantity = position.quantity();
+        ensure!(event.effective_at == now && event.available_at == now
+            && position.instrument() == *instrument && position.treatment() == *treatment
+            && matches!(treatment, PositionTreatment::Futures(_))
+            && !quantity.is_zero() && !delta.is_zero()
+            && quantity.is_sign_negative() != delta.is_sign_negative()
+            && delta.abs() <= quantity.abs() && terms.id == *terms_id
+            && delta.abs().checked_rem(terms.money.lot_size).is_some_and(|r| r.is_zero())
+            && accrued_per_bond.is_none() && commission.currency == self.currency
+            && commission.amount_nanos >= 0, "liquidation must strictly reduce the retained futures cycle");
+        terms.money.consideration(*price, delta.abs(), QuantityUnit::Native)?;
+        let mut staged = projection.clone();
+        let receipt = staged.apply(book, event)?;
+        ensure!(receipt.revision > projection.revision(), "duplicate futures liquidation");
+        let after = self.collateral(&staged, book, now)?;
+        ensure!(after.position_initial.amount_nanos <= before.position_initial.amount_nanos
+            && after.position_maintenance.amount_nanos <= before.position_maintenance.amount_nanos,
+            "liquidation increased position collateral requirement");
+        *projection = staged;
+        self.last_at = Some(now);
+        Ok(receipt)
     }
 
     /// Admit an independently evidenced full fill. The exact position and
@@ -382,6 +450,40 @@ mod tests {
         assert_eq!(wallet.balance(currency), Some(money(995).amount_nanos));
         assert_eq!(wallet.position("short").unwrap().quantity(), Decimal::from(-2));
         assert!(partial.order("partial").is_none());
+
+        // A separate short account falls below maintenance at clearing.
+        // Closing it does not require the impossible additional order reserve.
+        let mut stressed = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(200)]).unwrap();
+        let mut forced = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
+        stressed.apply(&book, event(100, 0)).unwrap();
+        let clearing = FinancialEvent {
+            scope: scope.clone(), event_id: "clearing".into(), source_sha256: "a".repeat(64),
+            effective_at: 4_u64.into(), available_at: 4_u64.into(), sequence: 2, expected_revision: 1,
+            action: FinancialAction::Clearing { position_id: "short".into(), instrument,
+                terms_id: "future".into(), price: Decimal::from(110) },
+        };
+        stressed.apply(&book, clearing).unwrap();
+        assert_eq!(forced.collateral(&stressed, &book, 4_u64.into()).unwrap().cash_status(),
+            FuturesCashMarginStatus::MaintenanceDeficit);
+        let mut exit = event(110, 1);
+        exit.event_id = "forced-close".into();
+        exit.effective_at = 5_u64.into();
+        exit.available_at = 5_u64.into();
+        exit.sequence = 3;
+        exit.expected_revision = 2;
+        if let FinancialAction::Fill { delta, trade_id, .. } = &mut exit.action {
+            *delta = -Decimal::ONE;
+            *trade_id = "forced-trade".into();
+        }
+        assert!(forced.execute_cash_liquidation(&mut stressed, &book, exit.clone(), 5_u64.into()).is_err());
+        assert_eq!(stressed.revision(), 2);
+        if let FinancialAction::Fill { delta, .. } = &mut exit.action { *delta = Decimal::ONE; }
+        forced.execute_cash_liquidation(&mut stressed, &book, exit.clone(), 5_u64.into()).unwrap();
+        assert_eq!(stressed.balance(currency), Some(money(99).amount_nanos));
+        assert_eq!(stressed.position("short").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(forced.collateral(&stressed, &book, 5_u64.into()).unwrap().cash_status(),
+            FuturesCashMarginStatus::Funded);
+        assert!(forced.execute_cash_liquidation(&mut stressed, &book, exit, 5_u64.into()).is_err());
 
         let mut other = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
         let empty = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(300)]).unwrap();
