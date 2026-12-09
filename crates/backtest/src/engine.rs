@@ -4924,7 +4924,7 @@ mod tests {
             marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
                 source_sha256: "a".repeat(64), available_at: 3_u64.into(), price: Decimal::from(110), formula }] };
         let module = Rc::new(DatedFuturesClearingModule::new(venue, account, "futures-test".into(),
-            money(1000), vec![terms], vec![fill("open", 2, 1, 100), fill("close", 4, -1, 120)],
+            money(1000), vec![terms], vec![fill("open", 2, 1, 100), fill("close", 5, -1, 120)],
             vec![session]).unwrap());
         engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
             .oms_type(OmsType::Netting).account_type(AccountType::Margin).book_type(BookType::L1_MBP)
@@ -4932,7 +4932,19 @@ mod tests {
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
             .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
         for _ in 0..2 {
-            engine.run(Some(1_u64.into()), Some(5_u64.into()), None, false).unwrap();
+            let cache = engine.kernel.cache.clone();
+            let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+                let cache = cache.borrow();
+                let native = cache.account_for_venue(&venue).unwrap();
+                let balance = native.balance(Some(currency)).unwrap();
+                assert_eq!(balance.total, Money::from("1100 RUB"));
+                assert_eq!(balance.locked, Money::from("150 RUB"));
+                assert_eq!(balance.free, Money::from("950 RUB"));
+            });
+            engine.kernel.clock.borrow_mut().set_time_alert_ns(
+                "test-futures-margin-lock", 4_u64.into(), Some(TimeEventCallback::from(callback)), Some(false),
+            ).unwrap();
+            engine.run(Some(1_u64.into()), Some(6_u64.into()), None, false).unwrap();
             assert_eq!(module.applied_count(), 1);
             let report = module.last_clearing().unwrap();
             assert_eq!(report.variation, money(100));
@@ -4943,7 +4955,10 @@ mod tests {
                 let cache = engine.kernel.cache.borrow();
                 assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
                 let native = cache.account_for_venue(&venue).unwrap();
-                assert_eq!(native.balance(Some(currency)).unwrap().total, Money::from("1200 RUB"));
+                let balance = native.balance(Some(currency)).unwrap();
+                assert_eq!(balance.total, Money::from("1200 RUB"));
+                assert_eq!(balance.free, balance.total);
+                assert!(balance.locked.is_zero());
             }
             engine.reset().unwrap();
             assert_eq!(module.applied_count(), 0);
