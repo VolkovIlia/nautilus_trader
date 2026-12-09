@@ -939,9 +939,25 @@ impl DynamicBondSettlementModule {
     /// Rejects missing depth, inconsistent evidence or financial admission errors.
     pub fn match_registered_replay(&self, lane: &BondCommandLane, execution: NativeBondExecution)
         -> anyhow::Result<Option<super::bond_order_notifications::BondOrderNotification>> {
+        self.match_registered_replay_quantity(lane, execution, None)
+    }
+
+    /// Execute a strictly smaller, independently evidenced quantity at a single price.
+    /// The order's remaining quantity and unused fee ceiling stay reserved.
+    /// # Errors
+    /// Rejects invalid quantities, missing depth, inconsistent evidence or collateral.
+    pub fn match_registered_partial(&self, lane: &BondCommandLane, execution: NativeBondExecution,
+        quantity: Decimal,
+    ) -> anyhow::Result<Option<super::bond_order_notifications::BondOrderNotification>> {
+        self.match_registered_replay_quantity(lane, execution, Some(quantity))
+    }
+
+    fn match_registered_replay_quantity(&self, lane: &BondCommandLane, execution: NativeBondExecution,
+        partial: Option<Decimal>,
+    ) -> anyhow::Result<Option<super::bond_order_notifications::BondOrderNotification>> {
         let mut slot = self.replay_depth.try_borrow_mut().context("bond replay already borrowed")?;
         let depth = slot.as_mut().context("missing registered bond replay")?;
-        let result = self.stage_replay_match(lane, depth, execution)?;
+        let result = self.stage_replay_match(lane, depth, execution, partial)?;
         drop(slot);
         if let Some((notification, mirrored)) = result {
             if mirrored { Self::publish_native_notifications(std::slice::from_ref(&notification)); }
@@ -959,7 +975,7 @@ impl DynamicBondSettlementModule {
         execution: NativeBondExecution,
     ) -> anyhow::Result<Option<super::bond_order_notifications::BondOrderNotification>> {
         ensure!(self.replay_depth.borrow().is_none(), "registered bond replay requires its owned depth");
-        let result = self.stage_replay_match(lane, depth, execution)?;
+        let result = self.stage_replay_match(lane, depth, execution, None)?;
         if let Some((notification, mirrored)) = result {
             if mirrored { Self::publish_native_notifications(std::slice::from_ref(&notification)); }
             Ok(Some(notification))
@@ -968,15 +984,22 @@ impl DynamicBondSettlementModule {
 
     fn stage_replay_match(&self, lane: &BondCommandLane,
         depth: &mut nautilus_execution::matching_engine::bond::BondReplayDepth,
-        execution: NativeBondExecution,
+        execution: NativeBondExecution, partial: Option<Decimal>,
     ) -> anyhow::Result<Option<(super::bond_order_notifications::BondOrderNotification, bool)>> {
         ensure!(execution.instrument.venue == self.venue && execution.instrument == depth.book().instrument_id,
             "native bond match outside venue/instrument");
         let now = self.clock.borrow().timestamp_ns();
         let mut state = self.state.borrow_mut();
         let clock = self.native_command_clock(lane, &state, now, execution.source_sha256)?;
-        let event = lane.execution_event(execution.command_id, execution.instrument,
+        let mut event = lane.execution_event(execution.command_id, execution.instrument,
             execution.client_order_id, execution.trade_id, execution.quote, execution.commission, &clock)?;
+        if let Some(quantity) = partial {
+            let FinancialAction::ExecuteReservedBondOrder { order_id, trade_id, quote, commission } = event.action
+                else { anyhow::bail!("unexpected native bond execution action"); };
+            event.action = FinancialAction::PartiallyExecuteReservedBondOrder {
+                order_id, trade_id, quote, commission, quantity,
+            };
+        }
         let mut staged = state.projection.clone();
         let mut staged_depth = depth.clone();
         let Some(_) = staged_depth.execute(&mut staged, &self.book, event, now, execution.max_age_ns)?
@@ -1009,7 +1032,8 @@ impl DynamicBondSettlementModule {
             FinancialAction::ReserveBondOrder { bond, .. } => ensure!(
                 bond.id().venue == self.venue && bond.currency() == self.opening.currency,
                 "bond command outside isolated venue/currency"),
-            FinancialAction::ExecuteReservedBondOrder { quote, .. } => ensure!(
+            FinancialAction::ExecuteReservedBondOrder { quote, .. }
+            | FinancialAction::PartiallyExecuteReservedBondOrder { quote, .. } => ensure!(
                 quote.instrument.venue == self.venue, "bond execution outside venue"),
             FinancialAction::CancelBondOrder { .. } => (),
             _ => anyhow::bail!("unsupported dynamic bond command"),
