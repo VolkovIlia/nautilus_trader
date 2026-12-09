@@ -5158,7 +5158,7 @@ mod tests {
             observed_at: at, available_at: at, price: Decimal::from(price), formula,
         };
         let marks = if future_only { vec![mark(end, 120_i64)] }
-            else { vec![mark(middle, 110_i64), mark(end, 120_i64)] };
+            else { vec![mark(middle, 110_i64), mark(end, 105_i64)] };
         let module = Rc::new(DatedFuturesClearingModule::new(venue, account, "futures-equity".into(),
             money(1000), vec![terms], vec![fill], vec![session]).unwrap()
             .with_equity_sampling(marks, 0).unwrap());
@@ -5186,11 +5186,25 @@ mod tests {
                 assert_eq!(samples[2].ts_event, end);
                 assert_eq!(samples[0].total_equity, vec![Money::from("1000 RUB")]);
                 assert_eq!(samples[1].total_equity, vec![Money::from("1100 RUB")]);
-                assert_eq!(samples[2].total_equity, vec![Money::from("1200 RUB")]);
+                assert_eq!(samples[2].total_equity, vec![Money::from("1050 RUB")]);
                 let analyzer = portfolio.try_analyzer().unwrap();
-                assert!((analyzer.total_pnl(Some(&currency), None).unwrap() - 200.0).abs() < 1e-8);
+                assert!((analyzer.total_pnl(Some(&currency), None).unwrap() - 50.0).abs() < 1e-8);
                 assert!(!analyzer.portfolio_returns().is_empty());
             }
+            let reports = engine.futures_run_reports().unwrap();
+            assert_eq!(reports.len(), 1);
+            let report = &reports[0];
+            assert_eq!(report.at, end);
+            assert!(!report.cash_default && !report.failed);
+            assert_eq!(report.cash_debt_nanos, 0);
+            let exact = report.valuation.as_ref().unwrap();
+            assert_eq!(exact.equity_nanos, money(1050).amount_nanos);
+            assert_eq!(exact.unrealized_nanos, money(-50).amount_nanos);
+            assert_eq!(exact.exposures[0].gross_notional_nanos, money(1050).amount_nanos);
+            let drawdown = report.sampled_drawdown.as_ref().unwrap();
+            assert_eq!(drawdown.samples, 3);
+            assert_eq!(drawdown.peak_equity_nanos, money(1100).amount_nanos);
+            assert_eq!(drawdown.max_drawdown_nanos, money(50).amount_nanos);
             engine.reset().unwrap();
             assert!(engine.kernel.portfolio.borrow().snapshots(&account).is_empty());
             assert_eq!(module.projection().revision(), 0);
@@ -5276,6 +5290,17 @@ mod tests {
                 assert_eq!(outcome.projection.position("short").unwrap().quantity(), -Decimal::ONE);
                 assert_eq!(outcome.margin_calls.len(), 1);
                 assert_eq!(outcome.margin_calls[0].canceled_orders, vec!["pending".to_string()]);
+                let reports = engine.futures_run_reports().unwrap();
+                assert_eq!(reports.len(), 1);
+                let report = &reports[0];
+                assert!(report.cash_default && report.failed);
+                assert_eq!(report.at, 4_u64.into());
+                assert_eq!(report.cash_debt_nanos, money(100).amount_nanos);
+                assert_eq!(report.acknowledged_revision, 1);
+                assert_eq!(report.revision, 2);
+                assert_eq!(report.residual[0].quantity, -Decimal::ONE);
+                assert!(report.valuation.is_none() && report.valuation_error.is_some());
+                assert!(report.sampled_drawdown.is_none());
                 // Native wallet and committed journal remain at the last
                 // acknowledged boundary, not a fictional zero-cash settlement.
                 assert_eq!(module.projection().revision(), 1);
