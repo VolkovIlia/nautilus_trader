@@ -120,6 +120,7 @@ struct FuturesSampleSchedule {
     deadlines: Vec<UnixNanos>,
     next: usize,
     opened: bool,
+    drawdown: Option<FuturesSampledDrawdown>,
 }
 
 impl FuturesEquitySampling {
@@ -135,7 +136,7 @@ impl FuturesEquitySampling {
         }
         deadlines.push(end);
         *self.schedule.borrow_mut() = FuturesSampleSchedule {
-            start: Some(start), deadlines, next: 0, opened: false,
+            start: Some(start), deadlines, next: 0, opened: false, drawdown: None,
         };
         Ok(())
     }
@@ -200,6 +201,54 @@ pub struct FuturesLiquidationReport {
     pub residual: Vec<FuturesLiquidationResidual>,
 }
 
+/// Absolute drawdown over observed equity samples, in currency nanos.
+/// No intraday extrema or unobserved values are inferred.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FuturesSampledDrawdown {
+    pub samples: usize,
+    pub peak_equity_nanos: i128,
+    pub max_drawdown_nanos: i128,
+    pub last_at: UnixNanos,
+}
+
+impl FuturesSampledDrawdown {
+    fn push(previous: Option<&Self>, at: UnixNanos, equity: i128) -> anyhow::Result<Self> {
+        if let Some(previous) = previous {
+            ensure!(at > previous.last_at, "non-increasing futures equity sample clock");
+            let peak = previous.peak_equity_nanos.max(equity);
+            Ok(Self {
+                samples: previous.samples.checked_add(1).context("equity sample count overflow")?,
+                peak_equity_nanos: peak,
+                max_drawdown_nanos: previous.max_drawdown_nanos.max(
+                    peak.checked_sub(equity).context("equity drawdown overflow")?),
+                last_at: at,
+            })
+        } else {
+            Ok(Self { samples: 1, peak_equity_nanos: equity, max_drawdown_nanos: 0, last_at: at })
+        }
+    }
+}
+
+/// Read-only economic report, independent of the generic native wallet stats.
+/// A default is an unacknowledged terminal financial journal, not a successful
+/// run. Missing marks leave equity unavailable rather than equating it to cash.
+#[derive(Clone, Debug)]
+pub struct FuturesRunReport {
+    pub account: AccountId,
+    pub at: UnixNanos,
+    pub revision: u64,
+    pub acknowledged_revision: u64,
+    pub cash_default: bool,
+    pub failed: bool,
+    pub collateral: FuturesCollateral,
+    pub cash_debt_nanos: i128,
+    pub residual: Vec<FuturesLiquidationResidual>,
+    pub liquidation_report: Option<FuturesLiquidationReport>,
+    pub valuation: Option<FuturesAccountSnapshot>,
+    pub valuation_error: Option<String>,
+    pub sampled_drawdown: Option<FuturesSampledDrawdown>,
+}
+
 /// Terminal negative-cash outcome. The staged projection contains the
 /// actual loss and residual positions, but was not acknowledged by the
 /// nonnegative native wallet. It must not be reported as a successful run.
@@ -211,6 +260,7 @@ pub struct FuturesCashDefault {
     pub projection: FinancialProjection,
     pub margin_calls: Vec<FuturesMarginCall>,
     pub liquidation_report: Option<FuturesLiquidationReport>,
+    reservations: FuturesOrderReservations,
 }
 
 #[derive(Clone, Debug)]
@@ -535,7 +585,7 @@ impl DatedFuturesClearingModule {
             state.cash_default = Some(FuturesCashDefault {
                 at, acknowledged_revision: state.committed.projection.revision(),
                 collateral, projection: next.projection, margin_calls: next.margin_calls,
-                liquidation_report: next.liquidation_report,
+                liquidation_report: next.liquidation_report, reservations: next.reservations,
             });
             state.failed = true;
             self.runtime_open.set(false);
@@ -876,6 +926,60 @@ impl DatedFuturesClearingModule {
         Ok(())
     }
 
+    /// Evaluate the last financial state at an explicit report clock, or the
+    /// terminal default clock. No native wallet reconciliation is attempted
+    /// for the unacknowledged default journal.
+    ///
+    /// # Errors
+    /// Rejects invalid report clocks and arithmetic/collateral failures.
+    pub fn run_report(&self, at: UnixNanos) -> anyhow::Result<FuturesRunReport> {
+        let state = self.state.borrow();
+        ensure!(state.pending.is_none(), "futures acknowledgement unresolved");
+        let (projection, reservations, at, liquidation_report) = if let Some(default) = &state.cash_default {
+            (&default.projection, &default.reservations, default.at, default.liquidation_report.clone())
+        } else {
+            (&state.committed.projection, &state.committed.reservations, at,
+                state.committed.liquidation_report.clone())
+        };
+        let collateral = reservations.collateral(projection, &self.book, at)?;
+        let cash_debt_nanos = collateral.cash.amount_nanos.min(0).checked_neg().context("cash debt overflow")?;
+        let mut residual: Vec<_> = projection.positions().filter(|(_, position)| !position.quantity().is_zero())
+            .map(|(id, position)| FuturesLiquidationResidual {
+                position_id: id.to_owned(), instrument: position.instrument(), quantity: position.quantity(),
+                blocked_by: None,
+            }).collect();
+        residual.sort_by(|a, b| a.position_id.cmp(&b.position_id));
+        let valuation_result = (|| {
+            let (marks, max_age) = if residual.is_empty() {
+                (Vec::new(), 0)
+            } else {
+                let sampling = self.equity_sampling.as_ref().context("no independent futures valuation marks configured")?;
+                (sampling.marks_at(projection, at)?, sampling.max_age_ns)
+            };
+            nautilus_portfolio::futures::value_account(projection, reservations, &self.book,
+                self.account, self.opening.currency, &marks, at, max_age)
+        })();
+        let (valuation, valuation_error) = match valuation_result {
+            Ok(value) => (Some(value), None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
+        let mut sampled_drawdown = self.equity_sampling.as_ref()
+            .and_then(|sampling| sampling.schedule.borrow().drawdown.clone());
+        // Include an independently valued default endpoint, if there was an
+        // opening sample. Do not silently substitute cash for missing equity.
+        if let (Some(previous), Some(value)) = (&sampled_drawdown, &valuation) {
+            if state.cash_default.is_some() && at > previous.last_at {
+                sampled_drawdown = Some(FuturesSampledDrawdown::push(Some(previous), at, value.equity_nanos)?);
+            }
+        }
+        Ok(FuturesRunReport {
+            account: self.account, at, revision: projection.revision(),
+            acknowledged_revision: state.committed.projection.revision(),
+            cash_default: state.cash_default.is_some(), failed: state.failed, collateral, cash_debt_nanos,
+            residual, liquidation_report, valuation, valuation_error, sampled_drawdown,
+        })
+    }
+
     /// Latest acknowledged automatic liquidation outcome. A terminal failed
     /// attempt, if any, is instead available through cash_default().
     #[must_use]
@@ -981,6 +1085,10 @@ impl DatedFuturesClearingModule {
 }
 
 impl SimulationModule for DatedFuturesClearingModule {
+    fn futures_run_report(&self, at: UnixNanos) -> anyhow::Result<Option<FuturesRunReport>> {
+        self.run_report(at).map(Some)
+    }
+
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> {
         let mut deadlines = self.deadlines.clone();
         if let Some(sampling) = &self.equity_sampling {
@@ -1007,8 +1115,10 @@ impl SimulationModule for DatedFuturesClearingModule {
                 ensure!(schedule.start == Some(at) && !schedule.opened, "invalid futures opening sample");
             }
             ensure!(portfolio.clock().borrow().timestamp_ns() == at, "futures portfolio clock mismatch");
-            self.record_portfolio_snapshot(portfolio, &[], sampling.max_age_ns)?;
-            sampling.schedule.borrow_mut().opened = true;
+            let exact = self.record_portfolio_snapshot(portfolio, &[], sampling.max_age_ns)?;
+            let mut schedule = sampling.schedule.borrow_mut();
+            schedule.drawdown = Some(FuturesSampledDrawdown::push(None, at, exact.equity_nanos)?);
+            schedule.opened = true;
         }
         self.runtime_open.set(self.runtime_contract.borrow().is_some());
         Ok(())
@@ -1025,8 +1135,10 @@ impl SimulationModule for DatedFuturesClearingModule {
         }
         ensure!(portfolio.clock().borrow().timestamp_ns() == at, "futures portfolio clock mismatch");
         let marks = sampling.marks_at(&self.state.borrow().committed.projection, at)?;
-        self.record_portfolio_snapshot(portfolio, &marks, sampling.max_age_ns)?;
-        sampling.schedule.borrow_mut().next += 1;
+        let exact = self.record_portfolio_snapshot(portfolio, &marks, sampling.max_age_ns)?;
+        let mut schedule = sampling.schedule.borrow_mut();
+        schedule.drawdown = Some(FuturesSampledDrawdown::push(schedule.drawdown.as_ref(), at, exact.equity_nanos)?);
+        schedule.next += 1;
         Ok(())
     }
 
