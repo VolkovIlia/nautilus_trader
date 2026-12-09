@@ -514,6 +514,23 @@ impl BacktestEngine {
         })
     }
 
+    /// Register the explicit runtime futures command lane with native order
+    /// cache mirrors. The strategy must initialize its orders in Cache before
+    /// submission. Generic order-event dispatch and generic positions remain disabled.
+    ///
+    /// # Errors
+    /// Rejects incompatible runtime registration or persistent/mixed order cache.
+    pub fn register_futures_runtime_with_cache(
+        &mut self,
+        module: Rc<crate::modules::dated_futures_clearing::DatedFuturesClearingModule>,
+        contract: nautilus_model::instruments::FuturesContract,
+        lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
+    ) -> anyhow::Result<FuturesRuntimeCommands> {
+        let runtime = self.register_futures_runtime(module.clone(), contract, lane)?;
+        module.attach_runtime_cache(self.kernel.cache.clone())?;
+        Ok(runtime)
+    }
+
     /// Changes the fill model for the specified venue.
     pub fn change_fill_model(&mut self, venue: Venue, fill_model: FillModelHandle) {
         if let Some(exchange) = self.venues.get_mut(&venue) {
@@ -5314,7 +5331,9 @@ mod tests {
     }
 
     #[rstest]
-    fn moex_cash_schedule_futures_runtime_commands_match_and_expire() {
+    #[case(false)]
+    #[case(true)]
+    fn moex_cash_schedule_futures_runtime_commands_match_and_expire(#[case] mirror: bool) {
         use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule, FuturesReplayEvidence, FuturesReplayFillEvidence};
         use nautilus_common::messages::execution::{SubmitOrder, CancelOrder, futures::FuturesCommandLane};
         use nautilus_model::financial::{TermsBook, FuturesOrderIntent};
@@ -5354,12 +5373,12 @@ mod tests {
             let command = SubmitOrder::new(lane.trader_id, None, lane.strategy_id, instrument,
                 client_order_id, order.init_event().clone(), None, Some(PositionId::from(position)),
                 None, UUID4::new(), at, None);
-            command
+            (command, order)
         };
-        let buy = submit("BUY", "P", 2, 9, OrderSide::Buy, "100");
-        let sell = submit("SELL", "P", 6, 9, OrderSide::Sell, "120");
-        let expires = submit("EXPIRE", "OTHER", 2, 4, OrderSide::Sell, "100");
-        let canceled = submit("CANCEL", "THIRD", 2, 9, OrderSide::Buy, "90");
+        let (buy, buy_order) = submit("BUY", "P", 2, 9, OrderSide::Buy, "100");
+        let (sell, sell_order) = submit("SELL", "P", 6, 9, OrderSide::Sell, "120");
+        let (expires, expires_order) = submit("EXPIRE", "OTHER", 2, 4, OrderSide::Sell, "100");
+        let (canceled, canceled_order) = submit("CANCEL", "THIRD", 2, 9, OrderSide::Buy, "90");
         let position_id = lane.submit_intent(&buy, &book, formula, money(5), 2_u64.into()).unwrap().position_id;
         let cancel = CancelOrder::new(lane.trader_id, None, lane.strategy_id, instrument,
             canceled.client_order_id, None, UUID4::new(), 3_u64.into(), None, None);
@@ -5393,7 +5412,11 @@ mod tests {
             .currency(currency).price_precision(0).price_increment(Price::from("1"))
             .multiplier(Quantity::from(1)).lot_size(Quantity::from(1))
             .ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();
-        let runtime = engine.register_futures_runtime(module.clone(), contract, lane).unwrap();
+        let runtime = if mirror {
+            engine.register_futures_runtime_with_cache(module.clone(), contract, lane).unwrap()
+        } else {
+            engine.register_futures_runtime(module.clone(), contract, lane).unwrap()
+        };
         let ask = BookOrder::new(OrderSide::Sell, Price::from("100"), Quantity::from(1), 1);
         let bid = BookOrder::new(OrderSide::Buy, Price::from("120"), Quantity::from(1), 2);
         engine.add_data(vec![
@@ -5410,7 +5433,14 @@ mod tests {
             let expires = expires.clone();
             let canceled = canceled.clone();
             let commands = runtime.clone();
+            let cache = engine.kernel.cache.clone();
+            let initial_orders = [buy_order.clone(), expires_order.clone(), canceled_order.clone()];
             let open: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+                if mirror {
+                    for (order, command) in initial_orders.iter().zip([&buy, &expires, &canceled]) {
+                        cache.borrow_mut().add_order(order.clone(), command.position_id, None, false).unwrap();
+                    }
+                }
                 commands.submit(&buy, formula, money(5)).unwrap();
                 commands.submit(&expires, formula, money(5)).unwrap();
                 commands.submit(&canceled, formula, money(5)).unwrap();
@@ -5429,8 +5459,13 @@ mod tests {
                 "test-futures-runtime-cancel", 3_u64.into(), Some(TimeEventCallback::from(cancel_callback)), Some(false),
             ).unwrap();
             let sell = sell.clone();
+            let sell_order = sell_order.clone();
+            let cache = engine.kernel.cache.clone();
             let commands = runtime.clone();
             let close: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+                if mirror {
+                    cache.borrow_mut().add_order(sell_order.clone(), sell.position_id, None, false).unwrap();
+                }
                 commands.submit(&sell, formula, money(5)).unwrap();
             });
             engine.kernel.clock.borrow_mut().set_time_alert_ns(
@@ -5479,6 +5514,13 @@ mod tests {
             {
                 let cache = engine.kernel.cache.borrow();
                 assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
+                if mirror {
+                    use nautilus_model::enums::OrderStatus;
+                    for (id, status) in [("BUY", OrderStatus::Filled), ("SELL", OrderStatus::Filled),
+                        ("EXPIRE", OrderStatus::Expired), ("CANCEL", OrderStatus::Canceled)] {
+                        assert_eq!(cache.order(&ClientOrderId::from(id)).unwrap().status(), status);
+                    }
+                }
                 let native = cache.account_for_venue(&venue).unwrap();
                 let balance = native.balance(Some(currency)).unwrap();
                 assert_eq!(balance.total, Money::from("1200 RUB"));
