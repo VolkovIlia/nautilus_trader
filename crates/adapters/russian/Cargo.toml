@@ -18,6 +18,8 @@ workspace = true
 [features]
 default = ["high-precision"]
 high-precision = ["nautilus-model/high-precision"]
+python = ["dep:pyo3", "dep:pyo3-async-runtimes", "dep:pyo3-stub-gen", "nautilus-model/python", "nautilus-core/python"]
+extension-module = ["python", "pyo3/extension-module"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -34,3 +36,7 @@ rust_decimal = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 url = { workspace = true }
+
+pyo3 = { workspace = true, optional = true }
+pyo3-async-runtimes = { workspace = true, optional = true }
+pyo3-stub-gen = { workspace = true, optional = true }

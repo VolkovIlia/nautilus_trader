@@ -8,7 +8,7 @@ Python broker SDK, subprocess, or external trading engine is required.
 | MOEX ISS board-specific intraday historical bars | Initial implementation |
 | T-Bank REST instrument lists and intraday historical bars | Initial implementation |
 | Rust historical DataClient factories | Initial implementation, explicit preloaded instruments |
-| Python bindings | Not implemented |
+| Python bindings | Initial standalone async history clients (not Python TradingNode factories) |
 | T-Bank gRPC market and private streams | Not implemented |
 | Order execution, account reconciliation, sandbox admission | Not implemented |
 | MOEX direct FIX/FAST/TWIME or Algopack | Not implemented |
@@ -30,3 +30,5 @@ Sources:
 Implementation is original, not a port of third-party C# source.
 Register `MoexDataClientFactory` or `TBankDataClientFactory` from the `data` module in a Rust node; each requires explicit bar mappings and UTC request bounds. There is no implicit default routing, live subscription or execution. HTTP connect opens local request admission only.\n\nRun `cargo test -p nautilus-russian` and `cargo test -p nautilus-russian --no-default-features`.
 Local compilation, formatting, CI and authenticated endpoint verification are pending. The fixture tests are source-level only until executed. Do not use for live trading.
+
+The V2 wheel exposes `nautilus_trader.adapters.russian` with `RussianBarMapping`, `MoexSecurity`, `MoexHistoryClient`, and `TBankHistoryClient`. These return native Bar values via asynchronous Rust HTTP requests; Python only provides configuration. No connection or order submission occurs on construction.
