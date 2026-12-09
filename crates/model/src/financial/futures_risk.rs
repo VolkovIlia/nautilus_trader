@@ -193,6 +193,12 @@ impl FuturesOrderReservations {
         Ok(())
     }
 
+    /// Active intents in immutable identity order. The matching owner applies
+    /// its own deterministic price and time priority.
+    pub fn orders(&self) -> impl Iterator<Item = &FuturesOrderIntent> {
+        self.open.values()
+    }
+
     /// Retained order intent for a matching preflight.
     #[must_use]
     pub fn order(&self, id: &str) -> Option<&FuturesOrderIntent> { self.open.get(id) }
