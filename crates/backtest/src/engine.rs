@@ -5404,6 +5404,7 @@ mod tests {
             Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, bid, 0, 5, 9_u64.into(), 9_u64.into())),
         ], None, true, true).unwrap();
         assert!(runtime.submit(&buy, formula, money(5)).is_err());
+        let mut previous_notifications = None;
         for _ in 0..2 {
             let buy = buy.clone();
             let expires = expires.clone();
@@ -5453,6 +5454,22 @@ mod tests {
             let depth = module.executable_book().unwrap();
             assert_eq!(depth.sequence, 5);
             assert!(depth.best_bid_size().is_none() && depth.best_ask_size().is_none());
+            let notifications = module.order_notifications_since(0).unwrap();
+            assert_eq!(notifications.len(), 8);
+            use nautilus_model::events::OrderEventAny;
+            assert!(matches!(&notifications[0].event, OrderEventAny::Accepted(_)));
+            assert!(matches!(&notifications[3].event, OrderEventAny::Canceled(_)));
+            assert!(matches!(&notifications[4].event, OrderEventAny::Expired(_)));
+            assert!(matches!(&notifications[5].event, OrderEventAny::Filled(_)));
+            assert!(matches!(&notifications[6].event, OrderEventAny::Accepted(_)));
+            assert!(matches!(&notifications[7].event, OrderEventAny::Filled(_)));
+            assert_eq!(notifications.iter().map(|n| n.sequence).collect::<Vec<_>>(), (1..=8).collect::<Vec<_>>());
+            assert_eq!(module.order_notifications_since(7).unwrap(), notifications[7..]);
+            assert!(module.order_notifications_since(9).is_err());
+            if let Some(previous) = &previous_notifications {
+                assert_eq!(previous, &notifications);
+            }
+            previous_notifications = Some(notifications);
             assert_eq!(module.applied_count(), 1);
             let report = module.last_clearing().unwrap();
             assert_eq!(report.variation, money(100));
@@ -5472,6 +5489,7 @@ mod tests {
             assert_eq!(module.applied_count(), 0);
             assert_eq!(module.projection().revision(), 0);
             assert_eq!(module.executable_book().unwrap().update_count, 0);
+            assert!(module.order_notifications_since(0).unwrap().is_empty());
         }
     }
 
