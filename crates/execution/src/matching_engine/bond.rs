@@ -227,14 +227,41 @@ pub fn execute_reserved_futures_limit(
     now: UnixNanos,
     max_age_ns: u64,
 ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+    execute_futures_quantity(depth, reservations, projection, terms, order_id, event, now, max_age_ns, false)
+}
+
+/// Execute the best available single-level slice, retaining the remaining order.
+pub fn execute_reserved_futures_slice(
+    depth: &mut OrderBook,
+    reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+    projection: &mut FinancialProjection, terms: &TermsBook, order_id: &str,
+    event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+    execute_futures_quantity(depth, reservations, projection, terms, order_id, event, now, max_age_ns, true)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn execute_futures_quantity(
+    depth: &mut OrderBook,
+    reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+    projection: &mut FinancialProjection, terms: &TermsBook, order_id: &str,
+    event: FinancialEvent, now: UnixNanos, max_age_ns: u64, partial: bool,
+) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
     let order = reservations.order(order_id).context("unknown futures reservation")?;
-    let Some(preview) = preview_reserved_futures_limit(depth, order, now, max_age_ns)?
+    let Some(preview) = preview_futures_quantity(depth, order, now, max_age_ns, partial)?
         else { return Ok(None); };
     let FinancialAction::Fill { price: event_price, .. } = &event.action
         else { anyhow::bail!("expected futures fill evidence"); };
     ensure!(*event_price == preview.price.as_decimal(), "futures fill evidence differs from executable price");
     let staged = stage_fifo_consumption(depth, preview.side, preview.price, preview.quantity)?;
-    let receipt = reservations.execute(projection, terms, order_id, event, now)?;
+    let FinancialAction::Fill { delta, .. } = &event.action else { unreachable!() };
+    ensure!(delta.abs() == preview.quantity.as_decimal(), "futures evidence quantity differs from preview");
+    let is_slice = preview.quantity.as_decimal() < order.quantity;
+    let receipt = if is_slice {
+        reservations.execute_partial(projection, terms, order_id, event, now)?
+    } else {
+        reservations.execute(projection, terms, order_id, event, now)?
+    };
     *depth = staged;
     Ok(Some((preview, receipt)))
 }
@@ -245,6 +272,21 @@ pub fn execute_reserved_futures_limit(
 pub fn preview_reserved_futures_limit(
     depth: &OrderBook, order: &nautilus_model::financial::FuturesOrderIntent,
     now: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<Option<FuturesFillPreview>> {
+    preview_futures_quantity(depth, order, now, max_age_ns, false)
+}
+
+/// Best-level marketable slice, without requiring full order liquidity.
+pub fn preview_reserved_futures_slice(
+    depth: &OrderBook, order: &nautilus_model::financial::FuturesOrderIntent,
+    now: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<Option<FuturesFillPreview>> {
+    preview_futures_quantity(depth, order, now, max_age_ns, true)
+}
+
+fn preview_futures_quantity(
+    depth: &OrderBook, order: &nautilus_model::financial::FuturesOrderIntent,
+    now: UnixNanos, max_age_ns: u64, partial: bool,
 ) -> anyhow::Result<Option<FuturesFillPreview>> {
     use nautilus_model::financial::Side;
     ensure!(depth.instrument_id == order.instrument && depth.book_type == BookType::L3_MBO
@@ -266,10 +308,13 @@ pub fn preview_reserved_futures_limit(
     let limit = Price::from_decimal_dp(order.limit, price.precision)?;
     ensure!(limit.as_decimal() == order.limit, "inexact futures limit");
     let fills = depth.simulate_fills(&BookOrder::new(side, limit, quantity, 1));
-    if fills.is_empty() || fills.iter().any(|(px, _)| *px != price) { return Ok(None); }
-    let total = fills.iter().try_fold(Decimal::ZERO, |sum, (_, size)|
+    if fills.is_empty() || (!partial && fills.iter().any(|(px, _)| *px != price)) { return Ok(None); }
+    let total = fills.iter().take_while(|(px, _)| *px == price).try_fold(Decimal::ZERO, |sum, (_, size)|
         sum.checked_add(size.as_decimal()).context("futures fill quantity overflow"))?;
-    if total != order.quantity { return Ok(None); }
+    if total.is_zero() || (!partial && total != order.quantity) { return Ok(None); }
+    ensure!(total <= order.quantity && total.fract().is_zero(), "invalid futures best-level slice");
+    let quantity = Quantity::from_decimal_dp(total, 0)?;
+    ensure!(quantity.as_decimal() == total, "inexact futures slice quantity");
     Ok(Some(FuturesFillPreview { instrument: order.instrument, price, quantity,
         side, source_sequence: depth.sequence }))
 }
@@ -403,6 +448,16 @@ impl BondReplayDepth {
         event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
     ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
         execute_reserved_futures_limit(&mut self.depth, reservations, projection, terms,
+            order_id, event, now, max_age_ns)
+    }
+
+    /// Execute an explicitly requested best-level futures slice atomically.
+    pub fn execute_futures_slice(&mut self,
+        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        projection: &mut FinancialProjection, terms: &TermsBook, order_id: &str,
+        event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+        execute_reserved_futures_slice(&mut self.depth, reservations, projection, terms,
             order_id, event, now, max_age_ns)
     }
 }
