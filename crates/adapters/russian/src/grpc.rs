@@ -242,6 +242,8 @@ pub(crate) enum StreamRpc {
     Market,
     PrivateTrades,
     PrivateOrders,
+    PrivatePositions,
+    PrivatePortfolio,
 }
 
 impl StreamRpc {
@@ -250,6 +252,8 @@ impl StreamRpc {
             Self::Market => PATH,
             Self::PrivateTrades => "/tinkoff.public.invest.api.contract.v1.OrdersStreamService/TradesStream",
             Self::PrivateOrders => "/tinkoff.public.invest.api.contract.v1.OrdersStreamService/OrderStateStream",
+            Self::PrivatePositions => "/tinkoff.public.invest.api.contract.v1.OperationsStreamService/PositionsStream",
+            Self::PrivatePortfolio => "/tinkoff.public.invest.api.contract.v1.OperationsStreamService/PortfolioStream",
         }
     }
 }

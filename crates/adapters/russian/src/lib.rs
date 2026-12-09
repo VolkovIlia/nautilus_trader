@@ -9,6 +9,7 @@ pub mod data;
 pub mod execution;
 pub mod execution_client;
 pub mod financial_bridge;
+pub mod financial_stream;
 pub mod grpc;
 pub mod market;
 pub mod market_stream;

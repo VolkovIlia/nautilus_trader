@@ -128,3 +128,7 @@ When the experimental sandbox client has no cached account, it can dispatch a na
 ### Native cache recovery fence
 
 Before new sandbox admission, every retained order must have a matching terminal native cached order and exact genuine fill events (trade IDs, amounts, prices, actual allocated commissions and event times). Missing events, duplicated fills, void corrections and unresolved private order/trade inventory block admission. This check is repeated under the journal lock after capturing the native snapshots on the core thread. It observes cached application, not a durable engine receipt or a complete financial-history proof. Imported positions and historical cache reconstruction remain unsupported; position quantities are separately compared with fresh broker inventory.
+
+### Private financial stream decoding
+
+PositionsStream and PortfolioStream now have separate pinned protobuf response types and account-scoped ACK/heartbeat validation. Initial cash and holdings, incremental available/blocked wallet observations, derivative holdings and portfolio quantity/valuation rows remain distinct normalized payloads. Missing monetary fields and mismatched accounts fail closed. This is a read-only decoder; the new streams are not yet automatically supervised or used to authorize cash adoption. Original protobuf bytes and nonessential valuation fields are not retained.

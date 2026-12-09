@@ -120,6 +120,14 @@ impl SandboxOrderClient {
         Ok((balance,at))
     }
 
+    /// Open and acknowledge a private financial stream for this account.
+    pub async fn financial_stream(&self,positions:bool)
+        ->anyhow::Result<crate::financial_stream::FinancialStream>{
+        let mut stream=self.client.sandbox_financial_stream(self.journal.account().to_owned(),positions).await?;
+        stream.acknowledge().await?;
+        Ok(stream)
+    }
+
     /// Read access for the configured sandbox account, without changing account state.
     pub async fn account_access(&self) -> anyhow::Result<crate::accounts::AccountAccess> {
         self.client.sandbox_access(self.journal.account()).await
