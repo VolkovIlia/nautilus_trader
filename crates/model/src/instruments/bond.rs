@@ -37,6 +37,8 @@ use crate::{
 /// No default calendar, current accrued interest or redemption price is inferred.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "BondWire")]
+#[cfg_attr(feature = "python", pyo3::pyclass(module = "nautilus_trader.model", frozen, from_py_object))]
+#[cfg_attr(feature = "python", pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model"))]
 pub struct Bond {
     id: InstrumentId,
     raw_symbol: Symbol,
@@ -329,6 +331,71 @@ impl Bond {
         };
         value.dirty()?.checked_sub(basis)
     }
+}
+
+#[cfg(feature = "python")]
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pyo3::pymethods]
+impl Bond {
+    /// Restore a definition and validate against explicitly supplied dated terms.
+    #[staticmethod]
+    #[pyo3(name = "from_json")]
+    fn py_from_json(definition: &str, terms_json: &str) -> pyo3::PyResult<Self> {
+        use nautilus_core::python::to_pyvalue_err;
+        let bond: Self = serde_json::from_str(definition).map_err(to_pyvalue_err)?;
+        let terms = TermsBook::new(serde_json::from_str(terms_json).map_err(to_pyvalue_err)?)
+            .map_err(to_pyvalue_err)?;
+        bond.validate_definition(&terms).map_err(to_pyvalue_err)?;
+        Ok(bond)
+    }
+
+    #[pyo3(name = "to_json")]
+    fn py_to_json(&self) -> pyo3::PyResult<String> {
+        serde_json::to_string(self).map_err(nautilus_core::python::to_pyvalue_err)
+    }
+
+    #[getter]
+    fn type_name(&self) -> &'static str { "Bond" }
+
+    #[getter]
+    #[pyo3(name = "id")]
+    fn py_id(&self) -> InstrumentId { self.id }
+
+    #[getter]
+    #[pyo3(name = "raw_symbol")]
+    fn py_raw_symbol(&self) -> Symbol { self.raw_symbol }
+
+    #[getter]
+    #[pyo3(name = "asset_class")]
+    fn py_asset_class(&self) -> AssetClass { AssetClass::Debt }
+
+    #[getter]
+    #[pyo3(name = "instrument_class")]
+    fn py_instrument_class(&self) -> InstrumentClass { InstrumentClass::Bond }
+
+    #[getter]
+    #[pyo3(name = "quote_currency")]
+    fn py_quote_currency(&self) -> Currency { self.currency }
+
+    #[getter]
+    #[pyo3(name = "lot_size")]
+    fn py_lot_size(&self) -> Decimal { self.lot_size }
+
+    #[getter]
+    #[pyo3(name = "price_increment")]
+    fn py_price_increment(&self) -> Price { self.price_increment }
+
+    #[getter]
+    #[pyo3(name = "maturity_at")]
+    fn py_maturity_at(&self) -> u64 { self.maturity_at.as_u64() }
+
+    #[getter]
+    #[pyo3(name = "ts_event")]
+    fn py_ts_event(&self) -> u64 { Instrument::ts_event(self).as_u64() }
+
+    #[getter]
+    #[pyo3(name = "ts_init")]
+    fn py_ts_init(&self) -> u64 { Instrument::ts_init(self).as_u64() }
 }
 
 impl Instrument for Bond {
