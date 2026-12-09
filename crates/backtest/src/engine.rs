@@ -119,7 +119,9 @@ impl FuturesRuntimeCommands {
             let mut risk = risk.try_borrow_mut()?;
             self.module.stage_runtime_submit(&mut risk, &self.lane, command, formula, fee_bound, now)?
         };
-        Self::commit(&self.module, &venue, &update)
+        Self::commit(&self.module, &venue, &update)?;
+        drop(venue);
+        self.module.publish_committed_notifications()
     }
 
     /// Cancel an outstanding reservation, synchronizing released collateral.
@@ -133,7 +135,9 @@ impl FuturesRuntimeCommands {
         venue.check_callback_error()?;
         venue.set_clock_time(now);
         let update = self.module.stage_runtime_cancel(&self.lane, command, now)?;
-        Self::commit(&self.module, &venue, &update)
+        Self::commit(&self.module, &venue, &update)?;
+        drop(venue);
+        self.module.publish_committed_notifications()
     }
 
     fn commit(module: &crate::modules::dated_futures_clearing::DatedFuturesClearingModule,
@@ -526,8 +530,10 @@ impl BacktestEngine {
         contract: nautilus_model::instruments::FuturesContract,
         lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
     ) -> anyhow::Result<FuturesRuntimeCommands> {
+        let instrument = contract.id;
         let runtime = self.register_futures_runtime(module.clone(), contract, lane)?;
         module.attach_runtime_cache(self.kernel.cache.clone())?;
+        self.kernel.portfolio.borrow().register_dated_futures_observations(module.account_id(), instrument)?;
         Ok(runtime)
     }
 
@@ -2783,6 +2789,11 @@ impl BacktestEngine {
 
         for exchange in self.venues.values() {
             exchange.borrow_mut().process_modules(ts_now)?;
+            let futures = exchange.borrow().futures_replay_module();
+            if let Some(module) = futures {
+                module.publish_committed_notifications()?;
+                Self::drain_callbacks()?;
+            }
         }
 
         // Post-settle any commands emitted by modules
