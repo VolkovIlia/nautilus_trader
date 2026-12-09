@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AccountAdjustmentOutcome, ExchangeContext, IsolatedFuturesWalletUpdate, SimulationModule, SimulationModuleResult};
 use nautilus_model::accounts::Account;
+use super::futures_order_notifications::{FuturesOrderNotification, Transition, notification};
 
 /// Explicit historical execution, not a synthetic strategy fill.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -106,6 +107,7 @@ struct ReplayState {
     native_margin: Option<(Money, Money)>,
     depth: Option<BondReplayDepth>,
     last_market_match: Option<UnixNanos>,
+    notifications: Vec<FuturesOrderNotification>,
 }
 
 #[derive(Debug)]
@@ -181,7 +183,7 @@ impl DatedFuturesClearingModule {
         let reservations = FuturesOrderReservations::new(scope.clone(), opening.currency)?;
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
-            reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None };
+            reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new() };
         Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), deadlines: deadlines.into_iter().collect(), matching: None, runtime_contract: RefCell::new(None), runtime_open: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false }),
             initial })
@@ -271,6 +273,29 @@ impl DatedFuturesClearingModule {
         Ok(())
     }
 
+    // Only the explicit runtime lane guarantees typed native identity keys.
+    // Observations are staged together with the financial and depth state.
+    fn observe(&self, state: &mut ReplayState, order: &FuturesOrderIntent,
+        at: UnixNanos, transition: Transition<'_>) -> anyhow::Result<()> {
+        if self.runtime_contract.borrow().is_none() { return Ok(()); }
+        ensure!(state.notifications.len() < 100_000, "futures observation capacity exceeded");
+        let sequence = u64::try_from(state.notifications.len())?.checked_add(1)
+            .context("futures observation sequence overflow")?;
+        let event = notification(state.projection.scope(), self.account, order,
+            sequence, state.projection.revision(), at, transition)?;
+        state.notifications.push(event);
+        Ok(())
+    }
+
+    /// Return committed native order observations after a separate event cursor.
+    /// No generic execution or position accounting is performed.
+    pub fn order_notifications_since(&self, after: u64) -> anyhow::Result<Vec<FuturesOrderNotification>> {
+        let state = self.state.borrow();
+        let cursor = usize::try_from(after)?;
+        ensure!(cursor <= state.committed.notifications.len(), "futures notification cursor ahead of state");
+        Ok(state.committed.notifications[cursor..].to_vec())
+    }
+
     fn check_runtime_clock(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<()> {
         ensure!(self.runtime_open.get(), "runtime futures lane is not open");
         ensure!(self.next_boundary(state).is_none_or(|due| at < due),
@@ -320,7 +345,8 @@ impl DatedFuturesClearingModule {
             "runtime order differs from native futures contract");
         let mut next = state.committed.clone();
         risk.admit_futures_reservation(self.account, &next.projection, &self.book,
-            &mut next.reservations, order)?;
+            &mut next.reservations, order.clone())?;
+        self.observe(&mut next, &order, at, Transition::Accepted)?;
         self.stage_wallet(&mut state, next, at)
     }
 
@@ -334,7 +360,9 @@ impl DatedFuturesClearingModule {
         ensure!(command.instrument_id == contract.id, "foreign futures cancellation");
         let id = lane.cancel_key(command, at)?;
         let mut next = state.committed.clone();
+        let order = next.reservations.order(&id).context("unknown futures reservation")?.clone();
         next.reservations.cancel(&id, at)?;
+        self.observe(&mut next, &order, at, Transition::Canceled)?;
         self.stage_wallet(&mut state, next, at)
     }
 
@@ -369,7 +397,6 @@ impl DatedFuturesClearingModule {
     fn match_market(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
         if !self.market_due(state, at) { return Ok(()); }
         let config = self.matching.as_ref().context("missing futures matching config")?;
-        let depth = state.depth.as_mut().context("missing futures executable depth")?;
         let mut orders: Vec<_> = state.reservations.orders().cloned().collect();
         // Sides consume disjoint books. More aggressive price then admission
         // time and stable identity within each side; no passive queue fills.
@@ -381,6 +408,7 @@ impl DatedFuturesClearingModule {
         });
         for order in orders {
             ensure!(order.instrument == config.instrument, "foreign futures reservation");
+            let depth = state.depth.as_mut().context("missing futures executable depth")?;
             let Some(preview) = preview_reserved_futures_limit(depth.book(), &order, at, config.max_age_ns)?
                 else { continue; };
             let Some(evidence) = config.evidence.execution(&order, &preview, at)? else { continue; };
@@ -396,13 +424,17 @@ impl DatedFuturesClearingModule {
                 action: FinancialAction::Fill {
                     position_id: order.position_id.clone(), instrument: order.instrument,
                     terms_id: order.terms_id.clone(), treatment: PositionTreatment::Futures(order.formula),
-                    trade_id: evidence.trade_id, delta: if order.side == Side::Buy { order.quantity } else { -order.quantity },
+                    trade_id: evidence.trade_id.clone(), delta: if order.side == Side::Buy { order.quantity } else { -order.quantity },
                     price: preview.price.as_decimal(), accrued_per_bond: None, commission: evidence.commission,
                 },
             };
             ensure!(depth.execute_futures(&mut state.reservations, &mut state.projection,
                 &self.book, &order.id, event, at, config.max_age_ns)?.is_some(),
                 "futures executable depth changed during staged match");
+            self.observe(state, &order, at, Transition::Filled {
+                trade: &evidence.trade_id, price: preview.price, quantity: preview.quantity,
+                commission: evidence.commission,
+            })?;
         }
         state.last_market_match = Some(at);
         Ok(())
@@ -442,7 +474,12 @@ impl DatedFuturesClearingModule {
     fn stage(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<ReplayState> {
         let mut next = state.clone();
         if !self.order_actions.is_empty() || self.matching.is_some() {
+            let expired: Vec<_> = next.reservations.orders()
+                .filter(|order| order.expires_at <= at).cloned().collect();
             next.reservations.expire(at)?;
+            for order in expired {
+                self.observe(&mut next, &order, at, Transition::Expired)?;
+            }
             while let Some(action) = self.order_actions.get(next.next_order_action).filter(|action| action.at() == at) {
                 match action {
                     ScheduledFuturesOrderAction::Reserve(order) => {
