@@ -292,11 +292,12 @@ impl DatedFuturesClearingModule {
         let events: Vec<_> = next.notifications.get(prior.notifications.len()..)
             .context("futures event cursor regressed")?.iter().map(|n| n.event.clone()).collect();
         if events.is_empty() { return Ok(()); }
-        let mut cache = cache.try_borrow_mut().context("futures mirror cache is borrowed")?;
         if apply {
-            cache.apply_futures_order_observations(self.account, instrument, &events)
+            cache.try_borrow_mut().context("futures mirror cache is borrowed")?
+                .apply_futures_order_observations(self.account, instrument, &events)
         } else {
-            cache.validate_futures_order_observations(self.account, instrument, &events)
+            cache.try_borrow().context("futures mirror cache is borrowed")?
+                .validate_futures_order_observations(self.account, instrument, &events)
         }
     }
 
