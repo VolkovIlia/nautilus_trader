@@ -381,6 +381,16 @@ impl FinancialProjection {
         (self.scope.clone(), self.authority, self.opening_cash.clone(), events)
     }
 
+    /// Returns committed events and receipts in revision order. Staged and
+    /// rejected events are never visible. Intended for bounded replay/export,
+    /// not a hot-path cursor (sorts the retained receipt inventory).
+    #[must_use]
+    pub fn committed_events(&self) -> Vec<(&FinancialEvent, &FinancialReceipt)> {
+        let mut events: Vec<_> = self.receipts.values().map(|(event, receipt)| (event, receipt)).collect();
+        events.sort_unstable_by_key(|(_, receipt)| receipt.revision);
+        events
+    }
+
     #[must_use]
     pub const fn revision(&self) -> u64 { self.revision }
 

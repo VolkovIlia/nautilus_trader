@@ -1,0 +1,142 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+//! Replayable native order notifications for the dedicated bond financial lane.
+//! These are observations only. Do not send the contained events to the generic
+//! execution engine: it treats OrderFilled as an immediate monetary fill.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, ensure};
+use nautilus_core::UUID4;
+use nautilus_model::{
+    enums::{LiquiditySide, OrderSide, OrderType},
+    events::{OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled},
+    financial::{ExactMoney, FinancialAction, FinancialProjection, PublishedBondQuote, QuantityUnit, TermsBook},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId, VenueOrderId},
+    types::{Money, Price, Quantity},
+};
+use rust_decimal::Decimal;
+
+/// A native order event with financial-journal provenance. The fill price is
+/// the clean percentage, not currency per unit. The explicit quote and dirty
+/// consideration accompany fills, and cash/title are settled separately.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BondOrderNotification {
+    pub revision: u64,
+    pub financial_event_id: String,
+    pub event: OrderEventAny,
+    pub quote: Option<PublishedBondQuote>,
+    pub dirty_consideration: Option<ExactMoney>,
+}
+
+type OrderKey = (TraderId, StrategyId, Option<ClientId>, InstrumentId, ClientOrderId);
+type PositionKey = (TraderId, StrategyId, Option<ClientId>, InstrumentId, PositionId);
+
+struct OpenOrder {
+    key: OrderKey,
+    position: PositionId,
+    venue_order: VenueOrderId,
+    delta: Decimal,
+    precision: u8,
+}
+
+fn stable_id<T: serde::Serialize>(value: &T) -> anyhow::Result<UUID4> {
+    let digest = blake3::hash(&serde_json::to_vec(value)?);
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
+    Ok(UUID4::from_bytes(bytes))
+}
+
+/// Reconstruct order-state observations strictly from committed events.
+/// Only reservations originating in BondCommandLane (bond-command prefix and
+/// typed tuple identity) participate. Historical imports remain silent.
+///
+/// # Errors
+/// Rejects invalid cursor, scope, native identity, chronology or financial
+/// values that cannot be represented in native event types.
+pub fn reconstruct(
+    projection: &FinancialProjection, book: &TermsBook, account: AccountId, after: u64,
+) -> anyhow::Result<Vec<BondOrderNotification>> {
+    ensure!(after <= projection.revision(), "bond notification cursor is ahead of ledger");
+    let mut open: HashMap<String, OpenOrder> = HashMap::new();
+    let mut result = Vec::new();
+    for (record, receipt) in projection.committed_events() {
+        ensure!(record.scope.environment == "backtest" && record.scope.account == account.to_string(),
+            "bond notification scope mismatch");
+        let at = record.effective_at;
+        let event_id = stable_id(&("bond-native-event-v1", &record.scope, &record.event_id))?;
+        let (event, quote, dirty_consideration) = match &record.action {
+            FinancialAction::ReserveBondOrder { order_id, position_id, bond, delta, .. }
+                if record.event_id.starts_with("bond-command:") => {
+                let key: OrderKey = serde_json::from_str(order_id).context("invalid native bond order key")?;
+                let position: PositionKey = serde_json::from_str(position_id).context("invalid native bond position key")?;
+                ensure!((key.0, key.1, key.2, key.3) == (position.0, position.1, position.2, position.3)
+                    && key.3 == bond.id(), "native bond position ownership mismatch");
+                let venue_order = VenueOrderId::new_checked(format!("BOND-{}",
+                    stable_id(&("bond-venue-order-v1", &record.scope, order_id))?))?;
+                let event = OrderAccepted::new(key.0, key.1, key.3, key.4, venue_order,
+                    account, event_id, at, record.available_at, false);
+                ensure!(open.insert(order_id.clone(), OpenOrder {
+                    key, position: position.4, venue_order, delta: *delta,
+                    precision: bond.price_increment().precision,
+                }).is_none(), "duplicate native bond acceptance");
+                (OrderEventAny::Accepted(event), None, None)
+            }
+            FinancialAction::CancelBondOrder { order_id } | FinancialAction::ExpireBondOrder { order_id } => {
+                let Some(order) = open.remove(order_id) else { continue; };
+                let (trader, strategy, _, instrument, client_order) = order.key;
+                let event = if matches!(&record.action, FinancialAction::ExpireBondOrder { .. }) {
+                    OrderEventAny::Expired(OrderExpired::new(trader, strategy, instrument, client_order,
+                        event_id, at, record.available_at, false, Some(order.venue_order), Some(account)))
+                } else {
+                    OrderEventAny::Canceled(OrderCanceled::new(trader, strategy, instrument, client_order,
+                        event_id, at, record.available_at, false, Some(order.venue_order), Some(account), None))
+                };
+                (event, None, None)
+            }
+            FinancialAction::ExecuteReservedBondOrder { order_id, trade_id, quote, commission } => {
+                let Some(order) = open.remove(order_id) else { continue; };
+                let (trader, strategy, _, instrument, client_order) = order.key;
+                ensure!(quote.instrument == instrument, "native bond execution identity mismatch");
+                let qty = Quantity::from_decimal_dp(order.delta.abs(), 0)?;
+                let price = Price::from_decimal_dp(quote.clean_percent, order.precision)?;
+                ensure!(qty.as_decimal() == order.delta.abs() && price.as_decimal() == quote.clean_percent,
+                    "inexact native bond execution notification");
+                let fee = Decimal::try_from_i128_with_scale(commission.amount_nanos, 9)?;
+                let money = Money::from_decimal_exact(fee, commission.currency)?;
+                ensure!(money.as_decimal() == fee, "inexact native bond commission");
+                let dirty = quote.consideration(book, order.delta.abs(), QuantityUnit::Native)?.dirty()?;
+                ensure!(dirty.currency == commission.currency, "native bond execution currency mismatch");
+                // Liquidity ownership is not available in a generic journal entry.
+                // NoLiquiditySide preserves that uncertainty instead of inventing a maker/taker flag.
+                let event = OrderFilled::new(trader, strategy, instrument, client_order,
+                    order.venue_order, account, TradeId::new_checked(trade_id)?,
+                    if order.delta > Decimal::ZERO { OrderSide::Buy } else { OrderSide::Sell },
+                    OrderType::Limit, qty, price, dirty.currency, LiquiditySide::NoLiquiditySide,
+                    event_id, at, record.available_at, false, Some(order.position), Some(money), None);
+                (OrderEventAny::Filled(event), Some(quote.clone()), Some(dirty))
+            }
+            _ => continue,
+        };
+        if receipt.revision > after {
+            result.push(BondOrderNotification {
+                revision: receipt.revision, financial_event_id: record.event_id.clone(),
+                event, quote, dirty_consideration,
+            });
+        }
+    }
+    Ok(result)
+}

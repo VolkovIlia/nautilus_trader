@@ -590,6 +590,20 @@ impl DynamicBondSettlementModule {
         Ok(result.map(|(preview, _)| preview))
     }
 
+    /// Reconstructs scoped native order notifications from the committed financial
+    /// journal. No generic execution-engine dispatch is performed, because that
+    /// engine would apply cash/position effects at trade time a second time.
+    ///
+    /// # Errors
+    /// Rejects inconsistent native identity or unrepresentable notification data.
+    pub fn order_notifications_since(&self, revision: u64)
+        -> anyhow::Result<Vec<super::bond_order_notifications::BondOrderNotification>> {
+        let state = self.state.borrow();
+        super::bond_order_notifications::reconstruct(
+            &state.projection, &self.book, self.account, revision,
+        )
+    }
+
     /// Returns a snapshot of the committed ledger, including reservations.
     #[must_use]
     pub fn projection(&self) -> FinancialProjection {
