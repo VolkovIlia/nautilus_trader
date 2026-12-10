@@ -2947,6 +2947,73 @@ mod tests {
     }
 
     #[test]
+    fn mixed_bond_principal_amortizes_basis_and_retires_redeemed_title() {
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("BOND.MOEX");
+        let scope = FinancialScope { dataset: "mixed-principal".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let term = |id: &str, from: u64, nominal: i64, previous: Option<&str>, source: &str| DatedTerms {
+            id: id.into(), instrument, effective_from: from.into(), effective_to: None,
+            available_at: from.into(), source_sha256: source.repeat(64), supersedes: previous.map(str::to_owned),
+            money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(nominal), nominal_currency: currency, nominal_fx: None },
+                margin: MarginRates::default() } };
+        let fill = FinancialEvent { scope: scope.clone(), event_id: "settled".into(),
+            source_sha256: "d".repeat(64), effective_at: 4_u64.into(), available_at: 4_u64.into(),
+            sequence: 1, expected_revision: 0, action: FinancialAction::SettledBondFill {
+                position_id: "bond".into(), trade_id: "trade".into(),
+                quote: MixedBondSettlementEvidence { instrument, terms_id: "before".into(),
+                    trade_at: 3_u64.into(), settlement_at: 4_u64.into(), available_at: 3_u64.into(),
+                    accrual_source_sha256: "d".repeat(64), accrued_per_bond: Decimal::ZERO }.quote(Decimal::from(90)),
+                delta: Decimal::from(2), commission: money(1),
+            } };
+        let principal = |id: &str, previous: &str, at: u64, source: &str, paid: i128|
+            MixedReplayAction::BondPrincipal(ScheduledBondPrincipal {
+                action_id: id.into(), instrument, previous_terms_id: previous.into(), terms_id: id.into(),
+                effective_at: at.into(), available_at: at.into(), source_sha256: source.repeat(64),
+                payments: vec![("bond".into(), money(paid))],
+            });
+        let config = MixedReplayConfig { venue, dataset: scope.dataset.clone(), opening: money(500),
+            terms: vec![term("before", 1, 100, None, "a"), term("amortized", 6, 60, Some("before"), "b"),
+                term("redeemed", 8, 0, Some("amortized"), "c")],
+            actions: vec![MixedReplayAction::Financial(fill),
+                principal("amortized", "before", 6, "b", 80),
+                principal("redeemed", "amortized", 8, "c", 120)],
+            clearing: vec![], samples: vec![], max_mark_age_ns: 0 };
+        let module = DatedMixedModule::new(config.clone()).unwrap();
+        let bought = module.stage(&module.initial, 4_u64.into()).unwrap();
+        assert_eq!(bought.projection.balance(currency), Some(money(319).amount_nanos));
+        let amortized = module.stage(&bought, 6_u64.into()).unwrap();
+        let position = amortized.projection.position("bond").unwrap();
+        assert_eq!(position.quantity(), Decimal::from(2));
+        assert_eq!(position.clean_basis(), money(108).amount_nanos);
+        assert_eq!(position.realized(currency), money(7).amount_nanos);
+        assert_eq!(amortized.projection.balance(currency), Some(money(399).amount_nanos));
+        let redeemed = module.stage(&amortized, 8_u64.into()).unwrap();
+        let position = redeemed.projection.position("bond").unwrap();
+        assert_eq!(position.quantity(), Decimal::ZERO);
+        assert_eq!(position.clean_basis(), 0);
+        assert_eq!(position.realized(currency), money(19).amount_nanos);
+        assert_eq!(redeemed.projection.balance(currency), Some(money(519).amount_nanos));
+        assert!(redeemed.expired.contains(&instrument));
+        let repeated = module.stage(&amortized, 8_u64.into()).unwrap();
+        assert_eq!(redeemed.projection.committed_events(), repeated.projection.committed_events());
+
+        let mut incomplete = config;
+        if let MixedReplayAction::BondPrincipal(principal) = &mut incomplete.actions[1] {
+            principal.payments.clear();
+        }
+        let module = DatedMixedModule::new(incomplete).unwrap();
+        let bought = module.stage(&module.initial, 4_u64.into()).unwrap();
+        assert!(module.stage(&bought, 6_u64.into()).is_err());
+        assert_eq!(bought.projection.position("bond").unwrap().clean_basis(), money(180).amount_nanos);
+        assert_eq!(bought.projection.balance(currency), Some(money(319).amount_nanos));
+    }
+
+    #[test]
     fn mixed_bond_liquidation_does_not_credit_cash_before_published_settlement() {
         use nautilus_model::{identifiers::Symbol, instruments::Bond};
         let venue = Venue::from("MOEX");
