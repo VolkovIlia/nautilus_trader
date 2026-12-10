@@ -82,6 +82,14 @@ pub enum FinancialAction {
         terms_id: String,
         paid: ExactMoney,
     },
+    /// Contract-wide stock split or reverse split; no trade or cash movement.
+    StockSplit {
+        instrument: InstrumentId,
+        previous_terms_id: String,
+        terms_id: String,
+        numerator: u64,
+        denominator: u64,
+    },
     DetachRight(Entitlement),
     PayRight(ClaimPayment),
     SettleDerivative(super::TerminalSettlement),
@@ -972,6 +980,31 @@ impl FinancialProjection {
                     event.effective_at, *paid)?;
                 replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
                 effects(effect)
+            }
+            FinancialAction::StockSplit { instrument, previous_terms_id, terms_id, numerator, denominator } => {
+                ensure!(self.authority == CashAuthority::Calculated && *numerator > 0
+                    && *denominator > 0 && numerator != denominator, "invalid stock split ratio or authority");
+                let old = book.get(previous_terms_id).context("missing stock split predecessor terms")?;
+                let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
+                ensure!(old.instrument == *instrument && old.available_at <= event.available_at
+                    && terms.id == *terms_id && terms.source_sha256 == event.source_sha256
+                    && terms.supersedes.as_ref() == Some(previous_terms_id)
+                    && old.effective_from < terms.effective_from && terms.effective_from == event.effective_at
+                    && old.money.currency == terms.money.currency
+                    && matches!(old.money.quotation, QuoteConvention::CurrencyPerUnit)
+                    && matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit),
+                    "stock split requires explicit successor equity terms at the effective boundary");
+                let mut positions: Vec<_> = self.positions.iter()
+                    .filter(|(_, record)| record.state.instrument() == *instrument && !record.state.quantity().is_zero())
+                    .collect();
+                positions.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                for (id, prior) in positions {
+                    ensure!(&prior.terms_id == previous_terms_id, "stock split position predecessor mismatch");
+                    let state = prior.state.prepare_stock_split(old.money, terms.money, event.effective_at,
+                        *numerator, *denominator)?;
+                    replacements.push((id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                }
+                Vec::new()
             }
             FinancialAction::DetachRight(e) => {
                 ensure!(!self.bond_orders.values().any(|p| p.bond.id() == e.instrument),
