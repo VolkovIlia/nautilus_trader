@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::{BarMapping, common::{ordered, segment, transport}};
 
 /// Explicit environment; no automatic fallback from sandbox to production.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum Environment {
     Sandbox,
     Production,
@@ -54,7 +54,144 @@ fn evidence_digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[cfg(unix)]
+const MAX_ARCHIVE_BYTES: usize = MAX_HISTORY_BYTES + 64 * 1024;
+
+#[cfg(unix)]
+fn append_archive_field(out: &mut Vec<u8>, bytes: &[u8]) -> anyhow::Result<()> {
+    out.extend_from_slice(&u32::try_from(bytes.len())?.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn take_archive_bytes<'a>(rest: &mut &'a [u8], len: usize) -> anyhow::Result<&'a [u8]> {
+    let (head, tail) = rest.split_at_checked(len).context("truncated T-Bank archive")?;
+    *rest = tail;
+    Ok(head)
+}
+
+#[cfg(unix)]
+fn take_archive_field<'a>(rest: &mut &'a [u8], limit: usize) -> anyhow::Result<&'a [u8]> {
+    let len = u32::from_le_bytes(take_archive_bytes(rest, 4)?.try_into()?) as usize;
+    ensure!(len <= limit, "T-Bank archive field exceeds budget");
+    take_archive_bytes(rest, len)
+}
+
+#[cfg(unix)]
+fn read_archive(directory: &std::path::Path, digest: &str) -> anyhow::Result<Vec<u8>> {
+    use std::{fs, io::Read};
+    ensure!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit()
+        || (b'a'..=b'f').contains(&b)), "invalid T-Bank archive digest");
+    let path = directory.join(format!("{digest}.tbhist"));
+    let meta = fs::symlink_metadata(&path)?;
+    ensure!(meta.file_type().is_file() && meta.len() <= MAX_ARCHIVE_BYTES as u64,
+        "invalid T-Bank archive file");
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(MAX_ARCHIVE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_ARCHIVE_BYTES && evidence_digest(&bytes) == digest,
+        "T-Bank archive digest mismatch");
+    Ok(bytes)
+}
+
 impl CandleHistory {
+    /// Write an immutable archive into a caller-owned directory. The archive
+    /// digest must be retained separately to authenticate subsequent reads.
+    /// The file contains original responses, not a broker token.
+    #[cfg(unix)]
+    pub fn persist(&self, directory: &std::path::Path, environment: Environment,
+        instrument: &str, mapping: BarMapping, from: Timestamp, to: Timestamp)
+        -> anyhow::Result<String> {
+        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt,
+            sync::atomic::{AtomicU64, Ordering}};
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        self.replay(environment, instrument, mapping, from, to)?;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"TBHIST01");
+        // A compact binary envelope avoids JSON arrays of individual bytes.
+        let metadata = serde_json::to_vec(&(
+            environment, instrument, mapping.bar_type.to_string(), mapping.price_precision,
+            mapping.size_precision, mapping.volume_multiplier.to_string(), from.to_string(), to.to_string(),
+        ))?;
+        append_archive_field(&mut bytes, &metadata)?;
+        bytes.extend_from_slice(&u32::try_from(self.evidence.len())?.to_le_bytes());
+        for page in &self.evidence {
+            bytes.extend_from_slice(&page.received_at.as_u64().to_le_bytes());
+            append_archive_field(&mut bytes, &page.bytes)?;
+        }
+        ensure!(bytes.len() <= MAX_ARCHIVE_BYTES, "T-Bank archive exceeds budget");
+        let digest = evidence_digest(&bytes);
+        let dir = fs::File::open(directory)?;
+        ensure!(dir.metadata()?.is_dir(), "T-Bank archive destination must be a directory");
+        let target = directory.join(format!("{digest}.tbhist"));
+        let (temporary, mut file) = (0..128).find_map(|_| {
+            let path = directory.join(format!(".tbhist-{}-{}.tmp", std::process::id(),
+                NONCE.fetch_add(1, Ordering::Relaxed)));
+            match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                Ok(file) => Some(Ok((path, file))),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(error) => Some(Err(error)),
+            }
+        }).context("T-Bank archive temporary filename exhausted")??;
+        let result = (|| -> anyhow::Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            match fs::hard_link(&temporary, &target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    ensure!(read_archive(directory, &digest)? == bytes,
+                        "existing T-Bank archive differs");
+                }
+                Err(error) => return Err(error.into()),
+            }
+            dir.sync_all()?;
+            Ok(())
+        })();
+        let cleanup = fs::remove_file(&temporary);
+        result?;
+        cleanup?;
+        dir.sync_all()?;
+        Ok(digest)
+    }
+
+    /// Load and validate a previously retained archive without network access.
+    #[cfg(unix)]
+    pub fn load(directory: &std::path::Path, digest: &str, environment: Environment,
+        instrument: &str, mapping: BarMapping, from: Timestamp, to: Timestamp)
+        -> anyhow::Result<Self> {
+        let bytes = read_archive(directory, digest)?;
+        let mut rest = bytes.as_slice();
+        ensure!(take_archive_bytes(&mut rest, 8)? == b"TBHIST01", "invalid T-Bank archive version");
+        let expected = serde_json::to_vec(&(
+            environment, instrument, mapping.bar_type.to_string(), mapping.price_precision,
+            mapping.size_precision, mapping.volume_multiplier.to_string(), from.to_string(), to.to_string(),
+        ))?;
+        ensure!(take_archive_field(&mut rest, 4096)? == expected, "T-Bank archive request mismatch");
+        let count = u32::from_le_bytes(take_archive_bytes(&mut rest, 4)?.try_into()?) as usize;
+        let windows = history_windows(mapping, from, to, count)?;
+        ensure!(windows.len() == count, "T-Bank archive window count mismatch");
+        let mut evidence = Vec::with_capacity(count);
+        let mut bars = Vec::new();
+        let mut total = 0_usize;
+        let period = interval(mapping.minutes()?)?;
+        for (start, end) in windows {
+            let received_at = UnixNanos::from(u64::from_le_bytes(take_archive_bytes(&mut rest, 8)?.try_into()?));
+            ensure!(!received_at.is_zero(), "invalid T-Bank receipt clock");
+            let body = take_archive_field(&mut rest, 32 * 1024 * 1024)?;
+            total = total.checked_add(body.len()).context("T-Bank archive size overflow")?;
+            ensure!(total <= MAX_HISTORY_BYTES, "T-Bank evidence budget exceeded");
+            bars.extend(decode(body, mapping, start, end, received_at)?);
+            ensure!(bars.len() <= 1_000_000, "T-Bank history bar budget exceeded");
+            evidence.push(CandleEvidence { environment, instrument: instrument.to_owned(),
+                interval: period.to_owned(), from: start, to: end, received_at,
+                sha256: evidence_digest(body), bytes: body.to_vec() });
+        }
+        ensure!(rest.is_empty(), "trailing T-Bank archive bytes");
+        ordered(&bars)?;
+        Ok(Self { bars, evidence })
+    }
+
     /// Reconstruct bars from retained bytes and verify exact request coverage.
     /// Digests detect corruption; the archive itself must be trusted.
     pub fn replay(&self, environment: Environment, instrument: &str, mapping: BarMapping,
@@ -441,6 +578,18 @@ mod tests {
         assert!(history.replay(Environment::Sandbox, "uid", mapping(), from, to).unwrap().is_empty());
         assert!(history.replay(Environment::Production, "uid", mapping(), from, to).is_err());
         assert!(history.replay(Environment::Sandbox, "other", mapping(), from, to).is_err());
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let digest = history.persist(dir.path(), Environment::Sandbox, "uid", mapping(), from, to).unwrap();
+            assert_eq!(history.persist(dir.path(), Environment::Sandbox, "uid", mapping(), from, to).unwrap(), digest);
+            let loaded = CandleHistory::load(dir.path(), &digest, Environment::Sandbox, "uid", mapping(), from, to).unwrap();
+            assert_eq!(loaded.evidence[0].bytes, history.evidence[0].bytes);
+            assert!(CandleHistory::load(dir.path(), &digest, Environment::Production, "uid", mapping(), from, to).is_err());
+            std::fs::write(dir.path().join(format!("{digest}.tbhist")), b"broken").unwrap();
+            assert!(CandleHistory::load(dir.path(), &digest, Environment::Sandbox, "uid", mapping(), from, to).is_err());
+            assert!(history.persist(dir.path(), Environment::Sandbox, "uid", mapping(), from, to).is_err());
+        }
         history.evidence[0].bytes.push(b' ');
         assert!(history.replay(Environment::Sandbox, "uid", mapping(), from, to).is_err());
     }
