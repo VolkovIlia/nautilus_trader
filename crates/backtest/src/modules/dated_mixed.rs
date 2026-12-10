@@ -659,7 +659,7 @@ impl MixedStrategyEvidence {
         let quantity = command.order_init.quantity.as_decimal();
         ensure!(quantity > Decimal::ZERO && quantity.fract().is_zero(),
             "mixed strategy requires positive whole native units");
-        let units = quantity.to_i128().context("mixed strategy order quantity overflow")?;
+        let units = whole_native_units(quantity)?;
         let fee = ExactMoney { currency: policy.fee_per_unit.currency,
             amount_nanos: policy.fee_per_unit.amount_nanos.checked_mul(units)
                 .context("mixed strategy fee ceiling overflow")? };
@@ -769,8 +769,19 @@ pub struct DatedMixedModule {
     published: Cell<usize>,
     publishing: Cell<bool>,
 }
+// Automatic matching fees are quoted per whole native unit. Reject a
+// fractional slice instead of truncating it and understating the fee.
+fn whole_native_units(quantity: Decimal) -> anyhow::Result<i128> {
+    ensure!(quantity > Decimal::ZERO && quantity.fract().is_zero(),
+        "automatic matching requires positive whole native units");
+    quantity.to_i128().context("automatic native quantity overflow")
+}
+
 fn native(value: ExactMoney) -> anyhow::Result<Money> {
     let decimal = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
+    let nanos = decimal.mantissa().checked_mul(10_i128.pow(9 - decimal.scale()))
+        .context("mixed wallet nanounit overflow")?;
+    ensure!(nanos == value.amount_nanos, "inexact mixed wallet conversion");
     let money = Money::from_decimal_exact(decimal, value.currency)?;
     ensure!(money.as_decimal() == decimal, "inexact mixed wallet amount");
     Ok(money)
@@ -1615,7 +1626,7 @@ impl DatedMixedModule {
                 };
                 ensure!(slices < 4096, "automatic matching slice budget exceeded");
                 slices += 1;
-                let units = preview.quantity.as_decimal().to_i128().context("automatic fill quantity overflow")?;
+                let units = whole_native_units(preview.quantity.as_decimal())?;
                 let fee = policy.fee_per_unit.amount_nanos.checked_mul(units).context("automatic fee overflow")?;
                 ensure!(policy.fee_per_unit.currency == fee_bound.currency
                     && units > 0 && fee <= fee_bound.amount_nanos,
@@ -1681,7 +1692,7 @@ impl DatedMixedModule {
                 ensure!(slices < 4096, "automatic bond slice budget exceeded");
                 slices += 1;
                 let qty = preview.quantity.as_decimal();
-                let units = qty.to_i128().context("automatic bond quantity overflow")?;
+                let units = whole_native_units(qty)?;
                 let fee = policy.fee_per_unit.amount_nanos.checked_mul(units).context("automatic bond fee overflow")?;
                 ensure!(units > 0 && fee <= order.fee_bound.amount_nanos,
                     "automatic bond fee exceeds remaining order ceiling");
@@ -1807,7 +1818,7 @@ impl DatedMixedModule {
                         &self.book, &id, at, fee.max_age_ns)? else { break; };
                     ensure!(fills < 4096, "mixed liquidation slice budget exceeded");
                     let quantity = preview.quantity.as_decimal();
-                    let units = quantity.to_i128().context("mixed liquidation quantity overflow")?;
+                    let units = whole_native_units(quantity)?;
                     let commission = ExactMoney { currency: fee.fee_per_unit.currency,
                         amount_nanos: fee.fee_per_unit.amount_nanos.checked_mul(units)
                             .context("mixed liquidation fee overflow")? };
@@ -1993,7 +2004,7 @@ impl DatedMixedModule {
                 &self.book, &id, at, policy.max_age_ns)? else { continue; };
             ensure!(sales < 4096, "bond liquidation budget exceeded");
             let quantity = preview.quantity.as_decimal();
-            let units = quantity.to_i128().context("bond liquidation quantity overflow")?;
+            let units = whole_native_units(quantity)?;
             let commission = ExactMoney { currency: policy.fee_per_unit.currency,
                 amount_nanos: policy.fee_per_unit.amount_nanos.checked_mul(units).context("bond liquidation fee overflow")? };
             let sequence = ledger.projection.last_sequence().unwrap_or(0).checked_add(1)
@@ -3559,6 +3570,15 @@ mod tests {
         assert!(invalid.stage(&bought, 4_u64.into()).is_err());
         assert_eq!(bought.projection.balance(usd), Some(money(usd, 1).amount_nanos));
         assert_eq!(bought.projection.revision(), 2);
+    }
+
+    #[test]
+    fn automatic_fee_units_never_truncate_fractional_quantity() {
+        assert_eq!(whole_native_units(Decimal::new(200, 2)).unwrap(), 2);
+        assert!(whole_native_units(Decimal::new(19, 1)).is_err());
+        assert!(whole_native_units(Decimal::new(1, 1)).is_err());
+        assert!(whole_native_units(Decimal::ZERO).is_err());
+        assert!(whole_native_units(-Decimal::ONE).is_err());
     }
 
     #[test]
