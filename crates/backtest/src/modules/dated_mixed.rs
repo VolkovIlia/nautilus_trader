@@ -517,6 +517,90 @@ mod tests {
     };
 
     #[test]
+    fn mixed_stock_and_deferred_option_orders_share_cash_and_consume_depth() {
+        use nautilus_model::financial::{DeferredOptionFill, PremiumFunding};
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let stock = InstrumentId::from("STOCK.MOEX");
+        let option = InstrumentId::from("OPT.MOEX");
+        let scope = FinancialScope { dataset: "mixed-cash-depth".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let terms = |id: &str, instrument| DatedTerms { id: id.into(), instrument,
+            effective_from: 1_u64.into(), effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None, money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates::default(),
+            } };
+        let order = |id: &str, instrument, treatment, quantity: i64, limit: i64, fee, at: u64| CashOrderIntent {
+            id: id.into(), position_id: id.into(), instrument, terms_id: id.into(),
+            source_sha256: "a".repeat(64), treatment, side: Side::Buy,
+            quantity: Decimal::from(quantity), limit: Decimal::from(limit), fee_bound: money(fee),
+            at: at.into(), expires_at: 9_u64.into(),
+        };
+        let stock_order = order("stock", stock, PositionTreatment::Spot, 2, 100, 2, 2);
+        let option_order = order("option", option, PositionTreatment::PremiumOption, 1, 50, 1, 5);
+        let delta = |instrument, price: &str, at: u64| OrderBookDelta::new(instrument, BookAction::Add,
+            BookOrder::new(OrderSide::Sell, Price::from(price), Quantity::from(1), 1),
+            0, 1, at.into(), at.into());
+        let event = |id: &str, seq: u64, at: u64, action| FinancialEvent {
+            scope: scope.clone(), event_id: id.into(), source_sha256: "b".repeat(64),
+            effective_at: at.into(), available_at: at.into(), sequence: seq, expected_revision: seq - 1, action,
+        };
+        let stock_fill = event("stock-fill", 1, 4, FinancialAction::Fill {
+            position_id: "stock".into(), instrument: stock, terms_id: "stock".into(),
+            treatment: PositionTreatment::Spot, trade_id: "stock-trade".into(), delta: Decimal::ONE,
+            price: Decimal::from(90), accrued_per_bond: None, commission: money(1),
+        });
+        let option_fill = event("option-fill", 2, 6, FinancialAction::DeferredOptionFill(DeferredOptionFill {
+            claim_id: "premium".into(), position_id: "option".into(), instrument: option, terms_id: "option".into(),
+            trade_id: "option-trade".into(), delta: Decimal::ONE, price: Decimal::from(45),
+            commission: money(1), payment_at: 8_u64.into(), funding: PremiumFunding::FullCash,
+        }));
+        let pay = event("premium-pay", 3, 8, FinancialAction::PayPremium {
+            claim_id: "premium".into(), instrument: option,
+        });
+        let module = DatedMixedModule::new(MixedReplayConfig {
+            venue, dataset: scope.dataset.clone(), opening: money(250),
+            terms: vec![terms("stock", stock), terms("option", option)], clearing: vec![], samples: vec![],
+            max_mark_age_ns: 0, actions: vec![
+                MixedReplayAction::ReserveCash(stock_order),
+                MixedReplayAction::MarketDelta(delta(stock, "90", 3)),
+                MixedReplayAction::MatchCash { order_id: "stock".into(), event: stock_fill, max_age_ns: 1 },
+                MixedReplayAction::ReserveCash(option_order.clone()),
+                MixedReplayAction::MarketDelta(delta(option, "45", 5)),
+                MixedReplayAction::MatchCash { order_id: "option".into(), event: option_fill, max_age_ns: 1 },
+                MixedReplayAction::Financial(pay),
+            ],
+        }).unwrap();
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        assert_eq!(reserved.orders.collateral(&reserved.projection, &module.book, 2_u64.into()).unwrap().cash_order_reserve, money(202));
+        let mut denied = reserved.orders.clone();
+        let mut early = option_order;
+        early.at = 2_u64.into();
+        assert!(denied.reserve_cash(&reserved.projection, &module.book, early, 2_u64.into()).is_err());
+        let visible = module.stage(&reserved, 3_u64.into()).unwrap();
+        let partial = module.stage(&visible, 4_u64.into()).unwrap();
+        assert_eq!(partial.projection.balance(currency), Some(money(159).amount_nanos));
+        assert_eq!(partial.orders.cash_order("stock").unwrap().quantity, Decimal::ONE);
+        assert_eq!(partial.orders.cash_order("stock").unwrap().fee_bound, money(1));
+        assert!(partial.depth[&stock].book().best_ask_price().is_none());
+        let both = module.stage(&partial, 5_u64.into()).unwrap();
+        let filled = module.stage(&both, 6_u64.into()).unwrap();
+        let collateral = filled.orders.collateral(&filled.projection, &module.book, 6_u64.into()).unwrap();
+        assert_eq!(collateral.cash, money(158));
+        assert_eq!(collateral.cash_order_reserve, money(101));
+        assert_eq!(collateral.premium_reserve, money(45));
+        assert_eq!(collateral.available().unwrap(), money(12));
+        assert!(filled.depth[&option].book().best_ask_price().is_none());
+        let paid = module.stage(&filled, 8_u64.into()).unwrap();
+        assert_eq!(paid.projection.balance(currency), Some(money(113).amount_nanos));
+        let expired = module.stage(&paid, 9_u64.into()).unwrap();
+        assert_eq!(expired.orders.collateral(&expired.projection, &module.book, 9_u64.into()).unwrap().available().unwrap(), money(113));
+    }
+
+    #[test]
     fn mixed_l3_matching_rejects_mismatched_evidence_without_consuming_depth() {
         let venue = Venue::from("MOEX");
         let currency: Currency = "RUB".parse().unwrap();
