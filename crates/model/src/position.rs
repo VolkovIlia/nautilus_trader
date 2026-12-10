@@ -1694,6 +1694,64 @@ impl Position {
         Ok(closed)
     }
 
+    /// Finalizes a previously unknown fee on a single retained execution fragment.
+    ///
+    /// Rebuilds the position from its original execution history rather than
+    /// applying another fill. The caller must refresh any archived cycles and
+    /// portfolio projections using the returned prior-cycle PnL.
+    ///
+    /// # Errors
+    /// Rejects missing or ambiguous fragments, changed final fees, base-currency
+    /// fees (which can change quantity), and trades with retained voids.
+    /// An error leaves the position unchanged.
+    pub fn finalize_execution_commission(
+        &mut self,
+        client_order_id: ClientOrderId,
+        trade_id: TradeId,
+        commission: Money,
+    ) -> anyhow::Result<Option<Money>> {
+        amount(commission)?;
+        anyhow::ensure!(
+            !self.is_currency_pair || self.base_currency != Some(commission.currency),
+            "base-currency execution commission requires quantity reconciliation",
+        );
+        anyhow::ensure!(
+            !self.fill_voids.iter().any(|record| {
+                record.event.client_order_id == client_order_id
+                    && record.event.trade_id == trade_id
+            }),
+            "voided execution requires explicit commission reconciliation",
+        );
+        let restatements = Self::price_restatement_indexes(&self.replay_events);
+        let mut indexes = self.replay_events.iter().enumerate().filter_map(|(index, event)| {
+            Self::voidable_replay_fill(
+                &restatements, index, event, (client_order_id, trade_id),
+            ).map(|_| index)
+        });
+        let index = indexes.next().ok_or_else(|| anyhow::anyhow!("execution fragment not found"))?;
+        anyhow::ensure!(indexes.next().is_none(), "ambiguous execution fragments");
+        drop(indexes);
+
+        let mut next = self.clone();
+        let PositionReplayEvent::Filled(fill) = &mut next.replay_events[index] else {
+            anyhow::bail!("execution fragment is not a fill");
+        };
+        anyhow::ensure!(
+            fill.commission.is_none() || fill.commission == Some(commission),
+            "existing execution commission differs",
+        );
+        fill.commission = Some(commission);
+        let prior_pnl = next.rebuild_from_replay(|_| {})?;
+        anyhow::ensure!(
+            next.quantity == self.quantity && next.signed_qty == self.signed_qty
+                && next.side == self.side && next.avg_px_open == self.avg_px_open
+                && next.avg_px_close == self.avg_px_close,
+            "commission finalization changed execution economics",
+        );
+        *self = next;
+        Ok(prior_pnl)
+    }
+
     /// Returns copies of cycles closed before the current one, in replay order.
     /// The copies keep this position's ID.
     ///
