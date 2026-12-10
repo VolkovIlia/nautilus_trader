@@ -656,7 +656,10 @@ impl DatedMixedModule {
             if let MixedReplayAction::EnableAutoMatch(policy) = action {
                 ensure!(market_instruments.contains(&policy.instrument)
                     && automatic.insert(policy.instrument)
-                    && policy.fee_per_unit.currency == config.opening.currency
+                    && config.terms.iter().filter(|terms| terms.instrument == policy.instrument)
+                        .all(|terms| terms.money.currency == policy.fee_per_unit.currency
+                            && (terms.money.currency == config.opening.currency
+                                || matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)))
                     && policy.fee_per_unit.amount_nanos >= 0
                     && policy.source_sha256.len() == 64 && policy.source_sha256.bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
@@ -1137,7 +1140,9 @@ impl DatedMixedModule {
                 slices += 1;
                 let units = preview.quantity.as_decimal().to_i128().context("automatic fill quantity overflow")?;
                 let fee = policy.fee_per_unit.amount_nanos.checked_mul(units).context("automatic fee overflow")?;
-                ensure!(units > 0 && fee <= fee_bound.amount_nanos, "automatic fee exceeds remaining order ceiling");
+                ensure!(policy.fee_per_unit.currency == fee_bound.currency
+                    && units > 0 && fee <= fee_bound.amount_nanos,
+                    "automatic fee currency or remaining order ceiling mismatch");
                 let sequence = ledger.projection.last_sequence().unwrap_or(0).checked_add(1)
                     .context("automatic financial sequence overflow")?;
                 let identity = serde_json::to_vec(&(ledger.projection.scope(), instrument, &id, at, sequence,
@@ -2665,6 +2670,60 @@ mod tests {
         assert!(filled.orders.cash_order("order").is_none());
         assert_eq!(filled.projection.position("long").unwrap().quantity(), Decimal::from(2));
         let replayed = module.stage(&outside_limit, 5_u64.into()).unwrap();
+        assert_eq!(replayed.projection.committed_events(), filled.projection.committed_events());
+    }
+
+    #[test]
+    fn mixed_foreign_automatic_matching_reserves_and_charges_local_wallet() {
+        let venue = Venue::from("MOEX");
+        let rub: Currency = "RUB".parse().unwrap();
+        let usd: Currency = "USD".parse().unwrap();
+        let instrument = InstrumentId::from("USDSTOCK.MOEX");
+        let money = |currency, v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let terms = DatedTerms { id: "stock".into(), instrument, effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency: usd, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates::default() } };
+        let order = CashOrderIntent { id: "order".into(), position_id: "long".into(), instrument,
+            terms_id: "stock".into(), source_sha256: "a".repeat(64), treatment: PositionTreatment::Spot,
+            side: Side::Buy, quantity: Decimal::from(2), limit: Decimal::from(4),
+            fee_bound: money(usd, 2), at: 3_u64.into(), expires_at: 8_u64.into() };
+        let delta = |seq: u64, price: &str, at: u64| OrderBookDelta::new(instrument, BookAction::Add,
+            BookOrder::new(OrderSide::Sell, Price::from(price), Quantity::from(1), seq),
+            0, seq, at.into(), at.into());
+        let config = |fee_currency| MixedReplayConfig {
+            venue, dataset: "mixed-foreign-auto".into(), opening: money(rub, 1000), terms: vec![terms.clone()],
+            clearing: vec![], samples: vec![], max_mark_age_ns: 0,
+            actions: vec![
+                MixedReplayAction::FxConversion(MixedFxConversion { id: "buy-usd".into(),
+                    at: 2_u64.into(), available_at: 2_u64.into(), source_sha256: "c".repeat(64),
+                    foreign: money(usd, 10), rub_per_unit: Decimal::from(90), commission: money(rub, 0) }),
+                MixedReplayAction::EnableAutoMatch(MixedAutoMatchPolicy { instrument, at: 3_u64.into(),
+                    fee_per_unit: money(fee_currency, 1), source_sha256: "b".repeat(64), max_age_ns: 1 }),
+                MixedReplayAction::ReserveCash(order.clone()),
+                MixedReplayAction::MarketDelta(delta(1, "3", 4)),
+                MixedReplayAction::MarketDelta(delta(2, "5", 5)),
+                MixedReplayAction::MarketDelta(delta(3, "4", 6)),
+            ],
+        };
+        assert!(DatedMixedModule::new(config(rub)).is_err());
+        let module = DatedMixedModule::new(config(usd)).unwrap();
+        let converted = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let reserved = module.stage(&converted, 3_u64.into()).unwrap();
+        assert_eq!(reserved.projection.balance(usd), Some(money(usd, 10).amount_nanos));
+        let partial = module.stage(&reserved, 4_u64.into()).unwrap();
+        assert_eq!(partial.projection.balance(usd), Some(money(usd, 6).amount_nanos));
+        assert_eq!(partial.orders.cash_order("order").unwrap().quantity, Decimal::ONE);
+        let outside_limit = module.stage(&partial, 5_u64.into()).unwrap();
+        assert_eq!(outside_limit.projection.revision(), 2);
+        let filled = module.stage(&outside_limit, 6_u64.into()).unwrap();
+        assert_eq!(filled.projection.revision(), 3);
+        assert_eq!(filled.projection.balance(usd), Some(money(usd, 1).amount_nanos));
+        assert_eq!(filled.projection.balance(rub), Some(money(rub, 100).amount_nanos));
+        assert!(filled.orders.cash_order("order").is_none());
+        assert_eq!(filled.projection.position("long").unwrap().quantity(), Decimal::from(2));
+        let replayed = module.stage(&outside_limit, 6_u64.into()).unwrap();
         assert_eq!(replayed.projection.committed_events(), filled.projection.committed_events());
     }
 
