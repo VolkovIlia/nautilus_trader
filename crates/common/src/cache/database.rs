@@ -799,6 +799,24 @@ pub trait CacheDatabaseAdapter {
         anyhow::bail!("atomic fee settlement is not supported by this backing")
     }
 
+    /// Whether this backing acknowledges atomic position-only fee writes.
+    /// Broker-reported balances must not be changed by this operation.
+    fn supports_atomic_position_fee_settlement(&self) -> bool {
+        false
+    }
+
+    /// Atomically replace complete position replay projections, conditional on
+    /// their exact persisted predecessors, without posting any account event.
+    /// # Errors
+    /// Rejects unsupported backends, stale predecessors or failed commits.
+    fn commit_position_fee_settlement(
+        &self,
+        _positions: &[&Position],
+        _previous_positions: &[Position],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("atomic position fee settlement is not supported by this backing")
+    }
+
     /// Updates an order in the cache with an order event.
     ///
     /// # Errors

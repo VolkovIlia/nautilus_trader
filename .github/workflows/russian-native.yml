@@ -35,7 +35,8 @@ permissions:
 
 concurrency:
   group: russian-native-${{ github.ref }}
-  cancel-in-progress: true
+  # Preserve the running verification while newer development commits queue.
+  cancel-in-progress: false
 
 jobs:
   test:

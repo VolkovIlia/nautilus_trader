@@ -5293,15 +5293,7 @@ impl Cache {
         Ok(())
     }
 
-    /// Replace several existing positions as one in-memory update before
-    /// attempting best-effort persistence. All identities are checked first.
-    ///
-    /// This does not provide a durable database transaction; the backing
-    /// retains its normal persistence failure policy.
-    ///
-    /// # Errors
-    /// Rejects missing positions, duplicate IDs, or changed ownership.
-    /// Backing integrity errors may be reported after the memory update.
+    /// Validate ownership and unchanged exposure before a fee-only projection replacement.
     fn validate_fee_settlement_positions(&self, positions: &[&Position]) -> anyhow::Result<()> {
         let mut seen = AHashSet::new();
         for position in positions {
@@ -5324,29 +5316,48 @@ impl Cache {
         Ok(())
     }
 
-    fn apply_fee_settlement_positions(&mut self, positions: &[&Position]) {
-        for &position in positions {
-            let cell = self.positions.get(&position.id).expect("validated position").clone();
-            *cell.borrow_mut() = position.clone();
-            self.refresh_position_indexes(position);
-        }
+    /// Whether deferred position fees can be applied without a local cash
+    /// posting. In-memory caches need no backing acknowledgement.
+    #[must_use]
+    pub fn supports_atomic_position_fee_settlement(&self) -> bool {
+        self.database.as_ref().is_none_or(|database| database.supports_atomic_position_fee_settlement())
     }
 
-    /// Update validated positions using ordinary best-effort persistence.
+    /// Replace position financial projections without changing account balances.
+    /// With a backing, require a durable all-position acknowledgement before
+    /// making any in-memory changes; do not fall back to queued writes.
+    /// # Errors
+    /// Rejects unsupported persistence, invalid ownership or failed commits.
     pub fn update_positions_for_fee_settlement(
         &mut self,
         positions: &[&Position],
     ) -> anyhow::Result<()> {
+        if positions.is_empty() {
+            return Ok(());
+        }
         self.validate_fee_settlement_positions(positions)?;
-        self.apply_fee_settlement_positions(positions);
+        let cells: Vec<_> = positions.iter().map(|position| {
+            self.positions.get(&position.id).expect("validated position").clone()
+        }).collect();
+        let mut guards = cells.iter().zip(positions).map(|(cell, position)| {
+            cell.try_borrow_mut()
+                .map_err(|_| anyhow::anyhow!("position {} is already borrowed", position.id))
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        let replacements: Vec<Position> = positions.iter().map(|position| (**position).clone()).collect();
 
-        if let Some(database) = &mut self.database {
-            for position in positions {
-                handle_persistence_result(
-                    format_args!("persist fee settlement position {}", position.id),
-                    database.update_position(position),
-                )?;
-            }
+        if let Some(database) = &self.database {
+            anyhow::ensure!(database.supports_atomic_position_fee_settlement(),
+                "backing does not support atomic position fee settlement");
+            let previous_positions: Vec<Position> = guards.iter().map(|guard| (**guard).clone()).collect();
+            database.commit_position_fee_settlement(positions, &previous_positions)?;
+        }
+
+        for (guard, replacement) in guards.iter_mut().zip(replacements) {
+            **guard = replacement;
+        }
+        drop(guards);
+        for position in positions {
+            self.refresh_position_indexes(position);
         }
         Ok(())
     }

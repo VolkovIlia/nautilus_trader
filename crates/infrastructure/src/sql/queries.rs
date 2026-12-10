@@ -2556,43 +2556,7 @@ impl DatabaseQueries {
             anyhow::ensure!(existing_fee == fee, "conflicting persisted fee receipt");
             anyhow::bail!("fee receipt already committed; reload canonical account before retry");
         }
-        // Acquire position row locks in a stable order across concurrent settlements.
-        // Keep each replacement paired with its original predecessor snapshot.
-        let mut pairs: Vec<_> = positions.iter().zip(&previous_positions).collect();
-        pairs.sort_unstable_by_key(|(position, _)| position.position_id.to_string());
-        let mut seen = std::collections::HashSet::new();
-        for (position, previous) in pairs {
-            anyhow::ensure!(previous.position_id == position.position_id
-                && previous.account_id == position.account_id
-                && previous.trader_id == position.trader_id,
-                "fee settlement predecessor identity mismatch");
-            anyhow::ensure!(seen.insert(position.position_id),
-                "duplicate position in persisted fee settlement");
-            anyhow::ensure!(position.replay_state.is_some(),
-                "fee settlement requires complete serialized position replay state");
-            let current: Option<(String, String, String, String, String, String, Option<serde_json::Value>)> = sqlx::query_as(
-                r#"SELECT account_id, instrument_id, strategy_id, quantity, ts_last, signed_qty::text, replay_state
-                    FROM "position" WHERE id = $1 AND trader_id = $2 FOR UPDATE"#,
-            )
-            .bind(position.position_id.to_string())
-            .bind(trader_id.to_string())
-            .fetch_optional(&mut *transaction)
-            .await?;
-            let Some((owner, instrument, strategy, quantity, ts_last, signed_qty, replay_state)) = current else {
-                anyhow::bail!("missing persisted fee settlement position");
-            };
-            anyhow::ensure!(owner == account_event.account_id.to_string()
-                && instrument == position.instrument_id.to_string()
-                && strategy == position.strategy_id.to_string(),
-                "foreign persisted fee settlement position");
-            anyhow::ensure!(quantity == position.quantity.to_string()
-                && ts_last == position.ts_last.to_string()
-                && signed_qty.parse::<rust_decimal::Decimal>()? == position.signed_qty,
-                "stale fee settlement position exposure or event timestamp");
-            anyhow::ensure!(previous.replay_state.is_some()
-                && replay_state == previous.replay_state,
-                "stale or missing persisted predecessor replay state; reload canonical position");
-        }
+        Self::validate_fee_position_predecessors(&mut transaction, trader_id, &positions, &previous_positions).await?;
         let event_id = account_event.event_id.to_string();
         let account_id = account_event.account_id.to_string();
         // A fee receipt must be append-only, not an update of an older event.
@@ -2634,6 +2598,83 @@ impl DatabaseQueries {
                 Err(_) => "receipt lookup failed",
             };
             anyhow::bail!("fee settlement COMMIT failed: {error}; {outcome}; reload canonical state before retry");
+        }
+        Ok(())
+    }
+
+    // Both fee settlement paths use the same locked predecessor checks.
+    async fn validate_fee_position_predecessors(
+        transaction: &mut Transaction<'_, Postgres>,
+        trader_id: &TraderId,
+        positions: &[PositionSnapshot],
+        previous_positions: &[PositionSnapshot],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!positions.is_empty() && positions.len() == previous_positions.len(),
+            "missing fee settlement predecessor snapshots");
+        // Acquire position row locks in a stable order across concurrent settlements.
+        // Keep each replacement paired with its original predecessor snapshot.
+        let mut pairs: Vec<_> = positions.iter().zip(previous_positions).collect();
+        pairs.sort_unstable_by_key(|(position, _)| position.position_id.to_string());
+        let mut seen = std::collections::HashSet::new();
+        for (position, previous) in pairs {
+            anyhow::ensure!(previous.position_id == position.position_id
+                && previous.account_id == position.account_id
+                && previous.trader_id == position.trader_id
+                && position.trader_id == *trader_id
+                && previous.instrument_id == position.instrument_id
+                && previous.strategy_id == position.strategy_id
+                && previous.quantity == position.quantity
+                && previous.signed_qty == position.signed_qty
+                && previous.side == position.side
+                && previous.ts_last == position.ts_last,
+                "fee settlement predecessor identity mismatch");
+            anyhow::ensure!(seen.insert(position.position_id),
+                "duplicate position in persisted fee settlement");
+            anyhow::ensure!(position.replay_state.is_some(),
+                "fee settlement requires complete serialized position replay state");
+            let current: Option<(String, String, String, String, String, String, Option<serde_json::Value>)> = sqlx::query_as(
+                r#"SELECT account_id, instrument_id, strategy_id, quantity, ts_last, signed_qty::text, replay_state
+                    FROM "position" WHERE id = $1 AND trader_id = $2 FOR UPDATE"#,
+            )
+            .bind(position.position_id.to_string())
+            .bind(trader_id.to_string())
+            .fetch_optional(&mut **transaction)
+            .await?;
+            let Some((owner, instrument, strategy, quantity, ts_last, signed_qty, replay_state)) = current else {
+                anyhow::bail!("missing persisted fee settlement position");
+            };
+            anyhow::ensure!(owner == position.account_id.to_string()
+                && instrument == position.instrument_id.to_string()
+                && strategy == position.strategy_id.to_string(),
+                "foreign persisted fee settlement position");
+            anyhow::ensure!(quantity == position.quantity.to_string()
+                && ts_last == position.ts_last.to_string()
+                && signed_qty.parse::<rust_decimal::Decimal>()? == position.signed_qty,
+                "stale fee settlement position exposure or event timestamp");
+            anyhow::ensure!(previous.replay_state.is_some()
+                && replay_state == previous.replay_state,
+                "stale or missing persisted predecessor replay state; reload canonical position");
+        }
+        Ok(())
+    }
+
+    /// Commit only position projections, without touching broker-owned account
+    /// balances or synthesizing a fee receipt on a calculated account.
+    /// # Errors
+    /// Rejects stale predecessors, invalid ownership or any failed write.
+    pub async fn commit_position_fee_settlement(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        positions: Vec<PositionSnapshot>,
+        previous_positions: Vec<PositionSnapshot>,
+    ) -> anyhow::Result<()> {
+        let mut transaction = pool.begin().await?;
+        Self::validate_fee_position_predecessors(&mut transaction, trader_id, &positions, &previous_positions).await?;
+        for position in positions {
+            Self::insert_position_snapshot(&mut transaction, position).await?;
+        }
+        if let Err(error) = transaction.commit().await {
+            anyhow::bail!("position fee settlement COMMIT failed: {error}; reload canonical positions before retry");
         }
         Ok(())
     }

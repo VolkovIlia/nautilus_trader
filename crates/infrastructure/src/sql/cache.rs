@@ -752,6 +752,11 @@ enum WriteCommand {
         previous_positions: Vec<PositionSnapshot>,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
+    PositionFeeSettlement {
+        positions: Vec<PositionSnapshot>,
+        previous_positions: Vec<PositionSnapshot>,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    },
     ReadRecovery(tokio::sync::oneshot::Sender<anyhow::Result<FinancialRecoveryRows>>),
     Flush(tokio::sync::oneshot::Sender<anyhow::Result<()>>),
 }
@@ -759,7 +764,7 @@ enum WriteCommand {
 impl WriteCommand {
     fn is_recovery_control(&self) -> bool {
         matches!(self, Self::ReadRecovery(_) | Self::Flush(_) | Self::FeeSettlement { .. }
-            | Self::Query(DatabaseQuery::Close))
+            | Self::PositionFeeSettlement { .. } | Self::Query(DatabaseQuery::Close))
     }
 }
 
@@ -1091,6 +1096,18 @@ async fn handle_query(
             } else {
                 DatabaseQueries::commit_fee_settlement(
                     pool, trader_id, account, positions, previous_positions,
+                ).await
+            };
+            acknowledge_fee_settlement(buffer, reply, result);
+            return ControlFlow::Continue(());
+        }
+        WriteCommand::PositionFeeSettlement { positions, previous_positions, reply } => {
+            drain_buffer(pool, trader_id, buffer).await;
+            let result = if let Some(error) = &buffer.first_write_failure {
+                Err(anyhow::anyhow!("fee settlement blocked by earlier writer failure: {error}"))
+            } else {
+                DatabaseQueries::commit_position_fee_settlement(
+                    pool, trader_id, positions, previous_positions,
                 ).await
             };
             acknowledge_fee_settlement(buffer, reply, result);
@@ -2062,6 +2079,24 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         })
     }
 
+    // As with account-and-position settlement, the capability remains gated
+    // until the database integration and restart tests have passed.
+    fn commit_position_fee_settlement(
+        &self,
+        positions: &[&Position],
+        previous_positions: &[Position],
+    ) -> anyhow::Result<()> {
+        let positions = positions.iter().map(|position|
+            PositionSnapshot::from_replay_state(position, None)).collect();
+        let previous_positions = previous_positions.iter().map(|position|
+            PositionSnapshot::from_replay_state(position, None)).collect();
+        block_on_nautilus_with(|| async {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            self.tx.send(WriteCommand::PositionFeeSettlement { positions, previous_positions, reply })?;
+            result.await?
+        })
+    }
+
     fn update_order(&self, event: &OrderEventAny) -> anyhow::Result<()> {
         let query = DatabaseQuery::UpdateOrder(event.clone());
         self.tx.send(query).map_err(|e| {
@@ -2183,8 +2218,8 @@ async fn drain_buffer(pool: &PgPool, trader_id: &TraderId, buffer: &mut WriteBuf
                 )
                 .await
             }
-            WriteCommand::FeeSettlement { .. } =>
-                unreachable!("FeeSettlement runs before buffering"),
+            WriteCommand::FeeSettlement { .. } | WriteCommand::PositionFeeSettlement { .. } =>
+                unreachable!("fee settlement runs before buffering"),
             WriteCommand::ReadRecovery(_) => unreachable!("ReadRecovery runs before buffering"),
             WriteCommand::Flush(_) => unreachable!("Flush runs before buffering"),
         };

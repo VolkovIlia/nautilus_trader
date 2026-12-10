@@ -1868,7 +1868,11 @@ impl ExecutionEngine {
             if !matches!(&*instrument, InstrumentAny::Equity(_))
                 || !cache.account(&fact.account_id).is_some_and(|account| {
                     matches!(&*account, nautilus_model::accounts::AccountAny::Cash(_) | nautilus_model::accounts::AccountAny::Margin(_))
-                        && (!account.calculated_account_state() || !cache.has_backing())
+                        && if account.calculated_account_state() {
+                            !cache.has_backing()
+                        } else {
+                            cache.supports_atomic_position_fee_settlement()
+                        }
                 })
             {
                 // Calculated accounts can settle deferred fees in memory.
