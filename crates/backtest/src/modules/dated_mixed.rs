@@ -471,6 +471,23 @@ impl DatedMixedModule {
         if let Some((cache, ids)) = mirror.as_ref() {
             let cache = cache.try_borrow()?;
             let cached = cache.order_owned(&command.client_order_id).context("missing mixed native order")?;
+            use nautilus_model::enums::InstrumentClass;
+            let definition = cache.instrument(&command.instrument_id).context("missing mixed instrument definition")?;
+            let compatible = match &treatment {
+                MixedRuntimeTreatment::Futures(_) => definition.instrument_class() == InstrumentClass::Future,
+                MixedRuntimeTreatment::Cash(PositionTreatment::Spot) => definition.instrument_class() == InstrumentClass::Spot,
+                MixedRuntimeTreatment::Cash(PositionTreatment::PremiumOption) => definition.instrument_class() == InstrumentClass::Option,
+                MixedRuntimeTreatment::Bond { bond, .. } => definition.same_definition(&InstrumentAny::Bond(bond.clone())),
+                _ => false,
+            };
+            let terms = self.book.resolve(command.instrument_id, at, at)?;
+            ensure!(compatible && definition.ts_init() <= at
+                && definition.activation_ns().is_none_or(|start| start <= at)
+                && definition.expiration_ns().is_none_or(|end| command.order_init.expire_time.is_some_and(|expiry| expiry <= end))
+                && terms.money.currency == definition.settlement_currency()
+                && terms.money.price_increment == definition.price_increment().as_decimal()
+                && terms.money.quantity_increment == definition.size_increment().as_decimal(),
+                "mixed runtime treatment or native definition mismatch");
             ensure!(ids.contains(&command.instrument_id)
                 && cached.init_event() == &command.order_init
                 && cached.status() == nautilus_model::enums::OrderStatus::Initialized

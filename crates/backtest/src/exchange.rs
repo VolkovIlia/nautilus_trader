@@ -555,7 +555,9 @@ impl SimulatedExchange {
     ///
     /// Panics if the instrument cannot be added to the exchange.
     pub fn add_instrument(&mut self, instrument: InstrumentAny) -> anyhow::Result<()> {
-        anyhow::ensure!(self.futures_replay.is_none(), "dedicated futures replay cannot create a generic matching engine");
+        anyhow::ensure!(self.futures_replay.is_none()
+            && self.modules.iter().all(|module| module.mixed_order_instruments().is_none()),
+            "dedicated financial replay cannot create a generic matching engine");
         check_equal(
             &instrument.id().venue,
             &self.id,
@@ -636,7 +638,9 @@ impl SimulatedExchange {
 
     /// Applies replay definitions using the existing matching engine lifecycle.
     pub(crate) fn update_instrument(&mut self, instrument: &InstrumentAny) -> anyhow::Result<()> {
-        anyhow::ensure!(self.futures_replay.is_none(), "dedicated futures replay requires fixed native instrument definition");
+        anyhow::ensure!(self.futures_replay.is_none()
+            && self.modules.iter().all(|module| module.mixed_order_instruments().is_none()),
+            "dedicated financial replay requires fixed native instrument definitions");
         anyhow::ensure!(instrument.instrument_class() != nautilus_model::enums::InstrumentClass::Bond,
             "bond instrument update requires dated settlement integration");
         let instrument_id = instrument.id();

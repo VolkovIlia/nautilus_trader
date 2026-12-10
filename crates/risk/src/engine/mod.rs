@@ -85,6 +85,7 @@ pub struct RiskEngine {
     reservations: Vec<Reservation>,
     bond_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     futures_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
+    mixed_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     command_count: u64,
     event_count: u64,
 }
@@ -129,6 +130,7 @@ impl RiskEngine {
             reservations: Vec::new(),
             bond_submit_routes: AHashMap::new(),
             futures_submit_routes: AHashMap::new(),
+            mixed_submit_routes: AHashMap::new(),
             command_count: 0,
             event_count: 0,
         }
@@ -594,7 +596,8 @@ impl RiskEngine {
     /// Rejects missing/non-bond instruments and duplicate registration.
     pub fn register_bond_submit_route(&mut self, instrument: InstrumentId, route: BondSubmitRoute)
         -> anyhow::Result<()> {
-        anyhow::ensure!(self.is_bond_instrument(instrument) && !self.bond_submit_routes.contains_key(&instrument),
+        anyhow::ensure!(self.is_bond_instrument(instrument) && !self.bond_submit_routes.contains_key(&instrument)
+            && !self.has_mixed_submit_route(instrument),
             "invalid or duplicate bond submit route");
         self.bond_submit_routes.insert(instrument, route);
         Ok(())
@@ -611,7 +614,8 @@ impl RiskEngine {
         -> anyhow::Result<()> {
         anyhow::ensure!(self.cache.borrow().instrument(&instrument).is_some_and(|i|
             i.instrument_class() == nautilus_model::enums::InstrumentClass::Future)
-            && !self.futures_submit_routes.contains_key(&instrument), "invalid or duplicate futures route");
+            && !self.futures_submit_routes.contains_key(&instrument) && !self.has_mixed_submit_route(instrument),
+            "invalid or duplicate futures route");
         self.futures_submit_routes.insert(instrument, route);
         Ok(())
     }
@@ -620,8 +624,30 @@ impl RiskEngine {
         self.futures_submit_routes.contains_key(&instrument)
     }
 
+    /// Register the dedicated mixed financial admission owner.
+    ///
+    /// # Errors
+    /// Rejects missing or unsupported instruments and conflicting routes.
+    pub fn register_mixed_submit_route(&mut self, instrument: InstrumentId, route: BondSubmitRoute)
+        -> anyhow::Result<()> {
+        use nautilus_model::enums::InstrumentClass;
+        anyhow::ensure!(self.cache.borrow().instrument(&instrument).is_some_and(|i|
+            matches!(i.instrument_class(), InstrumentClass::Spot | InstrumentClass::Bond
+                | InstrumentClass::Future | InstrumentClass::Option))
+            && !self.has_mixed_submit_route(instrument) && !self.has_bond_submit_route(instrument)
+            && !self.has_futures_submit_route(instrument), "invalid or conflicting mixed submit route");
+        self.mixed_submit_routes.insert(instrument, route);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn has_mixed_submit_route(&self, instrument: InstrumentId) -> bool {
+        self.mixed_submit_routes.contains_key(&instrument)
+    }
+
     fn is_dated_instrument(&self, instrument: InstrumentId) -> bool {
-        self.has_futures_submit_route(instrument) || self.is_bond_instrument(instrument)
+        self.has_mixed_submit_route(instrument) || self.has_futures_submit_route(instrument)
+            || self.is_bond_instrument(instrument)
     }
 
     fn is_bond_instrument(&self, id: InstrumentId) -> bool {
@@ -781,6 +807,12 @@ impl RiskEngine {
     }
 
     fn handle_submit_order(&mut self, command: SubmitOrder) {
+        if let Some(route) = self.mixed_submit_routes.get(&command.instrument_id).cloned() {
+            if let Err(error) = route(self, &command) {
+                self.deny_command(TradingCommand::SubmitOrder(command), &format!("Mixed admission failed: {error:#}"));
+            }
+            return;
+        }
         if let Some(route) = self.futures_submit_routes.get(&command.instrument_id).cloned() {
             if let Err(error) = route(self, &command) {
                 self.deny_command(TradingCommand::SubmitOrder(command), &format!("Futures admission failed: {error:#}"));

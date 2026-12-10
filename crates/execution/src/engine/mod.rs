@@ -142,6 +142,7 @@ pub struct ExecutionEngine {
     external_clients: HashSet<ClientId>,
     bond_cancel_routes: AHashMap<InstrumentId, BondCancelRoute>,
     futures_cancel_routes: AHashMap<InstrumentId, BondCancelRoute>,
+    mixed_cancel_routes: AHashMap<InstrumentId, BondCancelRoute>,
     pos_id_generator: PositionIdGenerator,
     config: ExecutionEngineConfig,
     command_count: Cell<u64>,
@@ -205,6 +206,7 @@ impl ExecutionEngine {
             external_clients,
             bond_cancel_routes: AHashMap::new(),
             futures_cancel_routes: AHashMap::new(),
+            mixed_cancel_routes: AHashMap::new(),
             pos_id_generator: PositionIdGenerator::new(trader_id, clock),
             config: config.unwrap_or_default(),
             command_count: Cell::new(0),
@@ -2228,7 +2230,8 @@ impl ExecutionEngine {
         -> anyhow::Result<()> {
         anyhow::ensure!(self.cache.borrow().instrument(&instrument).is_some_and(|i|
             i.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
-            && !self.bond_cancel_routes.contains_key(&instrument), "invalid or duplicate bond cancel route");
+            && !self.bond_cancel_routes.contains_key(&instrument) && !self.has_mixed_cancel_route(instrument),
+            "invalid or duplicate bond cancel route");
         self.bond_cancel_routes.insert(instrument, route);
         Ok(())
     }
@@ -2243,13 +2246,35 @@ impl ExecutionEngine {
         -> anyhow::Result<()> {
         anyhow::ensure!(self.cache.borrow().instrument(&instrument).is_some_and(|i|
             i.instrument_class() == nautilus_model::enums::InstrumentClass::Future)
-            && !self.futures_cancel_routes.contains_key(&instrument), "invalid or duplicate futures cancel route");
+            && !self.futures_cancel_routes.contains_key(&instrument) && !self.has_mixed_cancel_route(instrument),
+            "invalid or duplicate futures cancel route");
         self.futures_cancel_routes.insert(instrument, route);
         Ok(())
     }
 
     pub fn has_futures_cancel_route(&self, instrument: InstrumentId) -> bool {
         self.futures_cancel_routes.contains_key(&instrument)
+    }
+
+    /// Register the exclusive mixed financial cancellation owner.
+    ///
+    /// # Errors
+    /// Rejects missing/unsupported instruments or conflicting routes.
+    pub fn register_mixed_cancel_route(&mut self, instrument: InstrumentId, route: BondCancelRoute)
+        -> anyhow::Result<()> {
+        use nautilus_model::enums::InstrumentClass;
+        anyhow::ensure!(self.cache.borrow().instrument(&instrument).is_some_and(|i|
+            matches!(i.instrument_class(), InstrumentClass::Spot | InstrumentClass::Bond
+                | InstrumentClass::Future | InstrumentClass::Option))
+            && !self.has_mixed_cancel_route(instrument) && !self.has_bond_cancel_route(instrument)
+            && !self.has_futures_cancel_route(instrument), "invalid or conflicting mixed cancel route");
+        self.mixed_cancel_routes.insert(instrument, route);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn has_mixed_cancel_route(&self, instrument: InstrumentId) -> bool {
+        self.mixed_cancel_routes.contains_key(&instrument)
     }
 
     fn reject_bond_cancel(&self, command: &CancelOrder, reason: &str) {
@@ -2274,6 +2299,47 @@ impl ExecutionEngine {
 
         if self.config.debug {
             log::debug!("{RECV}{CMD} {command}");
+        }
+
+        if let TradingCommand::CancelOrder(cmd) = &command
+            && let Some(route) = self.mixed_cancel_routes.get(&cmd.instrument_id)
+        {
+            if let Err(error) = route(cmd) {
+                self.reject_bond_cancel(cmd, &format!("{error:#}"));
+            }
+            return;
+        }
+
+        // Refuse alternate execution entry points on mixed-owned instruments.
+        // QueryAccount is the sole command without an instrument identifier.
+        let mixed_owned = match &command {
+            TradingCommand::QueryAccount(_) => false,
+            TradingCommand::SubmitOrderList(cmd) => self.has_mixed_cancel_route(cmd.instrument_id)
+                || cmd.order_inits.iter().any(|init| self.has_mixed_cancel_route(init.instrument_id)),
+            TradingCommand::ModifyOrders(cmd) => self.has_mixed_cancel_route(cmd.instrument_id)
+                || cmd.modifies.iter().any(|child| self.has_mixed_cancel_route(child.instrument_id)),
+            TradingCommand::CancelOrders(cmd) => self.has_mixed_cancel_route(cmd.instrument_id)
+                || cmd.cancels.iter().any(|child| self.has_mixed_cancel_route(child.instrument_id)),
+            _ => self.has_mixed_cancel_route(command.instrument_id()),
+        };
+        if mixed_owned {
+            let reason = "Mixed financial owner requires individual risk-routed submit or cancel";
+            match &command {
+                TradingCommand::SubmitOrder(_) | TradingCommand::SubmitOrderList(_) => {
+                    if matches!(self.validate_submission(&command), SubmissionValidationResult::Valid) {
+                        self.deny_unroutable_command(command);
+                    }
+                }
+                TradingCommand::ModifyOrder(cmd) => self.deny_modify_command(cmd, reason),
+                TradingCommand::ModifyOrders(cmd) => {
+                    for child in &cmd.modifies { self.deny_modify_command(child, reason); }
+                }
+                TradingCommand::CancelOrders(cmd) => {
+                    for child in &cmd.cancels { self.deny_cancel_command(child, reason); }
+                }
+                _ => log::warn!("{reason}"),
+            }
+            return;
         }
 
         if let TradingCommand::CancelOrder(cmd) = &command
@@ -3339,7 +3405,8 @@ impl ExecutionEngine {
     ) -> bool {
         // Native bond execution observations belong to the dated financial
         // ledger. Never let a percent quote enter immediate fill accounting.
-        if (self.has_futures_cancel_route(event.instrument_id())
+        if (self.has_mixed_cancel_route(event.instrument_id())
+            || self.has_futures_cancel_route(event.instrument_id())
             || self.cache.borrow().instrument(&event.instrument_id()).is_some_and(|instrument|
                 instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond))
             && !matches!(event, OrderEventAny::Denied(_) | OrderEventAny::Rejected(_)

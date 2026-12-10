@@ -221,6 +221,20 @@ impl MixedRuntimeCommands {
         self.commit(&venue, &update)
     }
 
+    // Risk already holds its mutable borrow during normal strategy dispatch.
+    fn submit_from_risk(&self, risk: &mut nautilus_risk::engine::RiskEngine,
+        command: &nautilus_common::messages::execution::SubmitOrder,
+        treatment: crate::modules::dated_mixed::MixedRuntimeTreatment,
+        fee_bound: nautilus_model::financial::ExactMoney) -> anyhow::Result<()> {
+        let now = risk.clock().try_borrow()?.timestamp_ns();
+        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        let venue = exchange.try_borrow_mut()?;
+        venue.check_callback_error()?;
+        venue.set_clock_time(now);
+        let update = self.module.stage_runtime_submit(risk, &self.lane, command, treatment, fee_bound, now)?;
+        self.commit(&venue, &update)
+    }
+
     /// Cancel an outstanding owned reservation.
     ///
     /// # Errors
@@ -531,6 +545,44 @@ impl BacktestEngine {
         anyhow::ensure!(venue.borrow().contains_module(&handle), "mixed runtime module not installed");
         let ids = runtime.module.attach_runtime_cache(self.kernel.cache.clone(), definitions)?;
         self.kernel.portfolio.borrow().register_dated_mixed_observations(runtime.module.account_id(), &ids)?;
+        Ok(())
+    }
+
+    /// Register standard Strategy submit/cancel dispatch for all instruments
+    /// in an explicit mixed runtime. Evidence supplies dated treatment and fee
+    /// bounds; native order events are delivered only after acknowledgement.
+    ///
+    /// # Errors
+    /// Rejects a running engine, foreign runtime, duplicate route or incompatible definitions.
+    #[expect(clippy::type_complexity)]
+    pub fn register_mixed_strategy_routes(&mut self, runtime: &MixedRuntimeCommands,
+        definitions: Vec<InstrumentAny>,
+        evidence: Rc<dyn Fn(&nautilus_common::messages::execution::SubmitOrder, UnixNanos)
+            -> anyhow::Result<(crate::modules::dated_mixed::MixedRuntimeTreatment,
+                nautilus_model::financial::ExactMoney)>>) -> anyhow::Result<()> {
+        let ids: Vec<_> = definitions.iter().map(|definition| definition.id()).collect();
+        {
+            let risk = self.kernel.risk_engine.borrow();
+            let execution = self.kernel.exec_engine.borrow();
+            anyhow::ensure!(ids.iter().all(|id| !risk.has_mixed_submit_route(*id)
+                && !risk.has_futures_submit_route(*id) && !risk.has_bond_submit_route(*id)
+                && !execution.has_mixed_cancel_route(*id) && !execution.has_futures_cancel_route(*id)
+                && !execution.has_bond_cancel_route(*id)), "conflicting mixed strategy route");
+        }
+        self.register_mixed_runtime_cache(runtime, definitions)?;
+        for id in ids {
+            let submit = runtime.clone();
+            let source = evidence.clone();
+            self.kernel.risk_engine.borrow_mut().register_mixed_submit_route(id, Rc::new(move |risk, cmd| {
+                let at = risk.clock().try_borrow()?.timestamp_ns();
+                let (treatment, fee_bound) = source(cmd, at)?;
+                submit.submit_from_risk(risk, cmd, treatment, fee_bound)
+            }))?;
+            let cancel = runtime.clone();
+            self.kernel.exec_engine.borrow_mut().register_mixed_cancel_route(id,
+                Rc::new(move |cmd| cancel.cancel(cmd)))?;
+            self.add_market_data_client_if_not_exists(id.venue);
+        }
         Ok(())
     }
 
