@@ -7694,6 +7694,65 @@ mod tests {
     // Engine holding one accepted BUY 100 limit order O-NACK (venue V-NACK), with a recorder of
     // every event republished on the fill-declined topics
     #[rstest]
+    fn retained_lifecycle_recovers_submitted_order_once_and_rejects_missing_trade() {
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-RECOVERY-ACCEPT");
+        let venue_order_id = VenueOrderId::from("V-RECOVERY-ACCEPT");
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            client_id, account_id, instrument.id().venue, OmsType::Netting, None,
+        ))).unwrap();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(100))
+            .price(Price::from("1.00000"))
+            .build();
+        engine.cache.borrow_mut().add_order(order.clone(), None, Some(client_id), false).unwrap();
+        let submitted = TestOrderEventStubs::submitted(&order, account_id);
+        engine.cache.borrow_mut().update_order(&submitted).unwrap();
+        let at = engine.cache.borrow().order(&order_id).unwrap().ts_last();
+        let report = OrderStatusReport::new(
+            account_id, instrument.id(), Some(order_id), venue_order_id,
+            Some(order.order_side()), order.order_type(), order.time_in_force(),
+            OrderStatus::PartiallyFilled, order.quantity(), Quantity::from(40),
+            at, at, at, None,
+        ).with_price(Price::from("1.00000"));
+        let fact = ExecutionFillFact {
+            account_id, instrument_id: instrument.id(), venue_order_id,
+            trade_id: TradeId::from("T-RECOVERY-ACCEPT"),
+            order_side: OrderSide::Buy, last_qty: Quantity::from(40),
+            last_px: Price::from("1.00000"), commission: FillCommission::Unknown,
+            liquidity_side: LiquiditySide::Taker, client_order_id: Some(order_id),
+            venue_position_id: None, ts_event: at, ts_init: at,
+        };
+
+        assert!(engine.recover_retained_order_acceptance(
+            client_id, std::slice::from_ref(&report), &[],
+        ).is_err());
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().status(), OrderStatus::Submitted);
+        engine.recover_retained_order_acceptance(
+            client_id, std::slice::from_ref(&report), std::slice::from_ref(&fact),
+        ).unwrap();
+        let count = {
+            let cache = engine.cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Accepted);
+            assert_eq!(order.venue_order_id(), Some(venue_order_id));
+            assert!(order.filled_qty().is_zero());
+            order.events().len()
+        };
+        engine.recover_retained_order_acceptance(
+            client_id, &[report], &[fact],
+        ).unwrap();
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().events().len(), count);
+    }
+
+    #[rstest]
     fn retained_journal_preflight_rejects_overfill_before_admission() {
         use nautilus_model::reports::{ExecutionFillFact, FillCommission};
 
