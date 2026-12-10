@@ -4721,7 +4721,8 @@ fn record_closed_position_pnl(
     // cycle identity has not changed.
     if matches!(event, PositionEvent::PositionAdjusted(adjustment)
         if adjustment.adjustment_type == nautilus_model::enums::PositionAdjustmentType::Commission
-            && adjustment.reason.is_some_and(|reason| reason.as_str() == "execution commission finalized"))
+            && adjustment.reason.is_some_and(|reason| matches!(reason.as_str(),
+                "execution commission finalized" | "execution financial projection repaired")))
     {
         reconcile_recorded_closes(&cache_ref, &mut state, config, &position);
     }
