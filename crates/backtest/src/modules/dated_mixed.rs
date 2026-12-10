@@ -2582,10 +2582,11 @@ mod tests {
         let delta = |instrument, side, price: &str, at: u64, seq: u64| MixedReplayAction::MarketDelta(
             OrderBookDelta::new(instrument, BookAction::Add,
                 BookOrder::new(side, Price::from(price), Quantity::from(2), seq), 0, seq, at.into(), at.into()));
-        let config = |accepted_fraction| MixedReplayConfig { venue, dataset: "foreign-stock-liquidation".into(),
+        let config = |accepted_fraction, paired: bool| MixedReplayConfig { venue, dataset: "foreign-stock-liquidation".into(),
             opening: money(rub, 1000), terms: vec![future_terms.clone(), stock_terms.clone()],
             samples: vec![], max_mark_age_ns: 0,
-            actions: vec![
+            actions: {
+                let mut actions = vec![
                 MixedReplayAction::EnableMarginControl(MixedMarginPolicy { at: 2_u64.into(), liquidate: true }),
                 MixedReplayAction::FxConversion(MixedFxConversion { id: "buy-usd".into(), at: 2_u64.into(),
                     available_at: 2_u64.into(), source_sha256: "c".repeat(64),
@@ -2608,15 +2609,24 @@ mod tests {
                 delta(future, OrderSide::Sell, "100", 3, 1),
                 delta(stock, OrderSide::Sell, "1", 3, 1),
                 delta(stock, OrderSide::Buy, "3", 5, 2),
-            ],
+                ];
+                if paired {
+                    actions.push(MixedReplayAction::FxLiquidationBid(MixedFxLiquidationBid {
+                        id: "paired-bid".into(), observed_at: 5_u64.into(), available_at: 5_u64.into(),
+                        source_sha256: "d".repeat(64), lot: money(usd, 1), capacity_lots: 4,
+                        rub_per_unit: Decimal::from(100), commission_per_lot: money(rub, 1),
+                    }));
+                }
+                actions
+            },
             clearing: vec![FuturesClearingSession { id: "loss".into(), at: 5_u64.into(),
                 marks: vec![nautilus_model::financial::FuturesClearingMark {
                     instrument: future, terms_id: "future".into(), source_sha256: "a".repeat(64),
-                    available_at: 5_u64.into(), price: Decimal::from(80), formula,
+                    available_at: 5_u64.into(), price: Decimal::from(if paired { 69 } else { 80 }), formula,
                 }] }],
         };
         for fraction in [Decimal::ZERO, Decimal::new(5, 1)] {
-            let module = DatedMixedModule::new(config(fraction)).unwrap();
+            let module = DatedMixedModule::new(config(fraction, false)).unwrap();
             let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
             let opened = module.stage(&reserved, 3_u64.into()).unwrap();
             assert_eq!(opened.projection.balance(usd), Some(0));
@@ -2639,6 +2649,20 @@ mod tests {
                 assert_eq!(collateral.cash_status(), FuturesCashMarginStatus::Funded);
             }
         }
+        let module = DatedMixedModule::new(config(Decimal::ZERO, true)).unwrap();
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let opened = module.stage(&reserved, 3_u64.into()).unwrap();
+        let result = module.stage(&opened, 5_u64.into()).unwrap();
+        assert_eq!(result.projection.balance(usd), Some(0));
+        assert_eq!(result.projection.balance(rub), Some(money(rub, 374).amount_nanos));
+        assert_eq!(result.projection.position("stock").unwrap().quantity(), Decimal::ZERO);
+        assert!(result.depth[&stock].book().best_bid_price().is_none());
+        assert_eq!(result.margin_calls[0].before_cash_nanos, money(rub, -22).amount_nanos);
+        assert_eq!(result.margin_calls[0].liquidation_fills, 1);
+        assert_eq!(result.margin_calls[0].fx_liquidation_fills, 1);
+        assert_eq!(result.margin_calls[0].fx_liquidation_net_nanos, money(rub, 396).amount_nanos);
+        assert_eq!(result.orders.collateral(&result.projection, &module.book, 5_u64.into()).unwrap()
+            .cash_status(), FuturesCashMarginStatus::Funded);
     }
 
     #[test]
