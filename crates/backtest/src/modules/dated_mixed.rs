@@ -553,6 +553,7 @@ struct Ledger {
     clearing: FuturesClearingSchedule,
     next_action: usize,
     native_margin: Option<(Money, Money)>,
+    native_foreign_locked: Vec<Money>,
     depth: BTreeMap<InstrumentId, BondReplayDepth>,
     auto_match: BTreeMap<InstrumentId, MixedAutoMatchPolicy>,
     bond_evidence: BTreeMap<InstrumentId, MixedBondSettlementEvidence>,
@@ -798,7 +799,7 @@ impl DatedMixedModule {
             projection: FinancialProjection::new(scope.clone(), CashAuthority::Calculated, opening)?,
             orders: FuturesOrderReservations::new_mixed_cash(scope.clone(), config.opening.currency)?,
             clearing: FuturesClearingSchedule::new(scope, config.opening.currency, config.clearing)?,
-            next_action: 0, native_margin: None,
+            next_action: 0, native_margin: None, native_foreign_locked: Vec::new(),
             depth: market_instruments.iter().map(|id| (*id, BondReplayDepth::new(*id))).collect(),
             auto_match: BTreeMap::new(), bond_evidence: BTreeMap::new(),
             runtime_orders: BTreeMap::new(), notifications: Vec::new(), expired: BTreeSet::new(),
@@ -826,6 +827,11 @@ impl DatedMixedModule {
             .filter(|cash| cash.currency != self.opening.currency).collect();
         balances.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
         balances.into_iter().map(native).collect()
+    }
+
+    fn foreign_lock(ledger: &Ledger, currency: Currency) -> Money {
+        ledger.native_foreign_locked.iter().find(|lock| lock.currency == currency)
+            .copied().unwrap_or_else(|| Money::zero(currency))
     }
 
     pub(crate) const fn account_id(&self) -> AccountId { self.account }
@@ -972,7 +978,9 @@ impl DatedMixedModule {
                         .context("missing committed foreign wallet")? })?;
                 ensure!(matches!(&treatment, MixedRuntimeTreatment::Cash(PositionTreatment::Spot))
                     && account.balance(Some(expected.currency)).is_some_and(|balance|
-                        balance.total == expected && balance.free == expected && balance.locked.is_zero()),
+                        balance.total == expected
+                        && balance.locked == Self::foreign_lock(&state.committed, expected.currency)
+                        && balance.free.checked_add(balance.locked) == Some(expected)),
                     "foreign mixed strategy wallet drift or unsupported treatment");
             }
             ensure!(compatible && definition.ts_init() <= at
@@ -1082,10 +1090,15 @@ impl DatedMixedModule {
         let initial = native(initial_lock)?;
         let maintenance = native(maintenance_lock)?;
         next.native_margin = (!(initial.is_zero() && maintenance.is_zero())).then_some((initial, maintenance));
+        next.native_foreign_locked = next.orders.foreign_cash_reserves(&next.projection, &self.book, at)?
+            .into_values().filter(|lock| lock.amount_nanos != 0).map(native)
+            .collect::<anyhow::Result<Vec<_>>>()?;
         self.mirror_pending(prior, next, false)?;
         Ok(IsolatedFuturesWalletUpdate { account: self.account, before_total: native(self.cash(prior)?)?,
             before_foreign: self.foreign_wallets(&prior.projection)?,
             foreign: self.foreign_wallets(&next.projection)?, before_margin: prior.native_margin,
+            before_foreign_locked: prior.native_foreign_locked.clone(),
+            foreign_locked: next.native_foreign_locked.clone(),
             total: native(cash)?, initial, maintenance })
     }
 
@@ -1790,7 +1803,9 @@ impl SimulationModule for DatedMixedModule {
         let foreign = self.foreign_wallets(&state.committed.projection)?;
         ensure!(margin.id() == self.account && margin.margins.is_empty() && margin.balances().len() == 1 + foreign.len()
             && foreign.iter().all(|expected| margin.balance(Some(expected.currency)).is_some_and(|actual|
-                actual.total == *expected && actual.free == *expected && actual.locked.is_zero()))
+                actual.total == *expected
+                    && actual.locked == Self::foreign_lock(&state.committed, expected.currency)
+                    && actual.free.checked_add(actual.locked) == Some(*expected)))
             && margin.account_margins.len() == usize::from(expected.is_some())
             && margin.account_margin(&currency).map(|m| (m.initial, m.maintenance)) == expected
             && balance.total == before && balance.locked == lock
