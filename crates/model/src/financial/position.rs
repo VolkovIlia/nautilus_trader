@@ -155,6 +155,13 @@ impl FinancialPosition {
         self.realized.get(&currency).copied().unwrap_or(0)
     }
 
+    /// Realized PnL in every actual fee and settlement currency, including closed cycles.
+    pub fn realized_money(&self) -> impl Iterator<Item = ExactMoney> + '_ {
+        self.realized.iter().map(|(currency, amount_nanos)| ExactMoney {
+            currency: *currency, amount_nanos: *amount_nanos,
+        })
+    }
+
     /// Financial delivery origin, distinct from an executed trade.
     #[must_use]
     pub fn financial_origin(&self) -> Option<&str> { self.financial_origin.as_deref() }
