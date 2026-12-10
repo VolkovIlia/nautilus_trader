@@ -128,9 +128,12 @@ pub enum FinancialAction {
         terms_id: String,
         numerator: u64,
         denominator: u64,
-        /// Actual same-boundary compensation, keyed by retained position cycle.
+        /// Confirmed compensation, keyed by retained position cycle.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         cash_in_lieu: BTreeMap<String, ExactMoney>,
+        /// When present, cash is receivable until this separate settlement boundary.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compensation_payment_at: Option<UnixNanos>,
     },
     DetachRight(Entitlement),
     PayRight(ClaimPayment),
@@ -1156,7 +1159,8 @@ impl FinancialProjection {
                 replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
                 effects(effect)
             }
-            FinancialAction::StockSplit { instrument, previous_terms_id, terms_id, numerator, denominator, cash_in_lieu } => {
+            FinancialAction::StockSplit { instrument, previous_terms_id, terms_id, numerator, denominator,
+                cash_in_lieu, compensation_payment_at } => {
                 ensure!(self.authority == CashAuthority::Calculated && *numerator > 0
                     && *denominator > 0 && numerator != denominator, "invalid stock split ratio or authority");
                 let old = book.get(previous_terms_id).context("missing stock split predecessor terms")?;
@@ -1184,7 +1188,18 @@ impl FinancialProjection {
                     replacements.push((id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
                 }
                 ensure!(remaining.is_empty(), "stock split compensation refers to unknown or flat title");
-                payments
+                if let Some(due) = compensation_payment_at {
+                    let amount = payments.iter().try_fold(ExactMoney {
+                        currency: terms.money.currency, amount_nanos: 0,
+                    }, |sum, money| sum.checked_add(*money))?;
+                    ensure!(*due > event.effective_at && amount.amount_nanos > 0
+                        && self.balances.contains_key(&amount.currency),
+                        "invalid deferred split compensation amount, clock or wallet");
+                    corporate_add = Some((event.event_id.clone(), (amount, *due)));
+                    Vec::new()
+                } else {
+                    payments
+                }
             }
             FinancialAction::DetachRight(e) => {
                 ensure!(!self.bond_orders.values().any(|p| p.bond.id() == e.instrument),
