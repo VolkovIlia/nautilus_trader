@@ -698,6 +698,47 @@ impl FuturesOrderReservations {
         Ok(Some(receipt))
     }
 
+    /// Convert owned foreign cash into RUB during a maintenance breach.
+    /// The caller supplies an executable bid and a bounded quantity. A sale
+    /// must improve actual cash and maintenance coverage after losing the
+    /// FX collateral credit; rejected sales leave the journal unchanged.
+    ///
+    /// # Errors
+    /// Rejects inconsistent evidence, clocks, ownership or margin state.
+    pub fn try_execute_fx_liquidation(&mut self, projection: &mut FinancialProjection,
+        book: &TermsBook, event: FinancialEvent, now: UnixNanos) -> anyhow::Result<Option<FinancialReceipt>> {
+        ensure!(self.mixed_cash, "FX liquidation requires mixed cash accounting");
+        self.check(projection, now)?;
+        ensure!(self.open.is_empty() && self.cash_open.is_empty()
+            && projection.reserved_bond_orders().next().is_none(), "cancel open orders before FX liquidation");
+        let before = self.collateral(projection, book, now)?;
+        ensure!(matches!(before.cash_status(), FuturesCashMarginStatus::MaintenanceDeficit
+            | FuturesCashMarginStatus::NegativeCash), "no FX liquidation maintenance breach");
+        let FinancialAction::FxConversion { foreign, rub_per_unit, commission } = &event.action
+            else { anyhow::bail!("expected executed FX sale"); };
+        ensure!(event.effective_at == now && event.available_at == now
+            && foreign.currency != self.currency && foreign.amount_nanos < 0
+            && commission.currency == self.currency && commission.amount_nanos >= 0
+            && projection.balance(foreign.currency).is_some_and(|balance|
+                foreign.amount_nanos.checked_neg().is_some_and(|quantity| quantity <= balance)),
+            "invalid forced FX sale");
+        let gross = foreign.convert_at_rate(self.currency, *rub_per_unit)?.amount_nanos
+            .checked_neg().context("FX liquidation proceeds overflow")?;
+        if gross <= commission.amount_nanos { return Ok(None); }
+        let mut staged = projection.clone();
+        let receipt = staged.apply(book, event)?;
+        ensure!(receipt.revision > projection.revision(), "duplicate forced FX sale");
+        let after = self.collateral(&staged, book, now)?;
+        let prior_gap = before.cash.checked_sub(before.maintenance_required()?)?.amount_nanos;
+        let next_gap = after.cash.checked_sub(after.maintenance_required()?)?.amount_nanos;
+        if after.cash.amount_nanos <= before.cash.amount_nanos || next_gap <= prior_gap {
+            return Ok(None);
+        }
+        *projection = staged;
+        self.last_at = Some(now);
+        Ok(Some(receipt))
+    }
+
     /// Reserve a forced sale of already settled bond title. Proceeds are
     /// unavailable until the published settlement timestamp; commission
     /// must be covered by current cash. No borrowing or new risk is admitted.
