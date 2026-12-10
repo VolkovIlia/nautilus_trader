@@ -105,7 +105,7 @@ fn decode(body: &[u8], mapping: BarMapping, from: Timestamp, to: Timestamp,
         }
         let end = Timestamp::from_nanosecond(candle.time.as_nanosecond()
             + i128::try_from(minutes)? * 60_000_000_000)?;
-        if end > to {
+        if end > to || end.as_nanosecond() > i128::from(received.as_u64()) {
             continue;
         }
         let lots = integer(&candle.volume)?;
@@ -186,14 +186,19 @@ impl TBankClient {
         ensure!(from < to && to.as_nanosecond() - from.as_nanosecond() <= 43_200_000_000_000,
             "T-Bank range must be positive and at most 12 hours");
         ensure!(mapping.volume_multiplier.fract().is_zero(), "lot size must be integral");
-        let value = self.post("MarketDataService", "GetCandles", json!({
+        let bytes = self.post_bytes("MarketDataService", "GetCandles", json!({
             "instrumentId":instrument, "from":from.to_string(), "to":to.to_string(),
             "interval":period, "candleSourceType":"CANDLE_SOURCE_EXCHANGE", "limit":1000
         })).await?;
-        decode(&serde_json::to_vec(&value)?, mapping, from, to, get_atomic_clock_realtime().get_time_ns())
+        decode(&bytes, mapping, from, to, get_atomic_clock_realtime().get_time_ns())
     }
 
     pub(crate) async fn post(&self, service: &str, method: &str, body: Value) -> anyhow::Result<Value> {
+        let response = self.post_bytes(service, method, body).await?;
+        serde_json::from_slice(&response).map_err(|_| anyhow::anyhow!("invalid T-Bank response JSON"))
+    }
+
+    async fn post_bytes(&self, service: &str, method: &str, body: Value) -> anyhow::Result<Vec<u8>> {
         let url = format!("{}tinkoff.public.invest.api.contract.v1.{service}/{method}", self.environment.base());
         let headers = HashMap::from([
             ("authorization".to_owned(), format!("Bearer {}", self.token.expose_secret())),
@@ -203,7 +208,8 @@ impl TBankClient {
         let response = self.http.post(url, None, Some(headers), Some(serde_json::to_vec(&body)?), None, None)
             .await.map_err(|_| anyhow::anyhow!("T-Bank transport failure"))?;
         ensure!(response.status.is_success(), "T-Bank HTTP {}", response.status.as_u16());
-        serde_json::from_slice(&response.body).map_err(|_| anyhow::anyhow!("invalid T-Bank response JSON"))
+        ensure!(response.body.len() <= 32 * 1024 * 1024, "T-Bank response exceeds byte budget");
+        Ok(response.body.to_vec())
     }
 }
 
@@ -261,6 +267,15 @@ mod tests {
         let mut incompatible = mapping();
         incompatible.price_precision = 1;
         assert!(decode(body, incompatible, from, to, received).is_err());
+    }
+
+    #[test]
+    fn complete_flag_does_not_make_future_candle_available() {
+        let body = br#"{"candles":[{"open":{"units":"100"},"high":{"units":"100"},"low":{"units":"100"},"close":{"units":"100"},"volume":"1","time":"2025-02-03T07:01:00Z","isComplete":true}]}"#;
+        let (from, to, _) = window();
+        let received = nautilus_core::datetime::try_datetime_to_unix_nanos(
+            "2025-02-03T07:01:30Z".parse::<Timestamp>().unwrap()).unwrap();
+        assert!(decode(body, mapping(), from, to, received).unwrap().is_empty());
     }
 
     #[test]
