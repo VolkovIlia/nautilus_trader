@@ -1028,10 +1028,12 @@ impl ExecutionEngine {
         let mut restored = execution_facts::ExecutionFactIndex::default();
         restored.restore(checkpoint.unwrap_or_default())?;
         for (client_id, fact) in deltas {
-            restored.admit(&nautilus_common::messages::execution::ExecutionFactBatch {
+            // Restoration only reads canonical durable state; no write-back
+            // until an actual execution is admitted or retried.
+            restored.admit_with(&nautilus_common::messages::execution::ExecutionFactBatch {
                 client_id,
                 facts: vec![fact],
-            })?;
+            }, |_| Ok(()))?;
         }
         self.execution_facts = restored;
 

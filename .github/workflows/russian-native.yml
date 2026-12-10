@@ -68,6 +68,12 @@ jobs:
         run: cargo test --locked -p nautilus-russian
       - name: Standard precision adapter tests
         run: cargo test --locked -p nautilus-russian --no-default-features
+      - name: Durable execution fact admission regression
+        run: |
+          set -o pipefail
+          cargo test --locked -p nautilus-execution --lib failed_execution_fact_barrier_leaves_index_unchanged -- --list | tee /tmp/execution-fact-barrier-tests.txt
+          grep -F 'failed_execution_fact_barrier_leaves_index_unchanged: test' /tmp/execution-fact-barrier-tests.txt
+          cargo test --locked -p nautilus-execution --lib failed_execution_fact_barrier_leaves_index_unchanged
       - name: Native bond and futures matching and replay invariants
         run: cargo test --locked -p nautilus-execution --lib everdeep_
       - name: Exact bond and futures portfolio valuation
