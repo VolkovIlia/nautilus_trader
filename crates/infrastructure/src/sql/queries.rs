@@ -20,7 +20,7 @@ use anyhow::Context;
 #[cfg(feature = "defi")]
 use nautilus_common::defi::cache::InstrumentMigration;
 use nautilus_common::{
-    cache::{CacheSnapshotRef, database::{CacheOrderIndexes, POSITION_OMS_KEY_PREFIX}},
+    cache::{CacheSnapshotRef, execution_fact_storage_key_for, database::{CacheOrderIndexes, POSITION_OMS_KEY_PREFIX}},
     signal::Signal,
 };
 use nautilus_model::{
@@ -41,7 +41,7 @@ use nautilus_model::{
     },
     orders::{Order, OrderAny},
     position::{Position, PositionReplayEvent},
-    reports::deferred_execution_fee_key,
+    reports::{ExecutionFillFact, FillCommission, deferred_execution_fee_key},
     types::{Currency, Money},
 };
 #[cfg(feature = "defi")]
@@ -2596,8 +2596,8 @@ impl DatabaseQueries {
         let persisted = AccountAny::from_events(&events)?;
         persisted.validate_deferred_fee_event(&account_event)?;
         Self::validate_fee_position_predecessors(&mut transaction, trader_id, &positions, &previous_positions).await?;
-        Self::validate_cash_fee_execution(
-            &mut transaction, trader_id, account_event.account_id, &execution_key, fee,
+        Self::validate_fee_execution(
+            &mut transaction, trader_id, account_event.account_id, &execution_key, Some(fee),
             &positions, &previous_positions,
         ).await?;
         let event_id = account_event.event_id.to_string();
@@ -2645,14 +2645,15 @@ impl DatabaseQueries {
         Ok(())
     }
 
-    // Tie a calculated cash receipt to one original persisted execution.
+    // Tie both cash and position-only settlement to one original execution
+    // and a durable authoritative final fee from the registered execution client.
     // The snapshots have already passed canonical replay and predecessor checks.
-    async fn validate_cash_fee_execution(
+    async fn validate_fee_execution(
         transaction: &mut Transaction<'_, Postgres>,
         trader_id: &TraderId,
         account_id: AccountId,
         execution_key: &str,
-        fee: Money,
+        cash_fee: Option<Money>,
         positions: &[PositionSnapshot],
         previous_positions: &[PositionSnapshot],
     ) -> anyhow::Result<()> {
@@ -2702,6 +2703,43 @@ impl DatabaseQueries {
             && source.trader_id == *trader_id
             && deferred_execution_fee_key(source.instrument_id, source.trade_id) == execution_key,
             "cash fee receipt does not identify an originally uncommissioned execution");
+        let logical_key = execution_fact_storage_key_for(account_id, source.instrument_id, source.trade_id);
+        let storage_key = format!("{}{logical_key}", trader_general_key_prefix(*trader_id));
+        let stored: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT value FROM general WHERE id = $1 FOR UPDATE",
+        )
+        .bind(storage_key)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        let (client, fact): (ClientId, ExecutionFillFact) = serde_json::from_slice(
+            &stored.context("missing durable final execution fact")?,
+        )?;
+        fact.validate()?;
+        let clients: Vec<String> = sqlx::query_scalar(
+            r#"SELECT DISTINCT client_id FROM "order_event"
+               WHERE trader_id = $1 AND client_order_id = $2 AND client_id IS NOT NULL"#,
+        )
+        .bind(trader_id.to_string())
+        .bind(source.client_order_id.to_string())
+        .fetch_all(&mut **transaction)
+        .await?;
+        anyhow::ensure!(clients.len() == 1 && clients[0] == client.to_string(),
+            "durable execution fact has conflicting client ownership");
+        anyhow::ensure!(fact.account_id == source.account_id
+            && fact.instrument_id == source.instrument_id
+            && fact.venue_order_id == source.venue_order_id
+            && fact.trade_id == source.trade_id
+            && fact.client_order_id.is_none_or(|id| id == source.client_order_id)
+            && fact.order_side == source.order_side
+            && fact.last_qty == source.last_qty
+            && fact.last_px == source.last_px
+            && fact.ts_event == source.ts_event,
+            "durable execution fact conflicts with original execution");
+        let FillCommission::Final(fee) = fact.commission else {
+            anyhow::bail!("durable execution fact has no final commission");
+        };
+        anyhow::ensure!(cash_fee.is_none_or(|amount| amount == fee),
+            "cash fee amount differs from authoritative execution fact");
         for fragment in &fragments {
             anyhow::ensure!(fragment.account_id == source.account_id
                 && fragment.trader_id == source.trader_id
@@ -2811,6 +2849,44 @@ impl DatabaseQueries {
         Ok(())
     }
 
+    // Pure replay repair may change derived projections but never a fee.
+    // A fee change in the position-only path must belong to a single final
+    // execution, with all of its native fragments covered by the transaction.
+    async fn validate_position_only_fee_execution(
+        transaction: &mut Transaction<'_, Postgres>,
+        trader_id: &TraderId,
+        positions: &[PositionSnapshot],
+        previous_positions: &[PositionSnapshot],
+    ) -> anyhow::Result<()> {
+        let mut target: Option<(AccountId, String)> = None;
+        for (replacement, previous) in positions.iter().zip(previous_positions) {
+            let previous: Position = serde_json::from_value(
+                previous.replay_state.clone().context("missing predecessor replay")?,
+            )?;
+            let replacement: Position = serde_json::from_value(
+                replacement.replay_state.clone().context("missing replacement replay")?,
+            )?;
+            for (prior, proposed) in previous.replay_events.iter().zip(replacement.replay_events.iter()) {
+                let (PositionReplayEvent::Filled(prior), PositionReplayEvent::Filled(proposed)) =
+                    (prior, proposed) else { continue; };
+                if prior.commission == proposed.commission {
+                    continue;
+                }
+                let candidate = (proposed.account_id,
+                    deferred_execution_fee_key(proposed.instrument_id, proposed.trade_id));
+                anyhow::ensure!(target.as_ref().is_none_or(|known| known == &candidate),
+                    "position fee transaction modifies multiple executions");
+                target = Some(candidate);
+            }
+        }
+        if let Some((account, key)) = target {
+            Self::validate_fee_execution(
+                transaction, trader_id, account, &key, None, positions, previous_positions,
+            ).await?;
+        }
+        Ok(())
+    }
+
     /// Commit only position projections, without touching broker-owned account
     /// balances or synthesizing a fee receipt on a calculated account.
     /// # Errors
@@ -2823,6 +2899,9 @@ impl DatabaseQueries {
     ) -> anyhow::Result<()> {
         let mut transaction = pool.begin().await?;
         Self::validate_fee_position_predecessors(&mut transaction, trader_id, &positions, &previous_positions).await?;
+        Self::validate_position_only_fee_execution(
+            &mut transaction, trader_id, &positions, &previous_positions,
+        ).await?;
         for position in positions {
             Self::insert_position_snapshot(&mut transaction, position).await?;
         }

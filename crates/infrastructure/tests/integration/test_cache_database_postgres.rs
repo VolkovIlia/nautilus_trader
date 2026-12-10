@@ -4017,7 +4017,8 @@ mod serial_tests {
             .strategy_id(StrategyId::from("S-001"))
             .client_order_id(client_order_id)
             .side(OrderSide::Sell).quantity(Quantity::from("10")).build();
-        database.add_order(&sell, None).unwrap();
+        let client = ClientId::from("PG-FEE-CLIENT");
+        database.add_order(&sell, Some(client)).unwrap();
         sell.apply(TestOrderEventStubs::submitted(&sell, account_id)).unwrap();
         database.update_order(sell.last_event()).unwrap();
         sell.apply(TestOrderEventStubs::accepted(&sell, account_id, VenueOrderId::from("V-PG-FEE-FLIP"))).unwrap();
@@ -4063,6 +4064,59 @@ mod serial_tests {
         after[0].finalize_execution_commission(client_order_id, trade_id, Money::from("2 USD")).unwrap();
         after[1].finalize_execution_commission(client_order_id, trade_id, Money::from("3 USD")).unwrap();
 
+        let logical_key = nautilus_common::cache::execution_fact_storage_key_for(
+            account_id, instrument.id(), trade_id,
+        );
+        let mut fact = nautilus_model::reports::ExecutionFillFact {
+            account_id, instrument_id: instrument.id(), venue_order_id: source.venue_order_id,
+            trade_id, order_side: source.order_side, last_qty: source.last_qty,
+            last_px: source.last_px, commission: nautilus_model::reports::FillCommission::Unknown,
+            liquidity_side: source.liquidity_side, client_order_id: Some(client_order_id),
+            venue_position_id: source.position_id, ts_event: source.ts_event,
+            ts_init: UnixNanos::from(3),
+        };
+
+        // No fee is allowed without the durable final fact, even for an
+        // otherwise valid position-only replacement.
+        let error = DatabaseQueries::commit_position_fee_settlement(
+            &database.pool, &trader,
+            after.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+            before.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+        ).await.unwrap_err();
+        assert!(format!("{error:#}").contains("missing durable final execution fact"), "{error:#}");
+        database.add(logical_key.clone(), Bytes::from(serde_json::to_vec(&(client, &fact)).unwrap())).unwrap();
+        database.load_full_recovery().await.unwrap();
+        let error = DatabaseQueries::commit_position_fee_settlement(
+            &database.pool, &trader,
+            after.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+            before.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+        ).await.unwrap_err();
+        assert!(format!("{error:#}").contains("no final commission"), "{error:#}");
+
+        fact.commission = nautilus_model::reports::FillCommission::Final(fee);
+        database.add(logical_key.clone(), Bytes::from(serde_json::to_vec(&(ClientId::from("FOREIGN-CLIENT"), &fact)).unwrap())).unwrap();
+        database.load_full_recovery().await.unwrap();
+        let error = DatabaseQueries::commit_position_fee_settlement(
+            &database.pool, &trader,
+            after.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+            before.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+        ).await.unwrap_err();
+        assert!(format!("{error:#}").contains("conflicting client ownership"), "{error:#}");
+
+        database.add(logical_key, Bytes::from(serde_json::to_vec(&(client, &fact)).unwrap())).unwrap();
+        database.load_full_recovery().await.unwrap();
+
+        // A correct total with swapped allocations is not a valid broker fee.
+        let mut swapped_reported = before.clone();
+        swapped_reported[0].finalize_execution_commission(client_order_id, trade_id, Money::from("3 USD")).unwrap();
+        swapped_reported[1].finalize_execution_commission(client_order_id, trade_id, Money::from("2 USD")).unwrap();
+        let error = DatabaseQueries::commit_position_fee_settlement(
+            &database.pool, &trader,
+            swapped_reported.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+            before.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+        ).await.unwrap_err();
+        assert!(format!("{error:#}").contains("native position fee allocation"), "{error:#}");
+
         if let Some(receipt) = &receipt {
             // A fee receipt cannot bypass the atomic writer, and a valid
             // position projection does not authorize an arbitrary cash delta.
@@ -4085,7 +4139,7 @@ mod serial_tests {
             // The account transition is arithmetically valid, but the
             // receipt must also match the position fees of its execution.
             for (key, wrong_fee, expected_error) in [
-                (fee_restart_key(), Money::from("6 USD"), "native position fee allocation"),
+                (fee_restart_key(), Money::from("6 USD"), "cash fee amount differs from authoritative execution fact"),
                 ("unrelated-fee".to_owned(), fee, "unrelated execution commission"),
             ] {
                 let mut prior = recovered.cache.accounts[&account_id].clone();

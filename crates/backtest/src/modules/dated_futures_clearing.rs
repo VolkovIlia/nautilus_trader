@@ -613,19 +613,21 @@ impl HistoricalFuturesReplayConfig {
         let amount_nanos = self.opening_cash_nanos.parse::<i128>()
             .context("invalid opening_cash_nanos integer string")?;
         ensure!(self.terms.len() <= 100_000 && self.sessions.len() <= 10_000
-            && self.terms.iter().all(|terms| terms.instrument.venue == self.venue
-                && terms.money.currency == currency
-                && (matches!(terms.money.quotation, QuoteConvention::Points { .. })
-                    || (matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
-                        && (self.expiry_settlements.iter().any(|e| matches!(
-                            e.delivery.as_ref().map(|d| &d.target),
-                            Some(DeliveryTarget::Position { instrument, .. }) if *instrument == terms.instrument))
-                            || self.option_fills.iter().any(|f| f.instrument == terms.instrument
-                                && f.treatment == PositionTreatment::PremiumOption)
-                            || self.option_settlements.iter().any(|s| matches!(
-                                s.instruction.delivery.as_ref().map(|d| &d.target),
-                                Some(DeliveryTarget::Position { instrument, treatment: PositionTreatment::Spot, .. })
-                                    if *instrument == terms.instrument))))),
+            && self.terms.iter().all(|terms| {
+                let physical_delivery = self.expiry_settlements.iter().any(|e| matches!(
+                    e.delivery.as_ref().map(|d| &d.target),
+                    Some(DeliveryTarget::Position { instrument, .. }) if *instrument == terms.instrument));
+                let premium_option = self.option_fills.iter().any(|f|
+                    f.instrument == terms.instrument && f.treatment == PositionTreatment::PremiumOption);
+                let spot_option_delivery = self.option_settlements.iter().any(|s| matches!(
+                    s.instruction.delivery.as_ref().map(|d| &d.target),
+                    Some(DeliveryTarget::Position { instrument, treatment: PositionTreatment::Spot, .. })
+                        if *instrument == terms.instrument));
+                terms.instrument.venue == self.venue && terms.money.currency == currency
+                    && (matches!(terms.money.quotation, QuoteConvention::Points { .. })
+                        || (matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
+                            && (physical_delivery || premium_option || spot_option_delivery)))
+            }),
             "invalid historical futures term inventory");
         let opening = ExactMoney { currency, amount_nanos };
         let balance = native_money(opening)?;

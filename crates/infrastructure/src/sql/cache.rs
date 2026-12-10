@@ -674,6 +674,30 @@ impl PostgresCacheDatabase {
         })
     }
 
+    async fn load_full_recovery_snapshot(&self) -> anyhow::Result<CacheRecovery> {
+        let mut cache = self.load_nonfinancial_cache().await?;
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.tx.send(WriteCommand::ReadRecovery(reply))?;
+        let snapshot = receiver.await??;
+        cache.accounts = snapshot.accounts
+            .into_iter()
+            .map(|account| (account.id(), account))
+            .collect();
+        cache.orders = snapshot.orders
+            .into_iter()
+            .map(|order| (order.client_order_id(), order))
+            .collect();
+        cache.positions = snapshot.positions
+            .into_iter()
+            .map(|position| (position.id, position))
+            .collect();
+        Ok(CacheRecovery {
+            general: self.general_entries(snapshot.general),
+            cache,
+            order_indexes: snapshot.order_indexes,
+        })
+    }
+
     fn general_entries(&self, rows: Vec<GeneralRow>) -> AHashMap<String, Bytes> {
         let trader_id = self.trader_id;
         let trader_prefix = trader_key_prefix(trader_id);
@@ -1220,7 +1244,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     async fn load_all(&self) -> anyhow::Result<CacheMap> {
-        Ok(self.load_full_recovery().await?.cache)
+        Ok(self.load_full_recovery_snapshot().await?.cache)
     }
 
     fn load_for_recovery(
@@ -1251,29 +1275,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn load_full_recovery(&self) -> LocalBoxFuture<'_, anyhow::Result<CacheRecovery>> {
-        Box::pin(async move {
-            let mut cache = self.load_nonfinancial_cache().await?;
-            let (reply, receiver) = tokio::sync::oneshot::channel();
-            self.tx.send(WriteCommand::ReadRecovery(reply))?;
-            let snapshot = receiver.await??;
-            cache.accounts = snapshot.accounts
-                .into_iter()
-                .map(|account| (account.id(), account))
-                .collect();
-            cache.orders = snapshot.orders
-                .into_iter()
-                .map(|order| (order.client_order_id(), order))
-                .collect();
-            cache.positions = snapshot.positions
-                .into_iter()
-                .map(|position| (position.id, position))
-                .collect();
-            Ok(CacheRecovery {
-                general: self.general_entries(snapshot.general),
-                cache,
-                order_indexes: snapshot.order_indexes,
-            })
-        })
+        Box::pin(self.load_full_recovery_snapshot())
     }
 
     fn load_order_indexes(&self) -> LocalBoxFuture<'_, anyhow::Result<CacheOrderIndexes>> {

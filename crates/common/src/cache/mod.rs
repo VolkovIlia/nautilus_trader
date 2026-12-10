@@ -127,12 +127,20 @@ use crate::xrate::{get_exchange_rate, get_exchange_rate_with_alternates};
 
 // Length-prefixed components prevent delimiter collisions without relying on
 // unstable process-local hashing.
-fn execution_fact_storage_key(fact: &nautilus_model::reports::ExecutionFillFact) -> String {
-    let account = fact.account_id.to_string();
-    let instrument = fact.instrument_id.to_string();
-    let trade = fact.trade_id.to_string();
+/// Canonical storage identity for a retained execution observation.
+#[must_use]
+pub fn execution_fact_storage_key_for(
+    account_id: AccountId, instrument_id: InstrumentId, trade_id: TradeId,
+) -> String {
+    let account = account_id.to_string();
+    let instrument = instrument_id.to_string();
+    let trade = trade_id.to_string();
     format!("execution.fact_index.v2:{}:{account}{}:{instrument}{}:{trade}",
         account.len(), instrument.len(), trade.len())
+}
+
+fn execution_fact_storage_key(fact: &nautilus_model::reports::ExecutionFillFact) -> String {
+    execution_fact_storage_key_for(fact.account_id, fact.instrument_id, fact.trade_id)
 }
 
 /// Replayable native order mirror and its explicit cache routing indexes.
