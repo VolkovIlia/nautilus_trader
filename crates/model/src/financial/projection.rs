@@ -90,6 +90,8 @@ pub enum FinancialAction {
         target: InstrumentId,
         source_terms_id: String,
         target_terms_id: String,
+        source_quantity: Decimal,
+        target_quantity: Decimal,
         numerator: u64,
         denominator: u64,
     },
@@ -989,7 +991,8 @@ impl FinancialProjection {
                 effects(effect)
             }
             FinancialAction::SecurityExchange { source_position_id, target_position_id, source,
-                target, source_terms_id, target_terms_id, numerator, denominator } => {
+                target, source_terms_id, target_terms_id, source_quantity, target_quantity,
+                numerator, denominator } => {
                 ensure!(self.authority == CashAuthority::Calculated && source != target
                     && valid_identity(target_position_id) && !self.positions.contains_key(target_position_id)
                     && !self.bond_orders.values().any(|o| o.limit.instrument == *source || o.limit.instrument == *target)
@@ -999,10 +1002,12 @@ impl FinancialProjection {
                 let old = book.resolve(*source, event.effective_at, event.available_at)?;
                 let new = book.resolve(*target, event.effective_at, event.available_at)?;
                 ensure!(prior.state.instrument() == *source && &prior.terms_id == source_terms_id
-                    && &old.id == source_terms_id && &new.id == target_terms_id,
+                    && &old.id == source_terms_id && &new.id == target_terms_id
+                    && prior.state.quantity() == *source_quantity,
                     "security exchange terms or position mismatch");
                 let (retired, received) = prior.state.prepare_security_exchange(old.money, new.money,
                     *target, &event.event_id, event.effective_at, *numerator, *denominator)?;
+                ensure!(received.quantity() == *target_quantity, "security exchange successor quantity mismatch");
                 replacements.push((source_position_id.clone(), PositionRecord {
                     state: retired, terms_id: source_terms_id.clone() }));
                 replacements.push((target_position_id.clone(), PositionRecord {
