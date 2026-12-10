@@ -61,6 +61,8 @@ pub struct MixedAccountSnapshot {
     pub detached_rights_value_nanos: i128,
     /// Exact contractual compensation outstanding, excluded from cash collateral.
     pub corporate_receivables_nanos: i128,
+    /// Cumulative corporate write-offs translated at the observation FX rate.
+    pub corporate_losses_nanos: i128,
     pub unsettled_variation_nanos: i128,
     pub realized_nanos: i128,
     pub unrealized_nanos: i128,
@@ -168,7 +170,7 @@ pub fn value_account(
         foreign_cash_value_nanos, foreign_cash, foreign_cash_reserves,
         spot_value_nanos: 0, settled_bond_value_nanos: 0, pending_bond_value_nanos: 0,
         pending_bond_cash_nanos: 0, premium_option_value_nanos: 0, premium_cash_due_nanos: 0,
-        detached_rights_value_nanos: 0, corporate_receivables_nanos: 0, unsettled_variation_nanos: 0,
+        detached_rights_value_nanos: 0, corporate_receivables_nanos: 0, corporate_losses_nanos: 0, unsettled_variation_nanos: 0,
         realized_nanos: 0, unrealized_nanos: 0, equity_nanos: collateral.cash.amount_nanos,
     };
     let mut positions: Vec<_> = projection.positions().collect();
@@ -248,6 +250,10 @@ pub fn value_account(
     for (_, money, _) in projection.corporate_receivables() {
         add(&mut out.corporate_receivables_nanos, translate(money)?)?;
     }
+    for loss in projection.corporate_losses() {
+        add(&mut out.corporate_losses_nanos, translate(loss)?)?;
+    }
+    out.realized_nanos = sub(out.realized_nanos, out.corporate_losses_nanos)?;
     ensure!(fx.keys().all(|key| used_fx.contains(*key)), "unused mixed FX mark");
     let mut premiums: Vec<_> = projection.pending_premiums().collect();
     premiums.sort_unstable_by_key(|(id, _)| *id);
