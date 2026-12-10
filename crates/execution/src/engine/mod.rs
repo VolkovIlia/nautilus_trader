@@ -1275,9 +1275,34 @@ impl ExecutionEngine {
         {
             return Ok(Vec::new());
         }
-        let Some(ids) = cache.hedging_flip_position_ids(order_id)? else { return Ok(Vec::new()); };
-        let Some(closing) = cache.position(&ids[0]) else { return Ok(Vec::new()); };
-        let Some(opening) = cache.position(&ids[1]) else { return Ok(Vec::new()); };
+        // Resolve historical fragments by execution provenance rather than the
+        // order's current flip pair: subsequent orders may have moved exposure.
+        let candidates = cache.positions(
+            None, Some(&report.instrument_id), Some(&order.strategy_id()),
+            Some(&report.account_id), None,
+        );
+        let mut closing_id = None;
+        let mut opening_id = None;
+        for position in candidates {
+            for fragment in position.fill_fragments(order_id, report.trade_id) {
+                let target = if fragment.event_id == source.event_id {
+                    &mut closing_id
+                } else if fragment.causation_id == Some(source.event_id) {
+                    &mut opening_id
+                } else {
+                    continue;
+                };
+                anyhow::ensure!(target.replace(position.id).is_none(),
+                    "ambiguous hedging execution provenance");
+            }
+        }
+        let (Some(closing_id), Some(opening_id)) = (closing_id, opening_id)
+        else { return Ok(Vec::new()); };
+        if closing_id == opening_id {
+            return Ok(Vec::new());
+        }
+        let Some(closing) = cache.position(&closing_id) else { return Ok(Vec::new()); };
+        let Some(opening) = cache.position(&opening_id) else { return Ok(Vec::new()); };
         let closing_fragments = closing.fill_fragments(order_id, report.trade_id);
         let opening_fragments = opening.fill_fragments(order_id, report.trade_id);
         let ([first], [second]) = (closing_fragments.as_slice(), opening_fragments.as_slice())
@@ -1344,8 +1369,17 @@ impl ExecutionEngine {
             {
                 return Ok(());
             }
-            let Some(position_id) = cache.position_id(&order_id) else { return Ok(()); };
-            let Some(position) = cache.position(position_id) else { return Ok(()); };
+            let position_id = if cache.resolve_oms_type(order.strategy_id(), Some(client_id)) == OmsType::Hedging {
+                let source_id = order.events().into_iter().find_map(|event| match event {
+                    OrderEventAny::Filled(fill) if fill.trade_id == report.trade_id => fill.position_id,
+                    _ => None,
+                });
+                source_id.or_else(|| cache.position_id(&order_id).copied())
+            } else {
+                cache.position_id(&order_id).copied()
+            };
+            let Some(position_id) = position_id else { return Ok(()); };
+            let Some(position) = cache.position(&position_id) else { return Ok(()); };
             if position.account_id != report.account_id {
                 return Ok(());
             }
