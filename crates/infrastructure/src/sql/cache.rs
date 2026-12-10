@@ -625,6 +625,8 @@ enum WriteCommand {
 struct WriteBuffer {
     commands: VecDeque<WriteCommand>,
     order_replacements: OrderReplacements,
+    // Sticky until an explicit successful destructive cache reset.
+    first_write_failure: Option<String>,
 }
 
 type OrderReplacements = AHashMap<(TraderId, ClientOrderId), OrderReplacement>;
@@ -903,9 +905,16 @@ async fn handle_query(
         }
         WriteCommand::FeeSettlement { account, positions, reply } => {
             drain_buffer(pool, trader_id, buffer).await;
-            let result = DatabaseQueries::commit_fee_settlement(
-                pool, trader_id, account, positions,
-            ).await;
+            let result = if let Some(error) = &buffer.first_write_failure {
+                Err(anyhow::anyhow!("fee settlement blocked by earlier writer failure: {error}"))
+            } else {
+                DatabaseQueries::commit_fee_settlement(
+                    pool, trader_id, account, positions,
+                ).await
+            };
+            if let Err(error) = &result {
+                buffer.first_write_failure.get_or_insert_with(|| format!("{error:#}"));
+            }
             let _ = reply.send(result);
             return ControlFlow::Continue(());
         }
@@ -913,6 +922,7 @@ async fn handle_query(
             drain_buffer(pool, trader_id, buffer).await;
             let result = DatabaseQueries::delete_trader(pool, trader_id).await;
             if result.is_ok() {
+                buffer.first_write_failure = None;
                 buffer
                     .order_replacements
                     .retain(|(owner, _), _| owner != trader_id);
@@ -1963,6 +1973,7 @@ async fn drain_buffer(pool: &PgPool, trader_id: &TraderId, buffer: &mut WriteBuf
         };
 
         if let Err(e) = result {
+            buffer.first_write_failure.get_or_insert_with(|| format!("{e:#}"));
             log::error!("Error on query: {e:?}");
         }
     }
