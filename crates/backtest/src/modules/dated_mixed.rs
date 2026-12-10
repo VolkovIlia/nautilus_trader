@@ -1279,7 +1279,10 @@ impl DatedMixedModule {
     #[cfg(unix)]
     pub fn enable_financial_checkpoints(&self, directory: std::path::PathBuf)
         -> anyhow::Result<()> {
-        ensure!(!self.state.borrow().opened && self.recovery.borrow().is_none()
+        let state = self.state.borrow();
+        ensure!(!state.opened && !state.failed && state.pending.is_none()
+            && state.committed.projection.revision() == 0
+            && self.recovery.borrow().is_none()
             && directory.is_dir(), "invalid mixed recovery configuration");
         ensure!(FuturesOrderReservations::read_recovery_head(&directory)?.is_none(),
             "mixed checkpoint directory already contains a recovery head");
@@ -2844,7 +2847,10 @@ impl SimulationModule for DatedMixedModule {
         let sample = value_account(&state.committed.projection, &state.committed.orders,
             &self.book, self.account, self.opening.currency, &[], at, self.max_mark_age_ns)?;
         #[cfg(unix)]
-        self.checkpoint_financial(&state.committed, at)?;
+        if let Err(error) = self.checkpoint_financial(&state.committed, at) {
+            state.failed = true;
+            return Err(error.context("mixed opening checkpoint failed"));
+        }
         state.samples.push(sample);
         state.opened = true;
         Ok(())
@@ -2929,9 +2935,14 @@ impl SimulationModule for DatedMixedModule {
         // The native wallet and mirror have already acknowledged the change.
         // On persistence failure stop the replay; never roll back only one owner.
         #[cfg(unix)]
-        if self.recovery.borrow().is_some() {
-            let result = checkpoint_at.context("missing mixed acknowledgement clock")
-                .and_then(|at| self.checkpoint_financial(&state.committed, at));
+        {
+            // Release the immutable RefCell guard before checkpoint_financial
+            // acquires its mutable guard. Also preserve the disabled fast path.
+            let enabled = self.recovery.borrow().is_some();
+            let result = if enabled {
+                checkpoint_at.context("missing mixed acknowledgement clock")
+                    .and_then(|at| self.checkpoint_financial(&state.committed, at))
+            } else { Ok(()) };
             if let Err(error) = result {
                 state.failed = true;
                 return Err(error.context("mixed wallet applied but checkpoint failed; replay stopped"));
