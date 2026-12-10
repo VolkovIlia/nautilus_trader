@@ -1772,6 +1772,173 @@ mod model_tests {
     };
 
     #[rstest]
+    fn moex_mixed_python_strategy_four_asset_classes() {
+        use nautilus_model::{
+            data::{OrderBookDelta, order::BookOrder},
+            enums::{AssetClass, BookAction, OptionKind, OrderSide, TimeInForce},
+            financial::{DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession,
+                MarginRates, MoneyTerms, PublishedBondQuote, QuoteConvention, TermsBook, VariationFormula},
+            identifiers::{InstrumentId, PositionId, StrategyId, Symbol},
+            instruments::{Bond, Equity, FuturesContract, OptionContract},
+        };
+        use nautilus_portfolio::{bond::BondMark, futures::FuturesMark, mixed::MixedMark};
+        use nautilus_trading::python::strategy::PyStrategy;
+        use rust_decimal::Decimal;
+        use crate::modules::dated_mixed::{HistoricalMixedReplayConfig, MixedAutoMatchPolicy,
+            MixedBondSettlementEvidence, MixedReplayAction, MixedSample, MixedStrategyInstrument,
+            MixedStrategyInstrumentTreatment, MixedStrategyReplayConfig};
+
+        Python::initialize();
+        let mut engine = super::PyBacktestEngine(BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let stock = InstrumentId::from("STOCK.MOEX");
+        let bond_id = InstrumentId::from("BOND.MOEX");
+        let future = InstrumentId::from("FUT.MOEX");
+        let option = InstrumentId::from("OPT.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let term = |id: &str, instrument, quotation, margin| DatedTerms {
+            id: id.into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation, margin },
+        };
+        let terms = vec![
+            term("stock", stock, QuoteConvention::CurrencyPerUnit, MarginRates::default()),
+            term("bond", bond_id, QuoteConvention::CleanPercent { nominal: Decimal::from(100),
+                nominal_currency: currency, nominal_fx: None }, MarginRates::default()),
+            term("future", future, QuoteConvention::Points { tick_value: Decimal::TEN },
+                MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) }),
+            term("option", option, QuoteConvention::CurrencyPerUnit, MarginRates::default()),
+        ];
+        let book = TermsBook::new(terms.clone()).unwrap();
+        let equity = Equity::builder().instrument_id(stock).raw_symbol(Symbol::from("STOCK"))
+            .currency(currency).price_precision(0).price_increment(Price::from("1"))
+            .lot_size(Quantity::from(1)).ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();
+        let bond = Bond::new(bond_id, Symbol::from("BOND"), 1_u64.into(), 100_u64.into(),
+            1_u64.into(), 1_u64.into(), 0, &book).unwrap();
+        let contract = FuturesContract::builder().instrument_id(future).raw_symbol(Symbol::from("FUT"))
+            .asset_class(AssetClass::Index).underlying(ustr::Ustr::from("INDEX"))
+            .activation_ns(1_u64.into()).expiration_ns(100_u64.into())
+            .currency(currency).price_precision(0).price_increment(Price::from("1"))
+            .multiplier(Quantity::from(1)).lot_size(Quantity::from(1))
+            .ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();
+        let option_contract = OptionContract::builder().instrument_id(option).raw_symbol(Symbol::from("OPT"))
+            .asset_class(AssetClass::Index).underlying(ustr::Ustr::from("INDEX"))
+            .option_kind(OptionKind::Call).strike_price(Price::from("100"))
+            .strike_currency(currency).quote_currency(currency).settlement_currency(currency)
+            .activation_ns(1_u64.into()).expiration_ns(100_u64.into()).price_precision(0)
+            .price_increment(Price::from("1")).multiplier(Quantity::from(1)).lot_size(Quantity::from(1))
+            .ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();
+        let instruments = [stock, bond_id, future, option];
+        let mut actions = instruments.iter().map(|instrument| MixedReplayAction::EnableAutoMatch(
+            MixedAutoMatchPolicy { instrument: *instrument, at: 2_u64.into(), fee_per_unit: money(1),
+                source_sha256: "b".repeat(64), max_age_ns: 1 })).collect::<Vec<_>>();
+        for at in [3_u64, 4] {
+            actions.push(MixedReplayAction::BondSettlementEvidence(MixedBondSettlementEvidence {
+                instrument: bond_id, terms_id: "bond".into(), trade_at: at.into(),
+                settlement_at: 8_u64.into(), available_at: at.into(),
+                accrual_source_sha256: "c".repeat(64), accrued_per_bond: Decimal::from(5),
+            }));
+        }
+        for (instrument, price) in [(stock, "100"), (bond_id, "90"), (future, "100"), (option, "20")] {
+            actions.push(MixedReplayAction::MarketDelta(OrderBookDelta::new(instrument, BookAction::Add,
+                BookOrder::new(OrderSide::Sell, Price::from(price), Quantity::from(1), 1),
+                0, 1, 4_u64.into(), 4_u64.into())));
+        }
+        let mark = |instrument, id: &str, price: i64| MixedMark::Other(FuturesMark {
+            instrument, terms_id: id.into(), source_sha256: "d".repeat(64),
+            observed_at: 10_u64.into(), available_at: 10_u64.into(), price: Decimal::from(price), formula,
+        });
+        let config = MixedStrategyReplayConfig {
+            schema: "nautilus-mixed-strategy-replay/v1".into(), strategy_id: StrategyId::from("PY-MIX-001"),
+            client_id: None, instruments: vec![
+                MixedStrategyInstrument { instrument: stock, treatment: MixedStrategyInstrumentTreatment::Stock },
+                MixedStrategyInstrument { instrument: bond_id, treatment: MixedStrategyInstrumentTreatment::Bond },
+                MixedStrategyInstrument { instrument: future, treatment: MixedStrategyInstrumentTreatment::Futures(formula) },
+                MixedStrategyInstrument { instrument: option, treatment: MixedStrategyInstrumentTreatment::PremiumOption },
+            ],
+            historical: HistoricalMixedReplayConfig {
+                schema: "nautilus-historical-mixed-replay/v1".into(), venue, dataset: "python-mixed".into(),
+                opening_cash_nanos: money(1000).amount_nanos.to_string(), terms, actions,
+                clearing: vec![FuturesClearingSession { id: "day".into(), at: 6_u64.into(),
+                    marks: vec![FuturesClearingMark { instrument: future, terms_id: "future".into(),
+                        source_sha256: "a".repeat(64), available_at: 6_u64.into(),
+                        price: Decimal::from(110), formula }] }],
+                samples: vec![MixedSample { at: 10_u64.into(), marks: vec![
+                    mark(stock, "stock", 110), mark(future, "future", 110), mark(option, "option", 25),
+                    MixedMark::Bond(BondMark { bond: bond.clone(), quote: PublishedBondQuote {
+                        instrument: bond_id, terms_id: "bond".into(), trade_at: 10_u64.into(),
+                        settlement_at: 10_u64.into(), available_at: 10_u64.into(),
+                        accrual_source_sha256: "e".repeat(64), clean_percent: Decimal::from(100),
+                        accrued_per_bond: Decimal::from(5),
+                    } }),
+                ] }], max_mark_age_ns: 0,
+            },
+        };
+
+        Python::attach(|py| {
+            let config_json = serde_json::to_string(&config).unwrap();
+            let definitions = vec![equity.into_py_any(py).unwrap(), bond.into_py_any(py).unwrap(),
+                contract.into_py_any(py).unwrap(), option_contract.into_py_any(py).unwrap()];
+            engine.py_add_mixed_strategy_replay_json(py, &config_json, definitions).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("Strategy", py.get_type::<PyStrategy>()).unwrap();
+            globals.set_item("instruments", instruments.to_vec()).unwrap();
+            globals.set_item("positions", (0..4).map(|i| PositionId::from(format!("MIX-P-{i}").as_str())).collect::<Vec<_>>()).unwrap();
+            globals.set_item("prices", vec![Price::from("100"), Price::from("100"),
+                Price::from("100"), Price::from("20")]).unwrap();
+            globals.set_item("buy", OrderSide::Buy).unwrap();
+            globals.set_item("gtd", TimeInForce::Gtd).unwrap();
+            globals.set_item("quantity", Quantity::from(1)).unwrap();
+            py.run(c_str!(r#"
+class MixedStrategy(Strategy):
+    def on_start(self):
+        self.fills = []
+        self.accepted = []
+        self.clock.set_time_alert_ns("submit", 3)
+
+    def on_time_event(self, event):
+        for instrument, position, price in zip(instruments, positions, prices):
+            order = self.order_factory.limit(instrument, buy, quantity, price,
+                time_in_force=gtd, expire_time=7)
+            self.submit_order(order, position_id=position)
+
+    def on_order_accepted(self, event):
+        self.accepted.append(str(event.instrument_id))
+
+    def on_order_filled(self, event):
+        self.fills.append(str(event.trade_id))
+
+strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+"#), Some(&globals), None).unwrap();
+            let strategy = globals.get_item("strategy").unwrap().unwrap();
+            engine.py_add_strategy(&strategy).unwrap();
+            engine.py_run(Some(1), Some(10), None, false).unwrap();
+            let accepted: Vec<String> = strategy.getattr("accepted").unwrap().extract().unwrap();
+            let fills: Vec<String> = strategy.getattr("fills").unwrap().extract().unwrap();
+            assert_eq!(accepted.len(), 4);
+            assert_eq!(fills.len(), 4);
+            assert_eq!(fills.iter().collect::<std::collections::BTreeSet<_>>().len(), 4);
+            assert!(fills.iter().all(|id| id.starts_with("sim-") && id.len() <= 36));
+            let wire: serde_json::Value = serde_json::from_str(&engine.py_mixed_run_reports_json().unwrap()).unwrap();
+            let report = &wire["accounts"][0];
+            assert_eq!(report["complete"], true);
+            assert_eq!(report["revision"], "7");
+            let final_sample = &report["samples"][1];
+            assert_eq!(final_sample["cash_nanos"], "881000000000");
+            assert_eq!(final_sample["equity_nanos"], "1121000000000");
+            assert_eq!(final_sample["required_collateral_nanos"], "150000000000");
+            assert_eq!(final_sample["settled_bond_value_nanos"], "105000000000");
+            assert_eq!(final_sample["premium_option_value_nanos"], "25000000000");
+            assert_eq!(report["performance"]["pnl_nanos"], "121000000000");
+            engine.py_dispose();
+        });
+    }
+
+    #[rstest]
     fn moex_cash_schedule_python_strategy_round_trip() {
         use nautilus_model::{
             data::{OrderBookDelta, order::BookOrder},

@@ -584,7 +584,17 @@ impl DatedMixedModule {
         ensure!(state.opened && !state.failed && state.pending.is_none()
             && self.market_instruments.contains(&instrument)
             && state.committed.auto_match.contains_key(&instrument)
-            && self.next_boundary(&state.committed).is_none_or(|due| at < due)
+            && self.next_boundary(&state.committed).is_none_or(|due| at <= due)
+            // A timer callback may submit at the timestamp of a visible market
+            // publication. Mandatory clearing, expiry and settlement still
+            // have priority; only nonfinancial input can remain due.
+            && state.committed.clearing.next_deadline().is_none_or(|due| at < due)
+            && state.committed.orders.next_expiry().is_none_or(|due| at < due)
+            && state.committed.projection.next_bond_deadline().is_none_or(|due| at < due)
+            && state.committed.projection.next_premium_deadline().is_none_or(|due| at < due)
+            && self.actions[state.committed.next_action..].iter().take_while(|action| action.at() == at)
+                .all(|action| matches!(action, MixedReplayAction::MarketDelta(_)
+                    | MixedReplayAction::BondSettlementEvidence(_)))
             && self.samples.last().is_some_and(|sample| at < sample.at)
             && state.samples.last().is_some_and(|sample| sample.at <= at),
             "mixed runtime command outside active automatic matching window");
