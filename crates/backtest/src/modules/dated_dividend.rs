@@ -66,13 +66,13 @@ pub struct DatedDividend {
 }
 
 impl DatedDividend {
-    fn detach_at(&self)->UnixNanos {self.record_at.max(self.ex_at)}
-    fn settled_at(&self,trade_at:UnixNanos)->anyhow::Result<UnixNanos>{
+    pub(crate) fn detach_at(&self)->UnixNanos {self.record_at.max(self.ex_at)}
+    pub(crate) fn settled_at(&self,trade_at:UnixNanos)->anyhow::Result<UnixNanos>{
         ensure!(trade_at>=self.history_start,"fill precedes declared title history");
         self.windows.iter().find(|w|w.from<=trade_at&&trade_at<w.until)
             .map(|w|w.settled_at).context("missing explicit settlement window for fill")
     }
-    fn validate(&self,venue:Venue,book:&TermsBook)->anyhow::Result<()>{
+    pub(crate) fn validate(&self,venue:Venue,book:&TermsBook)->anyhow::Result<()>{
         ensure!(self.instrument.venue==venue&&self.history_start<=self.record_at.min(self.ex_at)
             &&!self.record_at.is_zero()&&!self.ex_at.is_zero()&&self.detach_at()<self.payment_at
             &&self.available_at<=self.record_at.min(self.ex_at),"invalid dividend chronology");
