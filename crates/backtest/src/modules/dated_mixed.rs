@@ -1323,7 +1323,7 @@ impl DatedMixedModule {
             self.observe(ledger, &id, at, Transition::Canceled)?;
             ledger.runtime_orders.remove(&id);
         }
-        let (fx_liquidation_fills, fx_liquidation_net_nanos) = if policy.liquidate {
+        let (mut fx_liquidation_fills, mut fx_liquidation_net_nanos) = if policy.liquidate {
             self.liquidate_fx(ledger, at, fx_bids)?
         } else { (0, 0) };
         let mut fills = 0_usize;
@@ -1378,7 +1378,54 @@ impl DatedMixedModule {
                             treatment, trade_id, delta: if preview.side == nautilus_model::enums::OrderSide::Buy {
                                 quantity } else { -quantity }, price: preview.price.as_decimal(),
                             accrued_per_bond: None, commission } };
-                    if depth.execute_futures_liquidation(&mut ledger.orders, &mut ledger.projection,
+                    // Try a same-boundary executable FX bid before a standalone
+                    // foreign sale. The bid is consumed only after both legs commit.
+                    let mut paired = false;
+                    if treatment == PositionTreatment::Spot && commission.currency != self.opening.currency {
+                        let net = terms.money.consideration(preview.price.as_decimal(), quantity,
+                            QuantityUnit::Native)?.checked_sub(commission)?;
+                        if net.amount_nanos > 0 {
+                            for index in 0..fx_bids.len() {
+                                let bid = fx_bids[index];
+                                if bid.lot.currency != commission.currency { continue; }
+                                ensure!(bid.available_at == at, "paired FX bid outside execution clock");
+                                let lots = (net.amount_nanos / bid.lot.amount_nanos)
+                                    .min(i128::from(bid.capacity_lots));
+                                if lots <= 0 { continue; }
+                                let amount = bid.lot.amount_nanos.checked_mul(lots)
+                                    .context("paired FX quantity overflow")?;
+                                let fx_fee = ExactMoney { currency: self.opening.currency,
+                                    amount_nanos: bid.commission_per_lot.amount_nanos.checked_mul(lots)
+                                        .context("paired FX commission overflow")? };
+                                let foreign = ExactMoney { currency: bid.lot.currency, amount_nanos: -amount };
+                                native(foreign)?;
+                                native(fx_fee)?;
+                                let key = serde_json::to_vec(&(ledger.projection.scope(), &bid.id, at))?;
+                                let conversion = FinancialEvent { scope: ledger.projection.scope().clone(),
+                                    event_id: format!("mixed-fx-liquidation:{}", blake3::hash(&key).to_hex()),
+                                    source_sha256: bid.source_sha256.clone(), effective_at: at, available_at: at,
+                                    sequence: sequence.checked_add(1).context("paired FX sequence overflow")?,
+                                    expected_revision: event.expected_revision.checked_add(1)
+                                        .context("paired FX revision overflow")?,
+                                    action: FinancialAction::FxConversion {
+                                        foreign, rub_per_unit: bid.rub_per_unit, commission: fx_fee } };
+                                if depth.execute_foreign_spot_fx_liquidation(&mut ledger.orders,
+                                    &mut ledger.projection, &self.book, event.clone(), conversion,
+                                    at, fee.max_age_ns)?.is_some() {
+                                    let cash = ledger.projection.balance(self.opening.currency)
+                                        .context("missing paired RUB wallet")?;
+                                    fx_liquidation_net_nanos = fx_liquidation_net_nanos.checked_add(
+                                        cash.checked_sub(collateral.cash.amount_nanos).context("paired FX proceeds overflow")?)
+                                        .context("aggregate FX proceeds overflow")?;
+                                    fx_liquidation_fills += 1;
+                                    fx_bids.remove(index);
+                                    paired = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !paired && depth.execute_futures_liquidation(&mut ledger.orders, &mut ledger.projection,
                         &self.book, event, at, fee.max_age_ns)?.is_none() {
                         // An uneconomic cash asset slice must not consume
                         // depth or prevent trying other positions.
@@ -1413,14 +1460,14 @@ impl DatedMixedModule {
             .then_with(|| b.rub_per_unit.cmp(&a.rub_per_unit)).then_with(|| a.id.cmp(&b.id)));
         let mut fills = 0_usize;
         let mut proceeds = 0_i128;
-        for bid in bids.drain(..) {
+        for bid in std::mem::take(bids) {
             let collateral = ledger.orders.collateral(&ledger.projection, &self.book, at)?;
             if !matches!(collateral.cash_status(), FuturesCashMarginStatus::MaintenanceDeficit
-                | FuturesCashMarginStatus::NegativeCash) { break; }
+                | FuturesCashMarginStatus::NegativeCash) { bids.push(bid); continue; }
             ensure!(bid.available_at == at, "FX liquidation bid outside execution clock");
             let balance = ledger.projection.balance(bid.lot.currency).context("missing FX bid wallet")?;
             let lots = (balance / bid.lot.amount_nanos).min(i128::from(bid.capacity_lots));
-            if lots <= 0 { continue; }
+            if lots <= 0 { bids.push(bid); continue; }
             let quantity = bid.lot.amount_nanos.checked_mul(lots).context("FX liquidation quantity overflow")?;
             let commission = ExactMoney { currency: self.opening.currency,
                 amount_nanos: bid.commission_per_lot.amount_nanos.checked_mul(lots)
@@ -1441,6 +1488,8 @@ impl DatedMixedModule {
                 proceeds = proceeds.checked_add(after.checked_sub(collateral.cash.amount_nanos)
                     .context("FX liquidation proceeds overflow")?).context("aggregate FX liquidation proceeds overflow")?;
                 fills += 1;
+            } else {
+                bids.push(bid);
             }
         }
         Ok((fills, proceeds))
