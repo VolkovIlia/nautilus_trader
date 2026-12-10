@@ -246,6 +246,7 @@ pub struct FuturesRunReport {
     pub margin_calls: Vec<FuturesMarginCall>,
     pub residual: Vec<FuturesLiquidationResidual>,
     pub delivered_positions: Vec<FuturesDeliveredPosition>,
+    pub foreign_cash: Vec<ExactMoney>,
     pub liquidation_report: Option<FuturesLiquidationReport>,
     pub valuation: Option<FuturesAccountSnapshot>,
     pub valuation_error: Option<String>,
@@ -567,6 +568,19 @@ fn native_money(value: ExactMoney) -> anyhow::Result<Money> {
 }
 
 impl DatedFuturesClearingModule {
+    fn foreign_wallets(&self, projection: &FinancialProjection) -> anyhow::Result<Vec<Money>> {
+        let mut balances: Vec<_> = projection.cash_balances()
+            .filter(|cash| cash.currency != self.opening.currency).collect();
+        balances.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
+        balances.into_iter().map(native_money).collect()
+    }
+
+    pub(crate) fn starting_balances(&self) -> anyhow::Result<Vec<Money>> {
+        let mut balances = vec![native_money(self.opening)?];
+        balances.extend(self.foreign_wallets(&self.initial.projection)?);
+        Ok(balances)
+    }
+
     /// Build a deterministic replay from explicit historical fills and marks.
     /// At a shared timestamp, fills precede clearing in supplied fill order.
     /// # Errors
@@ -696,9 +710,19 @@ impl DatedFuturesClearingModule {
             terms.money.consideration(expiry.price, Decimal::ONE,
                 nautilus_model::financial::QuantityUnit::Native)?;
             if let Some(delivery) = &expiry.delivery {
+                if let DeliveryTarget::Currency { currency } = &delivery.target {
+                    ensure!(*currency != self.opening.currency
+                        && delivery.convention == DeliveryConvention::StrikeBasis
+                        && delivery.units_per_contract > Decimal::ZERO
+                        && delivery.basis_price > Decimal::ZERO
+                        && delivery.underlying_point_value == Decimal::ONE,
+                        "invalid futures currency delivery terms");
+                    deadlines.insert(expiry.at);
+                    continue;
+                }
                 let DeliveryTarget::Position { position_id, instrument, terms_id,
                     treatment: PositionTreatment::Spot, expiry: None } = &delivery.target
-                    else { anyhow::bail!("only delivery of RUB securities is supported"); };
+                    else { anyhow::bail!("unsupported futures delivery target"); };
                 let underlying = self.book.resolve(*instrument, expiry.at, expiry.available_at)?;
                 ensure!(*instrument != expiry.instrument && instrument.venue == self.venue
                     && !position_id.is_empty() && position_id.len() <= 256
@@ -721,6 +745,20 @@ impl DatedFuturesClearingModule {
             }
             deadlines.insert(expiry.at);
         }
+        // Declare every currency wallet at revision zero. No foreign opening
+        // capital is inferred; ownership can arise only through actual delivery.
+        let mut opening = vec![self.opening];
+        for expiry in &settlements {
+            if let Some(PhysicalDelivery { target: DeliveryTarget::Currency { currency }, .. }) = &expiry.delivery {
+                if !opening.iter().any(|cash| cash.currency == *currency) {
+                    opening.push(ExactMoney { currency: *currency, amount_nanos: 0 });
+                }
+            }
+        }
+        let projection = FinancialProjection::new(self.initial.projection.scope().clone(),
+            CashAuthority::Calculated, opening)?;
+        self.initial.projection = projection.clone();
+        self.state.get_mut().committed.projection = projection;
         settlements.sort_by_key(|expiry| (expiry.at, expiry.instrument));
         self.expiry_settlements = settlements;
         self.deadlines = deadlines.into_iter().collect();
@@ -910,6 +948,8 @@ impl DatedFuturesClearingModule {
         let update = IsolatedFuturesWalletUpdate {
             account: self.account,
             before_total: native_money(ExactMoney { currency, amount_nanos: before })?,
+            before_foreign: self.foreign_wallets(&state.committed.projection)?,
+            foreign: self.foreign_wallets(&next.projection)?,
             before_margin: state.committed.native_margin,
             total: native_money(ExactMoney { currency, amount_nanos: after })?,
             initial, maintenance,
@@ -1280,6 +1320,9 @@ impl DatedFuturesClearingModule {
             });
         }
         delivered_positions.sort_by(|a, b| a.position_id.cmp(&b.position_id));
+        let mut foreign_cash: Vec<_> = projection.cash_balances()
+            .filter(|cash| cash.currency != self.opening.currency).collect();
+        foreign_cash.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
         let valuation_result = (|| {
             let (marks, max_age) = if residual.is_empty() && delivered_positions.is_empty() {
                 (Vec::new(), 0)
@@ -1309,7 +1352,7 @@ impl DatedFuturesClearingModule {
             cash_default: state.cash_default.is_some(), failed: state.failed, collateral, cash_debt_nanos,
             margin_calls: state.cash_default.as_ref().map_or_else(
                 || state.committed.margin_calls.clone(), |default| default.margin_calls.clone()),
-            residual, delivered_positions, liquidation_report, valuation, valuation_error, sampled_drawdown,
+            residual, delivered_positions, foreign_cash, liquidation_report, valuation, valuation_error, sampled_drawdown,
         })
     }
 
@@ -1375,6 +1418,16 @@ impl DatedFuturesClearingModule {
                 ensure!(position.treatment() == PositionTreatment::Futures(expiry.formula),
                     "expiry formula differs from retained position");
                 let mode = if let Some(delivery) = &expiry.delivery {
+                    if let DeliveryTarget::Currency { currency } = &delivery.target {
+                        let amount = position.quantity().checked_mul(delivery.units_per_contract)
+                            .context("currency delivery quantity overflow")?;
+                        let available = state.projection.balance(*currency)
+                            .context("missing initialized foreign wallet")?;
+                        let units = Decimal::try_from_i128_with_scale(available, 9)?;
+                        ensure!(units.checked_add(amount).is_some_and(|q| q >= Decimal::ZERO),
+                            "insufficient owned currency for physical delivery");
+                        SettlementMode::Currency(*currency)
+                    } else {
                     let DeliveryTarget::Position { position_id, instrument, .. } = &delivery.target
                         else { anyhow::bail!("unsupported futures delivery"); };
                     let prior = state.projection.position(position_id);
@@ -1387,6 +1440,7 @@ impl DatedFuturesClearingModule {
                     ensure!(available.checked_add(quantity).is_some_and(|q| q >= Decimal::ZERO),
                         "insufficient owned securities for physical delivery");
                     SettlementMode::Security(*instrument)
+                    }
                 } else { SettlementMode::Cash };
                 let key = serde_json::to_vec(&(state.projection.scope(), &expiry.id, &id))?;
                 let event = FinancialEvent {
@@ -1552,9 +1606,15 @@ impl SimulationModule for DatedFuturesClearingModule {
         let account = ctx.cache.account_for_venue(&self.venue).context("missing native futures wallet")?;
         let AccountAny::Margin(margin) = &*account else { anyhow::bail!("futures replay requires margin account"); };
         let prior_margin = state.committed.native_margin;
+        let foreign = self.foreign_wallets(&state.committed.projection)?;
         ensure!(margin.id() == self.account && margin.margins.is_empty()
             && margin.account_margins.len() == usize::from(prior_margin.is_some())
-            && margin.balances().len() == 1, "native futures account identity or collateral mismatch");
+            && margin.balances().len() == 1 + foreign.len(), "native futures account identity or collateral mismatch");
+        for expected in foreign {
+            let actual = margin.balance(Some(expected.currency)).context("missing native foreign wallet")?;
+            ensure!(actual.total == expected && actual.free == expected && actual.locked.is_zero(),
+                "native futures foreign wallet drift");
+        }
         let currency = self.opening.currency;
         let before = state.committed.projection.balance(currency).context("missing projected futures wallet")?;
         let expected = native_money(ExactMoney { currency, amount_nanos: before })?;

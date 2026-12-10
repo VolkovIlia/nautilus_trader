@@ -410,12 +410,13 @@ impl BacktestEngine {
         use crate::modules::SimulationModuleHandle;
         anyhow::ensure!(self.run_id.is_none(), "configure historical futures replay before running");
         let venue = config.venue;
-        let (module, balance) = config.build()?;
+        let (module, _) = config.build()?;
+        let balances = module.starting_balances()?;
         let config = SimulatedVenueConfig::builder().venue(venue)
             .oms_type(nautilus_model::enums::OmsType::Netting)
             .account_type(nautilus_model::enums::AccountType::Margin)
             .book_type(BookType::L1_MBP)
-            .starting_balances(vec![balance])
+            .starting_balances(balances)
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
             .modules(vec![SimulationModuleHandle::from_rc(Rc::new(module))]).build()?;
         self.add_venue(config)

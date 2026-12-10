@@ -138,6 +138,10 @@ pub(crate) fn futures_reports_json(
             "cash_debt_nanos": r.cash_debt_nanos.to_string(),
             "margin_calls": calls,
             "residual": residual(&r.residual),
+            "foreign_cash": r.foreign_cash.iter().map(|cash| json!({
+                "currency": cash.currency.code.as_str(),
+                "amount_nanos": cash.amount_nanos.to_string(),
+            })).collect::<Vec<Value>>(),
             "delivered_positions": r.delivered_positions.iter().map(|p| json!({
                 "position_id": p.position_id, "instrument": p.instrument.to_string(),
                 "quantity": p.quantity.normalize().to_string(), "basis_nanos": p.basis_nanos.to_string(),

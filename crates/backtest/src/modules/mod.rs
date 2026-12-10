@@ -211,6 +211,8 @@ impl From<SimulationModuleAny> for SimulationModuleHandle {
 pub struct IsolatedFuturesWalletUpdate {
     pub account: AccountId,
     pub before_total: Money,
+    pub before_foreign: Vec<Money>,
+    pub foreign: Vec<Money>,
     pub before_margin: Option<(Money, Money)>,
     pub total: Money,
     pub initial: Money,

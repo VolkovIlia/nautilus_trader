@@ -442,7 +442,8 @@ impl FinancialProjection {
     /// from derivative delivery. Delivered securities are not cash collateral.
     #[must_use]
     pub fn is_futures_delivery_book(&self, currency: Currency) -> bool {
-        self.balances.len() == 1 && self.balances.contains_key(&currency)
+        self.balances.contains_key(&currency)
+            && self.balances.iter().all(|(code, amount)| *code == currency || *amount >= 0)
             && self.premiums.is_empty() && self.claims.is_empty()
             && self.pending_bonds.is_empty() && self.bond_orders.is_empty()
             && self.positions.values().all(|p| p.state.currency() == currency
@@ -470,6 +471,13 @@ impl FinancialProjection {
 
     #[must_use]
     pub const fn last_sequence(&self) -> Option<u64> { self.last_sequence }
+
+    /// Retained exact cash balances, including explicitly initialized zero wallets.
+    pub fn cash_balances(&self) -> impl Iterator<Item = ExactMoney> + '_ {
+        self.balances.iter().map(|(currency, amount_nanos)| ExactMoney {
+            currency: *currency, amount_nanos: *amount_nanos,
+        })
+    }
 
     #[must_use]
     pub fn balance(&self, currency: Currency) -> Option<i128> {

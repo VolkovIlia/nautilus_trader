@@ -92,6 +92,8 @@ pub fn value_account(
         && currency.code.as_str() == "RUB" && !at.is_zero(),
         "invalid futures valuation scope or clock");
     let collateral = reservations.collateral(projection, book, at)?;
+    ensure!(projection.cash_balances().all(|cash| cash.currency == currency || cash.amount_nanos == 0),
+        "independent FX valuation required for nonzero delivered currency");
     ensure!(!projection.committed_events().iter().any(|(event, _)|
         !match &event.action {
             FinancialAction::Fill { .. } | FinancialAction::Clearing { .. } => true,
@@ -103,6 +105,9 @@ pub fn value_account(
                         matches!(&delivery.target,
                             nautilus_model::financial::DeliveryTarget::Position {
                                 instrument: target, treatment: PositionTreatment::Spot, .. } if target == instrument),
+                    (nautilus_model::financial::SettlementMode::Currency(code), Some(delivery)) =>
+                        matches!(&delivery.target,
+                            nautilus_model::financial::DeliveryTarget::Currency { currency } if currency == code),
                     _ => false,
                 },
             _ => false,
