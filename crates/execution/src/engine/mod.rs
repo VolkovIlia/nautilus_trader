@@ -1119,6 +1119,23 @@ impl ExecutionEngine {
     /// Rejects an unregistered source, foreign account, or invalid batch.
     pub fn observe_execution_facts(&mut self,
         batch: &nautilus_common::messages::execution::ExecutionFactBatch) -> anyhow::Result<()> {
+        self.admit_execution_facts(batch)?;
+
+        // Retry authoritative observations even if the observation index has
+        // seen them: the order or instrument might not have been ready earlier.
+        // Native order trade IDs, not the observation index, guard application.
+        for observed in &batch.facts {
+            let Some(fact) = self.execution_facts.authoritative(batch.client_id, observed).cloned()
+            else { continue; };
+            self.apply_retained_execution_fact(batch.client_id, &fact);
+        }
+        Ok(())
+    }
+
+    fn admit_execution_facts(
+        &mut self,
+        batch: &nautilus_common::messages::execution::ExecutionFactBatch,
+    ) -> anyhow::Result<()> {
         batch.validate()?;
         let client = self.clients.get(&batch.client_id)
             .ok_or_else(|| anyhow::anyhow!("execution fact source is not registered"))?;
@@ -1137,14 +1154,6 @@ impl ExecutionEngine {
                 nautilus_common::messages::execution::EXECUTION_FACT_TOPIC.into(), &delta);
         }
 
-        // Retry authoritative observations even if the observation index has
-        // seen them: the order or instrument might not have been ready earlier.
-        // Native order trade IDs, not the observation index, guard application.
-        for observed in &batch.facts {
-            let Some(fact) = self.execution_facts.authoritative(batch.client_id, observed).cloned()
-            else { continue; };
-            self.apply_retained_execution_fact(batch.client_id, &fact);
-        }
         Ok(())
     }
 
@@ -1202,6 +1211,9 @@ impl ExecutionEngine {
                     .ok_or_else(|| anyhow::anyhow!("missing native recovery order for {}", fact.trade_id))?;
                 let order = cache.order(&order_id)
                     .ok_or_else(|| anyhow::anyhow!("native recovery order {order_id} unavailable"))?;
+                anyhow::ensure!(cache.account(&fact.account_id).is_some()
+                    && cache.instrument(&fact.instrument_id).is_some(),
+                    "native recovery account or instrument unavailable for {}", fact.trade_id);
                 anyhow::ensure!(
                     cache.client_id(&order_id) == Some(&client_id)
                         && order.account_id() == Some(fact.account_id)
@@ -1258,8 +1270,16 @@ impl ExecutionEngine {
                 client_id,
                 facts: chunk.to_vec(),
             };
-            self.observe_execution_facts(&batch)?;
+            self.admit_execution_facts(&batch)?;
             for fact in chunk {
+                match self.execution_fact_application_state(client_id, fact) {
+                    Settled => continue,
+                    FeePending if !matches!(fact.commission, FillCommission::Final(_)) => continue,
+                    Applied => anyhow::bail!(
+                        "recovered execution {} has inconsistent position evidence", fact.trade_id),
+                    Pending | FeePending => self.apply_retained_execution_fact(client_id, fact),
+                }
+                // Do not apply a later execution after an unresolved earlier one.
                 let state = self.execution_fact_application_state(client_id, fact);
                 let consistent = match state {
                     Settled => true,
