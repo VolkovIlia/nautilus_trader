@@ -1166,23 +1166,35 @@ impl ExecutionEngine {
             {
                 return;
             }
-            // Resolve a new native NETTING position using the same identity as
-            // the execution engine. Do not guess external or hedging routing.
             let indexed = cache.position_id(&order_id).copied();
+            let oms_type = cache.resolve_oms_type(order.strategy_id(), Some(client_id));
             let position_id = match indexed {
-                Some(id) => id,
+                Some(id) => Some(id),
                 None if !order.strategy_id().is_external()
-                    && cache.resolve_oms_type(order.strategy_id(), Some(client_id)) == OmsType::Netting
+                    && oms_type == OmsType::Netting
                     && order.exec_spawn_id().is_none() =>
                 {
-                    netting_position_id(fact.instrument_id, order.strategy_id())
+                    Some(netting_position_id(fact.instrument_id, order.strategy_id()))
+                }
+                None if !order.strategy_id().is_external()
+                    && oms_type == OmsType::Hedging
+                    && !order.is_reduce_only()
+                    && order.exec_spawn_id().is_none() =>
+                {
+                    // Existing unindexed venue positions need explicit ownership
+                    // reconciliation; new positions use the native generator.
+                    if fact.venue_position_id.is_some_and(|id| cache.position(&id).is_some()) {
+                        return;
+                    }
+                    fact.venue_position_id
                 }
                 None => return,
             };
-            if fact.venue_position_id.is_some_and(|id| id != position_id) {
+            if fact.venue_position_id.is_some_and(|id| Some(id) != position_id) {
                 return;
             }
-            if let Some(position) = cache.position(&position_id) {
+            if let Some(position) = position_id.and_then(|id| cache.position(&id)) {
+                let position_id = position.id;
                 let retained_netting = self.config.carry_replay_events_on_reopen
                     && cache.oms_type(&position_id) == Some(OmsType::Netting)
                     && cache.resolve_oms_type(order.strategy_id(), Some(client_id)) == OmsType::Netting;
@@ -1204,7 +1216,7 @@ impl ExecutionEngine {
                 }
             } else if indexed.is_some()
                 || order.is_reduce_only()
-                || cache.resolve_oms_type(order.strategy_id(), Some(client_id)) != OmsType::Netting
+                || !matches!(oms_type, OmsType::Netting | OmsType::Hedging)
                 || order.strategy_id().is_external()
             {
                 return;
@@ -1214,7 +1226,7 @@ impl ExecutionEngine {
                 fact.venue_order_id, fact.account_id, fact.trade_id, fact.order_side,
                 order.order_type(), fact.last_qty, fact.last_px, instrument.quote_currency(),
                 fact.liquidity_side, UUID4::new(), fact.ts_event, fact.ts_init, true,
-                Some(position_id), None, None,
+                position_id, None, None,
             )
         };
         self.handle_event(&OrderEventAny::Filled(fill));
