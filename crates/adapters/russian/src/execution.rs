@@ -224,7 +224,7 @@ impl SandboxOrderClient {
     pub(crate) async fn verify_active_recovery_inventory(
         &self,verified:&[crate::provider::VerifiedInstrument],sessions:(UUID4,UUID4),
         max_age_ns:u64,
-    )->anyhow::Result<()>{
+    )->anyhow::Result<crate::accounts::AccountObservation>{
         use nautilus_model::enums::OrderSide;
         ensure!(self.account_access().await?.full_access,"sandbox full access required");
         let mut active=std::collections::HashSet::new();
@@ -273,7 +273,7 @@ impl SandboxOrderClient {
         ensure!(reserved.is_empty(),"retained sell order has no matching blocked holding");
         ensure!(has_buy||after.blocked_money.iter().all(|m|m.amount_nanos==0),
             "blocked cash without a retained active buy order");
-        Ok(())
+        Ok(after)
     }
 
     /// Bounded cash-equity sandbox submission with explicit native command,
