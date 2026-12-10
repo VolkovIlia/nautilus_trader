@@ -30,7 +30,7 @@ use nautilus_model::{
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
     },
-    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
 };
 
 pub mod core;
@@ -188,6 +188,35 @@ impl ExecutionClientAdapter {
         }
 
         Ok(mass_status)
+    }
+
+    /// Collect verified journal-scoped execution observations without claiming
+    /// complete account reconciliation.
+    ///
+    /// # Errors
+    /// Rejects invalid facts, duplicate identities or observations outside the
+    /// registered client's account and venue scope.
+    pub async fn generate_retained_execution_facts(
+        &self,
+    ) -> anyhow::Result<Option<Vec<ExecutionFillFact>>> {
+        let Some(facts) = self.client.generate_retained_execution_facts().await? else {
+            return Ok(None);
+        };
+        let mut seen = std::collections::HashSet::with_capacity(facts.len());
+        for fact in &facts {
+            fact.validate()?;
+            anyhow::ensure!(
+                fact.account_id == self.account_id && self.handles_order_venue(fact.instrument_id.venue),
+                "retained execution {} outside registered client scope",
+                fact.trade_id,
+            );
+            anyhow::ensure!(
+                seen.insert((fact.account_id, fact.instrument_id, fact.trade_id)),
+                "duplicate retained execution {}",
+                fact.trade_id,
+            );
+        }
+        Ok(Some(facts))
     }
 
     /// Registers an external order for tracking by the execution client.
