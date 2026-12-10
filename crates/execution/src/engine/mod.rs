@@ -1231,6 +1231,15 @@ impl ExecutionEngine {
                     | OrderStatus::PartiallyFilled | OrderStatus::Filled
                     | OrderStatus::Canceled | OrderStatus::Rejected),
                     "unsupported retained broker lifecycle for {id}");
+                let valid_quantity = match report.order_status {
+                    OrderStatus::Accepted | OrderStatus::Rejected => report.filled_qty.is_zero(),
+                    OrderStatus::PartiallyFilled => report.filled_qty.non_zero() && report.filled_qty < report.quantity,
+                    OrderStatus::Filled => report.filled_qty == report.quantity,
+                    OrderStatus::Canceled => report.filled_qty < report.quantity,
+                    _ => false,
+                };
+                anyhow::ensure!(report.quantity.non_zero() && valid_quantity,
+                    "retained broker status and filled quantity disagree for {id}");
                 anyhow::ensure!(!order.is_closed() || (order.status() == report.order_status
                     && order.filled_qty() == report.filled_qty),
                     "closed native order {id} conflicts with retained broker lifecycle");
@@ -1281,7 +1290,7 @@ impl ExecutionEngine {
             let order = cache.order(&id)
                 .ok_or_else(|| anyhow::anyhow!("native order {id} disappeared during acceptance recovery"))?;
             anyhow::ensure!(order.status() == OrderStatus::Accepted
-                && order.events().iter().any(|applied| applied.event_id() == event.event_id()),
+                && order.events().into_iter().any(|applied| applied == &event),
                 "retained acceptance was not applied for {id}");
         }
         Ok(())
@@ -1394,6 +1403,161 @@ impl ExecutionEngine {
                 anyhow::ensure!(consistent,
                     "recovered execution {} remains unresolved: {state:?}", fact.trade_id);
             }
+        }
+        Ok(())
+    }
+
+    /// Finalize retained lifecycle reports after the actual executions have
+    /// been applied and their financial evidence checked. A Filled status is
+    /// never synthesized: only real fills may complete an order.
+    ///
+    /// # Errors
+    /// Rejects unverified terminal quantities, ownership conflicts, unresolved
+    /// fees, corrections or an unsupported native lifecycle transition.
+    pub fn recover_retained_order_terminal(
+        &mut self,
+        client_id: ClientId,
+        reports: &[OrderStatusReport],
+    ) -> anyhow::Result<()> {
+        use nautilus_model::{events::{OrderCanceled, OrderRejected}, reports::FillCommission};
+
+        let client = self.clients.get(&client_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown retained order source {client_id}"))?;
+        let ts_now = self.clock.borrow().timestamp_ns();
+        let mut planned = Vec::new();
+        // Preflight every report, including orders which have no fills.
+        {
+            let cache = self.cache.borrow();
+            let mut by_order = HashMap::with_capacity(reports.len());
+            let mut by_venue = HashSet::with_capacity(reports.len());
+            for report in reports {
+                let id = report.client_order_id
+                    .ok_or_else(|| anyhow::anyhow!("retained lifecycle report missing client identity"))?;
+                anyhow::ensure!(by_order.insert(id, report).is_none()
+                    && by_venue.insert(report.venue_order_id), "duplicate retained lifecycle identity");
+            }
+
+            let mut facts_by_order = HashMap::<ClientOrderId, Vec<_>>::new();
+            for (source, fact) in self.execution_facts.recovery_rows() {
+                if source != client_id {
+                    continue;
+                }
+                let id = fact.client_order_id
+                    .ok_or_else(|| anyhow::anyhow!("retained execution lacks order identity"))?;
+                anyhow::ensure!(by_order.contains_key(&id),
+                    "retained execution {} lacks lifecycle report", fact.trade_id);
+                facts_by_order.entry(id).or_default().push(fact);
+            }
+
+            for report in reports {
+                let id = report.client_order_id.expect("validated retained client identity");
+                let order = cache.order(&id)
+                    .ok_or_else(|| anyhow::anyhow!("native retained order {id} unavailable"))?;
+                anyhow::ensure!(client.account_id == report.account_id
+                    && client.handles_order_venue(report.instrument_id.venue)
+                    && cache.client_id(&id) == Some(&client_id)
+                    && order.account_id() == Some(report.account_id)
+                    && order.instrument_id() == report.instrument_id
+                    && Some(order.order_side()) == report.order_side
+                    && order.order_type() == report.order_type
+                    && order.time_in_force() == report.time_in_force
+                    && order.quantity() == report.quantity && order.price() == report.price
+                    && order.filled_qty() == report.filled_qty
+                    && (order.venue_order_id() == Some(report.venue_order_id)
+                        || report.order_status == OrderStatus::Rejected && order.venue_order_id().is_none())
+                    && cache.client_order_id(&report.venue_order_id).is_none_or(|owner| *owner == id),
+                    "retained lifecycle {id} conflicts with native identity or applied quantity");
+
+                anyhow::ensure!(report.ts_accepted <= report.ts_last && report.ts_last <= report.ts_init,
+                    "invalid retained lifecycle clocks for {id}");
+                let valid_quantity = match report.order_status {
+                    OrderStatus::Accepted | OrderStatus::Rejected => report.filled_qty.is_zero(),
+                    OrderStatus::PartiallyFilled => report.filled_qty.non_zero() && report.filled_qty < report.quantity,
+                    OrderStatus::Filled => report.filled_qty == report.quantity,
+                    OrderStatus::Canceled => report.filled_qty < report.quantity,
+                    _ => false,
+                };
+                anyhow::ensure!(report.quantity.non_zero() && valid_quantity,
+                    "retained lifecycle status and quantity disagree for {id}");
+                let facts = facts_by_order.remove(&id).unwrap_or_default();
+                let mut total = Quantity::zero(report.filled_qty.precision);
+                let mut trades = HashSet::with_capacity(facts.len());
+                for fact in &facts {
+                    anyhow::ensure!(fact.account_id == report.account_id
+                        && fact.instrument_id == report.instrument_id
+                        && fact.venue_order_id == report.venue_order_id
+                        && Some(fact.order_side) == report.order_side
+                        && fact.ts_event >= report.ts_accepted && fact.ts_event <= report.ts_last,
+                        "retained execution {} outside lifecycle report scope", fact.trade_id);
+                    let state = self.execution_fact_application_state(client_id, fact);
+                    anyhow::ensure!(match state {
+                        ExecutionFactApplicationState::Settled => true,
+                        ExecutionFactApplicationState::FeePending =>
+                            !report.order_status.is_closed()
+                                && !matches!(fact.commission, FillCommission::Final(_)),
+                        _ => false,
+                    }, "retained execution {} unresolved at lifecycle finalization: {state:?}", fact.trade_id);
+                    anyhow::ensure!(trades.insert(fact.trade_id), "duplicate retained execution");
+                    total = total.checked_add(fact.last_qty)
+                        .ok_or_else(|| anyhow::anyhow!("retained lifecycle quantity overflow for {id}"))?;
+                }
+                anyhow::ensure!(total == report.filled_qty,
+                    "retained lifecycle {id} lacks complete execution evidence");
+                for event in order.events() {
+                    match event {
+                        OrderEventAny::Filled(fill) => {
+                            anyhow::ensure!(trades.remove(&fill.trade_id),
+                                "native lifecycle {id} contains an unverified or duplicate fill");
+                        }
+                        OrderEventAny::FillVoided(_) => anyhow::bail!(
+                            "native lifecycle {id} contains a correction; explicit recovery required"),
+                        _ => {}
+                    }
+                }
+                anyhow::ensure!(trades.is_empty(), "retained lifecycle {id} has unapplied trades");
+
+                if order.status() == report.order_status {
+                    continue;
+                }
+                anyhow::ensure!(!order.is_closed(), "closed native order {id} conflicts with broker lifecycle");
+                anyhow::ensure!(report.ts_last >= order.ts_last(),
+                    "retained terminal observation predates native order state for {id}");
+                let event = match report.order_status {
+                    OrderStatus::Canceled if matches!(order.status(), OrderStatus::Accepted
+                        | OrderStatus::PartiallyFilled | OrderStatus::PendingCancel) =>
+                        OrderEventAny::Canceled(OrderCanceled::new(
+                            order.trader_id(), order.strategy_id(), order.instrument_id(), id,
+                            UUID4::new(), report.ts_last, ts_now, true,
+                            order.venue_order_id(), order.account_id(),
+                            report.cancel_reason.as_deref().map(Ustr::from),
+                        )),
+                    OrderStatus::Rejected if order.status() == OrderStatus::Submitted
+                        && order.venue_order_id().is_none() =>
+                        OrderEventAny::Rejected(OrderRejected::new(
+                            order.trader_id(), order.strategy_id(), order.instrument_id(), id,
+                            report.account_id, Ustr::from("BROKER_REJECTED"),
+                            UUID4::new(), report.ts_last, ts_now, true, false,
+                        )),
+                    // Do not infer completion or clear a pending command just
+                    // because a report still describes an active order.
+                    _ => anyhow::bail!("retained lifecycle {id} not fully applied: native {:?}, broker {:?}",
+                        order.status(), report.order_status),
+                };
+                let mut trial = order.cloned();
+                trial.apply(event.clone())?;
+                anyhow::ensure!(trial.status() == report.order_status,
+                    "retained lifecycle transition failed for {id}");
+                planned.push((id, report.order_status, event));
+            }
+        }
+        for (id, status, event) in planned {
+            self.handle_event(&event);
+            let cache = self.cache.borrow();
+            let order = cache.order(&id)
+                .ok_or_else(|| anyhow::anyhow!("native order {id} disappeared during terminal recovery"))?;
+            anyhow::ensure!(order.status() == status
+                && order.events().into_iter().any(|applied| applied == &event),
+                "retained terminal event was not applied for {id}");
         }
         Ok(())
     }
