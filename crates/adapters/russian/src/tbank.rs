@@ -417,6 +417,83 @@ pub fn dated_history_windows(mapping: BarMapping, book: &nautilus_model::financi
     Ok(result)
 }
 
+/// Original official trading schedule publication. This is a prospective
+/// observation, not proof of historical sessions or instrument availability.
+#[derive(Clone, Debug)]
+pub struct TradingScheduleEvidence {
+    pub environment: Environment,
+    pub exchange: String,
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub received_at: UnixNanos,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct ScheduleResponse {
+    exchanges: Vec<ScheduleExchange>,
+}
+
+#[derive(Deserialize)]
+struct ScheduleExchange {
+    exchange: String,
+    days: Vec<ScheduleDay>,
+}
+
+/// Retain interval types verbatim. Exchange-level sessions cannot be mapped
+/// to candle coverage until their types and board semantics are verified.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDay {
+    pub date: Timestamp,
+    pub is_trading_day: bool,
+    #[serde(default)]
+    pub intervals: Vec<ScheduleInterval>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ScheduleInterval {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub interval: ScheduleTimes,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleTimes {
+    pub start_ts: Timestamp,
+    pub end_ts: Timestamp,
+}
+
+impl TradingScheduleEvidence {
+    /// Decode the selected exchange without inventing absent interval types.
+    /// Original bytes retain legacy start/end fields even if intervals are absent.
+    pub fn days(&self) -> anyhow::Result<Vec<ScheduleDay>> {
+        segment(&self.exchange)?;
+        ensure!(self.from < self.to && !self.received_at.is_zero()
+            && self.bytes.len() <= 8 * 1024 * 1024
+            && evidence_digest(&self.bytes) == self.sha256,
+            "invalid T-Bank schedule evidence");
+        let response: ScheduleResponse = serde_json::from_slice(&self.bytes)?;
+        ensure!(response.exchanges.len() == 1, "unexpected T-Bank schedule exchange inventory");
+        let exchange = response.exchanges.into_iter().next().context("missing schedule exchange")?;
+        ensure!(exchange.exchange == self.exchange && exchange.days.len() <= 8,
+            "T-Bank schedule identity or day budget mismatch");
+        ensure!(exchange.days.windows(2).all(|pair| pair[0].date < pair[1].date),
+            "duplicate or unordered T-Bank schedule days");
+        for day in &exchange.days {
+            ensure!(day.intervals.len() <= 128, "T-Bank schedule interval budget exceeded");
+            for interval in &day.intervals {
+                ensure!(!interval.kind.is_empty() && interval.kind.len() <= 128
+                    && interval.interval.start_ts < interval.interval.end_ts,
+                    "invalid T-Bank schedule interval");
+            }
+        }
+        Ok(exchange.days)
+    }
+}
+
 impl TBankClient {
     /// Creates a direct client. Token is never part of the URL or Debug output.
     pub fn new(environment: Environment, token: SecretString, timeout_secs: u64) -> anyhow::Result<Self> {
@@ -465,6 +542,31 @@ impl TBankClient {
         ->anyhow::Result<crate::financial_stream::FinancialStream>{
         ensure!(matches!(self.environment,Environment::Sandbox),"sandbox financial stream only");
         crate::financial_stream::FinancialStream::connect(account,self.token.clone(),self.timeout_secs,positions).await
+    }
+
+    /// Fetch the official prospective trading schedule for one exchange.
+    /// No historical fallback: the provider documents a one-week forward
+    /// horizon. Retain the response for later historical calendar construction.
+    pub async fn trading_schedule(&self, exchange: &str, from: Timestamp, to: Timestamp)
+        -> anyhow::Result<TradingScheduleEvidence> {
+        segment(exchange)?;
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let now_ns = i128::from(now.as_u64());
+        let day_ns = 86_400_000_000_000_i128;
+        // Admit the current UTC day and a bounded forward horizon; the
+        // provider may enforce a narrower calendar-day boundary.
+        ensure!(from < to && from.as_nanosecond() >= now_ns.div_euclid(day_ns) * day_ns
+            && to.as_nanosecond() <= now_ns + 7 * day_ns
+            && to.as_nanosecond() - from.as_nanosecond() <= 7 * day_ns,
+            "T-Bank schedule request must be within the prospective week");
+        let bytes = self.post_bytes("InstrumentsService", "TradingSchedules",
+            json!({"exchange":exchange,"from":from.to_string(),"to":to.to_string()})).await?;
+        let evidence = TradingScheduleEvidence { environment: self.environment,
+            exchange: exchange.to_owned(), from, to,
+            received_at: get_atomic_clock_realtime().get_time_ns(),
+            sha256: evidence_digest(&bytes), bytes };
+        evidence.days()?;
+        Ok(evidence)
     }
 
     /// Lists instruments for a supported asset class as provider JSON.
@@ -734,6 +836,23 @@ mod tests {
         let late = DatedTerms { available_at: (change.as_u64() + 1).into(), ..second };
         let book = TermsBook::new(vec![first, late]).unwrap();
         assert!(dated_history_windows(mapping(), &book, from, to, 2).is_err());
+    }
+
+    #[test]
+    fn schedule_retains_explicit_interval_types_and_rejects_corruption() {
+        let (from, to, received_at) = window();
+        let bytes = br#"{"exchanges":[{"exchange":"MOEX","days":[{"date":"2025-02-03T00:00:00Z","isTradingDay":true,"intervals":[{"type":"provider-type","interval":{"startTs":"2025-02-03T07:00:00Z","endTs":"2025-02-03T07:02:00Z"}}]}]}]}"#.to_vec();
+        let mut evidence = TradingScheduleEvidence { environment: Environment::Sandbox,
+            exchange: "MOEX".into(), from, to, received_at,
+            sha256: evidence_digest(&bytes), bytes };
+        let days = evidence.days().unwrap();
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].intervals[0].kind, "provider-type");
+        evidence.exchange = "SPB".into();
+        assert!(evidence.days().is_err());
+        evidence.exchange = "MOEX".into();
+        evidence.bytes.push(b' ');
+        assert!(evidence.days().is_err());
     }
 
     #[test]
