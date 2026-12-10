@@ -1267,6 +1267,10 @@ impl FinancialProjection {
             FinancialAction::Clearing { .. } | FinancialAction::PayPremium { .. }
             | FinancialAction::StockSplit { .. } | FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. } => true,
             FinancialAction::Principal { paid, .. } => paid.amount_nanos >= 0,
+            FinancialAction::DetachRight(_) | FinancialAction::PayRight(_) =>
+                claim.as_ref().is_some_and(|(_, right)| right.quantity() >= Decimal::ZERO
+                    && right.funding().iter().all(|money| money.amount_nanos == 0))
+                    && changes.iter().all(|money| money.amount_nanos >= 0),
             FinancialAction::SettleDerivative(instruction) => instruction.delivery.is_none(),
             FinancialAction::FxConversion { foreign, .. } => foreign.amount_nanos < 0,
             FinancialAction::ExternalCash { money, .. } => money.amount_nanos > 0,
