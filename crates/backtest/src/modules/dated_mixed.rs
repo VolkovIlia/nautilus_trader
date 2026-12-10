@@ -255,7 +255,7 @@ pub enum MixedReplayAction {
     FxConversion(MixedFxConversion),
     FxMarginMark(FxMarginMark),
     FxLiquidationBid(MixedFxLiquidationBid),
-    /// Gross RUB equity dividend with explicit settled-title calendar.
+    /// Gross equity dividend in its settlement currency with an explicit title calendar.
     Dividend(DatedDividend),
     /// Internal payment boundary, derived from Dividend at configuration time.
     DividendPayment(DatedDividend),
@@ -794,7 +794,7 @@ impl DatedMixedModule {
         let book = TermsBook::new(config.terms)?;
         for action in &config.actions {
             if let MixedReplayAction::Dividend(dividend) = action {
-                dividend.validate(config.venue, &book)?;
+                dividend.validate_mixed(config.venue, &book)?;
             }
             if let MixedReplayAction::CashExpiry(expiry) = action {
                 let terms = book.resolve(expiry.instrument, expiry.at, expiry.available_at)?;
@@ -1595,10 +1595,12 @@ impl DatedMixedModule {
     fn apply_dividend(&self, ledger: &mut Ledger, dividend: &DatedDividend,
         at: UnixNanos, payment: bool) -> anyhow::Result<()> {
         use nautilus_model::financial::{ClaimPayment, Entitlement, RightKind, TitleMovement, DeliveryTarget};
+        let currency = self.book.resolve(dividend.instrument, dividend.detach_at(), dividend.detach_at())?.money.currency;
+        ensure!(ledger.projection.balance(currency).is_some(), "missing dividend settlement wallet");
         let action = if payment {
             let claim = ledger.projection.claim(&dividend.claim_id).context("missing mixed dividend claim")?;
             ensure!(!claim.settled() && claim.quantity() >= Decimal::ZERO
-                && claim.currency() == self.opening.currency, "invalid mixed dividend claim");
+                && claim.currency() == currency, "invalid mixed dividend claim");
             let total = claim.outstanding().context("missing mixed dividend amount")?;
             FinancialAction::PayRight(ClaimPayment {
                 claim_id: dividend.claim_id.clone(), instrument: dividend.instrument, kind: RightKind::Dividend,
@@ -1629,7 +1631,7 @@ impl DatedMixedModule {
             }
             for (id, position) in ledger.projection.positions().filter(|(_, position)| position.instrument() == dividend.instrument) {
                 ensure!(position.treatment() == PositionTreatment::Spot
-                    && position.currency() == self.opening.currency
+                    && position.currency() == currency
                     && totals.remove(id).unwrap_or_default() == position.quantity(),
                     "mixed dividend journal and retained title disagree");
             }
