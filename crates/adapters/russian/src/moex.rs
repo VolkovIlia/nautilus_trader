@@ -259,6 +259,37 @@ impl MoexIssClient {
         Ok(result)
     }
 
+    /// Read an immutable historical observation or populate the cache once.
+    /// In offline mode a missing observation fails without network access.
+    /// Only entirely elapsed ranges are eligible for cache population.
+    #[cfg(unix)]
+    pub async fn cached_history(&self, cache: &crate::history_cache::HistoryCache,
+        security: &Security, mapping: BarMapping, from: Timestamp, to: Timestamp,
+        max_pages: usize, offline: bool) -> anyhow::Result<IssHistory> {
+        security.validate()?;
+        ensure!(from < to && matches!(mapping.minutes()?, 1 | 10 | 60)
+            && (1..=1000).contains(&max_pages), "invalid cached ISS request");
+        let key = crate::history_cache::HistoryCache::key("moex", &(
+            &security.engine, &security.market, &security.board, &security.secid,
+            mapping.bar_type.to_string(), mapping.price_precision, mapping.size_precision,
+            mapping.volume_multiplier.to_string(), from.to_string(), to.to_string()))?;
+        if let Some(hash) = cache.lookup(&key)? {
+            let history = IssHistory::load(cache.directory(), &hash, security, mapping, from, to)?;
+            ensure!(history.pages.len() <= max_pages, "cached ISS page budget exceeded");
+            return Ok(history);
+        }
+        ensure!(!offline, "offline ISS historical cache miss");
+        ensure!(to.as_nanosecond() <= i128::from(get_atomic_clock_realtime().get_time_ns().as_u64()),
+            "cannot cache an unfinished ISS history range");
+        let history = self.history(security, mapping, from, to, max_pages).await?;
+        let hash = history.persist(cache.directory(), security, mapping, from, to)?;
+        let winner = cache.publish(&key, &hash)?;
+        if winner == hash { return Ok(history); }
+        let history = IssHistory::load(cache.directory(), &winner, security, mapping, from, to)?;
+        ensure!(history.pages.len() <= max_pages, "cached ISS page budget exceeded");
+        Ok(history)
+    }
+
     /// Retrieve original pages and normalized history together, all or error.
     /// Byte and page budgets are explicit upper bounds for retained evidence.
     pub async fn history(&self,security:&Security,mapping:BarMapping,from:Timestamp,to:Timestamp,
