@@ -58,6 +58,26 @@ impl SandboxOrderClient {
         crate::financial_bridge::replay_spot_order(projection,book,order,costs,context)
     }
 
+    /// Replay a complete retained execution prefix into a research projection.
+    /// For active orders or terminal orders without matched costs, commissions
+    /// remain provisional. Once terminal costs are durably retained, the same
+    /// method applies only missing fills and final fee adjustments.
+    ///
+    /// This is not a live execution-engine acknowledgement or authorization.
+    /// No broker requests are made by this method.
+    pub fn replay_retained_spot_prefix(&self, request_id: UUID4,
+        projection: &mut nautilus_model::financial::FinancialProjection,
+        book: &nautilus_model::financial::TermsBook,
+        context: &crate::financial_bridge::SpotReplayContext)
+        -> anyhow::Result<Vec<nautilus_model::financial::FinancialReceipt>> {
+        let order = self.journal.order(request_id).context("unknown retained order")?;
+        let observation = self.journal.latest(request_id).context("missing retained observation")?;
+        let stages = self.journal.complete_execution_prefix(request_id)?;
+        let costs = self.journal.matched_costs(request_id);
+        crate::financial_bridge::replay_spot_prefix(
+            projection, book, order, observation, &stages, costs, context)
+    }
+
     /// Open one private trades session bound to this journal's account.
     pub async fn private_stream(&self)->anyhow::Result<crate::private_stream::PrivateTradeStream>{
         self.client.sandbox_private_trades(self.journal.account().to_owned()).await
