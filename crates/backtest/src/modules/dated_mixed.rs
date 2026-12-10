@@ -3541,10 +3541,18 @@ mod tests {
         assert_eq!(value.spot_value_nanos, money(rub, 1000).amount_nanos);
         assert_eq!(value.foreign_cash_value_nanos, money(rub, 100).amount_nanos);
         assert_eq!(value.equity_nanos, money(rub, 1200).amount_nanos);
+        assert_eq!(value.fx_cash_pnl_nanos, money(rub, 100).amount_nanos);
+        assert_eq!(value.realized_nanos + value.unrealized_nanos + value.fx_cash_pnl_nanos,
+            value.equity_nanos - money(rub, 1000).amount_nanos);
         assert_eq!(value.collateral.available().unwrap(), money(rub, 100));
         let sold = module.stage(&bought, 4_u64.into()).unwrap();
         assert_eq!(sold.projection.balance(usd), Some(money(usd, 10).amount_nanos));
         assert_eq!(sold.projection.position("stock").unwrap().quantity(), Decimal::ZERO);
+        let closed = value_account(&sold.projection, &sold.orders, &module.book,
+            module.account, rub, &[fx(4)], 4_u64.into(), 0).unwrap();
+        assert_eq!(closed.fx_cash_pnl_nanos, money(rub, 100).amount_nanos);
+        assert_eq!(closed.realized_nanos, 0);
+        assert_eq!(closed.equity_nanos, money(rub, 1100).amount_nanos);
         let invalid = DatedMixedModule::new(config(fill("overspend", 4, 3, 1, 4))).unwrap();
         let converted = invalid.stage(&invalid.initial, 2_u64.into()).unwrap();
         let bought = invalid.stage(&converted, 3_u64.into()).unwrap();
@@ -3696,6 +3704,9 @@ mod tests {
                 source_sha256: "b".repeat(64), observed_at: 3_u64.into(), available_at: 3_u64.into(),
                 rub_per_unit: Decimal::from(100) })], 3_u64.into(), 0).unwrap();
         assert_eq!(sample.equity_nanos, money(rub, 1047).amount_nanos);
+        assert_eq!(sample.fx_cash_pnl_nanos, money(rub, 47).amount_nanos);
+        assert_eq!(sample.realized_nanos + sample.unrealized_nanos + sample.fx_cash_pnl_nanos,
+            sample.equity_nanos - money(rub, 1000).amount_nanos);
         assert_eq!(sample.collateral.available().unwrap(), money(rub, 747));
     }
 
@@ -3761,6 +3772,12 @@ mod tests {
         assert_eq!(first.foreign_cash_value_nanos, money(180).amount_nanos);
         assert_eq!(first.equity_nanos, money(1199).amount_nanos);
         assert_eq!(second.equity_nanos, money(1219).amount_nanos);
+        assert_eq!(first.fx_cash_pnl_nanos, 0);
+        assert_eq!(second.fx_cash_pnl_nanos, money(20).amount_nanos);
+        for snapshot in [&first, &second] {
+            assert_eq!(snapshot.realized_nanos + snapshot.unrealized_nanos + snapshot.fx_cash_pnl_nanos,
+                snapshot.equity_nanos - money(1000).amount_nanos);
+        }
         assert_eq!(second.collateral.available().unwrap(), money(1019));
     }
 
