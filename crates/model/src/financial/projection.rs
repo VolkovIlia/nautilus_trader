@@ -459,11 +459,14 @@ impl FinancialProjection {
                         && p.state.quantity() >= Decimal::ZERO)))
     }
 
-    /// Same-currency securities and derivatives, no short cash securities,
-    /// unbacked premiums or claim funding. Securities are not cash collateral.
+    /// Same-currency securities and derivatives, plus nonnegative foreign
+    /// cash delivered into explicitly initialized zero-opening wallets.
+    /// Neither securities nor foreign cash are RUB cash collateral.
     #[must_use]
     pub fn is_mixed_cash_book(&self, currency: Currency) -> bool {
-        self.balances.len() == 1 && self.balances.contains_key(&currency)
+        self.balances.contains_key(&currency)
+            && self.opening_cash.iter().all(|cash| cash.currency == currency || cash.amount_nanos == 0)
+            && self.balances.iter().all(|(code, amount)| *code == currency || *amount >= 0)
             && self.premiums.values().all(|p| p.amount.currency == currency
                 && p.reserved_cash.currency == currency
                 && if p.settled { p.reserved_cash.amount_nanos == 0 }

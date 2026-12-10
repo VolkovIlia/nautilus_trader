@@ -575,6 +575,7 @@ impl DatedMixedModule {
         let mut automatic = BTreeSet::new();
         let mut bond_publications = BTreeSet::new();
         let mut terminal_publications = BTreeSet::new();
+        let mut foreign_currencies = BTreeMap::new();
         let mut expiries = BTreeMap::new();
         let mut margin_policy_seen = false;
         for action in &config.actions {
@@ -613,6 +614,11 @@ impl DatedMixedModule {
                     && terminal_publications.insert((i.instrument, i.position_id.clone(), i.authorization_id.clone()))
                     && !i.position_id.is_empty() && !i.authorization_id.is_empty(),
                     "invalid or duplicate mixed terminal publication");
+                if let Some(nautilus_model::financial::DeliveryTarget::Currency { currency }) =
+                    i.delivery.as_ref().map(|delivery| &delivery.target) {
+                    ensure!(*currency != config.opening.currency, "foreign delivery cannot target RUB");
+                    foreign_currencies.insert(currency.code.as_str(), *currency);
+                }
             }
             if let MixedReplayAction::BondSettlementEvidence(evidence) = action {
                 ensure!(market_instruments.contains(&evidence.instrument)
@@ -675,8 +681,11 @@ impl DatedMixedModule {
                     "mixed bond settlement publication differs from visible terms");
             }
         }
+        ensure!(foreign_currencies.len() <= 32, "mixed foreign wallet capacity exceeded");
+        let mut opening = vec![config.opening];
+        opening.extend(foreign_currencies.into_values().map(|currency| ExactMoney { currency, amount_nanos: 0 }));
         let initial = Ledger {
-            projection: FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![config.opening])?,
+            projection: FinancialProjection::new(scope.clone(), CashAuthority::Calculated, opening)?,
             orders: FuturesOrderReservations::new_mixed_cash(scope.clone(), config.opening.currency)?,
             clearing: FuturesClearingSchedule::new(scope, config.opening.currency, config.clearing)?,
             next_action: 0, native_margin: None,
@@ -696,7 +705,18 @@ impl DatedMixedModule {
     ///
     /// # Errors
     /// Rejects amounts outside native money precision.
-    pub fn starting_balances(&self) -> anyhow::Result<Vec<Money>> { Ok(vec![native(self.opening)?]) }
+    pub fn starting_balances(&self) -> anyhow::Result<Vec<Money>> {
+        let mut balances = vec![native(self.opening)?];
+        balances.extend(self.foreign_wallets(&self.initial.projection)?);
+        Ok(balances)
+    }
+
+    fn foreign_wallets(&self, projection: &FinancialProjection) -> anyhow::Result<Vec<Money>> {
+        let mut balances: Vec<_> = projection.cash_balances()
+            .filter(|cash| cash.currency != self.opening.currency).collect();
+        balances.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
+        balances.into_iter().map(native).collect()
+    }
 
     pub(crate) const fn account_id(&self) -> AccountId { self.account }
 
@@ -939,7 +959,8 @@ impl DatedMixedModule {
         next.native_margin = (!(initial.is_zero() && maintenance.is_zero())).then_some((initial, maintenance));
         self.mirror_pending(prior, next, false)?;
         Ok(IsolatedFuturesWalletUpdate { account: self.account, before_total: native(self.cash(prior)?)?,
-            before_foreign: Vec::new(), foreign: Vec::new(), before_margin: prior.native_margin,
+            before_foreign: self.foreign_wallets(&prior.projection)?,
+            foreign: self.foreign_wallets(&next.projection)?, before_margin: prior.native_margin,
             total: native(cash)?, initial, maintenance })
     }
 
@@ -1557,7 +1578,10 @@ impl SimulationModule for DatedMixedModule {
         let balance = margin.balance(Some(currency)).context("missing native RUB balance")?;
         let expected = state.committed.native_margin;
         let lock = expected.map_or(Money::zero(currency), |(i, m)| i.max(m)).min(before);
-        ensure!(margin.id() == self.account && margin.margins.is_empty() && margin.balances().len() == 1
+        let foreign = self.foreign_wallets(&state.committed.projection)?;
+        ensure!(margin.id() == self.account && margin.margins.is_empty() && margin.balances().len() == 1 + foreign.len()
+            && foreign.iter().all(|expected| margin.balance(Some(expected.currency)).is_some_and(|actual|
+                actual.total == *expected && actual.free == *expected && actual.locked.is_zero()))
             && margin.account_margins.len() == usize::from(expected.is_some())
             && margin.account_margin(&currency).map(|m| (m.initial, m.maintenance)) == expected
             && balance.total == before && balance.locked == lock
@@ -1705,6 +1729,71 @@ mod tests {
         assert_eq!(paid.projection.balance(currency), Some(money(113).amount_nanos));
         let expired = module.stage(&paid, 9_u64.into()).unwrap();
         assert_eq!(expired.orders.collateral(&expired.projection, &module.book, 9_u64.into()).unwrap().available().unwrap(), money(113));
+    }
+
+    #[test]
+    fn mixed_currency_delivery_and_fx_valuation_do_not_create_rub_collateral() {
+        use nautilus_model::financial::{DeliveryConvention, DeliveryTarget, PhysicalDelivery,
+            SettlementMode, TerminalContract};
+        use nautilus_portfolio::futures::FuturesFxMark;
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let usd: Currency = "USD".parse().unwrap();
+        let instrument = InstrumentId::from("FXFUT.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let scope = FinancialScope { dataset: "mixed-fx-delivery".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let terms = DatedTerms { id: "future".into(), instrument, effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
+                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(120)), maintenance_sell: Some(Decimal::from(140)) } } };
+        let order = FuturesOrderIntent { id: "order".into(), position_id: "future".into(), instrument,
+            terms_id: "future".into(), source_sha256: "a".repeat(64), formula, side: Side::Buy,
+            quantity: Decimal::ONE, limit: Decimal::from(100), fee_bound: money(0),
+            at: 2_u64.into(), expires_at: 4_u64.into() };
+        let fill = FinancialEvent { scope: scope.clone(), event_id: "fill".into(),
+            source_sha256: "b".repeat(64), effective_at: 3_u64.into(), available_at: 3_u64.into(),
+            sequence: 1, expected_revision: 0, action: FinancialAction::Fill {
+                position_id: "future".into(), instrument, terms_id: "future".into(),
+                treatment: PositionTreatment::Futures(formula), trade_id: "trade".into(),
+                delta: Decimal::ONE, price: Decimal::from(100), accrued_per_bond: None, commission: money(0) } };
+        let delivery = MixedDerivativeSettlement { at: 5_u64.into(), available_at: 5_u64.into(),
+            source_sha256: "a".repeat(64), instruction: TerminalSettlement {
+                position_id: "future".into(), instrument, terms_id: "future".into(),
+                authorization_id: "currency-delivery".into(), settlement_at: 5_u64.into(),
+                mode: SettlementMode::Currency(usd), settlement_fee_per_contract: Decimal::ONE,
+                contract: TerminalContract::Future { expiry: 5_u64.into(), settlement_price: Decimal::from(120) },
+                delivery: Some(PhysicalDelivery { target: DeliveryTarget::Currency { currency: usd },
+                    convention: DeliveryConvention::StrikeBasis, units_per_contract: Decimal::from(2),
+                    basis_price: Decimal::from(90), underlying_point_value: Decimal::ONE }),
+            } };
+        let module = DatedMixedModule::new(MixedReplayConfig { venue, dataset: scope.dataset.clone(),
+            opening: money(1000), terms: vec![terms], actions: vec![
+                MixedReplayAction::Reserve(order), MixedReplayAction::Execute { order_id: "order".into(), event: fill, partial: false },
+                MixedReplayAction::SettleDerivative(delivery),
+            ], clearing: vec![], samples: vec![], max_mark_age_ns: 0 }).unwrap();
+        assert_eq!(module.starting_balances().unwrap(), vec![Money::from("1000 RUB"), Money::zero(usd)]);
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let opened = module.stage(&reserved, 3_u64.into()).unwrap();
+        let delivered = module.stage(&opened, 5_u64.into()).unwrap();
+        assert_eq!(delivered.projection.balance(currency), Some(money(1019).amount_nanos));
+        assert_eq!(delivered.projection.balance(usd), Some(2_000_000_000));
+        let fx = |at: u64, rate: i64| MixedMark::Fx(FuturesFxMark { currency: usd,
+            source_sha256: "c".repeat(64), observed_at: at.into(), available_at: at.into(),
+            rub_per_unit: Decimal::from(rate) });
+        let value = |marks: &[MixedMark], at: u64| value_account(&delivered.projection, &delivered.orders,
+            &module.book, module.account, currency, marks, at.into(), 0);
+        assert!(value(&[], 5).is_err());
+        assert!(value(&[fx(4, 90)], 5).is_err());
+        let first = value(&[fx(5, 90)], 5).unwrap();
+        let second = value(&[fx(6, 100)], 6).unwrap();
+        assert_eq!(first.foreign_cash_value_nanos, money(180).amount_nanos);
+        assert_eq!(first.equity_nanos, money(1199).amount_nanos);
+        assert_eq!(second.equity_nanos, money(1219).amount_nanos);
+        assert_eq!(second.collateral.available().unwrap(), money(1019));
     }
 
     #[test]

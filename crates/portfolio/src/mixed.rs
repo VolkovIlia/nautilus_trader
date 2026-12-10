@@ -28,7 +28,7 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-use crate::{bond::BondMark, futures::FuturesMark};
+use crate::{bond::BondMark, futures::{FuturesMark, FuturesFxMark}};
 
 /// A mark carries the actual quotation convention; bond ACI is mandatory.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -36,6 +36,7 @@ use crate::{bond::BondMark, futures::FuturesMark};
 pub enum MixedMark {
     Bond(BondMark),
     Other(FuturesMark),
+    Fx(FuturesFxMark),
 }
 
 /// Values are signed nanounits. Cash locks are not equity expenses.
@@ -46,6 +47,9 @@ pub struct MixedAccountSnapshot {
     pub revision: u64,
     pub at: UnixNanos,
     pub collateral: FuturesCollateral,
+    /// Exact foreign cash translated to reporting currency, never collateral.
+    pub foreign_cash_value_nanos: i128,
+    pub foreign_cash: Vec<ExactMoney>,
     pub spot_value_nanos: i128,
     pub settled_bond_value_nanos: i128,
     pub pending_bond_value_nanos: i128,
@@ -73,7 +77,8 @@ fn exact(money: ExactMoney, currency: Currency) -> anyhow::Result<i128> {
 
 /// Mark the entire calculated financial ledger, including pending bond trades
 /// and detached claims, at an explicit observation clock. No collateral
-/// haircuts, FX conversion, implied netting or cash changes are performed.
+/// haircuts, implicit FX conversion, implied netting or cash changes are performed.
+    /// Foreign cash is valued only by explicit independent FX marks.
 ///
 /// # Errors
 /// Rejects invalid scope, overdue scheduled settlements, missing, stale,
@@ -95,6 +100,7 @@ pub fn value_account(
     ensure!(collateral.cash.currency == currency, "mixed collateral currency mismatch");
 
     let mut index: BTreeMap<InstrumentId, (&MixedMark, bool)> = BTreeMap::new();
+    let mut fx = BTreeMap::new();
     for mark in marks {
         let id = match mark {
             MixedMark::Bond(m) => {
@@ -107,6 +113,16 @@ pub fn value_account(
                     "invalid mixed bond mark");
                 m.bond.consideration(book, q, Decimal::ONE, QuantityUnit::Native)?;
                 q.instrument
+            }
+            MixedMark::Fx(m) => {
+                ensure!(m.currency != currency && m.rub_per_unit > Decimal::ZERO
+                    && !m.observed_at.is_zero() && m.observed_at <= m.available_at
+                    && m.available_at <= at && at.as_u64() - m.observed_at.as_u64() <= max_age_ns
+                    && m.source_sha256.len() == 64 && m.source_sha256.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "invalid or stale mixed FX mark");
+                ensure!(fx.insert(m.currency.code.as_str(), m).is_none(), "duplicate mixed FX mark");
+                continue;
             }
             MixedMark::Other(m) => {
                 ensure!(!m.observed_at.is_zero() && m.observed_at <= m.available_at
@@ -124,8 +140,19 @@ pub fn value_account(
         };
         ensure!(index.insert(id, (mark, false)).is_none(), "duplicate mixed mark");
     }
+    let mut foreign_cash: Vec<_> = projection.cash_balances()
+        .filter(|cash| cash.currency != currency).collect();
+    foreign_cash.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
+    let mut foreign_cash_value_nanos = 0_i128;
+    for cash in &foreign_cash {
+        if cash.amount_nanos == 0 { continue; }
+        let mark = fx.remove(cash.currency.code.as_str()).context("missing independent mixed FX mark")?;
+        add(&mut foreign_cash_value_nanos, cash.convert_at_rate(currency, mark.rub_per_unit)?.amount_nanos)?;
+    }
+    ensure!(fx.is_empty(), "unused mixed FX mark");
     let mut out = MixedAccountSnapshot {
         account, currency, revision: projection.revision(), at, collateral,
+        foreign_cash_value_nanos, foreign_cash,
         spot_value_nanos: 0, settled_bond_value_nanos: 0, pending_bond_value_nanos: 0,
         pending_bond_cash_nanos: 0, premium_option_value_nanos: 0, premium_cash_due_nanos: 0,
         detached_rights_value_nanos: 0, unsettled_variation_nanos: 0,
@@ -201,7 +228,7 @@ pub fn value_account(
     for (_, premium) in premiums {
         add(&mut out.premium_cash_due_nanos, exact(premium.amount, currency)?)?;
     }
-    for value in [out.spot_value_nanos, out.settled_bond_value_nanos,
+    for value in [out.foreign_cash_value_nanos, out.spot_value_nanos, out.settled_bond_value_nanos,
         out.pending_bond_value_nanos, out.pending_bond_cash_nanos, out.premium_option_value_nanos,
         out.premium_cash_due_nanos, out.detached_rights_value_nanos, out.unsettled_variation_nanos] {
         add(&mut out.equity_nanos, value)?;

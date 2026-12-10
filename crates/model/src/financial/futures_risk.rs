@@ -286,7 +286,7 @@ impl FuturesOrderReservations {
     /// Settle an authenticated derivative terminal instruction on the mixed
     /// ledger. Outstanding orders cannot survive on either affected cycle.
     /// Cash-only mandatory obligations may reveal a deficit; physical delivery
-    /// must remain fully funded and cannot create short stock or foreign cash.
+    /// must remain fully funded and cannot create short stock or negative foreign cash.
     ///
     /// # Errors
     /// Rejects inconsistent scope, clocks, active reservations, delivery or collateral.
@@ -304,7 +304,11 @@ impl FuturesOrderReservations {
                 ensure!(*instrument != instruction.instrument, "self delivery unsupported");
                 Some(position_id.as_str())
             }
-            Some(super::DeliveryTarget::Currency { .. }) => anyhow::bail!("mixed terminal foreign currency delivery unsupported"),
+            Some(super::DeliveryTarget::Currency { currency }) => {
+                ensure!(*currency != self.currency && projection.balance(*currency).is_some(),
+                    "mixed currency delivery requires a declared foreign wallet");
+                None
+            }
             None => None,
         };
         let conflicts = |position: &str, instrument: InstrumentId| instrument == instruction.instrument
