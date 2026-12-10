@@ -178,6 +178,20 @@ fn family_name(family: InstrumentFamily) -> &'static str {
     }
 }
 
+// Despite the API field name blocked_lots, the Operations contract reports
+// blocked security units (not lots). Never multiply these values by lot size.
+// Exchange/depository restrictions are distinct and remain unsupported.
+fn verify_portfolio_blocked_units(
+    exchange_blocked: bool,
+    blocked_units: Option<&Quotation>,
+    expected: i64,
+) -> anyhow::Result<()> {
+    ensure!(!exchange_blocked && expected >= 0, "exchange-blocked or invalid portfolio holding");
+    let observed = blocked_units.map(Quotation::decimal).transpose()?.unwrap_or(Decimal::ZERO);
+    ensure!(observed == Decimal::from(expected), "portfolio and Positions blocked units disagree");
+    Ok(())
+}
+
 fn decode(account: &str, positions: Value, portfolio: Value, verified: &[VerifiedInstrument],
     windows: (ObservationWindow, ObservationWindow)) -> anyhow::Result<AccountObservation> {
     let p: Positions = serde_json::from_value(positions)?;
@@ -224,16 +238,18 @@ fn decode(account: &str, positions: Value, portfolio: Value, verified: &[Verifie
         ensure!(!row.instrument_uid.is_empty() && !row.position_uid.is_empty() &&
             portfolio_uids.insert(row.instrument_uid.clone()) &&
             portfolio_positions.insert(row.position_uid.clone()), "duplicate or missing portfolio identity");
-        ensure!(!row.blocked && row.blocked_lots.as_ref().map(Quotation::decimal).transpose()?.is_none_or(|q|q.is_zero()),
-            "blocked portfolio row unsupported");
         let quantity = row.quantity.decimal()?;
         if row.instrument_type == "currency" {
+            verify_portfolio_blocked_units(row.blocked, row.blocked_lots.as_ref(), 0)?;
             ensure!(!seen_uid.contains(&row.instrument_uid) && !seen_position.contains(&row.position_uid),
                 "portfolio currency conflicts with security inventory");
             currency_rows.push(ReportedCurrency { uid: row.instrument_uid, position_uid: row.position_uid, quantity });
         } else {
             let h = holdings_by_uid.get(row.instrument_uid.as_str()).context("portfolio holding lacks Positions authority")?;
             let item = by_uid.get(row.instrument_uid.as_str()).context("unmapped portfolio row")?;
+            ensure!(h.blocked == 0 || matches!(item.manifest.family, InstrumentFamily::Share | InstrumentFamily::Fund),
+                "encumbered non-spot holdings unsupported");
+            verify_portfolio_blocked_units(row.blocked, row.blocked_lots.as_ref(), h.blocked)?;
             ensure!(row.position_uid == h.position_uid && quantity == Decimal::from(h.quantity) &&
                 row.instrument_type == family_name(item.manifest.family), "portfolio inventory disagrees with Positions");
         }
@@ -424,6 +440,16 @@ mod tests {
         changed["money"][0]["units"]=json!("90");
         let changed=decode("a",changed,f,&[],(window(4,5),window(5,6))).unwrap();
         assert!(before.verify_convergence(&changed,6_u64.into(),10,2).is_err());
+    }
+    #[test]
+    fn portfolio_blocked_units_are_not_multiplied_by_lot_size() {
+        let ten: Quotation = serde_json::from_value(json!({"units":"10"})).unwrap();
+        let one: Quotation = serde_json::from_value(json!({"units":"1"})).unwrap();
+        assert!(verify_portfolio_blocked_units(false, Some(&ten), 10).is_ok());
+        assert!(verify_portfolio_blocked_units(false, Some(&one), 10).is_err());
+        assert!(verify_portfolio_blocked_units(false, None, 10).is_err());
+        assert!(verify_portfolio_blocked_units(true, Some(&ten), 10).is_err());
+        assert!(verify_portfolio_blocked_units(false, None, 0).is_ok());
     }
     #[test]
     fn missing_scope_and_loading_never_admit_empty_inventory() {
