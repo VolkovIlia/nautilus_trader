@@ -1126,33 +1126,56 @@ impl ExecutionEngine {
         // Retry authoritative observations even if the observation index has
         // seen them: the order or instrument might not have been ready earlier.
         // Native order trade IDs, not the observation index, guard application.
-        for fact in &batch.facts {
-            let Ok(report) = fact.clone().into_final_report() else {
-                self.apply_observed_quantity_without_fee(batch.client_id, fact);
-                continue;
-            };
-            let ready = {
-                let cache = self.cache.borrow();
-                let order = report.client_order_id
-                    .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
-                    .and_then(|id| cache.order(&id));
-                order.is_some_and(|order| {
-                    matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled)
-                        && order.account_id() == Some(report.account_id)
-                        && order.instrument_id() == report.instrument_id
-                        && order.venue_order_id() == Some(report.venue_order_id)
-                        && order.order_side() == report.order_side
-                        && cache.client_id(&order.client_order_id()) == Some(&batch.client_id)
-                        && !order.trade_ids().iter().any(|id| **id == report.trade_id)
-                })
-            };
-            if ready {
-                self.reconcile_fill_report(&report);
-            } else if let Err(error) = self.finalize_observed_position_fee(batch.client_id, &report) {
-                log::warn!("Deferred execution fee reconciliation: {error:#}");
-            }
+        for observed in &batch.facts {
+            let Some(fact) = self.execution_facts.authoritative(batch.client_id, observed).cloned()
+            else { continue; };
+            self.apply_retained_execution_fact(batch.client_id, &fact);
         }
         Ok(())
+    }
+
+    /// Retry recovered observations after clients, instruments and orders are
+    /// available. Does not republish historical observation events.
+    pub fn retry_recovered_execution_facts(&mut self) {
+        for (client_id, fact) in self.execution_facts.recovery_rows() {
+            if self.clients.get(&client_id).is_some_and(|client| {
+                client.account_id == fact.account_id
+                    && client.handles_order_venue(fact.instrument_id.venue)
+            }) {
+                self.apply_retained_execution_fact(client_id, &fact);
+            }
+        }
+    }
+
+    fn apply_retained_execution_fact(
+        &mut self,
+        client_id: ClientId,
+        fact: &nautilus_model::reports::ExecutionFillFact,
+    ) {
+        let Ok(report) = fact.clone().into_final_report() else {
+            self.apply_observed_quantity_without_fee(client_id, fact);
+            return;
+        };
+        let ready = {
+            let cache = self.cache.borrow();
+            let order = report.client_order_id
+                .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
+                .and_then(|id| cache.order(&id));
+            order.is_some_and(|order| {
+                matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+                    && order.account_id() == Some(report.account_id)
+                    && order.instrument_id() == report.instrument_id
+                    && order.venue_order_id() == Some(report.venue_order_id)
+                    && order.order_side() == report.order_side
+                    && cache.client_id(&order.client_order_id()) == Some(&client_id)
+                    && !order.trade_ids().iter().any(|id| **id == report.trade_id)
+            })
+        };
+        if ready {
+            self.reconcile_fill_report(&report);
+        } else if let Err(error) = self.finalize_observed_position_fee(client_id, &report) {
+            log::warn!("Deferred execution fee reconciliation: {error:#}");
+        }
     }
 
     // Admit equity fills, including retained NETTING reversals and first
