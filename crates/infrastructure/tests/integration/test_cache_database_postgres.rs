@@ -4093,18 +4093,45 @@ mod serial_tests {
         ).await.unwrap_err();
         assert!(format!("{error:#}").contains("no final commission"), "{error:#}");
 
+        let storage_key = format!("cache-database:trader:{}:{trader}:general:{logical_key}", trader.as_str().len());
+        let unknown = fact.clone();
         fact.commission = nautilus_model::reports::FillCommission::Final(fee);
-        database.add(logical_key.clone(), Bytes::from(serde_json::to_vec(&(ClientId::from("FOREIGN-CLIENT"), &fact)).unwrap())).unwrap();
-        database.load_full_recovery().await.unwrap();
-        let error = DatabaseQueries::commit_position_fee_settlement(
-            &database.pool, &trader,
-            after.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
-            before.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+        fact.ts_init = UnixNanos::from(4);
+        let error = DatabaseQueries::add(
+            &database.pool, storage_key.clone(),
+            serde_json::to_vec(&(ClientId::from("FOREIGN-CLIENT"), &fact)).unwrap(),
         ).await.unwrap_err();
-        assert!(format!("{error:#}").contains("conflicting client ownership"), "{error:#}");
+        assert!(format!("{error:#}").contains("identity or source changed"), "{error:#}");
+
+        let mut stale_upgrade = fact.clone();
+        stale_upgrade.ts_init = source.ts_event;
+        let error = DatabaseQueries::add(
+            &database.pool, storage_key.clone(), serde_json::to_vec(&(client, &stale_upgrade)).unwrap(),
+        ).await.unwrap_err();
+        assert!(format!("{error:#}").contains("stale execution commission transition"), "{error:#}");
 
         database.add(logical_key, Bytes::from(serde_json::to_vec(&(client, &fact)).unwrap())).unwrap();
         database.load_full_recovery().await.unwrap();
+        let final_bytes = serde_json::to_vec(&(client, &fact)).unwrap();
+
+        // Ordinary cache writes cannot remove or downgrade the final fact.
+        DatabaseQueries::add(&database.pool, storage_key.clone(),
+            serde_json::to_vec(&(client, &unknown)).unwrap()).await.unwrap();
+        DatabaseQueries::add(&database.pool, storage_key.clone(), final_bytes.clone()).await.unwrap();
+        let mut changed_fee = fact.clone();
+        changed_fee.commission = nautilus_model::reports::FillCommission::Final(Money::from("6 USD"));
+        let error = DatabaseQueries::add(&database.pool, storage_key.clone(),
+            serde_json::to_vec(&(client, &changed_fee)).unwrap()).await.unwrap_err();
+        assert!(format!("{error:#}").contains("final execution commission changed"), "{error:#}");
+        let mut changed_identity = fact.clone();
+        changed_identity.last_px = Price::from("0.70000");
+        let error = DatabaseQueries::add(&database.pool, storage_key.clone(),
+            serde_json::to_vec(&(client, &changed_identity)).unwrap()).await.unwrap_err();
+        assert!(format!("{error:#}").contains("identity or source changed"), "{error:#}");
+        assert!(DatabaseQueries::delete(&database.pool, &storage_key).await.is_err());
+        let durable: Vec<u8> = sqlx::query_scalar("SELECT value FROM general WHERE id = $1")
+            .bind(&storage_key).fetch_one(&database.pool).await.unwrap();
+        assert_eq!(durable, final_bytes);
 
         // A correct total with swapped allocations is not a valid broker fee.
         let mut swapped_reported = before.clone();

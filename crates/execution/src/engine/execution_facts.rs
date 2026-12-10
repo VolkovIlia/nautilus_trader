@@ -17,27 +17,11 @@ pub(super) struct ExecutionFactIndex {
 }
 
 fn same_execution(a: &ExecutionFillFact, b: &ExecutionFillFact) -> bool {
-    a.account_id == b.account_id && a.instrument_id == b.instrument_id
-        && a.venue_order_id == b.venue_order_id && a.trade_id == b.trade_id
-        && a.order_side == b.order_side && a.last_qty == b.last_qty
-        && a.last_px == b.last_px && a.liquidity_side == b.liquidity_side
-        && a.client_order_id == b.client_order_id && a.venue_position_id == b.venue_position_id
-        && a.ts_event == b.ts_event
+    a.same_execution(b)
 }
 
 fn advances(old: FillCommission, new: FillCommission) -> anyhow::Result<bool> {
-    use FillCommission::{Unknown, Provisional, Final};
-    if old == new { return Ok(false); }
-    match (old, new) {
-        (Unknown, Provisional(_) | Final(_)) => Ok(true),
-        (Provisional(a), Provisional(b) | Final(b)) => {
-            ensure!(a.currency == b.currency, "execution commission currency changed");
-            Ok(true)
-        }
-        (Provisional(_) | Final(_), Unknown) | (Final(_), Provisional(_)) => Ok(false),
-        (Final(_), Final(_)) => anyhow::bail!("final execution commission changed; explicit correction required"),
-        (Unknown, Unknown) => Ok(false),
-    }
+    old.advances_to(new)
 }
 
 impl ExecutionFactIndex {

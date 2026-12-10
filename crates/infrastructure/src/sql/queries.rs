@@ -175,7 +175,65 @@ impl DatabaseQueries {
     ///
     /// Returns an error if the INSERT or UPDATE operation fails.
     pub async fn add(pool: &PgPool, key: String, value: Vec<u8>) -> anyhow::Result<()> {
+        if let Some(logical_key) = scoped_general_key(&key)
+            && logical_key.starts_with("execution.fact_index.v2:")
+        {
+            return Self::advance_execution_fact(pool, &key, logical_key, &value).await;
+        }
+        anyhow::ensure!(!key.starts_with("execution.fact_index.v2:"),
+            "execution facts require trader-scoped storage");
         Self::upsert_general(pool, &key, &value).await
+    }
+
+    // Serialize first admission and all upgrades at the row itself. Generic
+    // last-write-wins storage is not valid for authoritative execution facts.
+    async fn advance_execution_fact(
+        pool: &PgPool,
+        key: &str,
+        logical_key: &str,
+        value: &[u8],
+    ) -> anyhow::Result<()> {
+        let (client, fact): (ClientId, ExecutionFillFact) = serde_json::from_slice(value)?;
+        fact.validate()?;
+        anyhow::ensure!(execution_fact_storage_key_for(fact.account_id, fact.instrument_id, fact.trade_id)
+            == logical_key, "execution fact storage identity mismatch");
+
+        let mut transaction = pool.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO general (id, value) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&mut *transaction)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            let previous: Vec<u8> = sqlx::query_scalar(
+                "SELECT value FROM general WHERE id = $1 FOR UPDATE",
+            )
+            .bind(key)
+            .fetch_one(&mut *transaction)
+            .await?;
+            let (prior_client, prior): (ClientId, ExecutionFillFact) = serde_json::from_slice(&previous)?;
+            prior.validate()?;
+            anyhow::ensure!(execution_fact_storage_key_for(prior.account_id, prior.instrument_id, prior.trade_id)
+                == logical_key && prior_client == client && prior.same_execution(&fact),
+                "retained execution identity or source changed");
+
+            let advances = prior.commission.advances_to(fact.commission)?;
+            anyhow::ensure!(!advances || fact.ts_init >= prior.ts_init,
+                "stale execution commission transition");
+            if advances {
+                sqlx::query("UPDATE general SET value = $2 WHERE id = $1")
+                    .bind(key)
+                    .bind(value)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+            // Exact replays, stale duplicate observations, and weaker fee
+            // authority leave the original stored bytes and clock unchanged.
+        }
+        transaction.commit().await?;
+        Ok(())
     }
 
     async fn upsert_general<'e>(
@@ -201,6 +259,9 @@ impl DatabaseQueries {
     ///
     /// Returns an error if the database operation fails.
     pub async fn delete(pool: &PgPool, key: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!key.starts_with("execution.fact_index.v2:")
+            && !scoped_general_key(key).is_some_and(|logical| logical.starts_with("execution.fact_index.v2:")),
+            "retained execution facts cannot be deleted individually");
         Self::delete_general(pool, key).await
     }
 
@@ -3678,7 +3739,6 @@ pub(super) fn trader_general_key_prefix(trader_id: TraderId) -> String {
     format!("{}{GENERAL_KEY_PREFIX}", trader_key_prefix(trader_id))
 }
 
-#[cfg(feature = "defi")]
 fn scoped_general_key(key: &str) -> Option<&str> {
     let (trader_len, suffix) = key
         .strip_prefix(CACHE_DATABASE_KEY_PREFIX)?

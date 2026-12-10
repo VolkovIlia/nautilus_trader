@@ -140,6 +140,30 @@ pub enum FillCommission {
     Final(Money),
 }
 
+impl FillCommission {
+    /// Whether a new observation advances retained commission authority.
+    /// Older or weaker authority is ignored, never used to downgrade a fee.
+    ///
+    /// # Errors
+    /// Rejects currency changes and conflicting final commissions.
+    pub fn advances_to(self, new: Self) -> anyhow::Result<bool> {
+        use Self::{Final, Provisional, Unknown};
+        if self == new {
+            return Ok(false);
+        }
+        match (self, new) {
+            (Unknown, Provisional(_) | Final(_)) => Ok(true),
+            (Provisional(a), Provisional(b) | Final(b)) => {
+                anyhow::ensure!(a.currency == b.currency, "execution commission currency changed");
+                Ok(true)
+            }
+            (Provisional(_) | Final(_), Unknown) | (Final(_), Provisional(_)) => Ok(false),
+            (Final(_), Final(_)) => anyhow::bail!("final execution commission changed; explicit correction required"),
+            (Unknown, Unknown) => Ok(false),
+        }
+    }
+}
+
 /// Confirmed execution with independently stated commission authority.
 /// Kept separate from legacy FillReport to prevent consumers accidentally
 /// treating a provisional commission as a final accounting entry.
@@ -161,6 +185,19 @@ pub struct ExecutionFillFact {
 }
 
 impl ExecutionFillFact {
+    /// Compare the immutable execution identity, excluding observation time
+    /// and commission authority.
+    #[must_use]
+    pub fn same_execution(&self, other: &Self) -> bool {
+        self.account_id == other.account_id && self.instrument_id == other.instrument_id
+            && self.venue_order_id == other.venue_order_id && self.trade_id == other.trade_id
+            && self.order_side == other.order_side && self.last_qty == other.last_qty
+            && self.last_px == other.last_px && self.liquidity_side == other.liquidity_side
+            && self.client_order_id == other.client_order_id
+            && self.venue_position_id == other.venue_position_id
+            && self.ts_event == other.ts_event
+    }
+
     /// Validate execution facts without requiring financial finality.
     ///
     /// # Errors
