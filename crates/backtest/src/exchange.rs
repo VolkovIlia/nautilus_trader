@@ -973,7 +973,28 @@ impl SimulatedExchange {
             && update.maintenance.currency == currency && !update.total.is_negative()
             && !update.initial.is_negative() && !update.maintenance.is_negative(),
             "invalid isolated futures wallet values");
-        let verify = |total: Money, foreign: &[Money], expected: Option<(Money, Money)>| -> anyhow::Result<()> {
+        let foreign_balances = |foreign: &[Money], locks: &[Money]| -> anyhow::Result<Vec<AccountBalance>> {
+            let mut seen = std::collections::HashSet::new();
+            for lock in locks {
+                anyhow::ensure!(lock.currency != currency && !lock.is_negative()
+                    && seen.insert(lock.currency) && foreign.iter().any(|total| total.currency == lock.currency),
+                    "invalid foreign wallet lock inventory");
+            }
+            seen.clear();
+            foreign.iter().map(|total| {
+                anyhow::ensure!(total.currency != currency && !total.is_negative()
+                    && seen.insert(total.currency), "invalid foreign wallet inventory");
+                let locked = locks.iter().find(|lock| lock.currency == total.currency)
+                    .copied().unwrap_or_else(|| Money::zero(total.currency));
+                anyhow::ensure!(locked <= *total, "foreign wallet lock exceeds cash");
+                let free = total.checked_sub(locked)
+                    .ok_or_else(|| anyhow::anyhow!("foreign free balance overflow"))?;
+                Ok(AccountBalance::new_checked(*total, locked, free)?)
+            }).collect()
+        };
+        let before_foreign = foreign_balances(&update.before_foreign, &update.before_foreign_locked)?;
+        let after_foreign = foreign_balances(&update.foreign, &update.foreign_locked)?;
+        let verify = |total: Money, foreign: &[AccountBalance], expected: Option<(Money, Money)>| -> anyhow::Result<()> {
             let cache = self.cache.borrow();
             let isolated = if let Some((instrument, _)) = &self.futures_replay {
                 cache.is_isolated_futures_account(&update.account, *instrument)
@@ -997,14 +1018,11 @@ impl SimulatedExchange {
             anyhow::ensure!(balance.total == total && balance.locked == required.min(total)
                 && balance.free.checked_add(balance.locked) == Some(total),
                 "isolated futures wallet balance mismatch");
-            let mut seen = std::collections::HashSet::new();
             for expected in foreign {
-                anyhow::ensure!(expected.currency != currency && !expected.is_negative()
-                    && seen.insert(expected.currency), "invalid foreign wallet inventory");
-                let actual = margin.balance(Some(expected.currency))
+                let actual = margin.balance(Some(expected.total.currency))
                     .ok_or_else(|| anyhow::anyhow!("missing foreign futures wallet"))?;
-                anyhow::ensure!(actual.total == *expected && actual.free == *expected
-                    && actual.locked.is_zero(), "foreign futures wallet drift");
+                anyhow::ensure!(actual.total == expected.total && actual.free == expected.free
+                    && actual.locked == expected.locked, "foreign futures wallet drift");
             }
             Ok(())
         };
@@ -1012,7 +1030,7 @@ impl SimulatedExchange {
             && update.before_foreign.iter().zip(&update.foreign)
                 .all(|(before, after)| before.currency == after.currency && !after.is_negative()),
             "foreign futures wallet currency inventory changed");
-        verify(update.before_total, &update.before_foreign, update.before_margin)?;
+        verify(update.before_total, &before_foreign, update.before_margin)?;
         let locked = update.initial.max(update.maintenance).min(update.total);
         let free = update.total.checked_sub(locked).ok_or_else(|| anyhow::anyhow!("futures free balance overflow"))?;
         let balance = AccountBalance::new_checked(update.total, locked, free)?;
@@ -1022,14 +1040,12 @@ impl SimulatedExchange {
         let margins = next_margin.map(|(initial, maintenance)| MarginBalance::new(initial, maintenance, None))
             .into_iter().collect();
         let mut balances = vec![balance];
-        for foreign in &update.foreign {
-            balances.push(AccountBalance::new_checked(*foreign, Money::zero(foreign.currency), *foreign)?);
-        }
+        balances.extend(after_foreign.iter().cloned());
         exec_client.generate_account_state(balances, margins, true,
             self.clock.borrow().timestamp_ns(), None)?;
         // generate_account_state dispatches through Portfolio; verify that the
         // cache actually accepted it before acknowledging the financial journal.
-        verify(update.total, &update.foreign, next_margin)
+        verify(update.total, &after_foreign, next_margin)
     }
 
     /// Returns whether there are pending commands at or before `ts_now`.
