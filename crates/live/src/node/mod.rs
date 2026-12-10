@@ -1014,6 +1014,13 @@ impl LiveNode {
                         .with_context(|| format!("Failed to recover retained executions from {client_id}"))?;
                     while drain_callback_batch()? {}
                     Self::check_startup_callbacks()?;
+                    if let Some(orders) = &recovery.orders {
+                        self.kernel.exec_engine.borrow_mut()
+                            .recover_retained_order_terminal(client_id, orders)
+                            .with_context(|| format!("Failed to finalize retained order lifecycle from {client_id}"))?;
+                        while drain_callback_batch()? {}
+                        Self::check_startup_callbacks()?;
+                    }
                     log::info!("Recovered {count} retained journal executions for {client_id}");
 
                     let remaining = timeout.checked_sub(start.elapsed())
