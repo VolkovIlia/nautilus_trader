@@ -1074,6 +1074,26 @@ impl ExecutionEngine {
         }
     }
 
+    /// Validate and publish confirmed execution observations without mutating
+    /// legacy orders or positions before commission-aware accounting is installed.
+    ///
+    /// # Errors
+    /// Rejects an unregistered source, foreign account, or invalid batch.
+    pub fn observe_execution_facts(&self,
+        batch: &nautilus_common::messages::execution::ExecutionFactBatch) -> anyhow::Result<()> {
+        batch.validate()?;
+        let client = self.clients.get(&batch.client_id)
+            .ok_or_else(|| anyhow::anyhow!("execution fact source is not registered"))?;
+        for fact in &batch.facts {
+            anyhow::ensure!(client.account_id == fact.account_id
+                && client.handles_order_venue(fact.instrument_id.venue),
+                "execution fact outside registered client scope");
+        }
+        msgbus::publish_any(
+            nautilus_common::messages::execution::EXECUTION_FACT_TOPIC.into(), batch);
+        Ok(())
+    }
+
     /// Reconciles an order status report received at runtime.
     ///
     /// Handles order status transitions by generating appropriate events when the venue
