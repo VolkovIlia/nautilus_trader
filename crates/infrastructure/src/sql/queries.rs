@@ -3014,12 +3014,12 @@ impl DatabaseQueries {
         let mut map: AHashMap<ClientOrderId, ClientId> = AHashMap::new();
         let result = sqlx::query_as::<_, OrderEventOrderClientIdCombination>(
             r#"
-            SELECT DISTINCT ON (client_order_id)
+            SELECT DISTINCT
                 client_order_id AS "client_order_id",
                 client_id AS "client_id"
             FROM "order_event"
             WHERE client_id IS NOT NULL AND trader_id = $1
-            ORDER BY client_order_id, created_at DESC
+            ORDER BY client_order_id, client_id
         "#,
         )
         .bind(trader_id.to_string())
@@ -3028,7 +3028,15 @@ impl DatabaseQueries {
         .context("failed to load order client index")?;
 
         for id in result {
-            map.insert(id.client_order_id, id.client_id);
+            if let Some(previous) = map.insert(id.client_order_id, id.client_id) {
+                anyhow::ensure!(
+                    previous == id.client_id,
+                    "conflicting persisted execution clients for order {}: {} and {}",
+                    id.client_order_id,
+                    previous,
+                    id.client_id,
+                );
+            }
         }
         Ok(map)
     }
@@ -3201,7 +3209,15 @@ impl DatabaseQueries {
         .map_err(|e| anyhow::anyhow!("Failed to load order position index: {e}"))?;
 
         for row in result {
-            map.insert(row.client_order_id, row.position_id);
+            if let Some(previous) = map.insert(row.client_order_id, row.position_id) {
+                anyhow::ensure!(
+                    previous == row.position_id,
+                    "conflicting persisted positions for order {}: {} and {}",
+                    row.client_order_id,
+                    previous,
+                    row.position_id,
+                );
+            }
         }
         Ok(map)
     }
