@@ -1685,9 +1685,7 @@ impl DatedMixedModule {
                 total, paid: total, tax, final_payment: true, supersedes: None, funding: vec![],
             })
         } else {
-            ensure!(!ledger.split_clocks.contains_key(&dividend.instrument),
-                "dividend after split requires a normalized settled-title calendar");
-            let mut titles = Vec::new();
+            let mut titles: Vec<TitleMovement> = Vec::new();
             let mut totals = BTreeMap::<String, Decimal>::new();
             for (event, _) in ledger.projection.committed_events() {
                 match &event.action {
@@ -1702,6 +1700,38 @@ impl DatedMixedModule {
                             acquired_basis_nanos: 0, trade_at: event.effective_at,
                             settled_at: dividend.settled_at(event.effective_at)?,
                         });
+                    }
+                    FinancialAction::StockSplit { instrument, terms_id, numerator, denominator, cash_in_lieu, .. }
+                        if *instrument == dividend.instrument => {
+                        // Only an unambiguous successor-basis cutoff is admitted.
+                        // A split cannot retroactively re-denominate a detached right,
+                        // or silently transform an unsettled pre-split trade.
+                        ensure!(event.effective_at < dividend.record_at.min(dividend.ex_at)
+                            && titles.iter().all(|title| title.settled_at <= event.effective_at),
+                            "dividend cutoff overlaps split or unsettled pre-split title");
+                        let terms = self.book.get(terms_id).context("missing split title terms")?;
+                        ensure!(terms.instrument == *instrument && terms.money.currency == currency,
+                            "split title terms mismatch");
+                        let mut normalized = Vec::new();
+                        for (id, total) in &mut totals {
+                            if total.is_zero() {
+                                ensure!(!cash_in_lieu.contains_key(id), "compensation for flat dividend title");
+                                continue;
+                            }
+                            let (quantity, residual) = nautilus_model::financial::FinancialPosition::stock_split_title(
+                                *total, *numerator, *denominator, terms.money.quantity_increment)?;
+                            ensure!(residual == cash_in_lieu.contains_key(id),
+                                "split compensation and dividend title disagree");
+                            *total = quantity;
+                            if quantity.is_zero() { continue; }
+                            let key = serde_json::to_vec(&(&event.event_id, id))?;
+                            normalized.push(TitleMovement {
+                                title_id: format!("split-title:{}", blake3::hash(&key).to_hex()),
+                                position_id: id.clone(), quantity, acquired_basis_nanos: 0,
+                                trade_at: event.effective_at, settled_at: event.effective_at,
+                            });
+                        }
+                        titles = normalized;
                     }
                     FinancialAction::SettleDerivative(instruction) if instruction.delivery.as_ref().is_some_and(|delivery|
                         matches!(&delivery.target, DeliveryTarget::Position { instrument, .. } if *instrument == dividend.instrument)) =>
