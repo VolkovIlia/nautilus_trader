@@ -86,6 +86,8 @@ pub(crate) fn mixed_reports_json(
                 "before_maintenance_nanos": call.before_maintenance_nanos.to_string(),
                 "canceled_orders": call.canceled_orders,
                 "liquidation_fills": call.liquidation_fills,
+                "deferred_bond_sales": call.deferred_bond_sales,
+                "pending_bond_sale_net_nanos": call.pending_bond_sale_net_nanos.to_string(),
                 "after_cash_nanos": call.after_cash_nanos.to_string(),
                 "after_required_nanos": call.after_required_nanos.to_string(),
                 "after_maintenance_nanos": call.after_maintenance_nanos.to_string(),

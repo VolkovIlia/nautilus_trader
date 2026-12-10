@@ -333,7 +333,7 @@ pub fn preview_cash_futures_liquidation(
     let position = projection.position(position_id).context("missing liquidation position")?;
     ensure!(position.instrument() == depth.instrument_id
         && matches!(position.treatment(), PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)
-            | PositionTreatment::Spot | PositionTreatment::PremiumOption),
+            | PositionTreatment::Spot | PositionTreatment::PremiumOption | PositionTreatment::Bond),
         "liquidation position differs from supported depth");
     let remaining = position.quantity();
     if remaining.is_zero() { return Ok(None); }
@@ -595,6 +595,30 @@ impl BondReplayDepth {
         let partial = preview.quantity.as_decimal() < order.quantity;
         let staged = stage_fifo_consumption(&self.depth, preview.side, preview.price, preview.quantity)?;
         let receipt = reservations.execute_cash_order(projection, terms, order_id, event, now, partial)?;
+        self.depth = staged;
+        Ok(Some((preview, receipt)))
+    }
+
+    /// Execute a forced bond sale with published ACI and settlement evidence.
+    /// Consume executable depth only after the financial reservation succeeds.
+    ///
+    /// # Errors
+    /// Rejects inconsistent price, title, quantity or settlement evidence.
+    pub fn execute_bond_liquidation(&mut self,
+        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        projection: &mut FinancialProjection, terms: &TermsBook,
+        event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+        let FinancialAction::ReserveBondFill { position_id, quote, delta, .. } = &event.action
+            else { anyhow::bail!("expected forced bond sale evidence"); };
+        let Some(preview) = preview_cash_futures_liquidation(&self.depth, projection, terms,
+            position_id, now, max_age_ns)? else { return Ok(None); };
+        ensure!(preview.side == OrderSide::Sell && quote.instrument == preview.instrument
+            && quote.clean_percent == preview.price.as_decimal() && *delta == -preview.quantity.as_decimal(),
+            "forced bond sale differs from executable depth");
+        let staged = stage_fifo_consumption(&self.depth, preview.side, preview.price, preview.quantity)?;
+        let Some(receipt) = reservations.try_reserve_bond_liquidation(projection, terms, event, now)?
+            else { return Ok(None); };
         self.depth = staged;
         Ok(Some((preview, receipt)))
     }

@@ -604,6 +604,55 @@ impl FuturesOrderReservations {
         Ok(Some(receipt))
     }
 
+    /// Reserve a forced sale of already settled bond title. Proceeds are
+    /// unavailable until the published settlement timestamp; commission
+    /// must be covered by current cash. No borrowing or new risk is admitted.
+    ///
+    /// # Errors
+    /// Rejects inconsistent clocks, execution evidence, or ownership.
+    pub fn try_reserve_bond_liquidation(&mut self, projection: &mut FinancialProjection,
+        book: &TermsBook, event: FinancialEvent, now: UnixNanos) -> anyhow::Result<Option<FinancialReceipt>> {
+        ensure!(self.mixed_cash, "bond liquidation requires mixed cash accounting");
+        self.check(projection, now)?;
+        ensure!(self.open.is_empty() && self.cash_open.is_empty()
+            && projection.reserved_bond_orders().next().is_none(), "cancel open orders before bond liquidation");
+        let before = self.collateral(projection, book, now)?;
+        ensure!(before.cash_status() == FuturesCashMarginStatus::MaintenanceDeficit,
+            "delayed bond liquidation requires nonnegative cash and a maintenance breach");
+        let FinancialAction::ReserveBondFill { position_id, quote, delta, commission, .. } = &event.action
+            else { anyhow::bail!("expected bond sale reservation"); };
+        let position = projection.position(position_id).context("missing liquidation bond title")?;
+        ensure!(event.effective_at == now && event.available_at == now
+            && quote.trade_at == now && now < quote.settlement_at
+            && position.instrument() == quote.instrument && position.treatment() == PositionTreatment::Bond
+            && *delta < Decimal::ZERO && delta.abs() <= position.quantity()
+            && commission.currency == self.currency && commission.amount_nanos >= 0,
+            "invalid forced bond sale");
+        if projection.pending_bond_fills().any(|fill| fill.position_id == *position_id) {
+            return Ok(None);
+        }
+        let terms = book.resolve(quote.instrument, now, now)?;
+        ensure!(delta.abs().checked_rem(terms.money.lot_size).is_some_and(|r| r.is_zero()),
+            "invalid bond liquidation lot");
+        let gross = quote.consideration(book, delta.abs(), QuantityUnit::Native)?.dirty()?;
+        let fee_coverage = before.premium_reserve.checked_add(before.bond_settlement_reserve)?
+            .checked_add(*commission)?;
+        if gross.amount_nanos <= commission.amount_nanos || before.cash.amount_nanos < fee_coverage.amount_nanos {
+            return Ok(None);
+        }
+        let commission = *commission;
+        let mut staged = projection.clone();
+        let receipt = staged.apply(book, event)?;
+        ensure!(receipt.revision > projection.revision(), "duplicate forced bond sale");
+        let after = self.collateral(&staged, book, now)?;
+        ensure!(after.cash == before.cash
+            && after.bond_settlement_reserve == before.bond_settlement_reserve.checked_add(commission)?,
+            "bond sale credited cash before settlement or changed fee reserve");
+        *projection = staged;
+        self.last_at = Some(now);
+        Ok(Some(receipt))
+    }
+
     /// Admit an independently evidenced full fill. The exact position and
     /// remaining collateral are staged before either owner is committed.
     /// No liquidity is consumed here; a matching engine must stage its book.

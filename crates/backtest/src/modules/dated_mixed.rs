@@ -179,6 +179,8 @@ pub struct MixedMarginCall {
     pub before_maintenance_nanos: i128,
     pub canceled_orders: usize,
     pub liquidation_fills: usize,
+    pub deferred_bond_sales: usize,
+    pub pending_bond_sale_net_nanos: i128,
     pub after_cash_nanos: i128,
     pub after_required_nanos: i128,
     pub after_maintenance_nanos: i128,
@@ -1206,14 +1208,80 @@ impl DatedMixedModule {
                 }
             }
         }
+        let deferred_bond_sales = if policy.liquidate {
+            self.liquidate_bonds(ledger, at)?
+        } else { 0 };
+        let pending_bond_sale_net_nanos = self.pending_bond_sale_net(ledger)?;
         let after = ledger.orders.collateral(&ledger.projection, &self.book, at)?;
         ledger.margin_calls.push(MixedMarginCall { at, before_cash_nanos: before.cash.amount_nanos,
             before_required_nanos: before.required.amount_nanos,
             before_maintenance_nanos: before.maintenance_required()?.amount_nanos,
-            canceled_orders: canceled, liquidation_fills: fills, after_cash_nanos: after.cash.amount_nanos,
+            canceled_orders: canceled, liquidation_fills: fills, deferred_bond_sales,
+            pending_bond_sale_net_nanos, after_cash_nanos: after.cash.amount_nanos,
             after_required_nanos: after.required.amount_nanos,
             after_maintenance_nanos: after.maintenance_required()?.amount_nanos });
         Ok(())
+    }
+
+    // Pending receivables are used only to avoid scheduling redundant sales,
+    // never to admit trades, clear a margin breach or fund the native wallet.
+    fn pending_bond_sale_net(&self, ledger: &Ledger) -> anyhow::Result<i128> {
+        ledger.projection.pending_bond_fills().filter(|fill| fill.delta < Decimal::ZERO)
+            .try_fold(0_i128, |sum, fill| {
+                let gross = fill.quote.consideration(&self.book, fill.delta.abs(), QuantityUnit::Native)?.dirty()?;
+                let net = gross.amount_nanos.checked_sub(fill.commission.amount_nanos)
+                    .context("pending bond proceeds overflow")?;
+                sum.checked_add(net).context("aggregate pending bond proceeds overflow")
+            })
+    }
+
+    fn liquidate_bonds(&self, ledger: &mut Ledger, at: UnixNanos) -> anyhow::Result<usize> {
+        let mut candidates: Vec<_> = ledger.projection.positions()
+            .filter(|(_, position)| position.treatment() == PositionTreatment::Bond && position.quantity() > Decimal::ZERO)
+            .map(|(id, position)| (id.to_owned(), position.instrument())).collect();
+        candidates.sort_unstable();
+        let mut sales = 0_usize;
+        for (id, instrument) in candidates {
+            let collateral = ledger.orders.collateral(&ledger.projection, &self.book, at)?;
+            if collateral.cash_status() != FuturesCashMarginStatus::MaintenanceDeficit { break; }
+            let deficit = collateral.maintenance_required()?.checked_sub(collateral.cash)?.amount_nanos;
+            // Maintenance already includes reserved commission on pending sales.
+            // Compare gross receivable (net plus reserved fees) to avoid double
+            // counting that fee in the projected coverage test.
+            let pending = ledger.projection.pending_bond_fills().filter(|fill| fill.delta < Decimal::ZERO)
+                .try_fold(0_i128, |sum, fill| {
+                    let gross = fill.quote.consideration(&self.book, fill.delta.abs(), QuantityUnit::Native)?.dirty()?;
+                    sum.checked_add(gross.amount_nanos).context("pending bond gross overflow")
+                })?;
+            if pending >= deficit { break; }
+            if ledger.projection.pending_bond_fills().any(|fill| fill.position_id == id) { continue; }
+            let Some(policy) = ledger.auto_match.get(&instrument) else { continue; };
+            let Some(evidence) = ledger.bond_evidence.get(&instrument).filter(|e| e.trade_at == at) else { continue; };
+            if self.samples.last().is_some_and(|sample| evidence.settlement_at > sample.at) { continue; }
+            let Some(depth) = ledger.depth.get_mut(&instrument) else { continue; };
+            if depth.book().update_count == 0 || depth.book().ts_last.is_zero()
+                || at.as_u64().saturating_sub(depth.book().ts_last.as_u64()) > policy.max_age_ns { continue; }
+            let Some(preview) = preview_cash_futures_liquidation(depth.book(), &ledger.projection,
+                &self.book, &id, at, policy.max_age_ns)? else { continue; };
+            ensure!(sales < 4096, "bond liquidation budget exceeded");
+            let quantity = preview.quantity.as_decimal();
+            let units = quantity.to_i128().context("bond liquidation quantity overflow")?;
+            let commission = ExactMoney { currency: policy.fee_per_unit.currency,
+                amount_nanos: policy.fee_per_unit.amount_nanos.checked_mul(units).context("bond liquidation fee overflow")? };
+            let sequence = ledger.projection.last_sequence().unwrap_or(0).checked_add(1)
+                .context("bond liquidation sequence overflow")?;
+            let key = serde_json::to_vec(&(ledger.projection.scope(), instrument, &id, at, sequence, preview.source_sequence))?;
+            let digest = blake3::hash(&key).to_hex();
+            let trade_id = format!("liq-{}", &digest.as_str()[..32]);
+            let event = FinancialEvent { scope: ledger.projection.scope().clone(), event_id: trade_id.clone(),
+                source_sha256: policy.source_sha256.clone(), effective_at: at, available_at: at,
+                sequence, expected_revision: ledger.projection.revision(),
+                action: FinancialAction::ReserveBondFill { position_id: id, trade_id,
+                    quote: evidence.quote(preview.price.as_decimal()), delta: -quantity, commission } };
+            if depth.execute_bond_liquidation(&mut ledger.orders, &mut ledger.projection,
+                &self.book, event, at, policy.max_age_ns)?.is_some() { sales += 1; }
+        }
+        Ok(sales)
     }
 
     fn stage(&self, ledger: &Ledger, at: UnixNanos) -> anyhow::Result<Ledger> {
@@ -1637,6 +1705,94 @@ mod tests {
         assert_eq!(paid.projection.balance(currency), Some(money(113).amount_nanos));
         let expired = module.stage(&paid, 9_u64.into()).unwrap();
         assert_eq!(expired.orders.collateral(&expired.projection, &module.book, 9_u64.into()).unwrap().available().unwrap(), money(113));
+    }
+
+    #[test]
+    fn mixed_bond_liquidation_does_not_credit_cash_before_published_settlement() {
+        use nautilus_model::{identifiers::Symbol, instruments::Bond};
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let bond_id = InstrumentId::from("BOND.MOEX");
+        let future = InstrumentId::from("FUT.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let scope = FinancialScope { dataset: "mixed-bond-liquidation".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let term = |id: &str, instrument, quotation, margin| DatedTerms { id: id.into(), instrument,
+            effective_from: 1_u64.into(), effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None, money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation, margin } };
+        let terms = vec![
+            term("bond", bond_id, QuoteConvention::CleanPercent { nominal: Decimal::from(100),
+                nominal_currency: currency, nominal_fx: None }, MarginRates::default()),
+            term("future", future, QuoteConvention::Points { tick_value: Decimal::from(10) },
+                MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(120)), maintenance_sell: Some(Decimal::from(140)) }),
+        ];
+        let book = TermsBook::new(terms.clone()).unwrap();
+        let bond = Bond::new(bond_id, Symbol::from("BOND"), 1_u64.into(), 100_u64.into(),
+            1_u64.into(), 1_u64.into(), 0, &book).unwrap();
+        let evidence = |at: u64, settlement: u64| MixedBondSettlementEvidence {
+            instrument: bond_id, terms_id: "bond".into(), trade_at: at.into(), settlement_at: settlement.into(),
+            available_at: at.into(), accrual_source_sha256: "c".repeat(64), accrued_per_bond: Decimal::from(5) };
+        let reserve = FinancialEvent { scope: scope.clone(), event_id: "buy-bond".into(),
+            source_sha256: "d".repeat(64), effective_at: 2_u64.into(), available_at: 2_u64.into(),
+            sequence: 1, expected_revision: 0, action: FinancialAction::ReserveBondOrder {
+                order_id: "bond-order".into(), position_id: "bond".into(), bond,
+                limit: evidence(2, 4).quote(Decimal::from(100)), delta: Decimal::ONE,
+                fee_bound: money(1), expires_at: Some(4_u64.into()),
+            } };
+        let delta = |instrument, side, price: &str, quantity: u32, at: u64, seq: u64|
+            MixedReplayAction::MarketDelta(OrderBookDelta::new(instrument, BookAction::Add,
+                BookOrder::new(side, Price::from(price), Quantity::from(quantity), seq),
+                0, seq, at.into(), at.into()));
+        let mut actions = vec![MixedReplayAction::EnableMarginControl(MixedMarginPolicy {
+            at: 2_u64.into(), liquidate: true })];
+        for instrument in [bond_id, future] {
+            actions.push(MixedReplayAction::EnableAutoMatch(MixedAutoMatchPolicy { instrument, at: 2_u64.into(),
+                fee_per_unit: money(1), source_sha256: "b".repeat(64), max_age_ns: 1 }));
+        }
+        actions.extend([
+            MixedReplayAction::Financial(reserve),
+            MixedReplayAction::BondSettlementEvidence(evidence(3, 4)),
+            delta(bond_id, OrderSide::Sell, "90", 1, 3, 1),
+            MixedReplayAction::Reserve(FuturesOrderIntent { id: "future-order".into(), position_id: "future".into(),
+                instrument: future, terms_id: "future".into(), source_sha256: "a".repeat(64), formula,
+                side: Side::Buy, quantity: Decimal::from(2), limit: Decimal::from(100),
+                fee_bound: money(2), at: 4_u64.into(), expires_at: 9_u64.into() }),
+            delta(future, OrderSide::Sell, "100", 2, 5, 1),
+            MixedReplayAction::BondSettlementEvidence(evidence(6, 8)),
+            delta(bond_id, OrderSide::Buy, "100", 1, 6, 2),
+        ]);
+        let module = DatedMixedModule::new(MixedReplayConfig { venue, dataset: scope.dataset.clone(),
+            opening: money(500), terms, actions, samples: vec![], max_mark_age_ns: 0,
+            clearing: vec![FuturesClearingSession { id: "loss".into(), at: 6_u64.into(),
+                marks: vec![nautilus_model::financial::FuturesClearingMark {
+                    instrument: future, terms_id: "future".into(), source_sha256: "a".repeat(64),
+                    available_at: 6_u64.into(), price: Decimal::from(90), formula,
+                }] }],
+        }).unwrap();
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let bought = module.stage(&reserved, 3_u64.into()).unwrap();
+        let settled = module.stage(&bought, 4_u64.into()).unwrap();
+        let opened = module.stage(&settled, 5_u64.into()).unwrap();
+        assert_eq!(opened.projection.balance(currency), Some(money(402).amount_nanos));
+        let sold = module.stage(&opened, 6_u64.into()).unwrap();
+        assert_eq!(sold.projection.balance(currency), Some(money(202).amount_nanos));
+        assert_eq!(sold.projection.position("bond").unwrap().quantity(), Decimal::ONE);
+        assert_eq!(sold.projection.reserved_bond_cash(currency).unwrap(), money(1).amount_nanos);
+        assert_eq!(sold.margin_calls[0].deferred_bond_sales, 1);
+        assert_eq!(sold.margin_calls[0].pending_bond_sale_net_nanos, money(104).amount_nanos);
+        assert_eq!(sold.orders.collateral(&sold.projection, &module.book, 6_u64.into()).unwrap()
+            .cash_status(), FuturesCashMarginStatus::MaintenanceDeficit);
+        assert_eq!(module.next_boundary(&sold), Some(8_u64.into()));
+        let recovered = module.stage(&sold, 8_u64.into()).unwrap();
+        assert_eq!(recovered.projection.balance(currency), Some(money(306).amount_nanos));
+        assert_eq!(recovered.projection.position("bond").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(recovered.projection.reserved_bond_cash(currency).unwrap(), 0);
+        assert_eq!(recovered.orders.collateral(&recovered.projection, &module.book, 8_u64.into()).unwrap()
+            .cash_status(), FuturesCashMarginStatus::Funded);
     }
 
     #[test]
