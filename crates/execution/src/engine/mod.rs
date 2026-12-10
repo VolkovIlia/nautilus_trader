@@ -1136,8 +1136,8 @@ impl ExecutionEngine {
         Ok(())
     }
 
-    // Admit opening, increasing and reducing fills (including full closes)
-    // in a single equity cycle. Reversals await split fee settlement.
+    // Admit equity fills, including NETTING reversals when replay retention
+    // is enabled. Never reverse a reduce-only order.
     fn apply_observed_quantity_without_fee(
         &mut self,
         client_id: ClientId,
@@ -1186,7 +1186,11 @@ impl ExecutionEngine {
                 if !position.is_open() || position.account_id != fact.account_id
                     || position.instrument_id != fact.instrument_id
                     || (position.is_opposite_side(fact.order_side)
-                        && fact.last_qty > position.quantity)
+                        && fact.last_qty > position.quantity
+                        && (order.is_reduce_only()
+                            || !self.config.carry_replay_events_on_reopen
+                            || cache.oms_type(&position_id) != Some(OmsType::Netting)
+                            || cache.resolve_oms_type(order.strategy_id(), Some(client_id)) != OmsType::Netting))
                     || (order.is_reduce_only() && !position.is_opposite_side(fact.order_side))
                     || position.replay_closed_cycles().map_or(true, |cycles| !cycles.is_empty())
                 {
