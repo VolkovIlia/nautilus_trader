@@ -366,6 +366,21 @@ impl PyBacktestEngine {
         self.0.add_mixed_strategy_replay_json(config_json, definitions).map_err(to_pyvalue_err)
     }
 
+    /// Request a checkpoint at an exact settled simulation timestamp in nanoseconds.
+    #[pyo3(name = "request_mixed_strategy_checkpoint")]
+    fn py_request_mixed_strategy_checkpoint(&mut self, at: u64) -> PyResult<()> {
+        self.0.request_mixed_strategy_checkpoint(at.into()).map_err(to_pyvalue_err)
+    }
+
+    /// Retrieve the requested checkpoint bytes and digest, or None if not reached.
+    /// The caller must persist the digest independently.
+    #[pyo3(name = "take_mixed_strategy_checkpoint")]
+    fn py_take_mixed_strategy_checkpoint<'py>(&mut self, py: Python<'py>)
+        -> Option<(Bound<'py, pyo3::types::PyBytes>, String)> {
+        self.0.take_mixed_strategy_checkpoint()
+            .map(|(bytes, digest)| (pyo3::types::PyBytes::new(py, &bytes), digest))
+    }
+
     /// Resume a native mixed strategy replay from a digest-bound checkpoint.
     /// Register recovery-aware strategies on this fresh engine before calling.
     /// Their startup hooks must recreate future subscriptions and timers.
