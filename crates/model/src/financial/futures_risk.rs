@@ -931,9 +931,10 @@ impl FuturesOrderReservations {
         ensure!(event.effective_at == now && event.available_at == now
             && quote.trade_at == now && now < quote.settlement_at
             && position.instrument() == quote.instrument && position.treatment() == PositionTreatment::Bond
-            && *delta < Decimal::ZERO && delta.abs() <= position.quantity()
+            && *delta < Decimal::ZERO && delta.abs() <= projection.untendered_bond_title(position_id)?
+            && projection.buyback_settlement_at(position_id).is_none_or(|at| quote.settlement_at < at)
             && commission.currency == self.currency && commission.amount_nanos >= 0,
-            "invalid forced bond sale");
+            "invalid forced bond sale or issuer title reservation");
         if projection.pending_bond_fills().any(|fill| fill.position_id == *position_id) {
             return Ok(None);
         }
