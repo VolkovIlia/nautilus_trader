@@ -94,6 +94,47 @@ impl VerifiedFeeCorrection {
     #[must_use]
     pub const fn verified_at(&self) -> UnixNanos { self.verified_at }
 
+    /// Convert independently verified broker evidence into a native staging
+    /// draft. Exact monetary conversion is mandatory, including at standard
+    /// precision. The draft itself cannot authorize live financial writes.
+    ///
+    /// # Errors
+    /// Rejects invalid native identifiers or inexact fee representations.
+    pub fn native_draft(
+        &self,
+        client_id: nautilus_model::identifiers::ClientId,
+    ) -> anyhow::Result<nautilus_model::reports::ExecutionFeeCorrectionDraft> {
+        use nautilus_model::{
+            identifiers::{AccountId, TradeId},
+            reports::{ExecutionFeeChange, ExecutionFeeCorrectionDraft},
+            types::Money,
+        };
+        let order = &self.review.original_order;
+        let native_money = |amount: ExactMoney| -> anyhow::Result<Money> {
+            let decimal = Decimal::try_from_i128_with_scale(amount.amount_nanos, 9)?;
+            let money = Money::from_decimal_exact(decimal, amount.currency)?;
+            ensure!(money.as_decimal() == decimal, "inexact native correction commission");
+            Ok(money)
+        };
+        let mut changes = self.changes.iter().map(|change| Ok(ExecutionFeeChange {
+            trade_id: TradeId::new_checked(&change.trade_id)?,
+            previous: native_money(change.previous)?,
+            corrected: native_money(change.corrected)?,
+        })).collect::<anyhow::Result<Vec<_>>>()?;
+        changes.sort_unstable_by(|a, b| a.trade_id.as_str().cmp(b.trade_id.as_str()));
+        let draft = ExecutionFeeCorrectionDraft {
+            client_id,
+            account_id: AccountId::new_checked(format!("TBANK_SANDBOX-{}", order.account()))?,
+            instrument_id: order.instrument(),
+            client_order_id: order.client_order_id(),
+            evidence_sha256: self.evidence_sha256.clone(),
+            verified_at: self.verified_at,
+            changes,
+        };
+        draft.validate()?;
+        Ok(draft)
+    }
+
     /// Apply exactly the verified fee transition to the native research ledger.
     /// No broker or live cache is modified. Original fill and correction events
     /// remain in the ledger. An exact retry returns the prior receipts.

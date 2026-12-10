@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     enums::{LiquiditySide, OrderSide},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, VenueOrderId},
     types::{Money, Price, Quantity},
 };
 
@@ -32,6 +32,54 @@ pub fn deferred_execution_fee_key(instrument_id: InstrumentId, trade_id: TradeId
     let instrument = instrument_id.to_string();
     let trade = trade_id.to_string();
     format!("execution.fee.v1:{}:{instrument}{}:{trade}", instrument.len(), trade.len())
+}
+
+/// A fee-only change proposed for an immutable native execution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionFeeChange {
+    pub trade_id: TradeId,
+    pub previous: Money,
+    pub corrected: Money,
+}
+
+/// Transport for a verified broker correction into durable staging.
+/// Deserializing this value does not authenticate the evidence or authorize
+/// applying a correction to live state. The evidence digest identifies the
+/// separately retained, authenticated broker proof.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionFeeCorrectionDraft {
+    pub client_id: ClientId,
+    pub account_id: AccountId,
+    pub instrument_id: InstrumentId,
+    pub client_order_id: ClientOrderId,
+    pub evidence_sha256: String,
+    pub verified_at: UnixNanos,
+    pub changes: Vec<ExecutionFeeChange>,
+}
+
+impl ExecutionFeeCorrectionDraft {
+    /// Validate bounded, unique, canonical trade changes.
+    ///
+    /// # Errors
+    /// Rejects invalid digests, empty or duplicate changes, currency changes
+    /// and unchanged fees.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.evidence_sha256.len() == 64
+            && self.evidence_sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "invalid fee correction evidence digest");
+        anyhow::ensure!(!self.changes.is_empty() && self.changes.len() <= 4096,
+            "invalid fee correction change inventory");
+        anyhow::ensure!(self.changes.windows(2).all(|pair|
+            pair[0].trade_id.as_str() < pair[1].trade_id.as_str()),
+            "fee correction trades must be unique and canonically ordered");
+        for change in &self.changes {
+            anyhow::ensure!(change.previous.currency == change.corrected.currency
+                && change.previous != change.corrected, "invalid fee correction transition");
+        }
+        Ok(())
+    }
 }
 
 /// Represents a fill report of a single order execution.

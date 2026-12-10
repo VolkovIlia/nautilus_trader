@@ -4317,6 +4317,47 @@ mod serial_tests {
             ).is_err());
         }
 
+        // Staging is intentionally distinct from settlement. A final fee
+        // correction preserves the original authority and current projections.
+        if !calculated {
+            use nautilus_model::reports::{ExecutionFeeChange, ExecutionFeeCorrectionDraft};
+            let draft = ExecutionFeeCorrectionDraft {
+                client_id: ClientId::from("PG-FEE-CLIENT"), account_id,
+                instrument_id: InstrumentAny::CurrencyPair(audusd_sim()).id(), client_order_id,
+                evidence_sha256: "a".repeat(64), verified_at: UnixNanos::from(5),
+                changes: vec![ExecutionFeeChange { trade_id, previous: fee, corrected: Money::from("8 USD") }],
+            };
+            let mut stale = draft.clone();
+            stale.changes[0].previous = Money::from("6 USD");
+            assert!(DatabaseQueries::stage_execution_fee_correction(&database.pool, trader, &stale).await.is_err());
+            let stage = DatabaseQueries::stage_execution_fee_correction(&database.pool, trader, &draft).await.unwrap();
+            assert_eq!(stage.previous_positions.len(), 2);
+            assert_eq!(stage.corrected_positions.len(), 2);
+            let corrected: Vec<Position> = stage.corrected_positions.iter().map(|p|
+                serde_json::from_value(p.replay_state.clone().unwrap()).unwrap()).collect();
+            assert_eq!(corrected[0].fill_fragments(client_order_id, trade_id)[0].commission,
+                Some(Money::from_str_exact("3.2 USD").unwrap()));
+            assert_eq!(corrected[1].fill_fragments(client_order_id, trade_id)[0].commission,
+                Some(Money::from_str_exact("4.8 USD").unwrap()));
+            let replayed = DatabaseQueries::stage_execution_fee_correction(&database.pool, trader, &draft).await.unwrap();
+            assert_eq!(serde_json::to_value(&stage).unwrap(), serde_json::to_value(&replayed).unwrap());
+            let mut conflict = draft.clone();
+            conflict.evidence_sha256 = "b".repeat(64);
+            assert!(DatabaseQueries::stage_execution_fee_correction(&database.pool, trader, &conflict).await.is_err());
+            let account_text = account_id.to_string();
+            let instrument_text = draft.instrument_id.to_string();
+            let order_text = client_order_id.to_string();
+            let key = format!("cache-database:trader:{}:{trader}:general:execution.fee_correction.stage.v1:{}:{account_text}{}:{instrument_text}{}:{order_text}",
+                trader.as_str().len(), account_text.len(), instrument_text.len(), order_text.len());
+            assert!(DatabaseQueries::add(&database.pool, key.clone(), vec![1]).await.is_err());
+            assert!(DatabaseQueries::delete(&database.pool, &key).await.is_err());
+            for (id, original) in &recovered.cache.positions {
+                let durable = database.load_position(id).await.unwrap().unwrap();
+                assert_entirely_equal(&durable, original);
+            }
+            assert_eq!(DatabaseQueries::load_account_events(&database.pool, &account_id, &trader).await.unwrap().len(), 1);
+        }
+
         // Reported balances must never receive local fee postings.
         // Calculated accounts restore the receipt, not a second debit.
         if calculated {
