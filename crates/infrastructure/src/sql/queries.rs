@@ -2317,6 +2317,16 @@ impl DatabaseQueries {
         }
 
         let mut transaction = pool.begin().await?;
+        Self::insert_account_event(&mut transaction, account_event, trader_id).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn insert_account_event(
+        transaction: &mut Transaction<'_, Postgres>,
+        account_event: AccountState,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<()> {
         let event = serde_json::to_value(&account_event)
             .map_err(|e| anyhow::anyhow!("Failed to serialize account event: {e}"))?;
         let balances = event
@@ -2339,7 +2349,7 @@ impl DatabaseQueries {
         "#,
         )
         .bind(trader_id.to_string())
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("Failed to insert into trader table: {e}"))?;
@@ -2350,7 +2360,7 @@ impl DatabaseQueries {
         "#,
         )
         .bind(account_event.account_id.to_string())
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("Failed to insert into account table: {e}"))?;
@@ -2380,7 +2390,7 @@ impl DatabaseQueries {
             .bind(account_event.ts_init.to_string())
             .bind(trader_id.to_string())
             .bind(info)
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to insert into account_event table: {e}"))?;
 
@@ -2394,10 +2404,33 @@ impl DatabaseQueries {
             );
         }
 
-        transaction
-            .commit()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to commit add_account transaction: {e}"))
+        Ok(())
+    }
+
+    /// Store a calculated fee receipt and complete position replay projections
+    /// in a single PostgreSQL transaction.
+    ///
+    /// # Errors
+    /// Rejects invalid ownership or any failed write or commit.
+    pub async fn commit_fee_settlement(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        account_event: AccountState,
+        positions: Vec<PositionSnapshot>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!account_event.is_reported && account_event.info.as_ref()
+            .is_some_and(|info| info.contains_key("execution.deferred_fee.v1")),
+            "missing calculated fee receipt");
+        anyhow::ensure!(!positions.is_empty() && positions.iter().all(|position|
+            position.account_id == account_event.account_id && position.trader_id == *trader_id),
+            "invalid fee settlement position ownership");
+        let mut transaction = pool.begin().await?;
+        Self::insert_account_event(&mut transaction, account_event, trader_id).await?;
+        for position in positions {
+            Self::insert_position_snapshot(&mut transaction, position).await?;
+        }
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Loads all account events for `account_id` via the provided `pool`.
