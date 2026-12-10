@@ -1136,8 +1136,8 @@ impl ExecutionEngine {
         Ok(())
     }
 
-    // Admit equity fills, including NETTING reversals when replay retention
-    // is enabled. Never reverse a reduce-only order.
+    // Admit equity fills, including retained NETTING reversals and first
+    // virtual HEDGING reversals. Never reverse a reduce-only order.
     fn apply_observed_quantity_without_fee(
         &mut self,
         client_id: ClientId,
@@ -1166,8 +1166,19 @@ impl ExecutionEngine {
             {
                 return;
             }
-            let indexed = cache.position_id(&order_id).copied();
             let oms_type = cache.resolve_oms_type(order.strategy_id(), Some(client_id));
+            let indexed = if oms_type == OmsType::Hedging {
+                match cache.hedging_flip_position_ids(order_id) {
+                    Ok(Some(ids)) => Some(ids[1]),
+                    Ok(None) => cache.position_id(&order_id).copied(),
+                    Err(error) => {
+                        log::warn!("Cannot route deferred-fee hedging fill: {error}");
+                        return;
+                    }
+                }
+            } else {
+                cache.position_id(&order_id).copied()
+            };
             let position_id = match indexed {
                 Some(id) => Some(id),
                 None if !order.strategy_id().is_external()
@@ -1204,9 +1215,11 @@ impl ExecutionEngine {
                     || (position.is_opposite_side(fact.order_side)
                         && fact.last_qty > position.quantity
                         && (order.is_reduce_only()
-                            || !self.config.carry_replay_events_on_reopen
-                            || cache.oms_type(&position_id) != Some(OmsType::Netting)
-                            || cache.resolve_oms_type(order.strategy_id(), Some(client_id)) != OmsType::Netting))
+                            || !(retained_netting
+                                || (oms_type == OmsType::Hedging
+                                    && cache.oms_type(&position_id) == Some(OmsType::Hedging)
+                                    && position_id.is_virtual()
+                                    && matches!(cache.hedging_flip_position_ids(order_id), Ok(None))))))
                     || (order.is_reduce_only() && !position.is_opposite_side(fact.order_side))
                     || (!retained_netting
                         && position.replay_closed_cycles().map_or(true, |cycles| !cycles.is_empty()))
