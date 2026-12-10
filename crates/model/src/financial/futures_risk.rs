@@ -646,6 +646,62 @@ impl FuturesOrderReservations {
         Ok(Some(head))
     }
 
+    /// Remove explicitly selected, unreferenced immutable recovery packages.
+    ///
+    /// The caller must guarantee that no external trusted head, reader,
+    /// backup or independently prepared candidate still references a removed
+    /// package. All concurrent writers must use commit_recovery_head. This
+    /// method never discovers deletion candidates automatically.
+    ///
+    /// # Errors
+    /// Rejects stale heads, invalid digests, protected packages and I/O errors.
+    /// A filesystem failure may leave a subset of the requested files removed.
+    #[cfg(unix)]
+    pub fn prune_recovery_packages(directory: &std::path::Path,
+        expected: &RecoveryHead, candidates: &[String], protected: &[String])
+        -> anyhow::Result<usize> {
+        use std::{fs, os::unix::fs::OpenOptionsExt};
+        let lock = fs::OpenOptions::new().read(true).write(true).create(true)
+            .truncate(false).mode(0o600).open(directory.join("recovery.lock"))?;
+        lock.lock()?;
+        ensure!(Self::read_recovery_head(directory)?.as_ref() == Some(expected),
+            "recovery prune compare-and-swap conflict");
+        // Verify that the retained head is recoverable before deleting anything.
+        Self::load_recovery_head(directory, expected, expected.generation, &expected.scope)?;
+        let valid_digest = |digest: &str| digest.len() == 64 && digest.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        ensure!(protected.iter().all(|digest| valid_digest(digest)),
+            "invalid protected recovery digest");
+        let protected: HashSet<_> = protected.iter().map(String::as_str).collect();
+        let mut unique = HashSet::new();
+        let mut paths = Vec::new();
+        for digest in candidates {
+            ensure!(valid_digest(digest) && digest != &expected.digest
+                && !protected.contains(digest.as_str()) && unique.insert(digest.as_str()),
+                "invalid, duplicate or protected recovery deletion candidate");
+            let path = directory.join(format!("{digest}.recovery"));
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    ensure!(meta.file_type().is_file(), "recovery deletion candidate is not a regular file");
+                    paths.push(path);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let dir = fs::File::open(directory)?;
+        let mut removed = 0;
+        for path in paths {
+            if let Err(err) = fs::remove_file(path) {
+                dir.sync_all()?;
+                return Err(err.into());
+            }
+            removed += 1;
+        }
+        dir.sync_all()?;
+        Ok(removed)
+    }
+
     /// Restore the exact generation selected by a trusted durable owner.
     ///
     /// # Errors
@@ -1835,6 +1891,22 @@ mod tests {
             assert!(recovered_orders.persist_recovery_package(
                 directory.path(), &recovered_wallet, &recovered_book, at).is_err());
             assert_eq!(std::fs::read(target).unwrap(), b"corrupt");
+            let obsolete = vec![persisted.clone()];
+            assert!(FuturesOrderReservations::prune_recovery_packages(
+                directory.path(), &head, &obsolete, &[]).is_err());
+            assert!(FuturesOrderReservations::prune_recovery_packages(
+                directory.path(), &successor, &obsolete, &obsolete).is_err());
+            assert!(FuturesOrderReservations::prune_recovery_packages(
+                directory.path(), &successor, &[successor.digest().to_owned()], &[]).is_err());
+            assert!(FuturesOrderReservations::prune_recovery_packages(
+                directory.path(), &successor, &[persisted.clone(), "../invalid".into()], &[]).is_err());
+            assert!(directory.path().join(format!("{persisted}.recovery")).exists());
+            assert_eq!(FuturesOrderReservations::prune_recovery_packages(
+                directory.path(), &successor, &obsolete, &[]).unwrap(), 1);
+            assert_eq!(FuturesOrderReservations::prune_recovery_packages(
+                directory.path(), &successor, &obsolete, &[]).unwrap(), 0);
+            assert!(FuturesOrderReservations::load_recovery_head(
+                directory.path(), &successor, 2, &scope).is_ok());
         }
         partial = recovered_orders;
         wallet = recovered_wallet;
