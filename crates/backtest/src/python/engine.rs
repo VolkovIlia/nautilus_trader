@@ -366,6 +366,24 @@ impl PyBacktestEngine {
         self.0.add_mixed_strategy_replay_json(config_json, definitions).map_err(to_pyvalue_err)
     }
 
+    /// Resume a native mixed strategy replay from a digest-bound checkpoint.
+    /// Register recovery-aware strategies on this fresh engine before calling.
+    /// Their startup hooks must recreate future subscriptions and timers.
+    #[pyo3(name = "run_recovered_mixed_strategy_json")]
+    fn py_run_recovered_mixed_strategy_json(
+        &mut self, py: Python<'_>, config_json: &str,
+        instruments: Vec<Py<PyAny>>, checkpoint: &Bound<'_, pyo3::types::PyBytes>,
+        digest: &str, revision: u64, at: u64, end: u64,
+    ) -> PyResult<()> {
+        use pyo3::types::PyBytesMethods;
+        let definitions = instruments.into_iter()
+            .map(|instrument| pyobject_to_instrument_any(py, instrument))
+            .collect::<PyResult<Vec<_>>>()?;
+        self.0.run_recovered_mixed_strategy_json(config_json, definitions,
+            checkpoint.as_bytes(), digest, revision, at.into(), end.into())
+            .map_err(to_pyvalue_err)
+    }
+
     /// Adds an isolated historical futures replay from a versioned JSON
     /// configuration containing sourced terms, fills and clearing sessions.
     /// No ordinary strategy orders are routed to this venue.
