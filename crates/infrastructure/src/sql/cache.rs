@@ -13,7 +13,10 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{collections::VecDeque, fmt::Debug, ops::ControlFlow, pin::Pin, time::Duration};
+use std::{
+    collections::VecDeque, fmt::Debug, ops::ControlFlow, pin::Pin,
+    sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration,
+};
 
 use ahash::AHashMap;
 use bytes::Bytes;
@@ -166,6 +169,48 @@ mod tests {
         drop(receiver);
         acknowledge_fee_settlement(&mut buffer, reply, Ok(()));
         assert!(buffer.first_write_failure.as_deref().unwrap().contains("acknowledgement receiver dropped"));
+        assert!(buffer.settlement_fence.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn test_fee_settlement_fence_rejects_producer_and_prequeued_writes() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let trader_id = TraderId::from("TRADER-001");
+        let mut buffer = WriteBuffer::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let writer = DatabaseWriter(tx, Arc::clone(&buffer.settlement_fence));
+        writer.send(DatabaseQuery::Add("already-queued".to_owned(), vec![1])).unwrap();
+
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        drop(receiver);
+        acknowledge_fee_settlement(&mut buffer, reply, Ok(()));
+        let error = writer.send(DatabaseQuery::Add("stale".to_owned(), vec![2])).unwrap_err();
+        assert_eq!(error.to_string(), SETTLEMENT_FENCE_ERROR);
+
+        let flow = handle_query(
+            rx.try_recv().ok(), &mut buffer, Duration::from_secs(60), &pool, &trader_id,
+        ).await;
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert!(buffer.commands.is_empty());
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+
+        // Read-only canonical recovery remains possible, but does not clear
+        // the fence. A closed pool deliberately forces the read to fail.
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        writer.send(WriteCommand::ReadRecovery(reply)).unwrap();
+        handle_query(rx.try_recv().ok(), &mut buffer, Duration::ZERO, &pool, &trader_id).await;
+        assert!(receiver.await.unwrap().is_err());
+        assert!(buffer.settlement_fence.load(Ordering::Acquire));
+
+        // A failed destructive reset must not clear the fence either.
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        writer.send(WriteCommand::Flush(reply)).unwrap();
+        handle_query(rx.try_recv().ok(), &mut buffer, Duration::ZERO, &pool, &trader_id).await;
+        assert!(receiver.await.unwrap().is_err());
+        assert!(buffer.settlement_fence.load(Ordering::Acquire));
+        writer.send(DatabaseQuery::Close).unwrap();
     }
 
     #[tokio::test]
@@ -175,6 +220,7 @@ mod tests {
         acknowledge_fee_settlement(&mut buffer, reply, Ok(()));
         receiver.await.unwrap().unwrap();
         assert!(buffer.first_write_failure.is_none());
+        assert!(!buffer.settlement_fence.load(Ordering::Acquire));
     }
 
     #[tokio::test]
@@ -202,6 +248,7 @@ mod tests {
         let error = result.await.unwrap().unwrap_err();
         assert!(error.to_string().contains("fee settlement blocked by earlier writer failure"));
         assert!(buffer.first_write_failure.is_some());
+        assert!(buffer.settlement_fence.load(Ordering::Acquire));
         assert!(buffer.commands.is_empty());
     }
 
@@ -243,7 +290,7 @@ mod tests {
         let mut database = PostgresCacheDatabase {
             pool,
             trader_id,
-            tx: DatabaseWriter(tx),
+            tx: DatabaseWriter(tx, Arc::default()),
             handle,
         };
 
@@ -311,7 +358,7 @@ mod tests {
         let database = PostgresCacheDatabase {
             pool,
             trader_id: TraderId::from("TRADER-001"),
-            tx: DatabaseWriter(tx),
+            tx: DatabaseWriter(tx, Arc::default()),
             handle,
         };
 
@@ -335,7 +382,7 @@ mod tests {
         let database = PostgresCacheDatabase {
             pool,
             trader_id: TraderId::from("TRADER-001"),
-            tx: DatabaseWriter(tx),
+            tx: DatabaseWriter(tx, Arc::default()),
             handle,
         };
 
@@ -490,13 +537,15 @@ impl PostgresCacheDatabase {
             .await
             .map_err(|e| sqlx::Error::Io(std::io::Error::other(e)))??;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let settlement_fence = Arc::new(AtomicBool::new(false));
+        let writer_fence = Arc::clone(&settlement_fence);
         let handle = get_runtime().spawn(async move {
-            Box::pin(Self::process_commands(rx, writer_pool, trader_id)).await;
+            Box::pin(Self::process_commands(rx, writer_pool, trader_id, writer_fence)).await;
         });
         Ok(Self {
             pool,
             trader_id,
-            tx: DatabaseWriter(tx),
+            tx: DatabaseWriter(tx, settlement_fence),
             handle,
         })
     }
@@ -528,11 +577,16 @@ impl PostgresCacheDatabase {
         mut rx: tokio::sync::mpsc::UnboundedReceiver<WriteCommand>,
         pool: PgPool,
         trader_id: TraderId,
+        settlement_fence: Arc<AtomicBool>,
     ) {
         log_task_started(CACHE_PROCESS);
 
-        // Buffering
-        let mut buffer = WriteBuffer::default();
+        // Share the fence with the producer, while the writer also checks
+        // commands already admitted to the FIFO before a settlement failed.
+        let mut buffer = WriteBuffer {
+            settlement_fence,
+            ..WriteBuffer::default()
+        };
 
         // TODO: expose this via configuration once tests are fixed
         let buffer_interval = Duration::from_millis(0);
@@ -656,11 +710,17 @@ impl PostgresCacheDatabase {
 }
 
 #[derive(Debug)]
-struct DatabaseWriter(tokio::sync::mpsc::UnboundedSender<WriteCommand>);
+struct DatabaseWriter(tokio::sync::mpsc::UnboundedSender<WriteCommand>, Arc<AtomicBool>);
+
+const SETTLEMENT_FENCE_ERROR: &str =
+    "fee settlement recovery fence is active; reconnect and reload canonical state before writing";
 
 impl DatabaseWriter {
     fn send(&self, command: impl Into<WriteCommand>) -> anyhow::Result<()> {
-        self.0.send(command.into())?;
+        let command = command.into();
+        anyhow::ensure!(!self.1.load(Ordering::Acquire) || command.is_recovery_control(),
+            "{SETTLEMENT_FENCE_ERROR}");
+        self.0.send(command)?;
         Ok(())
     }
 }
@@ -690,12 +750,22 @@ enum WriteCommand {
     Flush(tokio::sync::oneshot::Sender<anyhow::Result<()>>),
 }
 
+impl WriteCommand {
+    fn is_recovery_control(&self) -> bool {
+        matches!(self, Self::ReadRecovery(_) | Self::Flush(_) | Self::FeeSettlement { .. }
+            | Self::Query(DatabaseQuery::Close))
+    }
+}
+
 #[derive(Default)]
 struct WriteBuffer {
     commands: VecDeque<WriteCommand>,
     order_replacements: OrderReplacements,
     // Sticky until an explicit successful destructive cache reset.
     first_write_failure: Option<String>,
+    // Fee failures have a stronger policy than ordinary best-effort writes:
+    // stale financial projections may not overwrite the durable receipt.
+    settlement_fence: Arc<AtomicBool>,
 }
 
 type OrderReplacements = AHashMap<(TraderId, ClientOrderId), OrderReplacement>;
@@ -948,10 +1018,13 @@ fn acknowledge_fee_settlement(
 ) {
     if let Err(error) = &result {
         buffer.first_write_failure.get_or_insert_with(|| format!("{error:#}"));
+        // Fence the producer before reporting the failure to its caller.
+        buffer.settlement_fence.store(true, Ordering::Release);
     }
     if matches!(reply.send(result), Err(Ok(()))) {
         let message = "fee settlement committed but acknowledgement receiver dropped; reload canonical state";
         buffer.first_write_failure.get_or_insert_with(|| message.to_owned());
+        buffer.settlement_fence.store(true, Ordering::Release);
         log::error!("{message}");
     }
 }
@@ -967,6 +1040,22 @@ async fn handle_query(
         log::debug!("Command channel closed");
         return ControlFlow::Break(());
     };
+
+    if buffer.settlement_fence.load(Ordering::Acquire) && !msg.is_recovery_control() {
+        // Commands may already be queued when the fence is raised. Never
+        // execute them against the canonical database. Acknowledged DeFi
+        // operations must still receive an explicit rejection.
+        match msg {
+            #[cfg(feature = "defi")]
+            WriteCommand::Query(DatabaseQuery::DefiCurrency(_, reply)
+                | DatabaseQuery::DefiInstrument(_, _, reply)) => {
+                let _ = reply.send(Err(anyhow::anyhow!("{SETTLEMENT_FENCE_ERROR}")));
+            }
+            _ => {}
+        }
+        log::error!("{SETTLEMENT_FENCE_ERROR}; queued write rejected");
+        return ControlFlow::Continue(());
+    }
 
     let msg = match msg {
         #[cfg(feature = "defi")]
@@ -1018,6 +1107,7 @@ async fn handle_query(
                 buffer
                     .order_replacements
                     .retain(|(owner, _), _| owner != trader_id);
+                buffer.settlement_fence.store(false, Ordering::Release);
             }
 
             let _ = reply.send(result);
