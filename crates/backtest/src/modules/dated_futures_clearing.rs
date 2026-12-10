@@ -262,10 +262,21 @@ pub struct FuturesRunReport {
     pub residual: Vec<FuturesLiquidationResidual>,
     pub delivered_positions: Vec<FuturesDeliveredPosition>,
     pub foreign_cash: Vec<ExactMoney>,
+    pub open_options: Vec<OpenOptionPosition>,
     pub liquidation_report: Option<FuturesLiquidationReport>,
     pub valuation: Option<FuturesAccountSnapshot>,
     pub valuation_error: Option<String>,
     pub sampled_drawdown: Option<FuturesSampledDrawdown>,
+}
+
+/// An open option cycle is not a futures liquidation residual.
+#[derive(Clone, Debug)]
+pub struct OpenOptionPosition {
+    pub position_id: String,
+    pub instrument: InstrumentId,
+    pub treatment: PositionTreatment,
+    pub quantity: Decimal,
+    pub cutoff: UnixNanos,
 }
 
 /// Securities received by physical settlement, retained even without marks.
@@ -297,6 +308,9 @@ struct ReplayState {
     projection: FinancialProjection,
     clearing: FuturesClearingSchedule,
     next_fill: usize,
+    next_option_fill: usize,
+    next_option_settlement: usize,
+    next_option_cutoff: usize,
     next_expiry_settlement: usize,
     next_order_action: usize,
     reservations: FuturesOrderReservations,
@@ -328,6 +342,9 @@ pub struct DatedFuturesClearingModule {
     opening: ExactMoney,
     book: TermsBook,
     fills: Vec<ScheduledFuturesFill>,
+    option_fills: Vec<ScheduledOptionFill>,
+    option_settlements: Vec<ScheduledOptionSettlement>,
+    option_cutoffs: Vec<(UnixNanos, String)>,
     expiry_settlements: Vec<ScheduledFuturesExpiry>,
     order_actions: Vec<ScheduledFuturesOrderAction>,
     fill_orders: BTreeMap<String, String>,
@@ -356,6 +373,10 @@ pub struct HistoricalFuturesReplayConfig {
     pub opening_cash_nanos: String,
     pub terms: Vec<DatedTerms>,
     pub fills: Vec<ScheduledFuturesFill>,
+    #[serde(default)]
+    pub option_fills: Vec<ScheduledOptionFill>,
+    #[serde(default)]
+    pub option_settlements: Vec<ScheduledOptionSettlement>,
     pub sessions: Vec<FuturesClearingSession>,
     #[serde(default)]
     pub expiry_settlements: Vec<ScheduledFuturesExpiry>,
@@ -368,6 +389,33 @@ pub struct HistoricalFuturesReplayConfig {
     #[serde(default)]
     pub cancel_on_margin_call: bool,
     pub equity_sampling: Option<HistoricalFuturesSamplingConfig>,
+}
+
+/// A confirmed option trade, with explicit premium or margined economics.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledOptionFill {
+    pub id: String,
+    pub instrument: InstrumentId,
+    pub position_id: String,
+    pub terms_id: String,
+    pub source_sha256: String,
+    pub at: UnixNanos,
+    pub cutoff: UnixNanos,
+    pub treatment: PositionTreatment,
+    pub delta: Decimal,
+    pub price: Decimal,
+    pub commission: ExactMoney,
+}
+
+/// Confirmed exercise, assignment or lapse. No inferred exercise decisions.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledOptionSettlement {
+    pub at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub source_sha256: String,
+    pub instruction: TerminalSettlement,
 }
 
 /// Explicit terminal settlement at the exchange's contract expiry boundary.
@@ -489,6 +537,7 @@ impl FuturesStrategyReplayConfig {
         ensure!(self.schema == "nautilus-futures-strategy-replay/v1"
             && self.historical.venue == contract.id.venue
             && self.historical.fills.is_empty() && self.historical.order_actions.is_empty()
+            && self.historical.option_fills.is_empty() && self.historical.option_settlements.is_empty()
             && self.historical.fill_orders.is_empty() && self.historical.liquidation_fills.is_empty()
             && self.historical.expiry_settlements.iter().all(|e| e.delivery.is_none())
             && self.historical.terms.iter().all(|t| t.instrument == contract.id)
@@ -546,9 +595,11 @@ impl HistoricalFuturesReplayConfig {
                 && terms.money.currency == currency
                 && (matches!(terms.money.quotation, QuoteConvention::Points { .. })
                     || (matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
-                        && self.expiry_settlements.iter().any(|e| matches!(
+                        && (self.expiry_settlements.iter().any(|e| matches!(
                             e.delivery.as_ref().map(|d| &d.target),
-                            Some(DeliveryTarget::Position { instrument, .. }) if *instrument == terms.instrument))))),
+                            Some(DeliveryTarget::Position { instrument, .. }) if *instrument == terms.instrument))
+                            || self.option_fills.iter().any(|f| f.instrument == terms.instrument
+                                && f.treatment == PositionTreatment::PremiumOption))))),
             "invalid historical futures term inventory");
         let opening = ExactMoney { currency, amount_nanos };
         let balance = native_money(opening)?;
@@ -561,6 +612,9 @@ impl HistoricalFuturesReplayConfig {
         }
         if !self.expiry_settlements.is_empty() {
             module = module.with_expiry_settlements(self.expiry_settlements)?;
+        }
+        if !self.option_fills.is_empty() || !self.option_settlements.is_empty() {
+            module = module.with_option_schedule(self.option_fills, self.option_settlements)?;
         }
         if self.cancel_on_margin_call {
             module = module.with_margin_call_cancellation();
@@ -634,9 +688,9 @@ impl DatedFuturesClearingModule {
         let clearing = FuturesClearingSchedule::new(scope.clone(), opening.currency, sessions)?;
         let reservations = FuturesOrderReservations::new(scope.clone(), opening.currency)?;
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
-        let initial = ReplayState { projection, clearing, next_fill: 0, next_expiry_settlement: 0, next_order_action: 0,
+        let initial = ReplayState { projection, clearing, next_fill: 0, next_option_fill: 0, next_option_settlement: 0, next_option_cutoff: 0, next_expiry_settlement: 0, next_order_action: 0,
             reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new(), liquidation_report: None };
-        Ok(Self { venue, account, opening, book, fills, expiry_settlements: Vec::new(), order_actions: Vec::new(), fill_orders: BTreeMap::new(), liquidation_fills: BTreeSet::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
+        Ok(Self { venue, account, opening, book, fills, option_fills: Vec::new(), option_settlements: Vec::new(), option_cutoffs: Vec::new(), expiry_settlements: Vec::new(), order_actions: Vec::new(), fill_orders: BTreeMap::new(), liquidation_fills: BTreeSet::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false, cash_default: None }),
             initial })
     }
@@ -661,7 +715,7 @@ impl DatedFuturesClearingModule {
     pub fn with_order_schedule_and_liquidations(mut self, mut actions: Vec<ScheduledFuturesOrderAction>,
         fill_orders: BTreeMap<String, String>, liquidation_fills: BTreeSet<String>) -> anyhow::Result<Self> {
         ensure!(self.order_actions.is_empty() && self.fill_orders.is_empty() && self.liquidation_fills.is_empty()
-            && self.matching.is_none() && !actions.is_empty() && actions.len() <= 10_000
+            && self.matching.is_none() && self.option_fills.is_empty() && !actions.is_empty() && actions.len() <= 10_000
             && self.state.borrow().committed.projection.revision() == 0
             && self.state.borrow().committed.next_order_action == 0,
             "invalid or repeated futures order schedule");
@@ -782,6 +836,74 @@ impl DatedFuturesClearingModule {
         Ok(self)
     }
 
+    /// Historical options use explicit position cycles and confirmed cash settlement.
+    /// The cutoff is a hard boundary even when no terminal record is supplied.
+    pub fn with_option_schedule(mut self, mut fills: Vec<ScheduledOptionFill>,
+        mut settlements: Vec<ScheduledOptionSettlement>) -> anyhow::Result<Self> {
+        ensure!(self.option_fills.is_empty() && self.option_settlements.is_empty()
+            && self.matching.is_none() && self.order_actions.is_empty()
+            && self.state.borrow().committed.projection.revision() == 0
+            && !fills.is_empty() && fills.len() <= 10_000 && settlements.len() <= 10_000,
+            "invalid or repeated historical option schedule");
+        let mut cycles = BTreeMap::new();
+        let mut contracts = BTreeMap::new();
+        let mut trades = HashSet::new();
+        let mut deadlines: BTreeSet<_> = self.deadlines.iter().copied().collect();
+        for f in &fills {
+            let terms = self.book.resolve(f.instrument, f.at, f.at)?;
+            ensure!(f.instrument.venue == self.venue && !f.at.is_zero() && f.at < f.cutoff
+                && !f.id.is_empty() && f.id.len() <= 480 && !f.position_id.is_empty()
+                && f.position_id.len() <= 512 && trades.insert((f.instrument, f.id.clone()))
+                && !f.delta.is_zero() && f.price >= Decimal::ZERO
+                && f.commission.currency == self.opening.currency && f.commission.amount_nanos >= 0
+                && terms.id == f.terms_id && terms.money.currency == self.opening.currency
+                && f.source_sha256.len() == 64 && f.source_sha256.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && (match f.treatment {
+                    PositionTreatment::PremiumOption => matches!(terms.money.quotation,
+                        QuoteConvention::Points { .. } | QuoteConvention::CurrencyPerUnit),
+                    PositionTreatment::MarginedOption(_) => matches!(terms.money.quotation, QuoteConvention::Points { .. }),
+                    _ => false,
+                }) && self.fills.iter().all(|other| other.instrument != f.instrument
+                    && other.position_id != f.position_id)
+                && self.expiry_settlements.iter().all(|expiry| expiry.instrument != f.instrument),
+                "invalid historical option fill");
+            terms.money.consideration(f.price, f.delta, nautilus_model::financial::QuantityUnit::Native)?;
+            let identity = (f.instrument, f.treatment, f.cutoff);
+            ensure!(*cycles.entry(f.position_id.clone()).or_insert(identity) == identity
+                && *contracts.entry(f.instrument).or_insert((f.treatment, f.cutoff)) == (f.treatment, f.cutoff),
+                "inconsistent option cycle or contract identity");
+            deadlines.insert(f.at);
+            deadlines.insert(f.cutoff);
+        }
+        let mut terminal_cycles = HashSet::new();
+        for s in &settlements {
+            let i = &s.instruction;
+            let &(instrument, _, cutoff) = cycles.get(&i.position_id).context("unknown option settlement cycle")?;
+            let TerminalContract::Option { cutoff: declared, decision_at, .. } = i.contract
+                else { anyhow::bail!("option schedule requires option terminal instruction"); };
+            let terms = self.book.resolve(i.instrument, s.at, s.available_at)?;
+            ensure!(!s.at.is_zero() && !s.available_at.is_zero() && s.available_at <= s.at
+                && s.at <= cutoff && decision_at <= s.at && declared == cutoff
+                && i.settlement_at == s.at && i.instrument == instrument
+                && i.mode == SettlementMode::Cash && i.delivery.is_none()
+                && terms.id == i.terms_id && terms.source_sha256 == s.source_sha256
+                && self.book.resolve(i.instrument, s.at, s.at)?.id == terms.id
+                && terminal_cycles.insert(i.position_id.clone())
+                && fills.iter().all(|f| f.position_id != i.position_id || f.at < s.at),
+                "invalid or duplicate historical cash option settlement");
+            deadlines.insert(s.at);
+        }
+        self.option_cutoffs = cycles.into_iter().map(|(id, (_, _, cutoff))| (cutoff, id)).collect();
+        self.option_cutoffs.sort_unstable();
+        fills.sort_by_key(|f| f.at);
+        settlements.sort_by_key(|s| s.at);
+        self.option_fills = fills;
+        self.option_settlements = settlements;
+        self.deadlines = deadlines.into_iter().collect();
+        Ok(self)
+    }
+
     /// Enable single-instrument L3 matching for scheduled intents instead of
     /// replaying pre-confirmed fills. Register the corresponding contract with
     /// BacktestEngine::register_futures_market_replay before adding data.
@@ -791,7 +913,7 @@ impl DatedFuturesClearingModule {
     pub fn with_market_matching(mut self, instrument: InstrumentId, max_age_ns: u64,
         evidence: Rc<dyn FuturesReplayEvidence>) -> anyhow::Result<Self> {
         ensure!(instrument.venue == self.venue && self.matching.is_none()
-            && self.fills.is_empty() && self.fill_orders.is_empty()
+            && self.fills.is_empty() && self.option_fills.is_empty() && self.fill_orders.is_empty()
             && self.order_actions.iter().all(|action| match action {
                 ScheduledFuturesOrderAction::Reserve(order) => order.instrument == instrument,
                 ScheduledFuturesOrderAction::Cancel { .. } => true,
@@ -1361,11 +1483,19 @@ impl DatedFuturesClearingModule {
             });
         }
         delivered_positions.sort_by(|a, b| a.position_id.cmp(&b.position_id));
+        let mut open_options = Vec::new();
+        for (cutoff, id) in &self.option_cutoffs {
+            if let Some(p) = projection.position(id).filter(|p| !p.quantity().is_zero()) {
+                open_options.push(OpenOptionPosition { position_id: id.clone(), instrument: p.instrument(),
+                    treatment: p.treatment(), quantity: p.quantity(), cutoff: *cutoff });
+            }
+        }
+        open_options.sort_by(|a, b| a.position_id.cmp(&b.position_id));
         let mut foreign_cash: Vec<_> = projection.cash_balances()
             .filter(|cash| cash.currency != self.opening.currency).collect();
         foreign_cash.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
         let valuation_result = (|| {
-            let (marks, fx_marks, max_age) = if residual.is_empty() && delivered_positions.is_empty()
+            let (marks, fx_marks, max_age) = if residual.is_empty() && delivered_positions.is_empty() && open_options.is_empty()
                 && foreign_cash.iter().all(|cash| cash.amount_nanos == 0) {
                 (Vec::new(), Vec::new(), 0)
             } else {
@@ -1394,7 +1524,7 @@ impl DatedFuturesClearingModule {
             cash_default: state.cash_default.is_some(), failed: state.failed, collateral, cash_debt_nanos,
             margin_calls: state.cash_default.as_ref().map_or_else(
                 || state.committed.margin_calls.clone(), |default| default.margin_calls.clone()),
-            residual, delivered_positions, foreign_cash, liquidation_report, valuation, valuation_error, sampled_drawdown,
+            residual, delivered_positions, foreign_cash, open_options, liquidation_report, valuation, valuation_error, sampled_drawdown,
         })
     }
 
@@ -1439,9 +1569,63 @@ impl DatedFuturesClearingModule {
     fn next_boundary(&self, state: &ReplayState) -> Option<UnixNanos> {
         self.fills.get(state.next_fill).map(|fill| fill.at).into_iter()
             .chain(state.clearing.next_deadline())
+            .chain(self.option_fills.get(state.next_option_fill).map(|fill| fill.at))
+            .chain(self.option_settlements.get(state.next_option_settlement).map(|s| s.at))
+            .chain(self.option_cutoffs.get(state.next_option_cutoff).map(|(at, _)| *at))
             .chain(self.expiry_settlements.get(state.next_expiry_settlement).map(|expiry| expiry.at))
             .chain(self.order_actions.get(state.next_order_action).map(ScheduledFuturesOrderAction::at))
             .chain(state.reservations.next_expiry()).min()
+    }
+
+    fn apply_option_fills(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
+        while let Some(fill) = self.option_fills.get(state.next_option_fill).filter(|f| f.at == at) {
+            let prior = state.projection.position(&fill.position_id).map_or(Decimal::ZERO, |p| p.quantity());
+            let next_quantity = prior.checked_add(fill.delta).context("option quantity overflow")?;
+            let event = FinancialEvent {
+                scope: state.projection.scope().clone(), event_id: format!("option-fill:{}", fill.id),
+                source_sha256: fill.source_sha256.clone(), effective_at: at, available_at: at,
+                sequence: state.projection.last_sequence().unwrap_or(0).checked_add(1)
+                    .context("option fill sequence overflow")?,
+                expected_revision: state.projection.revision(),
+                action: FinancialAction::Fill {
+                    position_id: fill.position_id.clone(), instrument: fill.instrument,
+                    terms_id: fill.terms_id.clone(), treatment: fill.treatment, trade_id: fill.id.clone(),
+                    delta: fill.delta, price: fill.price, accrued_per_bond: None, commission: fill.commission,
+                },
+            };
+            state.projection.apply(&self.book, event)?;
+            if next_quantity.abs() > prior.abs() {
+                let collateral = state.reservations.collateral(&state.projection, &self.book, at)?;
+                ensure!(collateral.cash_status() == FuturesCashMarginStatus::Funded,
+                    "insufficient cash or option margin for exposure increase");
+            }
+            state.next_option_fill += 1;
+        }
+        Ok(())
+    }
+
+    fn settle_options(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
+        while let Some(s) = self.option_settlements.get(state.next_option_settlement).filter(|s| s.at == at) {
+            let i = &s.instruction;
+            let key = serde_json::to_vec(&(state.projection.scope(), &i.authorization_id, &i.position_id))?;
+            let event = FinancialEvent {
+                scope: state.projection.scope().clone(),
+                event_id: format!("option-terminal:{}", blake3::hash(&key).to_hex()),
+                source_sha256: s.source_sha256.clone(), effective_at: at, available_at: at,
+                sequence: state.projection.last_sequence().unwrap_or(0).checked_add(1)
+                    .context("option terminal sequence overflow")?,
+                expected_revision: state.projection.revision(),
+                action: FinancialAction::SettleDerivative(i.clone()),
+            };
+            state.projection.apply(&self.book, event)?;
+            state.next_option_settlement += 1;
+        }
+        while let Some((_, id)) = self.option_cutoffs.get(state.next_option_cutoff).filter(|(due, _)| *due == at) {
+            ensure!(state.projection.position(id).is_none_or(|p| p.quantity().is_zero()),
+                "open option reached cutoff without confirmed exercise, assignment or lapse");
+            state.next_option_cutoff += 1;
+        }
+        Ok(())
     }
 
     fn settle_expiries(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
@@ -1552,6 +1736,7 @@ impl DatedFuturesClearingModule {
             }
             next.next_fill += 1;
         }
+        self.apply_option_fills(&mut next, at)?;
         if next.clearing.next_deadline() == Some(at) {
             next.last_clearing = Some(next.clearing.advance(&mut next.projection, &self.book, at)?);
             self.assess_clearing_margin(&mut next, at)?;
@@ -1562,6 +1747,7 @@ impl DatedFuturesClearingModule {
             }
         }
         self.settle_expiries(&mut next, at)?;
+        self.settle_options(&mut next, at)?;
         self.match_market(&mut next, at)?;
         Ok(next)
     }

@@ -5537,7 +5537,7 @@ mod tests {
             schema: "nautilus-historical-futures-replay/v1".into(), venue,
             dataset: "json-fixture".into(),
             opening_cash_nanos: money(if physical { 2000 } else { 1000 }).amount_nanos.to_string(),
-            terms: terms_inventory, fills,
+            terms: terms_inventory, fills, option_fills: vec![], option_settlements: vec![],
             expiry_settlements: if terminal { vec![ScheduledFuturesExpiry { id: "final".into(), instrument,
                 terms_id: "future".into(), source_sha256: "a".repeat(64), at: 5_u64.into(),
                 available_at: 5_u64.into(), price: Decimal::from(120), formula,
@@ -6093,7 +6093,7 @@ mod tests {
                 historical: HistoricalFuturesReplayConfig {
                     schema: "nautilus-historical-futures-replay/v1".into(), venue,
                     dataset: "futures-test".into(), opening_cash_nanos: money(1000).amount_nanos.to_string(),
-                    terms: vec![terms], fills: vec![], sessions: vec![session], expiry_settlements: vec![], order_actions: vec![],
+                    terms: vec![terms], fills: vec![], option_fills: vec![], option_settlements: vec![], sessions: vec![session], expiry_settlements: vec![], order_actions: vec![],
                     fill_orders: Default::default(), liquidation_fills: Default::default(),
                     cancel_on_margin_call: false, equity_sampling: None,
                 },

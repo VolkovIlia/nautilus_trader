@@ -81,6 +81,7 @@ pub struct FuturesAccountSnapshot {
     pub maintenance_deficit_nanos: i128,
     pub equity_nanos: i128,
     pub foreign_cash_value_nanos: i128,
+    pub premium_option_value_nanos: i128,
     pub delivered_security_value_nanos: i128,
     pub realized_nanos: i128,
     pub unrealized_nanos: i128,
@@ -138,7 +139,8 @@ pub fn value_account_with_fx(
         !match &event.action {
             FinancialAction::Fill { .. } | FinancialAction::Clearing { .. } => true,
             FinancialAction::SettleDerivative(instruction) => matches!(
-                instruction.contract, nautilus_model::financial::TerminalContract::Future { .. })
+                instruction.contract, nautilus_model::financial::TerminalContract::Future { .. }
+                    | nautilus_model::financial::TerminalContract::Option { .. })
                 && match (&instruction.mode, &instruction.delivery) {
                     (nautilus_model::financial::SettlementMode::Cash, None) => true,
                     (nautilus_model::financial::SettlementMode::Security(instrument), Some(delivery)) =>
@@ -168,6 +170,8 @@ pub fn value_account_with_fx(
     let mut exposures = BTreeMap::new();
     let mut used = HashSet::new();
     let mut futures_unrealized = 0;
+    let mut premium_value = 0;
+    let mut premium_liability = 0;
     // Stable ordering makes checked accumulation deterministic.
     let mut positions: Vec<_> = projection.positions().collect();
     positions.sort_unstable_by_key(|(id, _)| *id);
@@ -183,9 +187,12 @@ pub fn value_account_with_fx(
         let mark = index.get(&instrument).context("missing open futures mark")?;
         let terms = book.resolve(instrument, at, at)?;
         let delivered = position.treatment() == PositionTreatment::Spot;
+        let premium = position.treatment() == PositionTreatment::PremiumOption;
         ensure!(position.last_at() <= mark.observed_at
             && if delivered { matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit) }
-                else { position.treatment() == PositionTreatment::Futures(mark.formula) },
+                else if premium { matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit | QuoteConvention::Points { .. }) }
+                else { matches!(position.treatment(), PositionTreatment::Futures(formula)
+                    | PositionTreatment::MarginedOption(formula) if formula == mark.formula) },
             "futures mark predates position or differs in treatment/formula");
         let ExactMoney { amount_nanos: vm, .. } = position.unrealized(terms.money, at, mark.price, None)?;
         let notional = terms.money.consideration(mark.price, qty.abs(), QuantityUnit::Native)?
@@ -196,6 +203,10 @@ pub fn value_account_with_fx(
         entry.gross_notional_nanos = add(entry.gross_notional_nanos, notional)?;
         if delivered {
             entry.delivered_security_value_nanos = add(entry.delivered_security_value_nanos, notional)?;
+        } else if premium {
+            let signed_value = terms.money.consideration(mark.price, qty, QuantityUnit::Native)?.amount_nanos;
+            premium_value = add(premium_value, signed_value)?;
+            premium_liability = add(premium_liability, signed_value.min(0))?;
         } else {
             futures_unrealized = add(futures_unrealized, vm)?;
         }
@@ -211,8 +222,9 @@ pub fn value_account_with_fx(
         delivered_value = add(delivered_value, exposure.delivered_security_value_nanos)?;
     }
     let cash = collateral.cash.amount_nanos;
-    let eligible_equity = add(cash, futures_unrealized)?;
-    let equity = add(add(eligible_equity, delivered_value)?, foreign_value)?;
+    let cash_and_vm = add(cash, futures_unrealized)?;
+    let eligible_equity = add(cash_and_vm, premium_liability)?;
+    let equity = add(add(add(cash_and_vm, delivered_value)?, foreign_value)?, premium_value)?;
     Ok(FuturesAccountSnapshot {
         account, currency, revision: projection.revision(), at,
         cash_nanos: cash, initial_margin_nanos: collateral.position_initial.amount_nanos,
@@ -223,7 +235,7 @@ pub fn value_account_with_fx(
         initial_deficit_nanos: sub(collateral.position_initial.amount_nanos, eligible_equity)?.max(0),
         maintenance_deficit_nanos: sub(collateral.position_maintenance.amount_nanos, eligible_equity)?.max(0),
         equity_nanos: equity, delivered_security_value_nanos: delivered_value,
-        foreign_cash_value_nanos: foreign_value,
+        foreign_cash_value_nanos: foreign_value, premium_option_value_nanos: premium_value,
         realized_nanos: realized, unrealized_nanos: unrealized,
         exposures: exposures.into_values().collect(),
     })

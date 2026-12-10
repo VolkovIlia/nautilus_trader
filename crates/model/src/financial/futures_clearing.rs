@@ -88,7 +88,7 @@ impl FuturesClearingSchedule {
         -> anyhow::Result<Self> {
         ensure!(scope.environment == "backtest" && currency.code.as_str() == "RUB",
             "clearing requires an isolated RUB backtest scope");
-        ensure!(!sessions.is_empty() && sessions.len() <= 10_000, "invalid futures clearing schedule size");
+        ensure!(sessions.len() <= 10_000, "invalid futures clearing schedule size");
         sessions.sort_unstable_by_key(|s| s.at);
         let mut ids = HashSet::new();
         let mut prior = None;
@@ -152,7 +152,7 @@ impl FuturesClearingSchedule {
         }
 
         let mut positions: Vec<_> = projection.positions().filter(|(_, p)| !p.quantity().is_zero()
-            && matches!(p.treatment(), PositionTreatment::Futures(_))).collect();
+            && matches!(p.treatment(), PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_))).collect();
         positions.sort_unstable_by(|a, b| a.0.cmp(b.0));
         ensure!(positions.len() <= 4096, "clearing position budget exceeded");
         let zero = ExactMoney { currency: self.currency, amount_nanos: 0 };
@@ -164,7 +164,8 @@ impl FuturesClearingSchedule {
         let mut events = Vec::with_capacity(positions.len());
         for (id, position) in positions {
             let mark = marks.get(&position.instrument()).context("missing open futures clearing mark")?;
-            ensure!(position.treatment() == PositionTreatment::Futures(mark.formula),
+            ensure!(matches!(position.treatment(), PositionTreatment::Futures(formula)
+                | PositionTreatment::MarginedOption(formula) if formula == mark.formula),
                 "clearing variation formula differs from retained position");
             let terms = book.resolve(mark.instrument, at, mark.available_at)?;
             let side = if position.quantity() > Decimal::ZERO { Side::Buy } else { Side::Sell };

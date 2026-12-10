@@ -448,7 +448,8 @@ impl FinancialProjection {
             && self.premiums.is_empty() && self.claims.is_empty()
             && self.pending_bonds.is_empty() && self.bond_orders.is_empty()
             && self.positions.values().all(|p| p.state.currency() == currency
-                && (matches!(p.state.treatment(), PositionTreatment::Futures(_))
+                && (matches!(p.state.treatment(), PositionTreatment::Futures(_)
+                    | PositionTreatment::PremiumOption | PositionTreatment::MarginedOption(_))
                     || (p.state.treatment() == PositionTreatment::Spot
                         && p.state.financial_origin().is_some()
                         && p.state.quantity() >= Decimal::ZERO)))

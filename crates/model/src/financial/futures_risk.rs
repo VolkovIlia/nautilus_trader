@@ -159,11 +159,14 @@ impl FuturesOrderReservations {
         let mut initial = zero;
         let mut maintenance = zero;
         for (_, p) in projection.positions().filter(|(_, p)| !p.quantity().is_zero()
-            && matches!(p.treatment(), PositionTreatment::Futures(_))) {
+            && (matches!(p.treatment(), PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_))
+                || (p.treatment() == PositionTreatment::PremiumOption && p.quantity() < Decimal::ZERO))) {
             let terms = book.resolve(p.instrument(), at, at)?;
             ensure!(terms.money.currency == self.currency
-                && matches!(terms.money.quotation, QuoteConvention::Points { .. }),
-                "invalid dated futures position terms");
+                && (matches!(terms.money.quotation, QuoteConvention::Points { .. })
+                    || (p.treatment() == PositionTreatment::PremiumOption
+                        && matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit))),
+                "invalid dated derivative position terms");
             let side = if p.quantity() > Decimal::ZERO { Side::Buy } else { Side::Sell };
             initial = initial.checked_add(terms.money.margin(side, MarginKind::Initial,
                 p.quantity().abs(), QuantityUnit::Native)?)?;

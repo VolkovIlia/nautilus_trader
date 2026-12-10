@@ -117,6 +117,7 @@ pub(crate) fn futures_reports_json(
                 "equity_nanos": v.equity_nanos.to_string(),
                 "delivered_security_value_nanos": v.delivered_security_value_nanos.to_string(),
                 "foreign_cash_value_nanos": v.foreign_cash_value_nanos.to_string(),
+                "premium_option_value_nanos": v.premium_option_value_nanos.to_string(),
                 "realized_nanos": v.realized_nanos.to_string(),
                 "unrealized_nanos": v.unrealized_nanos.to_string(),
                 "exposures": exposures,
@@ -139,6 +140,11 @@ pub(crate) fn futures_reports_json(
             "cash_debt_nanos": r.cash_debt_nanos.to_string(),
             "margin_calls": calls,
             "residual": residual(&r.residual),
+            "open_options": r.open_options.iter().map(|p| json!({
+                "position_id": p.position_id, "instrument": p.instrument.to_string(),
+                "treatment": p.treatment, "quantity": p.quantity.normalize().to_string(),
+                "cutoff_ns": p.cutoff.as_u64().to_string(),
+            })).collect::<Vec<Value>>(),
             "foreign_cash": r.foreign_cash.iter().map(|cash| json!({
                 "currency": cash.currency.code.as_str(),
                 "amount_nanos": cash.amount_nanos.to_string(),
