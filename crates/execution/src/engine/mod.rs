@@ -7917,6 +7917,98 @@ mod tests {
     }
 
     #[rstest]
+    #[case::unfilled(0)]
+    #[case::partial(40)]
+    fn retained_terminal_cancel_requires_verified_fills_and_is_idempotent(#[case] qty: u64) {
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-NACK");
+        let venue_order_id = VenueOrderId::from("V-NACK");
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            client_id, account_id, instrument.id().venue, OmsType::Netting, None,
+        ))).unwrap();
+        engine.cache.borrow_mut().claim_order_clients(&[(order_id, client_id)]).unwrap();
+        let order = engine.cache.borrow().order(&order_id).unwrap().cloned();
+        let at = order.ts_last();
+        let report = OrderStatusReport::new(
+            account_id, instrument.id(), Some(order_id), venue_order_id,
+            Some(order.order_side()), order.order_type(), order.time_in_force(),
+            OrderStatus::Canceled, order.quantity(), Quantity::from(qty),
+            order.ts_accepted().unwrap_or(at), at, at, None,
+        ).with_price(Price::from("1.00000"));
+
+        if qty > 0 {
+            assert!(engine.recover_retained_order_terminal(client_id, std::slice::from_ref(&report)).is_err());
+            assert_eq!(engine.cache.borrow().order(&order_id).unwrap().status(), OrderStatus::Accepted);
+            let fee = Money::zero(instrument.quote_currency());
+            let fact = ExecutionFillFact {
+                account_id, instrument_id: instrument.id(), venue_order_id,
+                trade_id: TradeId::from("T-RECOVERY-CANCEL"),
+                order_side: OrderSide::Buy, last_qty: Quantity::from(qty),
+                last_px: Price::from("1.00000"), commission: FillCommission::Final(fee),
+                liquidity_side: LiquiditySide::Taker, client_order_id: Some(order_id),
+                venue_position_id: None, ts_event: at, ts_init: at,
+            };
+            engine.recover_retained_order_acceptance(
+                client_id, std::slice::from_ref(&report), std::slice::from_ref(&fact),
+            ).unwrap();
+            engine.recover_retained_execution_source(client_id, vec![fact]).unwrap();
+        }
+
+        engine.recover_retained_order_terminal(client_id, std::slice::from_ref(&report)).unwrap();
+        let count = {
+            let cache = engine.cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Canceled);
+            assert_eq!(order.filled_qty(), Quantity::from(qty));
+            order.events().len()
+        };
+        engine.recover_retained_order_terminal(client_id, &[report]).unwrap();
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().events().len(), count);
+    }
+
+    #[rstest]
+    fn retained_terminal_rejection_does_not_invent_acceptance() {
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-RECOVERY-REJECT");
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            client_id, account_id, instrument.id().venue, OmsType::Netting, None,
+        ))).unwrap();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id()).client_order_id(order_id)
+            .side(OrderSide::Buy).quantity(Quantity::from(100))
+            .price(Price::from("1.00000")).build();
+        engine.cache.borrow_mut().add_order(order.clone(), None, Some(client_id), false).unwrap();
+        engine.cache.borrow_mut().update_order(&TestOrderEventStubs::submitted(&order, account_id)).unwrap();
+        let at = engine.cache.borrow().order(&order_id).unwrap().ts_last();
+        let report = OrderStatusReport::new(
+            account_id, instrument.id(), Some(order_id), VenueOrderId::from("V-RECOVERY-REJECT"),
+            Some(order.order_side()), order.order_type(), order.time_in_force(),
+            OrderStatus::Rejected, order.quantity(), Quantity::zero(order.quantity().precision),
+            at, at, at, None,
+        ).with_price(Price::from("1.00000"));
+
+        engine.recover_retained_order_acceptance(client_id, std::slice::from_ref(&report), &[]).unwrap();
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().status(), OrderStatus::Submitted);
+        engine.recover_retained_order_terminal(client_id, std::slice::from_ref(&report)).unwrap();
+        let count = {
+            let cache = engine.cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Rejected);
+            assert!(order.venue_order_id().is_none());
+            assert!(order.filled_qty().is_zero());
+            order.events().len()
+        };
+        engine.recover_retained_order_terminal(client_id, &[report]).unwrap();
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().events().len(), count);
+    }
+
+    #[rstest]
     fn retained_journal_preflight_rejects_overfill_before_admission() {
         use nautilus_model::reports::{ExecutionFillFact, FillCommission};
 
