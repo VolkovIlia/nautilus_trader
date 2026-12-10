@@ -77,26 +77,7 @@ pub(crate) fn native_recovery_inventory(
         }
     }
 
-    let requests = journal.requests();
-    let mut retained = HashSet::with_capacity(requests.len());
-    let mut snapshots = Vec::with_capacity(requests.len());
-    for id in requests {
-        let intent = journal.order(id).context("missing retained recovery intent")?;
-        let order_id = intent.client_order_id();
-        ensure!(retained.insert(order_id), "duplicate retained client order identity");
-        ensure!(cache.client_id(&order_id) == Some(&client_id),
-            "native retained order {order_id} has no matching execution source");
-        snapshots.push((id, cache.try_order_owned(&order_id)?));
-    }
-    for order in cache.orders(None, None, None, Some(&account_id), None) {
-        if !retained.contains(&order.client_order_id()) {
-            // A locally rejected order without a venue execution is not a
-            // broker order. Every other account order requires journal evidence.
-            ensure!(order.is_closed() && order.venue_order_id().is_none()
-                && order.filled_qty().is_zero(),
-                "native order {} has no retained broker intent", order.client_order_id());
-        }
-    }
+    let snapshots=capture_retained_orders(journal,cache,account_id,trader,client_id,None)?;
     journal.verify_private_inventory()?;
     for (id,order) in &snapshots {
         verify_order_applied_with_cache(journal,cache,account_id,trader,*id,order)?;
@@ -283,6 +264,44 @@ fn match_fill_with_cache(cache:&Cache,actual:&OrderFilled,expected:&FillReport)-
         fragments.extend(position.fill_fragments(actual.client_order_id,actual.trade_id));
     }
     verify_deferred_position_fragments(actual,expected,fragments)
+}
+
+/// Capture the complete retained account order scope on the core thread.
+/// A new local command may be excluded only before any broker execution or
+/// venue alias exists; external account orders are never silently adopted.
+pub(crate) fn capture_retained_orders(
+    journal:&OrderJournal,cache:&Cache,account:AccountId,trader:TraderId,
+    client:ClientId,new_order:Option<ClientOrderId>,
+)->anyhow::Result<Vec<(UUID4,OrderAny)>>{
+    let requests=journal.requests();
+    let mut ids=HashSet::with_capacity(requests.len());
+    let mut snapshots=Vec::with_capacity(requests.len());
+    for id in requests{
+        let intent=journal.order(id).context("missing retained intent")?;
+        let order_id=intent.client_order_id();
+        ensure!(ids.insert(order_id),"duplicate retained client order identity");
+        ensure!(new_order!=Some(order_id),"new command already has a retained broker intent");
+        let order=cache.try_order_owned(&order_id)?;
+        ensure!(cache.client_id(&order_id)==Some(&client)
+            &&order.trader_id()==trader&&order.account_id()==Some(account)
+            &&order.client_order_id()==order_id&&order.instrument_id()==intent.instrument(),
+            "native retained order {order_id} has conflicting ownership");
+        snapshots.push((id,order));
+    }
+    for order in cache.orders(None,None,None,Some(&account),None){
+        let order_id=order.client_order_id();
+        if ids.contains(&order_id){continue;}
+        let local_candidate=new_order==Some(order_id)
+            &&cache.client_id(&order_id)==Some(&client)&&order.trader_id()==trader
+            &&matches!(order.status(),nautilus_model::enums::OrderStatus::Initialized
+                |nautilus_model::enums::OrderStatus::Released)
+            &&order.venue_order_id().is_none()&&order.filled_qty().is_zero();
+        let local_terminal=order.is_closed()&&order.venue_order_id().is_none()
+            &&order.filled_qty().is_zero();
+        ensure!(local_candidate||local_terminal,
+            "native account order {order_id} lacks retained broker intent");
+    }
+    Ok(snapshots)
 }
 
 /// Owned causal fragments captured on the core thread. Workers must never
