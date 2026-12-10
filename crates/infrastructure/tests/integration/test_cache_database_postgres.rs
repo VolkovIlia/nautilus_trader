@@ -4341,9 +4341,12 @@ mod serial_tests {
                 Some(Money::from_str_exact("4.8 USD").unwrap()));
             let replayed = DatabaseQueries::stage_execution_fee_correction(&database.pool, trader, &draft).await.unwrap();
             assert_eq!(serde_json::to_value(&stage).unwrap(), serde_json::to_value(&replayed).unwrap());
+            let validated = DatabaseQueries::revalidate_staged_fee_correction(&database.pool, trader, &draft).await.unwrap();
+            assert_eq!(serde_json::to_value(&stage).unwrap(), serde_json::to_value(&validated).unwrap());
             let mut conflict = draft.clone();
             conflict.evidence_sha256 = "b".repeat(64);
             assert!(DatabaseQueries::stage_execution_fee_correction(&database.pool, trader, &conflict).await.is_err());
+            assert!(DatabaseQueries::revalidate_staged_fee_correction(&database.pool, trader, &conflict).await.is_err());
             let account_text = account_id.to_string();
             let instrument_text = draft.instrument_id.to_string();
             let order_text = client_order_id.to_string();
@@ -4351,6 +4354,33 @@ mod serial_tests {
                 trader.as_str().len(), account_text.len(), instrument_text.len(), order_text.len());
             assert!(DatabaseQueries::add(&database.pool, key.clone(), vec![1]).await.is_err());
             assert!(DatabaseQueries::delete(&database.pool, &key).await.is_err());
+
+            // Simulate corruption of the staged output itself. Revalidation
+            // must reconstruct the canonical projections, not trust a receipt.
+            let mut tampered = serde_json::to_value(&stage).unwrap();
+            tampered["corrected_positions"][0]["realized_pnl"] = serde_json::to_value(Money::from("99 USD")).unwrap();
+            sqlx::query("UPDATE general SET value = $2 WHERE id = $1")
+                .bind(&key).bind(serde_json::to_vec(&tampered).unwrap()).execute(&database.pool).await.unwrap();
+            let error = DatabaseQueries::revalidate_staged_fee_correction(&database.pool, trader, &draft).await.unwrap_err();
+            assert!(format!("{error:#}").contains("stale or inconsistent staged fee correction"), "{error:#}");
+            sqlx::query("UPDATE general SET value = $2 WHERE id = $1")
+                .bind(&key).bind(serde_json::to_vec(&stage).unwrap()).execute(&database.pool).await.unwrap();
+
+            // Even a new broker account event with an unchanged balance makes
+            // the old financial cut stale. Use an isolated test mutation, then
+            // restore the fixture for the remaining original recovery checks.
+            let mut newer = stage.account_predecessor.clone();
+            newer.event_id = UUID4::new();
+            newer.ts_event = UnixNanos::from(6);
+            newer.ts_init = UnixNanos::from(6);
+            DatabaseQueries::add_account(&database.pool, true, newer.clone(), &trader).await.unwrap();
+            let error = DatabaseQueries::revalidate_staged_fee_correction(&database.pool, trader, &draft).await.unwrap_err();
+            assert!(format!("{error:#}").contains("stale or inconsistent staged fee correction"), "{error:#}");
+            let historical = DatabaseQueries::stage_execution_fee_correction(&database.pool, trader, &draft).await.unwrap();
+            assert_eq!(serde_json::to_value(&stage).unwrap(), serde_json::to_value(&historical).unwrap());
+            sqlx::query(r#"DELETE FROM "account_event" WHERE id = $1"#)
+                .bind(newer.event_id.to_string()).execute(&database.pool).await.unwrap();
+            DatabaseQueries::revalidate_staged_fee_correction(&database.pool, trader, &draft).await.unwrap();
             for (id, original) in &recovered.cache.positions {
                 let durable = database.load_position(id).await.unwrap().unwrap();
                 assert_entirely_equal(&durable, original);

@@ -8568,7 +8568,7 @@ mod tests {
             .commission(Money::zero(Currency::USD()))
             .build();
         let mut source = opening.clone();
-        source.event_id = uuid4();
+        source.event_id = UUID4::new();
         source.client_order_id = ClientOrderId::from("O-CORRECTION-FLIP");
         source.trade_id = TradeId::from("T-CORRECTION-FLIP");
         source.order_side = OrderSide::Sell;
@@ -8577,7 +8577,7 @@ mod tests {
         let corrected = Money::from("8 USD");
         source.commission = Some(previous);
         let (closing, reopening) = source.split_for_position_flip(
-            opening.last_qty, Some(second_id), uuid4(),
+            opening.last_qty, Some(second_id), UUID4::new(),
         ).unwrap();
         let mut first = Position::new(&instrument, opening.clone());
         first.try_apply(&closing).unwrap();

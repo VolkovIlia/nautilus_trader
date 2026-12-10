@@ -4039,7 +4039,7 @@ mod tests {
         let mut compensated = config(3);
         for action in &mut compensated.actions {
             if let MixedReplayAction::StockSplit(split) = action {
-                if split.at == 7_u64.into() {
+                if split.at == UnixNanos::from(7_u64) {
                     split.cash_in_lieu.insert("long".into(), money(60));
                 }
             }
@@ -4064,7 +4064,7 @@ mod tests {
         let mut deferred = compensated.clone();
         for action in &mut deferred.actions {
             if let MixedReplayAction::StockSplit(split) = action {
-                if split.at == 7_u64.into() {
+                if split.at == UnixNanos::from(7_u64) {
                     split.deferred_payment = Some(MixedCorporatePayment {
                         at: 11_u64.into(), source_sha256: "f".repeat(64), manual_resolution: false,
                     });
@@ -4173,7 +4173,7 @@ mod tests {
         // Extra compensation for nonexistent title is an atomic error.
         for action in &mut compensated.actions {
             if let MixedReplayAction::StockSplit(split) = action {
-                if split.at == 7_u64.into() {
+                if split.at == UnixNanos::from(7_u64) {
                     split.cash_in_lieu.insert("unknown".into(), money(1));
                 }
             }
@@ -4631,7 +4631,7 @@ mod tests {
         for action in &mut deferred.actions {
             if let MixedReplayAction::BondPrincipal(principal) = action {
                 let payment = MixedCorporatePayment {
-                    at: if principal.effective_at == 6_u64.into() { 9_u64.into() } else { 10_u64.into() },
+                    at: if principal.effective_at == UnixNanos::from(6_u64) { 9_u64.into() } else { 10_u64.into() },
                     source_sha256: "f".repeat(64), manual_resolution: false,
                 };
                 *action = MixedReplayAction::DeferredBondPrincipal { principal: principal.clone(), payment };
@@ -5293,7 +5293,7 @@ mod tests {
             match action {
                 MixedReplayAction::FxLiquidationBid(bid) => bid.capacity_lots = 3,
                 MixedReplayAction::MarketDelta(delta) if delta.instrument_id == stock
-                    && delta.ts_init == 5_u64.into() => {
+                    && delta.ts_init == UnixNanos::from(5_u64) => {
                     *delta = OrderBookDelta::new(stock, BookAction::Add,
                         BookOrder::new(OrderSide::Buy, Price::from("3"), Quantity::from(1), 2),
                         0, 2, 5_u64.into(), 5_u64.into());
