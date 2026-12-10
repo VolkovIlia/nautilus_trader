@@ -1183,6 +1183,61 @@ impl ExecutionEngine {
         }
     }
 
+    /// Repair financial projections of positions evidenced by recovered facts.
+    /// All candidates are validated before updating the cache.
+    ///
+    /// # Errors
+    /// Rejects replay inconsistencies rather than changing trading exposure.
+    pub fn repair_recovered_financial_projections(&self) -> anyhow::Result<()> {
+        use ExecutionFactApplicationState::{FeePending, Settled};
+        let mut ids = std::collections::HashSet::new();
+        for (client_id, fact) in self.execution_facts.recovery_rows() {
+            if !matches!(self.execution_fact_application_state(client_id, &fact), FeePending | Settled) {
+                continue;
+            }
+            let cache = self.cache.borrow();
+            let Some(order_id) = fact.client_order_id
+                .or_else(|| cache.client_order_id(&fact.venue_order_id).copied())
+            else { continue; };
+            for position in cache.positions(
+                None, Some(&fact.instrument_id), None, Some(&fact.account_id), None,
+            ) {
+                if !position.fill_fragments(order_id, fact.trade_id).is_empty() {
+                    ids.insert(position.id);
+                }
+            }
+        }
+
+        let mut repaired = Vec::new();
+        {
+            let cache = self.cache.borrow();
+            for id in ids {
+                let mut position = cache.position(&id)
+                    .ok_or_else(|| anyhow::anyhow!("recovery position {id} disappeared"))?
+                    .cloned();
+                let (changed, prior) = position.repair_financial_projection()?;
+                if changed {
+                    anyhow::ensure!(prior.is_none() || self.config.carry_replay_events_on_reopen,
+                        "financial repair requires retained archived cycles");
+                    repaired.push((position, prior));
+                }
+            }
+        }
+        if repaired.is_empty() {
+            return Ok(());
+        }
+        {
+            let positions: Vec<_> = repaired.iter().map(|(position, _)| position).collect();
+            self.cache.borrow_mut().update_positions_for_fee_settlement(&positions)?;
+        }
+        for (position, prior) in repaired {
+            self.publish_financial_projection_update(
+                &position, prior, position.ts_last, "execution financial projection repaired",
+            );
+        }
+        Ok(())
+    }
+
     /// Refuse to activate trading while recovered execution evidence is
     /// inconsistent. A nonfinal broker fee alone is not a startup failure.
     ///
@@ -1634,6 +1689,18 @@ impl ExecutionEngine {
         prior_cycles: Option<Money>,
         report: &FillReport,
     ) {
+        self.publish_financial_projection_update(
+            position, prior_cycles, report.ts_event, "execution commission finalized",
+        );
+    }
+
+    fn publish_financial_projection_update(
+        &self,
+        position: &Position,
+        prior_cycles: Option<Money>,
+        ts_event: UnixNanos,
+        reason: &str,
+    ) {
         if prior_cycles.is_some() {
             self.cache.borrow_mut().settle_position_snapshots(position, prior_cycles);
         }
@@ -1645,8 +1712,8 @@ impl ExecutionEngine {
             position.trader_id, position.strategy_id, position.instrument_id,
             position.id, position.account_id,
             nautilus_model::enums::PositionAdjustmentType::Commission,
-            None, None, Some(Ustr::from("execution commission finalized")),
-            UUID4::new(), report.ts_event, ts_init,
+            None, None, Some(Ustr::from(reason)),
+            UUID4::new(), ts_event, ts_init,
         );
         self.publish_position_events(vec![PositionEvent::PositionAdjusted(event)]);
     }
