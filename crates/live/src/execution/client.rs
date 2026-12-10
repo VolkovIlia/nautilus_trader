@@ -523,6 +523,11 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().generate_retained_execution_facts().await
     }
 
+    async fn verify_retained_financial_state(&self) -> anyhow::Result<bool> {
+        let _guard = self.reserve_report_task().await?;
+        self.client.borrow().verify_retained_financial_state().await
+    }
+
     async fn generate_mass_status(
         &self,
         lookback_mins: Option<u64>,
