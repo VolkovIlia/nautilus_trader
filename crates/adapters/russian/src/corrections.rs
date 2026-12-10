@@ -1,0 +1,323 @@
+//! Explicit fee-only correction evidence for quarantined spot executions.
+//! A candidate is not authority: two independent terminal-order and operations
+//! cuts must agree. Research application is atomic; live accounts stay fenced.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, ensure};
+use nautilus_core::UnixNanos;
+use nautilus_model::{
+    enums::OrderSide,
+    financial::{
+        CashAuthority, ExactMoney, FeeCorrection, FinancialAction, FinancialEvent,
+        FinancialProjection, FinancialReceipt, FinancialScope, PositionTreatment, TermsBook,
+    },
+};
+use rust_decimal::Decimal;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::{
+    order_journal::{ExecutionConflictEvidence, ExecutionConflictReview},
+    orders::BrokerOrderObservation,
+    reports::{MatchedCosts, verify_execution_prefix, verify_execution_prefix_extension},
+};
+
+/// Exact commission transition for a single immutable trade, in native money
+/// units at nanounit scale.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FeeChange {
+    pub trade_id: String,
+    pub previous: ExactMoney,
+    pub corrected: ExactMoney,
+}
+
+/// Verified evidence is constructed only by the authenticated read boundary.
+/// Serialization is for audit/export, not for granting correction authority.
+/// Quantity, trade price, and order lifecycle are unchanged.
+#[derive(Clone, Debug, Serialize)]
+pub struct VerifiedFeeCorrection {
+    review: ExecutionConflictReview,
+    first: BrokerOrderObservation,
+    first_costs: MatchedCosts,
+    second: BrokerOrderObservation,
+    second_costs: MatchedCosts,
+    verified_at: UnixNanos,
+    changes: Vec<FeeChange>,
+    evidence_sha256: String,
+}
+
+impl VerifiedFeeCorrection {
+    #[must_use]
+    pub fn changes(&self) -> &[FeeChange] { &self.changes }
+
+    #[must_use]
+    pub fn evidence_sha256(&self) -> &str { &self.evidence_sha256 }
+
+    #[must_use]
+    pub const fn verified_at(&self) -> UnixNanos { self.verified_at }
+
+    /// Apply exactly the verified fee transition to the native research ledger.
+    /// No broker or live cache is modified. Original fill and correction events
+    /// remain in the ledger. An exact retry returns the prior receipts.
+    ///
+    /// # Errors
+    /// Rejects foreign scope, missing original fills, stale fee predecessors,
+    /// conflicting correction IDs or any failed member of the atomic batch.
+    pub fn apply_to_research(
+        &self,
+        projection: &mut FinancialProjection,
+        book: &TermsBook,
+        scope: &FinancialScope,
+        position_id: &str,
+        first_sequence: u64,
+        expected_revision: u64,
+    ) -> anyhow::Result<Vec<FinancialReceipt>> {
+        ensure!(scope.environment == "research" && scope.account == self.review.account
+            && projection.scope() == scope && projection.cash_authority() == CashAuthority::Calculated,
+            "fee correction requires the matching calculated research ledger");
+        let order = &self.review.original_order;
+        let prefix = format!("broker-fill:{}:", order.request_id());
+        let history = projection.committed_events();
+        let by_id: HashMap<_, _> = history.iter().map(|(event, _)| (event.event_id.as_str(), *event)).collect();
+        let stages: HashMap<_, _> = self.review.retained_stages.iter()
+            .map(|stage| (stage.trade_id.as_str(), stage)).collect();
+        let mut events = Vec::with_capacity(self.changes.len());
+        for (index, change) in self.changes.iter().enumerate() {
+            let original_id = format!("{prefix}{}", change.trade_id);
+            let original = by_id.get(original_id.as_str()).context("missing original research fill")?;
+            let stage = stages.get(change.trade_id.as_str()).context("missing correction stage")?;
+            let FinancialAction::Fill { position_id: original_position, instrument, treatment, trade_id,
+                delta, price, commission, accrued_per_bond, .. } = &original.action
+            else { anyhow::bail!("original research event is not a spot fill"); };
+            let quantity = Decimal::from(order.native_units(stage.lots)?);
+            let signed = if order.side() == OrderSide::Buy { quantity } else { -quantity };
+            ensure!(original_position == position_id && *instrument == order.instrument()
+                && *treatment == PositionTreatment::Spot && trade_id == &change.trade_id
+                && *delta == signed && *price == Decimal::try_from_i128_with_scale(stage.price.amount_nanos, 9)?
+                && original.effective_at == stage.execution_at && accrued_per_bond.is_none(),
+                "original research fill differs from verified execution");
+            let event_id = format!("broker-fee-review:{}:{index}", self.evidence_sha256);
+            let mut latest = original.event_id.clone();
+            let mut current = *commission;
+            for (event, _) in &history {
+                if event.event_id == event_id {
+                    // Replay the original command, not a second fee debit.
+                    break;
+                }
+                if let FinancialAction::CorrectFee(fee) = &event.action
+                    && fee.instrument == order.instrument() && fee.trade_id == change.trade_id
+                {
+                    ensure!(fee.supersedes == latest && fee.previous == current,
+                        "research correction chain differs from original fill");
+                    latest = event.event_id.clone();
+                    current = fee.corrected;
+                }
+            }
+            ensure!(current == change.previous, "research fee predecessor differs from verified prior cost");
+            let offset = u64::try_from(index)?;
+            events.push(FinancialEvent {
+                scope: scope.clone(),
+                event_id,
+                source_sha256: self.evidence_sha256.clone(),
+                effective_at: self.verified_at,
+                available_at: self.verified_at,
+                sequence: first_sequence.checked_add(offset).context("correction sequence overflow")?,
+                expected_revision: expected_revision.checked_add(offset).context("correction revision overflow")?,
+                action: FinancialAction::CorrectFee(FeeCorrection {
+                    instrument: order.instrument(), trade_id: change.trade_id.clone(),
+                    supersedes: latest, previous: current, corrected: change.corrected,
+                }),
+            });
+        }
+        projection.apply_batch(book, events)
+    }
+}
+
+/// A fee-only correction may neither reopen the order nor remove or alter
+/// genuine executions. A sparse current response cannot establish full proof.
+pub(crate) fn validate_fee_only_cut(review: &ExecutionConflictReview, cut: &BrokerOrderObservation)
+    -> anyhow::Result<()> {
+    let order = &review.original_order;
+    let prior = &review.retained_observation;
+    ensure!(review.account == order.account() && review.request_id == order.request_id()
+        && prior.status.is_terminal() && prior.lots_executed > 0 && cut.status == prior.status
+        && cut.lots_executed == prior.lots_executed && cut.observed_at >= prior.observed_at,
+        "fee-only correction requires an unchanged terminal execution");
+    cut.follows(prior)?;
+    verify_execution_prefix(order, prior, &review.retained_stages)?;
+    verify_execution_prefix(order, cut, &cut.stages)?;
+    verify_execution_prefix_extension(&review.retained_stages, &cut.stages)?;
+    verify_execution_prefix_extension(&cut.stages, &review.retained_stages)?;
+    Ok(())
+}
+
+fn normalize_costs(costs: &mut MatchedCosts) {
+    costs.costs.sort_unstable_by(|a, b| a.stage.trade_id.cmp(&b.stage.trade_id));
+}
+
+// Matched costs are independently authenticated by terminal_costs; recheck
+// completeness and arithmetic at this boundary, including the original costs.
+fn check_costs(review: &ExecutionConflictReview, cut: &BrokerOrderObservation, costs: &MatchedCosts)
+    -> anyhow::Result<()> {
+    let actual = cut.actual_commission.context("missing actual correction commission")?;
+    ensure!(!costs.operation_id.is_empty() && costs.costs.len() == review.retained_stages.len(),
+        "incomplete correction cost coverage");
+    let mut remaining: HashMap<_, _> = review.retained_stages.iter()
+        .map(|stage| (stage.trade_id.as_str(), stage)).collect();
+    let mut total = 0_i128;
+    for cost in &costs.costs {
+        ensure!(remaining.remove(cost.stage.trade_id.as_str()) == Some(&cost.stage)
+            && cost.commission.currency == actual.currency, "correction cost identity or currency mismatch");
+        total = total.checked_add(cost.commission.amount_nanos).context("correction fee overflow")?;
+    }
+    ensure!(remaining.is_empty() && total == actual.amount_nanos, "correction cost total mismatch");
+    Ok(())
+}
+
+pub(crate) fn verify_fee_correction(
+    mut review: ExecutionConflictReview,
+    mut first: BrokerOrderObservation,
+    mut first_costs: MatchedCosts,
+    mut second: BrokerOrderObservation,
+    mut second_costs: MatchedCosts,
+    verified_at: UnixNanos,
+) -> anyhow::Result<VerifiedFeeCorrection> {
+    validate_fee_only_cut(&review, &first)?;
+    validate_fee_only_cut(&review, &second)?;
+    ensure!(first.observed_at <= second.observed_at && second.observed_at <= verified_at,
+        "correction verification clock regressed");
+    second.follows(&first)?;
+    ensure!(first.actual_commission == second.actual_commission,
+        "actual commission changed between verification cuts");
+    normalize_costs(&mut first_costs);
+    normalize_costs(&mut second_costs);
+    ensure!(first_costs == second_costs, "operation costs changed between verification cuts");
+    let mut original = review.retained_costs.clone().context("missing original final costs")?;
+    normalize_costs(&mut original);
+    check_costs(&review, &review.retained_observation, &original)?;
+    check_costs(&review, &first, &first_costs)?;
+    check_costs(&review, &second, &second_costs)?;
+    ensure!(original.operation_id == second_costs.operation_id,
+        "different broker operation requires explicit correction authority");
+    match &review.contradiction {
+        ExecutionConflictEvidence::Observation(candidate) => {
+            ensure!(candidate.request_id == review.request_id
+                && candidate.venue_order_id == second.venue_order_id
+                && candidate.status == second.status && candidate.lots_executed == second.lots_executed
+                && candidate.actual_commission == second.actual_commission
+                && candidate.observed_at <= first.observed_at,
+                "fresh cuts do not corroborate the quarantined fee candidate");
+            verify_execution_prefix_extension(&candidate.stages, &review.retained_stages)?;
+        }
+        ExecutionConflictEvidence::Costs { request_id, matched } => {
+            let mut candidate = matched.clone();
+            normalize_costs(&mut candidate);
+            ensure!(*request_id == review.request_id && candidate == second_costs,
+                "fresh costs do not corroborate the quarantined candidate");
+        }
+        _ => anyhow::bail!("private execution contradiction requires explicit quantity reconciliation"),
+    }
+    let mut changes = Vec::new();
+    for (prior, next) in original.costs.iter().zip(&second_costs.costs) {
+        ensure!(prior.stage == next.stage && prior.commission.currency == next.commission.currency,
+            "correction changes original execution identity or fee currency");
+        if prior.commission != next.commission {
+            changes.push(FeeChange { trade_id: prior.stage.trade_id.clone(),
+                previous: prior.commission, corrected: next.commission });
+        }
+    }
+    ensure!(!changes.is_empty() && changes.len() <= 4096, "missing or excessive fee correction changes");
+    // Canonicalize list order before hashing the evidence. The two cuts'
+    // receipt times remain part of the proof, not a guessed broker timestamp.
+    review.retained_stages.sort_unstable_by(|a,b| a.trade_id.cmp(&b.trade_id));
+    first.stages.sort_unstable_by(|a,b| a.trade_id.cmp(&b.trade_id));
+    second.stages.sort_unstable_by(|a,b| a.trade_id.cmp(&b.trade_id));
+    review.retained_costs = Some(original);
+    let bytes = serde_json::to_vec(&(&review, &first, &first_costs, &second, &second_costs, verified_at))?;
+    let evidence_sha256 = format!("{:x}", Sha256::digest(bytes));
+    Ok(VerifiedFeeCorrection { review, first, first_costs, second, second_costs,
+        verified_at, changes, evidence_sha256 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{financial_bridge::{SpotReplayContext, replay_spot_order},
+        orders::{BrokerFillStage, BrokerOrderStatus, tests::{fixture, prepared}},
+        reports::AllocatedTradeCost};
+
+    fn evidence() -> (ExecutionConflictReview, BrokerOrderObservation, MatchedCosts, TermsBook) {
+        let order = prepared();
+        let (_, terms) = fixture();
+        let money = |n| ExactMoney { currency: terms.money.currency, amount_nanos: n };
+        let a = BrokerFillStage { trade_id: "a".into(), lots: 1, price: money(100_250_000_000),
+            execution_at: 12_u64.into() };
+        let b = BrokerFillStage { trade_id: "b".into(), lots: 1, price: money(100_250_000_000),
+            execution_at: 13_u64.into() };
+        let prior = BrokerOrderObservation { request_id: order.request_id(), venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Filled, lots_requested: 2, lots_executed: 2,
+            actual_commission: Some(money(20_000_000)), stages: vec![a.clone(), b.clone()],
+            observed_at: 14_u64.into(), order_date: Some(11_u64.into()) };
+        let original = MatchedCosts { operation_id: "operation".into(), costs: vec![
+            AllocatedTradeCost { stage: a.clone(), commission: money(10_000_000) },
+            AllocatedTradeCost { stage: b.clone(), commission: money(10_000_000) },
+        ] };
+        let next = BrokerOrderObservation { actual_commission: Some(money(40_000_000)),
+            observed_at: 16_u64.into(), ..prior.clone() };
+        let costs = MatchedCosts { operation_id: "operation".into(), costs: vec![
+            AllocatedTradeCost { stage: a.clone(), commission: money(20_000_000) },
+            AllocatedTradeCost { stage: b.clone(), commission: money(20_000_000) },
+        ] };
+        let review = ExecutionConflictReview {
+            account: order.account().into(), request_id: order.request_id(), original_order: order,
+            retained_observation: prior, retained_stages: vec![a,b], retained_costs: Some(original),
+            retained_private_trades: vec![], retained_private_state: None,
+            contradiction: ExecutionConflictEvidence::Observation(next.clone()),
+        };
+        (review, next, costs, TermsBook::new(vec![terms]).unwrap())
+    }
+
+    #[test]
+    fn fee_correction_two_cuts_and_atomic_research_replay() {
+        let (review, first, costs, book) = evidence();
+        let second = BrokerOrderObservation { observed_at: 17_u64.into(), ..first.clone() };
+        let plan = verify_fee_correction(review.clone(), first.clone(), costs.clone(),
+            second.clone(), costs.clone(), 18_u64.into()).unwrap();
+        assert_eq!(plan.changes().len(), 2);
+        let mut wrong = costs.clone();
+        wrong.costs[0].commission.amount_nanos += 1;
+        assert!(verify_fee_correction(review.clone(), first.clone(), costs.clone(),
+            second.clone(), wrong, 18_u64.into()).is_err());
+        let mut missing = second.clone();
+        missing.stages.pop();
+        assert!(verify_fee_correction(review.clone(), first.clone(), costs.clone(),
+            missing, costs.clone(), 18_u64.into()).is_err());
+        let mut reordered = costs.clone();
+        reordered.costs.reverse();
+        assert!(verify_fee_correction(review.clone(), first, costs,
+            second, reordered, 18_u64.into()).is_ok());
+
+        let scope = FinancialScope { dataset: "fixture".into(), environment: "research".into(),
+            account: review.account.clone() };
+        let currency = plan.changes()[0].previous.currency;
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![ExactMoney { currency, amount_nanos: 10_000_000_000_000 }]).unwrap();
+        let ctx = SpotReplayContext { scope: scope.clone(), position_id: "p".into(),
+            source_sha256: "a".repeat(64), available_at: 14_u64.into(),
+            first_sequence: 1, expected_revision: 0 };
+        replay_spot_order(&mut projection, &book, &review.original_order,
+            review.retained_costs.as_ref().unwrap(), &ctx).unwrap();
+        let old = projection.balance(currency).unwrap();
+        assert!(plan.apply_to_research(&mut projection, &book, &scope, "p", 3, 1).is_err());
+        assert_eq!(projection.balance(currency), Some(old));
+        assert_eq!(projection.revision(), 2);
+        let receipts = plan.apply_to_research(&mut projection, &book, &scope, "p", 3, 2).unwrap();
+        assert_eq!(projection.balance(currency), Some(old - 20_000_000));
+        assert_eq!(projection.position("p").unwrap().quantity(), Decimal::from(20));
+        assert_eq!(projection.revision(), 4);
+        assert_eq!(plan.apply_to_research(&mut projection, &book, &scope, "p", 3, 2).unwrap(), receipts);
+        assert_eq!(projection.revision(), 4);
+        assert_eq!(projection.committed_events().len(), 4);
+    }
+}

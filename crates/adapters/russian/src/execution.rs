@@ -47,6 +47,40 @@ impl SandboxOrderClient {
     #[must_use]
     pub const fn journal(&self) -> &OrderJournal { &self.journal }
 
+    /// Independently reread terminal order state and complete executed-operation
+    /// costs twice. Only fee-only contradictions with unchanged trade identity
+    /// are supported. This does not resolve quarantine or mutate a live account.
+    ///
+    /// # Errors
+    /// Rejects missing authority, sparse stages, changed execution economics,
+    /// incomplete operations coverage or an unstable reconciliation cut.
+    pub async fn verify_fee_correction(
+        &self,
+        verified: &crate::provider::VerifiedInstrument,
+        max_pages: usize,
+    ) -> anyhow::Result<crate::corrections::VerifiedFeeCorrection> {
+        let review = self.journal.execution_conflict_review()?
+            .context("no quarantined execution conflict")?;
+        let order = &review.original_order;
+        let first = BrokerOrderObservation::decode(order,
+            self.client.post("SandboxService", "GetSandboxOrderState", order.query_body()).await?,
+            now())?;
+        crate::corrections::validate_fee_only_cut(&review, &first)?;
+        let first_costs = crate::reconciliation::terminal_costs(
+            &self.client, order, &first, &first.stages, verified, max_pages,
+        ).await?;
+        let second = BrokerOrderObservation::decode(order,
+            self.client.post("SandboxService", "GetSandboxOrderState", order.query_body()).await?,
+            now())?;
+        crate::corrections::validate_fee_only_cut(&review, &second)?;
+        let second_costs = crate::reconciliation::terminal_costs(
+            &self.client, order, &second, &second.stages, verified, max_pages,
+        ).await?;
+        crate::corrections::verify_fee_correction(
+            review, first, first_costs, second, second_costs, now(),
+        )
+    }
+
     /// Replay an already retained terminal spot execution into the research ledger.
     /// This does not acknowledge delivery or application by a live ExecutionEngine.
     pub fn replay_spot_order(&self,request_id:UUID4,

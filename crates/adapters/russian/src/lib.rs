@@ -6,6 +6,7 @@
 
 pub mod accounts;
 pub mod calendar;
+pub mod corrections;
 pub mod history_cache;
 pub mod data;
 pub mod execution;
