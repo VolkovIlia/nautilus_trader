@@ -1179,6 +1179,8 @@ impl DatedFuturesClearingModule {
             before_total: native_money(ExactMoney { currency, amount_nanos: before })?,
             before_foreign: self.foreign_wallets(&state.committed.projection)?,
             foreign: self.foreign_wallets(&next.projection)?,
+            before_foreign_locked: Vec::new(),
+            foreign_locked: Vec::new(),
             before_margin: state.committed.native_margin,
             total: native_money(ExactMoney { currency, amount_nanos: after })?,
             initial, maintenance,
