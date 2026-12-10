@@ -3080,6 +3080,93 @@ impl DatabaseQueries {
         Ok(stage)
     }
 
+    /// Exercise the calculated-account correction transaction against a
+    /// quiescent database, with mandatory rollback on success AND failure.
+    ///
+    /// The original execution fact remains authoritative; this is a rehearsal,
+    /// not an activation API. Do not call from the live execution engine.
+    /// A successful result demonstrates that the staged cut, account receipt,
+    /// and all corrected position rows can be written and read back together.
+    ///
+    /// # Errors
+    /// Rejects stale stages, missing original cash postings, invalid receipts,
+    /// failed writes, inconsistent readback or failure to acknowledge rollback.
+    pub async fn rehearse_staged_calculated_fee_correction(
+        pool: &PgPool,
+        trader_id: TraderId,
+        draft: &ExecutionFeeCorrectionDraft,
+        ts_init: nautilus_core::UnixNanos,
+    ) -> anyhow::Result<AccountState> {
+        draft.validate()?;
+        let mut transaction = pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            .execute(&mut *transaction).await?;
+        let result = Self::write_rehearsed_fee_correction(
+            &mut transaction, trader_id, draft, ts_init,
+        ).await;
+        // Never commit this path. In particular, a successful readback is
+        // not permission to publish corrected state or clear quarantine.
+        transaction.rollback().await.context("fee correction rehearsal rollback not acknowledged")?;
+        result
+    }
+
+    async fn write_rehearsed_fee_correction(
+        transaction: &mut Transaction<'_, Postgres>,
+        trader_id: TraderId,
+        draft: &ExecutionFeeCorrectionDraft,
+        ts_init: nautilus_core::UnixNanos,
+    ) -> anyhow::Result<AccountState> {
+        let stage = Self::revalidate_fee_correction_cut(transaction, trader_id, draft).await?;
+        anyhow::ensure!(!stage.corrected_positions.is_empty()
+            && stage.corrected_positions.len() == stage.previous_positions.len()
+            && stage.original_executions.iter().all(|fill| fill.commission.is_none()),
+            "calculated fee correction requires original deferred executions");
+        let mut account = AccountAny::from_events(&stage.account_history)?;
+        // A recovered account does not retain runtime calculation policy.
+        // This disposable projection still requires every original durable
+        // cash posting. It grants no authority over broker-owned balances.
+        account.set_calculate_account_state(true);
+        let receipt = account.prepare_execution_fee_correction_event(draft, ts_init)?;
+        let plan = account.validate_execution_fee_correction_event(&receipt)?;
+        anyhow::ensure!(plan.draft == stage.draft
+            && plan.previous_event_id == stage.account_predecessor.event_id,
+            "fee correction receipt differs from staged evidence");
+
+        Self::insert_account_event(transaction, receipt.clone(), &trader_id, true).await?;
+        for position in &stage.corrected_positions {
+            Self::insert_position_snapshot(transaction, position.clone()).await?;
+        }
+
+        // Reconstruct from the actual written account events, not from the
+        // precomputed balance. The recovery path must not charge the fee again.
+        let events = Self::load_account_events_on(transaction, &draft.account_id, &trader_id).await?;
+        anyhow::ensure!(events.len() == stage.account_history.len() + 1
+            && serde_json::to_value(&events[..stage.account_history.len()])?
+                == serde_json::to_value(&stage.account_history)?
+            && serde_json::to_value(events.last().context("missing written correction receipt")?)?
+                == serde_json::to_value(&receipt)?,
+            "fee correction account readback differs from expected history");
+        let restored = AccountAny::from_events(&events)?;
+        for change in &draft.changes {
+            let key = deferred_execution_fee_key(draft.instrument_id, change.trade_id);
+            anyhow::ensure!(restored.deferred_commission_posting(&key) == Some(change.corrected),
+                "fee correction receipt recovery differs from corrected fee");
+        }
+        for change in &plan.balances {
+            anyhow::ensure!(restored.balance(Some(change.corrected_balance.currency))
+                == Some(&change.corrected_balance), "fee correction balance recovery mismatch");
+        }
+        for position in &stage.corrected_positions {
+            let replay: Option<serde_json::Value> = sqlx::query_scalar(
+                r#"SELECT replay_state FROM "position" WHERE trader_id = $1 AND id = $2"#,
+            ).bind(trader_id.to_string()).bind(position.position_id.to_string())
+                .fetch_one(&mut **transaction).await?;
+            anyhow::ensure!(replay.is_some() && replay == position.replay_state,
+                "fee correction position readback mismatch");
+        }
+        Ok(receipt)
+    }
+
     async fn revalidate_fee_correction_cut(
         transaction: &mut Transaction<'_, Postgres>,
         trader_id: TraderId,

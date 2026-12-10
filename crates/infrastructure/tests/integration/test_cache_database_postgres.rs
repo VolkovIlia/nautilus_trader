@@ -4331,6 +4331,11 @@ mod serial_tests {
             stale.changes[0].previous = Money::from("6 USD");
             assert!(DatabaseQueries::stage_execution_fee_correction(&database.pool, trader, &stale).await.is_err());
             let stage = DatabaseQueries::stage_execution_fee_correction(&database.pool, trader, &draft).await.unwrap();
+            // Reported broker balances have no local cash posting and cannot
+            // enter the calculated correction rehearsal.
+            assert!(DatabaseQueries::rehearse_staged_calculated_fee_correction(
+                &database.pool, trader, &draft, UnixNanos::from(5),
+            ).await.is_err());
             assert_eq!(stage.previous_positions.len(), 2);
             assert_eq!(stage.corrected_positions.len(), 2);
             let corrected: Vec<Position> = stage.corrected_positions.iter().map(|p|
@@ -4421,6 +4426,64 @@ mod serial_tests {
                     trade_id, previous: fee, corrected: Money::from("8 USD"),
                 }],
             };
+            let stage = DatabaseQueries::stage_execution_fee_correction(
+                &database.pool, trader, &draft,
+            ).await.unwrap();
+            let rehearsed = DatabaseQueries::rehearse_staged_calculated_fee_correction(
+                &database.pool, trader, &draft, UnixNanos::from(5),
+            ).await.unwrap();
+            assert_eq!(rehearsed.balances[0].total, Money::from("92 USD"));
+            assert_eq!(DatabaseQueries::load_account_events(&database.pool, &account_id, &trader)
+                .await.unwrap().len(), expected_events);
+            for (id, original) in &recovered.cache.positions {
+                assert_entirely_equal(&database.load_position(id).await.unwrap().unwrap(), original);
+            }
+
+            // Fail the second position update only after the correction
+            // receipt and first corrected position have been written.
+            sqlx::raw_sql(r#"
+                CREATE TABLE fee_correction_rehearsal_before AS SELECT id, replay_state FROM "position";
+                CREATE FUNCTION fee_correction_rehearsal_fail() RETURNS trigger LANGUAGE plpgsql AS $
+                BEGIN
+                    IF NEW.id = 'P-PG-FEE-B' THEN
+                        IF NOT EXISTS (
+                            SELECT 1 FROM account_event
+                            WHERE info->'execution.fee_correction.v1' IS NOT NULL
+                        ) OR NOT EXISTS (
+                            SELECT 1 FROM "position" p
+                            JOIN fee_correction_rehearsal_before b USING (id)
+                            WHERE p.id = 'P-PG-FEE-A'
+                                AND p.replay_state IS DISTINCT FROM b.replay_state
+                        ) THEN
+                            RAISE EXCEPTION 'correction rehearsal did not reach expected writes';
+                        END IF;
+                        RAISE EXCEPTION 'injected correction rehearsal failure';
+                    END IF;
+                    RETURN NEW;
+                END $;
+                CREATE TRIGGER fee_correction_rehearsal_failure BEFORE UPDATE ON "position"
+                    FOR EACH ROW EXECUTE FUNCTION fee_correction_rehearsal_fail();
+            "#).execute(&database.pool).await.unwrap();
+            let result = DatabaseQueries::rehearse_staged_calculated_fee_correction(
+                &database.pool, trader, &draft, UnixNanos::from(5),
+            ).await;
+            sqlx::raw_sql(r#"
+                DROP TRIGGER fee_correction_rehearsal_failure ON "position";
+                DROP FUNCTION fee_correction_rehearsal_fail();
+                DROP TABLE fee_correction_rehearsal_before;
+            "#).execute(&database.pool).await.unwrap();
+            let error = result.unwrap_err();
+            assert!(format!("{error:#}").contains("injected correction rehearsal failure"), "{error:#}");
+            let retained = DatabaseQueries::revalidate_staged_fee_correction(
+                &database.pool, trader, &draft,
+            ).await.unwrap();
+            assert_eq!(serde_json::to_value(&retained).unwrap(), serde_json::to_value(&stage).unwrap());
+            assert_eq!(DatabaseQueries::load_account_events(&database.pool, &account_id, &trader)
+                .await.unwrap().len(), expected_events);
+            for (id, original) in &recovered.cache.positions {
+                assert_entirely_equal(&database.load_position(id).await.unwrap().unwrap(), original);
+            }
+
             let correction = account.prepare_execution_fee_correction_event(&draft, UnixNanos::from(5)).unwrap();
             let error = DatabaseQueries::add_account(&database.pool, true, correction, &trader)
                 .await.unwrap_err();
