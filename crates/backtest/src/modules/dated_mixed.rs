@@ -3736,6 +3736,54 @@ mod tests {
         let repeated = module.stage(&amortized, 8_u64.into()).unwrap();
         assert_eq!(redeemed.projection.committed_events(), repeated.projection.committed_events());
 
+        // Both nominal transitions may precede cash settlement. No payable
+        // amount is available as trading collateral before its due boundary.
+        let mut deferred = config.clone();
+        for action in &mut deferred.actions {
+            if let MixedReplayAction::BondPrincipal(principal) = action {
+                let payment = MixedCorporatePayment {
+                    at: if principal.effective_at == 6_u64.into() { 9_u64.into() } else { 10_u64.into() },
+                    source_sha256: "f".repeat(64),
+                };
+                *action = MixedReplayAction::DeferredBondPrincipal { principal: principal.clone(), payment };
+            }
+        }
+        let module = DatedMixedModule::new(deferred.clone()).unwrap();
+        let bought = module.stage(&module.initial, 4_u64.into()).unwrap();
+        let amortized = module.stage(&bought, 6_u64.into()).unwrap();
+        assert_eq!(amortized.projection.balance(currency), Some(money(319).amount_nanos));
+        assert_eq!(amortized.projection.position("bond").unwrap().clean_basis(), money(108).amount_nanos);
+        assert_eq!(amortized.projection.corporate_receivables().count(), 1);
+        let redeemed = module.stage(&amortized, 8_u64.into()).unwrap();
+        assert!(redeemed.expired.contains(&instrument));
+        assert_eq!(redeemed.projection.position("bond").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(redeemed.projection.balance(currency), Some(money(319).amount_nanos));
+        assert_eq!(redeemed.projection.corporate_receivables().count(), 2);
+        let value = |ledger: &Ledger, at: u64| value_account(&ledger.projection, &ledger.orders,
+            &module.book, module.account, currency, &[], at.into(), 0).unwrap();
+        let before = value(&redeemed, 8);
+        assert_eq!(before.equity_nanos, money(519).amount_nanos);
+        assert_eq!(before.collateral.cash, money(319));
+        assert_eq!(before.corporate_receivables_nanos, money(200).amount_nanos);
+        let partial = module.stage(&redeemed, 9_u64.into()).unwrap();
+        let interim = value(&partial, 9);
+        assert_eq!(interim.equity_nanos, before.equity_nanos);
+        assert_eq!(interim.collateral.cash, money(399));
+        assert_eq!(interim.corporate_receivables_nanos, money(120).amount_nanos);
+        let paid = module.stage(&partial, 10_u64.into()).unwrap();
+        let after = value(&paid, 10);
+        assert_eq!(after.equity_nanos, before.equity_nanos);
+        assert_eq!(after.collateral.cash, money(519));
+        assert_eq!(after.corporate_receivables_nanos, 0);
+        assert_eq!(after.realized_nanos, before.realized_nanos);
+        assert!(paid.projection.next_corporate_deadline().is_none());
+        let repeated = module.stage(&partial, 10_u64.into()).unwrap();
+        assert_eq!(paid.projection.committed_events(), repeated.projection.committed_events());
+        if let MixedReplayAction::DeferredBondPrincipal { principal, payment } = &mut deferred.actions[1] {
+            payment.at = principal.effective_at;
+        }
+        assert!(DatedMixedModule::new(deferred).is_err());
+
         // An accepted offer buys only the selected quantity; other securities
         // retain their original terms and can later receive principal.
         let mut tender = config.clone();
