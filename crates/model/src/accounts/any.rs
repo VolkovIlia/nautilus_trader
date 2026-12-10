@@ -123,11 +123,15 @@ impl AccountAny {
         if !base.post_deferred_commission(execution_key, fee)? {
             return Ok(None);
         }
+        let info = nautilus_core::Params::new(IndexMap::from([
+            ("execution.deferred_fee.v1".to_owned(),
+                serde_json::to_value((execution_key, fee))?),
+        ]));
         let state = AccountState::new(
             base.id, base.account_type, base.balances.values().copied().collect(),
             margins, false, nautilus_core::UUID4::new(), ts_init, ts_init,
             base.base_currency,
-        );
+        ).with_info(Some(info));
         next.apply(state.clone())?;
         *self = next;
         Ok(Some(state))
@@ -181,11 +185,36 @@ impl AccountAny {
         };
 
         let mut account = Self::from_state_checked(init_event.clone())?;
+        account.restore_deferred_fee_evidence(init_event)?;
         for event in remaining_events {
             account.apply(event.clone())?;
+            account.restore_deferred_fee_evidence(event)?;
         }
 
         Ok(account)
+    }
+
+    // The account event already contains the resulting balances. Restore
+    // evidence and commission totals only; never debit that balance again.
+    fn restore_deferred_fee_evidence(&mut self, event: &AccountState) -> anyhow::Result<()> {
+        let Some(value) = event.info.as_ref()
+            .and_then(|info| info.get("execution.deferred_fee.v1"))
+        else { return Ok(()); };
+        anyhow::ensure!(!event.is_reported, "reported account event contains local fee posting");
+        let (key, fee): (String, Money) = serde_json::from_value(value.clone())?;
+        anyhow::ensure!(!key.is_empty() && key.len() <= 4096, "invalid restored fee identity");
+        let base = match self {
+            Self::Cash(account) => &mut account.base,
+            Self::Margin(account) => &mut account.base,
+            _ => anyhow::bail!("unsupported restored fee posting account"),
+        };
+        if let Some(previous) = base.deferred_commission_postings.get(&key) {
+            anyhow::ensure!(*previous == fee, "conflicting restored fee posting");
+            return Ok(());
+        }
+        base.try_update_commissions(fee)?;
+        base.deferred_commission_postings.insert(key, fee);
+        Ok(())
     }
 
     /// # Errors
@@ -294,6 +323,25 @@ mod tests {
             result.unwrap_err().to_string(),
             "No account events provided to create `AccountAny`"
         );
+    }
+
+    #[rstest]
+    fn test_deferred_commission_event_replay_does_not_debit_again(cash_account_state: AccountState) {
+        let currency = cash_account_state.balances[0].currency;
+        let fee = Money::zero(currency);
+        let mut account = AccountAny::try_from_state(cash_account_state).unwrap();
+        account.set_calculate_account_state(true);
+        let state = account.settle_deferred_commission("trade-1", fee, UnixNanos::default())
+            .unwrap().unwrap();
+        assert!(account.settle_deferred_commission("trade-1", fee, UnixNanos::default())
+            .unwrap().is_none());
+        let mut restored = AccountAny::from_events(&account.events()).unwrap();
+        assert_eq!(restored.deferred_commission_posting("trade-1"), Some(fee));
+        assert_eq!(restored.balances(), account.balances());
+        restored.set_calculate_account_state(true);
+        assert!(restored.settle_deferred_commission("trade-1", fee, UnixNanos::default())
+            .unwrap().is_none());
+        assert_eq!(restored.last_event().unwrap().event_id, state.event_id);
     }
 
     #[rstest]
