@@ -32,7 +32,7 @@ mod wire;
 
 pub use accrual::DayCount;
 pub use claims::{ClaimPayment, CouponAccrual, Entitlement, FinancialClaim, RightKind, TitleMovement};
-pub use futures_clearing::{FuturesClearingMark, FuturesClearingResult, FuturesClearingSchedule, FuturesClearingSession};
+pub use futures_clearing::{ClearingCheckpoint, FuturesClearingMark, FuturesClearingResult, FuturesClearingSchedule, FuturesClearingSession};
 pub use futures_risk::{CashOrderIntent, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations, FxMarginMark, RecoveryHead};
 pub use position::{FinancialPosition, PositionEffects, PositionTreatment};
 pub use projection::{CashAuthority, CashReason, DeferredOptionFill, DeferredPremium, PendingBondFill, ReservedBondOrder, PremiumFunding, FeeCorrection, FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope};
