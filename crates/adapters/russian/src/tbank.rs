@@ -8,12 +8,13 @@ use nautilus_model::data::Bar;
 use nautilus_network::http::HttpClient;
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use serde_json::{Value, json};
 
 use crate::{BarMapping, common::{ordered, segment, transport}};
 
 /// Explicit environment; no automatic fallback from sandbox to production.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Environment {
     Sandbox,
     Production,
@@ -25,6 +26,59 @@ impl Environment {
             Self::Sandbox => "https://sandbox-invest-public-api.tbank.ru/rest/",
             Self::Production => "https://invest-public-api.tbank.ru/rest/",
         }
+    }
+}
+
+/// Original candle response and the request identity, without authentication data.
+#[derive(Clone, Debug)]
+pub struct CandleEvidence {
+    pub environment: Environment,
+    pub instrument: String,
+    pub interval: String,
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub received_at: UnixNanos,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CandleHistory {
+    pub bars: Vec<Bar>,
+    pub evidence: Vec<CandleEvidence>,
+}
+
+const MAX_HISTORY_BYTES: usize = 128 * 1024 * 1024;
+
+fn evidence_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+impl CandleHistory {
+    /// Reconstruct bars from retained bytes and verify exact request coverage.
+    /// Digests detect corruption; the archive itself must be trusted.
+    pub fn replay(&self, environment: Environment, instrument: &str, mapping: BarMapping,
+        from: Timestamp, to: Timestamp) -> anyhow::Result<Vec<Bar>> {
+        segment(instrument)?;
+        let windows = history_windows(mapping, from, to, self.evidence.len())?;
+        let period = interval(mapping.minutes()?)?;
+        ensure!(windows.len() == self.evidence.len(), "missing T-Bank history evidence");
+        let mut total = 0_usize;
+        let mut bars = Vec::new();
+        for ((start, end), page) in windows.into_iter().zip(&self.evidence) {
+            ensure!(page.environment == environment && page.instrument == instrument
+                && page.interval == period && page.from == start && page.to == end
+                && page.bytes.len() <= 32 * 1024 * 1024
+                && page.sha256 == evidence_digest(&page.bytes)
+                && !page.received_at.is_zero(), "T-Bank evidence identity or digest mismatch");
+            total = total.checked_add(page.bytes.len()).context("T-Bank evidence size overflow")?;
+            ensure!(total <= MAX_HISTORY_BYTES, "T-Bank evidence budget exceeded");
+            bars.extend(decode(&page.bytes, mapping, start, end, page.received_at)?);
+            ensure!(bars.len() <= 1_000_000, "T-Bank history bar budget exceeded");
+        }
+        ordered(&bars)?;
+        ensure!(bars == self.bars, "T-Bank normalized history differs from evidence");
+        Ok(bars)
     }
 }
 
@@ -213,11 +267,20 @@ impl TBankClient {
         ensure!(from < to && to.as_nanosecond() - from.as_nanosecond() <= 43_200_000_000_000,
             "T-Bank range must be positive and at most 12 hours");
         ensure!(mapping.volume_multiplier.fract().is_zero(), "lot size must be integral");
+        let page = self.candle_evidence(instrument, period, from, to).await?;
+        decode(&page.bytes, mapping, from, to, page.received_at)
+    }
+
+    async fn candle_evidence(&self, instrument: &str, period: &str,
+        from: Timestamp, to: Timestamp) -> anyhow::Result<CandleEvidence> {
         let bytes = self.post_bytes("MarketDataService", "GetCandles", json!({
             "instrumentId":instrument, "from":from.to_string(), "to":to.to_string(),
             "interval":period, "candleSourceType":"CANDLE_SOURCE_EXCHANGE", "limit":1000
         })).await?;
-        decode(&bytes, mapping, from, to, get_atomic_clock_realtime().get_time_ns())
+        let received_at = get_atomic_clock_realtime().get_time_ns();
+        Ok(CandleEvidence { environment: self.environment, instrument: instrument.to_owned(),
+            interval: period.to_owned(), from, to, received_at,
+            sha256: evidence_digest(&bytes), bytes })
     }
 
     /// Retrieve a long history in consecutive bounded windows with a fixed,
@@ -243,6 +306,28 @@ impl TBankClient {
         }
         ordered(&all)?;
         Ok(all)
+    }
+
+    /// Retrieve a bounded history and retain the original broker responses.
+    /// No partially downloaded archive is returned on error.
+    pub async fn history(&self, instrument: &str, mapping: BarMapping,
+        from: Timestamp, to: Timestamp, max_requests: usize) -> anyhow::Result<CandleHistory> {
+        segment(instrument)?;
+        let windows = history_windows(mapping, from, to, max_requests)?;
+        let period = interval(mapping.minutes()?)?;
+        let mut total = 0_usize;
+        let mut bars = Vec::new();
+        let mut evidence = Vec::with_capacity(windows.len());
+        for (start, end) in windows {
+            let page = self.candle_evidence(instrument, period, start, end).await?;
+            total = total.checked_add(page.bytes.len()).context("T-Bank evidence size overflow")?;
+            ensure!(total <= MAX_HISTORY_BYTES, "T-Bank evidence budget exceeded");
+            bars.extend(decode(&page.bytes, mapping, start, end, page.received_at)?);
+            ensure!(bars.len() <= 1_000_000, "T-Bank history bar budget exceeded");
+            evidence.push(page);
+        }
+        ordered(&bars)?;
+        Ok(CandleHistory { bars, evidence })
     }
 
     pub(crate) async fn post(&self, service: &str, method: &str, body: Value) -> anyhow::Result<Value> {
@@ -343,6 +428,21 @@ mod tests {
         assert!(windows[..2].iter().all(|(_, b)| b.as_nanosecond() % 60_000_000_000 == 0));
         assert!(history_windows(mapping(), from, to, 2).is_err());
         assert!(history_windows(mapping(), to, from, 3).is_err());
+    }
+
+    #[test]
+    fn evidence_replay_rejects_tampering_and_wrong_environment() {
+        let (from, to, received_at) = window();
+        let bytes = br#"{"candles":[]}"#.to_vec();
+        let page = CandleEvidence { environment: Environment::Sandbox, instrument: "uid".into(),
+            interval: interval(1).unwrap().into(), from, to, received_at,
+            sha256: evidence_digest(&bytes), bytes };
+        let mut history = CandleHistory { bars: vec![], evidence: vec![page] };
+        assert!(history.replay(Environment::Sandbox, "uid", mapping(), from, to).unwrap().is_empty());
+        assert!(history.replay(Environment::Production, "uid", mapping(), from, to).is_err());
+        assert!(history.replay(Environment::Sandbox, "other", mapping(), from, to).is_err());
+        history.evidence[0].bytes.push(b' ');
+        assert!(history.replay(Environment::Sandbox, "uid", mapping(), from, to).is_err());
     }
 
     #[test]
