@@ -40,8 +40,9 @@ use nautilus_model::{
         SyntheticInstrument,
     },
     orders::{Order, OrderAny},
-    position::Position,
-    types::Currency,
+    position::{Position, PositionReplayEvent},
+    reports::deferred_execution_fee_key,
+    types::{Currency, Money},
 };
 #[cfg(feature = "defi")]
 use nautilus_model::{
@@ -2595,6 +2596,10 @@ impl DatabaseQueries {
         let persisted = AccountAny::from_events(&events)?;
         persisted.validate_deferred_fee_event(&account_event)?;
         Self::validate_fee_position_predecessors(&mut transaction, trader_id, &positions, &previous_positions).await?;
+        Self::validate_cash_fee_execution(
+            &mut transaction, trader_id, account_event.account_id, &execution_key, fee,
+            &positions, &previous_positions,
+        ).await?;
         let event_id = account_event.event_id.to_string();
         let account_id = account_event.account_id.to_string();
         // A fee receipt must be append-only, not an update of an older event.
@@ -2636,6 +2641,106 @@ impl DatabaseQueries {
                 Err(_) => "receipt lookup failed",
             };
             anyhow::bail!("fee settlement COMMIT failed: {error}; {outcome}; reload canonical state before retry");
+        }
+        Ok(())
+    }
+
+    // Tie a calculated cash receipt to one original persisted execution.
+    // The snapshots have already passed canonical replay and predecessor checks.
+    async fn validate_cash_fee_execution(
+        transaction: &mut Transaction<'_, Postgres>,
+        trader_id: &TraderId,
+        account_id: AccountId,
+        execution_key: &str,
+        fee: Money,
+        positions: &[PositionSnapshot],
+        previous_positions: &[PositionSnapshot],
+    ) -> anyhow::Result<()> {
+        let mut fragments = Vec::<OrderFilled>::with_capacity(2);
+        for (replacement, previous) in positions.iter().zip(previous_positions) {
+            let previous: Position = serde_json::from_value(
+                previous.replay_state.clone().context("missing predecessor replay")?,
+            )?;
+            let replacement: Position = serde_json::from_value(
+                replacement.replay_state.clone().context("missing replacement replay")?,
+            )?;
+            let mut covered = false;
+            for (prior, proposed) in previous.replay_events.iter().zip(replacement.replay_events.iter()) {
+                let (PositionReplayEvent::Filled(prior), PositionReplayEvent::Filled(proposed)) =
+                    (prior, proposed) else { continue; };
+                let matches_key = deferred_execution_fee_key(proposed.instrument_id, proposed.trade_id)
+                    == execution_key;
+                anyhow::ensure!(prior.commission == proposed.commission || matches_key,
+                    "cash fee transaction modifies an unrelated execution commission");
+                if matches_key {
+                    anyhow::ensure!(proposed.account_id == account_id
+                        && proposed.trader_id == *trader_id
+                        && proposed.last_qty.non_zero() && proposed.commission.is_some(),
+                        "invalid cash fee position fragment");
+                    anyhow::ensure!(fragments.len() < 2,
+                        "ambiguous cash fee execution fragments");
+                    covered = true;
+                    fragments.push(proposed.clone());
+                }
+            }
+            anyhow::ensure!(covered, "cash fee transaction contains an unrelated position");
+        }
+        let first = fragments.first().context("missing cash fee execution fragments")?;
+        let events = Self::load_order_events_on(
+            transaction, &first.client_order_id, trader_id,
+        ).await?;
+        let mut sources = events.iter().filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.trade_id == first.trade_id => Some(fill),
+            _ => None,
+        });
+        let source = sources.next().context("missing original persisted cash fee execution")?;
+        anyhow::ensure!(sources.next().is_none()
+            && !events.iter().any(|event| matches!(event, OrderEventAny::FillVoided(voided)
+                if voided.trade_id == first.trade_id)),
+            "ambiguous or voided original cash fee execution");
+        anyhow::ensure!(source.commission.is_none() && source.account_id == account_id
+            && source.trader_id == *trader_id
+            && deferred_execution_fee_key(source.instrument_id, source.trade_id) == execution_key,
+            "cash fee receipt does not identify an originally uncommissioned execution");
+        for fragment in &fragments {
+            anyhow::ensure!(fragment.account_id == source.account_id
+                && fragment.trader_id == source.trader_id
+                && fragment.strategy_id == source.strategy_id
+                && fragment.instrument_id == source.instrument_id
+                && fragment.client_order_id == source.client_order_id
+                && fragment.venue_order_id == source.venue_order_id
+                && fragment.trade_id == source.trade_id
+                && fragment.order_side == source.order_side
+                && fragment.order_type == source.order_type
+                && fragment.last_px == source.last_px
+                && fragment.currency == source.currency
+                && fragment.ts_event == source.ts_event,
+                "cash fee fragment identity differs from original execution");
+        }
+        match fragments.as_slice() {
+            [only] => {
+                anyhow::ensure!(only.event_id == source.event_id
+                    && only.last_qty == source.last_qty && only.commission == Some(fee),
+                    "cash fee differs from original execution commission or quantity");
+            }
+            [a, b] => {
+                let (closing, opening) = if a.event_id == source.event_id { (a, b) } else { (b, a) };
+                anyhow::ensure!(closing.event_id == source.event_id
+                    && opening.causation_id == Some(source.event_id)
+                    && opening.event_id != closing.event_id,
+                    "cash fee flip lacks unique execution provenance");
+                let mut charged = source.clone();
+                charged.commission = Some(fee);
+                let (expected_closing, expected_opening) = charged.split_for_position_flip(
+                    closing.last_qty, opening.position_id, opening.event_id,
+                )?;
+                anyhow::ensure!(closing.last_qty == expected_closing.last_qty
+                    && opening.last_qty == expected_opening.last_qty
+                    && closing.commission == expected_closing.commission
+                    && opening.commission == expected_opening.commission,
+                    "cash fee differs from native position fee allocation");
+            }
+            _ => anyhow::bail!("missing or ambiguous cash fee execution fragments"),
         }
         Ok(())
     }

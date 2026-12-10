@@ -2224,9 +2224,7 @@ impl ExecutionEngine {
     }
 
     fn deferred_fee_key(instrument_id: InstrumentId, trade_id: TradeId) -> String {
-        let instrument = instrument_id.to_string();
-        let trade = trade_id.to_string();
-        format!("execution.fee.v1:{}:{instrument}{}:{trade}", instrument.len(), trade.len())
+        nautilus_model::reports::deferred_execution_fee_key(instrument_id, trade_id)
     }
 
     fn publish_observed_fee_position(

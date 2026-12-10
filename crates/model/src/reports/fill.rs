@@ -25,6 +25,15 @@ use crate::{
     types::{Money, Price, Quantity},
 };
 
+/// Stable account-scoped identity of a fee-only posting for a venue execution.
+/// Length prefixes avoid ambiguous concatenation of instrument and trade IDs.
+#[must_use]
+pub fn deferred_execution_fee_key(instrument_id: InstrumentId, trade_id: TradeId) -> String {
+    let instrument = instrument_id.to_string();
+    let trade = trade_id.to_string();
+    format!("execution.fee.v1:{}:{instrument}{}:{trade}", instrument.len(), trade.len())
+}
+
 /// Represents a fill report of a single order execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]

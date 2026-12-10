@@ -3945,7 +3945,11 @@ mod serial_tests {
 
     // Exercise the real transaction and acknowledgement path, without enabling
     // the still-gated production capability on the cache adapter.
-    const FEE_RESTART_KEY: &str = "execution.fee.v1:postgres-test-flip";
+    fn fee_restart_key() -> String {
+        nautilus_model::reports::deferred_execution_fee_key(
+            InstrumentAny::CurrencyPair(audusd_sim()).id(), TradeId::from("T-PG-FEE-FLIP"),
+        )
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_postgres_fee_settlement_rollback_and_abrupt_restart() {
@@ -4008,17 +4012,24 @@ mod serial_tests {
         ) else { unreachable!() };
         let mut first = Position::new(&instrument, open);
 
-        let sell = OrderTestBuilder::new(OrderType::Market)
+        let mut sell = OrderTestBuilder::new(OrderType::Market)
             .trader_id(trader).instrument_id(instrument.id())
             .strategy_id(StrategyId::from("S-001"))
             .client_order_id(client_order_id)
             .side(OrderSide::Sell).quantity(Quantity::from("10")).build();
+        database.add_order(&sell, None).unwrap();
+        sell.apply(TestOrderEventStubs::submitted(&sell, account_id)).unwrap();
+        database.update_order(sell.last_event()).unwrap();
+        sell.apply(TestOrderEventStubs::accepted(&sell, account_id, VenueOrderId::from("V-PG-FEE-FLIP"))).unwrap();
+        database.update_order(sell.last_event()).unwrap();
         let OrderEventAny::Filled(mut source) = TestOrderEventStubs::filled(
             &sell, &instrument, Some(trade_id), Some(first_id),
             Some(Price::from("0.60000")), Some(Quantity::from("10")), None,
             None, Some(UnixNanos::from(2)), Some(account_id),
         ) else { unreachable!() };
         source.commission = None;
+        sell.apply(OrderEventAny::Filled(source.clone())).unwrap();
+        database.update_order(sell.last_event()).unwrap();
         let (closing, opening) = source.split_for_position_flip(
             first.quantity, Some(second_id), UUID4::new(),
         ).unwrap();
@@ -4043,7 +4054,7 @@ mod serial_tests {
         let fee = Money::from("5 USD");
         let receipt = if calculated {
             Some(account.settle_deferred_commission(
-                FEE_RESTART_KEY, fee, UnixNanos::from(3),
+                &fee_restart_key(), fee, UnixNanos::from(3),
             ).unwrap().unwrap())
         } else {
             None
@@ -4070,6 +4081,34 @@ mod serial_tests {
                 before.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
             ).await.unwrap_err();
             assert!(format!("{error:#}").contains("beyond the exact commission"), "{error:#}");
+
+            // The account transition is arithmetically valid, but the
+            // receipt must also match the position fees of its execution.
+            for (key, wrong_fee, expected_error) in [
+                (fee_restart_key(), Money::from("6 USD"), "native position fee allocation"),
+                ("unrelated-fee".to_owned(), fee, "unrelated execution commission"),
+            ] {
+                let mut prior = recovered.cache.accounts[&account_id].clone();
+                prior.set_calculate_account_state(true);
+                let wrong_receipt = prior.settle_deferred_commission(
+                    &key, wrong_fee, UnixNanos::from(3),
+                ).unwrap().unwrap();
+                let error = DatabaseQueries::commit_fee_settlement(
+                    &database.pool, &trader, wrong_receipt,
+                    after.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+                    before.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+                ).await.unwrap_err();
+                assert!(format!("{error:#}").contains(expected_error), "{error:#}");
+            }
+            let mut swapped = before.clone();
+            swapped[0].finalize_execution_commission(client_order_id, trade_id, Money::from("3 USD")).unwrap();
+            swapped[1].finalize_execution_commission(client_order_id, trade_id, Money::from("2 USD")).unwrap();
+            let error = DatabaseQueries::commit_fee_settlement(
+                &database.pool, &trader, receipt.clone(),
+                swapped.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+                before.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+            ).await.unwrap_err();
+            assert!(format!("{error:#}").contains("native position fee allocation"), "{error:#}");
             assert_eq!(DatabaseQueries::load_account_events(&database.pool, &account_id, &trader)
                 .await.unwrap().len(), 1);
             for position in &before {
@@ -4140,7 +4179,7 @@ mod serial_tests {
         } else {
             database.commit_position_fee_settlement(&[&after[0], &after[1]], &before).unwrap();
         }
-        assert_eq!(account.deferred_commission_posting(FEE_RESTART_KEY), calculated.then_some(fee));
+        assert_eq!(account.deferred_commission_posting(&fee_restart_key()), calculated.then_some(fee));
         // No close or extra queued persistence before the process exits.
     }
 
@@ -4154,7 +4193,7 @@ mod serial_tests {
         let mut account = recovered.cache.accounts[&account_id].clone();
         let fee = Money::from("5 USD");
         let expected_balance = Money::from(if calculated { "95 USD" } else { "100 USD" });
-        assert_eq!(account.deferred_commission_posting(FEE_RESTART_KEY), calculated.then_some(fee));
+        assert_eq!(account.deferred_commission_posting(&fee_restart_key()), calculated.then_some(fee));
         assert_eq!(account.balance(Some(Currency::USD())).unwrap().total, expected_balance);
         assert_eq!(recovered.cache.positions.len(), 2);
         for (id, qty, allocated) in [
@@ -4180,14 +4219,14 @@ mod serial_tests {
         if calculated {
             account.set_calculate_account_state(true);
             assert!(account.settle_deferred_commission(
-                FEE_RESTART_KEY, fee, UnixNanos::from(4),
+                &fee_restart_key(), fee, UnixNanos::from(4),
             ).unwrap().is_none());
             assert!(account.settle_deferred_commission(
-                FEE_RESTART_KEY, Money::from("6 USD"), UnixNanos::from(4),
+                &fee_restart_key(), Money::from("6 USD"), UnixNanos::from(4),
             ).is_err());
         } else {
             assert!(account.settle_deferred_commission(
-                FEE_RESTART_KEY, fee, UnixNanos::from(4),
+                &fee_restart_key(), fee, UnixNanos::from(4),
             ).is_err());
         }
         assert_eq!(account.balance(Some(Currency::USD())).unwrap().total, expected_balance);
