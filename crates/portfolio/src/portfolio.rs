@@ -91,6 +91,7 @@ struct PortfolioState {
     portfolio_snapshots: AHashMap<AccountId, VecDeque<PortfolioSnapshot>>,
     bond_snapshot_accounts: AHashSet<AccountId>,
     dated_futures_observation_accounts: AHashMap<AccountId, InstrumentId>,
+    dated_mixed_observation_accounts: AHashMap<AccountId, AHashSet<InstrumentId>>,
     dated_snapshot_revisions: AHashMap<AccountId, u64>,
     futures_snapshot_accounts: AHashSet<AccountId>,
     pre_position_fill_events: AHashSet<UUID4>,
@@ -229,6 +230,7 @@ impl PortfolioState {
             portfolio_snapshots: AHashMap::new(),
             bond_snapshot_accounts: AHashSet::new(),
             dated_futures_observation_accounts: AHashMap::new(),
+            dated_mixed_observation_accounts: AHashMap::new(),
             dated_snapshot_revisions: AHashMap::new(),
             futures_snapshot_accounts: AHashSet::new(),
             pre_position_fill_events: AHashSet::new(),
@@ -380,9 +382,30 @@ impl Portfolio {
         anyhow::ensure!(self.cache.borrow().is_isolated_futures_account(&account, instrument),
             "futures observation account is not isolated");
         let mut state = self.inner.borrow_mut();
-        anyhow::ensure!(state.dated_futures_observation_accounts.get(&account)
-            .is_none_or(|id| *id == instrument), "conflicting futures observation owner");
+        anyhow::ensure!(!state.dated_mixed_observation_accounts.contains_key(&account)
+            && state.dated_futures_observation_accounts.get(&account)
+                .is_none_or(|id| *id == instrument), "conflicting futures observation owner");
         state.dated_futures_observation_accounts.insert(account, instrument);
+        Ok(())
+    }
+
+    /// Register the explicit mixed financial owner before native observations.
+    /// These observations are already reflected in the financial wallet and
+    /// order cache and must not invoke generic Portfolio accounting again.
+    ///
+    /// # Errors
+    /// Rejects non-isolated caches, duplicate instruments or conflicting owners.
+    pub fn register_dated_mixed_observations(&self, account: AccountId,
+        instruments: &[InstrumentId]) -> anyhow::Result<()> {
+        anyhow::ensure!(self.cache.borrow().is_isolated_mixed_account(&account, instruments),
+            "mixed observation account is not isolated");
+        let allowed: AHashSet<_> = instruments.iter().copied().collect();
+        anyhow::ensure!(allowed.len() == instruments.len(), "duplicate mixed observation instrument");
+        let mut state = self.inner.borrow_mut();
+        anyhow::ensure!(!state.dated_futures_observation_accounts.contains_key(&account)
+            && state.dated_mixed_observation_accounts.get(&account).is_none_or(|prior| prior == &allowed),
+            "conflicting mixed observation owner");
+        state.dated_mixed_observation_accounts.insert(account, allowed);
         Ok(())
     }
 
@@ -4101,17 +4124,20 @@ fn update_order(
     event: &OrderEventAny,
     source: OrderUpdateSource,
 ) {
+    if event.account_id().is_some_and(|account| {
+        let state = inner.borrow();
+        state.dated_futures_observation_accounts.get(&account) == Some(&event.instrument_id())
+            || state.dated_mixed_observation_accounts.get(&account)
+                .is_some_and(|instruments| instruments.contains(&event.instrument_id()))
+    }) {
+        // The dated owner already applied the wallet and cache transition.
+        // Never recalculate margin or book cash from these topic observations.
+        return;
+    }
     if cache.borrow().instrument(&event.instrument_id()).is_some_and(|instrument|
         instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
     {
         log::error!("Ignoring generic bond portfolio order event; dated financial accounting required");
-        return;
-    }
-    if event.account_id().is_some_and(|account| {
-        inner.borrow().dated_futures_observation_accounts.get(&account) == Some(&event.instrument_id())
-    }) {
-        // The dated owner already applied the wallet and cache transition.
-        // Never recalculate margin or book cash from these topic observations.
         return;
     }
     let mut mark_pre_position_fill_event = None;

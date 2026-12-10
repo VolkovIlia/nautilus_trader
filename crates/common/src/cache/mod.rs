@@ -4818,14 +4818,58 @@ impl Cache {
 
     fn validate_dated_order_observations(&self, account: AccountId,
         events: &[OrderEventAny], class: InstrumentClass, instrument_id: Option<InstrumentId>) -> anyhow::Result<()> {
-        anyhow::ensure!(self.is_isolated_dated_account(&account, class, instrument_id), "dated order cache is not isolated");
+        self.validate_order_observation_batch(account, events, |id| {
+            self.instrument(&id).is_some_and(|instrument|
+                instrument.instrument_class() == class && instrument_id.is_none_or(|id| id == instrument.id()))
+        })
+    }
+
+    /// Check that only registered instruments have native order mirrors on
+    /// the dedicated mixed account; no generic positions or persistence.
+    #[must_use]
+    pub fn is_isolated_mixed_account(&self, account: &AccountId, instruments: &[InstrumentId]) -> bool {
+        !instruments.is_empty() && instruments.iter().all(|id| self.instrument(id).is_some_and(|instrument|
+            matches!(instrument.instrument_class(), InstrumentClass::Spot | InstrumentClass::Bond
+                | InstrumentClass::Future | InstrumentClass::Option)))
+            && self.database.is_none()
+            && self.positions(None, None, None, Some(account), None).is_empty()
+            && self.orders(None, None, None, Some(account), None).iter()
+                .all(|order| instruments.contains(&order.instrument_id()))
+    }
+
+    /// Validate a mixed-instrument batch against an explicit account allowlist.
+    ///
+    /// # Errors
+    /// Rejects unregistered instruments, persistence, generic positions,
+    /// mismatched ownership, invalid transitions and conflicting order IDs.
+    pub fn validate_mixed_order_observations(&self, account: AccountId,
+        instruments: &[InstrumentId], events: &[OrderEventAny]) -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_isolated_mixed_account(&account, instruments),
+            "mixed order cache is not isolated");
+        self.validate_order_observation_batch(account, events, |id| instruments.contains(&id))
+    }
+
+    /// Apply a preflighted batch without dispatching generic financial effects.
+    ///
+    /// # Errors
+    /// Rejects invalid mixed order observations or cache mutations.
+    pub fn apply_mixed_order_observations(&mut self, account: AccountId,
+        instruments: &[InstrumentId], events: &[OrderEventAny]) -> anyhow::Result<()> {
+        self.validate_mixed_order_observations(account, instruments, events)?;
+        self.commit_dated_order_observations(events)
+    }
+
+    fn validate_order_observation_batch(&self, account: AccountId,
+        events: &[OrderEventAny], accepts: impl Fn(InstrumentId) -> bool) -> anyhow::Result<()> {
+        anyhow::ensure!(self.database.is_none()
+            && self.positions(None, None, None, Some(&account), None).is_empty()
+            && self.orders(None, None, None, Some(&account), None).iter()
+                .all(|order| accepts(order.instrument_id())), "dated order cache is not isolated");
         let mut snapshots: AHashMap<ClientOrderId, OrderAny> = AHashMap::new();
         let mut venues = AHashMap::new();
         for event in events {
             let id = event.client_order_id();
-            anyhow::ensure!(event.account_id() == Some(account)
-                && self.instrument(&event.instrument_id()).is_some_and(|instrument|
-                    instrument.instrument_class() == class && instrument_id.is_none_or(|id| id == instrument.id())),
+            anyhow::ensure!(event.account_id() == Some(account) && accepts(event.instrument_id()),
                 "dated observation identity mismatch");
             anyhow::ensure!(matches!(event, OrderEventAny::Accepted(_) | OrderEventAny::Canceled(_)
                 | OrderEventAny::Expired(_) | OrderEventAny::Filled(_)), "unsupported dated observation");
@@ -4834,6 +4878,8 @@ impl Cache {
                 None => self.order_owned(&id).ok_or_else(|| anyhow::anyhow!("missing dated order mirror"))?,
             };
             anyhow::ensure!(snapshot.instrument_id() == event.instrument_id()
+                && snapshot.trader_id() == event.trader_id()
+                && snapshot.strategy_id() == event.strategy_id()
                 && snapshot.account_id().is_none_or(|id| id == account),
                 "dated order mirror account/instrument mismatch");
             if let OrderEventAny::Filled(fill) = event {

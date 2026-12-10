@@ -20217,3 +20217,54 @@ fn everdeep_bond_definition_roundtrip_in_native_cache() {
     assert!(persistent.add_bond_definition(bond, &book).is_err());
     assert!(persistent.instrument(&instrument).is_none());
 }
+
+
+#[rstest]
+fn mixed_order_observation_batch_validates_all_instruments_before_mutation(audusd_sim: CurrencyPair) {
+    use nautilus_model::{
+        financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
+        instruments::Bond,
+    };
+    let mut cache = Cache::new(None, None);
+    let account = AccountId::from("SIM-001");
+    let stock = audusd_sim.id;
+    let bond_id = InstrumentId::from("OFZ.SIM");
+    let currency: Currency = "RUB".parse().unwrap();
+    let book = TermsBook::new(vec![DatedTerms {
+        id: "bond".into(), instrument: bond_id, effective_from: 1_u64.into(), effective_to: None,
+        available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+        money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+            price_increment: dec!(0.01), margin: MarginRates::default(),
+            quotation: QuoteConvention::CleanPercent { nominal: dec!(1000),
+                nominal_currency: currency, nominal_fx: None } },
+    }]).unwrap();
+    let bond = Bond::new(bond_id, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
+        2_u64.into(), 2_u64.into(), 2, &book).unwrap();
+    cache.add_bond_definition(bond, &book).unwrap();
+    cache.add_instrument(InstrumentAny::CurrencyPair(audusd_sim)).unwrap();
+    let make = |instrument, id: &str| OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument).client_order_id(ClientOrderId::from(id))
+        .side(OrderSide::Buy).price(Price::from("1")).quantity(Quantity::from(2)).build();
+    let a = make(stock, "MIX-A");
+    let b = make(bond_id, "MIX-B");
+    cache.add_order(a.clone(), None, None, false).unwrap();
+    cache.add_order(b.clone(), None, None, false).unwrap();
+    let accept = |order: &OrderAny, venue: &str| OrderEventAny::Accepted(OrderAccepted::new(
+        order.trader_id(), order.strategy_id(), order.instrument_id(), order.client_order_id(),
+        VenueOrderId::from(venue), account, UUID4::new(), 3_u64.into(), 3_u64.into(), false));
+    let events = vec![accept(&a, "MIX-V-A"), accept(&b, "MIX-V-B")];
+    let ids = [stock, bond_id];
+    assert!(cache.apply_mixed_order_observations(account, &[stock], &events).is_err());
+    assert_eq!(cache.order(&a.client_order_id()).unwrap().status(), OrderStatus::Initialized);
+    assert_eq!(cache.order(&b.client_order_id()).unwrap().status(), OrderStatus::Initialized);
+    let conflicting = vec![events[0].clone(), accept(&b, "MIX-V-A")];
+    assert!(cache.apply_mixed_order_observations(account, &ids, &conflicting).is_err());
+    assert_eq!(cache.order(&a.client_order_id()).unwrap().status(), OrderStatus::Initialized);
+    cache.validate_mixed_order_observations(account, &ids, &events).unwrap();
+    cache.apply_mixed_order_observations(account, &ids, &events).unwrap();
+    assert_eq!(cache.order(&a.client_order_id()).unwrap().status(), OrderStatus::Accepted);
+    assert_eq!(cache.order(&b.client_order_id()).unwrap().status(), OrderStatus::Accepted);
+    assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
+    assert!(cache.is_isolated_mixed_account(&account, &ids));
+    assert!(!cache.is_isolated_mixed_account(&account, &[stock]));
+}
