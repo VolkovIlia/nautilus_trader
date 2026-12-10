@@ -370,8 +370,17 @@ impl ExecutionClient for TBankReconciliationClient{
                     let verified=instruments.iter().find(|v|v.manifest.mapping.instrument==cmd.instrument_id)
                         .context("missing verified execution instrument")?;
                     if obs.lots_executed>0 && !obs.status.is_terminal(){
-                        publish_execution_facts(&owner,id,verified,source_client,&sender)?;
-                        // Do not fabricate financial fills for active partial orders.
+                        // The actual order report admits venue acceptance before
+                        // the authoritative execution facts reach the engine.
+                        // Validate the full retained prefix before either dispatch.
+                        let facts=owner.retained_execution_facts(id,verified)?;
+                        let batch=nautilus_common::messages::execution::ExecutionFactBatch{
+                            client_id:source_client,facts};
+                        batch.validate()?;
+                        sender.send(ExecutionEvent::Report(ExecutionReport::Order(Box::new(report))))
+                            .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
+                        sender.send(ExecutionEvent::Report(ExecutionReport::Facts(Box::new(batch))))
+                            .map_err(|_|anyhow::anyhow!("execution fact receiver closed"))?;
                         return Ok::<(),anyhow::Error>(());
                     }
                     let fills=owner.fills_for_observation(account,id,&obs,verified,pages).await?;
