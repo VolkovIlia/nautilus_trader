@@ -2443,6 +2443,33 @@ impl DatabaseQueries {
         .fetch_one(&mut *transaction)
         .await?;
         anyhow::ensure!(owns_account, "missing trader-owned account history");
+        let receipt = account_event.info.as_ref()
+            .and_then(|info| info.get("execution.deferred_fee.v1"))
+            .ok_or_else(|| anyhow::anyhow!("missing fee receipt"))?;
+        let (execution_key, fee): (String, nautilus_model::types::Money) =
+            serde_json::from_value(receipt.clone())?;
+        anyhow::ensure!(!execution_key.is_empty() && execution_key.len() <= 4096,
+            "invalid fee settlement execution identity");
+        // Reject already committed identities rather than replacing a balance
+        // with a potentially stale snapshot. Recovery must reload the receipt
+        // and canonical account before attempting another settlement.
+        let prior: Vec<String> = sqlx::query_scalar(
+            r#"SELECT (info->'execution.deferred_fee.v1')::text
+                FROM "account_event"
+                WHERE account_id = $1 AND trader_id = $2
+                  AND info->'execution.deferred_fee.v1'->>0 = $3"#,
+        )
+        .bind(account_event.account_id.to_string())
+        .bind(trader_id.to_string())
+        .bind(&execution_key)
+        .fetch_all(&mut *transaction)
+        .await?;
+        for value in prior {
+            let (_, existing_fee): (String, nautilus_model::types::Money) =
+                serde_json::from_str(&value)?;
+            anyhow::ensure!(existing_fee == fee, "conflicting persisted fee receipt");
+            anyhow::bail!("fee receipt already committed; reload canonical account before retry");
+        }
         let mut seen = std::collections::HashSet::new();
         for position in &positions {
             anyhow::ensure!(seen.insert(position.position_id),
