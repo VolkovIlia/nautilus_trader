@@ -1640,6 +1640,15 @@ impl ExecutionEngine {
             {
                 return Ok(());
             }
+            let Some(source) = order.events().into_iter().find_map(|event| match event {
+                OrderEventAny::Filled(fill) if fill.trade_id == report.trade_id => Some(fill.clone()),
+                _ => None,
+            }) else { return Ok(()); };
+            if source.commission.is_some() || source.last_qty != report.last_qty
+                || source.last_px != report.last_px || source.ts_event != report.ts_event
+            {
+                return Ok(());
+            }
             let position_id = if cache.resolve_oms_type(order.strategy_id(), Some(client_id)) == OmsType::Hedging {
                 let source_id = order.events().into_iter().find_map(|event| match event {
                     OrderEventAny::Filled(fill) if fill.trade_id == report.trade_id => fill.position_id,
@@ -1659,7 +1668,9 @@ impl ExecutionEngine {
                 || (fragments.iter().all(|fill| fill.commission.is_some())
                     && !Self::needs_deferred_cash_posting(&cache, report))
                 || fragments.iter().any(|fill| {
-                    fill.account_id != report.account_id
+                    (fill.event_id != source.event_id
+                        && fill.causation_id != Some(source.event_id))
+                        || fill.account_id != report.account_id
                         || fill.instrument_id != report.instrument_id
                         || fill.venue_order_id != report.venue_order_id
                         || fill.last_px != report.last_px
