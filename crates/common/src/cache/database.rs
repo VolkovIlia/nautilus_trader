@@ -767,6 +767,7 @@ pub trait CacheDatabaseAdapter {
         &self,
         _account: &AccountAny,
         _positions: &[&Position],
+        _previous_positions: &[Position],
     ) -> anyhow::Result<()> {
         anyhow::bail!("atomic fee settlement is not supported by this backing")
     }
