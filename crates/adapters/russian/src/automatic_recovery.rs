@@ -9,7 +9,7 @@ use nautilus_common::{cache::CacheView,clock::Clock,live::sender::EventSender,
     messages::{ExecutionEvent,execution::ExecutionReport},timer::{TimeEvent,TimeEventCallback}};
 use nautilus_core::UUID4;
 use nautilus_live::task::TaskSpawner;
-use nautilus_model::{enums::OrderStatus,identifiers::{AccountId,InstrumentId,TraderId},orders::{Order,OrderAny},
+use nautilus_model::{enums::OrderStatus,identifiers::{AccountId,InstrumentId,TraderId},orders::Order,
     types::AccountBalance};
 use rust_decimal::Decimal;
 use tokio::sync::Mutex;
@@ -72,21 +72,15 @@ impl AutoRecovery{
             recovery::verify_reported_cash_account(&native)?;
             let mut positions=HashMap::<InstrumentId,Decimal>::new();
             for position in cache.positions(None,None,None,Some(&self.account),None){
+                ensure!(position.trader_id==self.trader&&position.account_id==self.account,
+                    "foreign native position in automatic recovery");
                 if !position.signed_qty.is_zero(){
                     ensure!(positions.insert(position.instrument_id,position.signed_qty).is_none(),
                         "split native position ownership");
                 }
             }
-            let mut snapshots=Vec::<(UUID4,OrderAny)>::with_capacity(requests.len());
-            for id in &requests{
-                let intent=owner.journal().order(*id).context("retained intent missing")?;
-                let order=cache.try_order_owned(&intent.client_order_id())?;
-                ensure!(order.account_id()==Some(self.account)&&order.trader_id()==self.trader
-                    &&order.instrument_id()==intent.instrument()&&order.client_order_id()==intent.client_order_id()
-                    &&cache.client_id(&order.client_order_id())==Some(&self.client_id),
-                    "cached order ownership conflicts with retained intent");
-                snapshots.push((*id,order));
-            }
+            let snapshots=recovery::capture_retained_orders(
+                owner.journal(),&cache,self.account,self.trader,self.client_id,None)?;
             let evidence=recovery::RecoveryFeeEvidence::capture(&cache,self.account,&snapshots)?;
             (native,positions,snapshots,evidence)
         };
