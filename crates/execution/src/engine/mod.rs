@@ -1007,6 +1007,10 @@ impl ExecutionEngine {
 
         self.cache.borrow_mut().reload().await?;
 
+        let checkpoint = self.cache.borrow().load_execution_fact_checkpoint()?;
+        self.execution_facts.restore(checkpoint.unwrap_or_default())?;
+
+
         // Snapshot before iterating: `get_or_init_own_order_book` re-enters `self.cache.borrow_mut()`.
         let own_book_entries: Vec<(InstrumentId, OwnBookOrder)> = {
             let mut cache = self.cache.borrow_mut();
@@ -1100,6 +1104,12 @@ impl ExecutionEngine {
         }
         let delta = self.execution_facts.admit(batch)?;
         if !delta.facts.is_empty() {
+            // Observation authority is independent of position application.
+            // The broker journal remains authoritative for recovery; Cache
+            // persistence does not guarantee a durable transaction.
+            self.cache.borrow_mut().save_execution_fact_checkpoint(
+                &self.execution_facts.checkpoint(),
+            )?;
             msgbus::publish_any(
                 nautilus_common::messages::execution::EXECUTION_FACT_TOPIC.into(), &delta);
         }
