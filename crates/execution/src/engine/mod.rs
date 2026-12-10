@@ -1155,6 +1155,24 @@ impl ExecutionEngine {
         self.execution_facts.source_ids()
     }
 
+    /// Verify the refreshed retained-order journal of a registered client.
+    /// This check does not establish complete account coverage or permit trading.
+    ///
+    /// # Errors
+    /// Rejects missing, conflicting or out-of-scope execution observations.
+    pub fn verify_retained_execution_source(
+        &self,
+        client_id: ClientId,
+        facts: &[nautilus_model::reports::ExecutionFillFact],
+    ) -> anyhow::Result<()> {
+        let client = self.clients.get(&client_id)
+            .ok_or_else(|| anyhow::anyhow!("execution fact source {client_id} is not registered"))?;
+        anyhow::ensure!(facts.iter().all(|fact| fact.account_id == client.account_id
+            && client.handles_order_venue(fact.instrument_id.venue)),
+            "retained execution journal outside source {client_id} scope");
+        self.execution_facts.verify_retained_source(client_id, facts)
+    }
+
     /// Validate that a startup mass status is complete and belongs to its
     /// requested execution client and registered account.
     ///
