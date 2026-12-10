@@ -803,6 +803,7 @@ struct State {
     attempted_margin_calls: Option<Vec<MixedMarginCall>>,
     next_sample: usize,
     opened: bool,
+    recovered_at: Option<UnixNanos>,
 }
 
 #[derive(Debug)]
@@ -850,7 +851,7 @@ impl State {
             #[cfg(unix)]
             pending_checkpoint_at: None,
             samples: Vec::new(), failed: false,
-            cash_default_nanos: None, attempted_margin_calls: None, next_sample: 0, opened: false }
+            cash_default_nanos: None, attempted_margin_calls: None, next_sample: 0, opened: false, recovered_at: None }
     }
 }
 impl DatedMixedModule {
@@ -1674,6 +1675,7 @@ impl DatedMixedModule {
         state.samples = samples;
         state.next_sample = next_sample;
         state.opened = true;
+        state.recovered_at = Some(at);
         self.published.set(published);
         Ok(())
     }
@@ -3476,7 +3478,12 @@ impl SimulationModule for DatedMixedModule {
                 && self.next_boundary(&state.committed).is_none() })
     }
 
-    fn scheduled_deadlines(&self) -> Vec<UnixNanos> { self.deadlines.clone() }
+    fn scheduled_deadlines(&self) -> Vec<UnixNanos> {
+        match self.state.borrow().recovered_at {
+            Some(at) => self.deadlines.iter().copied().filter(|due| *due > at).collect(),
+            None => self.deadlines.clone(),
+        }
+    }
 
     fn next_dynamic_deadline(&self) -> Option<UnixNanos> {
         let state = self.state.borrow();
@@ -3489,15 +3496,31 @@ impl SimulationModule for DatedMixedModule {
     }
 
     fn prepare_portfolio(&self, _: &Portfolio, start: UnixNanos, end: UnixNanos, streaming: bool) -> anyhow::Result<()> {
-        ensure!(!streaming && !self.state.borrow().opened
-            && self.deadlines.iter().all(|at| start < *at && *at <= end)
+        let state = self.state.borrow();
+        ensure!(!streaming && !state.failed && state.pending.is_none()
             && self.samples.last().is_some_and(|sample| sample.at == end),
-            "mixed replay requires opening, explicit final marks and bounded nonstreaming schedule");
+            "mixed replay requires healthy bounded nonstreaming schedule");
+        if let Some(at) = state.recovered_at {
+            ensure!(state.opened && at == start && start < end
+                && self.next_boundary(&state.committed).is_none_or(|due| due > start)
+                && self.samples.get(state.next_sample).is_none_or(|sample| sample.at > start)
+                && self.deadlines.iter().filter(|due| **due > start).all(|due| *due <= end),
+                "invalid recovered mixed schedule");
+        } else {
+            ensure!(!state.opened && self.deadlines.iter().all(|at| start < *at && *at <= end),
+                "invalid fresh mixed schedule");
+        }
         Ok(())
     }
 
     fn open_portfolio(&self, _: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
         let mut state = self.state.borrow_mut();
+        if let Some(recovered_at) = state.recovered_at {
+            ensure!(state.opened && !state.failed && state.pending.is_none() && at == recovered_at,
+                "invalid mixed recovery opening");
+            // Native wallet reconciliation must precede installation.
+            return Ok(());
+        }
         ensure!(!state.opened && state.committed.projection.revision() == 0, "invalid mixed opening");
         let sample = value_account(&state.committed.projection, &state.committed.orders,
             &self.book, self.account, self.opening.currency, &[], at, self.max_mark_age_ns)?;
