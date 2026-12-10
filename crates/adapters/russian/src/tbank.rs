@@ -581,6 +581,13 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
         ("InstrumentsService", "TradingSchedules" | "Shares" | "Bonds" | "Etfs" | "Futures"
             | "Currencies" | "ShareBy" | "BondBy" | "EtfBy" | "FutureBy" | "CurrencyBy") =>
             (RequestClass::Reference, true),
+        // Reconciliation is read-only even though Invest REST uses POST.
+        // Keep mutations excluded; an unknown method is never retried.
+        ("SandboxService", "GetSandboxOrderState" | "GetSandboxOrders"
+            | "GetSandboxOperationsByCursor" | "GetSandboxPortfolio"
+            | "GetSandboxPositions" | "GetSandboxWithdrawLimits"
+            | "GetSandboxAccounts" | "GetSandboxStopOrders") =>
+            (RequestClass::Execution, true),
         ("MarketDataService", _) => (RequestClass::Market, false),
         ("InstrumentsService", _) => (RequestClass::Reference, false),
         _ => (RequestClass::Execution, false),
@@ -1054,6 +1061,12 @@ mod tests {
             assert_eq!(request_policy("SandboxService", method), (RequestClass::Execution, false));
             assert_eq!(request_policy("OrdersService", method), (RequestClass::Execution, false));
         }
+        for method in ["GetSandboxOrderState", "GetSandboxOrders", "GetSandboxOperationsByCursor",
+            "GetSandboxPortfolio", "GetSandboxPositions"] {
+            assert_eq!(request_policy("SandboxService", method), (RequestClass::Execution, true));
+        }
+        assert_eq!(request_policy("SandboxService", "CancelSandboxOrder"), (RequestClass::Execution, false));
+        assert_eq!(request_policy("SandboxService", "UnknownMethod"), (RequestClass::Execution, false));
         assert_eq!(request_policy("MarketDataService", "UnknownMethod"), (RequestClass::Market, false));
     }
 
