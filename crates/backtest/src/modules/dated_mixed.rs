@@ -743,6 +743,8 @@ struct Ledger {
 struct State {
     committed: Ledger,
     pending: Option<Ledger>,
+    #[cfg(unix)]
+    pending_checkpoint_at: Option<UnixNanos>,
     samples: Vec<MixedAccountSnapshot>,
     failed: bool,
     cash_default_nanos: Option<i128>,
@@ -768,6 +770,8 @@ pub struct DatedMixedModule {
     runtime_cache: RefCell<Option<(Rc<RefCell<Cache>>, Vec<InstrumentId>)>>,
     published: Cell<usize>,
     publishing: Cell<bool>,
+    #[cfg(unix)]
+    recovery: RefCell<Option<(std::path::PathBuf, Option<nautilus_model::financial::RecoveryHead>)>>,
 }
 // Automatic matching fees are quoted per whole native unit. Reject a
 // fractional slice instead of truncating it and understating the fee.
@@ -788,7 +792,10 @@ fn native(value: ExactMoney) -> anyhow::Result<Money> {
 }
 impl State {
     fn new(initial: Ledger) -> Self {
-        Self { committed: initial, pending: None, samples: Vec::new(), failed: false,
+        Self { committed: initial, pending: None,
+            #[cfg(unix)]
+            pending_checkpoint_at: None,
+            samples: Vec::new(), failed: false,
             cash_default_nanos: None, attempted_margin_calls: None, next_sample: 0, opened: false }
     }
 }
@@ -1257,7 +1264,38 @@ impl DatedMixedModule {
             actions: config.actions, samples: config.samples, max_mark_age_ns: config.max_mark_age_ns,
             deadlines: deadlines.into_iter().collect(), market_instruments, expiries,
             state: RefCell::new(State::new(initial.clone())), initial,
-            runtime_cache: RefCell::new(None), published: Cell::new(0), publishing: Cell::new(false) })
+            runtime_cache: RefCell::new(None), published: Cell::new(0), publishing: Cell::new(false),
+            #[cfg(unix)]
+            recovery: RefCell::new(None),
+        })
+    }
+
+    /// Opt in to durable financial checkpoints for a fresh mixed replay.
+    /// This does not resume a full simulation: depth, action cursors, clearing
+    /// schedule and native cache state are not part of the financial package.
+    ///
+    /// # Errors
+    /// Rejects an already opened replay or a directory with an existing head.
+    #[cfg(unix)]
+    pub fn enable_financial_checkpoints(&self, directory: std::path::PathBuf)
+        -> anyhow::Result<()> {
+        ensure!(!self.state.borrow().opened && self.recovery.borrow().is_none()
+            && directory.is_dir(), "invalid mixed recovery configuration");
+        ensure!(FuturesOrderReservations::read_recovery_head(&directory)?.is_none(),
+            "mixed checkpoint directory already contains a recovery head");
+        *self.recovery.borrow_mut() = Some((directory, None));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn checkpoint_financial(&self, ledger: &Ledger, at: UnixNanos) -> anyhow::Result<()> {
+        let mut recovery = self.recovery.borrow_mut();
+        if let Some((directory, head)) = recovery.as_mut() {
+            let committed = ledger.orders.commit_recovery_head(directory, &ledger.projection,
+                &self.book, at, head.as_ref())?;
+            *head = Some(committed);
+        }
+        Ok(())
     }
 
     /// Opening native wallet balances.
@@ -1502,6 +1540,8 @@ impl DatedMixedModule {
         let update = self.wallet_update(&state.committed, &mut next, at)?;
         risk.admit_mixed_runtime_order(self.account, command.instrument_id, at, prior, notional, allowed)?;
         state.pending = Some(next);
+        #[cfg(unix)]
+        { state.pending_checkpoint_at = Some(at); }
         Ok(update)
     }
 
@@ -1534,6 +1574,8 @@ impl DatedMixedModule {
         next.runtime_orders.remove(&id);
         let update = self.wallet_update(&state.committed, &mut next, at)?;
         state.pending = Some(next);
+        #[cfg(unix)]
+        { state.pending_checkpoint_at = Some(at); }
         Ok(update)
     }
 
@@ -2801,6 +2843,8 @@ impl SimulationModule for DatedMixedModule {
         ensure!(!state.opened && state.committed.projection.revision() == 0, "invalid mixed opening");
         let sample = value_account(&state.committed.projection, &state.committed.orders,
             &self.book, self.account, self.opening.currency, &[], at, self.max_mark_age_ns)?;
+        #[cfg(unix)]
+        self.checkpoint_financial(&state.committed, at)?;
         state.samples.push(sample);
         state.opened = true;
         Ok(())
@@ -2862,12 +2906,16 @@ impl SimulationModule for DatedMixedModule {
         }
         let update = self.wallet_update(&state.committed, &mut next, at)?;
         state.pending = Some(next);
+        #[cfg(unix)]
+        { state.pending_checkpoint_at = Some(at); }
         Ok(SimulationModuleResult::IsolatedFuturesWallet(update))
     }
 
     fn acknowledge(&self, outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
         let mut state = self.state.borrow_mut();
         let pending = state.pending.take();
+        #[cfg(unix)]
+        let checkpoint_at = state.pending_checkpoint_at.take();
         if state.failed || outcomes != [AccountAdjustmentOutcome::Applied] || pending.is_none() {
             state.failed = true;
             anyhow::bail!("mixed wallet acknowledgement failed; reset required");
@@ -2878,6 +2926,17 @@ impl SimulationModule for DatedMixedModule {
             return Err(error.context("mixed wallet applied but order mirror failed; reset required"));
         }
         state.committed = pending;
+        // The native wallet and mirror have already acknowledged the change.
+        // On persistence failure stop the replay; never roll back only one owner.
+        #[cfg(unix)]
+        if self.recovery.borrow().is_some() {
+            let result = checkpoint_at.context("missing mixed acknowledgement clock")
+                .and_then(|at| self.checkpoint_financial(&state.committed, at));
+            if let Err(error) = result {
+                state.failed = true;
+                return Err(error.context("mixed wallet applied but checkpoint failed; replay stopped"));
+            }
+        }
         Ok(())
     }
 
@@ -2893,6 +2952,9 @@ impl SimulationModule for DatedMixedModule {
     }
 
     fn reset(&self) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        ensure!(self.recovery.borrow().as_ref().is_none_or(|(_, head)| head.is_none()),
+            "checkpointed mixed replay requires a fresh module and directory");
         *self.state.borrow_mut() = State::new(self.initial.clone());
         self.published.set(0);
         self.publishing.set(false);
