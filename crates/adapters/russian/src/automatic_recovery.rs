@@ -9,7 +9,7 @@ use nautilus_common::{cache::CacheView,clock::Clock,live::sender::EventSender,
     messages::{ExecutionEvent,execution::ExecutionReport},timer::{TimeEvent,TimeEventCallback}};
 use nautilus_core::UUID4;
 use nautilus_live::task::TaskSpawner;
-use nautilus_model::{identifiers::{AccountId,InstrumentId,TraderId},orders::{Order,OrderAny},
+use nautilus_model::{enums::OrderStatus,identifiers::{AccountId,InstrumentId,TraderId},orders::{Order,OrderAny},
     types::AccountBalance};
 use rust_decimal::Decimal;
 use tokio::sync::Mutex;
@@ -82,7 +82,8 @@ impl AutoRecovery{
                 let intent=owner.journal().order(*id).context("retained intent missing")?;
                 let order=cache.try_order_owned(&intent.client_order_id())?;
                 ensure!(order.account_id()==Some(self.account)&&order.trader_id()==self.trader
-                    &&order.instrument_id()==intent.instrument()&&order.client_order_id()==intent.client_order_id(),
+                    &&order.instrument_id()==intent.instrument()&&order.client_order_id()==intent.client_order_id()
+                    &&cache.client_id(&order.client_order_id())==Some(&self.client_id),
                     "cached order ownership conflicts with retained intent");
                 snapshots.push((*id,order));
             }
@@ -125,8 +126,20 @@ impl AutoRecovery{
                         let report=crate::reports::order_report(account,order,&obs)?;
                         let verified=instruments.iter().find(|v|v.manifest.mapping.instrument==order.instrument())
                             .context("missing verified execution instrument")?;
-                        if obs.lots_executed>0 && !obs.status.is_terminal(){
+                        if !obs.status.is_terminal(){
+                            let facts=owner.retained_execution_facts(*id,verified)?;
+                            let complete=recovery::verify_active_fact_prefix(cached,trader,&report,&facts)?;
                             ensure!(health.is_healthy(),"private generation changed during partial recovery");
+                            // A submitted native order needs actual venue acceptance
+                            // before the execution engine can apply partial facts.
+                            // The authoritative-fill fence prevents inferred fills.
+                            if cached.status()==OrderStatus::Submitted{
+                                sender.send(ExecutionEvent::Report(ExecutionReport::Order(Box::new(report))))
+                                    .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
+                            }else if !complete && !cached.is_pending_cancel()
+                                && !cached.is_open(){
+                                anyhow::bail!("active native order requires explicit lifecycle recovery");
+                            }
                             crate::execution_client::publish_execution_facts(&owner,*id,verified,client_id,&sender)?;
                             return Ok::<(),anyhow::Error>(());
                         }
