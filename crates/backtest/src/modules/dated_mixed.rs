@@ -1149,14 +1149,22 @@ impl DatedMixedModule {
         }
         let mut fills = 0_usize;
         if policy.liquidate {
-            // Stable position identity order is an explicit simulation choice,
-            // not a claim about a broker's real liquidation priority.
+            // Deterministic simulation priority: variation-margin exposure,
+            // then premium shorts, then settled liquid cash assets.
+            // A real broker may choose a different order.
             let mut candidates: Vec<_> = ledger.projection.positions()
-                .filter(|(_, position)| !position.quantity().is_zero()
-                    && matches!(position.treatment(), PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)))
-                .map(|(id, position)| (id.to_owned(), position.instrument())).collect();
+                .filter(|(_, position)| !position.quantity().is_zero())
+                .filter_map(|(id, position)| {
+                    let priority = match position.treatment() {
+                        PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_) => 0,
+                        PositionTreatment::PremiumOption if position.quantity() < Decimal::ZERO => 1,
+                        PositionTreatment::Spot | PositionTreatment::PremiumOption => 2,
+                        _ => return None,
+                    };
+                    Some((priority, id.to_owned(), position.instrument()))
+                }).collect();
             candidates.sort_unstable();
-            'positions: for (id, instrument) in candidates {
+            'positions: for (_, id, instrument) in candidates {
                 let Some(fee) = ledger.auto_match.get(&instrument).cloned() else { continue; };
                 loop {
                     let collateral = ledger.orders.collateral(&ledger.projection, &self.book, at)?;
@@ -1188,8 +1196,12 @@ impl DatedMixedModule {
                             treatment, trade_id, delta: if preview.side == nautilus_model::enums::OrderSide::Buy {
                                 quantity } else { -quantity }, price: preview.price.as_decimal(),
                             accrued_per_bond: None, commission } };
-                    ensure!(depth.execute_futures_liquidation(&mut ledger.orders, &mut ledger.projection,
-                        &self.book, event, at, fee.max_age_ns)?.is_some(), "liquidation depth changed");
+                    if depth.execute_futures_liquidation(&mut ledger.orders, &mut ledger.projection,
+                        &self.book, event, at, fee.max_age_ns)?.is_none() {
+                        // An uneconomic cash asset slice must not consume
+                        // depth or prevent trying other positions.
+                        break;
+                    }
                     fills += 1;
                 }
             }
@@ -1759,6 +1771,68 @@ mod tests {
         let assigned = cash.stage(&short, 5_u64.into()).unwrap();
         assert_eq!(assigned.projection.balance(currency), Some(money(189).amount_nanos));
         assert_eq!(assigned.projection.position("option").unwrap().quantity(), Decimal::ZERO);
+    }
+
+    #[test]
+    fn mixed_margin_call_sells_stock_when_futures_depth_is_unavailable() {
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let future = InstrumentId::from("FUT.MOEX");
+        let stock = InstrumentId::from("STOCK.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let term = |id: &str, instrument, quotation, margin| DatedTerms { id: id.into(), instrument,
+            effective_from: 1_u64.into(), effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None, money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation, margin } };
+        let future_terms = term("future", future, QuoteConvention::Points { tick_value: Decimal::from(10) },
+            MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                maintenance_buy: Some(Decimal::from(120)), maintenance_sell: Some(Decimal::from(140)) });
+        let stock_terms = term("stock", stock, QuoteConvention::CurrencyPerUnit, MarginRates::default());
+        let delta = |instrument, side, price: &str, at: u64, seq: u64| MixedReplayAction::MarketDelta(
+            OrderBookDelta::new(instrument, BookAction::Add,
+                BookOrder::new(side, Price::from(price), Quantity::from(2), seq), 0, seq, at.into(), at.into()));
+        let mut actions = vec![MixedReplayAction::EnableMarginControl(MixedMarginPolicy {
+            at: 2_u64.into(), liquidate: true })];
+        for instrument in [future, stock] {
+            actions.push(MixedReplayAction::EnableAutoMatch(MixedAutoMatchPolicy { instrument,
+                at: 2_u64.into(), fee_per_unit: money(1), source_sha256: "b".repeat(64), max_age_ns: 1 }));
+        }
+        actions.extend([
+            MixedReplayAction::Reserve(FuturesOrderIntent { id: "future-order".into(), position_id: "future".into(),
+                instrument: future, terms_id: "future".into(), source_sha256: "a".repeat(64), formula,
+                side: Side::Buy, quantity: Decimal::from(2), limit: Decimal::from(100),
+                fee_bound: money(2), at: 2_u64.into(), expires_at: 9_u64.into() }),
+            MixedReplayAction::ReserveCash(CashOrderIntent { id: "stock-order".into(), position_id: "stock".into(),
+                instrument: stock, terms_id: "stock".into(), source_sha256: "a".repeat(64),
+                treatment: PositionTreatment::Spot, side: Side::Buy, quantity: Decimal::from(2),
+                limit: Decimal::from(50), fee_bound: money(2), at: 2_u64.into(), expires_at: 9_u64.into() }),
+            delta(future, OrderSide::Sell, "100", 3, 1),
+            delta(stock, OrderSide::Sell, "50", 3, 1),
+            delta(stock, OrderSide::Buy, "160", 5, 2),
+        ]);
+        let module = DatedMixedModule::new(MixedReplayConfig { venue, dataset: "mixed-stock-liquidation".into(),
+            opening: money(500), terms: vec![future_terms, stock_terms], actions,
+            samples: vec![], max_mark_age_ns: 0,
+            clearing: vec![FuturesClearingSession { id: "loss".into(), at: 5_u64.into(),
+                marks: vec![nautilus_model::financial::FuturesClearingMark {
+                    instrument: future, terms_id: "future".into(), source_sha256: "a".repeat(64),
+                    available_at: 5_u64.into(), price: Decimal::from(80), formula,
+                }] }],
+        }).unwrap();
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let opened = module.stage(&reserved, 3_u64.into()).unwrap();
+        assert_eq!(opened.projection.balance(currency), Some(money(396).amount_nanos));
+        let rescued = module.stage(&opened, 5_u64.into()).unwrap();
+        assert_eq!(rescued.projection.balance(currency), Some(money(314).amount_nanos));
+        assert_eq!(rescued.projection.position("stock").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(rescued.projection.position("future").unwrap().quantity(), Decimal::from(2));
+        assert!(rescued.depth[&stock].book().best_bid_price().is_none());
+        assert_eq!(rescued.margin_calls[0].before_cash_nanos, money(-4).amount_nanos);
+        assert_eq!(rescued.margin_calls[0].liquidation_fills, 1);
+        assert_eq!(rescued.orders.collateral(&rescued.projection, &module.book, 5_u64.into()).unwrap()
+            .cash_status(), FuturesCashMarginStatus::Funded);
     }
 
     #[test]

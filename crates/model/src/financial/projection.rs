@@ -1195,7 +1195,8 @@ impl FinancialProjection {
             FinancialAction::SettleDerivative(instruction) => instruction.delivery.is_none(),
             FinancialAction::ExternalCash { money, .. } => money.amount_nanos > 0,
             FinancialAction::Fill { position_id, treatment, delta, .. }
-                if matches!(treatment, PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)) =>
+                if matches!(treatment, PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)
+                    | PositionTreatment::Spot | PositionTreatment::PremiumOption) =>
                 self.positions.get(position_id).is_some_and(|prior| {
                     let quantity = prior.state.quantity();
                     !quantity.is_zero() && !delta.is_zero()

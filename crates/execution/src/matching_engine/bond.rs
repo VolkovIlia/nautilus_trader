@@ -332,8 +332,9 @@ pub fn preview_cash_futures_liquidation(
     use nautilus_model::financial::PositionTreatment;
     let position = projection.position(position_id).context("missing liquidation position")?;
     ensure!(position.instrument() == depth.instrument_id
-        && matches!(position.treatment(), PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)),
-        "liquidation position differs from derivative depth");
+        && matches!(position.treatment(), PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)
+            | PositionTreatment::Spot | PositionTreatment::PremiumOption),
+        "liquidation position differs from supported depth");
     let remaining = position.quantity();
     if remaining.is_zero() { return Ok(None); }
     ensure!(depth.book_type == BookType::L3_MBO
@@ -390,7 +391,8 @@ pub fn execute_cash_futures_liquidation(
     ensure!(*instrument == preview.instrument && *price == preview.price.as_decimal()
         && *delta == expected_delta, "liquidation evidence differs from executable slice");
     let staged = stage_fifo_consumption(depth, preview.side, preview.price, preview.quantity)?;
-    let receipt = reservations.execute_cash_liquidation(projection, terms, event, now)?;
+    let Some(receipt) = reservations.try_execute_cash_liquidation(projection, terms, event, now)?
+        else { return Ok(None); };
     *depth = staged;
     Ok(Some((preview, receipt)))
 }

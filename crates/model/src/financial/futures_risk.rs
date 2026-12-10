@@ -537,10 +537,23 @@ impl FuturesOrderReservations {
     /// mismatched evidence or duplicate trades. Financial state is atomic.
     pub fn execute_cash_liquidation(&mut self, projection: &mut FinancialProjection,
         book: &TermsBook, event: FinancialEvent, now: UnixNanos) -> anyhow::Result<FinancialReceipt> {
+        self.try_execute_cash_liquidation(projection, book, event, now)?
+            .context("cash asset liquidation would not improve maintenance coverage")
+    }
+
+    /// Try a forced reduction. In mixed mode, selling settled stock or closing
+    /// premium options is allowed only if the resulting maintenance gap
+    /// strictly improves without creating or deepening a negative cash balance.
+    /// An uneconomic slice returns None without changing state or liquidity.
+    ///
+    /// # Errors
+    /// Rejects inconsistent execution evidence or an unauthorized reduction.
+    pub fn try_execute_cash_liquidation(&mut self, projection: &mut FinancialProjection,
+        book: &TermsBook, event: FinancialEvent, now: UnixNanos) -> anyhow::Result<Option<FinancialReceipt>> {
         self.check(projection, now)?;
         ensure!(self.open.is_empty() && self.cash_open.is_empty()
             && projection.reserved_bond_orders().next().is_none(),
-            "cancel all active orders before futures liquidation");
+            "cancel all active orders before liquidation");
         let before = self.collateral(projection, book, now)?;
         ensure!(matches!(before.cash_status(), FuturesCashMarginStatus::MaintenanceDeficit
             | FuturesCashMarginStatus::NegativeCash), "no cash maintenance breach");
@@ -553,7 +566,9 @@ impl FuturesOrderReservations {
         ensure!(event.effective_at == now && event.available_at == now
             && position.instrument() == *instrument && position.treatment() == *treatment
             && (matches!(treatment, PositionTreatment::Futures(_))
-                || self.mixed_cash && matches!(treatment, PositionTreatment::MarginedOption(_)))
+                || self.mixed_cash && matches!(treatment, PositionTreatment::MarginedOption(_)
+                    | PositionTreatment::Spot | PositionTreatment::PremiumOption))
+            && (*treatment != PositionTreatment::Spot || quantity > Decimal::ZERO)
             && !quantity.is_zero() && !delta.is_zero()
             && quantity.is_sign_negative() != delta.is_sign_negative()
             && delta.abs() <= quantity.abs() && terms.id == *terms_id
@@ -561,16 +576,32 @@ impl FuturesOrderReservations {
             && accrued_per_bond.is_none() && commission.currency == self.currency
             && commission.amount_nanos >= 0, "liquidation must strictly reduce the retained futures cycle");
         terms.money.consideration(*price, delta.abs(), QuantityUnit::Native)?;
+        let cash_asset = matches!(treatment, PositionTreatment::Spot | PositionTreatment::PremiumOption);
+        if cash_asset {
+            ensure!(*price > Decimal::ZERO, "nonpositive cash asset liquidation price");
+        }
         let mut staged = projection.clone();
         let receipt = staged.apply(book, event)?;
-        ensure!(receipt.revision > projection.revision(), "duplicate futures liquidation");
+        ensure!(receipt.revision > projection.revision(), "duplicate liquidation");
         let after = self.collateral(&staged, book, now)?;
         ensure!(after.position_initial.amount_nanos <= before.position_initial.amount_nanos
             && after.position_maintenance.amount_nanos <= before.position_maintenance.amount_nanos,
             "liquidation increased position collateral requirement");
+        if cash_asset {
+            let prior_gap = before.cash.checked_sub(before.maintenance_required()?)?.amount_nanos;
+            let next_gap = after.cash.checked_sub(after.maintenance_required()?)?.amount_nanos;
+            if next_gap <= prior_gap || (after.cash.amount_nanos < 0
+                && after.cash.amount_nanos <= before.cash.amount_nanos) {
+                return Ok(None);
+            }
+            // A premium buyback may not turn a nonnegative wallet negative.
+            if before.cash.amount_nanos >= 0 && after.cash.amount_nanos < 0 {
+                return Ok(None);
+            }
+        }
         *projection = staged;
         self.last_at = Some(now);
-        Ok(receipt)
+        Ok(Some(receipt))
     }
 
     /// Admit an independently evidenced full fill. The exact position and
