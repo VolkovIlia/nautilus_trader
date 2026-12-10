@@ -134,6 +134,74 @@ fn decode(body: &[u8], mapping: BarMapping, from: Timestamp, to: Timestamp,
     Ok((table.data.len(), out))
 }
 
+/// Explicit ISS volume semantics, sourced from the selected market and board.
+/// Never infer lots versus securities from the ticker.
+#[derive(Clone, Copy, Debug)]
+pub enum IssVolumeUnit {
+    Native,
+    Lots,
+}
+
+/// A historical ISS segment with a single published trading specification.
+#[derive(Clone, Debug)]
+pub struct DatedIssWindow {
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub mapping: BarMapping,
+    pub terms_id: String,
+    pub source_sha256: String,
+    pub price_increment: Decimal,
+}
+
+/// Plan a point-in-time historical request without using future publications.
+pub fn dated_history_windows(mapping: BarMapping, book: &nautilus_model::financial::TermsBook,
+    from: Timestamp, to: Timestamp, volume_unit: IssVolumeUnit) -> anyhow::Result<Vec<DatedIssWindow>> {
+    use nautilus_core::datetime::try_datetime_to_unix_nanos;
+    use nautilus_model::types::{Price, Quantity};
+    let minutes = mapping.minutes()?;
+    ensure!(matches!(minutes, 1 | 10 | 60) && from < to, "invalid dated ISS range");
+    let start = try_datetime_to_unix_nanos(from)?;
+    let end = try_datetime_to_unix_nanos(to)?;
+    let instrument = mapping.bar_type.instrument_id();
+    let step = i128::try_from(minutes)? * 60_000_000_000;
+    let mut boundaries = vec![start, end];
+    for terms in book.ordered_versions().into_iter().filter(|terms| terms.instrument == instrument) {
+        for clock in [Some(terms.effective_from), terms.effective_to, Some(terms.available_at)].into_iter().flatten() {
+            if start < clock && clock < end { boundaries.push(clock); }
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut result: Vec<DatedIssWindow> = Vec::new();
+    for pair in boundaries.windows(2) {
+        let terms = book.resolve(instrument, pair[0], pair[0])?;
+        let money = terms.money;
+        let mut dated = mapping;
+        dated.volume_multiplier = match volume_unit {
+            IssVolumeUnit::Native => Decimal::ONE,
+            IssVolumeUnit::Lots => money.lot_size,
+        };
+        dated.price_precision = dated.price_precision.max(u8::try_from(money.price_increment.normalize().scale())?);
+        dated.size_precision = dated.size_precision.max(u8::try_from(money.quantity_increment.normalize().scale())?);
+        ensure!(Price::from_decimal_dp(money.price_increment, dated.price_precision)?.as_decimal() == money.price_increment
+            && Quantity::from_decimal_dp(money.quantity_increment, dated.size_precision)?.as_decimal() == money.quantity_increment,
+            "dated ISS increments cannot be represented");
+        let from = Timestamp::from_nanosecond(i128::from(pair[0].as_u64()))?;
+        let to = Timestamp::from_nanosecond(i128::from(pair[1].as_u64()))?;
+        if let Some(prior) = result.last_mut() {
+            if prior.terms_id == terms.id {
+                prior.to = to;
+                continue;
+            }
+            ensure!(from.as_nanosecond().rem_euclid(step) == 0, "dated ISS terms change inside a candle");
+        }
+        result.push(DatedIssWindow { from, to, mapping: dated, terms_id: terms.id.clone(),
+            source_sha256: terms.source_sha256.clone(), price_increment: money.price_increment });
+        ensure!(result.len() <= 1000, "dated ISS segment budget exceeded");
+    }
+    Ok(result)
+}
+
 impl MoexIssClient {
     /// Constructs a disconnected client with no credentials and no implicit proxy.
     pub fn new(timeout_secs: u64) -> anyhow::Result<Self> {
@@ -151,6 +219,43 @@ impl MoexIssClient {
     pub async fn bars(&self, security: &Security, mapping: BarMapping,
         from: Timestamp, to: Timestamp, max_pages: usize) -> anyhow::Result<Vec<Bar>> {
         Ok(self.history(security,mapping,from,to,max_pages).await?.bars)
+    }
+
+    /// Retrieve dated ISS segments, retaining original pages and terms identity.
+    /// The page and byte budgets apply to the entire request, not each segment.
+    pub async fn dated_history(&self, security: &Security, mapping: BarMapping,
+        book: &nautilus_model::financial::TermsBook, from: Timestamp, to: Timestamp,
+        volume_unit: IssVolumeUnit, max_pages: usize)
+        -> anyhow::Result<Vec<(DatedIssWindow, IssHistory)>> {
+        security.validate()?;
+        let windows = dated_history_windows(mapping, book, from, to, volume_unit)?;
+        ensure!((1..=1000).contains(&max_pages) && windows.len() <= max_pages / 2,
+            "invalid dated ISS page budget");
+        let mut remaining = max_pages;
+        let mut total = 0_usize;
+        let mut count = 0_usize;
+        let mut previous = None;
+        let mut result = Vec::with_capacity(windows.len());
+        for window in windows {
+            let history = self.history(security, window.mapping, window.from, window.to, remaining).await?;
+            remaining = remaining.checked_sub(history.pages.len()).context("ISS page budget exhausted")?;
+            for page in &history.pages {
+                total = total.checked_add(page.bytes.len()).context("ISS evidence size overflow")?;
+            }
+            ensure!(total <= MAX_HISTORY_BYTES, "dated ISS evidence budget exceeded");
+            count = count.checked_add(history.bars.len()).context("ISS bar count overflow")?;
+            ensure!(count <= 1_000_000, "dated ISS bar budget exceeded");
+            for bar in &history.bars {
+                ensure!(previous.is_none_or(|at| at < bar.ts_event), "dated ISS bars overlap");
+                for price in [bar.open, bar.high, bar.low, bar.close] {
+                    ensure!(price.as_decimal().checked_rem(window.price_increment) == Some(Decimal::ZERO),
+                        "historical ISS price is off published tick grid");
+                }
+                previous = Some(bar.ts_event);
+            }
+            result.push((window, history));
+        }
+        Ok(result)
     }
 
     /// Retrieve original pages and normalized history together, all or error.
@@ -275,6 +380,34 @@ mod tests {
         assert_eq!(bars[0].volume.as_decimal(), Decimal::from(30));
         assert_eq!(bars[0].ts_event.as_u64(), received.as_u64() - 60_000_000_000);
         assert_eq!(bars[0].ts_init, received);
+    }
+
+    #[test]
+    fn dated_iss_volume_units_are_explicit_and_point_in_time() {
+        use nautilus_core::datetime::try_datetime_to_unix_nanos;
+        use nautilus_model::financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook};
+        let (from, to, _) = window();
+        let start = try_datetime_to_unix_nanos(from).unwrap();
+        let change = (start.as_u64() + 60_000_000_000).into();
+        let term = |id: &str, effective_from, effective_to, available_at, lot| DatedTerms {
+            id: id.into(), instrument: mapping().bar_type.instrument_id(), effective_from, effective_to,
+            available_at, source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency: "RUB".parse().unwrap(), lot_size: Decimal::from(lot),
+                quantity_increment: Decimal::ONE, price_increment: Decimal::new(1, 2),
+                quotation: QuoteConvention::CurrencyPerUnit, margin: MarginRates::default() },
+        };
+        let old = term("old", start, Some(change), start, 10_i64);
+        let new = term("new", change, None, change, 1_i64);
+        let book = TermsBook::new(vec![old.clone(), new.clone()]).unwrap();
+        let lots = dated_history_windows(mapping(), &book, from, to, IssVolumeUnit::Lots).unwrap();
+        assert_eq!(lots.len(), 2);
+        assert_eq!(lots[0].mapping.volume_multiplier, Decimal::TEN);
+        assert_eq!(lots[1].mapping.volume_multiplier, Decimal::ONE);
+        let native = dated_history_windows(mapping(), &book, from, to, IssVolumeUnit::Native).unwrap();
+        assert!(native.iter().all(|window| window.mapping.volume_multiplier == Decimal::ONE));
+        let late = DatedTerms { available_at: (change.as_u64() + 1).into(), ..new };
+        let book = TermsBook::new(vec![old, late]).unwrap();
+        assert!(dated_history_windows(mapping(), &book, from, to, IssVolumeUnit::Lots).is_err());
     }
 
     #[test]
