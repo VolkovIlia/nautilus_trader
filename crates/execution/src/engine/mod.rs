@@ -1365,7 +1365,9 @@ impl ExecutionEngine {
                     }
                 }
                 if !existing {
-                    anyhow::ensure!(matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled),
+                    anyhow::ensure!(matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+                        || (order.status() == OrderStatus::PendingCancel
+                            && matches!(fact.commission, FillCommission::Final(_))),
                         "native recovery order {order_id} cannot accept a missing execution");
                     let total = missing.entry(order_id).or_insert_with(|| Quantity::zero(fact.last_qty.precision));
                     *total = total.checked_add(fact.last_qty)
@@ -1821,7 +1823,8 @@ impl ExecutionEngine {
                 .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
                 .and_then(|id| cache.order(&id));
             order.is_some_and(|order| {
-                matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+                (matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+                    || (order.status() == OrderStatus::PendingCancel && report.last_qty <= order.leaves_qty()))
                     && order.account_id() == Some(report.account_id)
                     && order.instrument_id() == report.instrument_id
                     && order.venue_order_id() == Some(report.venue_order_id)
@@ -7917,9 +7920,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unfilled(0)]
-    #[case::partial(40)]
-    fn retained_terminal_cancel_requires_verified_fills_and_is_idempotent(#[case] qty: u64) {
+    #[case::unfilled(0, false)]
+    #[case::partial(40, false)]
+    #[case::pending_cancel_with_missing_final_fill(40, true)]
+    fn retained_terminal_cancel_requires_verified_fills_and_is_idempotent(
+        #[case] qty: u64, #[case] pending_cancel: bool,
+    ) {
         use nautilus_model::reports::{ExecutionFillFact, FillCommission};
 
         let (mut engine, instrument, _) = nack_engine();
@@ -7933,6 +7939,13 @@ mod tests {
         engine.cache.borrow_mut().claim_order_clients(&[(order_id, client_id)]).unwrap();
         let order = engine.cache.borrow().order(&order_id).unwrap().cloned();
         let at = order.ts_last();
+        if pending_cancel {
+            let event = OrderEventAny::PendingCancel(nautilus_model::events::OrderPendingCancel::new(
+                order.trader_id(), order.strategy_id(), order.instrument_id(), order_id,
+                Some(account_id), UUID4::new(), at, at, false, Some(venue_order_id),
+            ));
+            engine.cache.borrow_mut().update_order(&event).unwrap();
+        }
         let report = OrderStatusReport::new(
             account_id, instrument.id(), Some(order_id), venue_order_id,
             Some(order.order_side()), order.order_type(), order.time_in_force(),
@@ -7942,7 +7955,8 @@ mod tests {
 
         if qty > 0 {
             assert!(engine.recover_retained_order_terminal(client_id, std::slice::from_ref(&report)).is_err());
-            assert_eq!(engine.cache.borrow().order(&order_id).unwrap().status(), OrderStatus::Accepted);
+            let expected = if pending_cancel { OrderStatus::PendingCancel } else { OrderStatus::Accepted };
+            assert_eq!(engine.cache.borrow().order(&order_id).unwrap().status(), expected);
             let fee = Money::zero(instrument.quote_currency());
             let fact = ExecutionFillFact {
                 account_id, instrument_id: instrument.id(), venue_order_id,
