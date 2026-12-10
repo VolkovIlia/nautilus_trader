@@ -5340,18 +5340,35 @@ impl Cache {
             && positions.iter().all(|position| position.account_id == account_id),
             "fee settlement position belongs to another account");
         self.validate_fee_settlement_positions(positions)?;
+
+        // Retain all mutable guards across the durable commit. Prepare replacement
+        // values before committing so the publication phase only moves values.
+        let cells: Vec<_> = positions.iter().map(|position| {
+            self.positions.get(&position.id).expect("validated position").clone()
+        }).collect();
+        let mut guards = cells.iter().zip(positions).map(|(cell, position)| {
+            cell.try_borrow_mut()
+                .map_err(|_| anyhow::anyhow!("position {} is already borrowed", position.id))
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        let replacements: Vec<Position> = positions.iter().map(|position| (**position).clone()).collect();
+
         if let Some(database) = &self.database {
             anyhow::ensure!(database.supports_atomic_fee_settlement(),
                 "backing does not support atomic fee settlement");
             // No ordinary queued writes are allowed on this path.
-            let previous_positions: Vec<_> = positions.iter().map(|position| {
-                self.positions.get(&position.id).expect("validated position")
-                    .borrow().clone()
-            }).collect();
+            let previous_positions: Vec<Position> = guards.iter().map(|guard| (**guard).clone()).collect();
             database.commit_fee_settlement(&account, positions, &previous_positions)?;
         }
-        self.apply_fee_settlement_positions(positions);
+
+        for (guard, replacement) in guards.iter_mut().zip(replacements) {
+            **guard = replacement;
+        }
         *account_guard = account;
+        drop(guards);
+        drop(account_guard);
+        for position in positions {
+            self.refresh_position_indexes(position);
+        }
         self.index.add_venue_account(account_id);
         Ok(())
     }
