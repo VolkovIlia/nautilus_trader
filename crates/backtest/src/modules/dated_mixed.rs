@@ -1349,6 +1349,11 @@ impl DatedMixedModule {
             && !at.is_zero() && self.next_boundary(ledger).is_none_or(|next| next > at)
             && ledger.next_action == self.actions.partition_point(|action| action.at() <= at),
             "mixed core checkpoint requires acknowledged complete boundary");
+        self.encode_core_checkpoint(ledger, &state.samples, state.next_sample, self.published.get(), at)
+    }
+
+    fn encode_core_checkpoint(&self, ledger: &Ledger, samples: &[MixedAccountSnapshot],
+        next_sample: usize, published: usize, at: UnixNanos) -> anyhow::Result<(Vec<u8>, String)> {
         let (financial, financial_digest) = ledger.orders.capture_recovery_package(
             &ledger.projection, &self.book, at)?;
         let checkpoint = MixedCoreCheckpoint {
@@ -1365,10 +1370,10 @@ impl DatedMixedModule {
             fx_margin_clock: ledger.fx_margin_clock,
             runtime_orders: ledger.runtime_orders.clone(),
             notifications: ledger.notifications.clone(),
-            published: self.published.get(),
+            published,
             margin_calls: ledger.margin_calls.clone(),
-            samples: state.samples.clone(),
-            next_sample: state.next_sample,
+            samples: samples.to_vec(),
+            next_sample,
         };
         let bytes = serde_json::to_vec(&checkpoint)?;
         ensure!(bytes.len() <= 768 * 1024 * 1024, "mixed core checkpoint too large");
@@ -1474,6 +1479,47 @@ impl DatedMixedModule {
         ensure!(self.next_boundary(&ledger).is_none_or(|next| next > at),
             "restored mixed core has an overdue boundary");
         Ok((ledger, checkpoint.samples, checkpoint.next_sample, checkpoint.published))
+    }
+
+    /// Continue a historical, scripted replay from an authenticated core
+    /// checkpoint without attaching a native account or strategy runtime.
+    /// The returned bytes commit the new boundary; each call is independent
+    /// and never mutates the module. Native engine resume is a separate API.
+    ///
+    /// # Errors
+    /// Rejects runtime orders, missed samples, invalid checkpoints or cash defaults.
+    pub fn advance_core_checkpoint(&self, bytes: &[u8], expected_digest: &str,
+        expected_revision: u64, at: UnixNanos, next_at: UnixNanos)
+        -> anyhow::Result<(Vec<u8>, String)> {
+        ensure!(self.runtime_cache.borrow().is_none() && next_at > at,
+            "scripted core continuation requires an isolated forward clock");
+        let (ledger, mut samples, mut next_sample, published) =
+            self.decode_core_checkpoint(bytes, expected_digest, expected_revision, at)?;
+        ensure!(ledger.runtime_orders.is_empty() && ledger.notifications.is_empty()
+            && published == 0, "strategy runtime checkpoint requires native recovery");
+        let next_boundary = self.next_boundary(&ledger);
+        let sample_at = self.samples.get(next_sample).map(|sample| sample.at);
+        let due = next_boundary.into_iter().chain(sample_at).min();
+        ensure!(due == Some(next_at), "core continuation must process the next exact boundary");
+        let mut next = if next_boundary == Some(next_at) {
+            self.stage(&ledger, next_at)?
+        } else { ledger };
+        ensure!(self.cash(&next)?.amount_nanos >= 0, "mixed core continuation cash default");
+        let collateral = next.orders.collateral(&next.projection, &self.book, next_at)?;
+        let (initial, maintenance) = collateral.native_cash_locks()?;
+        let initial = native(initial)?;
+        let maintenance = native(maintenance)?;
+        next.native_margin = (!(initial.is_zero() && maintenance.is_zero())).then_some((initial, maintenance));
+        next.native_foreign_locked = next.orders.foreign_cash_reserves(&next.projection, &self.book, next_at)?
+            .into_values().filter(|lock| lock.amount_nanos != 0).map(native)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if sample_at == Some(next_at) {
+            let configured = &self.samples[next_sample];
+            samples.push(value_account(&next.projection, &next.orders, &self.book,
+                self.account, self.opening.currency, &configured.marks, next_at, self.max_mark_age_ns)?);
+            next_sample += 1;
+        }
+        self.encode_core_checkpoint(&next, &samples, next_sample, published, next_at)
     }
 
     /// Opening native wallet balances.
@@ -5037,6 +5083,15 @@ mod tests {
         assert_eq!(recovered_samples.len(), 1);
         assert_eq!((next_sample, published), (0, 0));
         assert_eq!(recovered.orders.cash_order("order"), partial.orders.cash_order("order"));
+        assert!(module.advance_core_checkpoint(&bytes, &digest, 1, at, 5_u64.into()).is_err());
+        let (next_bytes, next_digest) = module.advance_core_checkpoint(
+            &bytes, &digest, 1, at, 4_u64.into()).unwrap();
+        let (final_bytes, final_digest) = module.advance_core_checkpoint(
+            &next_bytes, &next_digest, 1, 4_u64.into(), 5_u64.into()).unwrap();
+        let (public_resumed, _, _, _) = module.decode_core_checkpoint(
+            &final_bytes, &final_digest, 2, 5_u64.into()).unwrap();
+        assert_eq!(public_resumed.projection.balance(currency), Some(money(113).amount_nanos));
+        assert_eq!(module.state.borrow().committed.projection.revision(), 1);
         let resumed = module.stage(&recovered, 4_u64.into()).unwrap();
         let resumed = module.stage(&resumed, 5_u64.into()).unwrap();
         let outside_limit = module.stage(&partial, 4_u64.into()).unwrap();
