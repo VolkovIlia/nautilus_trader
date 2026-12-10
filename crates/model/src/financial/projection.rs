@@ -82,6 +82,17 @@ pub enum FinancialAction {
         terms_id: String,
         paid: ExactMoney,
     },
+    /// Whole-cycle noncash equity exchange with an independently identified successor.
+    SecurityExchange {
+        source_position_id: String,
+        target_position_id: String,
+        source: InstrumentId,
+        target: InstrumentId,
+        source_terms_id: String,
+        target_terms_id: String,
+        numerator: u64,
+        denominator: u64,
+    },
     /// Confirmed issuer buyback of selected settled securities, not a market fill.
     BondBuyback {
         position_id: String,
@@ -977,6 +988,27 @@ impl FinancialProjection {
                 replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
                 effects(effect)
             }
+            FinancialAction::SecurityExchange { source_position_id, target_position_id, source,
+                target, source_terms_id, target_terms_id, numerator, denominator } => {
+                ensure!(self.authority == CashAuthority::Calculated && source != target
+                    && valid_identity(target_position_id) && !self.positions.contains_key(target_position_id)
+                    && !self.bond_orders.values().any(|o| o.limit.instrument == *source || o.limit.instrument == *target)
+                    && !self.pending_bonds.values().any(|f| f.quote.instrument == *source || f.quote.instrument == *target),
+                    "security exchange requires a fresh successor cycle and unencumbered title");
+                let prior = self.positions.get(source_position_id).context("missing exchange source position")?;
+                let old = book.resolve(*source, event.effective_at, event.available_at)?;
+                let new = book.resolve(*target, event.effective_at, event.available_at)?;
+                ensure!(prior.state.instrument() == *source && &prior.terms_id == source_terms_id
+                    && &old.id == source_terms_id && &new.id == target_terms_id,
+                    "security exchange terms or position mismatch");
+                let (retired, received) = prior.state.prepare_security_exchange(old.money, new.money,
+                    *target, &event.event_id, event.effective_at, *numerator, *denominator)?;
+                replacements.push((source_position_id.clone(), PositionRecord {
+                    state: retired, terms_id: source_terms_id.clone() }));
+                replacements.push((target_position_id.clone(), PositionRecord {
+                    state: received, terms_id: target_terms_id.clone() }));
+                Vec::new()
+            }
             FinancialAction::BondBuyback { position_id, instrument, terms_id, offer_id, quantity, paid, commission } => {
                 ensure!(self.authority == CashAuthority::Calculated && valid_identity(offer_id)
                     && !self.bond_orders.values().any(|order| order.limit.instrument == *instrument)
@@ -1296,7 +1328,7 @@ impl FinancialProjection {
             FinancialAction::Clearing { .. } | FinancialAction::PayPremium { .. }
             | FinancialAction::StockSplit { .. } | FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. } => true,
             FinancialAction::Principal { paid, .. } => paid.amount_nanos >= 0,
-            FinancialAction::BondBuyback { .. } => true,
+            FinancialAction::BondBuyback { .. } | FinancialAction::SecurityExchange { .. } => true,
             FinancialAction::DetachRight(_) | FinancialAction::PayRight(_) =>
                 claim.as_ref().is_some_and(|(_, right)| right.quantity() >= Decimal::ZERO
                     && right.funding().iter().all(|money| money.amount_nanos == 0))
