@@ -335,7 +335,9 @@ pub fn preview_cash_futures_liquidation(
         && matches!(position.treatment(), PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)
             | PositionTreatment::Spot | PositionTreatment::PremiumOption | PositionTreatment::Bond),
         "liquidation position differs from supported depth");
-    let remaining = position.quantity();
+    let remaining = if position.treatment() == PositionTreatment::Bond {
+        projection.untendered_bond_title(position_id)?
+    } else { position.quantity() };
     if remaining.is_zero() { return Ok(None); }
     ensure!(depth.book_type == BookType::L3_MBO
         && depth.update_count > 0 && !depth.ts_last.is_zero(),
@@ -351,8 +353,16 @@ pub fn preview_cash_futures_liquidation(
     let dated = terms.resolve(depth.instrument_id, now, now)?;
     let lot = dated.money.lot_size;
     ensure!(lot > Decimal::ZERO && lot.fract().is_zero()
-        && remaining.abs().checked_rem(lot).is_some_and(|r| r.is_zero()),
-        "invalid whole-contract liquidation lot");
+        && remaining.abs().fract().is_zero(), "invalid whole-contract liquidation lot");
+    let remaining = if position.treatment() == PositionTreatment::Bond {
+        remaining.checked_sub(remaining.checked_rem(lot).context("free bond lot remainder")?)
+            .context("free bond lot rounding")?
+    } else {
+        ensure!(remaining.abs().checked_rem(lot).is_some_and(|r| r.is_zero()),
+            "invalid whole-contract liquidation lot");
+        remaining
+    };
+    if remaining.is_zero() { return Ok(None); }
     let requested = Quantity::from_decimal_dp(remaining.abs(), 0)?;
     ensure!(requested.as_decimal() == remaining.abs() && requested.is_positive(),
         "inexact futures liquidation quantity");
