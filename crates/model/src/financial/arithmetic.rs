@@ -81,6 +81,21 @@ pub(super) fn scaled(
     signed(multiply(&top)?, negative)
 }
 
+// Conservative rounding for collateral only: exact integer factor
+// cancellation, then floor in the declared cash precision.
+pub(super) fn scaled_floor_nonnegative(numerator: &[Decimal], scale: u32) -> anyhow::Result<i128> {
+    ensure!(numerator.iter().all(|d| *d >= Decimal::ZERO), "negative collateral factor");
+    if numerator.iter().any(Decimal::is_zero) { return Ok(0); }
+    let mut top = vec![power(scale)?];
+    let mut bottom = Vec::new();
+    for n in numerator {
+        top.push(n.mantissa().unsigned_abs());
+        bottom.push(power(n.scale())?);
+    }
+    reduce(&mut top, &mut bottom);
+    signed(multiply(&top)? / multiply(&bottom)?, false)
+}
+
 // Allocate an existing integer basis by a fraction with ties-to-even. The
 // caller subtracts the returned allocation and the final close consumes the
 // remaining basis. No Decimal context or floating-point operations are used.

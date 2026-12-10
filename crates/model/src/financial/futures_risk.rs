@@ -73,6 +73,10 @@ pub struct FuturesCollateral {
     pub cash: ExactMoney,
     pub position_initial: ExactMoney,
     pub position_maintenance: ExactMoney,
+    /// Discounted foreign wallet value, not spendable RUB.
+    pub fx_margin_credit: ExactMoney,
+    /// Part of gross order reserves eligible for the same collateral credit.
+    pub eligible_order_margin: ExactMoney,
     pub order_reserve: ExactMoney,
     pub cash_order_reserve: ExactMoney,
     pub premium_reserve: ExactMoney,
@@ -87,16 +91,59 @@ impl FuturesCollateral {
         self.cash.checked_sub(self.required)
     }
 
-    /// Noncancellable settlement obligations plus derivative maintenance.
+    /// Noncancellable RUB settlement obligations plus uncovered maintenance.
     pub fn maintenance_required(self) -> anyhow::Result<ExactMoney> {
-        self.position_maintenance.checked_add(self.premium_reserve)?
-            .checked_add(self.bond_settlement_reserve)
+        let uncovered = ExactMoney { currency: self.cash.currency,
+            amount_nanos: self.position_maintenance.amount_nanos.saturating_sub(self.fx_margin_credit.amount_nanos).max(0) };
+        uncovered.checked_add(self.premium_reserve)?.checked_add(self.bond_settlement_reserve)
+    }
+
+    /// Cash locks after applying the eligible FX credit to derivative margin
+    /// only. Purchase principal, fees and settlement reserves remain in RUB.
+    pub fn native_cash_locks(self) -> anyhow::Result<(ExactMoney, ExactMoney)> {
+        let reserves = self.cash_reserves()?.checked_sub(self.eligible_order_margin)?;
+        let uncovered = |position: ExactMoney| -> anyhow::Result<ExactMoney> {
+            let gross = position.checked_add(self.eligible_order_margin)?;
+            let remaining = ExactMoney { currency: self.cash.currency,
+                amount_nanos: gross.amount_nanos.saturating_sub(self.fx_margin_credit.amount_nanos).max(0) };
+            remaining.checked_add(reserves)
+        };
+        Ok((uncovered(self.position_initial)?, uncovered(self.position_maintenance)?))
     }
 
     /// Total cash lock other than open derivative position margin.
     pub fn cash_reserves(self) -> anyhow::Result<ExactMoney> {
         self.order_reserve.checked_add(self.cash_order_reserve)?.checked_add(self.premium_reserve)?
             .checked_add(self.bond_order_reserve)?.checked_add(self.bond_settlement_reserve)
+    }
+}
+
+/// Point-in-time FX collateral eligibility, independent of equity valuation.
+/// The accepted fraction is 1 minus the broker haircut.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FxMarginMark {
+    pub currency: Currency,
+    pub source_sha256: String,
+    pub observed_at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub valid_until: UnixNanos,
+    pub rub_per_unit: Decimal,
+    pub accepted_fraction: Decimal,
+}
+
+impl FxMarginMark {
+    /// Validate the publication interval and conservative discount.
+    pub fn validate(&self, rub: Currency) -> anyhow::Result<()> {
+        ensure!(self.currency != rub && rub.code.as_str() == "RUB"
+            && !self.observed_at.is_zero() && self.observed_at <= self.available_at
+            && self.available_at < self.valid_until
+            && self.rub_per_unit > Decimal::ZERO
+            && self.accepted_fraction >= Decimal::ZERO && self.accepted_fraction <= Decimal::ONE
+            && self.source_sha256.len() == 64 && self.source_sha256.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid FX collateral publication");
+        Ok(())
     }
 }
 
@@ -115,7 +162,7 @@ impl FuturesCollateral {
     pub fn cash_status(self) -> FuturesCashMarginStatus {
         if self.cash.amount_nanos < 0 {
             FuturesCashMarginStatus::NegativeCash
-        } else if self.cash.amount_nanos < self.position_maintenance.amount_nanos.saturating_add(self.premium_reserve.amount_nanos)
+        } else if self.cash.amount_nanos < self.position_maintenance.amount_nanos.saturating_sub(self.fx_margin_credit.amount_nanos).max(0).saturating_add(self.premium_reserve.amount_nanos)
             .saturating_add(self.bond_settlement_reserve.amount_nanos) {
             FuturesCashMarginStatus::MaintenanceDeficit
         } else if self.cash.amount_nanos < self.required.amount_nanos {
@@ -137,6 +184,7 @@ pub struct FuturesOrderReservations {
     seen: HashSet<String>,
     last_at: Option<UnixNanos>,
     mixed_cash: bool,
+    fx_margin_marks: BTreeMap<String, FxMarginMark>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -153,7 +201,7 @@ impl FuturesOrderReservations {
         ensure!(scope.environment == "backtest" && valid_id(&scope.dataset)
             && valid_id(&scope.account) && currency.code.as_str() == "RUB",
             "invalid futures reservation scope");
-        Ok(Self { scope, currency, open: BTreeMap::new(), cash_open: BTreeMap::new(), seen: HashSet::new(), last_at: None, mixed_cash: false })
+        Ok(Self { scope, currency, open: BTreeMap::new(), cash_open: BTreeMap::new(), seen: HashSet::new(), last_at: None, mixed_cash: false, fx_margin_marks: BTreeMap::new() })
     }
 
     /// Opt in to a shared RUB cash ledger. All non-reserved admissions
@@ -174,6 +222,38 @@ impl FuturesOrderReservations {
             && projection.last_effective().is_none_or(|last| last <= at),
             "out-of-order futures reservation clock");
         Ok(())
+    }
+
+    /// Apply a published eligibility mark to the dedicated mixed owner.
+    /// No rate is inferred from trades or valuation marks.
+    pub fn set_fx_margin_mark(&mut self, projection: &FinancialProjection,
+        mark: FxMarginMark, now: UnixNanos) -> anyhow::Result<()> {
+        self.check(projection, now)?;
+        mark.validate(self.currency)?;
+        ensure!(self.mixed_cash && mark.available_at == now && projection.balance(mark.currency).is_some(),
+            "FX collateral requires a declared mixed wallet and publication clock");
+        let key = mark.currency.code.to_string();
+        ensure!(self.fx_margin_marks.get(&key).is_none_or(|prior| prior.available_at < now
+            && prior.observed_at <= mark.observed_at), "duplicate or regressing FX collateral publication");
+        self.fx_margin_marks.insert(key, mark);
+        self.last_at = Some(now);
+        Ok(())
+    }
+
+    fn fx_credit(&self, projection: &FinancialProjection, at: UnixNanos) -> anyhow::Result<ExactMoney> {
+        let mut total = 0_i128;
+        for mark in self.fx_margin_marks.values() {
+            if at < mark.available_at || at >= mark.valid_until { continue; }
+            let balance = projection.balance(mark.currency).context("missing FX collateral wallet")?;
+            ensure!(balance >= 0, "negative foreign collateral wallet");
+            let units = Decimal::try_from_i128_with_scale(balance, 9)?;
+            let precision = u32::from(self.currency.precision).min(9);
+            let rounded = super::arithmetic::scaled_floor_nonnegative(
+                &[units, mark.rub_per_unit, mark.accepted_fraction], precision)?;
+            let nanos = rounded.checked_mul(10_i128.pow(9 - precision)).context("FX collateral overflow")?;
+            total = total.checked_add(nanos).context("aggregate FX collateral overflow")?;
+        }
+        Ok(ExactMoney { currency: self.currency, amount_nanos: total })
     }
 
     fn order_margin(&self, book: &TermsBook, order: &FuturesOrderIntent, at: UnixNanos)
@@ -220,12 +300,20 @@ impl FuturesOrderReservations {
                 p.quantity().abs(), QuantityUnit::Native)?)?;
         }
         let mut order_reserve = zero;
+        let mut eligible_order_margin = zero;
         for order in self.open.values() {
-            order_reserve = order_reserve.checked_add(self.order_margin(book, order, at)?)?;
+            let reserve = self.order_margin(book, order, at)?;
+            order_reserve = order_reserve.checked_add(reserve)?;
+            eligible_order_margin = eligible_order_margin.checked_add(reserve.checked_sub(order.fee_bound)?)?;
         }
         let mut cash_order_reserve = zero;
         for order in self.cash_open.values() {
-            cash_order_reserve = cash_order_reserve.checked_add(self.cash_order_margin(projection, book, order, at)?)?;
+            let reserve = self.cash_order_margin(projection, book, order, at)?;
+            cash_order_reserve = cash_order_reserve.checked_add(reserve)?;
+            if matches!(order.treatment, PositionTreatment::MarginedOption(_))
+                || order.treatment == PositionTreatment::PremiumOption && order.side == Side::Sell {
+                eligible_order_margin = eligible_order_margin.checked_add(reserve.checked_sub(order.fee_bound)?)?;
+            }
         }
         let premium_reserve = ExactMoney { currency: self.currency,
             amount_nanos: projection.reserved_premium_cash(self.currency)? };
@@ -233,14 +321,15 @@ impl FuturesOrderReservations {
             amount_nanos: projection.reserved_bond_order_cash(self.currency)? };
         let bond_settlement_reserve = ExactMoney { currency: self.currency,
             amount_nanos: projection.reserved_bond_cash(self.currency)? };
-        let required = ExactMoney { currency: self.currency,
-            amount_nanos: initial.amount_nanos.max(maintenance.amount_nanos) }
-            .checked_add(order_reserve)?.checked_add(premium_reserve)?
-            .checked_add(bond_order_reserve)?.checked_add(bond_settlement_reserve)?.checked_add(cash_order_reserve)?;
         let cash = ExactMoney { currency: self.currency, amount_nanos:
             projection.balance(self.currency).context("missing futures cash")? };
-        Ok(FuturesCollateral { cash, position_initial: initial, position_maintenance: maintenance,
-            order_reserve, cash_order_reserve, premium_reserve, bond_order_reserve, bond_settlement_reserve, required })
+        let mut collateral = FuturesCollateral { cash, position_initial: initial, position_maintenance: maintenance,
+            fx_margin_credit: self.fx_credit(projection, at)?, eligible_order_margin,
+            order_reserve, cash_order_reserve, premium_reserve, bond_order_reserve, bond_settlement_reserve, required: zero };
+        let (initial_lock, maintenance_lock) = collateral.native_cash_locks()?;
+        collateral.required = if initial_lock.amount_nanos >= maintenance_lock.amount_nanos {
+            initial_lock } else { maintenance_lock };
+        Ok(collateral)
     }
 
     /// Stage a cash-security, option or cash event on the shared ledger.
