@@ -5648,16 +5648,20 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false, false, false, true, 1045)]
-    #[case(false, true, false, true, 945)]
-    #[case(false, false, true, true, 977)]
-    #[case(true, false, false, true, 1045)]
-    #[case(true, true, false, true, 945)]
-    #[case(true, false, true, true, 977)]
-    #[case(false, false, false, false, 0)]
+    #[case(false, false, false, true, 1045, false)]
+    #[case(false, true, false, true, 945, false)]
+    #[case(false, false, true, true, 977, false)]
+    #[case(true, false, false, true, 1045, false)]
+    #[case(true, true, false, true, 945, false)]
+    #[case(true, false, true, true, 977, false)]
+    #[case(false, false, false, false, 0, false)]
+    #[case(false, false, false, true, 1045, true)]
+    #[case(false, true, false, true, 945, true)]
+    #[case(true, false, false, true, 1045, true)]
+    #[case(true, true, false, true, 945, true)]
     fn moex_cash_schedule_historical_option_cash_lifecycle(
         #[case] margined: bool, #[case] short: bool, #[case] lapse: bool,
-        #[case] confirmed: bool, #[case] expected_cash: i128,
+        #[case] confirmed: bool, #[case] expected_cash: i128, #[case] pre_expiry: bool,
     ) {
         use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig,
             ScheduledOptionFill, ScheduledOptionSettlement, HistoricalFuturesSamplingConfig, HistoricalFuturesMark};
@@ -5729,6 +5733,7 @@ mod tests {
         assert!(engine.list_venues().is_empty());
         // Independently value the open option before expiry. A premium option
         // is a signed asset/liability, not just its unrealized PnL.
+        if pre_expiry {
         let mut partial = config.clone();
         partial.equity_sampling = Some(HistoricalFuturesSamplingConfig {
             marks: vec![HistoricalFuturesMark { instrument, terms_id: "option".into(),
@@ -5736,18 +5741,17 @@ mod tests {
                 price: Decimal::from(35), formula }],
             fx_marks: vec![], max_age_ns: 0,
         });
-        {
-            let mut partial_engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
-            partial_engine.add_historical_futures_replay(partial).unwrap();
-            partial_engine.run(Some(1_u64.into()), Some(4_u64.into()), None, false).unwrap();
-            let wire: serde_json::Value = serde_json::from_str(&partial_engine.futures_run_reports_json().unwrap()).unwrap();
+            engine.add_historical_futures_replay(partial).unwrap();
+            engine.run(Some(1_u64.into()), Some(4_u64.into()), None, false).unwrap();
+            let wire: serde_json::Value = serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
             let report = &wire["accounts"][0];
             let equity = money(if short { 983 } else { 1013 }).amount_nanos.to_string();
             assert_eq!(report["valuation"]["equity_nanos"].as_str(), Some(equity.as_str()));
             let premium_value = money(if margined { 0 } else if short { -35 } else { 35 }).amount_nanos.to_string();
             assert_eq!(report["valuation"]["premium_option_value_nanos"].as_str(), Some(premium_value.as_str()));
             assert_eq!(report["open_options"].as_array().unwrap().len(), 1);
-            partial_engine.dispose();
+            engine.reset().unwrap();
+            return;
         }
         engine.add_historical_futures_replay_json(&serde_json::to_string(&config).unwrap()).unwrap();
         for _ in 0..2 {
