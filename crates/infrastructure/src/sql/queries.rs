@@ -2521,11 +2521,48 @@ impl DatabaseQueries {
                 && replay_state == previous.replay_state,
                 "stale or missing persisted predecessor replay state; reload canonical position");
         }
+        let event_id = account_event.event_id.to_string();
+        let account_id = account_event.account_id.to_string();
+        // A fee receipt must be append-only, not an update of an older event.
+        let event_exists: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS(SELECT 1 FROM "account_event" WHERE id = $1)"#,
+        )
+        .bind(&event_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        anyhow::ensure!(!event_exists, "fee settlement event ID already exists");
+
         Self::insert_account_event(&mut transaction, account_event, trader_id).await?;
         for position in positions {
             Self::insert_position_snapshot(&mut transaction, position).await?;
         }
-        transaction.commit().await?;
+        if let Err(error) = transaction.commit().await {
+            // A transport error is not proof of rollback. Probe the durable
+            // receipt on another connection, but never publish stale local
+            // projections on this exceptional path.
+            let receipt: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
+                r#"SELECT (info->'execution.deferred_fee.v1')::text
+                    FROM "account_event"
+                    WHERE id = $1 AND account_id = $2 AND trader_id = $3
+                      AND info->'execution.deferred_fee.v1'->>0 = $4"#,
+            )
+            .bind(&event_id)
+            .bind(&account_id)
+            .bind(trader_id.to_string())
+            .bind(&execution_key)
+            .fetch_optional(pool)
+            .await;
+            let outcome = match receipt {
+                Ok(Some(value)) => match serde_json::from_str::<(String, nautilus_model::types::Money)>(&value) {
+                    Ok((key, stored_fee)) if key == execution_key && stored_fee == fee =>
+                        "matching durable receipt found",
+                    _ => "conflicting durable receipt found",
+                },
+                Ok(None) => "receipt not observed; rollback not established",
+                Err(_) => "receipt lookup failed",
+            };
+            anyhow::bail!("fee settlement COMMIT failed: {error}; {outcome}; reload canonical state before retry");
+        }
         Ok(())
     }
 
