@@ -88,6 +88,14 @@ pub enum FinancialAction {
     DeferredOptionFill(DeferredOptionFill),
     PayPremium { claim_id: String, instrument: InstrumentId },
     CorrectFee(FeeCorrection),
+    /// Executed FX conversion between a foreign wallet and RUB.
+    /// Positive foreign quantity buys currency; negative quantity sells it.
+    /// The rate is RUB per foreign unit and the actual fee is in RUB.
+    FxConversion {
+        foreign: ExactMoney,
+        rub_per_unit: Decimal,
+        commission: ExactMoney,
+    },
     /// A sourced external cash transfer or tax debit; not a trade or coupon event.
     ExternalCash {
         money: ExactMoney,
@@ -1126,6 +1134,25 @@ impl FinancialProjection {
                 }
                 cash
             }
+            FinancialAction::FxConversion { foreign, rub_per_unit, commission } => {
+                ensure!(self.authority == CashAuthority::Calculated
+                    && foreign.currency.code.as_str() != "RUB"
+                    && commission.currency.code.as_str() == "RUB"
+                    && foreign.amount_nanos != 0 && commission.amount_nanos >= 0
+                    && event.effective_at == event.available_at,
+                    "invalid calculated FX conversion");
+                let rub = foreign.convert_at_rate(commission.currency, *rub_per_unit)?;
+                let cash_change = rub.amount_nanos.checked_neg().context("FX cash overflow")?
+                    .checked_sub(commission.amount_nanos).context("FX commission overflow")?;
+                let foreign_after = self.balance(foreign.currency).context("missing declared foreign wallet")?
+                    .checked_add(foreign.amount_nanos).context("FX foreign balance overflow")?;
+                let rub_after = self.balance(commission.currency).context("missing RUB wallet")?
+                    .checked_add(cash_change).context("FX RUB balance overflow")?;
+                ensure!(foreign_after >= 0 && (if foreign.amount_nanos > 0 {
+                    rub_after >= 0 && cash_change < 0
+                } else { cash_change > 0 }), "unfunded or uneconomic FX conversion");
+                vec![*foreign, ExactMoney { currency: commission.currency, amount_nanos: cash_change }]
+            }
             FinancialAction::ExternalCash { money, reason } => {
                 ensure!(*reason != CashReason::Tax || money.amount_nanos <= 0, "tax debit must not be positive");
                 vec![*money]
@@ -1196,6 +1223,7 @@ impl FinancialProjection {
             FinancialAction::Clearing { .. } | FinancialAction::PayPremium { .. }
             | FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. } => true,
             FinancialAction::SettleDerivative(instruction) => instruction.delivery.is_none(),
+            FinancialAction::FxConversion { foreign, .. } => foreign.amount_nanos < 0,
             FinancialAction::ExternalCash { money, .. } => money.amount_nanos > 0,
             FinancialAction::Fill { position_id, treatment, delta, .. }
                 if matches!(treatment, PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)

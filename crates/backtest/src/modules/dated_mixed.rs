@@ -186,6 +186,20 @@ pub struct MixedMarginCall {
     pub after_maintenance_nanos: i128,
 }
 
+/// Confirmed immediate FX settlement, not a valuation mark or external
+/// deposit. The evidence identifies the executed rate and actual RUB fee.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedFxConversion {
+    pub id: String,
+    pub at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub source_sha256: String,
+    pub foreign: ExactMoney,
+    pub rub_per_unit: Decimal,
+    pub commission: ExactMoney,
+}
+
 /// Historical actions and explicit opt-in simulated matching.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -201,6 +215,7 @@ pub enum MixedReplayAction {
     BondSettlementEvidence(MixedBondSettlementEvidence),
     SettleDerivative(MixedDerivativeSettlement),
     CashExpiry(MixedCashExpiry),
+    FxConversion(MixedFxConversion),
     ReserveCash(CashOrderIntent),
     MatchCash { order_id: String, event: FinancialEvent, max_age_ns: u64 },
     /// Confirmed execution must agree with the executable best level and size.
@@ -220,6 +235,7 @@ impl MixedReplayAction {
             Self::BondSettlementEvidence(evidence) => evidence.trade_at,
             Self::SettleDerivative(settlement) => settlement.at,
             Self::CashExpiry(expiry) => expiry.at,
+            Self::FxConversion(conversion) => conversion.at,
             Self::Reserve(o) => o.at,
             Self::ReserveCash(o) => o.at,
             Self::Cancel { at, .. } => *at,
@@ -348,7 +364,7 @@ impl MixedStrategyReplayConfig {
                         "duplicate mixed strategy bond publication");
                 }
                 MixedReplayAction::SettleDerivative(_) | MixedReplayAction::CashExpiry(_)
-                | MixedReplayAction::EnableMarginControl(_) => {}
+                | MixedReplayAction::EnableMarginControl(_) | MixedReplayAction::FxConversion(_) => {}
                 _ => anyhow::bail!("mixed strategy replay cannot contain scheduled order or fill actions"),
             }
         }
@@ -576,6 +592,7 @@ impl DatedMixedModule {
         let mut bond_publications = BTreeSet::new();
         let mut terminal_publications = BTreeSet::new();
         let mut foreign_currencies = BTreeMap::new();
+        let mut fx_ids = BTreeSet::new();
         let mut expiries = BTreeMap::new();
         let mut margin_policy_seen = false;
         for action in &config.actions {
@@ -592,6 +609,24 @@ impl DatedMixedModule {
                     && policy.source_sha256.len() == 64 && policy.source_sha256.bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
                     "invalid or duplicate mixed automatic matching policy");
+            }
+            if let MixedReplayAction::FxConversion(conversion) = action {
+                ensure!(!conversion.id.is_empty() && conversion.id.len() <= 256
+                    && conversion.id.trim() == conversion.id
+                    && fx_ids.insert(conversion.id.clone())
+                    && conversion.available_at == conversion.at
+                    && conversion.foreign.currency != config.opening.currency
+                    && conversion.foreign.amount_nanos != 0
+                    && conversion.commission.currency == config.opening.currency
+                    && conversion.commission.amount_nanos >= 0
+                    && conversion.source_sha256.len() == 64 && conversion.source_sha256.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "invalid or duplicate mixed FX execution");
+                let rub = conversion.foreign.convert_at_rate(config.opening.currency, conversion.rub_per_unit)?;
+                native(conversion.foreign)?;
+                native(rub)?;
+                native(conversion.commission)?;
+                foreign_currencies.insert(conversion.foreign.currency.code.as_str(), conversion.foreign.currency);
             }
             if let MixedReplayAction::CashExpiry(expiry) = action {
                 ensure!(expiry.instrument.venue == config.venue
@@ -645,7 +680,8 @@ impl DatedMixedModule {
                 ensure!(event.scope == scope && event.effective_at == event.available_at,
                     "mixed event scope or availability mismatch");
                 ensure!(!matches!(&event.action, FinancialAction::ExternalCash {
-                    reason: CashReason::Transfer, .. }), "mixed replay returns require no external transfers");
+                    reason: CashReason::Transfer, .. } | FinancialAction::FxConversion { .. }),
+                    "mixed replay requires explicit FX schedule and no external transfers");
             }
             if let MixedReplayAction::Reserve(order) = action {
                 ensure!(order.instrument.venue == config.venue && order.at < order.expires_at,
@@ -726,7 +762,8 @@ impl DatedMixedModule {
             && self.actions.iter().all(|action| matches!(action,
                 MixedReplayAction::MarketDelta(_) | MixedReplayAction::EnableAutoMatch(_)
                 | MixedReplayAction::BondSettlementEvidence(_) | MixedReplayAction::SettleDerivative(_)
-                | MixedReplayAction::CashExpiry(_) | MixedReplayAction::EnableMarginControl(_))),
+                | MixedReplayAction::CashExpiry(_) | MixedReplayAction::EnableMarginControl(_)
+                | MixedReplayAction::FxConversion(_))),
             "native mixed mirrors require an exclusive runtime-only replay");
         let ids: BTreeSet<_> = definitions.iter().map(Instrument::id).collect();
         ensure!(!ids.is_empty() && ids.len() == definitions.len() && ids == self.market_instruments,
@@ -1361,6 +1398,19 @@ impl DatedMixedModule {
                         .apply_delta(delta, at)?;
                     touched.insert(delta.instrument_id);
                 }
+                MixedReplayAction::FxConversion(conversion) => {
+                    let sequence = next.projection.last_sequence().unwrap_or(0).checked_add(1)
+                        .context("mixed FX sequence overflow")?;
+                    let key = serde_json::to_vec(&(next.projection.scope(), &conversion.id))?;
+                    let event = FinancialEvent { scope: next.projection.scope().clone(),
+                        event_id: format!("mixed-fx:{}", blake3::hash(&key).to_hex()),
+                        source_sha256: conversion.source_sha256.clone(), effective_at: at, available_at: at,
+                        sequence, expected_revision: next.projection.revision(),
+                        action: FinancialAction::FxConversion {
+                            foreign: conversion.foreign, rub_per_unit: conversion.rub_per_unit,
+                            commission: conversion.commission } };
+                    next.orders.apply_mixed_event(&mut next.projection, &self.book, event, at)?;
+                }
                 MixedReplayAction::EnableMarginControl(policy) => {
                     ensure!(next.margin_policy.replace(policy.clone()).is_none(), "margin control already enabled");
                 }
@@ -1729,6 +1779,41 @@ mod tests {
         assert_eq!(paid.projection.balance(currency), Some(money(113).amount_nanos));
         let expired = module.stage(&paid, 9_u64.into()).unwrap();
         assert_eq!(expired.orders.collateral(&expired.projection, &module.book, 9_u64.into()).unwrap().available().unwrap(), money(113));
+    }
+
+    #[test]
+    fn mixed_fx_conversion_is_atomic_and_does_not_invent_external_cash() {
+        let venue = Venue::from("MOEX");
+        let rub: Currency = "RUB".parse().unwrap();
+        let usd: Currency = "USD".parse().unwrap();
+        let money = |currency, v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let fx = |id: &str, at: u64, quantity: i128, rate: i64, fee: i128|
+            MixedReplayAction::FxConversion(MixedFxConversion { id: id.into(),
+                at: at.into(), available_at: at.into(), source_sha256: "a".repeat(64),
+                foreign: money(usd, quantity), rub_per_unit: Decimal::from(rate),
+                commission: money(rub, fee) });
+        let module = DatedMixedModule::new(MixedReplayConfig {
+            venue, dataset: "mixed-fx".into(), opening: money(rub, 1000),
+            terms: vec![], clearing: vec![], samples: vec![], max_mark_age_ns: 0,
+            actions: vec![fx("buy", 2, 5, 90, 2), fx("sell", 3, -2, 100, 1),
+                fx("oversell", 4, -4, 100, 0)],
+        }).unwrap();
+        let bought = module.stage(&module.initial, 2_u64.into()).unwrap();
+        assert_eq!(bought.projection.balance(rub), Some(money(rub, 548).amount_nanos));
+        assert_eq!(bought.projection.balance(usd), Some(money(usd, 5).amount_nanos));
+        let sold = module.stage(&bought, 3_u64.into()).unwrap();
+        assert_eq!(sold.projection.balance(rub), Some(money(rub, 747).amount_nanos));
+        assert_eq!(sold.projection.balance(usd), Some(money(usd, 3).amount_nanos));
+        assert_eq!(sold.projection.revision(), 2);
+        assert!(module.stage(&sold, 4_u64.into()).is_err());
+        assert_eq!(sold.projection.balance(rub), Some(money(rub, 747).amount_nanos));
+        assert_eq!(sold.projection.balance(usd), Some(money(usd, 3).amount_nanos));
+        let sample = value_account(&sold.projection, &sold.orders, &module.book, module.account, rub,
+            &[MixedMark::Fx(nautilus_portfolio::futures::FuturesFxMark { currency: usd,
+                source_sha256: "b".repeat(64), observed_at: 3_u64.into(), available_at: 3_u64.into(),
+                rub_per_unit: Decimal::from(100) })], 3_u64.into(), 0).unwrap();
+        assert_eq!(sample.equity_nanos, money(rub, 1047).amount_nanos);
+        assert_eq!(sample.collateral.available().unwrap(), money(rub, 747));
     }
 
     #[test]

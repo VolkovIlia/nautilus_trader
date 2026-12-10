@@ -270,6 +270,7 @@ impl FuturesOrderReservations {
                 anyhow::bail!("mixed event requires dedicated derivative transition"),
             FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. }
             | FinancialAction::PayPremium { .. } => true,
+            FinancialAction::FxConversion { foreign, .. } => foreign.amount_nanos < 0,
             FinancialAction::ExternalCash { money, .. } => money.amount_nanos > 0,
             _ => false,
         };
