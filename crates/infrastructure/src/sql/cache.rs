@@ -159,6 +159,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_fee_settlement_rejects_after_failed_predecessor() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let trader_id = TraderId::from("TRADER-001");
+        let mut buffer = WriteBuffer::default();
+        buffer.commands.push_back(WriteCommand::Query(DatabaseQuery::Add(
+            "failed-predecessor".to_owned(), vec![1],
+        )));
+        let account = AccountState::new(
+            AccountId::from("SIM-001"),
+            nautilus_model::enums::AccountType::Cash,
+            vec![], vec![], false, UUID4::new(),
+            UnixNanos::default(), UnixNanos::default(), None,
+        );
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let flow = handle_query(
+            Some(WriteCommand::FeeSettlement { account, positions: vec![], reply }),
+            &mut buffer, Duration::ZERO, &pool, &trader_id,
+        ).await;
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        let error = result.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("fee settlement blocked by earlier writer failure"));
+        assert!(buffer.first_write_failure.is_some());
+        assert!(buffer.commands.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_flush_queues_behind_pending_write_and_waits_for_result() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
