@@ -1017,6 +1017,12 @@ impl LiveNode {
             Self::check_startup_callbacks()?;
             self.kernel.exec_engine.borrow().verify_recovered_execution_facts()
                 .context("Recovered execution evidence is inconsistent; refusing trading startup")?;
+            self.kernel.exec_engine.borrow().repair_recovered_financial_projections()
+                .context("Failed to repair recovered financial projections; refusing trading startup")?;
+            while drain_callback_batch()? {}
+            Self::check_startup_callbacks()?;
+            self.kernel.exec_engine.borrow().verify_recovered_execution_facts()
+                .context("Recovered execution evidence changed during financial repair")?;
         }
 
         self.kernel.portfolio.borrow_mut().initialize_orders();
