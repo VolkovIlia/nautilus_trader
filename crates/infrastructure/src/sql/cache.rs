@@ -176,7 +176,7 @@ mod tests {
         );
         let (reply, result) = tokio::sync::oneshot::channel();
         let flow = handle_query(
-            Some(WriteCommand::FeeSettlement { account, positions: vec![], reply }),
+            Some(WriteCommand::FeeSettlement { account, positions: vec![], previous_positions: vec![], reply }),
             &mut buffer, Duration::ZERO, &pool, &trader_id,
         ).await;
         assert!(matches!(flow, ControlFlow::Continue(())));
@@ -644,6 +644,7 @@ enum WriteCommand {
     FeeSettlement {
         account: AccountState,
         positions: Vec<PositionSnapshot>,
+        previous_positions: Vec<PositionSnapshot>,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
     Flush(tokio::sync::oneshot::Sender<anyhow::Result<()>>),
@@ -931,13 +932,13 @@ async fn handle_query(
             let _ = reply.send(result);
             return ControlFlow::Continue(());
         }
-        WriteCommand::FeeSettlement { account, positions, reply } => {
+        WriteCommand::FeeSettlement { account, positions, previous_positions, reply } => {
             drain_buffer(pool, trader_id, buffer).await;
             let result = if let Some(error) = &buffer.first_write_failure {
                 Err(anyhow::anyhow!("fee settlement blocked by earlier writer failure: {error}"))
             } else {
                 DatabaseQueries::commit_fee_settlement(
-                    pool, trader_id, account, positions,
+                    pool, trader_id, account, positions, previous_positions,
                 ).await
             };
             if let Err(error) = &result {
@@ -1863,13 +1864,16 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         &self,
         account: &AccountAny,
         positions: &[&Position],
+        previous_positions: &[Position],
     ) -> anyhow::Result<()> {
         let account = account_last_event(account)?;
         let positions = positions.iter().map(|position|
             PositionSnapshot::from_replay_state(position, None)).collect();
+        let previous_positions = previous_positions.iter().map(|position|
+            PositionSnapshot::from_replay_state(position, None)).collect();
         block_on_nautilus_with(|| async {
             let (reply, result) = tokio::sync::oneshot::channel();
-            self.tx.send(WriteCommand::FeeSettlement { account, positions, reply })?;
+            self.tx.send(WriteCommand::FeeSettlement { account, positions, previous_positions, reply })?;
             result.await?
         })
     }
