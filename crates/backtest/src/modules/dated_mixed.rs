@@ -421,8 +421,12 @@ impl MixedStrategyReplayConfig {
             let id = definition.id();
             let treatment = *rules.get(&id).context("missing mixed strategy treatment")?;
             let fee = fees.remove(&id).context("missing mixed strategy fee policy")?;
-            ensure!(id.venue == config.venue && definition.settlement_currency() == config.opening.currency,
-                "mixed strategy definition venue or settlement currency mismatch");
+            let currency = definition.settlement_currency();
+            ensure!(id.venue == config.venue && fee.fee_per_unit.currency == currency
+                && (currency == config.opening.currency
+                    || (treatment == MixedStrategyInstrumentTreatment::Stock
+                        && definition.quote_currency() == currency)),
+                "mixed strategy definition venue, fee or settlement currency mismatch");
             let expected = match treatment {
                 MixedStrategyInstrumentTreatment::Stock => InstrumentClass::Spot,
                 MixedStrategyInstrumentTreatment::PremiumOption | MixedStrategyInstrumentTreatment::MarginedOption(_) =>
@@ -448,6 +452,7 @@ impl MixedStrategyReplayConfig {
             }
             ensure!(config.terms.iter().filter(|terms| terms.instrument == id).all(|terms| {
                 let quotation = terms.money.quotation;
+                if terms.money.currency != currency { return false; }
                 match treatment {
                     MixedStrategyInstrumentTreatment::Stock => matches!(quotation, QuoteConvention::CurrencyPerUnit),
                     MixedStrategyInstrumentTreatment::PremiumOption =>
@@ -842,8 +847,11 @@ impl DatedMixedModule {
             use nautilus_model::enums::InstrumentClass;
             ensure!(matches!(definition.instrument_class(), InstrumentClass::Spot | InstrumentClass::Bond
                 | InstrumentClass::Future | InstrumentClass::Option)
-                && definition.settlement_currency() == self.opening.currency,
-                "unsupported mixed runtime native definition");
+                && (definition.settlement_currency() == self.opening.currency
+                    || (definition.instrument_class() == InstrumentClass::Spot
+                        && definition.quote_currency() == definition.settlement_currency()
+                        && self.initial.projection.balance(definition.settlement_currency()).is_some())),
+                "unsupported mixed runtime native definition or foreign wallet");
             if let InstrumentAny::Bond(bond) = definition { bond.validate_definition(&self.book)?; }
             if matches!(definition.instrument_class(), InstrumentClass::Future | InstrumentClass::Option) {
                 let end = self.samples.last().context("missing mixed final sample")?.at;
@@ -957,6 +965,16 @@ impl DatedMixedModule {
                 _ => false,
             };
             let terms = self.book.resolve(command.instrument_id, at, at)?;
+            if terms.money.currency != self.opening.currency {
+                let account = cache.try_account(&self.account)?;
+                let expected = native(ExactMoney { currency: terms.money.currency,
+                    amount_nanos: state.committed.projection.balance(terms.money.currency)
+                        .context("missing committed foreign wallet")? })?;
+                ensure!(matches!(&treatment, MixedRuntimeTreatment::Cash(PositionTreatment::Spot))
+                    && account.balance(Some(expected.currency)).is_some_and(|balance|
+                        balance.total == expected && balance.free == expected && balance.locked.is_zero()),
+                    "foreign mixed strategy wallet drift or unsupported treatment");
+            }
             ensure!(compatible && definition.ts_init() <= at
                 && definition.activation_ns().is_none_or(|start| start <= at)
                 && definition.expiration_ns().is_none_or(|end| command.order_init.expire_time.is_some_and(|expiry| expiry <= end))
