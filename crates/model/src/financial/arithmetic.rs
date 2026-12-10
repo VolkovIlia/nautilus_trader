@@ -14,6 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use anyhow::{Context, ensure};
+use ruint::aliases::U512;
 use rust_decimal::Decimal;
 
 fn gcd(mut left: u128, mut right: u128) -> u128 {
@@ -135,16 +136,17 @@ pub(super) fn allocate(nanos: i128, part: Decimal, whole: Decimal) -> anyhow::Re
         return allocate_ratio(nanos, n, d);
     }
 
-    // Preserve the original cancellation path for ratios that cannot be
-    // represented in u128 on their own, but fit after basis cancellation.
-    let mut top = [nanos.unsigned_abs(), part.mantissa().unsigned_abs(), power(whole.scale())?];
-    let mut bottom = [whole.mantissa().unsigned_abs(), power(part.scale())?];
-    reduce(&mut top, &mut bottom);
-    let n = multiply(&top)?;
-    let d = multiply(&bottom)?;
-    let quotient = n / d;
+    // Decimal has a 96-bit mantissa and at most 28 decimal places.
+    // The full numerator needs at most 128 + 96 + 94 = 318 bits,
+    // and the denominator at most 190. Fixed-width U512 therefore
+    // covers every valid Decimal ratio without heap allocation or rounding
+    // until the final integer quotient. ruint is already a model dependency.
+    let n = U512::from(nanos.unsigned_abs())
+        * U512::from(ratio_top[0])
+        * U512::from(ratio_top[1]);
+    let d = U512::from(ratio_bottom[0]) * U512::from(ratio_bottom[1]);
+    let quotient = (n / d).to::<u128>(); // part < whole bounds the quotient
     let remainder = n % d;
-    // Compare without doubling remainder, which could overflow.
     let round_up = remainder > d - remainder ||
         (remainder == d - remainder && quotient % 2 == 1);
     let result = quotient.checked_add(u128::from(round_up)).context("basis overflow")?;
@@ -265,6 +267,19 @@ mod tests {
         // The intermediate product exceeds u128, but the result is exact.
         let (q, rem) = bounded_mul_div(whole - 1, whole - 1, whole);
         assert_eq!((q, rem), (whole - 2, 1));
+    }
+
+    #[test]
+    fn decimal_basis_allocation_covers_wide_ratios() {
+        let part = Decimal::from_parts(u32::MAX - 2, u32::MAX, u32::MAX, false, 28);
+        let whole = Decimal::MAX;
+        assert_eq!(allocate(i128::MAX, part, whole).unwrap(), 17014118346_i128);
+        assert_eq!(allocate(i128::MIN, part, whole).unwrap(), -17014118346_i128);
+        assert_eq!(allocate(i128::MAX, Decimal::new(1, 28), whole).unwrap(), 0);
+        let basis = i128::MIN;
+        let paid = allocate(basis, part, whole).unwrap();
+        let residual = basis.checked_sub(paid).unwrap();
+        assert_eq!(paid.checked_add(residual).unwrap(), basis);
     }
 
     #[test]
