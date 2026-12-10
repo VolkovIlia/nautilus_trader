@@ -222,14 +222,20 @@ impl SandboxOrderClient {
     /// spot orders, including independent blocked balances. This does not
     /// establish native account ownership or permission to place orders.
     pub(crate) async fn verify_active_recovery_inventory(
-        &self,verified:&[crate::provider::VerifiedInstrument],sessions:(UUID4,UUID4),
+        &mut self,verified:&[crate::provider::VerifiedInstrument],sessions:(UUID4,UUID4),
         max_age_ns:u64,
     )->anyhow::Result<crate::accounts::AccountObservation>{
         use nautilus_model::enums::OrderSide;
         ensure!(self.account_access().await?.full_access,"sandbox full access required");
         let mut active=std::collections::HashSet::new();
         let mut reserved=std::collections::HashMap::<_,i64>::new();
-        let mut has_buy=false;
+        let mut buys=Vec::new();
+        let mut active_cuts=Vec::new();
+        // Membership alone is insufficient: an order may execute further
+        // without leaving GetOrders. Refresh before and after the wallet cut.
+        for id in self.journal.pending(){
+            self.recover(id).await?;
+        }
         for id in self.journal.requests(){
             let order=self.journal.order(id).context("missing retained recovery order")?;
             let obs=self.journal.latest(id).context("missing retained recovery observation")?;
@@ -240,6 +246,7 @@ impl SandboxOrderClient {
                 crate::provider::InstrumentFamily::Share|crate::provider::InstrumentFamily::Fund),
                 "active non-spot recovery unsupported");
             ensure!(active.insert(id.to_string()),"duplicate active recovery request");
+            active_cuts.push((id,obs.clone(),self.journal.complete_execution_prefix(id)?));
             let remaining=obs.lots_requested.checked_sub(obs.lots_executed)
                 .context("active recovery quantity overflow")?;
             ensure!(remaining>0,"active recovery has no remaining quantity");
@@ -249,7 +256,7 @@ impl SandboxOrderClient {
                 *value=value.checked_add(units).context("reserved security quantity overflow")?;
             }else{
                 ensure!(order.side()==OrderSide::Buy,"unsupported recovery side");
-                has_buy=true;
+                buys.push((id,order.remaining_spot_buy_notional(obs,instrument)?));
             }
         }
         ensure!(!active.is_empty(),"active recovery requires retained active orders");
@@ -259,6 +266,15 @@ impl SandboxOrderClient {
         let left=self.withdrawal_observation().await?;
         let after=self.account_observation(verified).await?;
         let right=self.withdrawal_observation().await?;
+        for (id,prior,prefix) in active_cuts{
+            let current=self.recover(id).await?;
+            ensure!(current.status==prior.status
+                &&current.lots_executed==prior.lots_executed
+                &&current.actual_commission==prior.actual_commission
+                &&current.order_date==prior.order_date
+                &&self.journal.complete_execution_prefix(id)?==prefix,
+                "active order execution or commission changed during financial recovery");
+        }
         ensure!(self.active_requests().await?==active,"active broker inventory changed during recovery");
         self.verify_no_stops().await?;
         crate::accounts::verify_recovery_wallet_components(&before,&left,&after,&right,now(),max_age_ns)?;
@@ -271,8 +287,14 @@ impl SandboxOrderClient {
             ensure!(holding.blocked==expected,"blocked security units differ from retained sell orders");
         }
         ensure!(reserved.is_empty(),"retained sell order has no matching blocked holding");
-        ensure!(has_buy||after.blocked_money.iter().all(|m|m.amount_nanos==0),
-            "blocked cash without a retained active buy order");
+        let blocked=after.blocked_money.iter().try_fold(0_i128,|sum,m|{
+            sum.checked_add(m.amount_nanos).context("blocked cash overflow")
+        })?;
+        if let Some(evidence)=crate::recovery::verify_buy_reservation(&buys,blocked)?{
+            log::debug!("Scoped buy reservation {}: observed={} remaining_notional={} unexplained={}",
+                evidence.request_id,evidence.observed_blocked_nanos,
+                evidence.remaining_limit_notional_nanos,evidence.unexplained_nanos);
+        }
         Ok(after)
     }
 
