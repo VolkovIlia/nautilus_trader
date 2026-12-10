@@ -50,6 +50,8 @@ pub struct MixedAccountSnapshot {
     /// Exact foreign cash translated to reporting currency, never collateral.
     pub foreign_cash_value_nanos: i128,
     pub foreign_cash: Vec<ExactMoney>,
+    /// Exact cash reserved by active foreign spot orders, in native currencies.
+    pub foreign_cash_reserves: Vec<ExactMoney>,
     pub spot_value_nanos: i128,
     pub settled_bond_value_nanos: i128,
     pub pending_bond_value_nanos: i128,
@@ -156,9 +158,11 @@ pub fn value_account(
     for cash in &foreign_cash {
         add(&mut foreign_cash_value_nanos, translate(*cash)?)?;
     }
+    let foreign_cash_reserves = reservations.foreign_cash_reserves(projection, book, at)?
+        .into_values().filter(|reserve| reserve.amount_nanos != 0).collect();
     let mut out = MixedAccountSnapshot {
         account, currency, revision: projection.revision(), at, collateral,
-        foreign_cash_value_nanos, foreign_cash,
+        foreign_cash_value_nanos, foreign_cash, foreign_cash_reserves,
         spot_value_nanos: 0, settled_bond_value_nanos: 0, pending_bond_value_nanos: 0,
         pending_bond_cash_nanos: 0, premium_option_value_nanos: 0, premium_cash_due_nanos: 0,
         detached_rights_value_nanos: 0, unsettled_variation_nanos: 0,
