@@ -5308,6 +5308,28 @@ impl Cache {
         Ok(())
     }
 
+    /// Commit a prepared fee-only account projection and its affected positions.
+    /// Validate ownership before publishing any financial events. The existing
+    /// backing remains best-effort; this is not a durable database transaction.
+    ///
+    /// # Errors
+    /// Rejects foreign or missing accounts and invalid position updates.
+    pub fn update_account_and_positions_for_fee_settlement(
+        &mut self,
+        account: AccountAny,
+        positions: &[&Position],
+    ) -> anyhow::Result<()> {
+        let account_id = account.id();
+        anyhow::ensure!(self.accounts.contains_key(&account_id),
+            "missing fee settlement account");
+        anyhow::ensure!(!positions.is_empty()
+            && positions.iter().all(|position| position.account_id == account_id),
+            "fee settlement position belongs to another account");
+        self.update_positions_for_fee_settlement(positions)?;
+        self.update_account_owned(account)?;
+        Ok(())
+    }
+
     /// Updates a cached position by applying an order fill in place.
     ///
     /// Returns a history-free copy of the current state. An ignored fill leaves the canonical
