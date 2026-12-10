@@ -307,6 +307,28 @@ impl SandboxOrderClient {
         crate::reports::order_report(account,order,&obs)
     }
 
+    /// Refresh the original broker order and return its verified execution prefix,
+    /// including partial trades with unknown fees. This is order-scoped evidence,
+    /// not proof of complete account history.
+    ///
+    /// # Errors
+    /// Rejects failed broker refreshes, incomplete prefixes and conflicting
+    /// private trade evidence.
+    pub async fn recover_execution_facts(
+        &mut self,
+        request_id: UUID4,
+        verified: &crate::provider::VerifiedInstrument,
+    ) -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
+        self.recover(request_id).await?;
+        let order = self.journal.order(request_id).context("unknown original request")?;
+        let stages = self.journal.complete_execution_prefix(request_id)?;
+        let private = self.journal.private_trades_for(request_id)?;
+        if !private.is_empty() {
+            crate::reports::verify_private_spot(order, &stages, &private, verified)?;
+        }
+        self.retained_execution_facts(request_id, verified)
+    }
+
     /// Collect actual-cost reports for a terminal spot order from authenticated
     /// sandbox operations, requiring complete pagination and exact stage matching.
     pub async fn recover_fills(&mut self,account:nautilus_model::identifiers::AccountId,
