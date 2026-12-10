@@ -186,6 +186,52 @@ pub fn match_terminal_costs(order: &PreparedOrder, obs: &BrokerOrderObservation,
         .map(|(stage,amount_nanos)|AllocatedTradeCost{stage,commission:ExactMoney{currency:actual.currency,amount_nanos}}).collect() })
 }
 
+/// Verify a cumulative execution prefix independently of fee finality.
+/// Partial orders can expose genuine trade facts before their aggregate
+/// commission becomes final. This does not authorize a native FillReport.
+///
+/// # Errors
+/// Rejects invalid identity, duplicate trades, future stages and incomplete
+/// cumulative quantities.
+pub fn verify_execution_prefix(order: &PreparedOrder, obs: &BrokerOrderObservation,
+    stages: &[BrokerFillStage]) -> anyhow::Result<()> {
+    obs.validate_retained(order)?;
+    let mut ids = HashSet::new();
+    let mut lots = 0_i64;
+    for stage in stages {
+        ensure!(!stage.trade_id.is_empty() && ids.insert(stage.trade_id.as_str())
+            && stage.lots > 0 && stage.execution_at >= order.prepared_at()
+            && stage.execution_at <= obs.observed_at && stage.price.amount_nanos > 0,
+            "invalid cumulative execution stage");
+        lots = lots.checked_add(stage.lots).context("execution prefix quantity overflow")?;
+    }
+    ensure!(lots == obs.lots_executed, "cumulative execution prefix incomplete");
+    Ok(())
+}
+
+/// Compare successive cumulative execution prefixes without assuming that
+/// provider stage ordering is stable. Previously observed trade facts must
+/// never disappear or change. Aggregate fee changes are deliberately not
+/// interpreted as per-trade commission corrections.
+///
+/// # Errors
+/// Rejects duplicate IDs, regressing quantities and altered execution facts.
+pub fn verify_execution_prefix_extension(previous: &[BrokerFillStage],
+    current: &[BrokerFillStage]) -> anyhow::Result<()> {
+    let mut indexed = HashMap::new();
+    for stage in current {
+        ensure!(stage.lots > 0 && indexed.insert(stage.trade_id.as_str(), stage).is_none(),
+            "invalid or duplicate current trade");
+    }
+    let mut seen = HashSet::new();
+    for stage in previous {
+        ensure!(seen.insert(stage.trade_id.as_str())
+            && indexed.get(stage.trade_id.as_str()).is_some_and(|actual| *actual == stage),
+            "previously retained trade disappeared or changed");
+    }
+    Ok(())
+}
+
 /// Cross-check retained private facts against actual unary stages for spot
 /// orders. Private quantities are security units, not lots. This never
 /// interprets a bond percentage or a derivative point quotation as money.
@@ -245,6 +291,19 @@ pub fn fill_reports(account: AccountId, order:&PreparedOrder, obs:&BrokerOrderOb
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cumulative_partial_prefix_is_monotonic_and_order_independent() {
+        let money = ExactMoney { currency: "RUB".parse().unwrap(), amount_nanos: 100_000_000_000 };
+        let a = BrokerFillStage { trade_id: "a".into(), lots: 1, price: money, execution_at: 11_u64.into() };
+        let b = BrokerFillStage { trade_id: "b".into(), lots: 2, price: money, execution_at: 12_u64.into() };
+        assert!(verify_execution_prefix_extension(std::slice::from_ref(&a), &[b.clone(), a.clone()]).is_ok());
+        assert!(verify_execution_prefix_extension(std::slice::from_ref(&a), std::slice::from_ref(&b)).is_err());
+        let mut changed = a.clone();
+        changed.lots = 2;
+        assert!(verify_execution_prefix_extension(std::slice::from_ref(&a), &[changed, b]).is_err());
+        assert!(verify_execution_prefix_extension(&[], &[a.clone(), a]).is_err());
+    }
+
     #[test]
     fn largest_remainder_conserves_signed_actual_fees() {
         let money=ExactMoney{currency:"RUB".parse().unwrap(),amount_nanos:100_000_000_000};
