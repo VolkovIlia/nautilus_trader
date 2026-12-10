@@ -561,16 +561,15 @@ impl PostgresCacheDatabase {
             .map_err(|e| anyhow::anyhow!("Failed to send query to database message handler: {e}"))
     }
 
-    async fn load_cache_without_positions(&self) -> anyhow::Result<CacheMap> {
+    async fn load_nonfinancial_cache(&self) -> anyhow::Result<CacheMap> {
         let mut currencies = self.load_currencies().await?;
         register_loaded_currencies(&mut currencies)?;
 
-        let (instruments, instrument_closes, synthetics, accounts, orders, greeks, yield_curves) =
+        let (instruments, instrument_closes, synthetics, orders, greeks, yield_curves) =
             try_join!(
                 self.load_instruments(),
                 self.load_instrument_closes(),
                 self.load_synthetics(),
-                self.load_accounts(),
                 self.load_orders(),
                 self.load_greeks(),
                 self.load_yield_curves()
@@ -585,7 +584,6 @@ impl PostgresCacheDatabase {
             instruments,
             instrument_closes,
             synthetics,
-            accounts,
             orders,
             greeks,
             yield_curves,
@@ -1076,8 +1074,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     async fn load_all(&self) -> anyhow::Result<CacheMap> {
-        let mut cache = self.load_cache_without_positions().await?;
-        cache.positions = self.load_positions().await?;
+        let (_, cache) = self.load_for_recovery(false).await?;
         Ok(cache)
     }
 
@@ -1089,7 +1086,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
             let mut cache = if positions_only {
                 CacheMap::default()
             } else {
-                self.load_cache_without_positions().await?
+                self.load_nonfinancial_cache().await?
             };
 
             let pool = self.pool.clone();
