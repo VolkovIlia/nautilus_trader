@@ -1300,8 +1300,8 @@ impl DatedMixedModule {
     }
 
     /// Opt in to durable financial checkpoints for a fresh mixed replay.
-    /// This does not resume a full simulation: depth, action cursors, clearing
-    /// schedule and native cache state are not part of the financial package.
+    /// Complete scripted boundaries also export immutable core packages.
+    /// A native strategy runtime still requires a separate recovery protocol.
     ///
     /// # Errors
     /// Rejects an already opened replay or a directory with an existing head.
@@ -1327,6 +1327,24 @@ impl DatedMixedModule {
                 &self.book, at, head.as_ref())?;
             *head = Some(committed);
         }
+        Ok(())
+    }
+
+    // Export only complete boundaries. At a sample boundary the sample
+    // callback owns publication, so acknowledgement cannot save stale metrics.
+    #[cfg(unix)]
+    fn checkpoint_complete_core(&self, state: &State, at: UnixNanos) -> anyhow::Result<()> {
+        let recovery = self.recovery.borrow();
+        let Some((directory, _)) = recovery.as_ref() else { return Ok(()); };
+        if self.runtime_cache.borrow().is_some() || !state.committed.runtime_orders.is_empty()
+            || !state.committed.notifications.is_empty()
+            || self.next_boundary(&state.committed).is_some_and(|next| next <= at)
+            || self.samples.get(state.next_sample).is_some_and(|sample| sample.at <= at) {
+            return Ok(());
+        }
+        let (bytes, digest) = self.encode_core_checkpoint(&state.committed, &state.samples,
+            state.next_sample, self.published.get(), at)?;
+        Self::persist_core_bytes(directory, &bytes, &digest)?;
         Ok(())
     }
 
@@ -1531,10 +1549,17 @@ impl DatedMixedModule {
     #[cfg(unix)]
     pub fn persist_core_checkpoint(&self, directory: &std::path::Path, at: UnixNanos)
         -> anyhow::Result<String> {
+        let (bytes, digest) = self.capture_core_checkpoint(at)?;
+        Self::persist_core_bytes(directory, &bytes, &digest)?;
+        Ok(digest)
+    }
+
+    #[cfg(unix)]
+    fn persist_core_bytes(directory: &std::path::Path, bytes: &[u8], digest: &str)
+        -> anyhow::Result<()> {
         use std::{fs, io::Write, os::unix::fs::OpenOptionsExt,
             sync::atomic::{AtomicU64, Ordering}};
         static NONCE: AtomicU64 = AtomicU64::new(0);
-        let (bytes, digest) = self.capture_core_checkpoint(at)?;
         let dir = fs::File::open(directory)?;
         ensure!(dir.metadata()?.is_dir(), "mixed checkpoint destination must be a directory");
         let target = directory.join(format!("{digest}.mixed-core"));
@@ -1567,7 +1592,7 @@ impl DatedMixedModule {
         result?;
         cleanup?;
         dir.sync_all()?;
-        Ok(digest)
+        Ok(())
     }
 
     /// Read a content-addressed core package. This verifies byte integrity,
@@ -3147,6 +3172,11 @@ impl SimulationModule for DatedMixedModule {
         }
         state.samples.push(sample);
         state.opened = true;
+        #[cfg(unix)]
+        if let Err(error) = self.checkpoint_complete_core(&state, at) {
+            state.failed = true;
+            return Err(error.context("mixed opening core checkpoint failed"));
+        }
         Ok(())
     }
 
@@ -3160,6 +3190,11 @@ impl SimulationModule for DatedMixedModule {
             &self.book, self.account, self.opening.currency, &sample.marks, at, self.max_mark_age_ns)?;
         state.samples.push(value);
         state.next_sample += 1;
+        #[cfg(unix)]
+        if let Err(error) = self.checkpoint_complete_core(&state, at) {
+            state.failed = true;
+            return Err(error.context("mixed sample core checkpoint failed"));
+        }
         Ok(())
     }
 
@@ -3235,7 +3270,10 @@ impl SimulationModule for DatedMixedModule {
             let enabled = self.recovery.borrow().is_some();
             let result = if enabled {
                 checkpoint_at.context("missing mixed acknowledgement clock")
-                    .and_then(|at| self.checkpoint_financial(&state.committed, at))
+                    .and_then(|at| {
+                        self.checkpoint_financial(&state.committed, at)?;
+                        self.checkpoint_complete_core(&state, at)
+                    })
             } else { Ok(()) };
             if let Err(error) = result {
                 state.failed = true;
@@ -5133,6 +5171,10 @@ mod tests {
         #[cfg(unix)]
         {
             let directory = tempfile::tempdir().unwrap();
+            *module.recovery.borrow_mut() = Some((directory.path().to_path_buf(), None));
+            module.checkpoint_complete_core(&module.state.borrow(), at).unwrap();
+            assert!(directory.path().join(format!("{digest}.mixed-core")).is_file());
+            *module.recovery.borrow_mut() = None;
             assert_eq!(module.persist_core_checkpoint(directory.path(), at).unwrap(), digest);
             assert_eq!(module.persist_core_checkpoint(directory.path(), at).unwrap(), digest);
             let restored = DatedMixedModule::read_core_checkpoint(directory.path(), &digest).unwrap();
