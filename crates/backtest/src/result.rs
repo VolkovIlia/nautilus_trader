@@ -98,6 +98,7 @@ pub(crate) fn futures_reports_json(
                 "net_quantity": e.net_quantity.normalize().to_string(),
                 "gross_quantity": e.gross_quantity.normalize().to_string(),
                 "gross_notional_nanos": e.gross_notional_nanos.to_string(),
+                "delivered_security_value_nanos": e.delivered_security_value_nanos.to_string(),
                 "realized_nanos": e.realized_nanos.to_string(),
                 "unrealized_nanos": e.unrealized_nanos.to_string(),
             })).collect();
@@ -114,6 +115,7 @@ pub(crate) fn futures_reports_json(
                 "initial_deficit_nanos": v.initial_deficit_nanos.to_string(),
                 "maintenance_deficit_nanos": v.maintenance_deficit_nanos.to_string(),
                 "equity_nanos": v.equity_nanos.to_string(),
+                "delivered_security_value_nanos": v.delivered_security_value_nanos.to_string(),
                 "realized_nanos": v.realized_nanos.to_string(),
                 "unrealized_nanos": v.unrealized_nanos.to_string(),
                 "exposures": exposures,
@@ -136,6 +138,11 @@ pub(crate) fn futures_reports_json(
             "cash_debt_nanos": r.cash_debt_nanos.to_string(),
             "margin_calls": calls,
             "residual": residual(&r.residual),
+            "delivered_positions": r.delivered_positions.iter().map(|p| json!({
+                "position_id": p.position_id, "instrument": p.instrument.to_string(),
+                "quantity": p.quantity.normalize().to_string(), "basis_nanos": p.basis_nanos.to_string(),
+                "financial_origin": p.financial_origin,
+            })).collect::<Vec<Value>>(),
             "liquidation_report": liquidation,
             "valuation": valuation,
             "valuation_error": r.valuation_error,

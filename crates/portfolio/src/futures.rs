@@ -47,6 +47,7 @@ pub struct FuturesExposure {
     pub net_quantity: Decimal,
     pub gross_quantity: Decimal,
     pub gross_notional_nanos: i128,
+    pub delivered_security_value_nanos: i128,
     pub realized_nanos: i128,
     pub unrealized_nanos: i128,
 }
@@ -66,6 +67,7 @@ pub struct FuturesAccountSnapshot {
     pub initial_deficit_nanos: i128,
     pub maintenance_deficit_nanos: i128,
     pub equity_nanos: i128,
+    pub delivered_security_value_nanos: i128,
     pub realized_nanos: i128,
     pub unrealized_nanos: i128,
     pub exposures: Vec<FuturesExposure>,
@@ -94,10 +96,16 @@ pub fn value_account(
             FinancialAction::Fill { .. } | FinancialAction::Clearing { .. } => true,
             FinancialAction::SettleDerivative(instruction) => matches!(
                 instruction.contract, nautilus_model::financial::TerminalContract::Future { .. })
-                && instruction.mode == nautilus_model::financial::SettlementMode::Cash
-                && instruction.delivery.is_none(),
+                && match (&instruction.mode, &instruction.delivery) {
+                    (nautilus_model::financial::SettlementMode::Cash, None) => true,
+                    (nautilus_model::financial::SettlementMode::Security(instrument), Some(delivery)) =>
+                        matches!(&delivery.target,
+                            nautilus_model::financial::DeliveryTarget::Position {
+                                instrument: target, treatment: PositionTreatment::Spot, .. } if target == instrument),
+                    _ => false,
+                },
             _ => false,
-        }), "futures valuation requires fills, clearing or cash-settled futures expiry");
+        }), "futures valuation requires futures fills, clearing or supported terminal settlement");
     let mut index = BTreeMap::new();
     for mark in marks {
         ensure!(!mark.observed_at.is_zero() && mark.observed_at <= mark.available_at
@@ -107,7 +115,7 @@ pub fn value_account(
             "stale, invalid or future futures mark");
         let terms = book.resolve(mark.instrument, mark.observed_at, mark.available_at)?;
         ensure!(terms.id == mark.terms_id && book.resolve(mark.instrument, at, at)?.id == terms.id
-            && terms.money.currency == currency && matches!(terms.money.quotation, QuoteConvention::Points { .. }),
+            && terms.money.currency == currency && matches!(terms.money.quotation, QuoteConvention::Points { .. } | QuoteConvention::CurrencyPerUnit),
             "futures mark terms mismatch");
         ensure!(index.insert(mark.instrument, mark).is_none(), "duplicate futures valuation mark");
     }
@@ -120,16 +128,18 @@ pub fn value_account(
         let instrument = position.instrument();
         let entry = exposures.entry(instrument).or_insert(FuturesExposure {
             instrument, net_quantity: Decimal::ZERO, gross_quantity: Decimal::ZERO,
-            gross_notional_nanos: 0, realized_nanos: 0, unrealized_nanos: 0,
+            gross_notional_nanos: 0, delivered_security_value_nanos: 0, realized_nanos: 0, unrealized_nanos: 0,
         });
         entry.realized_nanos = add(entry.realized_nanos, position.realized(currency))?;
         let qty = position.quantity();
         if qty.is_zero() { continue; }
         let mark = index.get(&instrument).context("missing open futures mark")?;
-        ensure!(position.last_at() <= mark.observed_at
-            && position.treatment() == PositionTreatment::Futures(mark.formula),
-            "futures mark predates position or differs in variation formula");
         let terms = book.resolve(instrument, at, at)?;
+        let delivered = position.treatment() == PositionTreatment::Spot;
+        ensure!(position.last_at() <= mark.observed_at
+            && if delivered { matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit) }
+                else { position.treatment() == PositionTreatment::Futures(mark.formula) },
+            "futures mark predates position or differs in treatment/formula");
         let ExactMoney { amount_nanos: vm, .. } = position.unrealized(terms.money, at, mark.price, None)?;
         let notional = terms.money.consideration(mark.price, qty.abs(), QuantityUnit::Native)?
             .amount_nanos.checked_abs().context("futures gross notional overflow")?;
@@ -137,17 +147,30 @@ pub fn value_account(
         entry.net_quantity = entry.net_quantity.checked_add(qty).context("futures net quantity overflow")?;
         entry.gross_quantity = entry.gross_quantity.checked_add(qty.abs()).context("futures gross quantity overflow")?;
         entry.gross_notional_nanos = add(entry.gross_notional_nanos, notional)?;
+        if delivered {
+            entry.delivered_security_value_nanos = add(entry.delivered_security_value_nanos, notional)?;
+        }
         entry.unrealized_nanos = add(entry.unrealized_nanos, vm)?;
     }
     ensure!(used.len() == index.len(), "unused futures valuation mark");
     let mut realized = 0;
     let mut unrealized = 0;
+    let mut delivered_value = 0;
+    let mut futures_unrealized = 0;
     for exposure in exposures.values() {
         realized = add(realized, exposure.realized_nanos)?;
         unrealized = add(unrealized, exposure.unrealized_nanos)?;
+        delivered_value = add(delivered_value, exposure.delivered_security_value_nanos)?;
+        if exposure.delivered_security_value_nanos == 0 {
+            // A zero-priced delivered security can still have nonzero basis.
+            let is_spot = projection.positions().any(|(_, p)| p.instrument() == exposure.instrument
+                && p.treatment() == PositionTreatment::Spot);
+            if !is_spot { futures_unrealized = add(futures_unrealized, exposure.unrealized_nanos)?; }
+        }
     }
     let cash = collateral.cash.amount_nanos;
-    let equity = add(cash, unrealized)?;
+    let eligible_equity = add(cash, futures_unrealized)?;
+    let equity = add(eligible_equity, delivered_value)?;
     Ok(FuturesAccountSnapshot {
         account, currency, revision: projection.revision(), at,
         cash_nanos: cash, initial_margin_nanos: collateral.position_initial.amount_nanos,
@@ -155,9 +178,10 @@ pub fn value_account(
         order_reserve_nanos: collateral.order_reserve.amount_nanos,
         required_collateral_nanos: collateral.required.amount_nanos,
         available_cash_nanos: collateral.available()?.amount_nanos,
-        initial_deficit_nanos: sub(collateral.position_initial.amount_nanos, equity)?.max(0),
-        maintenance_deficit_nanos: sub(collateral.position_maintenance.amount_nanos, equity)?.max(0),
-        equity_nanos: equity, realized_nanos: realized, unrealized_nanos: unrealized,
+        initial_deficit_nanos: sub(collateral.position_initial.amount_nanos, eligible_equity)?.max(0),
+        maintenance_deficit_nanos: sub(collateral.position_maintenance.amount_nanos, eligible_equity)?.max(0),
+        equity_nanos: equity, delivered_security_value_nanos: delivered_value,
+        realized_nanos: realized, unrealized_nanos: unrealized,
         exposures: exposures.into_values().collect(),
     })
 }

@@ -30,7 +30,7 @@ use nautilus_model::{
     data::{Data, OrderBookDelta, OrderBookDeltas},
     financial::{CashAuthority, DatedTerms, ExactMoney, FinancialAction, FinancialEvent,
         FinancialProjection, FinancialScope, FuturesClearingResult, FuturesClearingSchedule,
-        FuturesClearingSession, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula, TerminalSettlement, TerminalContract, SettlementMode},
+        FuturesClearingSession, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula, TerminalSettlement, TerminalContract, SettlementMode, PhysicalDelivery, DeliveryTarget, DeliveryConvention},
     identifiers::{AccountId, InstrumentId, Venue},
     types::Money,
     instruments::FuturesContract,
@@ -245,10 +245,21 @@ pub struct FuturesRunReport {
     pub cash_debt_nanos: i128,
     pub margin_calls: Vec<FuturesMarginCall>,
     pub residual: Vec<FuturesLiquidationResidual>,
+    pub delivered_positions: Vec<FuturesDeliveredPosition>,
     pub liquidation_report: Option<FuturesLiquidationReport>,
     pub valuation: Option<FuturesAccountSnapshot>,
     pub valuation_error: Option<String>,
     pub sampled_drawdown: Option<FuturesSampledDrawdown>,
+}
+
+/// Securities received by physical settlement, retained even without marks.
+#[derive(Clone, Debug)]
+pub struct FuturesDeliveredPosition {
+    pub position_id: String,
+    pub instrument: InstrumentId,
+    pub quantity: Decimal,
+    pub basis_nanos: i128,
+    pub financial_origin: String,
 }
 
 /// Terminal negative-cash outcome. The staged projection contains the
@@ -357,6 +368,8 @@ pub struct ScheduledFuturesExpiry {
     pub price: Decimal,
     pub formula: VariationFormula,
     pub fee_per_contract: Decimal,
+    #[serde(default)]
+    pub delivery: Option<PhysicalDelivery>,
 }
 
 /// A sourced constant per-contract commission and variation convention for
@@ -461,6 +474,7 @@ impl FuturesStrategyReplayConfig {
             && self.historical.venue == contract.id.venue
             && self.historical.fills.is_empty() && self.historical.order_actions.is_empty()
             && self.historical.fill_orders.is_empty() && self.historical.liquidation_fills.is_empty()
+            && self.historical.expiry_settlements.iter().all(|e| e.delivery.is_none())
             && self.historical.terms.iter().all(|t| t.instrument == contract.id)
             && self.historical.sessions.iter().flat_map(|s| &s.marks)
                 .all(|m| m.instrument == contract.id && m.formula == self.fee_policy.formula)
@@ -512,7 +526,11 @@ impl HistoricalFuturesReplayConfig {
         ensure!(self.terms.len() <= 100_000 && self.sessions.len() <= 10_000
             && self.terms.iter().all(|terms| terms.instrument.venue == self.venue
                 && terms.money.currency == currency
-                && matches!(terms.money.quotation, QuoteConvention::Points { .. })),
+                && (matches!(terms.money.quotation, QuoteConvention::Points { .. })
+                    || (matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
+                        && self.expiry_settlements.iter().any(|e| matches!(
+                            e.delivery.as_ref().map(|d| &d.target),
+                            Some(DeliveryTarget::Position { instrument, .. }) if *instrument == terms.instrument))))),
             "invalid historical futures term inventory");
         let opening = ExactMoney { currency, amount_nanos };
         let balance = native_money(opening)?;
@@ -677,6 +695,26 @@ impl DatedFuturesClearingModule {
                 }), "invalid sourced futures expiry");
             terms.money.consideration(expiry.price, Decimal::ONE,
                 nautilus_model::financial::QuantityUnit::Native)?;
+            if let Some(delivery) = &expiry.delivery {
+                let DeliveryTarget::Position { position_id, instrument, terms_id,
+                    treatment: PositionTreatment::Spot, expiry: None } = &delivery.target
+                    else { anyhow::bail!("only delivery of RUB securities is supported"); };
+                let underlying = self.book.resolve(*instrument, expiry.at, expiry.available_at)?;
+                ensure!(*instrument != expiry.instrument && instrument.venue == self.venue
+                    && !position_id.is_empty() && position_id.len() <= 256
+                    && delivery.convention == DeliveryConvention::StrikeBasis
+                    && delivery.units_per_contract > Decimal::ZERO
+                    && delivery.basis_price > Decimal::ZERO
+                    && delivery.underlying_point_value == Decimal::ONE
+                    && underlying.id == *terms_id
+                    && self.book.resolve(*instrument, expiry.at, expiry.at)?.id == underlying.id
+                    && underlying.money.currency == self.opening.currency
+                    && matches!(underlying.money.quotation, QuoteConvention::CurrencyPerUnit)
+                    && self.fills.iter().all(|f| f.instrument != *instrument),
+                    "invalid futures security delivery terms");
+                underlying.money.consideration(delivery.basis_price, delivery.units_per_contract,
+                    nautilus_model::financial::QuantityUnit::Native)?;
+            }
             deadlines.insert(expiry.at);
         }
         settlements.sort_by_key(|expiry| (expiry.at, expiry.instrument));
@@ -976,7 +1014,8 @@ impl DatedFuturesClearingModule {
         waiting: bool) -> anyhow::Result<()> {
         let after = state.reservations.collateral(&state.projection, &self.book, at)?;
         let mut residual: Vec<_> = state.projection.positions()
-            .filter(|(_, position)| !position.quantity().is_zero())
+            .filter(|(_, position)| !position.quantity().is_zero()
+                && matches!(position.treatment(), PositionTreatment::Futures(_)))
             .map(|(id, position)| FuturesLiquidationResidual {
                 position_id: id.to_owned(), instrument: position.instrument(),
                 quantity: position.quantity(), blocked_by: blocked.get(id).copied(),
@@ -1010,7 +1049,8 @@ impl DatedFuturesClearingModule {
             self.observe(state, &order, at, Transition::Canceled)?;
         }
         let positions: BTreeSet<_> = state.projection.positions()
-            .filter(|(_, position)| !position.quantity().is_zero())
+            .filter(|(_, position)| !position.quantity().is_zero()
+                && matches!(position.treatment(), PositionTreatment::Futures(_)))
             .map(|(id, _)| id.to_owned()).collect();
         let mut slices = 0_usize;
         let mut blocked = BTreeMap::new();
@@ -1142,7 +1182,7 @@ impl DatedFuturesClearingModule {
                 "invalid futures sampling mark");
             let terms = self.book.resolve(mark.instrument, mark.observed_at, mark.available_at)?;
             ensure!(terms.id == mark.terms_id && terms.money.currency == self.opening.currency
-                && matches!(terms.money.quotation, QuoteConvention::Points { .. }),
+                && matches!(terms.money.quotation, QuoteConvention::Points { .. } | QuoteConvention::CurrencyPerUnit),
                 "futures sampling mark terms mismatch");
             index.entry(mark.instrument).or_default().push(mark);
         }
@@ -1219,14 +1259,25 @@ impl DatedFuturesClearingModule {
         };
         let collateral = reservations.collateral(projection, &self.book, at)?;
         let cash_debt_nanos = collateral.cash.amount_nanos.min(0).checked_neg().context("cash debt overflow")?;
-        let mut residual: Vec<_> = projection.positions().filter(|(_, position)| !position.quantity().is_zero())
+        let mut residual: Vec<_> = projection.positions().filter(|(_, position)| !position.quantity().is_zero()
+            && matches!(position.treatment(), PositionTreatment::Futures(_)))
             .map(|(id, position)| FuturesLiquidationResidual {
                 position_id: id.to_owned(), instrument: position.instrument(), quantity: position.quantity(),
                 blocked_by: None,
             }).collect();
         residual.sort_by(|a, b| a.position_id.cmp(&b.position_id));
+        let mut delivered_positions = Vec::new();
+        for (id, position) in projection.positions().filter(|(_, p)| p.treatment() == PositionTreatment::Spot
+            && !p.quantity().is_zero()) {
+            delivered_positions.push(FuturesDeliveredPosition {
+                position_id: id.to_owned(), instrument: position.instrument(),
+                quantity: position.quantity(), basis_nanos: position.clean_basis(),
+                financial_origin: position.financial_origin().context("missing delivery provenance")?.to_owned(),
+            });
+        }
+        delivered_positions.sort_by(|a, b| a.position_id.cmp(&b.position_id));
         let valuation_result = (|| {
-            let (marks, max_age) = if residual.is_empty() {
+            let (marks, max_age) = if residual.is_empty() && delivered_positions.is_empty() {
                 (Vec::new(), 0)
             } else {
                 let sampling = self.equity_sampling.as_ref().context("no independent futures valuation marks configured")?;
@@ -1254,7 +1305,7 @@ impl DatedFuturesClearingModule {
             cash_default: state.cash_default.is_some(), failed: state.failed, collateral, cash_debt_nanos,
             margin_calls: state.cash_default.as_ref().map_or_else(
                 || state.committed.margin_calls.clone(), |default| default.margin_calls.clone()),
-            residual, liquidation_report, valuation, valuation_error, sampled_drawdown,
+            residual, delivered_positions, liquidation_report, valuation, valuation_error, sampled_drawdown,
         })
     }
 
@@ -1309,13 +1360,30 @@ impl DatedFuturesClearingModule {
             .filter(|expiry| expiry.at == at) {
             ensure!(!state.reservations.orders().any(|order| order.instrument == expiry.instrument),
                 "active futures reservations at terminal settlement");
-            let positions: BTreeSet<_> = state.projection.positions()
+            // Positive deliveries precede deliveries out of owned inventory at
+            // this contract boundary. The whole boundary is staged atomically.
+            let mut positions: Vec<_> = state.projection.positions()
                 .filter(|(_, position)| position.instrument() == expiry.instrument && !position.quantity().is_zero())
-                .map(|(id, _)| id.to_owned()).collect();
-            for id in positions {
+                .map(|(id, p)| (p.quantity().is_sign_negative(), id.to_owned())).collect();
+            positions.sort_unstable();
+            for (_, id) in positions {
                 let position = state.projection.position(&id).context("missing expiry position")?;
                 ensure!(position.treatment() == PositionTreatment::Futures(expiry.formula),
                     "expiry formula differs from retained position");
+                let mode = if let Some(delivery) = &expiry.delivery {
+                    let DeliveryTarget::Position { position_id, instrument, .. } = &delivery.target
+                        else { anyhow::bail!("unsupported futures delivery"); };
+                    let prior = state.projection.position(position_id);
+                    ensure!(prior.is_none_or(|p| p.instrument() == *instrument
+                        && p.treatment() == PositionTreatment::Spot && p.financial_origin().is_some()),
+                        "delivery target conflicts with retained position");
+                    let quantity = position.quantity().checked_mul(delivery.units_per_contract)
+                        .context("delivery quantity overflow")?;
+                    let available = prior.map_or(Decimal::ZERO, |p| p.quantity());
+                    ensure!(available.checked_add(quantity).is_some_and(|q| q >= Decimal::ZERO),
+                        "insufficient owned securities for physical delivery");
+                    SettlementMode::Security(*instrument)
+                } else { SettlementMode::Cash };
                 let key = serde_json::to_vec(&(state.projection.scope(), &expiry.id, &id))?;
                 let event = FinancialEvent {
                     scope: state.projection.scope().clone(),
@@ -1326,10 +1394,10 @@ impl DatedFuturesClearingModule {
                     expected_revision: state.projection.revision(),
                     action: FinancialAction::SettleDerivative(TerminalSettlement {
                         position_id: id, instrument: expiry.instrument, terms_id: expiry.terms_id.clone(),
-                        authorization_id: expiry.id.clone(), settlement_at: at, mode: SettlementMode::Cash,
+                        authorization_id: expiry.id.clone(), settlement_at: at, mode,
                         settlement_fee_per_contract: expiry.fee_per_contract,
                         contract: TerminalContract::Future { expiry: at, settlement_price: expiry.price },
-                        delivery: None,
+                        delivery: expiry.delivery.clone(),
                     }),
                 };
                 state.projection.apply(&self.book, event)?;

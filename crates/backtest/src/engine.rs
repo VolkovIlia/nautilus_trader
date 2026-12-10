@@ -5508,7 +5508,7 @@ mod tests {
             expiry_settlements: if terminal { vec![ScheduledFuturesExpiry { id: "final".into(), instrument,
                 terms_id: "future".into(), source_sha256: "a".repeat(64), at: 5_u64.into(),
                 available_at: 5_u64.into(), price: Decimal::from(120), formula,
-                fee_per_contract: Decimal::from(2) }] } else { vec![] },
+                fee_per_contract: Decimal::from(2), delivery: None }] } else { vec![] },
             sessions: vec![FuturesClearingSession { id: "day".into(), at: 3_u64.into(),
                 marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
                     source_sha256: "a".repeat(64), available_at: 3_u64.into(), price: Decimal::from(110), formula }] }],

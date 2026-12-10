@@ -122,7 +122,7 @@ impl FuturesOrderReservations {
     fn check(&self, projection: &FinancialProjection, at: UnixNanos) -> anyhow::Result<()> {
         ensure!(projection.scope() == &self.scope
             && projection.cash_authority() == CashAuthority::Calculated
-            && projection.is_isolated_futures_book(self.currency),
+            && projection.is_futures_delivery_book(self.currency),
             "futures reservation scope or financial inventory mismatch");
         ensure!(!at.is_zero() && self.last_at.is_none_or(|last| last <= at)
             && projection.last_effective().is_none_or(|last| last <= at),
@@ -158,7 +158,8 @@ impl FuturesOrderReservations {
         let zero = ExactMoney { currency: self.currency, amount_nanos: 0 };
         let mut initial = zero;
         let mut maintenance = zero;
-        for (_, p) in projection.positions().filter(|(_, p)| !p.quantity().is_zero()) {
+        for (_, p) in projection.positions().filter(|(_, p)| !p.quantity().is_zero()
+            && matches!(p.treatment(), PositionTreatment::Futures(_))) {
             let terms = book.resolve(p.instrument(), at, at)?;
             ensure!(terms.money.currency == self.currency
                 && matches!(terms.money.quotation, QuoteConvention::Points { .. }),

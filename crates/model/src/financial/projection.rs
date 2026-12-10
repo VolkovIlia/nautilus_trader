@@ -438,6 +438,20 @@ impl FinancialProjection {
                 && matches!(p.state.treatment(), PositionTreatment::Futures(_)))
     }
 
+    /// Futures and nonnegative RUB security inventory originating exclusively
+    /// from derivative delivery. Delivered securities are not cash collateral.
+    #[must_use]
+    pub fn is_futures_delivery_book(&self, currency: Currency) -> bool {
+        self.balances.len() == 1 && self.balances.contains_key(&currency)
+            && self.premiums.is_empty() && self.claims.is_empty()
+            && self.pending_bonds.is_empty() && self.bond_orders.is_empty()
+            && self.positions.values().all(|p| p.state.currency() == currency
+                && (matches!(p.state.treatment(), PositionTreatment::Futures(_))
+                    || (p.state.treatment() == PositionTreatment::Spot
+                        && p.state.financial_origin().is_some()
+                        && p.state.quantity() >= Decimal::ZERO)))
+    }
+
     /// Refuses mixed financial books: bond snapshots cannot silently omit
     /// another currency, derivative premium or non-bond position.
     #[must_use]

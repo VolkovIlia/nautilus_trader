@@ -132,7 +132,7 @@ impl FuturesClearingSchedule {
             "clearing clock, scope or authority mismatch");
         ensure!(projection.last_effective().is_none_or(|last| last <= at),
             "missed futures clearing deadline");
-        ensure!(projection.is_isolated_futures_book(self.currency),
+        ensure!(projection.is_futures_delivery_book(self.currency),
             "mixed financial book cannot use isolated futures clearing");
         ensure!(!projection.committed_events().iter().any(|(event, _)|
             event.effective_at == at && matches!(&event.action, FinancialAction::Clearing { .. })),
@@ -151,7 +151,8 @@ impl FuturesClearingSchedule {
                 "superseded clearing publication");
         }
 
-        let mut positions: Vec<_> = projection.positions().filter(|(_, p)| !p.quantity().is_zero()).collect();
+        let mut positions: Vec<_> = projection.positions().filter(|(_, p)| !p.quantity().is_zero()
+            && matches!(p.treatment(), PositionTreatment::Futures(_))).collect();
         positions.sort_unstable_by(|a, b| a.0.cmp(b.0));
         ensure!(positions.len() <= 4096, "clearing position budget exceeded");
         let zero = ExactMoney { currency: self.currency, amount_nanos: 0 };
