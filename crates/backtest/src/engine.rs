@@ -5660,7 +5660,7 @@ mod tests {
         #[case] confirmed: bool, #[case] expected_cash: i128,
     ) {
         use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig,
-            ScheduledOptionFill, ScheduledOptionSettlement};
+            ScheduledOptionFill, ScheduledOptionSettlement, HistoricalFuturesSamplingConfig, HistoricalFuturesMark};
         use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
             FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula,
             PositionTreatment, TerminalSettlement, TerminalContract, SettlementMode,
@@ -5727,6 +5727,28 @@ mod tests {
         bad.option_fills[0].at = 5_u64.into();
         assert!(engine.add_historical_futures_replay(bad).is_err());
         assert!(engine.list_venues().is_empty());
+        // Independently value the open option before expiry. A premium option
+        // is a signed asset/liability, not just its unrealized PnL.
+        let mut partial = config.clone();
+        partial.equity_sampling = Some(HistoricalFuturesSamplingConfig {
+            marks: vec![HistoricalFuturesMark { instrument, terms_id: "option".into(),
+                source_sha256: "c".repeat(64), observed_at: 4_u64.into(), available_at: 4_u64.into(),
+                price: Decimal::from(35), formula }],
+            fx_marks: vec![], max_age_ns: 0,
+        });
+        {
+            let mut partial_engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+            partial_engine.add_historical_futures_replay(partial).unwrap();
+            partial_engine.run(Some(1_u64.into()), Some(4_u64.into()), None, false).unwrap();
+            let wire: serde_json::Value = serde_json::from_str(&partial_engine.futures_run_reports_json().unwrap()).unwrap();
+            let report = &wire["accounts"][0];
+            let equity = money(if short { 983 } else { 1013 }).amount_nanos.to_string();
+            assert_eq!(report["valuation"]["equity_nanos"].as_str(), Some(equity.as_str()));
+            let premium_value = money(if margined { 0 } else if short { -35 } else { 35 }).amount_nanos.to_string();
+            assert_eq!(report["valuation"]["premium_option_value_nanos"].as_str(), Some(premium_value.as_str()));
+            assert_eq!(report["open_options"].as_array().unwrap().len(), 1);
+            partial_engine.dispose();
+        }
         engine.add_historical_futures_replay_json(&serde_json::to_string(&config).unwrap()).unwrap();
         for _ in 0..2 {
             let result = engine.run(Some(1_u64.into()), Some(6_u64.into()), None, false);

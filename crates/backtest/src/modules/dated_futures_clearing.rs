@@ -771,6 +771,7 @@ impl DatedFuturesClearingModule {
                 && terms.money.currency == self.opening.currency
                 && matches!(terms.money.quotation, QuoteConvention::Points { .. })
                 && expiry.fee_per_contract >= Decimal::ZERO
+                && self.option_fills.iter().all(|f| f.instrument != expiry.instrument)
                 && self.fills.iter().all(|f| f.instrument != expiry.instrument
                     || (f.at < expiry.at && f.formula == expiry.formula))
                 && self.order_actions.iter().all(|action| match action {
@@ -806,6 +807,7 @@ impl DatedFuturesClearingModule {
                     && underlying.money.currency == self.opening.currency
                     && matches!(underlying.money.quotation, QuoteConvention::CurrencyPerUnit)
                     && self.fills.iter().all(|f| f.instrument != *instrument)
+                    && self.option_fills.iter().all(|f| f.instrument != *instrument && &f.position_id != position_id)
                     && self.order_actions.iter().all(|action| match action {
                         ScheduledFuturesOrderAction::Reserve(order) => order.instrument != *instrument,
                         ScheduledFuturesOrderAction::Cancel { .. } => true,
@@ -866,7 +868,10 @@ impl DatedFuturesClearingModule {
                     _ => false,
                 }) && self.fills.iter().all(|other| other.instrument != f.instrument
                     && other.position_id != f.position_id)
-                && self.expiry_settlements.iter().all(|expiry| expiry.instrument != f.instrument),
+                && self.expiry_settlements.iter().all(|expiry| expiry.instrument != f.instrument
+                    && !matches!(expiry.delivery.as_ref().map(|d| &d.target),
+                        Some(DeliveryTarget::Position { instrument, position_id, .. })
+                        if *instrument == f.instrument || position_id == &f.position_id)),
                 "invalid historical option fill");
             terms.money.consideration(f.price, f.delta, nautilus_model::financial::QuantityUnit::Native)?;
             let identity = (f.instrument, f.treatment, f.cutoff);
@@ -1581,8 +1586,9 @@ impl DatedFuturesClearingModule {
         while let Some(fill) = self.option_fills.get(state.next_option_fill).filter(|f| f.at == at) {
             let prior = state.projection.position(&fill.position_id).map_or(Decimal::ZERO, |p| p.quantity());
             let next_quantity = prior.checked_add(fill.delta).context("option quantity overflow")?;
+            let identity = serde_json::to_vec(&(state.projection.scope(), fill.instrument, &fill.id))?;
             let event = FinancialEvent {
-                scope: state.projection.scope().clone(), event_id: format!("option-fill:{}", fill.id),
+                scope: state.projection.scope().clone(), event_id: format!("option-fill:{}", blake3::hash(&identity).to_hex()),
                 source_sha256: fill.source_sha256.clone(), effective_at: at, available_at: at,
                 sequence: state.projection.last_sequence().unwrap_or(0).checked_add(1)
                     .context("option fill sequence overflow")?,
