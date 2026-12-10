@@ -414,6 +414,11 @@ impl FuturesOrderReservations {
                     "mixed principal requires settled title and canceled instrument orders");
                 true
             }
+            FinancialAction::PayCorporateCompensation { paid, .. } => {
+                ensure!(paid.amount_nanos > 0 && projection.balance(paid.currency).is_some(),
+                    "corporate receipt requires a declared cash wallet");
+                true
+            }
             FinancialAction::SecurityExchange { source, target, .. } => {
                 ensure!(!self.open.values().any(|o| o.instrument == *source || o.instrument == *target)
                     && !self.cash_open.values().any(|o| o.instrument == *source || o.instrument == *target),
