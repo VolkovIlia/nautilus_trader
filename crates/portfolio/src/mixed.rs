@@ -176,11 +176,13 @@ pub fn value_account(
     let mut positions: Vec<_> = projection.positions().collect();
     positions.sort_unstable_by_key(|(id, _)| *id);
     for (_, position) in positions {
-        // Native realized PnL is reported at the observation FX rate, not
-        // as a historical RUB cost-basis gain. Equity uses actual wallets.
-        add(&mut out.realized_nanos, translate(ExactMoney {
-            currency: position.currency(), amount_nanos: position.realized(position.currency()),
-        })?)?;
+        // Preserve actual fee currencies, including those on closed cycles.
+        // PnL is translated at observation FX, not historical RUB cost basis.
+        let mut realized: Vec<_> = position.realized_money().collect();
+        realized.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
+        for money in realized {
+            add(&mut out.realized_nanos, translate(money)?)?;
+        }
         let qty = position.quantity();
         if qty.is_zero() { continue; }
         let (mark, used) = index.get_mut(&position.instrument()).context("missing open mixed position mark")?;
@@ -278,6 +280,52 @@ mod tests {
             MoneyTerms, PremiumFunding, PublishedBondQuote, VariationFormula},
         identifiers::Symbol, instruments::Bond,
     };
+
+    #[test]
+    fn mixed_realized_pnl_preserves_foreign_fee_on_closed_rub_position() {
+        let rub: Currency = "RUB".parse().unwrap();
+        let usd: Currency = "USD".parse().unwrap();
+        let account = AccountId::from("MOEX-001");
+        let scope = FinancialScope { dataset: "cross-currency-fee".into(),
+            environment: "backtest".into(), account: account.to_string() };
+        let instrument: InstrumentId = "STOCK.MOEX".parse().unwrap();
+        let money = |currency, v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let book = TermsBook::new(vec![DatedTerms { id: "stock".into(), instrument,
+            effective_from: 1_u64.into(), effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None, money: MoneyTerms {
+                currency: rub, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates::default(),
+            } }]).unwrap();
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![money(rub, 1000), money(usd, 0)]).unwrap();
+        let mut owner = FuturesOrderReservations::new_mixed_cash(scope.clone(), rub).unwrap();
+        let event = |seq: u64, action| FinancialEvent {
+            scope: scope.clone(), event_id: format!("fee-{seq}"), source_sha256: "b".repeat(64),
+            effective_at: seq.into(), available_at: seq.into(), sequence: seq, expected_revision: seq - 1, action,
+        };
+        owner.apply_mixed_event(&mut projection, &book, event(1, FinancialAction::FxConversion {
+            foreign: money(usd, 10), rub_per_unit: Decimal::TEN, commission: money(rub, 0),
+        }), 1_u64.into()).unwrap();
+        for (seq, delta, commission) in [(2_u64, Decimal::ONE, money(usd, 1)),
+            (3_u64, -Decimal::ONE, money(rub, 0))] {
+            owner.apply_mixed_event(&mut projection, &book, event(seq, FinancialAction::Fill {
+                position_id: "stock".into(), instrument, terms_id: "stock".into(),
+                treatment: PositionTreatment::Spot, trade_id: format!("trade-{seq}"),
+                delta, price: Decimal::TEN, accrued_per_bond: None, commission,
+            }), seq.into()).unwrap();
+        }
+        let marks = [MixedMark::Fx(FuturesFxMark {
+            currency: usd, source_sha256: "c".repeat(64), observed_at: 3_u64.into(),
+            available_at: 3_u64.into(), rub_per_unit: Decimal::TEN,
+        })];
+        let value = value_account(&projection, &owner, &book, account, rub, &marks, 3_u64.into(), 0).unwrap();
+        assert_eq!(projection.position("stock").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(value.equity_nanos, money(rub, 990).amount_nanos);
+        assert_eq!(value.realized_nanos, money(rub, -10).amount_nanos);
+        assert_eq!(value.unrealized_nanos, 0);
+        assert_eq!(value.equity_nanos - money(rub, 1000).amount_nanos, value.realized_nanos);
+    }
 
     #[test]
     fn mixed_equity_is_continuous_across_clearing_and_security_settlement() {
