@@ -1711,6 +1711,38 @@ impl DatedMixedModule {
         Ok((head, bytes))
     }
 
+    /// Advance the latest durable scripted core by exactly one pending boundary.
+    /// No native runtime is attached. Concurrent continuations race only at
+    /// publication: a stale writer cannot replace the winning head.
+    /// Returns None when all configured events and samples are exhausted.
+    /// The financial-only head is not advanced by this offline API.
+    ///
+    /// # Errors
+    /// Rejects stale generations, unsupported runtime state, missed boundaries,
+    /// cash defaults and persistence errors. A failed fsync after publication
+    /// has an uncertain outcome; reread the head before retrying.
+    #[cfg(unix)]
+    pub fn resume_latest_core_step(&self, directory: &std::path::Path,
+        minimum_generation: u64) -> anyhow::Result<Option<MixedCoreHead>> {
+        ensure!(self.runtime_cache.borrow().is_none(),
+            "offline mixed recovery cannot use native runtime");
+        let (head, bytes) = self.load_latest_core_checkpoint(directory, minimum_generation)?;
+        let (ledger, _, next_sample, published) = self.decode_core_checkpoint(
+            &bytes, &head.digest, head.revision, head.at)?;
+        ensure!(ledger.runtime_orders.is_empty() && ledger.notifications.is_empty()
+            && published == 0, "strategy runtime checkpoint requires native recovery");
+        let due = self.next_boundary(&ledger).into_iter()
+            .chain(self.samples.get(next_sample).map(|sample| sample.at)).min();
+        let Some(next_at) = due else { return Ok(None); };
+        ensure!(next_at > head.at, "overdue recovered simulation boundary");
+        let (next_bytes, digest) = self.advance_core_checkpoint(
+            &bytes, &head.digest, head.revision, head.at, next_at)?;
+        let next: MixedCoreCheckpoint = serde_json::from_slice(&next_bytes)?;
+        let committed = self.commit_core_head(directory, &next_bytes, &digest,
+            next.revision, next_at, Some(&head))?;
+        Ok(Some(committed))
+    }
+
     /// Read a content-addressed core package. This verifies byte integrity,
     /// not semantic compatibility; use verify_core_checkpoint before resuming.
     ///
@@ -5304,6 +5336,17 @@ mod tests {
             assert!(module.commit_core_head(directory.path(), &bytes, &digest, 1, at, None).is_err());
             assert_eq!(module.commit_core_head(directory.path(), &bytes, &digest, 1, at, Some(&head)).unwrap(), head);
             assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 3);
+            let next = module.resume_latest_core_step(directory.path(), 1).unwrap().unwrap();
+            assert_eq!((next.generation, next.revision, next.at), (2, 1, 4_u64.into()));
+            let final_head = module.resume_latest_core_step(directory.path(), 2).unwrap().unwrap();
+            assert_eq!((final_head.generation, final_head.revision, final_head.at), (3, 2, 5_u64.into()));
+            let (latest_head, latest_bytes) = module.load_latest_core_checkpoint(directory.path(), 3).unwrap();
+            assert_eq!(latest_head, final_head);
+            let (resumed, _, _, _) = module.decode_core_checkpoint(
+                &latest_bytes, &latest_head.digest, 2, 5_u64.into()).unwrap();
+            assert_eq!(resumed.projection.balance(currency), Some(money(113).amount_nanos));
+            assert!(module.resume_latest_core_step(directory.path(), 4).is_err());
+            assert!(module.resume_latest_core_step(directory.path(), 3).unwrap().is_none());
             assert!(DatedMixedModule::read_core_checkpoint(directory.path(), "../invalid").is_err());
             let target = directory.path().join(format!("{digest}.mixed-core"));
             std::fs::write(&target, b"damaged").unwrap();
