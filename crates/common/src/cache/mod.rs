@@ -125,6 +125,16 @@ pub use view::CacheView; // Re-export
 use crate::defi::cache::IntegrityError;
 use crate::xrate::{get_exchange_rate, get_exchange_rate_with_alternates};
 
+/// Replayable native order mirror and its explicit cache routing indexes.
+/// Financial positions and account balances belong to a separate owner.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedOrderMirrorCheckpoint {
+    pub events: Vec<OrderEventAny>,
+    pub position_id: Option<PositionId>,
+    pub client_id: Option<ClientId>,
+}
+
 /// A common in-memory `Cache` for market and execution related data.
 #[cfg_attr(
     feature = "python",
@@ -4835,6 +4845,68 @@ impl Cache {
             && self.positions(None, None, None, Some(account), None).is_empty()
             && self.orders(None, None, None, Some(account), None).iter()
                 .all(|order| instruments.contains(&order.instrument_id()))
+    }
+
+    /// Capture native order histories in deterministic client-order identity order.
+    /// No generic positions or persistent cache backend are supported.
+    pub fn capture_mixed_order_mirrors(&self, account: AccountId,
+        instruments: &[InstrumentId]) -> anyhow::Result<Vec<MixedOrderMirrorCheckpoint>> {
+        anyhow::ensure!(self.is_isolated_mixed_account(&account, instruments),
+            "mixed order cache is not isolated");
+        let mut orders = self.orders(None, None, None, Some(&account), None);
+        orders.sort_unstable_by_key(|order| order.client_order_id());
+        Ok(orders.iter().map(|order| {
+            let id = order.client_order_id();
+            MixedOrderMirrorCheckpoint {
+                events: order.events().into_iter().cloned().collect(),
+                position_id: self.position_id(&id).copied(),
+                client_id: self.client_id(&id).copied(),
+            }
+        }).collect())
+    }
+
+    /// Reconstruct authenticated order histories into an empty account mirror.
+    /// Preflight every identity and transition before modifying cache indexes.
+    /// No historical event is dispatched, and no cash or position is posted.
+    ///
+    /// # Errors
+    /// Rejects existing account orders, persistent caches, invalid histories,
+    /// mismatched instruments and conflicting client or venue identities.
+    pub fn restore_mixed_order_mirrors(&mut self, account: AccountId,
+        instruments: &[InstrumentId], checkpoints: &[MixedOrderMirrorCheckpoint])
+        -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_isolated_mixed_account(&account, instruments)
+            && self.orders(None, None, None, Some(&account), None).is_empty()
+            && checkpoints.len() <= 100_000, "mixed recovery requires an empty isolated account");
+        let mut clients = AHashSet::new();
+        let mut venues = AHashMap::new();
+        let mut staged = Vec::with_capacity(checkpoints.len());
+        for checkpoint in checkpoints {
+            let order = OrderAny::from_events(checkpoint.events.clone())?;
+            let id = order.client_order_id();
+            anyhow::ensure!(order.account_id() == Some(account)
+                && instruments.contains(&order.instrument_id())
+                && clients.insert(id) && self.order_owned(&id).is_none(),
+                "invalid or conflicting restored mixed order");
+            for venue in order.venue_order_ids() {
+                anyhow::ensure!(venues.insert(venue, id).is_none_or(|prior| prior == id),
+                    "duplicate restored venue order identity");
+                self.validate_venue_order_id_ownership(&id, &venue)?;
+            }
+            for event in &checkpoint.events {
+                if let OrderEventAny::Filled(fill) = event {
+                    anyhow::ensure!(fill.position_id.is_some() && fill.position_id == checkpoint.position_id,
+                        "restored mixed fill position mismatch");
+                }
+            }
+            staged.push((order, checkpoint.position_id, checkpoint.client_id));
+        }
+        // The isolated in-memory add path has no database effects. All
+        // client and venue identity conflicts were checked above.
+        for (order, position, client) in staged {
+            self.add_order(order, position, client, false)?;
+        }
+        Ok(())
     }
 
     /// Validate a mixed-instrument batch against an explicit account allowlist.
