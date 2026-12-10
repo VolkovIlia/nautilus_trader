@@ -776,7 +776,7 @@ impl RiskEngine {
         notional: nautilus_model::financial::ExactMoney, allowed: Option<&[InstrumentId]>) -> anyhow::Result<()> {
         anyhow::ensure!(self.trading_state == TradingState::Active
             && self.clock.borrow().timestamp_ns() == at
-            && notional.currency == prior.cash.currency && notional.amount_nanos > 0,
+            && notional.amount_nanos > 0,
             "invalid mixed runtime risk state or economics");
         if let Some(maximum) = self.max_notional_per_order.get(&instrument) {
             let value = Decimal::try_from_i128_with_scale(notional.amount_nanos, 9)?;
@@ -794,6 +794,17 @@ impl RiskEngine {
             };
             anyhow::ensure!(account.is_margin_account() && isolated,
                 "mixed explicit runtime requires exclusive margin account");
+            // Foreign notional is admitted only for an explicitly registered
+            // spot instrument whose quote, settlement and wallet currencies agree.
+            // Per-instrument notional ceilings are denominated in quote currency.
+            if notional.currency != prior.cash.currency {
+                anyhow::ensure!(allowed.is_some() && cache.instrument(&instrument).is_some_and(|definition|
+                    definition.instrument_class() == nautilus_model::enums::InstrumentClass::Spot
+                    && definition.quote_currency() == notional.currency
+                    && definition.settlement_currency() == notional.currency)
+                    && account.balance(Some(notional.currency)).is_some(),
+                    "foreign mixed notional requires registered spot and native wallet");
+            }
             let native = account.balance(Some(prior.cash.currency))
                 .ok_or_else(|| anyhow::anyhow!("missing mixed wallet"))?;
             let total = Decimal::try_from_i128_with_scale(prior.cash.amount_nanos, 9)?;
