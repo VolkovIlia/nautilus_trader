@@ -75,6 +75,9 @@ pub struct FuturesAccountSnapshot {
     pub initial_margin_nanos: i128,
     pub maintenance_margin_nanos: i128,
     pub order_reserve_nanos: i128,
+    pub premium_reserve_nanos: i128,
+    pub premium_receivable_nanos: i128,
+    pub premium_payable_nanos: i128,
     pub required_collateral_nanos: i128,
     pub available_cash_nanos: i128,
     pub initial_deficit_nanos: i128,
@@ -137,7 +140,8 @@ pub fn value_account_with_fx(
     ensure!(fx_index.is_empty(), "unused FX mark");
     ensure!(!projection.committed_events().iter().any(|(event, _)|
         !match &event.action {
-            FinancialAction::Fill { .. } | FinancialAction::Clearing { .. } => true,
+            FinancialAction::Fill { .. } | FinancialAction::Clearing { .. }
+                | FinancialAction::DeferredOptionFill(_) | FinancialAction::PayPremium { .. } => true,
             FinancialAction::SettleDerivative(instruction) => matches!(
                 instruction.contract, nautilus_model::financial::TerminalContract::Future { .. }
                     | nautilus_model::financial::TerminalContract::Option { .. })
@@ -223,14 +227,24 @@ pub fn value_account_with_fx(
         delivered_value = add(delivered_value, exposure.delivered_security_value_nanos)?;
     }
     let cash = collateral.cash.amount_nanos;
+    let mut receivable = 0;
+    let mut payable = 0;
+    for (_, premium) in projection.pending_premiums() {
+        ensure!(premium.amount.currency == currency && premium.payment_at >= at,
+            "foreign or overdue option premium");
+        if premium.amount.amount_nanos >= 0 { receivable = add(receivable, premium.amount.amount_nanos)?; }
+        else { payable = add(payable, sub(0, premium.amount.amount_nanos)?)?; }
+    }
     let cash_and_vm = add(cash, futures_unrealized)?;
-    let eligible_equity = add(cash_and_vm, premium_liability)?;
-    let equity = add(add(add(cash_and_vm, delivered_value)?, foreign_value)?, premium_value)?;
+    let eligible_equity = sub(add(cash_and_vm, premium_liability)?, payable)?;
+    let equity = sub(add(add(add(add(cash_and_vm, delivered_value)?, foreign_value)?, premium_value)?, receivable)?, payable)?;
     Ok(FuturesAccountSnapshot {
         account, currency, revision: projection.revision(), at,
         cash_nanos: cash, initial_margin_nanos: collateral.position_initial.amount_nanos,
         maintenance_margin_nanos: collateral.position_maintenance.amount_nanos,
         order_reserve_nanos: collateral.order_reserve.amount_nanos,
+        premium_reserve_nanos: collateral.premium_reserve.amount_nanos,
+        premium_receivable_nanos: receivable, premium_payable_nanos: payable,
         required_collateral_nanos: collateral.required.amount_nanos,
         available_cash_nanos: collateral.available()?.amount_nanos,
         initial_deficit_nanos: sub(collateral.position_initial.amount_nanos, eligible_equity)?.max(0),

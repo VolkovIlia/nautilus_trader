@@ -56,6 +56,7 @@ pub struct FuturesCollateral {
     pub position_initial: ExactMoney,
     pub position_maintenance: ExactMoney,
     pub order_reserve: ExactMoney,
+    pub premium_reserve: ExactMoney,
     pub required: ExactMoney,
 }
 
@@ -81,7 +82,7 @@ impl FuturesCollateral {
     pub fn cash_status(self) -> FuturesCashMarginStatus {
         if self.cash.amount_nanos < 0 {
             FuturesCashMarginStatus::NegativeCash
-        } else if self.cash.amount_nanos < self.position_maintenance.amount_nanos {
+        } else if self.cash.amount_nanos < self.position_maintenance.amount_nanos.saturating_add(self.premium_reserve.amount_nanos) {
             FuturesCashMarginStatus::MaintenanceDeficit
         } else if self.cash.amount_nanos < self.required.amount_nanos {
             FuturesCashMarginStatus::InitialDeficit
@@ -177,12 +178,15 @@ impl FuturesOrderReservations {
         for order in self.open.values() {
             order_reserve = order_reserve.checked_add(self.order_margin(book, order, at)?)?;
         }
+        let premium_reserve = ExactMoney { currency: self.currency,
+            amount_nanos: projection.reserved_premium_cash(self.currency)? };
         let required = ExactMoney { currency: self.currency,
-            amount_nanos: initial.amount_nanos.max(maintenance.amount_nanos) }.checked_add(order_reserve)?;
+            amount_nanos: initial.amount_nanos.max(maintenance.amount_nanos) }
+            .checked_add(order_reserve)?.checked_add(premium_reserve)?;
         let cash = ExactMoney { currency: self.currency, amount_nanos:
             projection.balance(self.currency).context("missing futures cash")? };
         Ok(FuturesCollateral { cash, position_initial: initial, position_maintenance: maintenance,
-            order_reserve, required })
+            order_reserve, premium_reserve, required })
     }
 
     /// Reserve full directional collateral and the maximum fee, without

@@ -461,8 +461,10 @@ impl Portfolio {
         let balance = margin.balance(Some(currency)).ok_or_else(|| anyhow::anyhow!("missing native RUB wallet"))?;
         let decimal = |nanos| Decimal::try_from_i128_with_scale(nanos, 9);
         let initial = decimal(exact.initial_margin_nanos.checked_add(exact.order_reserve_nanos)
+            .and_then(|amount| amount.checked_add(exact.premium_reserve_nanos))
             .ok_or_else(|| anyhow::anyhow!("futures initial collateral overflow"))?)?;
         let maintenance = decimal(exact.maintenance_margin_nanos.checked_add(exact.order_reserve_nanos)
+            .and_then(|amount| amount.checked_add(exact.premium_reserve_nanos))
             .ok_or_else(|| anyhow::anyhow!("futures maintenance collateral overflow"))?)?;
         let expected = if initial.is_zero() && maintenance.is_zero() { None } else { Some((initial, maintenance)) };
         anyhow::ensure!(margin.account_margins.len() == usize::from(expected.is_some())
@@ -515,7 +517,8 @@ impl Portfolio {
         let registration = prior_revision.is_none();
         if registration {
             anyhow::ensure!(exact.revision == 0 && exact.exposures.is_empty()
-                && exact.equity_nanos == exact.cash_nanos && exact.order_reserve_nanos == 0,
+                && exact.equity_nanos == exact.cash_nanos && exact.order_reserve_nanos == 0
+                && exact.premium_reserve_nanos == 0,
                 "futures sampling requires unencumbered opening ledger");
         } else {
             anyhow::ensure!(prior_revision.is_some_and(|revision| revision <= exact.revision)

@@ -445,7 +445,11 @@ impl FinancialProjection {
         self.balances.contains_key(&currency)
             && self.opening_cash.iter().all(|cash| cash.currency == currency || cash.amount_nanos == 0)
             && self.balances.iter().all(|(code, amount)| *code == currency || *amount >= 0)
-            && self.premiums.is_empty() && self.claims.is_empty()
+            && self.premiums.values().all(|p| p.amount.currency == currency
+                && p.reserved_cash.currency == currency
+                && if p.settled { p.reserved_cash.amount_nanos == 0 }
+                    else { p.reserved_cash.amount_nanos == p.amount.amount_nanos.saturating_neg().max(0) })
+            && self.claims.is_empty()
             && self.pending_bonds.is_empty() && self.bond_orders.is_empty()
             && self.positions.values().all(|p| p.state.currency() == currency
                 && (matches!(p.state.treatment(), PositionTreatment::Futures(_)
@@ -494,6 +498,23 @@ impl FinancialProjection {
     #[must_use]
     pub fn claim(&self, id: &str) -> Option<&FinancialClaim> {
         self.claims.get(id)
+    }
+
+    /// Outstanding premium claims, independent of whether the option is open.
+    pub fn pending_premiums(&self) -> impl Iterator<Item = (&str, &DeferredPremium)> {
+        self.premiums.iter().filter(|(_, p)| !p.settled).map(|(id, p)| (id.as_str(), p))
+    }
+
+    /// Cash committed to unpaid premium payables; receivables never offset it.
+    pub fn reserved_premium_cash(&self, currency: Currency) -> anyhow::Result<i128> {
+        self.pending_premiums().filter(|(_, p)| p.reserved_cash.currency == currency)
+            .try_fold(0_i128, |total, (_, p)| total.checked_add(p.reserved_cash.amount_nanos)
+                .context("premium reserve overflow"))
+    }
+
+    #[must_use]
+    pub fn next_premium_deadline(&self) -> Option<UnixNanos> {
+        self.pending_premiums().map(|(_, p)| p.payment_at).min()
     }
 
     #[must_use]

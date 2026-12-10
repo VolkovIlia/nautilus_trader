@@ -63,6 +63,7 @@ pub(crate) fn futures_reports_json(
         "position_initial_nanos": c.position_initial.amount_nanos.to_string(),
         "position_maintenance_nanos": c.position_maintenance.amount_nanos.to_string(),
         "order_reserve_nanos": c.order_reserve.amount_nanos.to_string(),
+        "premium_reserve_nanos": c.premium_reserve.amount_nanos.to_string(),
         "required_nanos": c.required.amount_nanos.to_string(),
         "status": status(c.cash_status()),
     });
@@ -110,6 +111,9 @@ pub(crate) fn futures_reports_json(
                 "initial_margin_nanos": v.initial_margin_nanos.to_string(),
                 "maintenance_margin_nanos": v.maintenance_margin_nanos.to_string(),
                 "order_reserve_nanos": v.order_reserve_nanos.to_string(),
+                "premium_reserve_nanos": v.premium_reserve_nanos.to_string(),
+                "premium_receivable_nanos": v.premium_receivable_nanos.to_string(),
+                "premium_payable_nanos": v.premium_payable_nanos.to_string(),
                 "required_collateral_nanos": v.required_collateral_nanos.to_string(),
                 "available_cash_nanos": v.available_cash_nanos.to_string(),
                 "initial_deficit_nanos": v.initial_deficit_nanos.to_string(),
@@ -140,6 +144,13 @@ pub(crate) fn futures_reports_json(
             "cash_debt_nanos": r.cash_debt_nanos.to_string(),
             "margin_calls": calls,
             "residual": residual(&r.residual),
+            "pending_premiums": r.pending_premiums.iter().map(|p| json!({
+                "claim_id": p.claim_id, "instrument": p.instrument.to_string(),
+                "currency": p.amount.currency.code.as_str(),
+                "amount_nanos": p.amount.amount_nanos.to_string(),
+                "reserved_cash_nanos": p.reserved_cash.amount_nanos.to_string(),
+                "payment_at_ns": p.payment_at.as_u64().to_string(),
+            })).collect::<Vec<Value>>(),
             "open_options": r.open_options.iter().map(|p| json!({
                 "position_id": p.position_id, "instrument": p.instrument.to_string(),
                 "treatment": p.treatment, "quantity": p.quantity.normalize().to_string(),

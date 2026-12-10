@@ -30,7 +30,7 @@ use nautilus_model::{
     data::{Data, OrderBookDelta, OrderBookDeltas},
     financial::{CashAuthority, DatedTerms, ExactMoney, FinancialAction, FinancialEvent,
         FinancialProjection, FinancialScope, FuturesClearingResult, FuturesClearingSchedule,
-        FuturesClearingSession, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula, TerminalSettlement, TerminalContract, SettlementMode, PhysicalDelivery, DeliveryTarget, DeliveryConvention, OptionKind, ExerciseAction},
+        FuturesClearingSession, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula, TerminalSettlement, TerminalContract, SettlementMode, PhysicalDelivery, DeliveryTarget, DeliveryConvention, OptionKind, ExerciseAction, DeferredOptionFill, PremiumFunding},
     identifiers::{AccountId, InstrumentId, Venue},
     types::Money,
     instruments::FuturesContract,
@@ -263,10 +263,20 @@ pub struct FuturesRunReport {
     pub delivered_positions: Vec<FuturesDeliveredPosition>,
     pub foreign_cash: Vec<ExactMoney>,
     pub open_options: Vec<OpenOptionPosition>,
+    pub pending_premiums: Vec<PendingOptionPremium>,
     pub liquidation_report: Option<FuturesLiquidationReport>,
     pub valuation: Option<FuturesAccountSnapshot>,
     pub valuation_error: Option<String>,
     pub sampled_drawdown: Option<FuturesSampledDrawdown>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingOptionPremium {
+    pub claim_id: String,
+    pub instrument: InstrumentId,
+    pub amount: ExactMoney,
+    pub reserved_cash: ExactMoney,
+    pub payment_at: UnixNanos,
 }
 
 /// An open option cycle is not a futures liquidation residual.
@@ -345,6 +355,7 @@ pub struct DatedFuturesClearingModule {
     option_fills: Vec<ScheduledOptionFill>,
     option_settlements: Vec<ScheduledOptionSettlement>,
     option_cutoffs: Vec<(UnixNanos, String)>,
+    premium_payment_sources: BTreeMap<String, String>,
     expiry_settlements: Vec<ScheduledFuturesExpiry>,
     order_actions: Vec<ScheduledFuturesOrderAction>,
     fill_orders: BTreeMap<String, String>,
@@ -406,6 +417,17 @@ pub struct ScheduledOptionFill {
     pub delta: Decimal,
     pub price: Decimal,
     pub commission: ExactMoney,
+    #[serde(default)]
+    pub deferred_premium: Option<ScheduledDeferredPremium>,
+}
+
+/// Explicit scheduled payment evidence for a premium-style trade.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledDeferredPremium {
+    pub claim_id: String,
+    pub payment_at: UnixNanos,
+    pub source_sha256: String,
 }
 
 /// Confirmed exercise, assignment or lapse. No inferred exercise decisions.
@@ -694,7 +716,7 @@ impl DatedFuturesClearingModule {
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState { projection, clearing, next_fill: 0, next_option_fill: 0, next_option_settlement: 0, next_option_cutoff: 0, next_expiry_settlement: 0, next_order_action: 0,
             reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new(), liquidation_report: None };
-        Ok(Self { venue, account, opening, book, fills, option_fills: Vec::new(), option_settlements: Vec::new(), option_cutoffs: Vec::new(), expiry_settlements: Vec::new(), order_actions: Vec::new(), fill_orders: BTreeMap::new(), liquidation_fills: BTreeSet::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
+        Ok(Self { venue, account, opening, book, fills, option_fills: Vec::new(), option_settlements: Vec::new(), option_cutoffs: Vec::new(), premium_payment_sources: BTreeMap::new(), expiry_settlements: Vec::new(), order_actions: Vec::new(), fill_orders: BTreeMap::new(), liquidation_fills: BTreeSet::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false, cash_default: None }),
             initial })
     }
@@ -878,6 +900,17 @@ impl DatedFuturesClearingModule {
                         if *instrument == f.instrument || position_id == &f.position_id)),
                 "invalid historical option fill");
             terms.money.consideration(f.price, f.delta, nautilus_model::financial::QuantityUnit::Native)?;
+            if let Some(premium) = &f.deferred_premium {
+                ensure!(f.treatment == PositionTreatment::PremiumOption && premium.payment_at > f.at
+                    && !premium.claim_id.is_empty() && premium.claim_id.len() <= 512
+                    && premium.claim_id.trim() == premium.claim_id
+                    && premium.source_sha256.len() == 64 && premium.source_sha256.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    && self.premium_payment_sources.insert(premium.claim_id.clone(),
+                        premium.source_sha256.clone()).is_none(),
+                    "invalid or duplicate deferred option premium");
+                deadlines.insert(premium.payment_at);
+            }
             let identity = (f.instrument, f.treatment, f.cutoff);
             ensure!(*cycles.entry(f.position_id.clone()).or_insert(identity) == identity
                 && *contracts.entry(f.instrument).or_insert((f.treatment, f.cutoff)) == (f.treatment, f.cutoff),
@@ -1548,6 +1581,11 @@ impl DatedFuturesClearingModule {
             }
         }
         open_options.sort_by(|a, b| a.position_id.cmp(&b.position_id));
+        let mut pending_premiums: Vec<_> = projection.pending_premiums().map(|(id, p)| PendingOptionPremium {
+            claim_id: id.to_owned(), instrument: p.instrument, amount: p.amount,
+            reserved_cash: p.reserved_cash, payment_at: p.payment_at,
+        }).collect();
+        pending_premiums.sort_unstable_by(|a, b| a.claim_id.cmp(&b.claim_id));
         let mut foreign_cash: Vec<_> = projection.cash_balances()
             .filter(|cash| cash.currency != self.opening.currency).collect();
         foreign_cash.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
@@ -1581,7 +1619,7 @@ impl DatedFuturesClearingModule {
             cash_default: state.cash_default.is_some(), failed: state.failed, collateral, cash_debt_nanos,
             margin_calls: state.cash_default.as_ref().map_or_else(
                 || state.committed.margin_calls.clone(), |default| default.margin_calls.clone()),
-            residual, delivered_positions, foreign_cash, open_options, liquidation_report, valuation, valuation_error, sampled_drawdown,
+            residual, delivered_positions, foreign_cash, open_options, pending_premiums, liquidation_report, valuation, valuation_error, sampled_drawdown,
         })
     }
 
@@ -1619,13 +1657,15 @@ impl DatedFuturesClearingModule {
         let collateral = state.reservations.collateral(&state.projection, &self.book, at)?;
         // Native account locks max(initial, maintenance); adding the reserve
         // to both alternatives preserves exactly the conservative gross lock.
-        Ok((native_money(collateral.position_initial.checked_add(collateral.order_reserve)?)?,
-            native_money(collateral.position_maintenance.checked_add(collateral.order_reserve)?)?))
+        let reserved = collateral.order_reserve.checked_add(collateral.premium_reserve)?;
+        Ok((native_money(collateral.position_initial.checked_add(reserved)?)?,
+            native_money(collateral.position_maintenance.checked_add(reserved)?)?))
     }
 
     fn next_boundary(&self, state: &ReplayState) -> Option<UnixNanos> {
         self.fills.get(state.next_fill).map(|fill| fill.at).into_iter()
             .chain(state.clearing.next_deadline())
+            .chain(state.projection.next_premium_deadline())
             .chain(self.option_fills.get(state.next_option_fill).map(|fill| fill.at))
             .chain(self.option_settlements.get(state.next_option_settlement).map(|s| s.at))
             .chain(self.option_cutoffs.get(state.next_option_cutoff).map(|(at, _)| *at))
@@ -1645,19 +1685,52 @@ impl DatedFuturesClearingModule {
                 sequence: state.projection.last_sequence().unwrap_or(0).checked_add(1)
                     .context("option fill sequence overflow")?,
                 expected_revision: state.projection.revision(),
-                action: FinancialAction::Fill {
-                    position_id: fill.position_id.clone(), instrument: fill.instrument,
-                    terms_id: fill.terms_id.clone(), treatment: fill.treatment, trade_id: fill.id.clone(),
-                    delta: fill.delta, price: fill.price, accrued_per_bond: None, commission: fill.commission,
+                action: if let Some(premium) = &fill.deferred_premium {
+                    FinancialAction::DeferredOptionFill(DeferredOptionFill {
+                        claim_id: premium.claim_id.clone(), position_id: fill.position_id.clone(),
+                        instrument: fill.instrument, terms_id: fill.terms_id.clone(), trade_id: fill.id.clone(),
+                        delta: fill.delta, price: fill.price, commission: fill.commission,
+                        payment_at: premium.payment_at, funding: PremiumFunding::FullCash,
+                    })
+                } else {
+                    FinancialAction::Fill {
+                        position_id: fill.position_id.clone(), instrument: fill.instrument,
+                        terms_id: fill.terms_id.clone(), treatment: fill.treatment, trade_id: fill.id.clone(),
+                        delta: fill.delta, price: fill.price, accrued_per_bond: None, commission: fill.commission,
+                    }
                 },
             };
             state.projection.apply(&self.book, event)?;
-            if next_quantity.abs() > prior.abs() {
+            if next_quantity.abs() > prior.abs() || fill.deferred_premium.is_some() {
                 let collateral = state.reservations.collateral(&state.projection, &self.book, at)?;
                 ensure!(collateral.cash_status() == FuturesCashMarginStatus::Funded,
                     "insufficient cash or option margin for exposure increase");
             }
             state.next_option_fill += 1;
+        }
+        Ok(())
+    }
+
+    // Payments are booked before new orders, fills or terminal exercise at
+    // the same clock. A later payment remains due even after the option closes.
+    fn pay_due_premiums(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
+        let mut due: Vec<_> = state.projection.pending_premiums()
+            .filter(|(_, p)| p.payment_at == at)
+            .map(|(id, p)| (id.to_owned(), p.instrument)).collect();
+        due.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (claim_id, instrument) in due {
+            let source = self.premium_payment_sources.get(&claim_id).context("missing premium payment evidence")?;
+            let key = serde_json::to_vec(&(state.projection.scope(), &claim_id, at))?;
+            let event = FinancialEvent {
+                scope: state.projection.scope().clone(),
+                event_id: format!("option-premium-payment:{}", blake3::hash(&key).to_hex()),
+                source_sha256: source.clone(), effective_at: at, available_at: at,
+                sequence: state.projection.last_sequence().unwrap_or(0).checked_add(1)
+                    .context("option premium payment sequence overflow")?,
+                expected_revision: state.projection.revision(),
+                action: FinancialAction::PayPremium { claim_id, instrument },
+            };
+            state.projection.apply(&self.book, event)?;
         }
         Ok(())
     }
@@ -1778,6 +1851,7 @@ impl DatedFuturesClearingModule {
 
     fn stage(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<ReplayState> {
         let mut next = state.clone();
+        self.pay_due_premiums(&mut next, at)?;
         if !self.order_actions.is_empty() || self.matching.is_some() {
             let expired: Vec<_> = next.reservations.orders()
                 .filter(|order| order.expires_at <= at).cloned().collect();

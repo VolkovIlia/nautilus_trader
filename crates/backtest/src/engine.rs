@@ -5694,6 +5694,7 @@ mod tests {
             id: "trade".into(), instrument, position_id: "option-cycle".into(), terms_id: "option".into(),
             source_sha256: "b".repeat(64), at: 2_u64.into(), cutoff: 5_u64.into(), treatment,
             delta: Decimal::from(if short { -1 } else { 1 }), price: Decimal::from(20), commission: money(2),
+            deferred_premium: None,
         };
         let terminal = ScheduledOptionSettlement {
             at: 5_u64.into(), available_at: 5_u64.into(), source_sha256: "a".repeat(64),
@@ -5846,7 +5847,7 @@ mod tests {
                 id: "trade".into(), instrument, position_id: "option-cycle".into(), terms_id: "option".into(),
                 source_sha256: "b".repeat(64), at: 2_u64.into(), cutoff: 5_u64.into(),
                 treatment: option_treatment, delta: Decimal::from(if short { -1 } else { 1 }),
-                price: Decimal::from(20), commission: money(2),
+                price: Decimal::from(20), commission: money(2), deferred_premium: None,
             }],
             option_settlements: vec![ScheduledOptionSettlement {
                 at: 5_u64.into(), available_at: 5_u64.into(), source_sha256: "a".repeat(64),
