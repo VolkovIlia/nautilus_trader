@@ -21,6 +21,7 @@
 //! endpoints via its registered execution clients.
 
 pub mod config;
+mod execution_facts;
 pub mod position;
 pub mod settlement;
 pub mod stubs;
@@ -150,6 +151,7 @@ pub struct ExecutionEngine {
     report_count: u64,
     filtered_unclaimed_external_order_count: u64,
     snapshot_anchorer: Option<SnapshotAnchorer>,
+    execution_facts: execution_facts::ExecutionFactIndex,
 }
 
 impl Debug for ExecutionEngine {
@@ -214,6 +216,7 @@ impl ExecutionEngine {
             report_count: 0,
             filtered_unclaimed_external_order_count: 0,
             snapshot_anchorer: None,
+            execution_facts: execution_facts::ExecutionFactIndex::default(),
         }
     }
 
@@ -1084,7 +1087,7 @@ impl ExecutionEngine {
     ///
     /// # Errors
     /// Rejects an unregistered source, foreign account, or invalid batch.
-    pub fn observe_execution_facts(&self,
+    pub fn observe_execution_facts(&mut self,
         batch: &nautilus_common::messages::execution::ExecutionFactBatch) -> anyhow::Result<()> {
         batch.validate()?;
         let client = self.clients.get(&batch.client_id)
@@ -1094,8 +1097,11 @@ impl ExecutionEngine {
                 && client.handles_order_venue(fact.instrument_id.venue),
                 "execution fact outside registered client scope");
         }
-        msgbus::publish_any(
-            nautilus_common::messages::execution::EXECUTION_FACT_TOPIC.into(), batch);
+        let delta = self.execution_facts.admit(batch)?;
+        if !delta.facts.is_empty() {
+            msgbus::publish_any(
+                nautilus_common::messages::execution::EXECUTION_FACT_TOPIC.into(), &delta);
+        }
         Ok(())
     }
 
@@ -2219,6 +2225,7 @@ impl ExecutionEngine {
 
         self.cache.borrow_mut().reset();
         self.pos_id_generator.reset();
+        self.execution_facts.clear();
 
         self.stop_snapshot_timer();
         self.stop_purge_timers();
