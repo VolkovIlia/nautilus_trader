@@ -55,7 +55,7 @@ use nautilus_model::{
     },
     instruments::{Instrument, InstrumentAny},
     orders::OrderAny,
-    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -516,6 +516,13 @@ impl ExecutionClient for LiveExecutionClient {
         clippy::await_holding_refcell_ref,
         reason = "report generation uses a shared client handle during lifecycle-controlled calls"
     )]
+    async fn generate_retained_execution_facts(
+        &self,
+    ) -> anyhow::Result<Option<Vec<ExecutionFillFact>>> {
+        let _guard = self.reserve_report_task().await?;
+        self.client.borrow().generate_retained_execution_facts().await
+    }
+
     async fn generate_mass_status(
         &self,
         lookback_mins: Option<u64>,
