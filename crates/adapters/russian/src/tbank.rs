@@ -335,6 +335,12 @@ fn history_windows(mapping: BarMapping, from: Timestamp, to: Timestamp,
     Ok(windows)
 }
 
+/// Validate request budget and candle alignment before task admission.
+pub(crate) fn validate_history_range(mapping: BarMapping, from: Timestamp, to: Timestamp,
+    max_requests: usize) -> anyhow::Result<()> {
+    history_windows(mapping, from, to, max_requests).map(|_| ())
+}
+
 impl TBankClient {
     /// Creates a direct client. Token is never part of the URL or Debug output.
     pub fn new(environment: Environment, token: SecretString, timeout_secs: u64) -> anyhow::Result<Self> {
