@@ -405,7 +405,8 @@ impl FuturesOrderReservations {
                     "mixed buyback requires nonnegative cash and canceled instrument orders");
                 true
             }
-            FinancialAction::Principal { instrument, paid, .. } => {
+            FinancialAction::Principal { instrument, paid, .. }
+            | FinancialAction::DeferredPrincipal { instrument, amount: paid, .. } => {
                 ensure!(paid.currency == self.currency && paid.amount_nanos >= 0
                     && !self.open.values().any(|order| order.instrument == *instrument)
                     && !self.cash_open.values().any(|order| order.instrument == *instrument)
