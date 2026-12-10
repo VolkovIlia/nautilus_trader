@@ -1173,6 +1173,106 @@ impl ExecutionEngine {
         self.execution_facts.verify_retained_source(client_id, facts)
     }
 
+    /// Apply freshly verified journal facts to existing native orders only.
+    ///
+    /// The entire source is checked before any quantity is applied. Missing
+    /// order acceptance, corrections and ownership conflicts require explicit
+    /// lifecycle recovery rather than automatic order adoption. This operation
+    /// does not prove complete account history or remove startup fences.
+    ///
+    /// # Errors
+    /// Rejects inconsistent journal coverage, native ownership, quantity or
+    /// unresolved execution/commission evidence. Earlier valid fills may
+    /// already have been applied if a later native application fails.
+    pub fn recover_retained_execution_source(
+        &mut self,
+        client_id: ClientId,
+        mut facts: Vec<nautilus_model::reports::ExecutionFillFact>,
+    ) -> anyhow::Result<()> {
+        use nautilus_model::reports::FillCommission;
+        use ExecutionFactApplicationState::{Applied, FeePending, Pending, Settled};
+
+        self.verify_retained_execution_source(client_id, &facts)?;
+        {
+            let cache = self.cache.borrow();
+            let mut missing = HashMap::<ClientOrderId, Quantity>::new();
+            for fact in &facts {
+                let order_id = fact.client_order_id
+                    .or_else(|| cache.client_order_id(&fact.venue_order_id).copied())
+                    .ok_or_else(|| anyhow::anyhow!("missing native recovery order for {}", fact.trade_id))?;
+                let order = cache.order(&order_id)
+                    .ok_or_else(|| anyhow::anyhow!("native recovery order {order_id} unavailable"))?;
+                anyhow::ensure!(
+                    cache.client_id(&order_id) == Some(&client_id)
+                        && order.account_id() == Some(fact.account_id)
+                        && order.instrument_id() == fact.instrument_id
+                        && order.venue_order_id() == Some(fact.venue_order_id)
+                        && order.order_side() == fact.order_side
+                        && cache.client_order_id(&fact.venue_order_id).is_none_or(|id| *id == order_id),
+                    "native recovery order {order_id} has conflicting ownership or acceptance",
+                );
+                let mut existing = false;
+                for event in order.events() {
+                    match event {
+                        OrderEventAny::Filled(fill) if fill.trade_id == fact.trade_id => {
+                            anyhow::ensure!(!existing
+                                && fill.account_id == fact.account_id
+                                && fill.instrument_id == fact.instrument_id
+                                && fill.client_order_id == order_id
+                                && fill.venue_order_id == fact.venue_order_id
+                                && fill.order_side == fact.order_side
+                                && fill.last_qty == fact.last_qty
+                                && fill.last_px == fact.last_px
+                                && fill.ts_event == fact.ts_event,
+                                "native recovery trade {} conflicts with existing fill", fact.trade_id);
+                            if let Some(fee) = fill.commission {
+                                anyhow::ensure!(fact.commission == FillCommission::Final(fee),
+                                    "native recovery trade {} has unverified commission", fact.trade_id);
+                            }
+                            existing = true;
+                        }
+                        OrderEventAny::FillVoided(voided) if voided.trade_id == fact.trade_id => {
+                            anyhow::bail!("native recovery trade {} was corrected; explicit recovery required",
+                                fact.trade_id);
+                        }
+                        _ => {}
+                    }
+                }
+                if !existing {
+                    anyhow::ensure!(matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled),
+                        "native recovery order {order_id} cannot accept a missing execution");
+                    let total = missing.entry(order_id).or_insert_with(|| Quantity::zero(fact.last_qty.precision));
+                    *total = total.checked_add(fact.last_qty)
+                        .ok_or_else(|| anyhow::anyhow!("recovery order {order_id} quantity overflow"))?;
+                    anyhow::ensure!(*total <= order.leaves_qty(),
+                        "recovered executions exceed native leaves quantity for {order_id}");
+                }
+            }
+        }
+
+        // Stable ordering retains broker order for equal timestamps. The
+        // full-source validation precedes all bounded observation batches.
+        facts.sort_by_key(|fact| fact.ts_event);
+        for chunk in facts.chunks(4096) {
+            let batch = nautilus_common::messages::execution::ExecutionFactBatch {
+                client_id,
+                facts: chunk.to_vec(),
+            };
+            self.observe_execution_facts(&batch)?;
+            for fact in chunk {
+                let state = self.execution_fact_application_state(client_id, fact);
+                let consistent = match state {
+                    Settled => true,
+                    FeePending => !matches!(fact.commission, FillCommission::Final(_)),
+                    Applied | Pending => false,
+                };
+                anyhow::ensure!(consistent,
+                    "recovered execution {} remains unresolved: {state:?}", fact.trade_id);
+            }
+        }
+        Ok(())
+    }
+
     /// Validate that a startup mass status is complete and belongs to its
     /// requested execution client and registered account.
     ///
@@ -1352,8 +1452,16 @@ impl ExecutionEngine {
         }) else { return Pending; };
         if source.last_qty != fact.last_qty || source.last_px != fact.last_px
             || source.ts_event != fact.ts_event
+            || source.account_id != fact.account_id
+            || source.instrument_id != fact.instrument_id
+            || source.venue_order_id != fact.venue_order_id
+            || source.client_order_id != order_id
+            || source.order_side != fact.order_side
+            || source.commission.is_some_and(|fee| fact.commission != FillCommission::Final(fee))
+            || order.events().iter().any(|event| matches!(event,
+                OrderEventAny::FillVoided(voided) if voided.trade_id == fact.trade_id))
         {
-            return Pending;
+            return Applied;
         }
         let mut quantity = Quantity::zero(fact.last_qty.precision);
         let mut commission: Option<Money> = None;
@@ -1404,6 +1512,7 @@ impl ExecutionEngine {
                 }
                 Settled
             }
+            FillCommission::Unknown | FillCommission::Provisional(_) if commission.is_some() => Applied,
             _ => FeePending,
         }
     }
