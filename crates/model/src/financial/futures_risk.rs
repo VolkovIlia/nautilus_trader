@@ -70,7 +70,8 @@ pub struct CashOrderIntent {
 
 /// Gross requirements; initial and maintenance are alternatives for the same
 /// positions. Pending orders are conservatively funded independently.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FuturesCollateral {
     pub cash: ExactMoney,
     pub position_initial: ExactMoney,
