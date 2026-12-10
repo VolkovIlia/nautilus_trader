@@ -375,15 +375,17 @@ impl BaseAccount {
 
         let mut retained_events = Vec::new();
 
-        for event in self.events.iter() {
-            if purge_cutoff.is_none_or(|cutoff| event.ts_event > cutoff) {
+        for (index, event) in self.events.iter().enumerate() {
+            // Fee receipts are accounting evidence, not disposable telemetry.
+            // Always keep the latest balance snapshot even when an older
+            // receipt is the only other event surviving the cutoff.
+            let fee_receipt = event.info.as_ref().is_some_and(|info|
+                info.contains_key("execution.deferred_fee.v1"));
+            if fee_receipt || index + 1 == self.events.len()
+                || purge_cutoff.is_none_or(|cutoff| event.ts_event > cutoff)
+            {
                 retained_events.push(event.clone());
             }
-        }
-
-        // Guarantee ≥ 1 event
-        if retained_events.is_empty() && !self.events.is_empty() {
-            retained_events.push(self.events.last().expect("events not empty").clone());
         }
 
         self.events = Arc::new(retained_events);
