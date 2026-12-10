@@ -286,10 +286,13 @@ impl MoexIssClient {
             let response = loop {
                 self.pacer.wait().await;
                 let response = self.http.get(url.to_string(), None, None, None, None).await?;
-                if matches!(response.status.as_u16(), 429 | 503) && retries < 3 {
-                    retries += 1;
-                    self.pacer.defer(std::time::Duration::from_secs(1_u64 << retries)).await;
-                    continue;
+                if matches!(response.status.as_u16(), 429 | 503) {
+                    let (delay, allowed) = crate::common::retry_delay(&response.headers, Timestamp::now(), retries);
+                    self.pacer.defer(delay).await;
+                    if allowed && retries < 3 {
+                        retries += 1;
+                        continue;
+                    }
                 }
                 break response;
             };
