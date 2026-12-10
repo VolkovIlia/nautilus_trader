@@ -5534,6 +5534,106 @@ mod tests {
         }
     }
 
+    #[test]
+    fn moex_mixed_foreign_orders_reconcile_native_wallet_and_report_locks_on_reset() {
+        use crate::modules::dated_mixed::{HistoricalMixedReplayConfig, MixedAutoMatchPolicy,
+            MixedFxConversion, MixedReplayAction, MixedSample};
+        use nautilus_model::{data::{OrderBookDelta, order::BookOrder},
+            enums::BookAction, financial::{CashOrderIntent, DatedTerms, ExactMoney,
+                MarginRates, MoneyTerms, PositionTreatment, QuoteConvention, Side, VariationFormula}};
+        use nautilus_portfolio::{futures::{FuturesFxMark, FuturesMark}, mixed::MixedMark};
+        use rust_decimal::Decimal;
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue = Venue::from("MOEX");
+        let rub: Currency = "RUB".parse().unwrap();
+        let usd: Currency = "USD".parse().unwrap();
+        let stock = InstrumentId::from("USDSTOCK.MOEX");
+        let day = 86_400_000_000_000_u64;
+        let at = |offset: u64| UnixNanos::from(day + offset);
+        let money = |currency, amount: i128| ExactMoney { currency, amount_nanos: amount * 1_000_000_000 };
+        let delta = |seq: u64, price: &str, offset: u64| MixedReplayAction::MarketDelta(
+            OrderBookDelta::new(stock, BookAction::Add,
+                BookOrder::new(OrderSide::Sell, Price::from(price), Quantity::from(1), seq),
+                0, seq, at(offset), at(offset)));
+        let sample = |offset: u64, price: Option<i64>| {
+            let time = at(offset);
+            let mut marks = vec![MixedMark::Fx(FuturesFxMark {
+                currency: usd, source_sha256: "d".repeat(64), observed_at: time,
+                available_at: time, rub_per_unit: Decimal::from(90),
+            })];
+            if let Some(price) = price {
+                marks.push(MixedMark::Other(FuturesMark { instrument: stock, terms_id: "stock".into(),
+                    source_sha256: "d".repeat(64), observed_at: time, available_at: time,
+                    price: Decimal::from(price), formula: VariationFormula::PriceDifferenceCurrentPointValue }));
+            }
+            MixedSample { at: time, marks }
+        };
+        let wire = HistoricalMixedReplayConfig {
+            schema: "nautilus-historical-mixed-replay/v1".into(), venue,
+            dataset: "mixed-foreign-engine".into(), opening_cash_nanos: "1000000000000".into(),
+            terms: vec![DatedTerms {
+                id: "stock".into(), instrument: stock, effective_from: at(0), effective_to: None,
+                available_at: at(0), source_sha256: "a".repeat(64), supersedes: None,
+                money: MoneyTerms { currency: usd, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                    price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                    margin: MarginRates::default() },
+            }],
+            actions: vec![
+                MixedReplayAction::FxConversion(MixedFxConversion { id: "buy-usd".into(),
+                    at: at(1), available_at: at(1), source_sha256: "b".repeat(64),
+                    foreign: money(usd, 10), rub_per_unit: Decimal::from(90), commission: money(rub, 0) }),
+                MixedReplayAction::EnableAutoMatch(MixedAutoMatchPolicy { instrument: stock, at: at(2),
+                    fee_per_unit: money(usd, 1), source_sha256: "c".repeat(64), max_age_ns: 1 }),
+                MixedReplayAction::ReserveCash(CashOrderIntent { id: "buy".into(), position_id: "stock".into(),
+                    instrument: stock, terms_id: "stock".into(), source_sha256: "a".repeat(64),
+                    treatment: PositionTreatment::Spot, side: Side::Buy, quantity: Decimal::from(2),
+                    limit: Decimal::from(4), fee_bound: money(usd, 2), at: at(2), expires_at: at(8) }),
+                delta(1, "3", 3), delta(2, "5", 4), delta(3, "4", 5),
+            ],
+            clearing: vec![], samples: vec![sample(2, None), sample(3, Some(3)), sample(8, Some(4))],
+            max_mark_age_ns: 0,
+        };
+        engine.add_historical_mixed_replay_json(&serde_json::to_string(&wire).unwrap()).unwrap();
+        let mut prior = None;
+        for _ in 0..2 {
+            engine.run(Some(at(0)), Some(at(8)), None, false).unwrap();
+            let report: serde_json::Value = serde_json::from_str(&engine.mixed_run_reports_json().unwrap()).unwrap();
+            let account = &report["accounts"][0];
+            assert_eq!(account["complete"], true);
+            assert_eq!(account["revision"], "3");
+            let samples = account["samples"].as_array().unwrap();
+            assert_eq!(samples.len(), 4);
+            for (index, total, locked) in [(0, "0", None), (1, "10000000000", Some("10000000000")),
+                (2, "6000000000", Some("5000000000")), (3, "1000000000", None)] {
+                assert_eq!(samples[index]["foreign_cash"][0]["currency"], "USD");
+                assert_eq!(samples[index]["foreign_cash"][0]["amount_nanos"], total);
+                let reserves = samples[index]["foreign_cash_reserves"].as_array().unwrap();
+                if let Some(locked) = locked {
+                    assert_eq!(reserves.len(), 1);
+                    assert_eq!(reserves[0]["currency"], "USD");
+                    assert_eq!(reserves[0]["amount_nanos"], locked);
+                } else {
+                    assert!(reserves.is_empty());
+                }
+            }
+            assert_eq!(samples[1]["equity_nanos"], "1000000000000");
+            assert_eq!(samples[3]["equity_nanos"], "910000000000");
+            {
+                let cache = engine.kernel.cache.borrow();
+                let native = cache.account_for_venue(&venue).unwrap();
+                let balance = native.balance(Some(usd)).unwrap();
+                assert_eq!(balance.total, Money::from("1 USD"));
+                assert_eq!(balance.free, balance.total);
+                assert!(balance.locked.is_zero());
+                assert_eq!(native.balance(Some(rub)).unwrap().total, Money::from("100 RUB"));
+            }
+            if let Some(previous) = &prior { assert_eq!(previous, &report); }
+            prior = Some(report);
+            engine.reset().unwrap();
+            assert!(engine.mixed_run_reports()[0].samples.is_empty());
+        }
+    }
+
     #[rstest]
     #[case(false)]
     #[case(true)]
