@@ -183,6 +183,60 @@ mod tests {
     use crate::{orders::BrokerFillStage,reports::AllocatedTradeCost};
     use nautilus_model::financial::{CashAuthority,ExactMoney};
     #[test]
+    fn partial_prefix_then_terminal_fee_is_atomic_and_idempotent() {
+        use crate::orders::{BrokerOrderObservation, BrokerOrderStatus};
+        let order = prepared();
+        let (_, terms) = fixture();
+        let currency = terms.money.currency;
+        let book = TermsBook::new(vec![terms]).unwrap();
+        let scope = FinancialScope { dataset: "fixture".into(), environment: "research".into(),
+            account: order.account().into() };
+        let mut p = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![ExactMoney { currency, amount_nanos: 10_000_000_000_000 }]).unwrap();
+        let price = ExactMoney { currency, amount_nanos: 100_250_000_000 };
+        let a = BrokerFillStage { trade_id: "a".into(), lots: 1, price, execution_at: 12_u64.into() };
+        let b = BrokerFillStage { trade_id: "b".into(), lots: 1, price, execution_at: 14_u64.into() };
+        let partial = BrokerOrderObservation { request_id: order.request_id(),
+            venue_order_id: "venue".into(), status: BrokerOrderStatus::Partial,
+            lots_requested: 2, lots_executed: 1, actual_commission: None,
+            stages: vec![a.clone()], observed_at: 13_u64.into(), order_date: Some(11_u64.into()) };
+        let mut context = SpotReplayContext { scope, position_id: "p".into(),
+            source_sha256: "a".repeat(64), available_at: 13_u64.into(),
+            first_sequence: 1, expected_revision: 0 };
+        assert_eq!(replay_spot_prefix(&mut p, &book, &order, &partial,
+            std::slice::from_ref(&a), None, &context).unwrap().len(), 1);
+        assert_eq!(p.position("p").unwrap().quantity(), Decimal::from(10));
+        assert_eq!(p.balance(currency), Some(8_997_500_000_000));
+        assert!(replay_spot_prefix(&mut p, &book, &order, &partial,
+            std::slice::from_ref(&a), None, &context).unwrap().is_empty());
+        context.available_at = 15_u64.into();
+        context.first_sequence = 2;
+        context.expected_revision = 1;
+        let money = |n| ExactMoney { currency, amount_nanos: n };
+        let terminal = BrokerOrderObservation { status: BrokerOrderStatus::Filled,
+            lots_executed: 2, actual_commission: Some(money(30_000_000)),
+            stages: vec![b.clone()], observed_at: 15_u64.into(), ..partial };
+        let costs = MatchedCosts { operation_id: "operation".into(), costs: vec![
+            AllocatedTradeCost { stage: a.clone(), commission: money(10_000_000) },
+            AllocatedTradeCost { stage: b.clone(), commission: money(20_000_000) },
+        ] };
+        let stages = vec![a,b];
+        let mut invalid = costs.clone();
+        invalid.costs[0].commission = money(40_000_000);
+        assert!(replay_spot_prefix(&mut p, &book, &order, &terminal,
+            &stages, Some(&invalid), &context).is_err());
+        assert_eq!(p.position("p").unwrap().quantity(), Decimal::from(10));
+        assert_eq!(p.balance(currency), Some(8_997_500_000_000));
+        assert_eq!(replay_spot_prefix(&mut p, &book, &order, &terminal,
+            &stages, Some(&costs), &context).unwrap().len(), 2);
+        assert_eq!(p.position("p").unwrap().quantity(), Decimal::from(20));
+        assert_eq!(p.balance(currency), Some(7_994_970_000_000));
+        assert!(replay_spot_prefix(&mut p, &book, &order, &terminal,
+            &stages, Some(&costs), &context).unwrap().is_empty());
+        assert_eq!(p.balance(currency), Some(7_994_970_000_000));
+    }
+
+    #[test]
     fn retained_costs_replay_exactly_once(){
         let order=prepared();
         let (_,terms)=fixture();
