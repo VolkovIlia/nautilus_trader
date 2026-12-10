@@ -1062,6 +1062,11 @@ impl ExecutionEngine {
             ExecutionReport::Fill(fill_report) => {
                 self.reconcile_fill_report(fill_report);
             }
+            ExecutionReport::Facts(batch) => {
+                if let Err(error) = self.observe_execution_facts(batch) {
+                    log::warn!("Execution fact batch rejected: {error:#}");
+                }
+            }
             ExecutionReport::OrderWithFills(order_report, fills) => {
                 self.reconcile_order_with_fills(order_report, fills);
             }
