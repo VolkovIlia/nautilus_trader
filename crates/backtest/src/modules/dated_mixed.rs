@@ -739,6 +739,22 @@ struct Ledger {
     margin_calls: Vec<MixedMarginCall>,
     fx_margin_clock: Option<UnixNanos>,
 }
+/// Authenticated recovery material for the financial and market owners at
+/// one completed simulation boundary. This is not a strategy/process image.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MixedCoreCheckpoint {
+    version: u32,
+    at: UnixNanos,
+    config_digest: String,
+    financial: Vec<u8>,
+    financial_digest: String,
+    revision: u64,
+    clearing: nautilus_model::financial::ClearingCheckpoint,
+    depth: BTreeMap<InstrumentId, nautilus_execution::matching_engine::bond::BondDepthCheckpoint>,
+    next_action: usize,
+}
+
 #[derive(Debug)]
 struct State {
     committed: Ledger,
@@ -1298,6 +1314,69 @@ impl DatedMixedModule {
                 &self.book, at, head.as_ref())?;
             *head = Some(committed);
         }
+        Ok(())
+    }
+
+    fn core_config_digest(&self) -> anyhow::Result<String> {
+        let bytes = serde_json::to_vec(&(&self.venue, &self.account, self.opening,
+            &self.actions, &self.samples, self.max_mark_age_ns))?;
+        Ok(blake3::hash(&bytes).to_hex().to_string())
+    }
+
+    /// Capture the acknowledged financial, clearing and market owners at
+    /// a complete boundary. The caller must retain the digest independently.
+    /// This does not capture strategies, native caches or report history.
+    ///
+    /// # Errors
+    /// Rejects unacknowledged or incomplete boundaries and oversized packages.
+    pub fn capture_core_checkpoint(&self, at: UnixNanos) -> anyhow::Result<(Vec<u8>, String)> {
+        let state = self.state.borrow();
+        let ledger = &state.committed;
+        ensure!(state.opened && !state.failed && state.pending.is_none()
+            && !at.is_zero() && self.next_boundary(ledger).is_none_or(|next| next > at)
+            && ledger.next_action == self.actions.partition_point(|action| action.at() <= at),
+            "mixed core checkpoint requires acknowledged complete boundary");
+        let (financial, financial_digest) = ledger.orders.capture_recovery_package(
+            &ledger.projection, &self.book, at)?;
+        let checkpoint = MixedCoreCheckpoint {
+            version: 1, at, config_digest: self.core_config_digest()?,
+            financial, financial_digest, revision: ledger.projection.revision(),
+            clearing: ledger.clearing.checkpoint(&ledger.projection, &self.book, at)?,
+            depth: ledger.depth.iter().map(|(id, depth)| (*id, depth.checkpoint())).collect(),
+            next_action: ledger.next_action,
+        };
+        let bytes = serde_json::to_vec(&checkpoint)?;
+        ensure!(bytes.len() <= 768 * 1024 * 1024, "mixed core checkpoint too large");
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        Ok((bytes, digest))
+    }
+
+    /// Validate and reconstruct the core owners without mutating the running
+    /// simulation. Full resume additionally requires runtime and report state.
+    ///
+    /// # Errors
+    /// Rejects invalid commitments, configuration, clocks or owner states.
+    pub fn verify_core_checkpoint(&self, bytes: &[u8], expected_digest: &str,
+        expected_revision: u64, at: UnixNanos) -> anyhow::Result<()> {
+        ensure!(bytes.len() <= 768 * 1024 * 1024
+            && blake3::hash(bytes).to_hex().as_str() == expected_digest,
+            "mixed core checkpoint size or digest mismatch");
+        let checkpoint: MixedCoreCheckpoint = serde_json::from_slice(bytes)?;
+        ensure!(checkpoint.version == 1 && checkpoint.at == at
+            && checkpoint.revision == expected_revision
+            && checkpoint.config_digest == self.core_config_digest()?
+            && checkpoint.next_action == self.actions.partition_point(|action| action.at() <= at)
+            && checkpoint.depth.keys().copied().eq(self.market_instruments.iter().copied()),
+            "mixed core checkpoint configuration or cursor mismatch");
+        let (projection, book, orders) = FuturesOrderReservations::restore_recovery_package(
+            &checkpoint.financial, &checkpoint.financial_digest,
+            self.initial.projection.scope(), expected_revision, at)?;
+        let mut clearing = self.initial.clearing.clone();
+        clearing.restore_checkpoint(&checkpoint.clearing, &projection, &book, at)?;
+        for (instrument, depth) in checkpoint.depth {
+            BondReplayDepth::restore_checkpoint(depth, instrument, at)?;
+        }
+        orders.collateral(&projection, &book, at)?;
         Ok(())
     }
 
