@@ -539,6 +539,39 @@ mod tests{
         identifiers::{ClientOrderId,InstrumentId,StrategyId,VenueOrderId},
         types::{Currency,Price}};
     #[test]
+    fn retained_scope_rejects_unjournaled_and_foreign_native_orders(){
+        use nautilus_model::orders::{builder::OrderTestBuilder,stubs::TestOrderEventStubs};
+        let intent=crate::orders::tests::prepared();
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("scope.jsonl");
+        let mut journal=OrderJournal::create(&path,intent.account()).unwrap();
+        let trader=TraderId::from("TRADER-001");
+        let account=AccountId::from("TBANK_SANDBOX-account");
+        let client=ClientId::from("TBANK");
+        let mut order=OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader).instrument_id(intent.instrument())
+            .client_order_id(intent.client_order_id()).side(OrderSide::Buy)
+            .quantity(Quantity::from(20)).price(Price::from("100.25")).build();
+        order.apply(TestOrderEventStubs::submitted(&order,account)).unwrap();
+        let mut cache=Cache::default();
+        cache.add_order(order.clone(),None,Some(client),false).unwrap();
+
+        // A submitted native order cannot be excluded as a new local command.
+        assert!(capture_retained_orders(&journal,&cache,account,trader,client,None).is_err());
+        assert!(capture_retained_orders(&journal,&cache,account,trader,client,
+            Some(intent.client_order_id())).is_err());
+        journal.admit_submit(intent.clone()).unwrap();
+        assert!(capture_retained_orders(&journal,&cache,account,trader,ClientId::from("OTHER"),None).is_err());
+        assert!(capture_retained_orders(&journal,&cache,account,trader,client,
+            Some(intent.client_order_id())).is_err());
+        assert!(capture_retained_orders(&journal,&Cache::default(),account,trader,client,None).is_err());
+        let snapshots=capture_retained_orders(&journal,&cache,account,trader,client,None).unwrap();
+        assert_eq!(snapshots.len(),1);
+        assert_eq!(snapshots[0].0,intent.request_id());
+        assert_eq!(snapshots[0].1.client_order_id(),intent.client_order_id());
+    }
+
+    #[test]
     fn cash_refresh_never_mixes_authority_or_reapplies_unchanged_cash(){
         let rub:Currency="RUB".parse().unwrap();
         let make_balance=|amount:&str|{
