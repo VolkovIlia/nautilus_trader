@@ -75,6 +75,7 @@ jobs:
           grep -F 'failed_execution_fact_barrier_leaves_index_unchanged: test' /tmp/execution-fact-barrier-tests.txt
           cargo test --locked -p nautilus-execution --lib failed_execution_fact_barrier_leaves_index_unchanged
           cargo test --locked -p nautilus-execution --lib fact_gated_legacy_reports_cannot_bypass_admission
+          cargo test --locked -p nautilus-execution --lib fact_gated_native_events_cannot_bypass_admission
       - name: Native bond and futures matching and replay invariants
         run: cargo test --locked -p nautilus-execution --lib everdeep_
       - name: Exact bond and futures portfolio valuation

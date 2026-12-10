@@ -229,6 +229,16 @@ impl ExecutionFactIndex {
         Ok(fact.clone())
     }
 
+    /// Retrieve the immutable observation for a direct native event.
+    pub(super) fn retained_fill(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        trade_id: TradeId,
+    ) -> Option<&(ClientId, ExecutionFillFact)> {
+        self.facts.get(&(account_id, instrument_id, trade_id))
+    }
+
     /// Deterministic recovery order, distinct from storage key order.
     pub(super) fn recovery_rows(&self) -> Vec<(ClientId, ExecutionFillFact)> {
         let mut rows = self.checkpoint();

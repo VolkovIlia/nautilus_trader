@@ -1968,7 +1968,9 @@ impl ExecutionEngine {
                 position_id, None, None,
             )
         };
-        self.handle_event(&OrderEventAny::Filled(fill));
+        // Only this path may apply a quantity-only fill: it has already
+        // checked the deferred-fee instrument, account and position constraints.
+        self.handle_event_with_fact_authority(&OrderEventAny::Filled(fill), true);
     }
 
     // Prepare both HEDGING fragments before updating either position. Reuse
@@ -4621,6 +4623,10 @@ impl ExecutionEngine {
     }
 
     fn handle_event(&mut self, event: &OrderEventAny) {
+        self.handle_event_with_fact_authority(event, false);
+    }
+
+    fn handle_event_with_fact_authority(&mut self, event: &OrderEventAny, allow_nonfinal: bool) {
         let application = match event {
             OrderEventAny::Filled(fill)
                 if fill.reconciliation && self.fill_precedes_reconciliation_snapshot(fill) =>
@@ -4630,7 +4636,7 @@ impl ExecutionEngine {
             _ => PositionApplication::Apply,
         };
 
-        self.handle_event_with_position_application(event, application);
+        self.handle_event_with_position_application_authority(event, application, allow_nonfinal);
     }
 
     fn fill_precedes_reconciliation_snapshot(&self, fill: &OrderFilled) -> bool {
@@ -4681,12 +4687,117 @@ impl ExecutionEngine {
             .is_some_and(|position| is_covered(&position))
     }
 
+    // All native fills, including reconciliation-generated and synthetic
+    // events, enter through the same gate before changing any projections.
+    fn verify_fact_gated_event(
+        &mut self,
+        event: &OrderEventAny,
+        application: &PositionApplication,
+        allow_nonfinal: bool,
+    ) -> anyhow::Result<()> {
+        use nautilus_model::reports::FillCommission;
+        let fill = match event {
+            OrderEventAny::Filled(fill) => fill,
+            OrderEventAny::FillVoided(voided) => {
+                let owner = self.fact_gated_report_owner(
+                    voided.account_id, voided.instrument_id, Some(voided.client_order_id),
+                    voided.venue_order_id,
+                )?;
+                anyhow::ensure!(owner.is_none(),
+                    "fact-gated execution correction requires explicit journal reconciliation");
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        let Some((client_id, order_id)) = self.fact_gated_report_owner(
+            fill.account_id, fill.instrument_id, Some(fill.client_order_id), fill.venue_order_id,
+        )? else {
+            return Ok(());
+        };
+        anyhow::ensure!(matches!(application, PositionApplication::Apply),
+            "fact-gated execution cannot be projected without position accounting");
+        {
+            let cache = self.cache.borrow();
+            let order = cache.order(&order_id)
+                .ok_or_else(|| anyhow::anyhow!("missing fact-gated order"))?;
+            let instrument = cache.instrument(&fill.instrument_id)
+                .ok_or_else(|| anyhow::anyhow!("missing fact-gated instrument"))?;
+            anyhow::ensure!(fill.trader_id == order.trader_id()
+                && fill.strategy_id == order.strategy_id()
+                && fill.order_side == order.order_side()
+                && fill.order_type == order.order_type()
+                && order.venue_order_id() == Some(fill.venue_order_id)
+                && fill.currency == instrument.quote_currency()
+                && fill.causation_id.is_none()
+                && fill.info.is_none()
+                && !is_synthetic_position_fill(&cache, fill)
+                && !is_fill_price_restatement(&order, fill),
+                "native event conflicts with fact-gated order or carries synthetic/correction metadata");
+        }
+        let (source, fact) = self.execution_facts.retained_fill(
+            fill.account_id, fill.instrument_id, fill.trade_id,
+        ).ok_or_else(|| anyhow::anyhow!("missing independently admitted execution fact"))?;
+        anyhow::ensure!(*source == client_id
+            && fact.client_order_id.is_none_or(|id| id == order_id)
+            && fact.venue_order_id == fill.venue_order_id
+            && fact.order_side == fill.order_side
+            && fact.last_qty == fill.last_qty
+            && fact.last_px == fill.last_px
+            && fact.liquidity_side == fill.liquidity_side
+            && fact.ts_event == fill.ts_event,
+            "native fill conflicts with retained execution identity");
+        let fact = fact.clone();
+        match fact.commission {
+            FillCommission::Final(fee) => {
+                anyhow::ensure!(fill.commission == Some(fee),
+                    "native fill conflicts with final execution commission");
+            }
+            FillCommission::Unknown | FillCommission::Provisional(_) => {
+                anyhow::ensure!(allow_nonfinal && fill.commission.is_none(),
+                    "nonfinal execution must use the dedicated quantity-only route");
+            }
+        }
+        // An optional venue position is authoritative. Otherwise a final
+        // fill cannot introduce a caller-selected HEDGING position ID.
+        if let Some(position_id) = fact.venue_position_id {
+            anyhow::ensure!(fill.position_id == Some(position_id),
+                "native fill conflicts with retained venue position");
+        } else if !allow_nonfinal && fill.position_id.is_some() {
+            let oms = self.determine_oms_type(fill);
+            if oms == OmsType::Hedging {
+                let indexed = self.cached_fill_position_id(fill, oms)
+                    .map_err(|()| anyhow::anyhow!("conflicting native position route"))?;
+                anyhow::ensure!(fill.position_id == indexed,
+                    "native fill cannot select an unverified hedging position");
+            }
+        }
+        self.admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            client_id, facts: vec![fact],
+        })?;
+        Ok(())
+    }
+
     fn handle_event_with_position_application(
         &mut self,
         event: &OrderEventAny,
         application: PositionApplication,
     ) {
-        let applied = self.apply_order_event(event, application);
+        self.handle_event_with_position_application_authority(event, application, false);
+    }
+
+    fn handle_event_with_position_application_authority(
+        &mut self,
+        event: &OrderEventAny,
+        application: PositionApplication,
+        allow_nonfinal: bool,
+    ) {
+        let applied = match self.verify_fact_gated_event(event, &application, allow_nonfinal) {
+            Ok(()) => self.apply_order_event(event, application),
+            Err(error) => {
+                log::warn!("Fact-gated native event rejected: {error:#}");
+                false
+            }
+        };
 
         // Negative acknowledgment for clients awaiting application of an enqueued fill or void.
         // The declined event itself is the acknowledgment; each drop site logs its reason.
@@ -7978,6 +8089,71 @@ mod tests {
 
     // Engine holding one accepted BUY 100 limit order O-NACK (venue V-NACK), with a recorder of
     // every event republished on the fill-declined topics
+    #[rstest]
+    fn fact_gated_native_events_cannot_bypass_admission() {
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-NACK");
+        let venue_order_id = VenueOrderId::from("V-NACK");
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            client_id, account_id, instrument.id().venue, OmsType::Netting, None,
+        ).with_durable_execution_facts())).unwrap();
+        engine.cache.borrow_mut().claim_order_clients(&[(order_id, client_id)]).unwrap();
+        let at = engine.cache.borrow().order(&order_id).unwrap().ts_last();
+        let fee = Money::new(1.0, instrument.quote_currency());
+        let fact = ExecutionFillFact {
+            account_id, instrument_id: instrument.id(), venue_order_id,
+            trade_id: TradeId::from("T-NATIVE-GATED"), order_side: OrderSide::Buy,
+            last_qty: Quantity::from(40), last_px: Price::from("1.00000"),
+            commission: FillCommission::Final(fee),
+            liquidity_side: LiquiditySide::Taker, client_order_id: Some(order_id),
+            venue_position_id: None, ts_event: at, ts_init: at,
+        };
+        let mut fill = nack_order_fill(&instrument, fact.trade_id.as_str(), fact.last_qty);
+        {
+            let cache = engine.cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            fill.trader_id = order.trader_id();
+            fill.strategy_id = order.strategy_id();
+        }
+        fill.ts_event = at;
+        fill.ts_init = at;
+        fill.commission = Some(fee);
+        fill.position_id = None;
+        engine.process(&OrderEventAny::Filled(fill.clone()));
+        assert!(engine.cache.borrow().order(&order_id).unwrap().filled_qty().is_zero());
+        let mut pending = fact.clone();
+        pending.commission = FillCommission::Unknown;
+        engine.admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            client_id, facts: vec![pending],
+        }).unwrap();
+        let mut quantity_only = fill.clone();
+        quantity_only.commission = None;
+        engine.process(&OrderEventAny::Filled(quantity_only));
+        engine.process(&OrderEventAny::Filled(fill.clone()));
+        assert!(engine.cache.borrow().order(&order_id).unwrap().filled_qty().is_zero());
+
+        engine.admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            client_id, facts: vec![fact],
+        }).unwrap();
+        engine.project_reconciliation_fill(&fill);
+        engine.project_reconciliation_fill_with_snapshot(&fill, None);
+        let mut forged = fill.clone();
+        forged.last_px = Price::from("1.10000");
+        engine.process(&OrderEventAny::Filled(forged));
+        assert!(engine.cache.borrow().order(&order_id).unwrap().filled_qty().is_zero());
+
+        engine.process(&OrderEventAny::Filled(fill.clone()));
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().filled_qty(), Quantity::from(40));
+        let voided = nack_order_fill_void(&fill, fill.last_qty);
+        engine.process(&OrderEventAny::FillVoided(voided));
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().filled_qty(), Quantity::from(40));
+        engine.process(&OrderEventAny::Filled(fill));
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().filled_qty(), Quantity::from(40));
+    }
+
     #[rstest]
     fn fact_gated_legacy_reports_cannot_bypass_admission() {
         use nautilus_model::reports::{ExecutionFillFact, FillCommission};
