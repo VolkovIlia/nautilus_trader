@@ -164,12 +164,13 @@ impl AutoRecovery{
                             return Ok::<(),anyhow::Error>(());
                         }
                         let fills=owner.fills_for_observation(account,*id,&obs,verified,pages).await?;
-                        if obs.lots_executed>0{
-                            ensure!(health.is_healthy(),"private generation changed during execution recovery");
+                        let (complete,fee_pending)=evidence.preflight_terminal_report(cached,trader,&report,&fills)?;
+                        ensure!(health.is_healthy(),"private generation changed during order recovery");
+                        // Preflight precedes any publication. A legitimate deferred
+                        // fee can progress independently of a completed lifecycle.
+                        if obs.lots_executed>0&&(!complete||fee_pending){
                             crate::execution_client::publish_execution_facts(&owner,*id,verified,client_id,&sender)?;
                         }
-                        let complete=evidence.verify_report_prefix(cached,trader,&report,&fills)?;
-                        ensure!(health.is_healthy(),"private generation changed during order recovery");
                         if !complete{
                             // A pending cancel is not evidence that the order was
                             // canceled. Do not regress it to a nonterminal status.

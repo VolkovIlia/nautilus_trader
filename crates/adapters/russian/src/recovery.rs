@@ -221,15 +221,18 @@ fn match_fill(actual:&OrderFilled,expected:&FillReport)->anyhow::Result<()>{
 
 // The original order event is immutable: a later settlement may place its
 // final commission in causally linked position fragments instead.
-fn verify_deferred_position_fragments<'a>(
+// Distinguish a completely unposted fee from a conflicting financial state.
+// Only the former may be sent to the engine for deferred settlement.
+fn inspect_deferred_position_fragments<'a>(
     actual:&OrderFilled,expected:&FillReport,
     fragments:impl IntoIterator<Item=&'a OrderFilled>,
-)->anyhow::Result<()>{
+)->anyhow::Result<bool>{
     match_fill_identity(actual,expected)?;
     ensure!(actual.commission.is_none(),"deferred proof requires an originally unknown fee");
     let mut seen=HashSet::new();
     let mut quantity=Quantity::zero(expected.last_qty.precision);
     let mut fee=Money::zero(expected.commission.currency);
+    let mut unknown=0_usize;
     for fragment in fragments{
         ensure!((fragment.event_id==actual.event_id||fragment.causation_id==Some(actual.event_id))
             &&seen.insert(fragment.event_id)
@@ -239,12 +242,28 @@ fn verify_deferred_position_fragments<'a>(
             &&fragment.trade_id==actual.trade_id&&fragment.order_side==actual.order_side
             &&fragment.last_px==actual.last_px&&fragment.ts_event==actual.ts_event,
             "deferred position fragment identity or causation mismatch");
+        ensure!(fragment.last_qty.non_zero(),"zero deferred execution fragment");
         quantity=quantity.checked_add(fragment.last_qty).context("deferred quantity overflow")?;
-        let amount=fragment.commission.context("deferred position fee is still unknown")?;
-        fee=fee.checked_add(amount).context("deferred fee currency mismatch or overflow")?;
+        if let Some(amount)=fragment.commission{
+            fee=fee.checked_add(amount).context("deferred fee currency mismatch or overflow")?;
+        }else{
+            unknown+=1;
+        }
     }
-    ensure!(!seen.is_empty()&&quantity==expected.last_qty&&fee==expected.commission,
-        "deferred position quantity or commission differs from broker");
+    ensure!(!seen.is_empty()&&quantity==expected.last_qty,
+        "deferred position quantity differs from broker");
+    if unknown==seen.len(){return Ok(false);}
+    ensure!(unknown==0,"partially settled fragments require explicit financial recovery");
+    ensure!(fee==expected.commission,"deferred position commission differs from broker");
+    Ok(true)
+}
+
+fn verify_deferred_position_fragments<'a>(
+    actual:&OrderFilled,expected:&FillReport,
+    fragments:impl IntoIterator<Item=&'a OrderFilled>,
+)->anyhow::Result<()>{
+    ensure!(inspect_deferred_position_fragments(actual,expected,fragments)?,
+        "deferred position fee is still unknown");
     Ok(())
 }
 
@@ -340,10 +359,29 @@ impl RecoveryFeeEvidence {
         verify_deferred_position_fragments(actual,expected,fragments.iter())
     }
 
-    pub(crate) fn verify_report_prefix(&self,order:&OrderAny,trader:TraderId,
-        report:&OrderStatusReport,fills:&[FillReport])->anyhow::Result<bool>{
-        verify_report_prefix_with(order,trader,report,fills,
-            |actual,expected|self.verify_fill(actual,expected))
+    fn inspect_fill(&self,actual:&OrderFilled,expected:&FillReport)->anyhow::Result<bool>{
+        if actual.commission.is_some(){
+            match_fill(actual,expected)?;
+            return Ok(true);
+        }
+        let fragments=self.fragments.get(&(actual.client_order_id,actual.trade_id))
+            .context("missing captured deferred position evidence")?;
+        inspect_deferred_position_fragments(actual,expected,fragments.iter())
+    }
+
+    /// Check the entire terminal prefix before publishing any final fact.
+    /// The two flags describe lifecycle completeness and an outstanding fee
+    /// independently: a closed order can legitimately need fee-only recovery.
+    pub(crate) fn preflight_terminal_report(&self,order:&OrderAny,trader:TraderId,
+        report:&OrderStatusReport,fills:&[FillReport])->anyhow::Result<(bool,bool)>{
+        ensure!(report.order_status.is_closed(),"terminal recovery report required");
+        let pending=std::cell::Cell::new(false);
+        let complete=verify_report_prefix_with(order,trader,report,fills,
+            |actual,expected|{
+                if !self.inspect_fill(actual,expected)?{pending.set(true);}
+                Ok(())
+            })?;
+        Ok((complete,pending.get()))
     }
 
     pub(crate) fn verify_order_applied(&self,journal:&OrderJournal,account:AccountId,
@@ -462,8 +500,17 @@ fn verify_report_prefix_with(
     verify:impl Fn(&OrderFilled,&FillReport)->anyhow::Result<()>,
 )->anyhow::Result<bool>{
     verify_order_report_identity(order,trader,report)?;
-    let mut by_id:HashMap<TradeId,&FillReport>=fills.iter().map(|f|(f.trade_id,f)).collect();
-    ensure!(by_id.len()==fills.len(),"duplicate expected trade");
+    let mut by_id=HashMap::with_capacity(fills.len());
+    let mut reported=rust_decimal::Decimal::ZERO;
+    for fill in fills{
+        ensure!(fill.account_id==report.account_id&&fill.instrument_id==report.instrument_id
+            &&fill.client_order_id==report.client_order_id&&fill.venue_order_id==report.venue_order_id
+            &&Some(fill.order_side)==report.order_side&&fill.last_qty.non_zero(),
+            "expected trade outside recovered order scope");
+        ensure!(by_id.insert(fill.trade_id,fill).is_none(),"duplicate expected trade");
+        reported=reported.checked_add(fill.last_qty.as_decimal()).context("broker fill quantity overflow")?;
+    }
+    ensure!(reported==report.filled_qty.as_decimal(),"broker execution prefix incomplete");
     let mut applied=rust_decimal::Decimal::ZERO;
     for event in order.events(){
         match event{
@@ -689,6 +736,8 @@ mod tests{
             LiquiditySide::NoLiquiditySide,UUID4::new(),12_u64.into(),14_u64.into(),true,None,None,None);
         assert!(match_fill(&source,&report).is_err());
         assert!(verify_deferred_position_fragments(&source,&report,[&source]).is_err());
+        assert!(!inspect_deferred_position_fragments(&source,&report,[&source]).unwrap());
+        assert!(inspect_deferred_position_fragments(&source,&report,std::iter::empty()).is_err());
         let mut settled=source.clone();
         settled.commission=Some(fee);
         assert!(verify_deferred_position_fragments(&source,&report,[&settled]).is_ok());
@@ -700,11 +749,25 @@ mod tests{
 
         let mut captured=RecoveryFeeEvidence::default();
         assert!(captured.verify_fill(&source,&report).is_err());
+        assert!(captured.inspect_fill(&source,&report).is_err());
+        captured.fragments.insert((source.client_order_id,source.trade_id),vec![source.clone()]);
+        assert!(!captured.inspect_fill(&source,&report).unwrap());
+        assert!(captured.verify_fill(&source,&report).is_err());
         captured.fragments.insert((source.client_order_id,source.trade_id),vec![settled.clone()]);
         assert!(captured.verify_fill(&source,&report).is_ok());
+        assert!(captured.inspect_fill(&source,&report).unwrap());
         let mut changed=report.clone();
         changed.commission=Money::zero(currency);
         assert!(captured.verify_fill(&source,&changed).is_err());
+        assert!(captured.inspect_fill(&source,&changed).is_err());
+        let mut first=source.clone();
+        first.last_qty=Quantity::from("4");
+        let mut second=settled.clone();
+        second.last_qty=Quantity::from("6");
+        assert!(inspect_deferred_position_fragments(&source,&report,[&first,&second]).is_err());
+        second.commission=None;
+        assert!(!inspect_deferred_position_fragments(&source,&report,[&first,&second]).unwrap());
+        assert!(inspect_deferred_position_fragments(&source,&report,[&first,&first]).is_err());
         let mut duplicate=settled.clone();
         duplicate.commission=None;
         captured.fragments.insert((source.client_order_id,source.trade_id),vec![duplicate]);
