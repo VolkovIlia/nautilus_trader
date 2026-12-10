@@ -989,20 +989,28 @@ impl LiveNode {
             // A refreshed retained-order journal is useful evidence, but
             // cannot replace complete broker account reconciliation.
             let remaining = if self.config.exec_engine.load_cache {
-                let facts = dst::time::timeout(remaining, client.generate_retained_execution_facts())
+                let recovery = dst::time::timeout(remaining, client.generate_retained_execution_recovery())
                     .await
                     .map_err(|_| anyhow::anyhow!(
                         "Startup reconciliation timeout while refreshing journal from {client_id}"
                     ))?
                     .with_context(|| format!("Failed to refresh retained journal from {client_id}"))?;
-                if let Some(facts) = facts {
-                    let count = facts.len();
-                    // Apply only journal-proven fills belonging to accepted
-                    // native orders. Never infer an order or a commission.
+                if let Some(recovery) = recovery {
+                    let count = recovery.facts.len();
+                    // Recover the missing acceptance before applying real
+                    // executions from the same broker cut. Never adopt an
+                    // external order or infer a fill.
                     while drain_callback_batch()? {}
                     Self::check_startup_callbacks()?;
+                    if let Some(orders) = &recovery.orders {
+                        self.kernel.exec_engine.borrow_mut()
+                            .recover_retained_order_acceptance(client_id, orders, &recovery.facts)
+                            .with_context(|| format!("Failed to recover retained order acceptance from {client_id}"))?;
+                        while drain_callback_batch()? {}
+                        Self::check_startup_callbacks()?;
+                    }
                     self.kernel.exec_engine.borrow_mut()
-                        .recover_retained_execution_source(client_id, facts)
+                        .recover_retained_execution_source(client_id, recovery.facts)
                         .with_context(|| format!("Failed to recover retained executions from {client_id}"))?;
                     while drain_callback_batch()? {}
                     Self::check_startup_callbacks()?;
