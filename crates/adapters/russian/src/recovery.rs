@@ -44,7 +44,7 @@ pub(crate) fn cash_refresh_event(account:&AccountAny,balance:AccountBalance,at:U
 
 /// A read-only native financial cut for the supported unencumbered spot
 /// recovery contour. No broker-derived position or cost basis is adopted.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct NativeRecoveryInventory {
     pub cash: AccountBalance,
     pub account_event_id: UUID4,
@@ -60,8 +60,8 @@ pub(crate) fn native_recovery_inventory(
 ) -> anyhow::Result<NativeRecoveryInventory> {
     let account = cache.account(&account_id).context("native recovery account unavailable")?;
     verify_reported_cash_account(&account)?;
-    let cash = account.balances().values().next()
-        .context("native recovery wallet unavailable")?.clone();
+    let cash = account.balances().values().next().copied()
+        .context("native recovery wallet unavailable")?;
     ensure!(account.base_currency() == Some(cash.currency),
         "native recovery account currency mismatch");
     let account_event_id = account.last_event()
