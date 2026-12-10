@@ -51,20 +51,42 @@ impl PositionInventory{
         Ok(result)
     }
     pub(crate) fn verify(&self,rest:&AccountObservation,portfolio:&FinancialPayload)->anyhow::Result<()>{
+        self.verify_components(rest,portfolio,false)
+    }
+
+    /// Read-only recovery may compare reserved units and monetary components
+    /// without treating them as spendable balances or authorizing submissions.
+    pub(crate) fn verify_recovery(&self,rest:&AccountObservation,portfolio:&FinancialPayload)->anyhow::Result<()>{
+        self.verify_components(rest,portfolio,true)
+    }
+
+    fn verify_components(&self,rest:&AccountObservation,portfolio:&FinancialPayload,
+        allow_order_blocks:bool)->anyhow::Result<()>{
         let rest_money:HashMap<_,_>=rest.money.iter().map(|m|(m.currency,*m)).collect();
         ensure!(rest_money.len()==1&&self.money==rest_money,
             "private and REST cash inventories disagree");
-        ensure!(self.blocked.values().all(|m|m.amount_nanos==0&&rest_money.contains_key(&m.currency)),
-            "private monetary encumbrance or unknown wallet");
+        let rest_blocked:HashMap<_,_>=rest.blocked_money.iter().map(|m|(m.currency,m.amount_nanos)).collect();
+        ensure!(rest_blocked.len()==rest.blocked_money.len()
+            &&rest_blocked.iter().all(|(currency,amount)|rest_money.contains_key(currency)&&*amount>=0)
+            &&self.blocked.values().all(|m|rest_money.contains_key(&m.currency)&&m.amount_nanos>=0),
+            "invalid monetary encumbrance or unknown wallet");
+        for currency in rest_money.keys(){
+            let private=self.blocked.get(currency).map_or(0,|m|m.amount_nanos);
+            let reported=rest_blocked.get(currency).copied().unwrap_or(0);
+            ensure!(private==reported,"private and REST blocked cash differ");
+            ensure!(allow_order_blocks||private==0,"private monetary encumbrance");
+        }
         let rest_rows:HashMap<_,_>=rest.holdings.iter().map(|h|(h.uid.as_str(),h)).collect();
         for h in self.holdings.values(){
             ensure!(h.kind==HoldingKind::Security&&matches!(h.instrument_type.as_str(),"share"|"etf")
-                &&!h.exchange_blocked&&h.blocked==0&&h.balance>=0,"unsupported private holding");
+                &&!h.exchange_blocked&&h.blocked>=0&&(allow_order_blocks||h.blocked==0)
+                &&h.balance>=0,"unsupported private holding");
+            let quantity=h.balance.checked_add(h.blocked).context("private holding quantity overflow")?;
             if let Some(row)=rest_rows.get(h.instrument.as_str()){
                 ensure!(row.position_uid==h.position&&row.unblocked==h.balance&&row.blocked==h.blocked
-                    &&row.quantity==h.balance,"private and REST holding differ");
+                    &&row.quantity==quantity,"private and REST holding differ");
             }else{
-                ensure!(h.balance==0,"nonzero private holding absent from REST");
+                ensure!(quantity==0,"nonzero private holding absent from REST");
             }
         }
         for row in &rest.holdings{
@@ -78,22 +100,25 @@ impl PositionInventory{
         let currencies:HashMap<_,_>=rest.currency_rows.iter().map(|r|(r.uid.as_str(),r)).collect();
         let mut seen=HashSet::new();
         for row in rows{
-            ensure!(!row.blocked&&row.blocked_lots_nanos.is_none_or(|n|n==0)
+            let blocked_units=row.blocked_lots_nanos.unwrap_or(0);
+            ensure!(!row.blocked&&blocked_units>=0&&(allow_order_blocks||blocked_units==0)
                 &&row.quantity_nanos>=0&&seen.insert(row.instrument.as_str()),"blocked or invalid private portfolio row");
             if row.instrument_type=="currency"{
+                ensure!(blocked_units==0,"blocked private portfolio currency row");
                 let expected=currencies.get(row.instrument.as_str()).context("unknown private portfolio currency")?;
                 ensure!(expected.position_uid==row.position&&expected.quantity==
                     Decimal::try_from_i128_with_scale(row.quantity_nanos,9)?,"private currency quantity differs");
             }else{
                 ensure!(matches!(row.instrument_type.as_str(),"share"|"etf"),"unsupported private portfolio family");
                 if let Some(expected)=rest_rows.get(row.instrument.as_str()){
-                    ensure!(expected.position_uid==row.position&&i128::from(expected.quantity)*1_000_000_000==row.quantity_nanos,
-                        "private portfolio and REST quantity differ");
+                    ensure!(expected.position_uid==row.position&&i128::from(expected.quantity)*1_000_000_000==row.quantity_nanos
+                        &&i128::from(expected.blocked)*1_000_000_000==blocked_units,
+                        "private portfolio and REST quantity or blocked units differ");
                     if let Some(holding)=self.holdings.get(&row.instrument){
                         ensure!(holding.instrument_type==row.instrument_type,"private portfolio holding family differs");
                     }
                 }else{
-                    ensure!(row.quantity_nanos==0,"unknown nonzero private portfolio holding");
+                    ensure!(row.quantity_nanos==0&&blocked_units==0,"unknown nonzero private portfolio holding");
                 }
             }
         }
@@ -110,6 +135,35 @@ mod tests{
     use crate::accounts::{Holding,ObservationWindow};
     use crate::financial_stream::StreamPortfolioRow;
     use nautilus_core::UnixNanos;
+    #[test]
+    fn recovery_checks_blocked_units_and_cash_but_admission_remains_strict(){
+        let rub:Currency="RUB".parse().unwrap();
+        let cash=ExactMoney{currency:rub,amount_nanos:100_000_000_000};
+        let blocked=ExactMoney{currency:rub,amount_nanos:25_000_000_000};
+        let holding=StreamHolding{kind:HoldingKind::Security,instrument:"uid".into(),position:"pos".into(),
+            instrument_type:"share".into(),balance:7,blocked:3,exchange_blocked:false};
+        let initial=FinancialPayload::Initial{money:vec![cash],blocked:vec![blocked],
+            holdings:vec![holding],loading:false};
+        let inventory=PositionInventory::initial(&initial).unwrap();
+        let window=ObservationWindow{started_at:1_u64.into(),received_at:2_u64.into()};
+        let mut rest=AccountObservation{account:"a".into(),positions_window:window,portfolio_window:window,
+            holdings:vec![Holding{instrument:"TEST.MOEX".parse().unwrap(),uid:"uid".into(),position_uid:"pos".into(),
+                terms_id:"t".into(),unblocked:7,blocked:3,quantity:10}],money:vec![cash],
+            blocked_money:vec![blocked],currency_rows:vec![],reported_portfolio_value:None};
+        let mut portfolio=FinancialPayload::Portfolio{rows:vec![StreamPortfolioRow{instrument:"uid".into(),
+            position:"pos".into(),instrument_type:"share".into(),quantity_nanos:10_000_000_000,
+            blocked:false,blocked_lots_nanos:Some(3_000_000_000)}],total:None,virtual_count:0};
+        assert!(inventory.verify_recovery(&rest,&portfolio).is_ok());
+        assert!(inventory.verify(&rest,&portfolio).is_err());
+        rest.blocked_money.clear();
+        assert!(inventory.verify_recovery(&rest,&portfolio).is_err());
+        rest.blocked_money.push(blocked);
+        if let FinancialPayload::Portfolio{rows,..}=&mut portfolio{
+            rows[0].blocked_lots_nanos=Some(2_000_000_000);
+        }
+        assert!(inventory.verify_recovery(&rest,&portfolio).is_err());
+    }
+
     #[test]
     fn updates_preserve_omitted_rows_and_detect_cash_and_quantity_drift(){
         let rub:Currency="RUB".parse().unwrap();
