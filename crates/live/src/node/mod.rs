@@ -1015,6 +1015,8 @@ impl LiveNode {
             self.kernel.exec_engine.borrow_mut().retry_recovered_execution_facts();
             while drain_callback_batch()? {}
             Self::check_startup_callbacks()?;
+            self.kernel.exec_engine.borrow().verify_recovered_execution_facts()
+                .context("Recovered execution evidence is inconsistent; refusing trading startup")?;
         }
 
         self.kernel.portfolio.borrow_mut().initialize_orders();
