@@ -30,7 +30,8 @@ use rust_decimal::Decimal;
 
 /// A committed lifecycle observation, with a separate monotonic order-event
 /// cursor (reservations do not advance the financial projection revision).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FuturesOrderNotification {
     pub sequence: u64,
     pub financial_revision: u64,
