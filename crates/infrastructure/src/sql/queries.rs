@@ -2434,15 +2434,26 @@ impl DatabaseQueries {
         .fetch_optional(&mut *transaction)
         .await?;
         anyhow::ensure!(account_exists.is_some(), "missing persisted fee settlement account");
-        let owns_account: bool = sqlx::query_scalar(
-            r#"SELECT EXISTS(SELECT 1 FROM "account_event"
-                WHERE account_id = $1 AND trader_id = $2)"#,
+        let expected_previous = account_event.info.as_ref()
+            .and_then(|info| info.get("execution.deferred_fee.previous_event"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("missing fee settlement account state anchor"))?;
+        // A tied timestamp does not establish a unique predecessor. Reject
+        // ambiguous history rather than guessing an ordering.
+        let latest: Vec<String> = sqlx::query_scalar(
+            r#"SELECT id FROM "account_event"
+                WHERE account_id = $1 AND trader_id = $2
+                  AND created_at = (
+                      SELECT MAX(created_at) FROM "account_event"
+                      WHERE account_id = $1 AND trader_id = $2
+                  )"#,
         )
         .bind(account_event.account_id.to_string())
         .bind(trader_id.to_string())
-        .fetch_one(&mut *transaction)
+        .fetch_all(&mut *transaction)
         .await?;
-        anyhow::ensure!(owns_account, "missing trader-owned account history");
+        anyhow::ensure!(latest.len() == 1 && latest[0] == expected_previous,
+            "stale or ambiguous fee settlement account state; reload canonical history");
         let receipt = account_event.info.as_ref()
             .and_then(|info| info.get("execution.deferred_fee.v1"))
             .ok_or_else(|| anyhow::anyhow!("missing fee receipt"))?;
