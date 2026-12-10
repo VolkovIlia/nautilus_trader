@@ -1292,7 +1292,7 @@ impl DatedMixedModule {
     }
 
     fn manage_margin(&self, ledger: &mut Ledger, at: UnixNanos,
-        fx_bids: &mut Vec<&MixedFxLiquidationBid>) -> anyhow::Result<()> {
+        fx_bids: &mut Vec<MixedFxLiquidationBid>) -> anyhow::Result<()> {
         let Some(policy) = ledger.margin_policy.clone() else { return Ok(()); };
         let before = ledger.orders.collateral(&ledger.projection, &self.book, at)?;
         if before.cash_status() == FuturesCashMarginStatus::Funded { return Ok(()); }
@@ -1386,7 +1386,7 @@ impl DatedMixedModule {
                             QuantityUnit::Native)?.checked_sub(commission)?;
                         if net.amount_nanos > 0 {
                             for index in 0..fx_bids.len() {
-                                let bid = fx_bids[index];
+                                let bid = &fx_bids[index];
                                 if bid.lot.currency != commission.currency { continue; }
                                 ensure!(bid.available_at == at, "paired FX bid outside execution clock");
                                 let lots = (net.amount_nanos / bid.lot.amount_nanos)
@@ -1400,7 +1400,7 @@ impl DatedMixedModule {
                                 let foreign = ExactMoney { currency: bid.lot.currency, amount_nanos: -amount };
                                 native(foreign)?;
                                 native(fx_fee)?;
-                                let key = serde_json::to_vec(&(ledger.projection.scope(), &bid.id, at))?;
+                                let key = serde_json::to_vec(&(ledger.projection.scope(), &bid.id, at, sequence))?;
                                 let conversion = FinancialEvent { scope: ledger.projection.scope().clone(),
                                     event_id: format!("mixed-fx-liquidation:{}", blake3::hash(&key).to_hex()),
                                     source_sha256: bid.source_sha256.clone(), effective_at: at, available_at: at,
@@ -1418,7 +1418,10 @@ impl DatedMixedModule {
                                         cash.checked_sub(collateral.cash.amount_nanos).context("paired FX proceeds overflow")?)
                                         .context("aggregate FX proceeds overflow")?;
                                     fx_liquidation_fills += 1;
-                                    fx_bids.remove(index);
+                                    let consumed = u64::try_from(lots).context("paired FX lot count overflow")?;
+                                    fx_bids[index].capacity_lots = fx_bids[index].capacity_lots
+                                        .checked_sub(consumed).context("paired FX bid overconsumption")?;
+                                    if fx_bids[index].capacity_lots == 0 { fx_bids.remove(index); }
                                     paired = true;
                                     break;
                                 }
@@ -1451,16 +1454,16 @@ impl DatedMixedModule {
         Ok(())
     }
 
-    // A bid is usable only at its availability boundary and only once.
+    // A bid is usable only at its availability boundary, up to its remaining lots.
     // Prefer owned FX cash to selling other positions. Bids have deterministic
     // currency/price/id priority and execution is bounded by published lots.
     fn liquidate_fx(&self, ledger: &mut Ledger, at: UnixNanos,
-        bids: &mut Vec<&MixedFxLiquidationBid>) -> anyhow::Result<(usize, i128)> {
+        bids: &mut Vec<MixedFxLiquidationBid>) -> anyhow::Result<(usize, i128)> {
         bids.sort_unstable_by(|a, b| a.lot.currency.code.as_str().cmp(b.lot.currency.code.as_str())
             .then_with(|| b.rub_per_unit.cmp(&a.rub_per_unit)).then_with(|| a.id.cmp(&b.id)));
         let mut fills = 0_usize;
         let mut proceeds = 0_i128;
-        for bid in std::mem::take(bids) {
+        for mut bid in std::mem::take(bids) {
             let collateral = ledger.orders.collateral(&ledger.projection, &self.book, at)?;
             if !matches!(collateral.cash_status(), FuturesCashMarginStatus::MaintenanceDeficit
                 | FuturesCashMarginStatus::NegativeCash) { bids.push(bid); continue; }
@@ -1477,7 +1480,7 @@ impl DatedMixedModule {
             native(commission)?;
             let sequence = ledger.projection.last_sequence().unwrap_or(0).checked_add(1)
                 .context("FX liquidation sequence overflow")?;
-            let key = serde_json::to_vec(&(ledger.projection.scope(), &bid.id, at))?;
+            let key = serde_json::to_vec(&(ledger.projection.scope(), &bid.id, at, sequence))?;
             let event = FinancialEvent { scope: ledger.projection.scope().clone(),
                 event_id: format!("mixed-fx-liquidation:{}", blake3::hash(&key).to_hex()),
                 source_sha256: bid.source_sha256.clone(), effective_at: at, available_at: at,
@@ -1488,6 +1491,9 @@ impl DatedMixedModule {
                 proceeds = proceeds.checked_add(after.checked_sub(collateral.cash.amount_nanos)
                     .context("FX liquidation proceeds overflow")?).context("aggregate FX liquidation proceeds overflow")?;
                 fills += 1;
+                bid.capacity_lots = bid.capacity_lots.checked_sub(u64::try_from(lots)?)
+                    .context("FX bid overconsumption")?;
+                if bid.capacity_lots > 0 { bids.push(bid); }
             } else {
                 bids.push(bid);
             }
@@ -1615,7 +1621,7 @@ impl DatedMixedModule {
                     touched.insert(delta.instrument_id);
                 }
                 MixedReplayAction::FxLiquidationBid(bid) => {
-                    fx_bids.push(bid);
+                    fx_bids.push(bid.clone());
                 }
                 MixedReplayAction::FxMarginMark(mark) => {
                     next.orders.set_fx_margin_mark(&next.projection, mark.clone(), at)?;
