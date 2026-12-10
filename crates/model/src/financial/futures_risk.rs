@@ -390,6 +390,12 @@ impl FuturesOrderReservations {
                     "option conflicts with active futures order");
                 false
             }
+            FinancialAction::StockSplit { instrument, .. } => {
+                ensure!(!self.open.values().any(|order| order.instrument == *instrument)
+                    && !self.cash_open.values().any(|order| order.instrument == *instrument),
+                    "cancel instrument orders before stock split");
+                true
+            }
             FinancialAction::FlipFill { .. } | FinancialAction::Clearing { .. }
             | FinancialAction::SettleDerivative(_) =>
                 anyhow::bail!("mixed event requires dedicated derivative transition"),
