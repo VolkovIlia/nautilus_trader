@@ -18,7 +18,10 @@
 //! The existing absolute margin-wallet acknowledgement protocol is reused;
 //! no generic native orders or positions are fabricated.
 
-use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet}, rc::Rc};
+use nautilus_common::cache::Cache;
+use nautilus_model::{events::OrderEventAny, instruments::{Instrument, InstrumentAny}, orders::Order};
+use super::futures_order_notifications::{FuturesOrderNotification, Transition, notification};
 use nautilus_common::messages::execution::{SubmitOrder, CancelOrder,
     futures::FuturesCommandLane, bond::{BondCommandLane, BondCommandClock}};
 use nautilus_risk::engine::RiskEngine;
@@ -222,6 +225,8 @@ struct Ledger {
     depth: BTreeMap<InstrumentId, BondReplayDepth>,
     auto_match: BTreeMap<InstrumentId, MixedAutoMatchPolicy>,
     bond_evidence: BTreeMap<InstrumentId, MixedBondSettlementEvidence>,
+    runtime_orders: BTreeMap<String, FuturesOrderIntent>,
+    notifications: Vec<FuturesOrderNotification>,
 }
 #[derive(Debug)]
 struct State {
@@ -247,6 +252,9 @@ pub struct DatedMixedModule {
     market_instruments: BTreeSet<InstrumentId>,
     initial: Ledger,
     state: RefCell<State>,
+    runtime_cache: RefCell<Option<(Rc<RefCell<Cache>>, Vec<InstrumentId>)>>,
+    published: Cell<usize>,
+    publishing: Cell<bool>,
 }
 fn native(value: ExactMoney) -> anyhow::Result<Money> {
     let decimal = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
@@ -355,11 +363,13 @@ impl DatedMixedModule {
             next_action: 0, native_margin: None,
             depth: market_instruments.iter().map(|id| (*id, BondReplayDepth::new(*id))).collect(),
             auto_match: BTreeMap::new(), bond_evidence: BTreeMap::new(),
+            runtime_orders: BTreeMap::new(), notifications: Vec::new(),
         };
         Ok(Self { venue: config.venue, account, opening: config.opening, book,
             actions: config.actions, samples: config.samples, max_mark_age_ns: config.max_mark_age_ns,
             deadlines: deadlines.into_iter().collect(), market_instruments,
-            state: RefCell::new(State::new(initial.clone())), initial })
+            state: RefCell::new(State::new(initial.clone())), initial,
+            runtime_cache: RefCell::new(None), published: Cell::new(0), publishing: Cell::new(false) })
     }
 
     /// Opening native wallet balances.
@@ -367,6 +377,65 @@ impl DatedMixedModule {
     /// # Errors
     /// Rejects amounts outside native money precision.
     pub fn starting_balances(&self) -> anyhow::Result<Vec<Money>> { Ok(vec![native(self.opening)?]) }
+
+    pub(crate) const fn account_id(&self) -> AccountId { self.account }
+
+    pub(crate) fn attach_runtime_cache(&self, cache: Rc<RefCell<Cache>>, definitions: Vec<InstrumentAny>)
+        -> anyhow::Result<Vec<InstrumentId>> {
+        ensure!(self.runtime_cache.borrow().is_none() && !self.state.borrow().opened
+            && self.actions.iter().all(|action| matches!(action,
+                MixedReplayAction::MarketDelta(_) | MixedReplayAction::EnableAutoMatch(_)
+                | MixedReplayAction::BondSettlementEvidence(_))),
+            "native mixed mirrors require an exclusive runtime-only replay");
+        let ids: BTreeSet<_> = definitions.iter().map(Instrument::id).collect();
+        ensure!(!ids.is_empty() && ids.len() == definitions.len() && ids == self.market_instruments,
+            "mixed runtime definitions must cover exactly the replay instruments");
+        for definition in &definitions {
+            use nautilus_model::enums::InstrumentClass;
+            ensure!(matches!(definition.instrument_class(), InstrumentClass::Spot | InstrumentClass::Bond
+                | InstrumentClass::Future | InstrumentClass::Option)
+                && definition.settlement_currency() == self.opening.currency,
+                "unsupported mixed runtime native definition");
+            if let InstrumentAny::Bond(bond) = definition { bond.validate_definition(&self.book)?; }
+        }
+        let ids: Vec<_> = ids.into_iter().collect();
+        {
+            let mut native = cache.try_borrow_mut()?;
+            for definition in &definitions {
+                ensure!(native.instrument(&definition.id()).is_none_or(|prior| prior.same_definition(definition)),
+                    "mixed runtime definition conflicts with cache");
+            }
+            for definition in definitions { native.add_instrument(definition)?; }
+            ensure!(native.is_isolated_mixed_account(&self.account, &ids), "mixed runtime cache not isolated");
+        }
+        *self.runtime_cache.borrow_mut() = Some((cache, ids.clone()));
+        Ok(ids)
+    }
+
+    fn observe(&self, ledger: &mut Ledger, id: &str, at: UnixNanos, transition: Transition<'_>)
+        -> anyhow::Result<()> {
+        let Some(order) = ledger.runtime_orders.get(id) else { return Ok(()); };
+        ensure!(ledger.notifications.len() < 100_000, "mixed observation capacity exceeded");
+        let sequence = u64::try_from(ledger.notifications.len())?.checked_add(1)
+            .context("mixed observation sequence overflow")?;
+        let event = notification(ledger.projection.scope(), self.account, order,
+            sequence, ledger.projection.revision(), at, transition)?;
+        ledger.notifications.push(event);
+        Ok(())
+    }
+
+    fn mirror_pending(&self, prior: &Ledger, next: &Ledger, apply: bool) -> anyhow::Result<()> {
+        let mirror = self.runtime_cache.borrow();
+        let Some((cache, ids)) = mirror.as_ref() else { return Ok(()); };
+        let events: Vec<OrderEventAny> = next.notifications.get(prior.notifications.len()..)
+            .context("mixed notification cursor regressed")?.iter().map(|n| n.event.clone()).collect();
+        if events.is_empty() { return Ok(()); }
+        if apply {
+            cache.try_borrow_mut()?.apply_mixed_order_observations(self.account, ids, &events)
+        } else {
+            cache.try_borrow()?.validate_mixed_order_observations(self.account, ids, &events)
+        }
+    }
 
     fn check_runtime(&self, state: &State, instrument: InstrumentId, at: UnixNanos) -> anyhow::Result<()> {
         ensure!(state.opened && !state.failed && state.pending.is_none()
@@ -398,22 +467,36 @@ impl DatedMixedModule {
         let end = self.samples.last().context("missing mixed final sample")?.at;
         ensure!(command.order_init.expire_time.is_some_and(|expiry| expiry <= end),
             "mixed runtime order expiry exceeds replay end");
+        let mirror = self.runtime_cache.borrow();
+        if let Some((cache, ids)) = mirror.as_ref() {
+            let cache = cache.try_borrow()?;
+            let cached = cache.order_owned(&command.client_order_id).context("missing mixed native order")?;
+            ensure!(ids.contains(&command.instrument_id)
+                && cached.init_event() == &command.order_init
+                && cached.status() == nautilus_model::enums::OrderStatus::Initialized
+                && cache.position_id(&command.client_order_id).copied() == command.position_id,
+                "mixed native order differs from command");
+        }
         let prior = state.committed.orders.collateral(&state.committed.projection, &self.book, at)?;
         let mut next = state.committed.clone();
-        let notional = match treatment {
+        let (notional, observed) = match treatment {
             MixedRuntimeTreatment::Futures(formula) => {
                 let order = lane.submit_intent(command, &self.book, formula, fee_bound, at)?;
                 let terms = self.book.resolve(order.instrument, at, at)?;
                 let notional = terms.money.consideration(order.limit, order.quantity, QuantityUnit::Native)?;
-                next.orders.reserve(&next.projection, &self.book, order, at)?;
-                notional
+                next.orders.reserve(&next.projection, &self.book, order.clone(), at)?;
+                (notional, order)
             }
             MixedRuntimeTreatment::Cash(treatment) => {
                 let order = lane.submit_cash_intent(command, &self.book, treatment, fee_bound, at)?;
                 let terms = self.book.resolve(order.instrument, at, at)?;
                 let notional = terms.money.consideration(order.limit, order.quantity, QuantityUnit::Native)?;
-                next.orders.reserve_cash(&next.projection, &self.book, order, at)?;
-                notional
+                next.orders.reserve_cash(&next.projection, &self.book, order.clone(), at)?;
+                (notional, FuturesOrderIntent { id: order.id, position_id: order.position_id,
+                    instrument: order.instrument, terms_id: order.terms_id, source_sha256: order.source_sha256,
+                    formula: VariationFormula::PriceDifferenceCurrentPointValue, side: order.side,
+                    quantity: order.quantity, limit: order.limit, fee_bound: order.fee_bound,
+                    at: order.at, expires_at: order.expires_at })
             }
             MixedRuntimeTreatment::Bond { bond, limit, source_sha256 } => {
                 ensure!(limit.settlement_at <= end, "mixed runtime bond settlement exceeds replay end");
@@ -422,12 +505,27 @@ impl DatedMixedModule {
                     limit.clone(), fee_bound, &clock)?;
                 let notional = limit.consideration(&self.book, command.order_init.quantity.as_decimal(),
                     QuantityUnit::Native)?.dirty()?;
+                let FinancialAction::ReserveBondOrder { order_id, position_id, delta, expires_at, .. } = &event.action
+                    else { anyhow::bail!("unexpected mixed bond reservation"); };
+                let observed = FuturesOrderIntent { id: order_id.clone(), position_id: position_id.clone(),
+                    instrument: limit.instrument, terms_id: limit.terms_id.clone(),
+                    source_sha256: clock.source_sha256.clone(),
+                    formula: VariationFormula::PriceDifferenceCurrentPointValue,
+                    side: if *delta > Decimal::ZERO { Side::Buy } else { Side::Sell },
+                    quantity: delta.abs(), limit: limit.clean_percent, fee_bound,
+                    at, expires_at: expires_at.context("missing native bond expiration")? };
                 next.orders.apply_mixed_event(&mut next.projection, &self.book, event, at)?;
-                notional
+                (notional, observed)
             }
         };
+        if mirror.is_some() {
+            let id = observed.id.clone();
+            ensure!(next.runtime_orders.insert(id.clone(), observed).is_none(), "duplicate mixed native reservation");
+            self.observe(&mut next, &id, at, Transition::Accepted)?;
+        }
+        let allowed = mirror.as_ref().map(|(_, ids)| ids.as_slice());
         let update = self.wallet_update(&state.committed, &mut next, at)?;
-        risk.admit_mixed_runtime_order(self.account, command.instrument_id, at, prior, notional)?;
+        risk.admit_mixed_runtime_order(self.account, command.instrument_id, at, prior, notional, allowed)?;
         state.pending = Some(next);
         Ok(update)
     }
@@ -436,16 +534,29 @@ impl DatedMixedModule {
         at: UnixNanos) -> anyhow::Result<IsolatedFuturesWalletUpdate> {
         let mut state = self.state.try_borrow_mut().context("mixed state is borrowed")?;
         self.check_runtime(&state, command.instrument_id, at)?;
-        ensure!(command.venue_order_id.is_none(), "explicit mixed runtime has no native venue order mirror");
+        let mirror = self.runtime_cache.borrow();
+        if let Some((cache, ids)) = mirror.as_ref() {
+            let cache = cache.try_borrow()?;
+            let order = cache.order_owned(&command.client_order_id).context("missing mixed native cancel order")?;
+            ensure!(ids.contains(&command.instrument_id)
+                && command.venue_order_id.is_none_or(|id| order.venue_order_id() == Some(id)),
+                "mixed native cancel identity mismatch");
+        } else {
+            ensure!(command.venue_order_id.is_none(), "explicit mixed runtime has no native venue order mirror");
+        }
         let id = lane.cancel_key(command, at)?;
         let mut next = state.committed.clone();
         if let Some(order) = next.projection.reserved_bond_order(&id) {
             let clock = Self::command_clock(&next, at, order.source_sha256.clone())?;
-            let event = self.bond_lane(lane, &next).cancel_event(command, &clock)?;
+            let mut local = command.clone();
+            local.venue_order_id = None;
+            let event = self.bond_lane(lane, &next).cancel_event(&local, &clock)?;
             next.orders.apply_mixed_event(&mut next.projection, &self.book, event, at)?;
         } else {
             next.orders.cancel(&id, at)?;
         }
+        self.observe(&mut next, &id, at, Transition::Canceled)?;
+        next.runtime_orders.remove(&id);
         let update = self.wallet_update(&state.committed, &mut next, at)?;
         state.pending = Some(next);
         Ok(update)
@@ -460,6 +571,7 @@ impl DatedMixedModule {
         let initial = native(collateral.position_initial.checked_add(reserves)?)?;
         let maintenance = native(collateral.position_maintenance.checked_add(reserves)?)?;
         next.native_margin = (!(initial.is_zero() && maintenance.is_zero())).then_some((initial, maintenance));
+        self.mirror_pending(prior, next, false)?;
         Ok(IsolatedFuturesWalletUpdate { account: self.account, before_total: native(self.cash(prior)?)?,
             before_foreign: Vec::new(), foreign: Vec::new(), before_margin: prior.native_margin,
             total: native(cash)?, initial, maintenance })
@@ -527,12 +639,12 @@ impl DatedMixedModule {
                 let identity = serde_json::to_vec(&(ledger.projection.scope(), instrument, &id, at, sequence,
                     preview.source_sequence))?;
                 let digest = blake3::hash(&identity).to_hex();
-                let trade_id = format!("sim-mixed-{digest}");
+                let trade_id = format!("sim-{}", &digest.as_str()[..32]);
                 let event = FinancialEvent {
                     scope: ledger.projection.scope().clone(), event_id: trade_id.clone(),
                     source_sha256: policy.source_sha256.clone(), effective_at: at, available_at: at,
                     sequence, expected_revision: ledger.projection.revision(),
-                    action: FinancialAction::Fill { position_id, instrument, terms_id, treatment, trade_id,
+                    action: FinancialAction::Fill { position_id, instrument, terms_id, treatment, trade_id: trade_id.clone(),
                         delta: if side == Side::Buy { preview.quantity.as_decimal() } else { -preview.quantity.as_decimal() },
                         price: preview.price.as_decimal(), accrued_per_bond: None,
                         commission: ExactMoney { currency: fee_bound.currency, amount_nanos: fee } },
@@ -548,6 +660,12 @@ impl DatedMixedModule {
                         &id, event, at, policy.max_age_ns)?
                 };
                 ensure!(matched.is_some(), "automatic executable depth changed during matching");
+                self.observe(ledger, &id, at, Transition::Filled { trade: &trade_id,
+                    price: preview.price, quantity: preview.quantity,
+                    commission: ExactMoney { currency: fee_bound.currency, amount_nanos: fee } })?;
+                if ledger.orders.order(&id).is_none() && ledger.orders.cash_order(&id).is_none() {
+                    ledger.runtime_orders.remove(&id);
+                }
             }
         }
         Ok(())
@@ -586,7 +704,8 @@ impl DatedMixedModule {
                     .context("automatic bond sequence overflow")?;
                 let identity = serde_json::to_vec(&(ledger.projection.scope(), instrument, &id, at,
                     sequence, preview.source_sequence))?;
-                let trade_id = format!("sim-mixed-bond-{}", blake3::hash(&identity).to_hex());
+                let digest = blake3::hash(&identity).to_hex();
+                let trade_id = format!("sim-{}", &digest.as_str()[..32]);
                 let quote = evidence.quote(preview.price.as_decimal());
                 let action = if qty < order.delta.abs() {
                     FinancialAction::PartiallyExecuteReservedBondOrder { order_id: id.clone(),
@@ -595,13 +714,16 @@ impl DatedMixedModule {
                     FinancialAction::ExecuteReservedBondOrder { order_id: id.clone(),
                         trade_id: trade_id.clone(), quote, commission }
                 };
-                let event = FinancialEvent { scope: ledger.projection.scope().clone(), event_id: trade_id,
+                let event = FinancialEvent { scope: ledger.projection.scope().clone(), event_id: trade_id.clone(),
                     source_sha256: policy.source_sha256.clone(), effective_at: at, available_at: at,
                     sequence, expected_revision: ledger.projection.revision(), action };
                 ensure!(depth.execute(&mut ledger.projection, &self.book, event, at, policy.max_age_ns)?.is_some(),
                     "automatic bond executable depth changed during matching");
                 ensure!(ledger.orders.collateral(&ledger.projection, &self.book, at)?.available()?.amount_nanos >= 0,
                     "insufficient shared collateral after automatic bond match");
+                self.observe(ledger, &id, at, Transition::Filled { trade: &trade_id,
+                    price: preview.price, quantity: preview.quantity, commission })?;
+                if ledger.projection.reserved_bond_order(&id).is_none() { ledger.runtime_orders.remove(&id); }
             }
         }
         Ok(())
@@ -617,7 +739,14 @@ impl DatedMixedModule {
             && ledger.projection.pending_bond_fills().filter(|f| f.quote.settlement_at == at)
                 .all(|f| automatic(f.quote.instrument)),
             "missing explicit due bond expiry or settlement");
+        let mut expired: Vec<_> = ledger.projection.reserved_bond_orders()
+            .filter(|(_, o)| o.expires_at == Some(at)).map(|(id, _)| id.to_owned()).collect();
+        expired.sort_unstable();
         ledger.projection.advance_bond_deadline(&self.book, at)?;
+        for id in expired {
+            self.observe(ledger, &id, at, Transition::Expired)?;
+            ledger.runtime_orders.remove(&id);
+        }
         let _ = ledger.orders.collateral(&ledger.projection, &self.book, at)?;
         Ok(())
     }
@@ -625,7 +754,10 @@ impl DatedMixedModule {
     fn stage(&self, ledger: &Ledger, at: UnixNanos) -> anyhow::Result<Ledger> {
         let mut next = ledger.clone();
         let mut touched = BTreeSet::new();
-        next.orders.expire(at)?;
+        for id in next.orders.expire(at)? {
+            self.observe(&mut next, &id, at, Transition::Expired)?;
+            next.runtime_orders.remove(&id);
+        }
         while let Some(action) = self.actions.get(next.next_action).filter(|action| action.at() == at) {
             match action {
                 MixedReplayAction::Financial(event) => {
@@ -741,6 +873,30 @@ impl DatedMixedModule {
     }
 }
 impl SimulationModule for DatedMixedModule {
+    fn mixed_order_instruments(&self) -> Option<Vec<InstrumentId>> {
+        self.runtime_cache.borrow().as_ref().map(|(_, ids)| ids.clone())
+    }
+
+    fn publish_mixed_notifications(&self) -> anyhow::Result<()> {
+        if self.runtime_cache.borrow().is_none() || self.publishing.replace(true) { return Ok(()); }
+        struct Guard<'a>(&'a Cell<bool>);
+        impl Drop for Guard<'_> { fn drop(&mut self) { self.0.set(false); } }
+        let _guard = Guard(&self.publishing);
+        loop {
+            let notification = {
+                let state = self.state.borrow();
+                ensure!(!state.failed, "failed mixed order owner");
+                state.committed.notifications.get(self.published.get()).cloned()
+            };
+            let Some(notification) = notification else { break; };
+            self.published.set(self.published.get() + 1);
+            let event = &notification.event;
+            let topic = nautilus_common::msgbus::switchboard::get_event_order_topic(event.strategy_id());
+            nautilus_common::msgbus::publish_order_event(topic, event);
+        }
+        Ok(())
+    }
+
     fn mixed_run_report(&self) -> Option<MixedRunReport> {
         let state = self.state.borrow();
         Some(MixedRunReport { account: self.account, revision: state.committed.projection.revision(),
@@ -797,8 +953,12 @@ impl SimulationModule for DatedMixedModule {
         let mut state = self.state.borrow_mut();
         ensure!(!state.failed && state.pending.is_none() && ctx.venue == self.venue
             && ctx.instruments.is_empty() && ctx.matching_engines.is_empty()
-            && ctx.cache.orders(None, None, None, Some(&self.account), None).is_empty()
-            && ctx.cache.positions(None, None, None, Some(&self.account), None).is_empty(),
+            && if let Some(ids) = self.mixed_order_instruments() {
+                ctx.cache.is_isolated_mixed_account(&self.account, &ids)
+            } else {
+                ctx.cache.orders(None, None, None, Some(&self.account), None).is_empty()
+                    && ctx.cache.positions(None, None, None, Some(&self.account), None).is_empty()
+            },
             "mixed replay requires exclusive native account ownership");
         let account = ctx.cache.account_for_venue(&self.venue).context("missing mixed native wallet")?;
         let AccountAny::Margin(margin) = &*account else { anyhow::bail!("mixed replay requires margin account"); };
@@ -834,7 +994,12 @@ impl SimulationModule for DatedMixedModule {
             state.failed = true;
             anyhow::bail!("mixed wallet acknowledgement failed; reset required");
         }
-        state.committed = pending.context("missing pending mixed ledger")?;
+        let pending = pending.context("missing pending mixed ledger")?;
+        if let Err(error) = self.mirror_pending(&state.committed, &pending, true) {
+            state.failed = true;
+            return Err(error.context("mixed wallet applied but order mirror failed; reset required"));
+        }
+        state.committed = pending;
         Ok(())
     }
 
@@ -850,6 +1015,8 @@ impl SimulationModule for DatedMixedModule {
 
     fn reset(&self) -> anyhow::Result<()> {
         *self.state.borrow_mut() = State::new(self.initial.clone());
+        self.published.set(0);
+        self.publishing.set(false);
         Ok(())
     }
 }

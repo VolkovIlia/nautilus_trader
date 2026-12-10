@@ -156,6 +156,8 @@ impl Debug for SimulationModuleHandle {
 
 impl SimulationModule for SimulationModuleHandle {
     fn mixed_run_report(&self) -> Option<dated_mixed::MixedRunReport> { self.0.mixed_run_report() }
+    fn mixed_order_instruments(&self) -> Option<Vec<InstrumentId>> { self.0.mixed_order_instruments() }
+    fn publish_mixed_notifications(&self) -> anyhow::Result<()> { self.0.publish_mixed_notifications() }
 
     fn futures_run_report(&self, at: UnixNanos) -> anyhow::Result<Option<dated_futures_clearing::FuturesRunReport>> {
         self.0.futures_run_report(at)
@@ -311,6 +313,15 @@ pub enum AccountAdjustmentOutcome {
 pub trait SimulationModule {
     /// Optional dedicated mixed financial replay report.
     fn mixed_run_report(&self) -> Option<dated_mixed::MixedRunReport> { None }
+
+    /// Native instrument allowlist owned by an exclusive mixed replay module.
+    fn mixed_order_instruments(&self) -> Option<Vec<InstrumentId>> { None }
+
+    /// Publish committed mixed observations outside exchange and risk borrows.
+    ///
+    /// # Errors
+    /// Rejects a failed financial owner.
+    fn publish_mixed_notifications(&self) -> anyhow::Result<()> { Ok(()) }
 
     /// Optional exact financial report for dated futures modules.
     ///

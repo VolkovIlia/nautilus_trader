@@ -353,6 +353,10 @@ impl SimulatedExchange {
         self.latency_model = Some(latency_model);
     }
 
+    pub(crate) fn mixed_notification_modules(&self) -> Vec<SimulationModuleHandle> {
+        self.modules.iter().filter(|module| module.mixed_order_instruments().is_some()).cloned().collect()
+    }
+
     pub(crate) fn mixed_run_reports(&self) -> Vec<super::modules::dated_mixed::MixedRunReport> {
         self.modules.iter().filter_map(|module| module.mixed_run_report()).collect()
     }
@@ -969,6 +973,8 @@ impl SimulatedExchange {
             let cache = self.cache.borrow();
             let isolated = if let Some((instrument, _)) = &self.futures_replay {
                 cache.is_isolated_futures_account(&update.account, *instrument)
+            } else if let Some(ids) = self.modules.first().and_then(SimulationModule::mixed_order_instruments) {
+                cache.is_isolated_mixed_account(&update.account, &ids)
             } else {
                 cache.orders(None, None, None, Some(&update.account), None).is_empty()
                     && cache.positions(None, None, None, Some(&update.account), None).is_empty()

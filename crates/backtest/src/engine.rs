@@ -516,6 +516,24 @@ impl BacktestEngine {
             risk: Rc::downgrade(&self.kernel.risk_engine), clock: Rc::downgrade(&self.kernel.clock), lane })
     }
 
+    /// Attach native order mirrors to an installed explicit mixed runtime.
+    /// Definitions are cached without creating generic matching engines.
+    ///
+    /// # Errors
+    /// Rejects incompatible definitions, cache ownership or running engine.
+    pub fn register_mixed_runtime_cache(&mut self, runtime: &MixedRuntimeCommands,
+        definitions: Vec<InstrumentAny>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.run_id.is_none(), "register mixed mirrors before running");
+        let venue = runtime.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        anyhow::ensure!(self.venues.values().any(|exchange| Rc::ptr_eq(exchange, &venue)),
+            "mixed runtime belongs to a different engine");
+        let handle: Rc<dyn crate::modules::SimulationModule> = runtime.module.clone();
+        anyhow::ensure!(venue.borrow().contains_module(&handle), "mixed runtime module not installed");
+        let ids = runtime.module.attach_runtime_cache(self.kernel.cache.clone(), definitions)?;
+        self.kernel.portfolio.borrow().register_dated_mixed_observations(runtime.module.account_id(), &ids)?;
+        Ok(())
+    }
+
     fn install_mixed_replay(&mut self, config: crate::modules::dated_mixed::MixedReplayConfig)
         -> anyhow::Result<Rc<crate::modules::dated_mixed::DatedMixedModule>> {
         use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
@@ -3110,6 +3128,11 @@ impl BacktestEngine {
                 module.publish_committed_notifications()?;
                 Self::drain_callbacks()?;
             }
+            let mixed = exchange.borrow().mixed_notification_modules();
+            for module in mixed {
+                crate::modules::SimulationModule::publish_mixed_notifications(&module)?;
+                Self::drain_callbacks()?;
+            }
         }
 
         // Post-settle any commands emitted by modules
@@ -3204,6 +3227,8 @@ impl BacktestEngine {
             for exchange in self.venues.values() {
                 let futures = exchange.borrow().futures_replay_module();
                 if let Some(module) = futures { module.publish_committed_notifications()?; }
+                let mixed = exchange.borrow().mixed_notification_modules();
+                for module in mixed { crate::modules::SimulationModule::publish_mixed_notifications(&module)?; }
             }
 
             let callbacks_pending = if actor::can_skip_callback_drain() {

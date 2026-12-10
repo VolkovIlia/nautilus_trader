@@ -747,7 +747,7 @@ impl RiskEngine {
     /// ownership, excessive monetary notional or submission rate.
     pub fn admit_mixed_runtime_order(&mut self, account_id: AccountId, instrument: InstrumentId,
         at: UnixNanos, prior: nautilus_model::financial::FuturesCollateral,
-        notional: nautilus_model::financial::ExactMoney) -> anyhow::Result<()> {
+        notional: nautilus_model::financial::ExactMoney, allowed: Option<&[InstrumentId]>) -> anyhow::Result<()> {
         anyhow::ensure!(self.trading_state == TradingState::Active
             && self.clock.borrow().timestamp_ns() == at
             && notional.currency == prior.cash.currency && notional.amount_nanos > 0,
@@ -760,9 +760,13 @@ impl RiskEngine {
         {
             let cache = self.cache.borrow();
             let account = cache.try_account(&account_id)?;
-            anyhow::ensure!(account.is_margin_account()
-                && cache.orders(None, None, None, Some(&account_id), None).is_empty()
-                && cache.positions(None, None, None, Some(&account_id), None).is_empty(),
+            let isolated = if let Some(ids) = allowed {
+                ids.contains(&instrument) && cache.is_isolated_mixed_account(&account_id, ids)
+            } else {
+                cache.orders(None, None, None, Some(&account_id), None).is_empty()
+                    && cache.positions(None, None, None, Some(&account_id), None).is_empty()
+            };
+            anyhow::ensure!(account.is_margin_account() && isolated,
                 "mixed explicit runtime requires exclusive margin account");
             let native = account.balance(Some(prior.cash.currency))
                 .ok_or_else(|| anyhow::anyhow!("missing mixed wallet"))?;
