@@ -22,6 +22,7 @@ use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet}, rc::Rc};
 use nautilus_common::cache::Cache;
 use nautilus_model::{events::OrderEventAny, instruments::{Instrument, InstrumentAny}, orders::Order};
 use super::futures_order_notifications::{FuturesOrderNotification, Transition, notification};
+use super::dated_dividend::DatedDividend;
 use nautilus_common::messages::execution::{SubmitOrder, CancelOrder,
     futures::FuturesCommandLane, bond::{BondCommandLane, BondCommandClock}};
 use nautilus_risk::engine::RiskEngine;
@@ -254,6 +255,10 @@ pub enum MixedReplayAction {
     FxConversion(MixedFxConversion),
     FxMarginMark(FxMarginMark),
     FxLiquidationBid(MixedFxLiquidationBid),
+    /// Gross RUB equity dividend with explicit settled-title calendar.
+    Dividend(DatedDividend),
+    /// Internal payment boundary, derived from Dividend at configuration time.
+    DividendPayment(DatedDividend),
     ReserveCash(CashOrderIntent),
     MatchCash { order_id: String, event: FinancialEvent, max_age_ns: u64 },
     /// Confirmed execution must agree with the executable best level and size.
@@ -276,6 +281,8 @@ impl MixedReplayAction {
             Self::FxConversion(conversion) => conversion.at,
             Self::FxMarginMark(mark) => mark.available_at,
             Self::FxLiquidationBid(bid) => bid.available_at,
+            Self::Dividend(dividend) => dividend.detach_at(),
+            Self::DividendPayment(dividend) => dividend.payment_at,
             Self::Reserve(o) => o.at,
             Self::ReserveCash(o) => o.at,
             Self::Cancel { at, .. } => *at,
@@ -405,7 +412,8 @@ impl MixedStrategyReplayConfig {
                 }
                 MixedReplayAction::SettleDerivative(_) | MixedReplayAction::CashExpiry(_)
                 | MixedReplayAction::EnableMarginControl(_) | MixedReplayAction::FxConversion(_)
-                | MixedReplayAction::FxMarginMark(_) | MixedReplayAction::FxLiquidationBid(_) => {}
+                | MixedReplayAction::FxMarginMark(_) | MixedReplayAction::FxLiquidationBid(_)
+                | MixedReplayAction::Dividend(_) => {}
                 _ => anyhow::bail!("mixed strategy replay cannot contain scheduled order or fill actions"),
             }
         }
@@ -623,7 +631,23 @@ impl DatedMixedModule {
             && (terms.money.currency == config.opening.currency
                 || matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit))),
             "mixed replay foreign settlement is limited to cash securities");
-        config.actions.sort_by_key(MixedReplayAction::at);
+        ensure!(!config.actions.iter().any(|action| matches!(action, MixedReplayAction::DividendPayment(_))),
+            "dividend payment boundaries are generated internally");
+        let mut dividend_ids = BTreeSet::new();
+        let mut dividend_cutoffs = BTreeSet::new();
+        let mut payments = Vec::new();
+        for action in &config.actions {
+            if let MixedReplayAction::Dividend(dividend) = action {
+                ensure!(dividend_ids.insert(dividend.claim_id.clone())
+                    && dividend_cutoffs.insert((dividend.instrument, dividend.record_at, dividend.ex_at)),
+                    "duplicate mixed dividend publication");
+                payments.push(MixedReplayAction::DividendPayment(dividend.clone()));
+            }
+        }
+        ensure!(config.actions.len() + payments.len() <= 100_000, "mixed dividend schedule capacity exceeded");
+        config.actions.extend(payments);
+        config.actions.sort_by_key(|action| (action.at(),
+            !matches!(action, MixedReplayAction::DividendPayment(_))));
         config.samples.sort_by_key(|sample| sample.at);
         ensure!(config.samples.windows(2).all(|pair| pair[0].at < pair[1].at),
             "duplicate mixed sample clock");
@@ -769,6 +793,9 @@ impl DatedMixedModule {
             "invalid mixed deadline inventory");
         let book = TermsBook::new(config.terms)?;
         for action in &config.actions {
+            if let MixedReplayAction::Dividend(dividend) = action {
+                dividend.validate(config.venue, &book)?;
+            }
             if let MixedReplayAction::CashExpiry(expiry) = action {
                 let terms = book.resolve(expiry.instrument, expiry.at, expiry.available_at)?;
                 ensure!(terms.id == expiry.terms_id && terms.source_sha256 == expiry.source_sha256
@@ -844,7 +871,8 @@ impl DatedMixedModule {
                 | MixedReplayAction::BondSettlementEvidence(_) | MixedReplayAction::SettleDerivative(_)
                 | MixedReplayAction::CashExpiry(_) | MixedReplayAction::EnableMarginControl(_)
                 | MixedReplayAction::FxConversion(_) | MixedReplayAction::FxMarginMark(_)
-                | MixedReplayAction::FxLiquidationBid(_))),
+                | MixedReplayAction::FxLiquidationBid(_) | MixedReplayAction::Dividend(_)
+                | MixedReplayAction::DividendPayment(_))),
             "native mixed mirrors require an exclusive runtime-only replay");
         let ids: BTreeSet<_> = definitions.iter().map(Instrument::id).collect();
         ensure!(!ids.is_empty() && ids.len() == definitions.len() && ids == self.market_instruments,
@@ -1562,6 +1590,72 @@ impl DatedMixedModule {
         Ok(sales)
     }
 
+    // The mixed projection, rather than a generic Position cache, owns title.
+    // Reconstruct from admitted fills and the supplied settlement calendar.
+    fn apply_dividend(&self, ledger: &mut Ledger, dividend: &DatedDividend,
+        at: UnixNanos, payment: bool) -> anyhow::Result<()> {
+        use nautilus_model::financial::{ClaimPayment, Entitlement, RightKind, TitleMovement, DeliveryTarget};
+        let action = if payment {
+            let claim = ledger.projection.claim(&dividend.claim_id).context("missing mixed dividend claim")?;
+            ensure!(!claim.settled() && claim.quantity() >= Decimal::ZERO
+                && claim.currency() == self.opening.currency, "invalid mixed dividend claim");
+            let total = claim.outstanding().context("missing mixed dividend amount")?;
+            FinancialAction::PayRight(ClaimPayment {
+                claim_id: dividend.claim_id.clone(), instrument: dividend.instrument, kind: RightKind::Dividend,
+                total, paid: total, tax: 0, final_payment: true, supersedes: None, funding: vec![],
+            })
+        } else {
+            let mut titles = Vec::new();
+            let mut totals = BTreeMap::<String, Decimal>::new();
+            for (event, _) in ledger.projection.committed_events() {
+                match &event.action {
+                    FinancialAction::Fill { position_id, instrument, treatment, trade_id, delta, .. }
+                        if *instrument == dividend.instrument => {
+                        ensure!(*treatment == PositionTreatment::Spot, "dividend requires spot title");
+                        let total = totals.entry(position_id.clone()).or_default();
+                        *total = total.checked_add(*delta).context("mixed dividend title overflow")?;
+                        ensure!(*total >= Decimal::ZERO, "short mixed dividend title");
+                        titles.push(TitleMovement {
+                            title_id: trade_id.clone(), position_id: position_id.clone(), quantity: *delta,
+                            acquired_basis_nanos: 0, trade_at: event.effective_at,
+                            settled_at: dividend.settled_at(event.effective_at)?,
+                        });
+                    }
+                    FinancialAction::SettleDerivative(instruction) if instruction.delivery.as_ref().is_some_and(|delivery|
+                        matches!(&delivery.target, DeliveryTarget::Position { instrument, .. } if *instrument == dividend.instrument)) =>
+                        anyhow::bail!("mixed dividend physical delivery title requires explicit calendar support"),
+                    _ => {}
+                }
+            }
+            for (id, position) in ledger.projection.positions().filter(|(_, position)| position.instrument() == dividend.instrument) {
+                ensure!(position.treatment() == PositionTreatment::Spot
+                    && position.currency() == self.opening.currency
+                    && totals.remove(id).unwrap_or_default() == position.quantity(),
+                    "mixed dividend journal and retained title disagree");
+            }
+            ensure!(totals.values().all(Decimal::is_zero), "unreconciled mixed dividend title");
+            FinancialAction::DetachRight(Entitlement {
+                claim_id: dividend.claim_id.clone(), instrument: dividend.instrument, kind: RightKind::Dividend,
+                terms_id: dividend.terms_id.clone(), attached_terms_id: None, accrual: None,
+                record_at: dividend.record_at, ex_at: dividend.ex_at, payment_at: dividend.payment_at,
+                title_complete_through: dividend.record_at, calendar_id: dividend.calendar_id.clone(), titles,
+                amount_per_unit: Some(dividend.amount_per_unit), unavailable_reason: None, funding: vec![],
+            })
+        };
+        let sequence = ledger.projection.last_sequence().unwrap_or(0).checked_add(1)
+            .context("mixed dividend sequence overflow")?;
+        let key = serde_json::to_vec(&(ledger.projection.scope(), &dividend.claim_id, payment, at))?;
+        let event = FinancialEvent { scope: ledger.projection.scope().clone(),
+            event_id: format!("mixed-dividend:{}", blake3::hash(&key).to_hex()),
+            source_sha256: dividend.source_sha256.clone(), effective_at: at, available_at: at,
+            sequence, expected_revision: ledger.projection.revision(), action };
+        ledger.orders.apply_mixed_event(&mut ledger.projection, &self.book, event, at)?;
+        let claim = ledger.projection.claim(&dividend.claim_id).context("missing admitted dividend")?;
+        ensure!(claim.quantity() >= Decimal::ZERO && claim.settled() == payment,
+            "invalid mixed dividend lifecycle");
+        Ok(())
+    }
+
     fn stage(&self, ledger: &Ledger, at: UnixNanos) -> anyhow::Result<Ledger> {
         let mut next = ledger.clone();
         next.fx_margin_clock = Some(at);
@@ -1622,6 +1716,12 @@ impl DatedMixedModule {
                 }
                 MixedReplayAction::FxLiquidationBid(bid) => {
                     fx_bids.push(bid.clone());
+                }
+                MixedReplayAction::Dividend(dividend) => {
+                    self.apply_dividend(&mut next, dividend, at, false)?;
+                }
+                MixedReplayAction::DividendPayment(dividend) => {
+                    self.apply_dividend(&mut next, dividend, at, true)?;
                 }
                 MixedReplayAction::FxMarginMark(mark) => {
                     next.orders.set_fx_margin_mark(&next.projection, mark.clone(), at)?;
