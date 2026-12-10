@@ -3135,6 +3135,59 @@ mod tests {
         let repeated = module.stage(&amortized, 8_u64.into()).unwrap();
         assert_eq!(redeemed.projection.committed_events(), repeated.projection.committed_events());
 
+        // Coupon title is derived from the settled fill, not from caller-
+        // asserted inventory. Payment survives final principal redemption.
+        let mut with_coupon = config.clone();
+        with_coupon.terms.push(term("ex", 5, 100, Some("before"), "e"));
+        with_coupon.terms.iter_mut().find(|t| t.id == "amortized").unwrap().supersedes = Some("ex".into());
+        if let MixedReplayAction::Financial(event) = &mut with_coupon.actions[0] {
+            if let FinancialAction::SettledBondFill { quote, .. } = &mut event.action {
+                quote.accrued_per_bond = Decimal::from(5);
+            }
+        }
+        if let MixedReplayAction::BondPrincipal(principal) = &mut with_coupon.actions[1] {
+            principal.previous_terms_id = "ex".into();
+        }
+        let coupon = super::super::dated_bond_settlement::ScheduledBondCoupon {
+            source_sha256: "e".repeat(64), available_at: 5_u64.into(),
+            entitlement: nautilus_model::financial::Entitlement {
+                claim_id: "coupon".into(), instrument, kind: nautilus_model::financial::RightKind::Coupon,
+                terms_id: "ex".into(), attached_terms_id: Some("before".into()),
+                accrual: Some(nautilus_model::financial::CouponAccrual {
+                    date: "2026-12-09".parse().unwrap(), attached_per_unit: Decimal::from(10),
+                    ex_per_unit: Decimal::ZERO }),
+                record_at: 5_u64.into(), ex_at: 5_u64.into(), payment_at: 9_u64.into(),
+                title_complete_through: 5_u64.into(), calendar_id: "bond-calendar".into(),
+                titles: vec![], amount_per_unit: Some(Decimal::from(10)),
+                unavailable_reason: None, funding: vec![],
+            },
+        };
+        with_coupon.actions.push(MixedReplayAction::BondCoupon(coupon.clone()));
+        let mut duplicate = with_coupon.clone();
+        duplicate.actions.push(MixedReplayAction::BondCoupon(coupon));
+        assert!(DatedMixedModule::new(duplicate).is_err());
+        let module = DatedMixedModule::new(with_coupon).unwrap();
+        let bought = module.stage(&module.initial, 4_u64.into()).unwrap();
+        assert_eq!(bought.projection.balance(currency), Some(money(309).amount_nanos));
+        let detached = module.stage(&bought, 5_u64.into()).unwrap();
+        let claim = detached.projection.claim("coupon").unwrap();
+        assert_eq!(claim.quantity(), Decimal::from(2));
+        assert_eq!(claim.original_basis(), money(10).amount_nanos);
+        assert_eq!(claim.outstanding(), Some(money(20).amount_nanos));
+        assert_eq!(detached.projection.position("bond").unwrap().accrued_basis(), 0);
+        assert_eq!(detached.projection.balance(currency), Some(money(309).amount_nanos));
+        let amortized = module.stage(&detached, 6_u64.into()).unwrap();
+        let redeemed = module.stage(&amortized, 8_u64.into()).unwrap();
+        assert_eq!(redeemed.projection.balance(currency), Some(money(509).amount_nanos));
+        assert_eq!(redeemed.projection.position("bond").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(redeemed.projection.claim("coupon").unwrap().outstanding(), Some(money(20).amount_nanos));
+        let paid = module.stage(&redeemed, 9_u64.into()).unwrap();
+        assert_eq!(paid.projection.balance(currency), Some(money(529).amount_nanos));
+        assert_eq!(paid.projection.claim("coupon").unwrap().realized(), money(10).amount_nanos);
+        assert!(paid.projection.claim("coupon").unwrap().settled());
+        let repeated = module.stage(&redeemed, 9_u64.into()).unwrap();
+        assert_eq!(paid.projection.committed_events(), repeated.projection.committed_events());
+
         let mut incomplete = config;
         if let MixedReplayAction::BondPrincipal(principal) = &mut incomplete.actions[1] {
             principal.payments.clear();
