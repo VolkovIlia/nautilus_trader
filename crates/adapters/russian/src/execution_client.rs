@@ -28,6 +28,21 @@ use rust_decimal::Decimal;
 use nautilus_live::task::TaskGroup;
 use crate::{execution::SandboxOrderClient,provider::VerifiedInstrument};
 
+/// Publish journal-backed execution facts independently of terminal fee
+/// reconciliation. Unknown fees stay unknown on the observation channel.
+pub(crate) fn publish_execution_facts(
+    owner:&SandboxOrderClient,request_id:UUID4,verified:&VerifiedInstrument,client_id:ClientId,
+    sender:&nautilus_common::live::sender::EventSender<ExecutionEvent>,
+)->anyhow::Result<()>{
+    let facts=owner.retained_execution_facts(request_id,verified)?;
+    if facts.is_empty(){return Ok(());}
+    let batch=nautilus_common::messages::execution::ExecutionFactBatch{client_id,facts};
+    batch.validate()?;
+    sender.send(ExecutionEvent::Report(ExecutionReport::Facts(Box::new(batch))))
+        .map_err(|_|anyhow::anyhow!("execution fact receiver closed"))?;
+    Ok(())
+}
+
 /// Read-only sandbox reconciliation configuration; the journal must already exist.
 #[derive(Clone,Debug)]
 pub struct TBankReconciliationConfig {
@@ -212,6 +227,7 @@ impl ExecutionClient for TBankReconciliationClient{
                 let name=format!("tbank-recovery-{}",self.id);
                 crate::automatic_recovery::AutoRecovery{
                     owner:Arc::clone(&self.inner),cache:mode.cache.clone(),account:self.account,trader:mode.trader,
+                    client_id:self.id,
                     health:self.private_health.clone(),sessions:self.financial_sessions.context("financial sessions absent")?,
                     instruments:self.instruments.clone(),max_age:mode.max_age_ns,max_pages:self.max_pages,
                     sender:try_get_exec_event_sender().context("execution event sender unavailable")?,
@@ -293,6 +309,7 @@ impl ExecutionClient for TBankReconciliationClient{
         let book=Arc::clone(&mode.book);
         let max_age=mode.max_age_ns;
         let account=self.account;
+        let source_client=self.id;
         let pages=self.max_pages;
         let inner=Arc::clone(&self.inner);
         let sender=try_get_exec_event_sender().context("execution event sender unavailable")?;
@@ -352,7 +369,15 @@ impl ExecutionClient for TBankReconciliationClient{
                     let report=crate::reports::order_report(account,retained,&obs)?;
                     let verified=instruments.iter().find(|v|v.manifest.mapping.instrument==cmd.instrument_id)
                         .context("missing verified execution instrument")?;
+                    if obs.lots_executed>0 && !obs.status.is_terminal(){
+                        publish_execution_facts(&owner,id,verified,source_client,&sender)?;
+                        // Do not fabricate financial fills for active partial orders.
+                        return Ok::<(),anyhow::Error>(());
+                    }
                     let fills=owner.fills_for_observation(account,id,&obs,verified,pages).await?;
+                    if obs.lots_executed>0{
+                        publish_execution_facts(&owner,id,verified,source_client,&sender)?;
+                    }
                     sender.send(ExecutionEvent::Report(ExecutionReport::OrderWithFills(Box::new(report),fills)))
                         .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
                     Ok::<(),anyhow::Error>(())
@@ -388,6 +413,7 @@ impl ExecutionClient for TBankReconciliationClient{
         let sender=try_get_exec_event_sender().context("execution event sender unavailable")?;
         let inner=Arc::clone(&self.inner);
         let account=self.account;
+        let source_client=self.id;
         let pages=self.max_pages;
         let cancel=self.tasks.cancellation_token();
         self.tasks.spawn(async move{
@@ -402,7 +428,15 @@ impl ExecutionClient for TBankReconciliationClient{
                     let obs=owner.recover(id).await?;
                     let order=owner.journal().order(id).context("missing cancellation target")?;
                     let report=crate::reports::order_report(account,order,&obs)?;
+                    if obs.lots_executed>0 && !obs.status.is_terminal(){
+                        publish_execution_facts(&owner,id,&verified,source_client,&sender)?;
+                        // Do not fabricate financial fills for active partial orders.
+                        return Ok::<(),anyhow::Error>(());
+                    }
                     let fills=owner.fills_for_observation(account,id,&obs,&verified,pages).await?;
+                    if obs.lots_executed>0{
+                        publish_execution_facts(&owner,id,&verified,source_client,&sender)?;
+                    }
                     sender.send(ExecutionEvent::Report(ExecutionReport::OrderWithFills(Box::new(report),fills)))
                         .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
                     Ok::<(),anyhow::Error>(())
@@ -488,6 +522,7 @@ impl ExecutionClient for TBankReconciliationClient{
         let sender=try_get_exec_event_sender().context("execution event sender unavailable")?;
         let inner=Arc::clone(&self.inner);
         let account=self.account;
+        let source_client=self.id;
         let pages=self.max_pages;
         let cancel=self.tasks.cancellation_token();
         self.tasks.spawn(async move {
@@ -501,7 +536,15 @@ impl ExecutionClient for TBankReconciliationClient{
                     let report=crate::reports::order_report(account,order,&obs)?;
                     // Incomplete partial fills are not fabricated from the
                     // cumulative quantity. Wait for actual terminal costs.
+                    if obs.lots_executed>0 && !obs.status.is_terminal(){
+                        publish_execution_facts(&owner,id,&verified,source_client,&sender)?;
+                        // Do not fabricate financial fills for active partial orders.
+                        anyhow::bail!("partial execution facts published; final fees pending");
+                    }
                     let fills=owner.fills_for_observation(account,id,&obs,&verified,pages).await?;
+                    if obs.lots_executed>0{
+                        publish_execution_facts(&owner,id,&verified,source_client,&sender)?;
+                    }
                     Ok::<_,anyhow::Error>((report,fills))
                 }=>result,
             };
