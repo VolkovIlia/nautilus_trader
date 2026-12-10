@@ -100,6 +100,24 @@ impl FuturesCollateral {
         uncovered.checked_add(self.premium_reserve)?.checked_add(self.bond_settlement_reserve)
     }
 
+    // Compare signed maintenance surpluses without requiring the difference
+    // of two representable balances to itself fit i128. For a nonnegative
+    // requirement, subtraction can only underflow, never overflow above MAX.
+    fn maintenance_gap_key(self) -> anyhow::Result<(bool, i128)> {
+        let required = self.maintenance_required()?;
+        ensure!(required.currency == self.cash.currency && required.amount_nanos >= 0,
+            "invalid maintenance requirement");
+        let (wrapped, underflow) = self.cash.amount_nanos.overflowing_sub(required.amount_nanos);
+        // Underflowed values sort before representable ones. Within either
+        // range, subtraction modulo 2^128 preserves ordering.
+        Ok((!underflow, wrapped))
+    }
+
+    fn improves_maintenance_over(self, before: Self) -> anyhow::Result<bool> {
+        ensure!(self.cash.currency == before.cash.currency, "maintenance currency mismatch");
+        Ok(self.maintenance_gap_key()? > before.maintenance_gap_key()?)
+    }
+
     /// Cash locks after applying the eligible FX credit to derivative margin
     /// only. Purchase principal, fees and settlement reserves remain in RUB.
     pub fn native_cash_locks(self) -> anyhow::Result<(ExactMoney, ExactMoney)> {
@@ -816,8 +834,7 @@ impl FuturesOrderReservations {
             && after.position_maintenance.amount_nanos <= before.position_maintenance.amount_nanos,
             "liquidation increased position collateral requirement");
         if cash_asset {
-            let prior_gap = before.cash.checked_sub(before.maintenance_required()?)?.amount_nanos;
-            let next_gap = after.cash.checked_sub(after.maintenance_required()?)?.amount_nanos;
+            let improves_maintenance = after.improves_maintenance_over(before)?;
             // Foreign sales credit only their settlement wallet. Without
             // an eligible FX haircut mark they cannot repair RUB maintenance.
             // A negative RUB balance requires actual conversion, not credit.
@@ -826,11 +843,11 @@ impl FuturesOrderReservations {
                 let prior_foreign = projection.balance(currency).context("missing foreign liquidation wallet")?;
                 let next_foreign = staged.balance(currency).context("missing staged foreign liquidation wallet")?;
                 if next_foreign <= prior_foreign || after.cash != before.cash
-                    || before.cash.amount_nanos < 0 || next_gap <= prior_gap {
+                    || before.cash.amount_nanos < 0 || !improves_maintenance {
                     return Ok(None);
                 }
             }
-            if next_gap <= prior_gap || (after.cash.amount_nanos < 0
+            if !improves_maintenance || (after.cash.amount_nanos < 0
                 && after.cash.amount_nanos <= before.cash.amount_nanos) {
                 return Ok(None);
             }
@@ -898,9 +915,8 @@ impl FuturesOrderReservations {
         let receipt = staged.apply(book, conversion)?;
         ensure!(receipt.revision > sold.revision, "duplicate paired FX sale");
         let after = self.collateral(&staged, book, now)?;
-        let prior_gap = before.cash.checked_sub(before.maintenance_required()?)?.amount_nanos;
-        let next_gap = after.cash.checked_sub(after.maintenance_required()?)?.amount_nanos;
-        if after.cash.amount_nanos <= before.cash.amount_nanos || next_gap <= prior_gap
+        let improves_maintenance = after.improves_maintenance_over(before)?;
+        if after.cash.amount_nanos <= before.cash.amount_nanos || !improves_maintenance
             || staged.balance(currency).is_none_or(|balance| balance < prior_foreign)
             || after.position_initial.amount_nanos > before.position_initial.amount_nanos
             || after.position_maintenance.amount_nanos > before.position_maintenance.amount_nanos {
@@ -942,9 +958,8 @@ impl FuturesOrderReservations {
         let receipt = staged.apply(book, event)?;
         ensure!(receipt.revision > projection.revision(), "duplicate forced FX sale");
         let after = self.collateral(&staged, book, now)?;
-        let prior_gap = before.cash.checked_sub(before.maintenance_required()?)?.amount_nanos;
-        let next_gap = after.cash.checked_sub(after.maintenance_required()?)?.amount_nanos;
-        if after.cash.amount_nanos <= before.cash.amount_nanos || next_gap <= prior_gap {
+        let improves_maintenance = after.improves_maintenance_over(before)?;
+        if after.cash.amount_nanos <= before.cash.amount_nanos || !improves_maintenance {
             return Ok(None);
         }
         *projection = staged;
@@ -1084,6 +1099,29 @@ impl FuturesOrderReservations {
 mod tests {
     use super::*;
     use crate::financial::{DatedTerms, MarginRates, MoneyTerms};
+
+    #[test]
+    fn maintenance_improvement_handles_unrepresentable_deficit() {
+        let currency: Currency = "RUB".parse().unwrap();
+        let money = |amount_nanos| ExactMoney { currency, amount_nanos };
+        let zero = money(0);
+        let snapshot = |cash, required| FuturesCollateral {
+            cash: money(cash), position_initial: money(required),
+            position_maintenance: money(required), fx_margin_credit: zero,
+            eligible_order_margin: zero, order_reserve: zero, cash_order_reserve: zero,
+            premium_reserve: zero, bond_order_reserve: zero, bond_settlement_reserve: zero,
+            required: money(required),
+        };
+        let worst = snapshot(i128::MIN, i128::MAX);
+        let less_bad = snapshot(i128::MIN + 1, i128::MAX);
+        let boundary = snapshot(i128::MIN, 0);
+        assert!(less_bad.improves_maintenance_over(worst).unwrap());
+        assert!(!worst.improves_maintenance_over(less_bad).unwrap());
+        assert!(boundary.improves_maintenance_over(less_bad).unwrap());
+        assert!(!boundary.improves_maintenance_over(boundary).unwrap());
+        assert!(snapshot(5, 9).improves_maintenance_over(snapshot(2, 8)).unwrap());
+        assert!(!snapshot(5, 9).improves_maintenance_over(snapshot(2, 6)).unwrap());
+    }
 
     #[test]
     fn reservation_quantity_arithmetic_rejects_rounded_residuals() {
