@@ -1128,8 +1128,68 @@ impl ExecutionEngine {
             };
             if ready {
                 self.reconcile_fill_report(&report);
+            } else if let Err(error) = self.finalize_observed_open_position_fee(batch.client_id, &report) {
+                log::warn!("Deferred execution fee reconciliation: {error:#}");
             }
         }
+        Ok(())
+    }
+
+    // Initially restrict deferred fee reconciliation to a single open cycle.
+    // Archived cycles and split executions require coordinated settlement.
+    fn finalize_observed_open_position_fee(
+        &self,
+        client_id: ClientId,
+        report: &FillReport,
+    ) -> anyhow::Result<()> {
+        let (mut position, fill) = {
+            let cache = self.cache.borrow();
+            let Some(order_id) = report.client_order_id
+                .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
+            else { return Ok(()); };
+            let Some(order) = cache.order(&order_id) else { return Ok(()); };
+            if cache.client_id(&order_id) != Some(&client_id)
+                || order.account_id() != Some(report.account_id)
+                || order.instrument_id() != report.instrument_id
+                || order.venue_order_id() != Some(report.venue_order_id)
+                || order.order_side() != report.order_side
+            {
+                return Ok(());
+            }
+            let Some(position_id) = cache.position_id(&order_id) else { return Ok(()); };
+            let Some(position) = cache.position(position_id) else { return Ok(()); };
+            if !position.is_open() || position.account_id != report.account_id {
+                return Ok(());
+            }
+            let fragments = position.fill_fragments(order_id, report.trade_id);
+            let [fill] = fragments.as_slice() else { return Ok(()); };
+            if fill.commission.is_some() || fill.last_qty != report.last_qty
+                || fill.last_px != report.last_px || fill.order_side != report.order_side
+                || fill.ts_event != report.ts_event
+                || !position.events.iter().any(|event| event.event_id == fill.event_id)
+            {
+                return Ok(());
+            }
+            (position.cloned(), (*fill).clone())
+        };
+
+        let prior_cycles = position.finalize_execution_commission(
+            fill.client_order_id, fill.trade_id, report.commission,
+        )?;
+        anyhow::ensure!(prior_cycles.is_none(), "archived cycles require coordinated fee settlement");
+        self.cache.borrow_mut().update_position(&position)?;
+        if self.config.snapshot_positions {
+            self.create_position_state_snapshot(&position, false);
+        }
+        let ts_init = self.clock.borrow().timestamp_ns();
+        let event = nautilus_model::events::PositionAdjusted::new(
+            position.trader_id, position.strategy_id, position.instrument_id,
+            position.id, position.account_id,
+            nautilus_model::enums::PositionAdjustmentType::Commission,
+            None, None, Some(Ustr::from("execution commission finalized")),
+            UUID4::new(), report.ts_event, ts_init,
+        );
+        self.publish_position_events(vec![PositionEvent::PositionAdjusted(event)]);
         Ok(())
     }
 
