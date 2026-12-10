@@ -3235,6 +3235,56 @@ mod tests {
         let repeated = module.stage(&amortized, 8_u64.into()).unwrap();
         assert_eq!(redeemed.projection.committed_events(), repeated.projection.committed_events());
 
+        // An accepted offer buys only the selected quantity; other securities
+        // retain their original terms and can later receive principal.
+        let mut tender = config.clone();
+        let offer = MixedBondBuyback {
+            offer_id: "issuer-offer".into(), instrument, terms_id: "before".into(),
+            position_id: "bond".into(), published_at: 2_u64.into(),
+            accepted_at: 4_u64.into(), acceptance_deadline: 4_u64.into(),
+            settlement_at: 5_u64.into(), available_at: 5_u64.into(),
+            source_sha256: "f".repeat(64), quantity: Decimal::ONE,
+            paid: money(95), commission: money(1),
+        };
+        tender.actions.push(MixedReplayAction::BondBuyback(offer.clone()));
+        if let MixedReplayAction::BondPrincipal(principal) = &mut tender.actions[1] {
+            principal.payments[0].1 = money(40);
+        }
+        if let MixedReplayAction::BondPrincipal(principal) = &mut tender.actions[2] {
+            principal.payments[0].1 = money(60);
+        }
+        let mut invalid = tender.clone();
+        invalid.actions.push(MixedReplayAction::BondBuyback(offer.clone()));
+        assert!(DatedMixedModule::new(invalid).is_err());
+        let mut late = tender.clone();
+        if let Some(MixedReplayAction::BondBuyback(offer)) = late.actions.last_mut() {
+            offer.accepted_at = 5_u64.into();
+        }
+        assert!(DatedMixedModule::new(late).is_err());
+        let module = DatedMixedModule::new(tender.clone()).unwrap();
+        let bought = module.stage(&module.initial, 4_u64.into()).unwrap();
+        let accepted = module.stage(&bought, 5_u64.into()).unwrap();
+        let position = accepted.projection.position("bond").unwrap();
+        assert_eq!(position.quantity(), Decimal::ONE);
+        assert_eq!(position.clean_basis(), money(90).amount_nanos);
+        assert_eq!(position.realized(currency), money(3).amount_nanos);
+        assert_eq!(accepted.projection.balance(currency), Some(money(413).amount_nanos));
+        assert!(!accepted.expired.contains(&instrument));
+        let amortized = module.stage(&accepted, 6_u64.into()).unwrap();
+        let redeemed = module.stage(&amortized, 8_u64.into()).unwrap();
+        assert_eq!(redeemed.projection.balance(currency), Some(money(513).amount_nanos));
+        assert_eq!(redeemed.projection.position("bond").unwrap().quantity(), Decimal::ZERO);
+        let replayed = module.stage(&bought, 5_u64.into()).unwrap();
+        assert_eq!(accepted.projection.committed_events(), replayed.projection.committed_events());
+        if let Some(MixedReplayAction::BondBuyback(offer)) = tender.actions.last_mut() {
+            offer.quantity = Decimal::from(3);
+        }
+        let module = DatedMixedModule::new(tender).unwrap();
+        let bought = module.stage(&module.initial, 4_u64.into()).unwrap();
+        assert!(module.stage(&bought, 5_u64.into()).is_err());
+        assert_eq!(bought.projection.balance(currency), Some(money(319).amount_nanos));
+        assert_eq!(bought.projection.position("bond").unwrap().quantity(), Decimal::from(2));
+
         // Coupon title is derived from the settled fill, not from caller-
         // asserted inventory. Payment survives final principal redemption.
         let mut with_coupon = config.clone();
