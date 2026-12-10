@@ -4715,7 +4715,17 @@ fn record_closed_position_pnl(
         return;
     };
 
-    update_recorded_close(&cache_ref, &mut inner.borrow_mut(), config, &position);
+    let mut state = inner.borrow_mut();
+    // Deferred execution commissions rebuild the retained fill history without
+    // producing a second order fill. Refresh the recorded close even if its
+    // cycle identity has not changed.
+    if matches!(event, PositionEvent::PositionAdjusted(adjustment)
+        if adjustment.adjustment_type == nautilus_model::enums::PositionAdjustmentType::Commission
+            && adjustment.reason.is_some_and(|reason| reason.as_str() == "execution commission finalized"))
+    {
+        reconcile_recorded_closes(&cache_ref, &mut state, config, &position);
+    }
+    update_recorded_close(&cache_ref, &mut state, config, &position);
 }
 
 fn update_recorded_closes_for_order(
