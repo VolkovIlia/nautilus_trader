@@ -66,7 +66,7 @@ impl AutoRecovery{
         let requests=owner.journal().requests();
         if requests.is_empty(){return Ok(());}
         ensure!(requests.len()<=MAX_ORDERS,"automatic recovery order budget exceeded");
-        let (native,positions,snapshots)={
+        let (native,positions,snapshots,evidence)={
             let cache=self.cache.try_borrow()?;
             let native=cache.account(&self.account).context("native cash account unavailable")?.cloned();
             recovery::verify_reported_cash_account(&native)?;
@@ -87,12 +87,13 @@ impl AutoRecovery{
                     "cached order ownership conflicts with retained intent");
                 snapshots.push((*id,order));
             }
-            (native,positions,snapshots)
+            let evidence=recovery::RecoveryFeeEvidence::capture(&cache,self.account,&snapshots)?;
+            (native,positions,snapshots,evidence)
         };
         let target=snapshots.iter().position(|(id,order)|
-            recovery::verify_order_applied(owner.journal(),self.account,self.trader,*id,order).is_err());
+            evidence.verify_order_applied(owner.journal(),self.account,self.trader,*id,order).is_err());
         if target.is_none(){
-            recovery::verify_applied(owner.journal(),self.account,self.trader,&snapshots)?;
+            evidence.verify_applied(owner.journal(),self.account,self.trader,&snapshots)?;
             let synced=cash.lock().map_err(|_|anyhow::anyhow!("cash cut lock poisoned"))?;
             if synced.as_ref().is_some_and(|cut|cut.requests==requests
                 &&native.balance(Some(cut.balance.currency))==Some(&cut.balance)){return Ok(());}
@@ -148,7 +149,7 @@ impl AutoRecovery{
                             ensure!(health.is_healthy(),"private generation changed during execution recovery");
                             crate::execution_client::publish_execution_facts(&owner,*id,verified,client_id,&sender)?;
                         }
-                        let complete=recovery::verify_report_prefix(cached,trader,&report,&fills)?;
+                        let complete=evidence.verify_report_prefix(cached,trader,&report,&fills)?;
                         ensure!(health.is_healthy(),"private generation changed during order recovery");
                         if !complete{
                             // A pending cancel is not evidence that the order was
@@ -159,7 +160,7 @@ impl AutoRecovery{
                                 .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
                         }
                     }else{
-                        recovery::verify_applied(owner.journal(),account,trader,&snapshots)?;
+                        evidence.verify_applied(owner.journal(),account,trader,&snapshots)?;
                         let (balance,at)=owner.refresh_cash(&instruments,sessions,&positions,max_age).await?;
                         ensure!(health.is_healthy(),"private generation changed during cash refresh");
                         if let Some(event)=recovery::cash_refresh_event(&native,balance.clone(),at)?{
