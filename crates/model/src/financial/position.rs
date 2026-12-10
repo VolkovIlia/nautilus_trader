@@ -459,6 +459,17 @@ impl FinancialPosition {
     pub fn prepare_security_exchange(&self, old: MoneyTerms, new: MoneyTerms,
         target: InstrumentId, origin: &str, at: UnixNanos, numerator: u64, denominator: u64)
         -> anyhow::Result<(Self, Self)> {
+        self.prepare_security_exchange_with_cash(old, new, target, origin, at, numerator, denominator, None)
+    }
+
+    /// Exchange title with an optional actual cash component and explicitly
+    /// allocated acquisition basis. No tax treatment or valuation ratio is inferred.
+    ///
+    /// # Errors
+    /// Rejects inconsistent cash, basis, currency, title or successor terms.
+    pub fn prepare_security_exchange_with_cash(&self, old: MoneyTerms, new: MoneyTerms,
+        target: InstrumentId, origin: &str, at: UnixNanos, numerator: u64, denominator: u64,
+        compensation: Option<(ExactMoney, ExactMoney)>) -> anyhow::Result<(Self, Self)> {
         self.admit(old, at)?;
         new.validate()?;
         ensure!(self.treatment == PositionTreatment::Spot && self.quantity > Decimal::ZERO
@@ -475,10 +486,19 @@ impl FinancialPosition {
         retired.quantity = Decimal::ZERO;
         retired.clean_basis = 0;
         retired.last_at = at;
+        let mut retained_basis = self.clean_basis;
+        if let Some((paid, allocated_basis)) = compensation {
+            ensure!(paid.currency == self.currency && allocated_basis.currency == self.currency
+                && paid.amount_nanos > 0 && allocated_basis.amount_nanos >= 0
+                && allocated_basis.amount_nanos <= self.clean_basis,
+                "invalid security exchange cash or allocated basis");
+            retained_basis = sub(self.clean_basis, allocated_basis.amount_nanos)?;
+            retired.add_realized(self.money(sub(paid.amount_nanos, allocated_basis.amount_nanos)?))?;
+        }
         let mut received = Self::empty(target, PositionTreatment::Spot, self.currency);
         received.quantity = quantity;
-        received.clean_basis = self.clean_basis;
-        received.original_basis = self.clean_basis;
+        received.clean_basis = retained_basis;
+        received.original_basis = retained_basis;
         received.opened_at = self.opened_at;
         received.last_at = at;
         received.financial_origin = Some(origin.to_owned());
