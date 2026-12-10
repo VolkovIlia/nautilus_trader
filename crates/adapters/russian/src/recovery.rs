@@ -153,14 +153,14 @@ pub(crate) fn verify_native_active_recovery(
     let blocked=rust_decimal::Decimal::try_from_i128_with_scale(blocked,9)?;
     ensure!(cash.locked.as_decimal()==blocked,"native and broker cash reservations disagree");
 
-    let mut retained=HashSet::new();
-    for id in journal.requests(){
+    // Active and terminal recovery must inspect exactly the same owned
+    // account scope. Validate ownership even when a broker order has no fills.
+    let snapshots=capture_retained_orders(journal,cache,account_id,trader,client_id,None)?;
+    journal.verify_private_recovery_inventory()?;
+    for (id,order) in snapshots{
         let intent=journal.order(id).context("missing retained recovery intent")?;
         let obs=journal.latest(id).context("missing retained recovery observation")?;
         let order_id=intent.client_order_id();
-        ensure!(retained.insert(order_id),"duplicate retained order identity");
-        ensure!(cache.client_id(&order_id)==Some(&client_id),"foreign native order recovery source");
-        let order=cache.try_order_owned(&order_id)?;
         if obs.status.is_terminal(){
             verify_order_applied_with_cache(journal,cache,account_id,trader,id,&order)?;
         }else{
@@ -171,11 +171,6 @@ pub(crate) fn verify_native_active_recovery(
             ensure!(verify_active_fact_prefix(&order,trader,&report,&facts)?,
                 "active broker order {} is not fully reflected in native cache",order_id);
         }
-    }
-    for order in cache.orders(None,None,None,Some(&account_id),None){
-        ensure!(retained.contains(&order.client_order_id())
-            ||(order.is_closed()&&order.venue_order_id().is_none()&&order.filled_qty().is_zero()),
-            "native recovery order {} lacks retained broker intent",order.client_order_id());
     }
     let mut positions=HashMap::new();
     for position in cache.positions(None,None,None,Some(&account_id),None){
@@ -569,6 +564,18 @@ mod tests{
         assert_eq!(snapshots.len(),1);
         assert_eq!(snapshots[0].0,intent.request_id());
         assert_eq!(snapshots[0].1.client_order_id(),intent.client_order_id());
+        assert!(capture_retained_orders(&journal,&cache,account,TraderId::from("OTHER-001"),client,None).is_err());
+        assert!(capture_retained_orders(&journal,&cache,AccountId::from("TBANK_SANDBOX-other"),trader,client,None).is_err());
+
+        // A matching client-order ID alone must not admit another instrument.
+        let mut wrong_order=OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader).instrument_id(InstrumentId::from("OTHER.MOEX"))
+            .client_order_id(intent.client_order_id()).side(OrderSide::Buy)
+            .quantity(Quantity::from(20)).price(Price::from("100.25")).build();
+        wrong_order.apply(TestOrderEventStubs::submitted(&wrong_order,account)).unwrap();
+        let mut wrong_cache=Cache::default();
+        wrong_cache.add_order(wrong_order,None,Some(client),false).unwrap();
+        assert!(capture_retained_orders(&journal,&wrong_cache,account,trader,client,None).is_err());
     }
 
     #[test]
