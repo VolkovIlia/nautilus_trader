@@ -188,6 +188,37 @@ pub struct FuturesOrderReservations {
     fx_margin_marks: BTreeMap<String, FxMarginMark>,
 }
 
+// Keep collateral in exact nanounits and round down to the reporting
+// currency's cash increment. The fallback covers the full i128 wallet range
+// and two Decimal mantissas (at most 128 + 96 + 96 bits).
+fn discounted_fx_nanos(balance: i128, rate: Decimal, accepted: Decimal,
+    precision: u32) -> anyhow::Result<i128> {
+    ensure!(balance >= 0 && rate > Decimal::ZERO && accepted >= Decimal::ZERO
+        && accepted <= Decimal::ONE && precision <= 9, "invalid FX collateral factors");
+    let step = 10_i128.pow(9 - precision);
+    if let Ok(units) = Decimal::try_from_i128_with_scale(balance, 9) {
+        // Decimal construction can rescale; prove that the fast-path wallet
+        // is exact before using it for a conservative collateral calculation.
+        if super::arithmetic::scaled(&[units], &[], 9).is_ok_and(|n| n == balance) {
+            if let Ok(rounded) = super::arithmetic::scaled_floor_nonnegative(
+                &[units, rate, accepted], precision) {
+                return rounded.checked_mul(step).context("FX collateral overflow");
+            }
+        }
+    }
+
+    use ruint::aliases::U512;
+    let numerator = U512::from(balance.unsigned_abs())
+        * U512::from(rate.mantissa().unsigned_abs())
+        * U512::from(accepted.mantissa().unsigned_abs());
+    let denominator = U512::from(10_u128.pow(rate.scale()))
+        * U512::from(10_u128.pow(accepted.scale()))
+        * U512::from(step.unsigned_abs());
+    let result = (numerator / denominator) * U512::from(step.unsigned_abs());
+    ensure!(result <= U512::from(i128::MAX.unsigned_abs()), "FX collateral overflow");
+    Ok(i128::try_from(result.to::<u128>())?)
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 480 && id.trim() == id && !id.chars().any(char::is_control)
 }
@@ -251,11 +282,9 @@ impl FuturesOrderReservations {
             let balance = projection.balance(mark.currency).context("missing FX collateral wallet")?
                 .checked_sub(reserved).context("FX cash reserve overflow")?;
             ensure!(balance >= 0, "negative free foreign collateral wallet");
-            let units = Decimal::try_from_i128_with_scale(balance, 9)?;
             let precision = u32::from(self.currency.precision).min(9);
-            let rounded = super::arithmetic::scaled_floor_nonnegative(
-                &[units, mark.rub_per_unit, mark.accepted_fraction], precision)?;
-            let nanos = rounded.checked_mul(10_i128.pow(9 - precision)).context("FX collateral overflow")?;
+            let nanos = discounted_fx_nanos(balance, mark.rub_per_unit,
+                mark.accepted_fraction, precision)?;
             total = total.checked_add(nanos).context("aggregate FX collateral overflow")?;
         }
         Ok(ExactMoney { currency: self.currency, amount_nanos: total })
@@ -1054,6 +1083,22 @@ impl FuturesOrderReservations {
 mod tests {
     use super::*;
     use crate::financial::{DatedTerms, MarginRates, MoneyTerms};
+
+    #[test]
+    fn fx_collateral_rounds_down_over_full_wallet_range() {
+        let half = Decimal::new(5, 1);
+        let step = 10_000_000_i128;
+        assert_eq!(discounted_fx_nanos(i128::MAX, Decimal::ONE, half, 2).unwrap(),
+            (i128::MAX / 2 / step) * step);
+        assert_eq!(discounted_fx_nanos(i128::MAX, Decimal::ONE, Decimal::ONE, 9).unwrap(),
+            i128::MAX);
+        assert_eq!(discounted_fx_nanos(i128::MAX, Decimal::MAX, Decimal::ZERO, 2).unwrap(), 0);
+        assert_eq!(discounted_fx_nanos(19_999_999, Decimal::ONE, half, 2).unwrap(), 0);
+        assert_eq!(discounted_fx_nanos(20_000_000, Decimal::ONE, half, 2).unwrap(), step);
+        assert!(discounted_fx_nanos(i128::MAX, Decimal::from(2), Decimal::ONE, 9).is_err());
+        assert!(discounted_fx_nanos(-1, Decimal::ONE, half, 2).is_err());
+        assert!(discounted_fx_nanos(1, Decimal::ONE, Decimal::from(2), 2).is_err());
+    }
 
     #[test]
     fn mixed_foreign_cash_orders_exclude_locked_wallet_from_fx_credit() {
