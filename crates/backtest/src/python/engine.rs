@@ -1788,7 +1788,7 @@ mod model_tests {
             historical: HistoricalFuturesReplayConfig {
                 schema: "nautilus-historical-futures-replay/v1".into(), venue,
                 dataset: "python-round-trip".into(), opening_cash_nanos: money(1000).amount_nanos.to_string(),
-                terms: vec![terms], fills: vec![], order_actions: vec![],
+                terms: vec![terms], fills: vec![], expiry_settlements: vec![], order_actions: vec![],
                 fill_orders: Default::default(), liquidation_fills: Default::default(),
                 cancel_on_margin_call: true, equity_sampling: None,
                 sessions: vec![FuturesClearingSession { id: "day".into(), at: 5_u64.into(),

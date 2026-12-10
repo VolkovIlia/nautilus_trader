@@ -90,8 +90,14 @@ pub fn value_account(
         "invalid futures valuation scope or clock");
     let collateral = reservations.collateral(projection, book, at)?;
     ensure!(!projection.committed_events().iter().any(|(event, _)|
-        !matches!(&event.action, FinancialAction::Fill { .. } | FinancialAction::Clearing { .. })),
-        "futures valuation requires fill/clearing-only history");
+        !match &event.action {
+            FinancialAction::Fill { .. } | FinancialAction::Clearing { .. } => true,
+            FinancialAction::SettleDerivative(instruction) => matches!(
+                instruction.contract, nautilus_model::financial::TerminalContract::Future { .. })
+                && instruction.mode == nautilus_model::financial::SettlementMode::Cash
+                && instruction.delivery.is_none(),
+            _ => false,
+        }), "futures valuation requires fills, clearing or cash-settled futures expiry");
     let mut index = BTreeMap::new();
     for mark in marks {
         ensure!(!mark.observed_at.is_zero() && mark.observed_at <= mark.available_at

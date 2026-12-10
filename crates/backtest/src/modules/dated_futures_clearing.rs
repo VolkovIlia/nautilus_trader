@@ -30,7 +30,7 @@ use nautilus_model::{
     data::{Data, OrderBookDelta, OrderBookDeltas},
     financial::{CashAuthority, DatedTerms, ExactMoney, FinancialAction, FinancialEvent,
         FinancialProjection, FinancialScope, FuturesClearingResult, FuturesClearingSchedule,
-        FuturesClearingSession, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula},
+        FuturesClearingSession, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula, TerminalSettlement, TerminalContract, SettlementMode},
     identifiers::{AccountId, InstrumentId, Venue},
     types::Money,
     instruments::FuturesContract,
@@ -270,6 +270,7 @@ struct ReplayState {
     projection: FinancialProjection,
     clearing: FuturesClearingSchedule,
     next_fill: usize,
+    next_expiry_settlement: usize,
     next_order_action: usize,
     reservations: FuturesOrderReservations,
     last_clearing: Option<FuturesClearingResult>,
@@ -300,6 +301,7 @@ pub struct DatedFuturesClearingModule {
     opening: ExactMoney,
     book: TermsBook,
     fills: Vec<ScheduledFuturesFill>,
+    expiry_settlements: Vec<ScheduledFuturesExpiry>,
     order_actions: Vec<ScheduledFuturesOrderAction>,
     fill_orders: BTreeMap<String, String>,
     liquidation_fills: BTreeSet<String>,
@@ -329,6 +331,8 @@ pub struct HistoricalFuturesReplayConfig {
     pub fills: Vec<ScheduledFuturesFill>,
     pub sessions: Vec<FuturesClearingSession>,
     #[serde(default)]
+    pub expiry_settlements: Vec<ScheduledFuturesExpiry>,
+    #[serde(default)]
     pub order_actions: Vec<ScheduledFuturesOrderAction>,
     #[serde(default)]
     pub fill_orders: BTreeMap<String, String>,
@@ -337,6 +341,22 @@ pub struct HistoricalFuturesReplayConfig {
     #[serde(default)]
     pub cancel_on_margin_call: bool,
     pub equity_sampling: Option<HistoricalFuturesSamplingConfig>,
+}
+
+/// Explicit cash settlement at the exchange's contract expiry boundary.
+/// The digest must match the applicable authenticated dated terms publication.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledFuturesExpiry {
+    pub id: String,
+    pub instrument: InstrumentId,
+    pub terms_id: String,
+    pub source_sha256: String,
+    pub at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub price: Decimal,
+    pub formula: VariationFormula,
+    pub fee_per_contract: Decimal,
 }
 
 /// A sourced constant per-contract commission and variation convention for
@@ -503,6 +523,9 @@ impl HistoricalFuturesReplayConfig {
             module = module.with_order_schedule_and_liquidations(
                 self.order_actions, self.fill_orders, self.liquidation_fills)?;
         }
+        if !self.expiry_settlements.is_empty() {
+            module = module.with_expiry_settlements(self.expiry_settlements)?;
+        }
         if self.cancel_on_margin_call {
             module = module.with_margin_call_cancellation();
         }
@@ -562,9 +585,9 @@ impl DatedFuturesClearingModule {
         let clearing = FuturesClearingSchedule::new(scope.clone(), opening.currency, sessions)?;
         let reservations = FuturesOrderReservations::new(scope.clone(), opening.currency)?;
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
-        let initial = ReplayState { projection, clearing, next_fill: 0, next_order_action: 0,
+        let initial = ReplayState { projection, clearing, next_fill: 0, next_expiry_settlement: 0, next_order_action: 0,
             reservations, last_clearing: None, native_margin: None, depth: None, last_market_match: None, notifications: Vec::new(), margin_calls: Vec::new(), liquidation_report: None };
-        Ok(Self { venue, account, opening, book, fills, order_actions: Vec::new(), fill_orders: BTreeMap::new(), liquidation_fills: BTreeSet::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
+        Ok(Self { venue, account, opening, book, fills, expiry_settlements: Vec::new(), order_actions: Vec::new(), fill_orders: BTreeMap::new(), liquidation_fills: BTreeSet::new(), deadlines: deadlines.into_iter().collect(), matching: None, equity_sampling: None, cancel_on_margin_call: false, runtime_contract: RefCell::new(None), runtime_cache: RefCell::new(None), runtime_open: Cell::new(false), published_notifications: Cell::new(0), publishing_notifications: Cell::new(false),
             state: RefCell::new(State { committed: initial.clone(), pending: None, failed: false, cash_default: None }),
             initial })
     }
@@ -603,6 +626,8 @@ impl DatedFuturesClearingModule {
             deadlines.insert(action.at());
             if let ScheduledFuturesOrderAction::Reserve(order) = action {
                 ensure!(order.instrument.venue == self.venue && order.at < order.expires_at
+                    && self.expiry_settlements.iter().all(|expiry| expiry.instrument != order.instrument
+                        || (order.expires_at <= expiry.at && order.formula == expiry.formula))
                     && ids.insert(order.id.clone()), "invalid or duplicate scheduled futures order");
                 deadlines.insert(order.expires_at);
             }
@@ -614,6 +639,48 @@ impl DatedFuturesClearingModule {
         self.order_actions = actions;
         self.fill_orders = fill_orders;
         self.liquidation_fills = liquidation_fills;
+        self.deadlines = deadlines.into_iter().collect();
+        Ok(self)
+    }
+
+    /// Schedule explicit cash settlement of every remaining position in each
+    /// expiring contract. No synthetic closing trade or book liquidity is used.
+    ///
+    /// # Errors
+    /// Rejects inconsistent terms, source clocks, duplicate contracts, or
+    /// any confirmed fill or scheduled reservation beyond the contract expiry.
+    pub fn with_expiry_settlements(mut self, mut settlements: Vec<ScheduledFuturesExpiry>)
+        -> anyhow::Result<Self> {
+        ensure!(self.expiry_settlements.is_empty() && settlements.len() <= 10_000
+            && self.state.borrow().committed.projection.revision() == 0,
+            "invalid or repeated futures expiry schedule");
+        let mut instruments = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut deadlines: BTreeSet<_> = self.deadlines.iter().copied().collect();
+        for expiry in &settlements {
+            let terms = self.book.resolve(expiry.instrument, expiry.at, expiry.available_at)?;
+            ensure!(expiry.instrument.venue == self.venue && !expiry.at.is_zero()
+                && !expiry.available_at.is_zero() && expiry.available_at <= expiry.at
+                && !expiry.id.is_empty() && expiry.id.len() <= 256
+                && ids.insert(expiry.id.clone()) && instruments.insert(expiry.instrument)
+                && terms.id == expiry.terms_id && terms.source_sha256 == expiry.source_sha256
+                && self.book.resolve(expiry.instrument, expiry.at, expiry.at)?.id == terms.id
+                && terms.money.currency == self.opening.currency
+                && matches!(terms.money.quotation, QuoteConvention::Points { .. })
+                && expiry.fee_per_contract >= Decimal::ZERO
+                && self.fills.iter().all(|f| f.instrument != expiry.instrument
+                    || (f.at < expiry.at && f.formula == expiry.formula))
+                && self.order_actions.iter().all(|action| match action {
+                    ScheduledFuturesOrderAction::Reserve(order) => order.instrument != expiry.instrument
+                        || (order.expires_at <= expiry.at && order.formula == expiry.formula),
+                    ScheduledFuturesOrderAction::Cancel { .. } => true,
+                }), "invalid sourced futures expiry");
+            terms.money.consideration(expiry.price, Decimal::ONE,
+                nautilus_model::financial::QuantityUnit::Native)?;
+            deadlines.insert(expiry.at);
+        }
+        settlements.sort_by_key(|expiry| (expiry.at, expiry.instrument));
+        self.expiry_settlements = settlements;
         self.deadlines = deadlines.into_iter().collect();
         Ok(self)
     }
@@ -665,6 +732,8 @@ impl DatedFuturesClearingModule {
             "invalid native futures replay contract");
         ensure!(!config.partial || contract.lot_size.as_decimal() == Decimal::ONE,
             "partial futures matching currently requires one-contract lots");
+        ensure!(self.expiry_settlements.iter().all(|expiry| expiry.instrument == contract.id
+            && expiry.at == contract.expiration_ns), "expiry settlement differs from native contract");
         for action in &self.order_actions {
             if let ScheduledFuturesOrderAction::Reserve(order) = action {
                 let terms = self.book.resolve(contract.id, order.at, order.at)?;
@@ -829,6 +898,9 @@ impl DatedFuturesClearingModule {
         }
         let order = lane.submit_intent(command, &self.book, formula, fee_bound, at)?;
         let terms = self.book.resolve(contract.id, at, at)?;
+        ensure!(self.expiry_settlements.iter().all(|expiry| expiry.instrument != order.instrument
+            || (order.expires_at <= expiry.at && order.formula == expiry.formula)),
+            "order contradicts configured futures expiry");
         ensure!(order.instrument == contract.id && contract.ts_init <= at
             && contract.activation_ns <= at && order.expires_at <= contract.expiration_ns
             && terms.money.currency == contract.currency
@@ -1227,8 +1299,44 @@ impl DatedFuturesClearingModule {
     fn next_boundary(&self, state: &ReplayState) -> Option<UnixNanos> {
         self.fills.get(state.next_fill).map(|fill| fill.at).into_iter()
             .chain(state.clearing.next_deadline())
+            .chain(self.expiry_settlements.get(state.next_expiry_settlement).map(|expiry| expiry.at))
             .chain(self.order_actions.get(state.next_order_action).map(ScheduledFuturesOrderAction::at))
             .chain(state.reservations.next_expiry()).min()
+    }
+
+    fn settle_expiries(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
+        while let Some(expiry) = self.expiry_settlements.get(state.next_expiry_settlement)
+            .filter(|expiry| expiry.at == at) {
+            ensure!(!state.reservations.orders().any(|order| order.instrument == expiry.instrument),
+                "active futures reservations at terminal settlement");
+            let positions: BTreeSet<_> = state.projection.positions()
+                .filter(|(_, position)| position.instrument() == expiry.instrument && !position.quantity().is_zero())
+                .map(|(id, _)| id.to_owned()).collect();
+            for id in positions {
+                let position = state.projection.position(&id).context("missing expiry position")?;
+                ensure!(position.treatment() == PositionTreatment::Futures(expiry.formula),
+                    "expiry formula differs from retained position");
+                let key = serde_json::to_vec(&(state.projection.scope(), &expiry.id, &id))?;
+                let event = FinancialEvent {
+                    scope: state.projection.scope().clone(),
+                    event_id: format!("futures-expiry:{}", blake3::hash(&key).to_hex()),
+                    source_sha256: expiry.source_sha256.clone(), effective_at: at, available_at: at,
+                    sequence: state.projection.last_sequence().unwrap_or(0).checked_add(1)
+                        .context("futures expiry sequence overflow")?,
+                    expected_revision: state.projection.revision(),
+                    action: FinancialAction::SettleDerivative(TerminalSettlement {
+                        position_id: id, instrument: expiry.instrument, terms_id: expiry.terms_id.clone(),
+                        authorization_id: expiry.id.clone(), settlement_at: at, mode: SettlementMode::Cash,
+                        settlement_fee_per_contract: expiry.fee_per_contract,
+                        contract: TerminalContract::Future { expiry: at, settlement_price: expiry.price },
+                        delivery: None,
+                    }),
+                };
+                state.projection.apply(&self.book, event)?;
+            }
+            state.next_expiry_settlement += 1;
+        }
+        Ok(())
     }
 
     fn stage(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<ReplayState> {
@@ -1285,6 +1393,7 @@ impl DatedFuturesClearingModule {
                 self.record_liquidation_report(&mut next, at, before, 0, &BTreeMap::new(), true)?;
             }
         }
+        self.settle_expiries(&mut next, at)?;
         self.match_market(&mut next, at)?;
         Ok(next)
     }

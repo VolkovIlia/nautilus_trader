@@ -5470,7 +5470,7 @@ mod tests {
 
     #[rstest]
     fn moex_cash_schedule_historical_futures_json_configuration() {
-        use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig, ScheduledFuturesFill};
+        use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig, ScheduledFuturesFill, ScheduledFuturesExpiry};
         use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
             FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula};
         use rust_decimal::Decimal;
@@ -5498,7 +5498,11 @@ mod tests {
         let config = HistoricalFuturesReplayConfig {
             schema: "nautilus-historical-futures-replay/v1".into(), venue,
             dataset: "json-fixture".into(), opening_cash_nanos: money(1000).amount_nanos.to_string(),
-            terms: vec![terms], fills: vec![fill("open", 2, 1, 100), fill("close", 5, -1, 120)],
+            terms: vec![terms], fills: vec![fill("open", 2, 1, 100)],
+            expiry_settlements: vec![ScheduledFuturesExpiry { id: "final".into(), instrument,
+                terms_id: "future".into(), source_sha256: "a".repeat(64), at: 5_u64.into(),
+                available_at: 5_u64.into(), price: Decimal::from(120), formula,
+                fee_per_contract: Decimal::from(2) }],
             sessions: vec![FuturesClearingSession { id: "day".into(), at: 3_u64.into(),
                 marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
                     source_sha256: "a".repeat(64), available_at: 3_u64.into(), price: Decimal::from(110), formula }] }],
@@ -5975,7 +5979,7 @@ mod tests {
                 historical: HistoricalFuturesReplayConfig {
                     schema: "nautilus-historical-futures-replay/v1".into(), venue,
                     dataset: "futures-test".into(), opening_cash_nanos: money(1000).amount_nanos.to_string(),
-                    terms: vec![terms], fills: vec![], sessions: vec![session], order_actions: vec![],
+                    terms: vec![terms], fills: vec![], sessions: vec![session], expiry_settlements: vec![], order_actions: vec![],
                     fill_orders: Default::default(), liquidation_fills: Default::default(),
                     cancel_on_margin_call: false, equity_sampling: None,
                 },
