@@ -1144,12 +1144,11 @@ impl ExecutionEngine {
                 && client.handles_order_venue(fact.instrument_id.venue),
                 "execution fact outside registered client scope");
         }
-        let delta = self.execution_facts.admit(batch)?;
+        let cache = &self.cache;
+        let delta = self.execution_facts.admit_with(batch, |authoritative| {
+            cache.borrow_mut().save_execution_fact_delta(authoritative)
+        })?;
         if !delta.facts.is_empty() {
-            // Observation authority is independent of position application.
-            // The broker journal remains authoritative for recovery; Cache
-            // persistence does not guarantee a durable transaction.
-            self.cache.borrow_mut().save_execution_fact_delta(&delta)?;
             msgbus::publish_any(
                 nautilus_common::messages::execution::EXECUTION_FACT_TOPIC.into(), &delta);
         }
@@ -1611,7 +1610,17 @@ impl ExecutionEngine {
                         fact.trade_id);
                     continue;
                 }
-                Pending | FeePending => self.apply_retained_execution_fact(client_id, &fact),
+                Pending | FeePending => {
+                    let batch = nautilus_common::messages::execution::ExecutionFactBatch {
+                        client_id,
+                        facts: vec![fact.clone()],
+                    };
+                    if let Err(error) = self.admit_execution_facts(&batch) {
+                        log::error!("Recovered execution {} durable admission failed: {error:#}", fact.trade_id);
+                        break;
+                    }
+                    self.apply_retained_execution_fact(client_id, &fact);
+                }
             }
             match self.execution_fact_application_state(client_id, &fact) {
                 Pending | Applied => log::warn!(

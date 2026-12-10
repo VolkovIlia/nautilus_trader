@@ -492,6 +492,18 @@ pub trait CacheDatabaseAdapter {
     /// Returns an error if adding a generic key/value fails.
     fn add(&self, key: String, value: Bytes) -> anyhow::Result<()>;
 
+    /// Durably admit a complete authoritative observation batch before any
+    /// order, position or account projection can consume it. Queue acceptance
+    /// is not a commit acknowledgement.
+    /// # Errors
+    /// Rejects unsupported backings, conflicts and failed or uncertain commits.
+    fn commit_execution_facts(
+        &self,
+        _batch: &crate::messages::execution::ExecutionFactBatch,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("backing does not support durable execution fact admission")
+    }
+
     /// Adds a currency to the cache.
     ///
     /// # Errors

@@ -239,9 +239,14 @@ impl ExecutionFactIndex {
 
     /// Validate the entire batch before changing the index. Return only new
     /// trades and genuine commission transitions, preserving source order.
-    pub(super) fn admit(&mut self, batch: &ExecutionFactBatch) -> anyhow::Result<ExecutionFactBatch> {
+    pub(super) fn admit_with(
+        &mut self,
+        batch: &ExecutionFactBatch,
+        persist: impl FnOnce(&ExecutionFactBatch) -> anyhow::Result<()>,
+    ) -> anyhow::Result<ExecutionFactBatch> {
         batch.validate()?;
         let mut delta = Vec::new();
+        let mut authoritative = Vec::with_capacity(batch.facts.len());
         let mut additions = 0_usize;
         let mut seen = std::collections::HashSet::with_capacity(batch.facts.len());
         for fact in &batch.facts {
@@ -250,27 +255,36 @@ impl ExecutionFactIndex {
             if let Some((source, prior)) = self.facts.get(&key) {
                 ensure!(*source == batch.client_id && same_execution(prior, fact),
                     "retained execution identity or source changed");
-                if fact.ts_init < prior.ts_init {
-                    // Older snapshots cannot upgrade or replace newer fee authority.
-                    ensure!(!advances(prior.commission, fact.commission)?,
-                        "stale execution commission transition");
-                    continue;
-                }
-                if advances(prior.commission, fact.commission)? {
+                let upgrade = advances(prior.commission, fact.commission)?;
+                ensure!(!upgrade || fact.ts_init >= prior.ts_init,
+                    "stale execution commission transition");
+                if upgrade {
                     delta.push(fact.clone());
+                    authoritative.push(fact.clone());
+                } else {
+                    authoritative.push(prior.clone());
                 }
             } else {
                 additions += 1;
                 delta.push(fact.clone());
+                authoritative.push(fact.clone());
             }
         }
         ensure!(self.facts.len().saturating_add(additions) <= MAX_FACTS,
             "execution observation index capacity exceeded");
+        // Persist before publishing the delta. A failed barrier leaves the
+        // old index intact and an identical retry still eligible.
+        persist(&ExecutionFactBatch { client_id: batch.client_id, facts: authoritative })?;
         for fact in &delta {
             self.facts.insert((fact.account_id, fact.instrument_id, fact.trade_id),
                 (batch.client_id, fact.clone()));
         }
         Ok(ExecutionFactBatch { client_id: batch.client_id, facts: delta })
+    }
+
+    #[cfg(test)]
+    fn admit(&mut self, batch: &ExecutionFactBatch) -> anyhow::Result<ExecutionFactBatch> {
+        self.admit_with(batch, |_| Ok(()))
     }
 }
 
@@ -288,6 +302,27 @@ mod tests {
             commission: FillCommission::Unknown, liquidity_side: LiquiditySide::NoLiquiditySide,
             client_order_id: None, venue_position_id: None, ts_event: 10_u64.into(), ts_init: 11_u64.into(),
         }] }
+    }
+
+    #[test]
+    fn failed_execution_fact_barrier_leaves_index_unchanged() {
+        let mut index = ExecutionFactIndex::default();
+        let mut batch = batch();
+        assert!(index.admit_with(&batch, |_| anyhow::bail!("injected storage failure")).is_err());
+        assert!(index.checkpoint().is_empty());
+        index.admit(&batch).unwrap();
+        let previous = index.checkpoint();
+        batch.facts[0].commission = FillCommission::Final(Money::new(1.0, Currency::USD()));
+        batch.facts[0].ts_init = 12_u64.into();
+        assert!(index.admit_with(&batch, |_| anyhow::bail!("commit acknowledgement lost")).is_err());
+        assert_eq!(index.checkpoint(), previous);
+        assert_eq!(index.admit(&batch).unwrap().facts.len(), 1);
+        let mut stale = batch.clone();
+        stale.facts[0].commission = FillCommission::Unknown;
+        assert!(index.admit_with(&stale, |effective| {
+            assert_eq!(effective, &batch);
+            Ok(())
+        }).unwrap().facts.is_empty());
     }
 
     #[test]

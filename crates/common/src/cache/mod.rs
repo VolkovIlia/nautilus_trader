@@ -2938,19 +2938,26 @@ impl Cache {
             .transpose()
     }
 
-    /// Persist only changed execution observations, one stable key per trade.
-    /// The legacy v1 checkpoint remains a migration baseline.
-    ///
+    /// Commit the authoritative facts before changing the general cache.
+    /// Repeated observations also pass the barrier, including legacy v1
+    /// checkpoint rows which may not have a durable v2 record yet.
     /// # Errors
-    /// Returns serialization or cache validation errors.
+    /// Rejects invalid batches and unsupported or failed durable writes.
     pub fn save_execution_fact_delta(
         &mut self,
         batch: &crate::messages::execution::ExecutionFactBatch,
     ) -> anyhow::Result<()> {
-        for fact in &batch.facts {
+        batch.validate()?;
+        let rows = batch.facts.iter().map(|fact| {
             let key = execution_fact_storage_key(fact);
             let value = Bytes::from(serde_json::to_vec(&(batch.client_id, fact))?);
-            self.add(&key, value)?;
+            Ok((key, value))
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        if let Some(database) = &self.database {
+            database.commit_execution_facts(batch)?;
+        }
+        for (key, value) in rows {
+            self.general.insert(key, value);
         }
         Ok(())
     }

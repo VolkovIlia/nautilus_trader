@@ -4110,8 +4110,10 @@ mod serial_tests {
         ).await.unwrap_err();
         assert!(format!("{error:#}").contains("stale execution commission transition"), "{error:#}");
 
-        database.add(logical_key, Bytes::from(serde_json::to_vec(&(client, &fact)).unwrap())).unwrap();
-        database.load_full_recovery().await.unwrap();
+        let authoritative = nautilus_common::messages::execution::ExecutionFactBatch {
+            client_id: client, facts: vec![fact.clone()],
+        };
+        database.commit_execution_facts(&authoritative).unwrap();
         let final_bytes = serde_json::to_vec(&(client, &fact)).unwrap();
 
         // Ordinary cache writes cannot remove or downgrade the final fact.
@@ -4132,6 +4134,27 @@ mod serial_tests {
         let durable: Vec<u8> = sqlx::query_scalar("SELECT value FROM general WHERE id = $1")
             .bind(&storage_key).fetch_one(&database.pool).await.unwrap();
         assert_eq!(durable, final_bytes);
+
+        // A conflicting second row rolls back the first row, not just its
+        // own update. The new key sorts before the existing trade's key.
+        let mut new_fact = fact.clone();
+        new_fact.trade_id = TradeId::from("A-PG-FEE-FLIP");
+        let new_logical = nautilus_common::cache::execution_fact_storage_key_for(
+            account_id, instrument.id(), new_fact.trade_id,
+        );
+        let new_key = format!("cache-database:trader:{}:{trader}:general:{new_logical}", trader.as_str().len());
+        assert!(new_key < storage_key);
+        let rejected = nautilus_common::messages::execution::ExecutionFactBatch {
+            client_id: client, facts: vec![changed_fee, new_fact],
+        };
+        let error = DatabaseQueries::commit_execution_facts(
+            &database.pool, trader, &rejected,
+        ).await.unwrap_err();
+        assert!(format!("{error:#}").contains("final execution commission changed"), "{error:#}");
+        let absent: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM general WHERE id = $1)")
+            .bind(&new_key).fetch_one(&database.pool).await.unwrap();
+        assert!(absent);
+        database.commit_execution_facts(&authoritative).unwrap();
 
         // A correct total with swapped allocations is not a valid broker fee.
         let mut swapped_reported = before.clone();

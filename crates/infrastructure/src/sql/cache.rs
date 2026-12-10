@@ -781,6 +781,10 @@ enum WriteCommand {
         previous_positions: Vec<PositionSnapshot>,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
+    ExecutionFacts {
+        batch: nautilus_common::messages::execution::ExecutionFactBatch,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    },
     ReadRecovery(tokio::sync::oneshot::Sender<anyhow::Result<FinancialRecoveryRows>>),
     Flush(tokio::sync::oneshot::Sender<anyhow::Result<()>>),
 }
@@ -788,7 +792,7 @@ enum WriteCommand {
 impl WriteCommand {
     fn is_recovery_control(&self) -> bool {
         matches!(self, Self::ReadRecovery(_) | Self::Flush(_) | Self::FeeSettlement { .. }
-            | Self::PositionFeeSettlement { .. } | Self::Query(DatabaseQuery::Close))
+            | Self::PositionFeeSettlement { .. } | Self::ExecutionFacts { .. } | Self::Query(DatabaseQuery::Close))
     }
 }
 
@@ -1134,6 +1138,17 @@ async fn handle_query(
                     pool, trader_id, positions, previous_positions,
                 ).await
             };
+            acknowledge_fee_settlement(buffer, reply, result);
+            return ControlFlow::Continue(());
+        }
+        WriteCommand::ExecutionFacts { batch, reply } => {
+            drain_buffer(pool, trader_id, buffer).await;
+            let result = if let Some(error) = &buffer.first_write_failure {
+                Err(anyhow::anyhow!("execution fact admission blocked by earlier writer failure: {error}"))
+            } else {
+                DatabaseQueries::commit_execution_facts(pool, *trader_id, &batch).await
+            };
+            // Use the same sticky fence for any failed or uncertain commit.
             acknowledge_fee_settlement(buffer, reply, result);
             return ControlFlow::Continue(());
         }
@@ -1577,6 +1592,19 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
             format!("{}{key}", trader_general_key_prefix(self.trader_id)),
             value,
         )
+    }
+
+    fn commit_execution_facts(
+        &self,
+        batch: &nautilus_common::messages::execution::ExecutionFactBatch,
+    ) -> anyhow::Result<()> {
+        batch.validate()?;
+        let batch = batch.clone();
+        block_on_nautilus_with(|| async {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            self.tx.send(WriteCommand::ExecutionFacts { batch, reply })?;
+            result.await?
+        })
     }
 
     fn add_currency(&self, currency: &Currency) -> anyhow::Result<()> {
@@ -2222,6 +2250,8 @@ async fn drain_buffer(pool: &PgPool, trader_id: &TraderId, buffer: &mut WriteBuf
             }
             WriteCommand::FeeSettlement { .. } | WriteCommand::PositionFeeSettlement { .. } =>
                 unreachable!("fee settlement runs before buffering"),
+            WriteCommand::ExecutionFacts { .. } =>
+                unreachable!("execution fact admission runs before buffering"),
             WriteCommand::ReadRecovery(_) => unreachable!("ReadRecovery runs before buffering"),
             WriteCommand::Flush(_) => unreachable!("Flush runs before buffering"),
         };

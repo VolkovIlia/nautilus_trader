@@ -178,7 +178,10 @@ impl DatabaseQueries {
         if let Some(logical_key) = scoped_general_key(&key)
             && logical_key.starts_with("execution.fact_index.v2:")
         {
-            return Self::advance_execution_fact(pool, &key, logical_key, &value).await;
+            let mut transaction = pool.begin().await?;
+            Self::advance_execution_fact(&mut transaction, &key, logical_key, &value, false).await?;
+            transaction.commit().await?;
+            return Ok(());
         }
         anyhow::ensure!(!key.starts_with("execution.fact_index.v2:"),
             "execution facts require trader-scoped storage");
@@ -188,30 +191,30 @@ impl DatabaseQueries {
     // Serialize first admission and all upgrades at the row itself. Generic
     // last-write-wins storage is not valid for authoritative execution facts.
     async fn advance_execution_fact(
-        pool: &PgPool,
+        transaction: &mut Transaction<'_, Postgres>,
         key: &str,
         logical_key: &str,
         value: &[u8],
+        require_authoritative: bool,
     ) -> anyhow::Result<()> {
         let (client, fact): (ClientId, ExecutionFillFact) = serde_json::from_slice(value)?;
         fact.validate()?;
         anyhow::ensure!(execution_fact_storage_key_for(fact.account_id, fact.instrument_id, fact.trade_id)
             == logical_key, "execution fact storage identity mismatch");
 
-        let mut transaction = pool.begin().await?;
         let inserted = sqlx::query(
             "INSERT INTO general (id, value) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
         )
         .bind(key)
         .bind(value)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
         if inserted.rows_affected() == 0 {
             let previous: Vec<u8> = sqlx::query_scalar(
                 "SELECT value FROM general WHERE id = $1 FOR UPDATE",
             )
             .bind(key)
-            .fetch_one(&mut *transaction)
+            .fetch_one(&mut **transaction)
             .await?;
             let (prior_client, prior): (ClientId, ExecutionFillFact) = serde_json::from_slice(&previous)?;
             prior.validate()?;
@@ -222,15 +225,40 @@ impl DatabaseQueries {
             let advances = prior.commission.advances_to(fact.commission)?;
             anyhow::ensure!(!advances || fact.ts_init >= prior.ts_init,
                 "stale execution commission transition");
+            anyhow::ensure!(!require_authoritative || advances || prior == fact,
+                "durable execution authority differs from proposed state; reload canonical facts");
             if advances {
                 sqlx::query("UPDATE general SET value = $2 WHERE id = $1")
                     .bind(key)
                     .bind(value)
-                    .execute(&mut *transaction)
+                    .execute(&mut **transaction)
                     .await?;
             }
             // Exact replays, stale duplicate observations, and weaker fee
             // authority leave the original stored bytes and clock unchanged.
+        }
+        Ok(())
+    }
+
+    /// Commit an entire bounded batch before acknowledging financial admission.
+    /// # Errors
+    /// Rejects inconsistent identities, stale authority or any failed write.
+    pub async fn commit_execution_facts(
+        pool: &PgPool,
+        trader_id: TraderId,
+        batch: &nautilus_common::messages::execution::ExecutionFactBatch,
+    ) -> anyhow::Result<()> {
+        batch.validate()?;
+        let mut rows = batch.facts.iter().map(|fact| {
+            (execution_fact_storage_key_for(fact.account_id, fact.instrument_id, fact.trade_id), fact)
+        }).collect::<Vec<_>>();
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let prefix = trader_general_key_prefix(trader_id);
+        let mut transaction = pool.begin().await?;
+        for (logical, fact) in rows {
+            let key = format!("{prefix}{logical}");
+            let value = serde_json::to_vec(&(batch.client_id, fact))?;
+            Self::advance_execution_fact(&mut transaction, &key, &logical, &value, true).await?;
         }
         transaction.commit().await?;
         Ok(())
