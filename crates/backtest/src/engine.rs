@@ -605,6 +605,47 @@ impl BacktestEngine {
         Ok(module)
     }
 
+    /// Configure one standard mixed strategy from explicit native definitions,
+    /// historical L3 and data-only fee/settlement policies.
+    ///
+    /// # Errors
+    /// Rejects invalid configuration, conflicting routes or unsupported definitions.
+    pub fn add_mixed_strategy_replay(&mut self, config: crate::modules::dated_mixed::MixedStrategyReplayConfig,
+        definitions: Vec<InstrumentAny>) -> anyhow::Result<()> {
+        use nautilus_common::messages::execution::futures::FuturesCommandLane;
+        let lane = FuturesCommandLane { trader_id: self.config.trader_id(),
+            strategy_id: config.strategy_id, client_id: config.client_id };
+        let (historical, evidence) = config.build(&definitions)?;
+        anyhow::ensure!(self.run_id.is_none() && !self.venues.contains_key(&historical.venue),
+            "configure a new mixed strategy venue before running");
+        {
+            let risk = self.kernel.risk_engine.borrow();
+            let execution = self.kernel.exec_engine.borrow();
+            let cache = self.kernel.cache.borrow();
+            anyhow::ensure!(definitions.iter().all(|definition| {
+                let id = definition.id();
+                cache.instrument(&id).is_none()
+                    && !risk.has_mixed_submit_route(id) && !risk.has_bond_submit_route(id)
+                    && !risk.has_futures_submit_route(id) && !execution.has_mixed_cancel_route(id)
+                    && !execution.has_bond_cancel_route(id) && !execution.has_futures_cancel_route(id)
+            }), "mixed strategy requires fresh instrument and route ownership");
+        }
+        let runtime = self.add_mixed_runtime_replay(historical, lane)?;
+        self.register_mixed_strategy_routes(&runtime, definitions,
+            Rc::new(move |command, at| evidence.submission(command, at)))
+    }
+
+    /// Parse the versioned data-only mixed strategy configuration.
+    ///
+    /// # Errors
+    /// Rejects oversized/invalid JSON and incompatible native definitions.
+    pub fn add_mixed_strategy_replay_json(&mut self, config_json: &str,
+        definitions: Vec<InstrumentAny>) -> anyhow::Result<()> {
+        anyhow::ensure!(config_json.len() <= 128 * 1024 * 1024,
+            "mixed strategy configuration size limit exceeded");
+        self.add_mixed_strategy_replay(serde_json::from_str(config_json)?, definitions)
+    }
+
     /// Decode a versioned historical mixed configuration before registering a venue.
     ///
     /// # Errors

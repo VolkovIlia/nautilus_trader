@@ -180,6 +180,149 @@ impl HistoricalMixedReplayConfig {
     }
 }
 
+/// The native economic treatment of a strategy instrument is explicit, never
+/// inferred from its symbol or from the fee policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MixedStrategyInstrumentTreatment {
+    Stock,
+    PremiumOption,
+    Futures(VariationFormula),
+    Bond,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedStrategyInstrument {
+    pub instrument: InstrumentId,
+    pub treatment: MixedStrategyInstrumentTreatment,
+}
+
+/// Versioned data-only configuration for native strategy dispatch. Historical
+/// actions are restricted to depth, fee policies and published bond evidence.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedStrategyReplayConfig {
+    pub schema: String,
+    pub historical: HistoricalMixedReplayConfig,
+    pub strategy_id: nautilus_model::identifiers::StrategyId,
+    pub client_id: Option<nautilus_model::identifiers::ClientId>,
+    pub instruments: Vec<MixedStrategyInstrument>,
+}
+
+#[derive(Debug)]
+pub(crate) struct MixedStrategyEvidence {
+    policies: BTreeMap<InstrumentId, (MixedStrategyInstrumentTreatment, MixedAutoMatchPolicy)>,
+    bonds: BTreeMap<InstrumentId, nautilus_model::instruments::Bond>,
+    settlements: BTreeMap<(InstrumentId, UnixNanos), MixedBondSettlementEvidence>,
+}
+
+impl MixedStrategyReplayConfig {
+    pub(crate) fn build(self, definitions: &[InstrumentAny])
+        -> anyhow::Result<(MixedReplayConfig, MixedStrategyEvidence)> {
+        use nautilus_model::enums::InstrumentClass;
+        ensure!(self.schema == "nautilus-mixed-strategy-replay/v1"
+            && !definitions.is_empty() && definitions.len() <= 4096
+            && definitions.len() == self.instruments.len(),
+            "invalid mixed strategy replay schema or instrument inventory");
+        let config = self.historical.into_config()?;
+        let mut fees = BTreeMap::new();
+        let mut settlements = BTreeMap::new();
+        let mut markets = BTreeSet::new();
+        for action in &config.actions {
+            match action {
+                MixedReplayAction::MarketDelta(delta) => { markets.insert(delta.instrument_id); }
+                MixedReplayAction::EnableAutoMatch(policy) => {
+                    ensure!(fees.insert(policy.instrument, policy.clone()).is_none(),
+                        "duplicate mixed strategy fee policy");
+                }
+                MixedReplayAction::BondSettlementEvidence(evidence) => {
+                    ensure!(settlements.insert((evidence.instrument, evidence.trade_at), evidence.clone()).is_none(),
+                        "duplicate mixed strategy bond publication");
+                }
+                _ => anyhow::bail!("mixed strategy replay cannot contain scheduled order or fill actions"),
+            }
+        }
+        let rules: BTreeMap<_, _> = self.instruments.iter()
+            .map(|rule| (rule.instrument, rule.treatment)).collect();
+        let ids: BTreeSet<_> = definitions.iter().map(Instrument::id).collect();
+        ensure!(ids.len() == definitions.len() && rules.len() == ids.len()
+            && markets == ids && fees.len() == ids.len(),
+            "mixed strategy instruments must match depth, definitions and fee policies");
+        let mut policies = BTreeMap::new();
+        let mut bonds = BTreeMap::new();
+        for definition in definitions {
+            let id = definition.id();
+            let treatment = *rules.get(&id).context("missing mixed strategy treatment")?;
+            let fee = fees.remove(&id).context("missing mixed strategy fee policy")?;
+            ensure!(id.venue == config.venue && definition.settlement_currency() == config.opening.currency,
+                "mixed strategy definition venue or settlement currency mismatch");
+            let expected = match treatment {
+                MixedStrategyInstrumentTreatment::Stock => InstrumentClass::Spot,
+                MixedStrategyInstrumentTreatment::PremiumOption => InstrumentClass::Option,
+                MixedStrategyInstrumentTreatment::Futures(_) => InstrumentClass::Future,
+                MixedStrategyInstrumentTreatment::Bond => InstrumentClass::Bond,
+            };
+            ensure!(definition.instrument_class() == expected, "mixed strategy treatment differs from native definition");
+            if let InstrumentAny::Bond(bond) = definition {
+                ensure!(settlements.keys().any(|(instrument, _)| *instrument == id),
+                    "mixed strategy bond requires published settlement evidence");
+                bonds.insert(id, bond.clone());
+            }
+            ensure!(config.terms.iter().filter(|terms| terms.instrument == id).all(|terms| {
+                let quotation = terms.money.quotation;
+                match treatment {
+                    MixedStrategyInstrumentTreatment::Stock => matches!(quotation, QuoteConvention::CurrencyPerUnit),
+                    MixedStrategyInstrumentTreatment::PremiumOption =>
+                        matches!(quotation, QuoteConvention::CurrencyPerUnit | QuoteConvention::Points { .. }),
+                    MixedStrategyInstrumentTreatment::Futures(_) => matches!(quotation, QuoteConvention::Points { .. }),
+                    MixedStrategyInstrumentTreatment::Bond => matches!(quotation, QuoteConvention::CleanPercent { .. }),
+                }
+            }), "mixed strategy quotation differs from configured treatment");
+            policies.insert(id, (treatment, fee));
+        }
+        ensure!(settlements.keys().all(|(id, _)| bonds.contains_key(id)),
+            "bond settlement evidence supplied for non-bond strategy instrument");
+        for mark in config.clearing.iter().flat_map(|session| &session.marks) {
+            ensure!(rules.get(&mark.instrument) == Some(&MixedStrategyInstrumentTreatment::Futures(mark.formula)),
+                "clearing mark differs from mixed strategy variation formula");
+        }
+        Ok((config, MixedStrategyEvidence { policies, bonds, settlements }))
+    }
+}
+
+impl MixedStrategyEvidence {
+    pub(crate) fn submission(&self, command: &SubmitOrder, at: UnixNanos)
+        -> anyhow::Result<(MixedRuntimeTreatment, ExactMoney)> {
+        let (treatment, policy) = self.policies.get(&command.instrument_id)
+            .context("unregistered mixed strategy instrument")?;
+        ensure!(policy.at <= at, "mixed strategy fee policy not yet visible");
+        let quantity = command.order_init.quantity.as_decimal();
+        ensure!(quantity > Decimal::ZERO && quantity.fract().is_zero(),
+            "mixed strategy requires positive whole native units");
+        let units = quantity.to_i128().context("mixed strategy order quantity overflow")?;
+        let fee = ExactMoney { currency: policy.fee_per_unit.currency,
+            amount_nanos: policy.fee_per_unit.amount_nanos.checked_mul(units)
+                .context("mixed strategy fee ceiling overflow")? };
+        let treatment = match treatment {
+            MixedStrategyInstrumentTreatment::Stock => MixedRuntimeTreatment::Cash(PositionTreatment::Spot),
+            MixedStrategyInstrumentTreatment::PremiumOption => MixedRuntimeTreatment::Cash(PositionTreatment::PremiumOption),
+            MixedStrategyInstrumentTreatment::Futures(formula) => MixedRuntimeTreatment::Futures(*formula),
+            MixedStrategyInstrumentTreatment::Bond => {
+                let evidence = self.settlements.get(&(command.instrument_id, at))
+                    .context("missing point-in-time bond settlement publication")?;
+                ensure!(evidence.available_at <= at, "future bond settlement publication");
+                let price = command.order_init.price.context("missing bond clean limit")?.as_decimal();
+                MixedRuntimeTreatment::Bond {
+                    bond: self.bonds.get(&command.instrument_id).context("missing bond definition")?.clone(),
+                    limit: evidence.quote(price), source_sha256: policy.source_sha256.clone(),
+                }
+            }
+        };
+        Ok((treatment, fee))
+    }
+}
+
 /// Exact dedicated history; native generic position statistics are not used.
 #[derive(Clone, Debug)]
 pub struct MixedRunReport {

@@ -304,6 +304,16 @@ impl PyBacktestEngine {
         self.0.add_historical_mixed_replay_json(config_json).map_err(to_pyvalue_err)
     }
 
+    /// Adds a native mixed strategy venue using data-only historical policies.
+    /// The strategy submits ordinary explicit-position GTD limit orders.
+    #[pyo3(name = "add_mixed_strategy_replay_json")]
+    fn py_add_mixed_strategy_replay_json(&mut self, py: Python, config_json: &str,
+        instruments: Vec<Py<PyAny>>) -> PyResult<()> {
+        let definitions = instruments.into_iter().map(|instrument| pyobject_to_instrument_any(py, instrument))
+            .collect::<PyResult<Vec<_>>>()?;
+        self.0.add_mixed_strategy_replay_json(config_json, definitions).map_err(to_pyvalue_err)
+    }
+
     /// Adds an isolated historical futures replay from a versioned JSON
     /// configuration containing sourced terms, fills and clearing sessions.
     /// No ordinary strategy orders are routed to this venue.
