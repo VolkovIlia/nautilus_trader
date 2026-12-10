@@ -215,6 +215,31 @@ struct ReservationCheckpoint {
     fx_margin_marks: BTreeMap<String, FxMarginMark>,
 }
 
+/// Trusted pointer to one immutable recovery package. The durable owner
+/// must update this record with a transactional compare-and-swap.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryHead {
+    generation: u64,
+    revision: u64,
+    at: UnixNanos,
+    digest: String,
+    scope: FinancialScope,
+}
+
+impl RecoveryHead {
+    #[must_use]
+    pub const fn generation(&self) -> u64 { self.generation }
+    #[must_use]
+    pub const fn revision(&self) -> u64 { self.revision }
+    #[must_use]
+    pub const fn at(&self) -> UnixNanos { self.at }
+    #[must_use]
+    pub fn digest(&self) -> &str { &self.digest }
+    #[must_use]
+    pub fn scope(&self) -> &FinancialScope { &self.scope }
+}
+
 /// In-memory reservation owner. Intents and cancellations are not journaled
 /// by FinancialProjection. A separate durable owner must atomically persist
 /// the financial archive and reservation checkpoint with trusted commitments.
@@ -505,6 +530,56 @@ impl FuturesOrderReservations {
             && blake3::hash(&bytes).to_hex().as_str() == digest,
             "recovery file size or digest mismatch");
         Ok(bytes)
+    }
+
+    /// Prepare a monotonic successor to a trusted recovery head. The package
+    /// is durable before the candidate is returned. The caller must commit
+    /// the candidate using compare-and-swap against the exact prior head.
+    /// A failed compare-and-swap leaves only an unreferenced immutable package.
+    ///
+    /// # Errors
+    /// Rejects regressing clocks or revisions, changed scope and divergent
+    /// financial history. Does not publish a mutable latest pointer.
+    #[cfg(unix)]
+    pub fn prepare_recovery_head(&self, directory: &std::path::Path,
+        projection: &FinancialProjection, book: &TermsBook, at: UnixNanos,
+        prior: Option<&RecoveryHead>) -> anyhow::Result<RecoveryHead> {
+        let generation = if let Some(head) = prior {
+            ensure!(&head.scope == projection.scope() && head.generation > 0
+                && head.revision <= projection.revision() && head.at <= at,
+                "regressing recovery head");
+            let (previous, previous_book, _) = Self::load_recovery_package(
+                directory, &head.digest, &head.scope, head.revision, head.at)?;
+            let (_, _, opening, events) = projection.replay_parts();
+            let (_, _, previous_opening, previous_events) = previous.replay_parts();
+            ensure!(opening == previous_opening && events.starts_with(&previous_events),
+                "recovery history diverges from trusted head");
+            let versions = book.ordered_versions();
+            ensure!(previous_book.ordered_versions().iter().all(|version|
+                versions.iter().any(|candidate| candidate == version)),
+                "recovery terms history diverges from trusted head");
+            head.generation.checked_add(1).context("recovery generation overflow")?
+        } else { 1 };
+        let digest = self.persist_recovery_package(directory, projection, book, at)?;
+        if let Some(head) = prior {
+            // Exact retries do not consume a generation.
+            if head.digest == digest { return Ok(head.clone()); }
+        }
+        Ok(RecoveryHead { generation, revision: projection.revision(), at,
+            digest, scope: projection.scope().clone() })
+    }
+
+    /// Restore the exact generation selected by a trusted durable owner.
+    ///
+    /// # Errors
+    /// Rejects a stale generation or any invalid package.
+    #[cfg(unix)]
+    pub fn load_recovery_head(directory: &std::path::Path, head: &RecoveryHead,
+        minimum_generation: u64, expected_scope: &FinancialScope)
+        -> anyhow::Result<(FinancialProjection, TermsBook, Self)> {
+        ensure!(head.generation > 0 && head.generation >= minimum_generation
+            && &head.scope == expected_scope, "stale or foreign recovery head");
+        Self::load_recovery_package(directory, &head.digest, expected_scope, head.revision, head.at)
     }
 
     /// Restore only the package named by an independently trusted digest.
@@ -1640,6 +1715,24 @@ mod tests {
                 directory.path(), &persisted, &scope, 1, at).unwrap();
             assert_eq!(disk_orders.collateral(&disk_wallet, &disk_book, at).unwrap(), snapshot);
             assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+            let head = recovered_orders.prepare_recovery_head(directory.path(),
+                &recovered_wallet, &recovered_book, at, None).unwrap();
+            assert_eq!(head.generation(), 1);
+            assert_eq!(head.digest(), persisted);
+            assert_eq!(recovered_orders.prepare_recovery_head(directory.path(),
+                &recovered_wallet, &recovered_book, at, Some(&head)).unwrap(), head);
+            let mut canceled = disk_orders;
+            canceled.cancel("partial", at).unwrap();
+            let successor = canceled.prepare_recovery_head(directory.path(),
+                &disk_wallet, &disk_book, at, Some(&head)).unwrap();
+            assert_eq!(successor.generation(), 2);
+            assert_eq!(successor.revision(), head.revision());
+            assert_ne!(successor.digest(), head.digest());
+            assert!(FuturesOrderReservations::load_recovery_head(
+                directory.path(), &head, 2, &scope).is_err());
+            let (_, _, restored_canceled) = FuturesOrderReservations::load_recovery_head(
+                directory.path(), &successor, 2, &scope).unwrap();
+            assert!(restored_canceled.order("partial").is_none());
             assert!(FuturesOrderReservations::load_recovery_package(
                 directory.path(), "../invalid", &scope, 1, at).is_err());
             assert!(FuturesOrderReservations::load_recovery_package(
