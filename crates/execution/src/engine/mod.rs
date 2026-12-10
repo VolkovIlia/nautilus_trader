@@ -1345,7 +1345,16 @@ impl ExecutionEngine {
             return Applied;
         }
         match fact.commission {
-            FillCommission::Final(fee) if !missing_fee && commission == Some(fee) => Settled,
+            FillCommission::Final(fee) if !missing_fee && commission == Some(fee) => {
+                let Some(account) = cache.account(&fact.account_id) else { return FeePending; };
+                if account.calculated_account_state() && source.commission.is_none() {
+                    let key = Self::deferred_fee_key(fact.instrument_id, fact.trade_id);
+                    if account.deferred_commission_posting(&key) != Some(fee) {
+                        return FeePending;
+                    }
+                }
+                Settled
+            }
             _ => FeePending,
         }
     }
@@ -1723,10 +1732,7 @@ impl ExecutionEngine {
             }), "fee-only posting requires original execution without commission");
             account.cloned()
         };
-        let instrument = report.instrument_id.to_string();
-        let trade = report.trade_id.to_string();
-        let key = format!("execution.fee.v1:{}:{instrument}{}:{trade}",
-            instrument.len(), trade.len());
+        let key = Self::deferred_fee_key(report.instrument_id, report.trade_id);
         let ts_init = self.clock.borrow().timestamp_ns();
         let state = account.settle_deferred_commission(&key, report.commission, ts_init)?;
         self.cache.borrow_mut().update_account_and_positions_for_fee_settlement(account, positions)?;
@@ -1734,6 +1740,12 @@ impl ExecutionEngine {
             msgbus::publish_account_state(format!("events.account.{}", state.account_id).into(), &state);
         }
         Ok(())
+    }
+
+    fn deferred_fee_key(instrument_id: InstrumentId, trade_id: TradeId) -> String {
+        let instrument = instrument_id.to_string();
+        let trade = trade_id.to_string();
+        format!("execution.fee.v1:{}:{instrument}{}:{trade}", instrument.len(), trade.len())
     }
 
     fn publish_observed_fee_position(
