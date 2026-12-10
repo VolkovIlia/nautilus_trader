@@ -2116,6 +2116,89 @@ mod tests {
     }
 
     #[test]
+    fn mixed_foreign_dividend_values_claim_and_pays_net_withholding() {
+        use super::super::dated_dividend::SettlementWindow;
+        use nautilus_portfolio::futures::{FuturesFxMark, FuturesMark};
+        let venue = Venue::from("MOEX");
+        let rub: Currency = "RUB".parse().unwrap();
+        let usd: Currency = "USD".parse().unwrap();
+        let stock = InstrumentId::from("USDSTOCK.MOEX");
+        let scope = FinancialScope { dataset: "mixed-foreign-dividend".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let money = |currency, v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let terms = DatedTerms { id: "stock".into(), instrument: stock,
+            effective_from: 1_u64.into(), effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None, money: MoneyTerms {
+                currency: usd, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates::default() } };
+        let fill = |id: &str, at: u64, seq: u64, delta: i64| MixedReplayAction::Financial(
+            FinancialEvent { scope: scope.clone(), event_id: id.into(), source_sha256: "b".repeat(64),
+                effective_at: at.into(), available_at: at.into(), sequence: seq, expected_revision: seq - 1,
+                action: FinancialAction::Fill { position_id: "stock".into(), instrument: stock,
+                    terms_id: "stock".into(), treatment: PositionTreatment::Spot, trade_id: id.into(),
+                    delta: Decimal::from(delta), price: Decimal::from(2), accrued_per_bond: None,
+                    commission: money(usd, 0) } });
+        let dividend = DatedDividend { claim_id: "div".into(), instrument: stock,
+            terms_id: "stock".into(), source_sha256: "a".repeat(64), available_at: 1_u64.into(),
+            history_start: 1_u64.into(), record_at: 5_u64.into(), ex_at: 4_u64.into(), payment_at: 8_u64.into(),
+            amount_per_unit: Decimal::ONE, calendar_id: "calendar".into(),
+            windows: vec![SettlementWindow { from: 2_u64.into(), until: 4_u64.into(),
+                settled_at: 4_u64.into() }] };
+        let config = |tax| MixedReplayConfig { venue, dataset: scope.dataset.clone(), opening: money(rub, 1000),
+            terms: vec![terms.clone()], clearing: vec![], samples: vec![], max_mark_age_ns: 0,
+            actions: vec![
+                MixedReplayAction::FxConversion(MixedFxConversion { id: "buy-usd".into(),
+                    at: 2_u64.into(), available_at: 2_u64.into(), source_sha256: "c".repeat(64),
+                    foreign: money(usd, 10), rub_per_unit: Decimal::from(90), commission: money(rub, 0) }),
+                fill("buy", 3, 2, 2),
+                MixedReplayAction::DividendWithTax { dividend: dividend.clone(),
+                    withholding: MixedDividendWithholding { tax, source_sha256: "d".repeat(64),
+                        available_at: 8_u64.into() } },
+                fill("sell", 6, 4, -2),
+            ] };
+        assert!(DatedMixedModule::new(config(money(rub, 1))).is_err());
+        let marks = |at: u64, open: bool| {
+            let time = UnixNanos::from(at);
+            let mut marks = vec![MixedMark::Fx(FuturesFxMark { currency: usd,
+                source_sha256: "e".repeat(64), observed_at: time, available_at: time,
+                rub_per_unit: Decimal::from(90) })];
+            if open {
+                marks.push(MixedMark::Other(FuturesMark { instrument: stock, terms_id: "stock".into(),
+                    source_sha256: "e".repeat(64), observed_at: time, available_at: time,
+                    price: Decimal::from(2), formula: VariationFormula::PriceDifferenceCurrentPointValue }));
+            }
+            marks
+        };
+        let module = DatedMixedModule::new(config(money(usd, 1))).unwrap();
+        let converted = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let bought = module.stage(&converted, 3_u64.into()).unwrap();
+        let detached = module.stage(&bought, 5_u64.into()).unwrap();
+        let value = value_account(&detached.projection, &detached.orders, &module.book,
+            module.account, rub, &marks(5, true), 5_u64.into(), 0).unwrap();
+        assert_eq!(value.detached_rights_value_nanos, money(rub, 180).amount_nanos);
+        assert_eq!(value.equity_nanos, money(rub, 1180).amount_nanos);
+        let sold = module.stage(&detached, 6_u64.into()).unwrap();
+        let paid = module.stage(&sold, 8_u64.into()).unwrap();
+        assert_eq!(paid.projection.balance(usd), Some(money(usd, 11).amount_nanos));
+        assert_eq!(paid.projection.balance(rub), Some(money(rub, 100).amount_nanos));
+        let value = value_account(&paid.projection, &paid.orders, &module.book,
+            module.account, rub, &marks(8, false), 8_u64.into(), 0).unwrap();
+        assert_eq!(value.detached_rights_value_nanos, 0);
+        assert_eq!(value.realized_nanos, money(rub, 90).amount_nanos);
+        assert_eq!(value.equity_nanos, money(rub, 1090).amount_nanos);
+        assert_eq!(paid.projection.revision(), 5);
+        let invalid = DatedMixedModule::new(config(money(usd, 3))).unwrap();
+        let converted = invalid.stage(&invalid.initial, 2_u64.into()).unwrap();
+        let bought = invalid.stage(&converted, 3_u64.into()).unwrap();
+        let detached = invalid.stage(&bought, 5_u64.into()).unwrap();
+        let sold = invalid.stage(&detached, 6_u64.into()).unwrap();
+        assert!(invalid.stage(&sold, 8_u64.into()).is_err());
+        assert_eq!(sold.projection.balance(usd), Some(money(usd, 10).amount_nanos));
+        assert!(!sold.projection.claim("div").unwrap().settled());
+    }
+
+    #[test]
     fn mixed_stock_and_deferred_option_orders_share_cash_and_consume_depth() {
         use nautilus_model::financial::{DeferredOptionFill, PremiumFunding};
         let venue = Venue::from("MOEX");
