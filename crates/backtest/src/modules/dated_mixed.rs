@@ -300,6 +300,9 @@ pub struct MixedSecurityExchange {
     pub target_quantity: Decimal,
     pub numerator: u64,
     pub denominator: u64,
+    /// Actual cash and allocated historical cost basis, in the settlement currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compensation: Option<(ExactMoney, ExactMoney)>,
     pub at: UnixNanos,
     pub available_at: UnixNanos,
     pub source_sha256: String,
@@ -962,6 +965,13 @@ impl DatedMixedModule {
                         && exchange.source_sha256.len() == 64 && exchange.source_sha256.bytes()
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
                         "invalid mixed security exchange publication");
+                    if let Some((paid, basis)) = exchange.compensation {
+                        ensure!(paid.currency == old.money.currency && basis.currency == old.money.currency
+                            && paid.amount_nanos > 0 && basis.amount_nanos >= 0,
+                            "invalid security exchange compensation evidence");
+                        native(paid)?;
+                        native(basis)?;
+                    }
                 }
                 MixedReplayAction::BondBuyback(buyback) => {
                     let terms = book.resolve(buyback.instrument, buyback.settlement_at, buyback.available_at)?;
@@ -2199,7 +2209,8 @@ impl DatedMixedModule {
                 source: exchange.source, target: exchange.target,
                 source_terms_id: exchange.source_terms_id.clone(), target_terms_id: exchange.target_terms_id.clone(),
                 source_quantity: exchange.source_quantity, target_quantity: exchange.target_quantity,
-                numerator: exchange.numerator, denominator: exchange.denominator } };
+                numerator: exchange.numerator, denominator: exchange.denominator,
+                compensation: exchange.compensation } };
         ledger.orders.apply_mixed_event(&mut ledger.projection, &self.book, event, at)?;
         Ok(())
     }
@@ -2808,7 +2819,7 @@ mod tests {
             target_position_id: "new".into(), source, target, source_terms_id: "old-terms".into(),
             target_terms_id: "new-terms".into(), source_quantity: Decimal::from(2),
             target_quantity: Decimal::from(3), numerator: 3, denominator: 2,
-            at: 5_u64.into(), available_at: 5_u64.into(), source_sha256: "c".repeat(64) };
+            compensation: None, at: 5_u64.into(), available_at: 5_u64.into(), source_sha256: "c".repeat(64) };
         let dividend = |instrument, id: &str, terms: &str| DatedDividend {
             claim_id: id.into(), instrument, terms_id: terms.into(), source_sha256: "a".repeat(64),
             available_at: 6_u64.into(), history_start: 1_u64.into(), record_at: 7_u64.into(),
@@ -2845,6 +2856,32 @@ mod tests {
         assert_eq!(paid.projection.balance(currency), Some(money(829).amount_nanos));
         let repeated = module.stage(&bought, 5_u64.into()).unwrap();
         assert_eq!(exchanged.projection.committed_events(), repeated.projection.committed_events());
+
+        let mut mixed = config.clone();
+        if let MixedReplayAction::SecurityExchange(exchange) = &mut mixed.actions[1] {
+            exchange.compensation = Some((money(80), money(50)));
+        }
+        let module = DatedMixedModule::new(mixed.clone()).unwrap();
+        let bought = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let exchanged = module.stage(&bought, 5_u64.into()).unwrap();
+        assert_eq!(exchanged.projection.balance(currency), Some(money(879).amount_nanos));
+        assert_eq!(exchanged.projection.position("old").unwrap().realized(currency), money(29).amount_nanos);
+        assert_eq!(exchanged.projection.position("new").unwrap().clean_basis(), money(150).amount_nanos);
+        assert_eq!(exchanged.projection.position("new").unwrap().quantity(), Decimal::from(3));
+        let detached = module.stage(&exchanged, 7_u64.into()).unwrap();
+        let paid = module.stage(&detached, 8_u64.into()).unwrap();
+        assert_eq!(paid.projection.balance(currency), Some(money(909).amount_nanos));
+        let repeated = module.stage(&bought, 5_u64.into()).unwrap();
+        assert_eq!(exchanged.projection.committed_events(), repeated.projection.committed_events());
+        if let MixedReplayAction::SecurityExchange(exchange) = &mut mixed.actions[1] {
+            exchange.compensation = Some((money(80), money(201)));
+        }
+        let module = DatedMixedModule::new(mixed).unwrap();
+        let bought = module.stage(&module.initial, 2_u64.into()).unwrap();
+        assert!(module.stage(&bought, 5_u64.into()).is_err());
+        assert_eq!(bought.projection.balance(currency), Some(money(799).amount_nanos));
+        assert_eq!(bought.projection.position("old").unwrap().clean_basis(), money(200).amount_nanos);
+        assert!(bought.projection.position("new").is_none());
 
         let mut invalid = config;
         if let MixedReplayAction::SecurityExchange(exchange) = &mut invalid.actions[1] {
