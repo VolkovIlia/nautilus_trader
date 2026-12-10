@@ -260,6 +260,9 @@ pub struct MixedStockSplit {
     /// Explicit compensation per retained position at this boundary, not a quoted price.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cash_in_lieu: BTreeMap<String, ExactMoney>,
+    /// Independently sourced aggregate cash-in-lieu payment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_payment: Option<MixedCorporatePayment>,
     pub at: UnixNanos,
     pub available_at: UnixNanos,
     pub source_sha256: String,
@@ -336,6 +339,8 @@ pub enum MixedReplayAction {
     FxMarginMark(FxMarginMark),
     FxLiquidationBid(MixedFxLiquidationBid),
     StockSplit(MixedStockSplit),
+    /// Internal settlement generated from a deferred split.
+    StockSplitPayment(MixedStockSplit),
     SecurityExchange(MixedSecurityExchange),
     /// Internal cash settlement generated from a deferred exchange.
     CorporatePayment(MixedSecurityExchange),
@@ -377,6 +382,8 @@ impl MixedReplayAction {
             Self::FxMarginMark(mark) => mark.available_at,
             Self::FxLiquidationBid(bid) => bid.available_at,
             Self::StockSplit(split) => split.at,
+            Self::StockSplitPayment(split) => split.deferred_payment.as_ref()
+                .map_or(split.at, |payment| payment.at),
             Self::SecurityExchange(exchange) => exchange.at,
             Self::CorporatePayment(exchange) => exchange.deferred_payment.as_ref()
                 .map_or(exchange.at, |payment| payment.at),
@@ -741,12 +748,18 @@ impl DatedMixedModule {
             "mixed replay foreign settlement is limited to cash securities");
         ensure!(!config.actions.iter().any(|action| matches!(action, MixedReplayAction::DividendPayment { .. }
             | MixedReplayAction::BondCouponPayment(_) | MixedReplayAction::BondBuybackAcceptance(_)
-            | MixedReplayAction::CorporatePayment(_))),
+            | MixedReplayAction::CorporatePayment(_) | MixedReplayAction::StockSplitPayment(_))),
             "dividend payment boundaries are generated internally");
         let mut dividend_ids = BTreeSet::new();
         let mut dividend_cutoffs = BTreeSet::new();
         let mut payments = Vec::new();
         for action in &config.actions {
+            if let MixedReplayAction::StockSplit(split) = action {
+                if split.deferred_payment.is_some() {
+                    payments.push(MixedReplayAction::StockSplitPayment(split.clone()));
+                }
+                continue;
+            }
             if let MixedReplayAction::SecurityExchange(exchange) = action {
                 if exchange.deferred_payment.is_some() {
                     payments.push(MixedReplayAction::CorporatePayment(exchange.clone()));
@@ -775,7 +788,7 @@ impl DatedMixedModule {
         config.actions.extend(payments);
         config.actions.sort_by_key(|action| (action.at(), match action {
             MixedReplayAction::DividendPayment { .. } | MixedReplayAction::BondCouponPayment(_)
-            | MixedReplayAction::CorporatePayment(_) => 0,
+            | MixedReplayAction::CorporatePayment(_) | MixedReplayAction::StockSplitPayment(_) => 0,
             MixedReplayAction::StockSplit(_) | MixedReplayAction::BondPrincipal(_) | MixedReplayAction::BondCoupon(_) => 1,
             MixedReplayAction::BondBuybackAcceptance(_) => 3,
             _ => 2,
@@ -1080,6 +1093,16 @@ impl DatedMixedModule {
                             "invalid stock split compensation currency or amount");
                         native(*payment)?;
                     }
+                    if let Some(payment) = &split.deferred_payment {
+                        let amount = split.cash_in_lieu.values().try_fold(ExactMoney {
+                            currency: terms.money.currency, amount_nanos: 0,
+                        }, |sum, money| sum.checked_add(*money))?;
+                        ensure!(amount.amount_nanos > 0 && payment.at > split.at
+                            && payment.source_sha256.len() == 64 && payment.source_sha256.bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                            "invalid deferred split compensation schedule");
+                        native(amount)?;
+                    }
                 }
                 MixedReplayAction::Dividend(dividend) => dividend.validate_mixed(config.venue, &book)?,
                 MixedReplayAction::DividendWithTax { dividend, withholding } => {
@@ -1176,7 +1199,8 @@ impl DatedMixedModule {
                 | MixedReplayAction::StockSplit(_) | MixedReplayAction::BondPrincipal(_)
                 | MixedReplayAction::BondCoupon(_) | MixedReplayAction::BondCouponPayment(_)
                 | MixedReplayAction::BondBuyback(_) | MixedReplayAction::BondBuybackAcceptance(_)
-                | MixedReplayAction::SecurityExchange(_) | MixedReplayAction::CorporatePayment(_))),
+                | MixedReplayAction::SecurityExchange(_) | MixedReplayAction::CorporatePayment(_)
+                | MixedReplayAction::StockSplitPayment(_))),
             "native mixed mirrors require an exclusive runtime-only replay");
         let ids: BTreeSet<_> = definitions.iter().map(Instrument::id).collect();
         ensure!(!ids.is_empty() && ids.len() == definitions.len() && ids == self.market_instruments,
@@ -2265,6 +2289,27 @@ impl DatedMixedModule {
         Ok(())
     }
 
+    fn apply_stock_split_payment(&self, ledger: &mut Ledger, split: &MixedStockSplit, at: UnixNanos)
+        -> anyhow::Result<()> {
+        let payment = split.deferred_payment.as_ref().context("missing split payment evidence")?;
+        ensure!(at == payment.at, "split compensation payment clock mismatch");
+        let terms = self.book.get(&split.terms_id).context("missing original split terms")?;
+        let paid = split.cash_in_lieu.values().try_fold(ExactMoney {
+            currency: terms.money.currency, amount_nanos: 0,
+        }, |sum, money| sum.checked_add(*money))?;
+        let key = serde_json::to_vec(&(ledger.projection.scope(), split.instrument, &split.terms_id, split.at))?;
+        let exchange_event_id = format!("mixed-stock-split:{}", blake3::hash(&key).to_hex());
+        let sequence = ledger.projection.last_sequence().unwrap_or(0).checked_add(1)
+            .context("split compensation sequence overflow")?;
+        let event = FinancialEvent { scope: ledger.projection.scope().clone(),
+            event_id: format!("mixed-split-pay:{}", blake3::hash(&key).to_hex()),
+            source_sha256: payment.source_sha256.clone(), effective_at: at, available_at: at,
+            sequence, expected_revision: ledger.projection.revision(),
+            action: FinancialAction::PayCorporateCompensation { exchange_event_id, paid } };
+        ledger.orders.apply_mixed_event(&mut ledger.projection, &self.book, event, at)?;
+        Ok(())
+    }
+
     fn apply_stock_split(&self, ledger: &mut Ledger, split: &MixedStockSplit, at: UnixNanos)
         -> anyhow::Result<()> {
         let terms = self.book.resolve(split.instrument, at, at)?;
@@ -2296,7 +2341,8 @@ impl DatedMixedModule {
             action: FinancialAction::StockSplit { instrument: split.instrument,
                 previous_terms_id: split.previous_terms_id.clone(), terms_id: split.terms_id.clone(),
                 numerator: split.numerator, denominator: split.denominator,
-                cash_in_lieu: split.cash_in_lieu.clone() } };
+                cash_in_lieu: split.cash_in_lieu.clone(),
+                compensation_payment_at: split.deferred_payment.as_ref().map(|payment| payment.at) } };
         ledger.orders.apply_mixed_event(&mut ledger.projection, &self.book, event, at)?;
         // Pre-split resting prices and quantities are never reused.
         if let Some(depth) = ledger.depth.get_mut(&split.instrument) {
@@ -2391,6 +2437,9 @@ impl DatedMixedModule {
                 }
                 MixedReplayAction::SecurityExchange(exchange) => {
                     self.apply_security_exchange(&mut next, exchange, at)?;
+                }
+                MixedReplayAction::StockSplitPayment(split) => {
+                    self.apply_stock_split_payment(&mut next, split, at)?;
                 }
                 MixedReplayAction::StockSplit(split) => {
                     self.apply_stock_split(&mut next, split, at)?;
@@ -3012,7 +3061,7 @@ mod tests {
             MixedReplayAction::StockSplit(MixedStockSplit {
                 instrument: stock, previous_terms_id: previous.into(), terms_id: terms.into(),
                 numerator, denominator, cash_in_lieu: BTreeMap::new(),
-                at: at.into(), available_at: at.into(), source_sha256: source.repeat(64),
+                deferred_payment: None, at: at.into(), available_at: at.into(), source_sha256: source.repeat(64),
             });
         let config = |denominator| MixedReplayConfig {
             venue, dataset: "mixed-split".into(), opening: money(1000), clearing: vec![],
