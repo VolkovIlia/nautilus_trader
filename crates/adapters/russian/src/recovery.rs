@@ -4,12 +4,13 @@
 
 use std::collections::{HashMap,HashSet};
 use anyhow::{Context,ensure};
+use nautilus_common::cache::Cache;
 use nautilus_core::{UUID4,UnixNanos};
 use nautilus_model::{
     accounts::{Account,AccountAny},
     enums::AccountType,
     events::{AccountState,OrderEventAny,OrderFilled},
-    identifiers::{AccountId,TradeId,TraderId},
+    identifiers::{AccountId,ClientId,InstrumentId,TradeId,TraderId},
     orders::{Order,OrderAny},
     reports::FillReport,
     types::AccountBalance,
@@ -39,6 +40,78 @@ pub(crate) fn cash_refresh_event(account:&AccountAny,balance:AccountBalance,at:U
     let currency=balance.currency;
     Ok(Some(AccountState::new(Account::id(account),AccountType::Cash,vec![balance],vec![],
         true,UUID4::new(),at,at,Some(currency))))
+}
+
+/// A read-only native financial cut for the supported unencumbered spot
+/// recovery contour. No broker-derived position or cost basis is adopted.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NativeRecoveryInventory {
+    pub cash: AccountBalance,
+    pub account_event_id: UUID4,
+    pub positions: HashMap<InstrumentId, rust_decimal::Decimal>,
+}
+
+pub(crate) fn native_recovery_inventory(
+    journal: &OrderJournal,
+    cache: &Cache,
+    account_id: AccountId,
+    trader: TraderId,
+    client_id: ClientId,
+) -> anyhow::Result<NativeRecoveryInventory> {
+    let account = cache.account(&account_id).context("native recovery account unavailable")?;
+    verify_reported_cash_account(&account)?;
+    let cash = account.balances().values().next()
+        .context("native recovery wallet unavailable")?.clone();
+    ensure!(account.base_currency() == Some(cash.currency),
+        "native recovery account currency mismatch");
+    let account_event_id = account.last_event()
+        .context("native recovery account has no state event")?.event_id;
+
+    let mut positions = HashMap::new();
+    for position in cache.positions(None, None, None, Some(&account_id), None) {
+        ensure!(position.trader_id == trader && position.account_id == account_id,
+            "foreign position in native recovery account");
+        if !position.signed_qty.is_zero() {
+            ensure!(positions.insert(position.instrument_id, position.signed_qty).is_none(),
+                "split native position ownership in recovery");
+        }
+    }
+
+    let requests = journal.requests();
+    let mut retained = HashSet::with_capacity(requests.len());
+    let mut snapshots = Vec::with_capacity(requests.len());
+    for id in requests {
+        let intent = journal.order(id).context("missing retained recovery intent")?;
+        let order_id = intent.client_order_id();
+        ensure!(retained.insert(order_id), "duplicate retained client order identity");
+        ensure!(cache.client_id(&order_id) == Some(&client_id),
+            "native retained order {order_id} has no matching execution source");
+        snapshots.push((id, cache.try_order_owned(&order_id)?));
+    }
+    for order in cache.orders(None, None, None, Some(&account_id), None) {
+        if !retained.contains(&order.client_order_id()) {
+            // A locally rejected order without a venue execution is not a
+            // broker order. Every other account order requires journal evidence.
+            ensure!(order.is_closed() && order.venue_order_id().is_none()
+                && order.filled_qty().is_zero(),
+                "native order {} has no retained broker intent", order.client_order_id());
+        }
+    }
+    verify_applied(journal, account_id, trader, &snapshots)?;
+    Ok(NativeRecoveryInventory { cash, account_event_id, positions })
+}
+
+/// Compare the two native cuts around the independent broker observations.
+/// A changed native account or exposure invalidates the recovered cut even
+/// when its current cash happens to equal the broker balance.
+pub(crate) fn verify_native_cash_cut(
+    before: &NativeRecoveryInventory,
+    after: &NativeRecoveryInventory,
+    broker: &AccountBalance,
+) -> anyhow::Result<()> {
+    ensure!(before == after, "native financial inventory changed during broker recovery");
+    ensure!(&after.cash == broker, "native and broker recovery cash balances disagree");
+    Ok(())
 }
 
 fn match_fill(actual:&OrderFilled,expected:&FillReport)->anyhow::Result<()>{
@@ -145,6 +218,33 @@ mod tests{
         assert!(event.is_reported);
         account.set_calculate_account_state(true);
         assert!(cash_refresh_event(&account,make_balance("90"),11_u64.into()).is_err());
+    }
+
+    #[test]
+    fn recovery_cash_cut_rejects_mismatch_and_changed_account_revision() {
+        let currency: Currency = "RUB".parse().unwrap();
+        let balance = |amount: &str| {
+            let money = Money::from_decimal_exact(amount.parse().unwrap(), currency).unwrap();
+            AccountBalance::new_checked(money, Money::zero(currency), money).unwrap()
+        };
+        let event_id = UUID4::new();
+        let before = NativeRecoveryInventory {
+            cash: balance("100"),
+            account_event_id: event_id,
+            positions: HashMap::new(),
+        };
+        let mut after = NativeRecoveryInventory {
+            cash: balance("100"),
+            account_event_id: event_id,
+            positions: HashMap::new(),
+        };
+        assert!(verify_native_cash_cut(&before, &after, &balance("100")).is_ok());
+        assert!(verify_native_cash_cut(&before, &after, &balance("99")).is_err());
+        after.account_event_id = UUID4::new();
+        assert!(verify_native_cash_cut(&before, &after, &balance("100")).is_err());
+        after.account_event_id = event_id;
+        after.positions.insert(InstrumentId::from("TEST.MOEX"), rust_decimal::Decimal::ONE);
+        assert!(verify_native_cash_cut(&before, &after, &balance("100")).is_err());
     }
 
     #[test]
