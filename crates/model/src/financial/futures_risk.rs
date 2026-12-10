@@ -390,6 +390,15 @@ impl FuturesOrderReservations {
                     "option conflicts with active futures order");
                 false
             }
+            FinancialAction::Principal { instrument, paid, .. } => {
+                ensure!(paid.currency == self.currency && paid.amount_nanos >= 0
+                    && !self.open.values().any(|order| order.instrument == *instrument)
+                    && !self.cash_open.values().any(|order| order.instrument == *instrument)
+                    && !projection.reserved_bond_orders().any(|(_, order)| order.limit.instrument == *instrument)
+                    && !projection.pending_bond_fills().any(|fill| fill.quote.instrument == *instrument),
+                    "mixed principal requires settled title and canceled instrument orders");
+                true
+            }
             FinancialAction::StockSplit { instrument, .. } => {
                 ensure!(!self.open.values().any(|order| order.instrument == *instrument)
                     && !self.cash_open.values().any(|order| order.instrument == *instrument),
