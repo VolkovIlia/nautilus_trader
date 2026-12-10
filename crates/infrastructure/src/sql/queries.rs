@@ -2425,6 +2425,39 @@ impl DatabaseQueries {
             position.account_id == account_event.account_id && position.trader_id == *trader_id),
             "invalid fee settlement position ownership");
         let mut transaction = pool.begin().await?;
+        // Serialize fee postings for the same account, including across writer
+        // connections. Refuse to create a settlement for an unknown account.
+        let account_exists: Option<String> = sqlx::query_scalar(
+            r#"SELECT id FROM "account" WHERE id = $1 FOR UPDATE"#,
+        )
+        .bind(account_event.account_id.to_string())
+        .fetch_optional(&mut *transaction)
+        .await?;
+        anyhow::ensure!(account_exists.is_some(), "missing persisted fee settlement account");
+        let owns_account: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS(SELECT 1 FROM "account_event"
+                WHERE account_id = $1 AND trader_id = $2)"#,
+        )
+        .bind(account_event.account_id.to_string())
+        .bind(trader_id.to_string())
+        .fetch_one(&mut *transaction)
+        .await?;
+        anyhow::ensure!(owns_account, "missing trader-owned account history");
+        let mut seen = std::collections::HashSet::new();
+        for position in &positions {
+            anyhow::ensure!(seen.insert(position.position_id),
+                "duplicate position in persisted fee settlement");
+            let owner: Option<String> = sqlx::query_scalar(
+                r#"SELECT account_id FROM "position"
+                    WHERE id = $1 AND trader_id = $2 FOR UPDATE"#,
+            )
+            .bind(position.position_id.to_string())
+            .bind(trader_id.to_string())
+            .fetch_optional(&mut *transaction)
+            .await?;
+            anyhow::ensure!(owner.as_deref() == Some(account_event.account_id.to_string().as_str()),
+                "missing or foreign persisted fee settlement position");
+        }
         Self::insert_account_event(&mut transaction, account_event, trader_id).await?;
         for position in positions {
             Self::insert_position_snapshot(&mut transaction, position).await?;
