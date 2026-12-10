@@ -1630,6 +1630,54 @@ impl DatedMixedModule {
         })
     }
 
+    /// Install a verified runtime package into an isolated fresh module after
+    /// the native wallet has been restored by the exchange. No old events are
+    /// republished. The caller must keep the engine stopped until its clock,
+    /// strategy state and scheduler have also been restored.
+    ///
+    /// # Errors
+    /// Rejects inconsistent native wallet or cache state and invalid packages.
+    pub(crate) fn install_runtime_checkpoint(&self, bytes: &[u8], digest: &str,
+        revision: u64, at: UnixNanos) -> anyhow::Result<()> {
+        let (package, ledger, samples, next_sample, published) =
+            self.decode_runtime_checkpoint(bytes, digest, revision, at)?;
+        let mut state = self.state.try_borrow_mut()?;
+        ensure!(!state.opened && !state.failed && state.pending.is_none()
+            && state.committed.projection.revision() == 0 && self.published.get() == 0,
+            "mixed runtime recovery requires a fresh module");
+        #[cfg(unix)]
+        ensure!(self.recovery.borrow().is_none(), "fresh recovery writer required");
+        let mirror = self.runtime_cache.try_borrow()?;
+        let (cache, ids) = mirror.as_ref().context("missing mixed runtime cache")?;
+        let mut cache = cache.try_borrow_mut()?;
+        {
+            let account = cache.account_for_venue(&self.venue).context("missing recovered mixed wallet")?;
+            let AccountAny::Margin(margin) = &*account else { anyhow::bail!("expected margin account"); };
+            let currency = self.opening.currency;
+            let total = native(self.cash(&ledger)?)?;
+            let expected = ledger.native_margin;
+            let locked = expected.map_or(Money::zero(currency), |(i, m)| i.max(m)).min(total);
+            let foreign = self.foreign_wallets(&ledger.projection)?;
+            ensure!(margin.id() == self.account && margin.margins.is_empty()
+                && margin.account_margins.len() == usize::from(expected.is_some())
+                && margin.account_margin(&currency).map(|m| (m.initial, m.maintenance)) == expected
+                && margin.balances().len() == 1 + foreign.len()
+                && margin.balance(Some(currency)).is_some_and(|balance| balance.total == total
+                    && balance.locked == locked && balance.free.checked_add(locked) == Some(total))
+                && foreign.iter().all(|total| margin.balance(Some(total.currency)).is_some_and(|balance|
+                    balance.total == *total && balance.locked == Self::foreign_lock(&ledger, total.currency)
+                        && balance.free.checked_add(balance.locked) == Some(*total))),
+                "recovered mixed wallet does not match checkpoint");
+        }
+        cache.restore_mixed_order_mirrors(self.account, ids, &package.orders)?;
+        state.committed = ledger;
+        state.samples = samples;
+        state.next_sample = next_sample;
+        state.opened = true;
+        self.published.set(published);
+        Ok(())
+    }
+
     /// Continue a historical, scripted replay from an authenticated core
     /// checkpoint without attaching a native account or strategy runtime.
     /// The returned bytes commit the new boundary; each call is independent
