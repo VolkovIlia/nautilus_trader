@@ -476,6 +476,18 @@ pub trait ExecutionClient {
         Ok(None)
     }
 
+    /// Verify the native financial state against independent broker observations
+    /// for the client's supported recovery scope, without applying account events.
+    ///
+    /// `false` means unsupported. A successful scoped verification is not proof
+    /// of complete account history and does not authorize trading startup.
+    ///
+    /// # Errors
+    /// Returns an error when the supported recovery scope cannot be verified.
+    async fn verify_retained_financial_state(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// Generates mass status for executions.
     ///
     /// The default composes the granular report generators using the realtime atomic clock.
