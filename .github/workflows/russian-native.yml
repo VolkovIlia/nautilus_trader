@@ -131,6 +131,9 @@ jobs:
           cargo test --locked -p nautilus-infrastructure --features postgres --test integration test_postgres_fee_settlement_rollback_and_abrupt_restart -- --list | tee /tmp/postgres-fee-integration-tests.txt
           grep -F 'test_postgres_fee_settlement_rollback_and_abrupt_restart: test' /tmp/postgres-fee-integration-tests.txt
           cargo test --locked -p nautilus-infrastructure --features postgres --test integration test_postgres_fee_settlement_rollback_and_abrupt_restart -- --nocapture
+          cargo test --locked -p nautilus-infrastructure --features postgres --test integration test_postgres_position_fee_settlement_rollback_and_abrupt_restart -- --list | tee /tmp/postgres-position-fee-tests.txt
+          grep -F 'test_postgres_position_fee_settlement_rollback_and_abrupt_restart: test' /tmp/postgres-position-fee-tests.txt
+          cargo test --locked -p nautilus-infrastructure --features postgres --test integration test_postgres_position_fee_settlement_rollback_and_abrupt_restart -- --nocapture
   python-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

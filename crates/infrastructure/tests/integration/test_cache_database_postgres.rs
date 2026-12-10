@@ -3949,11 +3949,19 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_postgres_fee_settlement_rollback_and_abrupt_restart() {
+        run_fee_settlement_restart(true, stringify!(test_postgres_fee_settlement_rollback_and_abrupt_restart)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_postgres_position_fee_settlement_rollback_and_abrupt_restart() {
+        run_fee_settlement_restart(false, stringify!(test_postgres_position_fee_settlement_rollback_and_abrupt_restart)).await;
+    }
+
+    async fn run_fee_settlement_restart(calculated: bool, test_name: &str) {
         const PHASE: &str = "NAUTILUS_PG_FEE_RESTART_PHASE";
-        const TEST: &str = "test_postgres_fee_settlement_rollback_and_abrupt_restart";
         match std::env::var(PHASE).as_deref() {
             Ok("writer") => {
-                postgres_fee_settlement_writer().await;
+                postgres_fee_settlement_writer(calculated).await;
                 // Deliberately skip cache.close(), runtime shutdown and Rust
                 // destructors. Only the acknowledged SQL commit may survive.
                 std::process::exit(0);
@@ -3961,18 +3969,18 @@ mod serial_tests {
             Ok("reader") => {
                 let mut command = Command::new(std::env::current_exe().unwrap());
                 command.env(PHASE, "writer");
-                run_postgres_test_child(command, TEST).await.unwrap();
-                postgres_fee_settlement_reader().await;
+                run_postgres_test_child(command, test_name).await.unwrap();
+                postgres_fee_settlement_reader(calculated).await;
             }
             _ => {
                 let mut command = Command::new(std::env::current_exe().unwrap());
                 command.env(PHASE, "reader");
-                run_postgres_test_in_schema(command, TEST).await.unwrap();
+                run_postgres_test_in_schema(command, test_name).await.unwrap();
             }
         }
     }
 
-    async fn postgres_fee_settlement_writer() {
+    async fn postgres_fee_settlement_writer(calculated: bool) {
         let trader = TraderId::from("TRADER-001");
         let account_id = AccountId::from("SIM-001");
         let client_order_id = ClientOrderId::from("O-PG-FEE-FLIP");
@@ -3985,7 +3993,7 @@ mod serial_tests {
 
         let mut initial = cash_account_state_million_usd("100 USD", "0 USD", "100 USD");
         initial.account_id = account_id;
-        let mut account = AccountAny::Cash(CashAccount::new(initial, true, false));
+        let mut account = AccountAny::Cash(CashAccount::new(initial, calculated, false));
         database.add_account(&account).unwrap();
 
         let buy = OrderTestBuilder::new(OrderType::Market)
@@ -4033,43 +4041,58 @@ mod serial_tests {
             Money::from("100 USD"));
 
         let fee = Money::from("5 USD");
-        let receipt = account.settle_deferred_commission(
-            FEE_RESTART_KEY, fee, UnixNanos::from(3),
-        ).unwrap().unwrap();
+        let receipt = if calculated {
+            Some(account.settle_deferred_commission(
+                FEE_RESTART_KEY, fee, UnixNanos::from(3),
+            ).unwrap().unwrap())
+        } else {
+            None
+        };
         let mut after = before.clone();
         after[0].finalize_execution_commission(client_order_id, trade_id, Money::from("2 USD")).unwrap();
         after[1].finalize_execution_commission(client_order_id, trade_id, Money::from("3 USD")).unwrap();
 
-        // Fail specifically on the second position update, after the account
-        // receipt and first position have actually changed inside the same
-        // transaction. The database must roll back both earlier writes.
+        // Fail on the second position update, after the first position and,
+        // for calculated accounts only, the fee receipt have changed.
         sqlx::raw_sql(r#"
             CREATE TABLE fee_test_before AS SELECT id, replay_state FROM "position";
-            CREATE FUNCTION fee_test_fail_second() RETURNS trigger LANGUAGE plpgsql AS $
+            CREATE FUNCTION fee_test_fail_second() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 IF NEW.id = 'P-PG-FEE-B' THEN
-                    IF NOT EXISTS (
+                    IF (EXISTS (
                         SELECT 1 FROM account_event
                         WHERE info->'execution.deferred_fee.v1' IS NOT NULL
-                    ) OR NOT EXISTS (
+                    ) IS DISTINCT FROM (TG_ARGV[0] = 'calculated')) OR NOT EXISTS (
                         SELECT 1 FROM "position" p JOIN fee_test_before b USING (id)
                         WHERE p.id = 'P-PG-FEE-A'
                             AND p.replay_state IS DISTINCT FROM b.replay_state
                     ) THEN
-                        RAISE EXCEPTION 'fee test did not reach both predecessor writes';
+                        RAISE EXCEPTION 'fee test did not reach expected predecessor writes';
                     END IF;
                     RAISE EXCEPTION 'injected second fee position failure';
                 END IF;
                 RETURN NEW;
-            END $;
-            CREATE TRIGGER fee_test_failure BEFORE UPDATE ON "position"
-                FOR EACH ROW EXECUTE FUNCTION fee_test_fail_second();
+            END $$;
         "#).execute(&database.pool).await.unwrap();
-        let error = DatabaseQueries::commit_fee_settlement(
-            &database.pool, &trader, receipt.clone(),
-            after.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
-            before.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
-        ).await.unwrap_err();
+        let trigger = if calculated {
+            r#"CREATE TRIGGER fee_test_failure BEFORE UPDATE ON "position"
+                FOR EACH ROW EXECUTE FUNCTION fee_test_fail_second('calculated')"#
+        } else {
+            r#"CREATE TRIGGER fee_test_failure BEFORE UPDATE ON "position"
+                FOR EACH ROW EXECUTE FUNCTION fee_test_fail_second('reported')"#
+        };
+        sqlx::query(trigger).execute(&database.pool).await.unwrap();
+        let next: Vec<_> = after.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect();
+        let previous: Vec<_> = before.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect();
+        let error = if let Some(receipt) = receipt {
+            DatabaseQueries::commit_fee_settlement(
+                &database.pool, &trader, receipt, next, previous,
+            ).await.unwrap_err()
+        } else {
+            DatabaseQueries::commit_position_fee_settlement(
+                &database.pool, &trader, next, previous,
+            ).await.unwrap_err()
+        };
         assert!(format!("{error:#}").contains("injected second fee position failure"), "{error:#}");
 
         let events = DatabaseQueries::load_account_events(&database.pool, &account_id, &trader).await.unwrap();
@@ -4083,17 +4106,20 @@ mod serial_tests {
         sqlx::raw_sql(r#"
             DROP TRIGGER fee_test_failure ON "position";
             DROP FUNCTION fee_test_fail_second();
-            DROP TABLE fee_test_before;
         "#).execute(&database.pool).await.unwrap();
 
         // Test the production FIFO command and durable acknowledgement rather
         // than a direct SQL call for the successful case.
-        database.commit_fee_settlement(&account, &[&after[0], &after[1]], &before).unwrap();
-        assert_eq!(account.deferred_commission_posting(FEE_RESTART_KEY), Some(fee));
+        if calculated {
+            database.commit_fee_settlement(&account, &[&after[0], &after[1]], &before).unwrap();
+        } else {
+            database.commit_position_fee_settlement(&[&after[0], &after[1]], &before).unwrap();
+        }
+        assert_eq!(account.deferred_commission_posting(FEE_RESTART_KEY), calculated.then_some(fee));
         // No close or extra queued persistence before the process exits.
     }
 
-    async fn postgres_fee_settlement_reader() {
+    async fn postgres_fee_settlement_reader(calculated: bool) {
         let trader = TraderId::from("TRADER-001");
         let account_id = AccountId::from("SIM-001");
         let client_order_id = ClientOrderId::from("O-PG-FEE-FLIP");
@@ -4102,8 +4128,9 @@ mod serial_tests {
         let recovered = database.load_full_recovery().await.unwrap();
         let mut account = recovered.cache.accounts[&account_id].clone();
         let fee = Money::from("5 USD");
-        assert_eq!(account.deferred_commission_posting(FEE_RESTART_KEY), Some(fee));
-        assert_eq!(account.balance(Some(Currency::USD())).unwrap().total, Money::from("95 USD"));
+        let expected_balance = Money::from(if calculated { "95 USD" } else { "100 USD" });
+        assert_eq!(account.deferred_commission_posting(FEE_RESTART_KEY), calculated.then_some(fee));
+        assert_eq!(account.balance(Some(Currency::USD())).unwrap().total, expected_balance);
         assert_eq!(recovered.cache.positions.len(), 2);
         for (id, qty, allocated) in [
             ("P-PG-FEE-A", "0", "2 USD"),
@@ -4123,29 +4150,54 @@ mod serial_tests {
             ).is_err());
         }
 
-        // Account recovery restores the receipt, not a second balance delta.
-        // Calculation policy is supplied by the execution client on startup.
-        account.set_calculate_account_state(true);
-        assert!(account.settle_deferred_commission(
-            FEE_RESTART_KEY, fee, UnixNanos::from(4),
-        ).unwrap().is_none());
-        assert!(account.settle_deferred_commission(
-            FEE_RESTART_KEY, Money::from("6 USD"), UnixNanos::from(4),
-        ).is_err());
-        assert_eq!(account.balance(Some(Currency::USD())).unwrap().total, Money::from("95 USD"));
+        // Reported balances must never receive local fee postings.
+        // Calculated accounts restore the receipt, not a second debit.
+        if calculated {
+            account.set_calculate_account_state(true);
+            assert!(account.settle_deferred_commission(
+                FEE_RESTART_KEY, fee, UnixNanos::from(4),
+            ).unwrap().is_none());
+            assert!(account.settle_deferred_commission(
+                FEE_RESTART_KEY, Money::from("6 USD"), UnixNanos::from(4),
+            ).is_err());
+        } else {
+            assert!(account.settle_deferred_commission(
+                FEE_RESTART_KEY, fee, UnixNanos::from(4),
+            ).is_err());
+        }
+        assert_eq!(account.balance(Some(Currency::USD())).unwrap().total, expected_balance);
         let events = DatabaseQueries::load_account_events(&database.pool, &account_id, &trader).await.unwrap();
-        assert_eq!(events.len(), 2);
+        let expected_events = if calculated { 2 } else { 1 };
+        assert_eq!(events.len(), expected_events);
 
-        // A stale caller cannot re-commit the previously durable account
-        // event. The account anchor must be refreshed before new writes.
         let positions: Vec<_> = recovered.cache.positions.values()
             .map(|p| PositionSnapshot::from_replay_state(p, None)).collect();
-        let error = DatabaseQueries::commit_fee_settlement(
-            &database.pool, &trader, events[1].clone(), positions.clone(), positions,
-        ).await.unwrap_err();
-        assert!(format!("{error:#}").contains("stale or ambiguous fee settlement account state"), "{error:#}");
+        if calculated {
+            // A stale caller cannot re-commit an already durable receipt.
+            let error = DatabaseQueries::commit_fee_settlement(
+                &database.pool, &trader, events[1].clone(), positions.clone(), positions,
+            ).await.unwrap_err();
+            assert!(format!("{error:#}").contains("stale or ambiguous fee settlement account state"), "{error:#}");
+        } else {
+            // The position-only transaction also compares the exact old
+            // replay state. Try the pre-crash snapshots against settled rows.
+            let mut stale = positions.clone();
+            for snapshot in &mut stale {
+                snapshot.replay_state = sqlx::query_scalar(
+                    "SELECT replay_state FROM fee_test_before WHERE id = $1",
+                ).bind(snapshot.position_id.to_string())
+                    .fetch_one(&database.pool).await.unwrap();
+            }
+            let error = DatabaseQueries::commit_position_fee_settlement(
+                &database.pool, &trader, positions, stale,
+            ).await.unwrap_err();
+            assert!(format!("{error:#}").contains("stale or missing persisted predecessor replay state"), "{error:#}");
+        }
         assert_eq!(DatabaseQueries::load_account_events(&database.pool, &account_id, &trader)
-            .await.unwrap().len(), 2);
+            .await.unwrap().len(), expected_events);
+        for (id, position) in &recovered.cache.positions {
+            assert_entirely_equal(&database.load_position(id).await.unwrap().unwrap(), position);
+        }
         database.close().unwrap();
     }
 
