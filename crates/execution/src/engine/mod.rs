@@ -1182,6 +1182,111 @@ impl ExecutionEngine {
         self.execution_facts.verify_retained_source(client_id, facts)
     }
 
+    /// Recover missing venue acceptance only for explicitly owned submitted
+    /// orders. Order reports and executions must describe the same broker cut.
+    /// No new orders, inferred fills, or order amendments are admitted here.
+    ///
+    /// # Errors
+    /// Rejects inconsistent order identity, cumulative quantity, source
+    /// ownership or a failed native acceptance transition.
+    pub fn recover_retained_order_acceptance(
+        &mut self,
+        client_id: ClientId,
+        reports: &[OrderStatusReport],
+        facts: &[nautilus_model::reports::ExecutionFillFact],
+    ) -> anyhow::Result<()> {
+        self.verify_retained_execution_source(client_id, facts)?;
+        let client = self.clients.get(&client_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown retained order source {client_id}"))?;
+        let ts_now = self.clock.borrow().timestamp_ns();
+        let mut planned = Vec::new();
+        {
+            let cache = self.cache.borrow();
+            let mut by_order = HashMap::with_capacity(reports.len());
+            let mut by_venue = HashSet::with_capacity(reports.len());
+            for report in reports {
+                let id = report.client_order_id
+                    .ok_or_else(|| anyhow::anyhow!("retained order report missing client identity"))?;
+                anyhow::ensure!(by_order.insert(id, report).is_none()
+                    && by_venue.insert(report.venue_order_id), "duplicate retained order identity");
+                let order = cache.order(&id)
+                    .ok_or_else(|| anyhow::anyhow!("missing native retained order {id}"))?;
+                anyhow::ensure!(client.account_id == report.account_id
+                    && client.handles_order_venue(report.instrument_id.venue)
+                    && cache.client_id(&id) == Some(&client_id)
+                    && order.account_id() == Some(report.account_id)
+                    && order.instrument_id() == report.instrument_id
+                    && Some(order.order_side()) == report.order_side
+                    && order.order_type() == report.order_type
+                    && order.time_in_force() == report.time_in_force
+                    && order.quantity() == report.quantity && order.price() == report.price
+                    && order.filled_qty() <= report.filled_qty
+                    && report.filled_qty <= report.quantity
+                    && order.venue_order_id().is_none_or(|venue| venue == report.venue_order_id)
+                    && cache.client_order_id(&report.venue_order_id).is_none_or(|owner| *owner == id),
+                    "retained order {id} conflicts with native identity");
+                anyhow::ensure!(report.ts_accepted <= report.ts_last && report.ts_last <= report.ts_init,
+                    "invalid retained order report clocks for {id}");
+                anyhow::ensure!(matches!(report.order_status, OrderStatus::Accepted
+                    | OrderStatus::PartiallyFilled | OrderStatus::Filled
+                    | OrderStatus::Canceled | OrderStatus::Rejected),
+                    "unsupported retained broker lifecycle for {id}");
+                anyhow::ensure!(!order.is_closed() || (order.status() == report.order_status
+                    && order.filled_qty() == report.filled_qty),
+                    "closed native order {id} conflicts with retained broker lifecycle");
+
+                if order.status() == OrderStatus::Submitted && report.order_status != OrderStatus::Rejected {
+                    anyhow::ensure!(report.ts_accepted >= order.ts_last(),
+                        "broker acceptance predates native submission for {id}");
+                    let event = OrderEventAny::Accepted(OrderAccepted::new(
+                        order.trader_id(), order.strategy_id(), order.instrument_id(), id,
+                        report.venue_order_id, report.account_id, UUID4::new(),
+                        report.ts_accepted, ts_now, true,
+                    ));
+                    let mut trial = order.cloned();
+                    trial.apply(event.clone())?;
+                    planned.push((id, event));
+                } else if !order.is_closed() && report.order_status != OrderStatus::Rejected {
+                    anyhow::ensure!(order.venue_order_id() == Some(report.venue_order_id),
+                        "native order {id} requires explicit submission recovery");
+                }
+            }
+
+            let mut totals = HashMap::<ClientOrderId, Quantity>::new();
+            for fact in facts {
+                let id = fact.client_order_id
+                    .ok_or_else(|| anyhow::anyhow!("retained execution missing explicit order identity"))?;
+                let report = by_order.get(&id)
+                    .ok_or_else(|| anyhow::anyhow!("retained execution {} missing order report", fact.trade_id))?;
+                anyhow::ensure!(fact.account_id == report.account_id
+                    && fact.instrument_id == report.instrument_id
+                    && fact.venue_order_id == report.venue_order_id
+                    && Some(fact.order_side) == report.order_side
+                    && fact.ts_event >= report.ts_accepted && fact.ts_event <= report.ts_last,
+                    "retained execution {} outside its order report scope", fact.trade_id);
+                let total = totals.entry(id).or_insert_with(|| Quantity::zero(report.filled_qty.precision));
+                *total = total.checked_add(fact.last_qty)
+                    .ok_or_else(|| anyhow::anyhow!("retained order {id} execution quantity overflow"))?;
+            }
+            for (id, report) in by_order {
+                let total = totals.get(&id).copied().unwrap_or_else(|| Quantity::zero(report.filled_qty.precision));
+                anyhow::ensure!(total == report.filled_qty,
+                    "retained order {id} lacks complete execution quantity evidence");
+            }
+        }
+
+        for (id, event) in planned {
+            self.handle_event(&event);
+            let cache = self.cache.borrow();
+            let order = cache.order(&id)
+                .ok_or_else(|| anyhow::anyhow!("native order {id} disappeared during acceptance recovery"))?;
+            anyhow::ensure!(order.status() == OrderStatus::Accepted
+                && order.events().iter().any(|applied| applied.event_id() == event.event_id()),
+                "retained acceptance was not applied for {id}");
+        }
+        Ok(())
+    }
+
     /// Apply freshly verified journal facts to existing native orders only.
     ///
     /// The entire source is checked before any quantity is applied. Missing
