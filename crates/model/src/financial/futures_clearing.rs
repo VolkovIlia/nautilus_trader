@@ -342,6 +342,77 @@ mod tests {
     }
 
     #[test]
+    fn impaired_premium_reserves_allow_recovery_and_sourced_payment_but_not_new_risk() {
+        use crate::financial::{CashReason, DeferredOptionFill, PremiumFunding};
+
+        let (scope, instrument, original_book) = fixture();
+        let option: InstrumentId = "OPT.MOEX".parse().unwrap();
+        let future_terms = original_book.get("future").unwrap().clone();
+        let mut option_terms = future_terms.clone();
+        option_terms.id = "option".into();
+        option_terms.instrument = option;
+        option_terms.money.quotation = QuoteConvention::CurrencyPerUnit;
+        let book = TermsBook::new(vec![future_terms, option_terms]).unwrap();
+        let currency = money(0).currency;
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![money(400)]).unwrap();
+        projection.apply(&book, fill(&scope, instrument, 1, 2, "short", -1, 100)).unwrap();
+        for (sequence, claim, amount, payment) in [(2, "first", 30, 10), (3, "second", 20, 11)] {
+            let event = FinancialEvent {
+                action: FinancialAction::DeferredOptionFill(DeferredOptionFill {
+                    claim_id: claim.into(), position_id: claim.into(), instrument: option,
+                    terms_id: "option".into(), trade_id: format!("option-{claim}"),
+                    delta: Decimal::ONE, price: Decimal::from(amount), commission: money(0),
+                    payment_at: UnixNanos::from(payment as u64), funding: PremiumFunding::FullCash,
+                }),
+                ..fill(&scope, instrument, sequence, 2, "unused", 1, 100)
+            };
+            projection.apply(&book, event).unwrap();
+        }
+        let mut schedule = FuturesClearingSchedule::new(scope.clone(), currency,
+            vec![session(instrument, 3, 137)]).unwrap();
+        schedule.advance(&mut projection, &book, 3_u64.into()).unwrap();
+        assert_eq!(projection.balance(currency), Some(money(30).amount_nanos));
+        assert_eq!(projection.reserved_premium_cash(currency).unwrap(), money(50).amount_nanos);
+
+        let credit = FinancialEvent {
+            action: FinancialAction::ExternalCash { money: money(5), reason: CashReason::Transfer },
+            ..fill(&scope, instrument, 5, 4, "unused", 1, 137)
+        };
+        projection.apply(&book, credit).unwrap();
+        assert_eq!(projection.balance(currency), Some(money(35).amount_nanos));
+        let withdrawal = FinancialEvent {
+            action: FinancialAction::ExternalCash { money: money(-1), reason: CashReason::Transfer },
+            ..fill(&scope, instrument, 6, 4, "unused", 1, 137)
+        };
+        assert!(projection.apply(&book, withdrawal).is_err());
+        assert!(projection.apply(&book, fill(&scope, instrument, 6, 4, "new", 1, 137)).is_err());
+        assert_eq!(projection.revision(), 5);
+        let mut orders = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
+        orders.execute_cash_liquidation(&mut projection, &book,
+            fill(&scope, instrument, 6, 5, "short", 1, 138), 5_u64.into()).unwrap();
+        assert_eq!(projection.balance(currency), Some(money(25).amount_nanos));
+        assert!(projection.position("short").unwrap().quantity().is_zero());
+
+        let payment = FinancialEvent {
+            action: FinancialAction::PayPremium { claim_id: "first".into(), instrument: option },
+            ..fill(&scope, instrument, 7, 10, "unused", 1, 138)
+        };
+        let receipt = projection.apply(&book, payment.clone()).unwrap();
+        assert_eq!(projection.balance(currency), Some(money(-5).amount_nanos));
+        assert_eq!(projection.reserved_premium_cash(currency).unwrap(), money(20).amount_nanos);
+        assert_eq!(projection.apply(&book, payment).unwrap(), receipt);
+        assert_eq!(projection.revision(), 7);
+        let payment = FinancialEvent {
+            action: FinancialAction::PayPremium { claim_id: "second".into(), instrument: option },
+            ..fill(&scope, instrument, 8, 11, "unused", 1, 138)
+        };
+        projection.apply(&book, payment).unwrap();
+        assert_eq!(projection.balance(currency), Some(money(-25).amount_nanos));
+        assert_eq!(projection.reserved_premium_cash(currency).unwrap(), 0);
+    }
+
+    #[test]
     fn everdeep_futures_clearing_reports_directional_deficit_and_rolls_back_invalid_session() {
         let (scope, instrument, book) = fixture();
         let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(200)]).unwrap();

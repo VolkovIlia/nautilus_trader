@@ -1161,15 +1161,29 @@ impl FinancialProjection {
                     .context("combined collateral overflow")?;
             }
         }
+        // A sourced obligation or strict risk reduction must not disappear
+        // merely because an earlier clearing impaired collateral. A positive
+        // cash transfer and order release may restore coverage incrementally.
+        // None of these exceptions authorizes a new exposure or a withdrawal.
+        let mandatory_or_recovery = match &event.action {
+            FinancialAction::Clearing { .. } | FinancialAction::PayPremium { .. }
+            | FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. } => true,
+            FinancialAction::ExternalCash { money, .. } => money.amount_nanos > 0,
+            FinancialAction::Fill { position_id, treatment, delta, .. }
+                if matches!(treatment, PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)) =>
+                self.positions.get(position_id).is_some_and(|prior| {
+                    let quantity = prior.state.quantity();
+                    !quantity.is_zero() && !delta.is_zero()
+                        && quantity.is_sign_negative() != delta.is_sign_negative()
+                        && delta.abs() <= quantity.abs()
+                }),
+            _ => false,
+        };
         for (currency, reserved) in reserves {
             let remaining = staged.get(&currency).or_else(|| self.balances.get(&currency))
                 .context("opening cash unavailable for financial reserve")?;
-            // Clearing is a mandatory settlement, not a discretionary purchase.
-            // Post its actual cash effect even if it impairs existing collateral;
-            // the reservation stays outstanding and the clearing report exposes
-            // the deficit. Other admissions still require full reserve coverage.
-            ensure!(matches!(&event.action, FinancialAction::Clearing { .. })
-                || *remaining >= reserved, "insufficient cash after financial reserves");
+            ensure!(mandatory_or_recovery || *remaining >= reserved,
+                "insufficient cash after financial reserves");
         }
         if let Some(key) = &pending_remove {
             let pending = self.pending_bonds.get(key).context("missing pending bond execution")?;

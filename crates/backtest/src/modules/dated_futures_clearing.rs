@@ -1851,7 +1851,21 @@ impl DatedFuturesClearingModule {
 
     fn stage(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<ReplayState> {
         let mut next = state.clone();
+        let before_payment = next.projection.revision();
         self.pay_due_premiums(&mut next, at)?;
+        if next.projection.revision() != before_payment
+            && next.projection.balance(self.opening.currency).context("missing premium payment wallet")? < 0 {
+            // Preserve the mandatory cash-default journal before a new order
+            // or fill can fail admission and discard the payment. Expire
+            // same-clock orders so the collateral report is computable.
+            let expired: Vec<_> = next.reservations.orders()
+                .filter(|order| order.expires_at <= at).cloned().collect();
+            next.reservations.expire(at)?;
+            for order in expired {
+                self.observe(&mut next, &order, at, Transition::Expired)?;
+            }
+            return Ok(next);
+        }
         if !self.order_actions.is_empty() || self.matching.is_some() {
             let expired: Vec<_> = next.reservations.orders()
                 .filter(|order| order.expires_at <= at).cloned().collect();
