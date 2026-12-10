@@ -1767,6 +1767,40 @@ impl Position {
         Ok(prior_pnl)
     }
 
+    /// Rebuild financial projections from retained history without inventing
+    /// executions or changing exposure. The caller must independently verify
+    /// broker quantity and settle any affected historical snapshots.
+    ///
+    /// # Errors
+    /// Rejects missing history, changed exposure, or changed current-cycle
+    /// execution identities. A failed rebuild leaves the position unchanged.
+    pub fn repair_financial_projection(&mut self) -> anyhow::Result<(bool, Option<Money>)> {
+        anyhow::ensure!(!self.replay_events.is_empty(), "missing position replay history");
+        let mut next = self.clone();
+        let prior_pnl = next.rebuild_from_replay(|_| {})?;
+        anyhow::ensure!(
+            next.id == self.id && next.account_id == self.account_id
+                && next.quantity == self.quantity && next.signed_qty == self.signed_qty
+                && next.side == self.side && next.ts_opened == self.ts_opened
+                && next.ts_closed == self.ts_closed
+                && next.events.iter().map(|fill| fill.event_id)
+                    .eq(self.events.iter().map(|fill| fill.event_id)),
+            "financial replay changes exposure or current execution identity",
+        );
+        let changed = next.realized_pnl != self.realized_pnl
+            || next.realized_pnl_remainder != self.realized_pnl_remainder
+            || next.commissions != self.commissions
+            || next.avg_px_open != self.avg_px_open
+            || next.avg_px_close != self.avg_px_close
+            || next.cost_open != self.cost_open || next.cost_close != self.cost_close
+            || next.qty_closed != self.qty_closed
+            || next.realized_return != self.realized_return;
+        if changed {
+            *self = next;
+        }
+        Ok((changed, prior_pnl))
+    }
+
     /// Returns copies of cycles closed before the current one, in replay order.
     /// The copies keep this position's ID.
     ///
@@ -8240,6 +8274,27 @@ mod tests {
 
         let position = Position::new(&audusd_sim, fill);
         assert_eq!(position.realized_pnl, Some(Money::from("0 USD")));
+    }
+
+    #[rstest]
+    fn test_repair_financial_projection_preserves_exposure(audusd_sim: CurrencyPair) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+        let fill = OrderFilledSpec::builder()
+            .position_id(PositionId::from("1"))
+            .commission(Money::from("2 USD"))
+            .build();
+        let mut position = Position::new(&instrument, fill);
+        let expected = position.realized_pnl;
+        let quantity = position.quantity;
+        position.realized_pnl = Some(Money::from("100 USD"));
+        let (changed, _) = position.repair_financial_projection().unwrap();
+        assert!(changed);
+        assert_eq!(position.realized_pnl, expected);
+        assert_eq!(position.quantity, quantity);
+        assert!(!position.repair_financial_projection().unwrap().0);
+        position.quantity = Quantity::zero(position.size_precision);
+        assert!(position.repair_financial_projection().is_err());
+        assert!(position.quantity.is_zero());
     }
 
     #[rstest]
