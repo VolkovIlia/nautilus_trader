@@ -565,12 +565,11 @@ impl PostgresCacheDatabase {
         let mut currencies = self.load_currencies().await?;
         register_loaded_currencies(&mut currencies)?;
 
-        let (instruments, instrument_closes, synthetics, orders, greeks, yield_curves) =
+        let (instruments, instrument_closes, synthetics, greeks, yield_curves) =
             try_join!(
                 self.load_instruments(),
                 self.load_instrument_closes(),
                 self.load_synthetics(),
-                self.load_orders(),
                 self.load_greeks(),
                 self.load_yield_curves()
             )
@@ -584,7 +583,6 @@ impl PostgresCacheDatabase {
             instruments,
             instrument_closes,
             synthetics,
-            orders,
             greeks,
             yield_curves,
             ..CacheMap::default()
@@ -1097,13 +1095,17 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
                 })
                 .await??
             } else {
-                let (rows, positions, accounts) = tokio::spawn(async move {
-                    DatabaseQueries::load_financial_recovery(&pool, trader_id).await
+                let (rows, positions, accounts, orders) = tokio::spawn(async move {
+                    DatabaseQueries::load_financial_recovery_with_orders(&pool, trader_id).await
                 })
                 .await??;
                 cache.accounts = accounts
                     .into_iter()
                     .map(|account| (account.id(), account))
+                    .collect();
+                cache.orders = orders
+                    .into_iter()
+                    .map(|order| (order.client_order_id(), order))
                     .collect();
                 (rows, positions)
             };
