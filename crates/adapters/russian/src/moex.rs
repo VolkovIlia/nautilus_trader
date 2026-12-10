@@ -579,6 +579,37 @@ mod tests {
         let mut history=IssHistory{bars,pages:vec![make(0,body),make(1,empty)]};
         let bars=history.replay(&security,mapping(),from,to,ReplayAvailability::AssumedDelayNs(5)).unwrap();
         assert_eq!(bars[0].ts_init.as_u64(),bars[0].ts_event.as_u64()+5);
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let hash = history.persist(dir.path(), &security, mapping(), from, to).unwrap();
+            assert_eq!(history.persist(dir.path(), &security, mapping(), from, to).unwrap(), hash);
+            let loaded = IssHistory::load(dir.path(), &hash, &security, mapping(), from, to).unwrap();
+            assert_eq!(loaded.bars, history.bars);
+            assert_eq!(loaded.pages.len(), history.pages.len());
+            for (actual, expected) in loaded.pages.iter().zip(&history.pages) {
+                assert_eq!(actual.bytes, expected.bytes);
+                assert_eq!(actual.sha256, expected.sha256);
+                assert_eq!(actual.url, expected.url);
+                assert_eq!(actual.offset, expected.offset);
+                assert_eq!(actual.received_at, expected.received_at);
+            }
+            let mut wrong = security.clone();
+            wrong.board = "TQTF".into();
+            assert!(IssHistory::load(dir.path(), &hash, &wrong, mapping(), from, to).is_err());
+            let mut wrong_mapping = mapping();
+            wrong_mapping.volume_multiplier = Decimal::ONE;
+            assert!(IssHistory::load(dir.path(), &hash, &security, wrong_mapping, from, to).is_err());
+            assert!(IssHistory::load(dir.path(), "../invalid", &security, mapping(), from, to).is_err());
+            let target = dir.path().join(format!("{hash}.isshist"));
+            std::fs::write(&target, b"broken").unwrap();
+            assert!(IssHistory::load(dir.path(), &hash, &security, mapping(), from, to).is_err());
+            assert!(history.persist(dir.path(), &security, mapping(), from, to).is_err());
+            assert_eq!(std::fs::read(target).unwrap(), b"broken");
+        }
+        let mut incomplete = history.clone();
+        incomplete.pages.pop();
+        assert!(incomplete.replay(&security, mapping(), from, to, ReplayAvailability::Observed).is_err());
         history.pages[0].bytes.push(b' ');
         assert!(history.replay(&security,mapping(),from,to,ReplayAvailability::Observed).is_err());
     }
