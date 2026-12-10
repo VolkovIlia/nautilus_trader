@@ -858,6 +858,11 @@ impl BacktestEngine {
     /// Rejects invalid configuration, conflicting routes or unsupported definitions.
     pub fn add_mixed_strategy_replay(&mut self, config: crate::modules::dated_mixed::MixedStrategyReplayConfig,
         definitions: Vec<InstrumentAny>) -> anyhow::Result<()> {
+        self.install_mixed_strategy_replay(config, definitions).map(|_| ())
+    }
+
+    fn install_mixed_strategy_replay(&mut self, config: crate::modules::dated_mixed::MixedStrategyReplayConfig,
+        definitions: Vec<InstrumentAny>) -> anyhow::Result<MixedRuntimeCommands> {
         use nautilus_common::messages::execution::futures::FuturesCommandLane;
         let lane = FuturesCommandLane { trader_id: self.config.trader_id(),
             strategy_id: config.strategy_id, client_id: config.client_id };
@@ -878,7 +883,43 @@ impl BacktestEngine {
         }
         let runtime = self.add_mixed_runtime_replay(historical, lane)?;
         self.register_mixed_strategy_routes(&runtime, definitions,
-            Rc::new(move |command, at| evidence.submission(command, at)))
+            Rc::new(move |command, at| evidence.submission(command, at)))?;
+        Ok(runtime)
+    }
+
+    /// Configure the same data-only strategy routes and resume a previously
+    /// captured strategy checkpoint. Strategies must already be registered.
+    /// This is a one-shot recovery engine; failed installation requires disposal.
+    ///
+    /// # Errors
+    /// Rejects invalid JSON, definitions, checkpoint or recovery lifecycle.
+    pub fn run_recovered_mixed_strategy_json(&mut self, config_json: &str,
+        definitions: Vec<InstrumentAny>, bytes: &[u8], digest: &str,
+        revision: u64, at: UnixNanos, end: UnixNanos) -> anyhow::Result<()> {
+        anyhow::ensure!(config_json.len() <= 128 * 1024 * 1024
+            && bytes.len() <= 1536 * 1024 * 1024
+            && blake3::hash(bytes).to_hex().as_str() == digest,
+            "mixed recovery input size or digest mismatch");
+        let package: MixedStrategyCheckpoint = serde_json::from_slice(bytes)?;
+        anyhow::ensure!(package.version == 1 && package.at == at && package.revision == revision,
+            "mixed strategy checkpoint metadata mismatch");
+        anyhow::ensure!(self.run_id.is_none() && self.venues.is_empty() && self.data_len == 0
+            && !self.mixed_recovery_failed && at < end && !self.kernel.is_event_store_replay_configured(),
+            "mixed JSON recovery requires a fresh scheduled engine");
+        {
+            let trader = self.kernel.trader.borrow();
+            anyhow::ensure!(trader.actor_ids().is_empty() && trader.exec_algorithm_ids().is_empty()
+                && trader.strategy_ids().iter().eq(package.strategies.iter().map(|(id, _)| id)),
+                "mixed strategy recovery registration mismatch");
+        }
+        let config: crate::modules::dated_mixed::MixedStrategyReplayConfig = serde_json::from_str(config_json)?;
+        let result = (|| {
+            let runtime = self.install_mixed_strategy_replay(config, definitions)?;
+            self.run_recovered_mixed_runtime_inner(&runtime, &package.runtime, &package.runtime_digest,
+                revision, at, end, None, Some(package.strategies))
+        })();
+        if result.is_err() { self.mixed_recovery_failed = true; }
+        result
     }
 
     /// Parse the versioned data-only mixed strategy configuration.
