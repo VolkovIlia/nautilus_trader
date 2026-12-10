@@ -1082,8 +1082,9 @@ impl ExecutionEngine {
         }
     }
 
-    /// Validate and publish confirmed execution observations without mutating
-    /// legacy orders or positions before commission-aware accounting is installed.
+    /// Publish confirmed observations and reconcile final-fee executions for
+    /// already accepted native orders. Unknown and provisional fees remain
+    /// observations until commission-aware position accounting is available.
     ///
     /// # Errors
     /// Rejects an unregistered source, foreign account, or invalid batch.
@@ -1101,6 +1102,33 @@ impl ExecutionEngine {
         if !delta.facts.is_empty() {
             msgbus::publish_any(
                 nautilus_common::messages::execution::EXECUTION_FACT_TOPIC.into(), &delta);
+        }
+
+        // Retry authoritative observations even if the observation index has
+        // seen them: the order or instrument might not have been ready earlier.
+        // Native order trade IDs, not the observation index, guard application.
+        for fact in &batch.facts {
+            let Ok(report) = fact.clone().into_final_report() else {
+                continue;
+            };
+            let ready = {
+                let cache = self.cache.borrow();
+                let order = report.client_order_id
+                    .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
+                    .and_then(|id| cache.order(&id));
+                order.is_some_and(|order| {
+                    matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+                        && order.account_id() == Some(report.account_id)
+                        && order.instrument_id() == report.instrument_id
+                        && order.venue_order_id() == Some(report.venue_order_id)
+                        && order.order_side() == report.order_side
+                        && cache.client_id(&order.client_order_id()) == Some(&batch.client_id)
+                        && !order.trade_ids().iter().any(|id| **id == report.trade_id)
+                })
+            };
+            if ready {
+                self.reconcile_fill_report(&report);
+            }
         }
         Ok(())
     }
