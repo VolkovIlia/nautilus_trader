@@ -256,6 +256,9 @@ pub struct MixedStockSplit {
     pub terms_id: String,
     pub numerator: u64,
     pub denominator: u64,
+    /// Explicit compensation per retained position at this boundary, not a quoted price.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cash_in_lieu: BTreeMap<String, ExactMoney>,
     pub at: UnixNanos,
     pub available_at: UnixNanos,
     pub source_sha256: String,
@@ -845,6 +848,12 @@ impl DatedMixedModule {
                         && matches!(old.money.quotation, QuoteConvention::CurrencyPerUnit)
                         && matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit),
                         "invalid or duplicate mixed stock split publication");
+                    ensure!(split.cash_in_lieu.len() <= 4096, "stock split compensation capacity exceeded");
+                    for payment in split.cash_in_lieu.values() {
+                        ensure!(payment.currency == terms.money.currency && payment.amount_nanos >= 0,
+                            "invalid stock split compensation currency or amount");
+                        native(*payment)?;
+                    }
                 }
                 MixedReplayAction::Dividend(dividend) => dividend.validate_mixed(config.venue, &book)?,
                 MixedReplayAction::DividendWithTax { dividend, withholding } => {
@@ -1759,7 +1768,8 @@ impl DatedMixedModule {
             sequence, expected_revision: ledger.projection.revision(),
             action: FinancialAction::StockSplit { instrument: split.instrument,
                 previous_terms_id: split.previous_terms_id.clone(), terms_id: split.terms_id.clone(),
-                numerator: split.numerator, denominator: split.denominator } };
+                numerator: split.numerator, denominator: split.denominator,
+                cash_in_lieu: split.cash_in_lieu.clone() } };
         ledger.orders.apply_mixed_event(&mut ledger.projection, &self.book, event, at)?;
         // Pre-split resting prices and quantities are never reused.
         if let Some(depth) = ledger.depth.get_mut(&split.instrument) {
@@ -2307,7 +2317,8 @@ mod tests {
         let split = |previous: &str, terms: &str, numerator, denominator, at: u64, source: &str|
             MixedReplayAction::StockSplit(MixedStockSplit {
                 instrument: stock, previous_terms_id: previous.into(), terms_id: terms.into(),
-                numerator, denominator, at: at.into(), available_at: at.into(), source_sha256: source.repeat(64),
+                numerator, denominator, cash_in_lieu: BTreeMap::new(),
+                at: at.into(), available_at: at.into(), source_sha256: source.repeat(64),
             });
         let config = |denominator| MixedReplayConfig {
             venue, dataset: "mixed-split".into(), opening: money(1000), clearing: vec![],
@@ -2359,6 +2370,46 @@ mod tests {
         let pending = invalid.stage(&bought, 4_u64.into()).unwrap();
         let after = invalid.stage(&pending, 5_u64.into()).unwrap();
         assert!(invalid.stage(&after, 7_u64.into()).is_err());
+        assert_eq!(after.projection.position("long").unwrap().quantity(), Decimal::from(4));
+        assert_eq!(after.projection.balance(currency), Some(money(800).amount_nanos));
+
+        let mut compensated = config(3);
+        for action in &mut compensated.actions {
+            if let MixedReplayAction::StockSplit(split) = action {
+                if split.at == 7_u64.into() {
+                    split.cash_in_lieu.insert("long".into(), money(60));
+                }
+            }
+        }
+        let module = DatedMixedModule::new(compensated.clone()).unwrap();
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let bought = module.stage(&reserved, 3_u64.into()).unwrap();
+        let pending = module.stage(&bought, 4_u64.into()).unwrap();
+        let after = module.stage(&pending, 5_u64.into()).unwrap();
+        let paid = module.stage(&after, 7_u64.into()).unwrap();
+        let position = paid.projection.position("long").unwrap();
+        assert_eq!(position.quantity(), Decimal::ONE);
+        assert_eq!(position.clean_basis(), money(150).amount_nanos);
+        assert_eq!(position.original_basis(), money(200).amount_nanos);
+        assert_eq!(position.realized(currency), money(10).amount_nanos);
+        assert_eq!(paid.projection.balance(currency), Some(money(860).amount_nanos));
+        let replayed = module.stage(&after, 7_u64.into()).unwrap();
+        assert_eq!(paid.projection.committed_events(), replayed.projection.committed_events());
+
+        // Extra compensation for nonexistent title is an atomic error.
+        for action in &mut compensated.actions {
+            if let MixedReplayAction::StockSplit(split) = action {
+                if split.at == 7_u64.into() {
+                    split.cash_in_lieu.insert("unknown".into(), money(1));
+                }
+            }
+        }
+        let module = DatedMixedModule::new(compensated).unwrap();
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let bought = module.stage(&reserved, 3_u64.into()).unwrap();
+        let pending = module.stage(&bought, 4_u64.into()).unwrap();
+        let after = module.stage(&pending, 5_u64.into()).unwrap();
+        assert!(module.stage(&after, 7_u64.into()).is_err());
         assert_eq!(after.projection.position("long").unwrap().quantity(), Decimal::from(4));
         assert_eq!(after.projection.balance(currency), Some(money(800).amount_nanos));
     }
