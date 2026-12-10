@@ -2484,8 +2484,12 @@ impl DatabaseQueries {
             anyhow::ensure!(existing_fee == fee, "conflicting persisted fee receipt");
             anyhow::bail!("fee receipt already committed; reload canonical account before retry");
         }
+        // Acquire position row locks in a stable order across concurrent settlements.
+        // Keep each replacement paired with its original predecessor snapshot.
+        let mut pairs: Vec<_> = positions.iter().zip(&previous_positions).collect();
+        pairs.sort_unstable_by_key(|(position, _)| position.position_id.to_string());
         let mut seen = std::collections::HashSet::new();
-        for (position, previous) in positions.iter().zip(&previous_positions) {
+        for (position, previous) in pairs {
             anyhow::ensure!(previous.position_id == position.position_id
                 && previous.account_id == position.account_id
                 && previous.trader_id == position.trader_id,
