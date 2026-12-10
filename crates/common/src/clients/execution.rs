@@ -43,6 +43,14 @@ use crate::messages::execution::{
     SubmitOrderList,
 };
 
+/// Journal-scoped recovery from one broker observation pass. It never asserts
+/// complete account history. Legacy clients may return facts without order reports.
+#[derive(Clone, Debug)]
+pub struct RetainedExecutionRecovery {
+    pub orders: Option<Vec<OrderStatusReport>>,
+    pub facts: Vec<ExecutionFillFact>,
+}
+
 /// Default maximum absolute position difference tolerated during reconciliation.
 pub const DEFAULT_POSITION_RECONCILIATION_TOLERANCE: Decimal =
     Decimal::from_parts(1, 0, 0, false, 8);
@@ -474,6 +482,20 @@ pub trait ExecutionClient {
         &self,
     ) -> anyhow::Result<Option<Vec<ExecutionFillFact>>> {
         Ok(None)
+    }
+
+    /// Collect order lifecycle reports and execution facts from one retained
+    /// journal observation pass. The default preserves facts-only clients.
+    ///
+    /// # Errors
+    /// Returns an error when the retained recovery evidence cannot be collected.
+    async fn generate_retained_execution_recovery(
+        &self,
+    ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
+        Ok(self.generate_retained_execution_facts().await?.map(|facts| RetainedExecutionRecovery {
+            orders: None,
+            facts,
+        }))
     }
 
     /// Verify the native financial state against independent broker observations
