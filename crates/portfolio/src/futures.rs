@@ -146,7 +146,8 @@ pub fn value_account_with_fx(
                     (nautilus_model::financial::SettlementMode::Security(instrument), Some(delivery)) =>
                         matches!(&delivery.target,
                             nautilus_model::financial::DeliveryTarget::Position {
-                                instrument: target, treatment: PositionTreatment::Spot, .. } if target == instrument),
+                                instrument: target, treatment: PositionTreatment::Spot | PositionTreatment::Futures(_), .. }
+                                if target == instrument),
                     (nautilus_model::financial::SettlementMode::Currency(code), Some(delivery)) =>
                         matches!(&delivery.target,
                             nautilus_model::financial::DeliveryTarget::Currency { currency } if currency == code),

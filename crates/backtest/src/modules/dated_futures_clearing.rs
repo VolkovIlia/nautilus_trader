@@ -30,7 +30,7 @@ use nautilus_model::{
     data::{Data, OrderBookDelta, OrderBookDeltas},
     financial::{CashAuthority, DatedTerms, ExactMoney, FinancialAction, FinancialEvent,
         FinancialProjection, FinancialScope, FuturesClearingResult, FuturesClearingSchedule,
-        FuturesClearingSession, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula, TerminalSettlement, TerminalContract, SettlementMode, PhysicalDelivery, DeliveryTarget, DeliveryConvention},
+        FuturesClearingSession, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula, TerminalSettlement, TerminalContract, SettlementMode, PhysicalDelivery, DeliveryTarget, DeliveryConvention, OptionKind, ExerciseAction},
     identifiers::{AccountId, InstrumentId, Venue},
     types::Money,
     instruments::FuturesContract,
@@ -599,7 +599,11 @@ impl HistoricalFuturesReplayConfig {
                             e.delivery.as_ref().map(|d| &d.target),
                             Some(DeliveryTarget::Position { instrument, .. }) if *instrument == terms.instrument))
                             || self.option_fills.iter().any(|f| f.instrument == terms.instrument
-                                && f.treatment == PositionTreatment::PremiumOption))))),
+                                && f.treatment == PositionTreatment::PremiumOption)
+                            || self.option_settlements.iter().any(|s| matches!(
+                                s.instruction.delivery.as_ref().map(|d| &d.target),
+                                Some(DeliveryTarget::Position { instrument, treatment: PositionTreatment::Spot, .. })
+                                    if *instrument == terms.instrument))))),
             "invalid historical futures term inventory");
         let opening = ExactMoney { currency, amount_nanos };
         let balance = native_money(opening)?;
@@ -820,7 +824,7 @@ impl DatedFuturesClearingModule {
         }
         // Declare every currency wallet at revision zero. No foreign opening
         // capital is inferred; ownership can arise only through actual delivery.
-        let mut opening = vec![self.opening];
+        let mut opening: Vec<_> = self.initial.projection.cash_balances().collect();
         for expiry in &settlements {
             if let Some(PhysicalDelivery { target: DeliveryTarget::Currency { currency }, .. }) = &expiry.delivery {
                 if !opening.iter().any(|cash| cash.currency == *currency) {
@@ -838,7 +842,7 @@ impl DatedFuturesClearingModule {
         Ok(self)
     }
 
-    /// Historical options use explicit position cycles and confirmed cash settlement.
+    /// Historical options use explicit position cycles and confirmed terminal settlement.
     /// The cutoff is a hard boundary even when no terminal record is supplied.
     pub fn with_option_schedule(mut self, mut fills: Vec<ScheduledOptionFill>,
         mut settlements: Vec<ScheduledOptionSettlement>) -> anyhow::Result<Self> {
@@ -882,21 +886,69 @@ impl DatedFuturesClearingModule {
             deadlines.insert(f.cutoff);
         }
         let mut terminal_cycles = HashSet::new();
+        let mut delivered_futures_cycles = HashSet::new();
         for s in &settlements {
             let i = &s.instruction;
             let &(instrument, _, cutoff) = cycles.get(&i.position_id).context("unknown option settlement cycle")?;
-            let TerminalContract::Option { cutoff: declared, decision_at, .. } = i.contract
+            let TerminalContract::Option { cutoff: declared, decision_at, action, strike,
+                settlement_price, units_per_contract, underlying_point_value, .. } = i.contract
                 else { anyhow::bail!("option schedule requires option terminal instruction"); };
             let terms = self.book.resolve(i.instrument, s.at, s.available_at)?;
             ensure!(!s.at.is_zero() && !s.available_at.is_zero() && s.available_at <= s.at
                 && s.at <= cutoff && decision_at <= s.at && declared == cutoff
                 && i.settlement_at == s.at && i.instrument == instrument
-                && i.mode == SettlementMode::Cash && i.delivery.is_none()
                 && terms.id == i.terms_id && terms.source_sha256 == s.source_sha256
                 && self.book.resolve(i.instrument, s.at, s.at)?.id == terms.id
                 && terminal_cycles.insert(i.position_id.clone())
                 && fills.iter().all(|f| f.position_id != i.position_id || f.at < s.at),
-                "invalid or duplicate historical cash option settlement");
+                "invalid or duplicate historical option settlement");
+            match (&i.mode, &i.delivery) {
+                (SettlementMode::Cash, None) => {}
+                (SettlementMode::Security(target), Some(delivery)) if action != ExerciseAction::Lapse => {
+                    let DeliveryTarget::Position { position_id, instrument, terms_id, treatment, expiry } =
+                        &delivery.target else { anyhow::bail!("option delivery requires a position target"); };
+                    let underlying = self.book.resolve(*instrument, s.at, s.available_at)?;
+                    ensure!(target == instrument && *instrument != i.instrument
+                        && instrument.venue == self.venue && !position_id.is_empty()
+                        && position_id.len() <= 512 && !cycles.contains_key(position_id)
+                        && !contracts.contains_key(instrument)
+                        && &underlying.id == terms_id && underlying.money.currency == self.opening.currency
+                        && self.book.resolve(*instrument, s.at, s.at)?.id == underlying.id
+                        && delivery.units_per_contract == units_per_contract
+                        && delivery.underlying_point_value == underlying_point_value
+                        && units_per_contract > Decimal::ZERO && underlying_point_value > Decimal::ZERO,
+                        "invalid option delivery identity or economics");
+                    match treatment {
+                        PositionTreatment::Spot => {
+                            ensure!(expiry.is_none() && delivery.convention == DeliveryConvention::StrikeBasis
+                                && delivery.basis_price == strike && strike >= Decimal::ZERO
+                                && underlying_point_value == Decimal::ONE
+                                && matches!(underlying.money.quotation, QuoteConvention::CurrencyPerUnit)
+                                && self.fills.iter().all(|f| f.instrument != *instrument && &f.position_id != position_id),
+                                "invalid option security delivery");
+                        }
+                        PositionTreatment::Futures(formula) => {
+                            let expiry_at = expiry.context("delivered futures expiry is required")?;
+                            ensure!(expiry_at > s.at
+                                && matches!(underlying.money.quotation, QuoteConvention::Points { .. })
+                                && self.expiry_settlements.iter().any(|e| e.instrument == *instrument
+                                    && e.at == expiry_at && e.formula == *formula)
+                                && delivered_futures_cycles.insert(position_id.clone())
+                                && self.fills.iter().all(|f| &f.position_id != position_id
+                                    || (f.instrument == *instrument && f.formula == *formula && f.at > s.at))
+                                && match delivery.convention {
+                                    DeliveryConvention::StrikeBasis => delivery.basis_price == strike,
+                                    DeliveryConvention::FuturesBasis => delivery.basis_price == settlement_price,
+                                },
+                                "invalid or unscheduled delivered futures cycle");
+                        }
+                        _ => anyhow::bail!("unsupported option delivery treatment"),
+                    }
+                    underlying.money.consideration(delivery.basis_price, units_per_contract,
+                        nautilus_model::financial::QuantityUnit::Native)?;
+                }
+                _ => anyhow::bail!("unsupported option settlement mode or missing delivery"),
+            }
             deadlines.insert(s.at);
         }
         self.option_cutoffs = cycles.into_iter().map(|(id, (_, _, cutoff))| (cutoff, id)).collect();
@@ -1613,6 +1665,31 @@ impl DatedFuturesClearingModule {
     fn settle_options(&self, state: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
         while let Some(s) = self.option_settlements.get(state.next_option_settlement).filter(|s| s.at == at) {
             let i = &s.instruction;
+            if let Some(delivery) = &i.delivery {
+                let DeliveryTarget::Position { position_id, instrument, treatment, .. } = &delivery.target
+                    else { anyhow::bail!("unsupported option delivery target"); };
+                let position = state.projection.position(&i.position_id).context("missing option delivery cycle")?;
+                let TerminalContract::Option { kind, .. } = i.contract
+                    else { anyhow::bail!("invalid option terminal instruction"); };
+                let quantity = position.quantity().checked_mul(delivery.units_per_contract)
+                    .context("option delivery quantity overflow")?;
+                let quantity = if kind == OptionKind::Call { quantity } else { -quantity };
+                let prior = state.projection.position(position_id);
+                match treatment {
+                    PositionTreatment::Spot => {
+                        ensure!(prior.is_none_or(|p| p.instrument() == *instrument
+                            && p.treatment() == PositionTreatment::Spot && p.financial_origin().is_some()),
+                            "option delivery conflicts with retained security position");
+                        let available = prior.map_or(Decimal::ZERO, |p| p.quantity());
+                        ensure!(available.checked_add(quantity).is_some_and(|q| q >= Decimal::ZERO),
+                            "insufficient owned securities for option delivery");
+                    }
+                    PositionTreatment::Futures(_) => {
+                        ensure!(prior.is_none(), "option delivery requires fresh futures cycle");
+                    }
+                    _ => anyhow::bail!("unsupported option delivery treatment"),
+                }
+            }
             let key = serde_json::to_vec(&(state.projection.scope(), &i.authorization_id, &i.position_id))?;
             let event = FinancialEvent {
                 scope: state.projection.scope().clone(),
@@ -1624,6 +1701,8 @@ impl DatedFuturesClearingModule {
                 action: FinancialAction::SettleDerivative(i.clone()),
             };
             state.projection.apply(&self.book, event)?;
+            ensure!(state.projection.is_futures_delivery_book(self.opening.currency),
+                "option settlement created unsupported asset or liability");
             state.next_option_settlement += 1;
         }
         while let Some((_, id)) = self.option_cutoffs.get(state.next_option_cutoff).filter(|(due, _)| *due == at) {
@@ -1753,7 +1832,13 @@ impl DatedFuturesClearingModule {
             }
         }
         self.settle_expiries(&mut next, at)?;
+        let prior_option_settlement = next.next_option_settlement;
         self.settle_options(&mut next, at)?;
+        if next.next_option_settlement != prior_option_settlement {
+            // Confirmed exercises must not disappear because their resulting
+            // futures margin is deficient. Retain the call and actual position.
+            self.assess_clearing_margin(&mut next, at)?;
+        }
         self.match_market(&mut next, at)?;
         Ok(next)
     }
