@@ -569,6 +569,83 @@ impl FuturesOrderReservations {
             digest, scope: projection.scope().clone() })
     }
 
+    /// Commit a recovery head under an exclusive advisory filesystem lock.
+    ///
+    /// All writers must use this protocol in the same trusted local directory,
+    /// dedicated to one account scope. Never remove the lock file. The caller
+    /// provides the exact expected head (None only for initialization).
+    /// A failed directory sync after rename has an uncertain commit outcome:
+    /// reread the head before retrying. External trusted generation floors
+    /// remain necessary to detect rollback of the entire directory.
+    ///
+    /// # Errors
+    /// Rejects stale writers, divergent history, malformed heads and I/O errors.
+    #[cfg(unix)]
+    pub fn commit_recovery_head(&self, directory: &std::path::Path,
+        projection: &FinancialProjection, book: &TermsBook, at: UnixNanos,
+        expected: Option<&RecoveryHead>) -> anyhow::Result<RecoveryHead> {
+        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt,
+            sync::atomic::{AtomicU64, Ordering}};
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let lock = fs::OpenOptions::new().read(true).write(true).create(true)
+            .truncate(false).mode(0o600).open(directory.join("recovery.lock"))?;
+        lock.lock()?;
+        let current = Self::read_recovery_head(directory)?;
+        ensure!(current.as_ref() == expected, "recovery head compare-and-swap conflict");
+        let candidate = self.prepare_recovery_head(directory, projection, book, at, expected)?;
+        if current.as_ref() == Some(&candidate) { return Ok(candidate); }
+        let bytes = serde_json::to_vec(&candidate)?;
+        ensure!(bytes.len() <= 4096, "recovery head too large");
+        let (temporary, mut file) = (0..128).find_map(|_| {
+            let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+            let path = directory.join(format!(".head-{}-{nonce}.tmp", std::process::id()));
+            match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                Ok(file) => Some(Ok((path, file))),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(err) => Some(Err(err)),
+            }
+        }).context("temporary head filename exhausted")??;
+        let result = (|| -> anyhow::Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, directory.join("recovery.head"))?;
+            fs::File::open(directory)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result?;
+        Ok(candidate)
+    }
+
+    /// Read the current local head. Atomic replacement prevents torn reads.
+    /// This is not an independent anti-rollback commitment.
+    ///
+    /// # Errors
+    /// Rejects malformed or oversized head records and filesystem errors.
+    #[cfg(unix)]
+    pub fn read_recovery_head(directory: &std::path::Path) -> anyhow::Result<Option<RecoveryHead>> {
+        use std::{fs, io::Read};
+        let path = directory.join("recovery.head");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => ensure!(meta.file_type().is_file() && meta.len() <= 4096,
+                "invalid recovery head file"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)?.take(4097).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 4096, "recovery head too large");
+        let head: RecoveryHead = serde_json::from_slice(&bytes)?;
+        ensure!(head.generation > 0 && !head.at.is_zero()
+            && head.digest.len() == 64 && head.digest.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && serde_json::to_vec(&head)? == bytes, "invalid recovery head");
+        Ok(Some(head))
+    }
+
     /// Restore the exact generation selected by a trusted durable owner.
     ///
     /// # Errors
@@ -1733,6 +1810,20 @@ mod tests {
             let (_, _, restored_canceled) = FuturesOrderReservations::load_recovery_head(
                 directory.path(), &successor, 2, &scope).unwrap();
             assert!(restored_canceled.order("partial").is_none());
+            let committed = recovered_orders.commit_recovery_head(directory.path(),
+                &recovered_wallet, &recovered_book, at, None).unwrap();
+            assert_eq!(committed, head);
+            assert_eq!(FuturesOrderReservations::read_recovery_head(directory.path()).unwrap(),
+                Some(head.clone()));
+            assert!(canceled.commit_recovery_head(directory.path(),
+                &disk_wallet, &disk_book, at, None).is_err());
+            let committed_next = canceled.commit_recovery_head(directory.path(),
+                &disk_wallet, &disk_book, at, Some(&head)).unwrap();
+            assert_eq!(committed_next, successor);
+            assert!(recovered_orders.commit_recovery_head(directory.path(),
+                &recovered_wallet, &recovered_book, at, Some(&head)).is_err());
+            assert_eq!(FuturesOrderReservations::read_recovery_head(directory.path()).unwrap(),
+                Some(successor.clone()));
             assert!(FuturesOrderReservations::load_recovery_package(
                 directory.path(), "../invalid", &scope, 1, at).is_err());
             assert!(FuturesOrderReservations::load_recovery_package(
