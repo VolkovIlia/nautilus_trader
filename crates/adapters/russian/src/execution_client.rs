@@ -657,7 +657,7 @@ impl ExecutionClient for TBankReconciliationClient{
         ensure!(self.tasks.is_empty()&&self.private_health.is_healthy(),
             "private recovery generation or command lane unavailable");
         let sessions=self.financial_sessions.context("financial sessions unavailable")?;
-        let owner=self.inner.lock().await;
+        let mut owner=self.inner.lock().await;
         if !owner.journal().pending().is_empty(){
             let broker=owner.verify_active_recovery_inventory(&self.instruments,sessions,mode.max_age_ns).await?;
             ensure!(self.private_health.is_healthy(),"private generation changed during active recovery");
@@ -667,8 +667,9 @@ impl ExecutionClient for TBankReconciliationClient{
                     &owner,&cache,self.account,mode.trader,self.id,&self.instruments,&broker)?;
             }
             // Native order prefixes, exposure and locked cash now agree.
-            // Full free/total cash authority and per-buy reserve attribution
-            // remain unproven, so the startup fence must remain closed.
+            // The single-buy reserve is now scoped to its retained order,
+            // but its unexplained component, full cash authority and
+            // complete account history remain unproven.
             log::info!("Verified native active order inventory and locked cash; complete recovery remains unavailable");
             return Ok(false);
         }
