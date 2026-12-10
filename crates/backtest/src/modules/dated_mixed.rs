@@ -2513,6 +2513,86 @@ mod tests {
     }
 
     #[test]
+    fn mixed_foreign_stock_liquidation_requires_eligible_local_proceeds() {
+        let venue = Venue::from("MOEX");
+        let rub: Currency = "RUB".parse().unwrap();
+        let usd: Currency = "USD".parse().unwrap();
+        let future = InstrumentId::from("FUT.MOEX");
+        let stock = InstrumentId::from("USDSTOCK.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let money = |currency, v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let term = |id: &str, instrument, currency, quotation, margin| DatedTerms { id: id.into(), instrument,
+            effective_from: 1_u64.into(), effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None, money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation, margin } };
+        let future_terms = term("future", future, rub, QuoteConvention::Points { tick_value: Decimal::from(10) },
+            MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                maintenance_buy: Some(Decimal::from(120)), maintenance_sell: Some(Decimal::from(140)) });
+        let stock_terms = term("stock", stock, usd, QuoteConvention::CurrencyPerUnit, MarginRates::default());
+        let delta = |instrument, side, price: &str, at: u64, seq: u64| MixedReplayAction::MarketDelta(
+            OrderBookDelta::new(instrument, BookAction::Add,
+                BookOrder::new(side, Price::from(price), Quantity::from(2), seq), 0, seq, at.into(), at.into()));
+        let config = |accepted_fraction| MixedReplayConfig { venue, dataset: "foreign-stock-liquidation".into(),
+            opening: money(rub, 1000), terms: vec![future_terms.clone(), stock_terms.clone()],
+            samples: vec![], max_mark_age_ns: 0,
+            actions: vec![
+                MixedReplayAction::EnableMarginControl(MixedMarginPolicy { at: 2_u64.into(), liquidate: true }),
+                MixedReplayAction::FxConversion(MixedFxConversion { id: "buy-usd".into(), at: 2_u64.into(),
+                    available_at: 2_u64.into(), source_sha256: "c".repeat(64),
+                    foreign: money(usd, 4), rub_per_unit: Decimal::from(100), commission: money(rub, 0) }),
+                MixedReplayAction::FxMarginMark(FxMarginMark { currency: usd, source_sha256: "c".repeat(64),
+                    observed_at: 2_u64.into(), available_at: 2_u64.into(), valid_until: 9_u64.into(),
+                    rub_per_unit: Decimal::from(100), accepted_fraction }),
+                MixedReplayAction::EnableAutoMatch(MixedAutoMatchPolicy { instrument: future, at: 2_u64.into(),
+                    fee_per_unit: money(rub, 1), source_sha256: "b".repeat(64), max_age_ns: 1 }),
+                MixedReplayAction::EnableAutoMatch(MixedAutoMatchPolicy { instrument: stock, at: 2_u64.into(),
+                    fee_per_unit: money(usd, 1), source_sha256: "b".repeat(64), max_age_ns: 1 }),
+                MixedReplayAction::Reserve(FuturesOrderIntent { id: "future-order".into(), position_id: "future".into(),
+                    instrument: future, terms_id: "future".into(), source_sha256: "a".repeat(64), formula,
+                    side: Side::Buy, quantity: Decimal::from(2), limit: Decimal::from(100),
+                    fee_bound: money(rub, 2), at: 2_u64.into(), expires_at: 8_u64.into() }),
+                MixedReplayAction::ReserveCash(CashOrderIntent { id: "stock-order".into(), position_id: "stock".into(),
+                    instrument: stock, terms_id: "stock".into(), source_sha256: "a".repeat(64),
+                    treatment: PositionTreatment::Spot, side: Side::Buy, quantity: Decimal::from(2),
+                    limit: Decimal::ONE, fee_bound: money(usd, 2), at: 2_u64.into(), expires_at: 8_u64.into() }),
+                delta(future, OrderSide::Sell, "100", 3, 1),
+                delta(stock, OrderSide::Sell, "1", 3, 1),
+                delta(stock, OrderSide::Buy, "3", 5, 2),
+            ],
+            clearing: vec![FuturesClearingSession { id: "loss".into(), at: 5_u64.into(),
+                marks: vec![nautilus_model::financial::FuturesClearingMark {
+                    instrument: future, terms_id: "future".into(), source_sha256: "a".repeat(64),
+                    available_at: 5_u64.into(), price: Decimal::from(80), formula,
+                }] }],
+        };
+        for fraction in [Decimal::ZERO, Decimal::new(5, 1)] {
+            let module = DatedMixedModule::new(config(fraction)).unwrap();
+            let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+            let opened = module.stage(&reserved, 3_u64.into()).unwrap();
+            assert_eq!(opened.projection.balance(usd), Some(0));
+            let result = module.stage(&opened, 5_u64.into()).unwrap();
+            let collateral = result.orders.collateral(&result.projection, &module.book, 5_u64.into()).unwrap();
+            assert_eq!(collateral.cash, money(rub, 198));
+            assert_eq!(result.projection.position("future").unwrap().quantity(), Decimal::from(2));
+            if fraction.is_zero() {
+                assert_eq!(result.projection.balance(usd), Some(0));
+                assert_eq!(result.projection.position("stock").unwrap().quantity(), Decimal::from(2));
+                assert_eq!(result.depth[&stock].book().best_bid_price(), Some(Price::from("3")));
+                assert_eq!(result.margin_calls[0].liquidation_fills, 0);
+                assert_eq!(collateral.cash_status(), FuturesCashMarginStatus::MaintenanceDeficit);
+            } else {
+                assert_eq!(result.projection.balance(usd), Some(money(usd, 4).amount_nanos));
+                assert_eq!(result.projection.position("stock").unwrap().quantity(), Decimal::ZERO);
+                assert!(result.depth[&stock].book().best_bid_price().is_none());
+                assert_eq!(result.margin_calls[0].liquidation_fills, 1);
+                assert_eq!(collateral.fx_margin_credit, money(rub, 200));
+                assert_eq!(collateral.cash_status(), FuturesCashMarginStatus::Funded);
+            }
+        }
+    }
+
+    #[test]
     fn mixed_margin_call_cancels_orders_and_reduces_futures_using_visible_depth() {
         let venue = Venue::from("MOEX");
         let currency: Currency = "RUB".parse().unwrap();
