@@ -3139,6 +3139,67 @@ mod tests {
         let replayed = module.stage(&after, 7_u64.into()).unwrap();
         assert_eq!(paid.projection.committed_events(), replayed.projection.committed_events());
 
+        // Cash-in-lieu can be contractually due after title consolidation.
+        // Neither the fractional security nor its cash may be sold twice.
+        let mut deferred = compensated.clone();
+        for action in &mut deferred.actions {
+            if let MixedReplayAction::StockSplit(split) = action {
+                if split.at == 7_u64.into() {
+                    split.deferred_payment = Some(MixedCorporatePayment {
+                        at: 11_u64.into(), source_sha256: "f".repeat(64),
+                    });
+                }
+            }
+        }
+        let module = DatedMixedModule::new(deferred.clone()).unwrap();
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let bought = module.stage(&reserved, 3_u64.into()).unwrap();
+        let pending = module.stage(&bought, 4_u64.into()).unwrap();
+        let split = module.stage(&pending, 5_u64.into()).unwrap();
+        let consolidated = module.stage(&split, 7_u64.into()).unwrap();
+        assert_eq!(consolidated.projection.balance(currency), Some(money(800).amount_nanos));
+        assert_eq!(consolidated.projection.position("long").unwrap().quantity(), Decimal::ONE);
+        assert_eq!(consolidated.projection.position("long").unwrap().clean_basis(), money(150).amount_nanos);
+        assert_eq!(consolidated.projection.position("long").unwrap().realized(currency), money(10).amount_nanos);
+        assert_eq!(consolidated.projection.next_corporate_deadline(), Some(11_u64.into()));
+        assert_eq!(consolidated.projection.corporate_receivables().next().unwrap().1, money(60));
+        let value = |ledger: &Ledger, at: u64| value_account(&ledger.projection, &ledger.orders,
+            &module.book, module.account, currency, &[MixedMark::Other(FuturesMark {
+                instrument: stock, terms_id: "reverse".into(), source_sha256: "e".repeat(64),
+                observed_at: at.into(), available_at: at.into(), price: Decimal::from(150),
+                formula: VariationFormula::PriceDifferenceCurrentPointValue,
+            })], at.into(), 0).unwrap();
+        let before = value(&consolidated, 7);
+        assert_eq!(before.equity_nanos, money(1010).amount_nanos);
+        assert_eq!(before.collateral.cash, money(800));
+        assert_eq!(before.corporate_receivables_nanos, money(60).amount_nanos);
+        let mut rejected = consolidated.projection.clone();
+        let (id, _, due) = rejected.corporate_receivables().next().unwrap();
+        let wrong = FinancialEvent { scope: rejected.scope().clone(), event_id: "wrong-payment".into(),
+            source_sha256: "f".repeat(64), effective_at: due, available_at: due,
+            sequence: rejected.last_sequence().unwrap() + 1, expected_revision: rejected.revision(),
+            action: FinancialAction::PayCorporateCompensation { exchange_event_id: id.to_owned(), paid: money(61) } };
+        assert!(rejected.apply(&module.book, wrong).is_err());
+        assert_eq!(rejected.revision(), consolidated.projection.revision());
+        assert_eq!(rejected.balance(currency), Some(money(800).amount_nanos));
+        let paid = module.stage(&consolidated, 11_u64.into()).unwrap();
+        let after = value(&paid, 11);
+        assert_eq!(after.equity_nanos, before.equity_nanos);
+        assert_eq!(after.realized_nanos, before.realized_nanos);
+        assert_eq!(after.collateral.cash, money(860));
+        assert_eq!(after.corporate_receivables_nanos, 0);
+        assert!(paid.projection.next_corporate_deadline().is_none());
+        let replayed = module.stage(&consolidated, 11_u64.into()).unwrap();
+        assert_eq!(paid.projection.committed_events(), replayed.projection.committed_events());
+        for action in &mut deferred.actions {
+            if let MixedReplayAction::StockSplit(split) = action {
+                if let Some(payment) = split.deferred_payment.as_mut() {
+                    payment.at = split.at;
+                }
+            }
+        }
+        assert!(DatedMixedModule::new(deferred).is_err());
+
         // Dividend entitlement follows normalized successor units, including
         // consolidation with cash-in-lieu. Pending orders are not title.
         let dividend = DatedDividend {
