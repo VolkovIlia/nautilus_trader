@@ -4368,6 +4368,26 @@ fn test_cache_orders_when_no_database(mut cache: Cache) {
 }
 
 #[rstest]
+fn test_reload_rejects_mismatched_persisted_order_key(audusd_sim: CurrencyPair) {
+    let actual_id = ClientOrderId::from("O-ACTUAL");
+    let wrong_id = ClientOrderId::from("O-WRONG");
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(audusd_sim.id)
+        .client_order_id(actual_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100_000))
+        .build();
+    let database = SnapshotBlobTestDatabase {
+        orders: AHashMap::from([(wrong_id, order)]),
+        ..Default::default()
+    };
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    let error = futures::executor::block_on(cache.reload()).unwrap_err();
+    assert!(error.to_string().contains("recovered order key mismatch"));
+    assert!(cache.orders.is_empty());
+}
+
+#[rstest]
 fn test_cache_all_filters_legacy_order_position_without_backing_order(audusd_sim: CurrencyPair) {
     let valid_order_id = ClientOrderId::from("O-VALID");
     let stale_order_id = ClientOrderId::from("SPREAD-LEG-STALE");
