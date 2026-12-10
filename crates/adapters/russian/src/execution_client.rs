@@ -659,11 +659,17 @@ impl ExecutionClient for TBankReconciliationClient{
         let sessions=self.financial_sessions.context("financial sessions unavailable")?;
         let owner=self.inner.lock().await;
         if !owner.journal().pending().is_empty(){
-            owner.verify_active_recovery_inventory(&self.instruments,sessions,mode.max_age_ns).await?;
+            let broker=owner.verify_active_recovery_inventory(&self.instruments,sessions,mode.max_age_ns).await?;
             ensure!(self.private_health.is_healthy(),"private generation changed during active recovery");
-            // Broker reservations are now checked, but native active order
-            // application and cash attribution are not yet proven.
-            log::info!("Verified broker-side active reservations; native financial recovery remains incomplete");
+            {
+                let cache=mode.cache.try_borrow()?;
+                crate::recovery::verify_native_active_recovery(
+                    &owner,&cache,self.account,mode.trader,self.id,&self.instruments,&broker)?;
+            }
+            // Native order prefixes, exposure and locked cash now agree.
+            // Full free/total cash authority and per-buy reserve attribution
+            // remain unproven, so the startup fence must remain closed.
+            log::info!("Verified native active order inventory and locked cash; complete recovery remains unavailable");
             return Ok(false);
         }
         let before={
