@@ -12,7 +12,7 @@ use nautilus_model::{
     events::{AccountState,OrderEventAny,OrderFilled},
     identifiers::{AccountId,ClientId,InstrumentId,TradeId,TraderId},
     orders::{Order,OrderAny},
-    reports::FillReport,
+    reports::{ExecutionFillFact, FillCommission, FillReport, OrderStatusReport},
     types::AccountBalance,
 };
 use crate::{order_journal::OrderJournal,reports::{order_report,fill_reports}};
@@ -143,11 +143,8 @@ pub(crate) fn verify_applied(journal:&OrderJournal,account:AccountId,trader:Trad
     Ok(())
 }
 
-/// A locally observed order may be missing a suffix of genuine fills, but
-/// must never contain an unknown, changed or duplicate fill. Return true only
-/// when the complete reported state is already present in the native cache.
-pub(crate) fn verify_report_prefix(order:&OrderAny,trader:TraderId,
-    report:&nautilus_model::reports::OrderStatusReport,fills:&[FillReport])->anyhow::Result<bool>{
+fn verify_order_report_identity(order:&OrderAny,trader:TraderId,
+    report:&OrderStatusReport)->anyhow::Result<()>{
     ensure!(order.account_id()==Some(report.account_id)&&order.trader_id()==trader
         &&Some(order.client_order_id())==report.client_order_id
         &&order.instrument_id()==report.instrument_id
@@ -158,6 +155,70 @@ pub(crate) fn verify_report_prefix(order:&OrderAny,trader:TraderId,
         &&order.quantity()==report.quantity&&order.price()==report.price
         &&order.filled_qty()<=report.filled_qty,
         "native order identity or quantity conflicts with broker state");
+    Ok(())
+}
+
+// Validate an active native order against a complete broker execution prefix.
+// Missing final fees remain unknown; a local fill must not invent a fee.
+pub(crate) fn verify_active_fact_prefix(
+    order:&OrderAny,trader:TraderId,report:&OrderStatusReport,facts:&[ExecutionFillFact],
+)->anyhow::Result<bool>{
+    verify_order_report_identity(order,trader,report)?;
+    ensure!(report.order_status.is_open(),"active recovery requires an open broker order");
+    ensure!(!order.is_closed(),"closed native order conflicts with active broker order");
+    let mut by_id=HashMap::with_capacity(facts.len());
+    let mut observed=rust_decimal::Decimal::ZERO;
+    for fact in facts{
+        fact.validate()?;
+        ensure!(fact.account_id==report.account_id&&fact.instrument_id==report.instrument_id
+            &&fact.venue_order_id==report.venue_order_id&&fact.client_order_id==report.client_order_id
+            &&Some(fact.order_side)==report.order_side,
+            "execution fact outside active order scope");
+        ensure!(by_id.insert(fact.trade_id,fact).is_none(),"duplicate active execution fact");
+        observed=observed.checked_add(fact.last_qty.as_decimal()).context("broker fill quantity overflow")?;
+    }
+    ensure!(observed==report.filled_qty.as_decimal(),"active broker execution prefix incomplete");
+    let mut applied=rust_decimal::Decimal::ZERO;
+    for event in order.events(){
+        match event{
+            OrderEventAny::Filled(actual)=>{
+                let expected=by_id.remove(&actual.trade_id).context("unexpected or duplicate native active trade")?;
+                verify_active_fill(&actual,expected)?;
+                applied=applied.checked_add(actual.last_qty.as_decimal()).context("native fill quantity overflow")?;
+            }
+            OrderEventAny::FillVoided(_)=>anyhow::bail!("native fill correction requires explicit recovery"),
+            _=>{}
+        }
+    }
+    ensure!(applied==order.filled_qty().as_decimal(),"native active fill event total differs from order");
+    Ok(by_id.is_empty()&&order.filled_qty()==report.filled_qty
+        &&order.status()==report.order_status&&order.venue_order_id()==Some(report.venue_order_id))
+}
+
+fn verify_active_fill(actual:&OrderFilled,expected:&ExecutionFillFact)->anyhow::Result<()>{
+    ensure!(actual.account_id==expected.account_id&&actual.instrument_id==expected.instrument_id
+        &&Some(actual.client_order_id)==expected.client_order_id
+        &&actual.venue_order_id==expected.venue_order_id&&actual.trade_id==expected.trade_id
+        &&actual.order_side==expected.order_side&&actual.last_qty==expected.last_qty
+        &&actual.last_px==expected.last_px&&actual.ts_event==expected.ts_event,
+        "native active fill differs from retained execution");
+    match expected.commission{
+        FillCommission::Unknown|FillCommission::Provisional(_)=>{
+            ensure!(actual.commission.is_none(),"native active fill contains an unverified final fee");
+        }
+        FillCommission::Final(fee)=>{
+            ensure!(actual.commission==Some(fee),"native active fill final fee differs");
+        }
+    }
+    Ok(())
+}
+
+/// A locally observed order may be missing a suffix of genuine fills, but
+/// must never contain an unknown, changed or duplicate fill. Return true only
+/// when the complete reported state is already present in the native cache.
+pub(crate) fn verify_report_prefix(order:&OrderAny,trader:TraderId,
+    report:&OrderStatusReport,fills:&[FillReport])->anyhow::Result<bool>{
+    verify_order_report_identity(order,trader,report)?;
     let mut by_id:HashMap<TradeId,&FillReport>=fills.iter().map(|f|(f.trade_id,f)).collect();
     ensure!(by_id.len()==fills.len(),"duplicate expected trade");
     let mut applied=rust_decimal::Decimal::ZERO;
@@ -245,6 +306,36 @@ mod tests{
         after.account_event_id = event_id;
         after.positions.insert(InstrumentId::from("TEST.MOEX"), rust_decimal::Decimal::ONE);
         assert!(verify_native_cash_cut(&before, &after, &balance("100")).is_err());
+    }
+
+    #[test]
+    fn active_fill_keeps_unverified_commission_unknown(){
+        let account=AccountId::from("TBANK_SANDBOX-1");
+        let instrument=InstrumentId::from("TEST.MOEX");
+        let venue=VenueOrderId::from("venue");
+        let client=ClientOrderId::from("client");
+        let trade=TradeId::from("trade");
+        let currency:Currency="RUB".parse().unwrap();
+        let qty=Quantity::from("10");
+        let px=Price::from("100.25");
+        let fee=Money::from_decimal_exact("0.12".parse().unwrap(),currency).unwrap();
+        let mut fact=ExecutionFillFact{
+            account_id:account,instrument_id:instrument,venue_order_id:venue,trade_id:trade,
+            order_side:OrderSide::Buy,last_qty:qty,last_px:px,commission:FillCommission::Unknown,
+            liquidity_side:LiquiditySide::NoLiquiditySide,client_order_id:Some(client),
+            venue_position_id:None,ts_event:12_u64.into(),ts_init:13_u64.into(),
+        };
+        let mut event=OrderFilled::new(TraderId::from("TRADER-001"),StrategyId::from("TEST-001"),
+            instrument,client,venue,account,trade,OrderSide::Buy,OrderType::Limit,qty,px,currency,
+            LiquiditySide::NoLiquiditySide,UUID4::new(),12_u64.into(),14_u64.into(),true,None,None,None);
+        assert!(verify_active_fill(&event,&fact).is_ok());
+        event.commission=Some(Money::zero(currency));
+        assert!(verify_active_fill(&event,&fact).is_err());
+        event.commission=Some(fee);
+        fact.commission=FillCommission::Final(fee);
+        assert!(verify_active_fill(&event,&fact).is_ok());
+        event.last_qty=Quantity::from("11");
+        assert!(verify_active_fill(&event,&fact).is_err());
     }
 
     #[test]
