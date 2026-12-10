@@ -1266,6 +1266,7 @@ impl FinancialProjection {
         let mandatory_or_recovery = match &event.action {
             FinancialAction::Clearing { .. } | FinancialAction::PayPremium { .. }
             | FinancialAction::StockSplit { .. } | FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. } => true,
+            FinancialAction::Principal { paid, .. } => paid.amount_nanos >= 0,
             FinancialAction::SettleDerivative(instruction) => instruction.delivery.is_none(),
             FinancialAction::FxConversion { foreign, .. } => foreign.amount_nanos < 0,
             FinancialAction::ExternalCash { money, .. } => money.amount_nanos > 0,
