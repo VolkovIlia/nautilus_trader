@@ -61,6 +61,10 @@ pub struct BaseAccount {
     pub events: Arc<Vec<AccountState>>,
     /// The commissions charged so far, keyed by currency.
     pub commissions: AHashMap<Currency, Money>,
+    /// Final deferred commissions already posted to this account.
+    /// Keys are canonical execution identities supplied by the settlement owner.
+    #[serde(default)]
+    pub deferred_commission_postings: std::collections::BTreeMap<String, Money>,
     /// The current balances in the account, keyed by currency.
     pub balances: IndexMap<Currency, AccountBalance>,
     /// The total balances the account started with, keyed by currency.
@@ -85,6 +89,7 @@ impl BaseAccount {
             calculate_account_state,
             events: Arc::new(vec![event]),
             commissions: AHashMap::new(),
+            deferred_commission_postings: std::collections::BTreeMap::new(),
             balances,
             balances_starting,
         }
@@ -99,6 +104,7 @@ impl BaseAccount {
             calculate_account_state: self.calculate_account_state,
             events: Arc::default(),
             commissions: self.commissions.clone(),
+            deferred_commission_postings: self.deferred_commission_postings.clone(),
             balances: self.balances.clone(),
             balances_starting: self.balances_starting.clone(),
         }
@@ -246,6 +252,35 @@ impl BaseAccount {
             .checked_add(fee)
             .ok_or_else(|| anyhow::anyhow!("deferred commission total overflow"))?;
         Ok((updated, accumulated))
+    }
+
+    /// Apply a previously unposted final execution fee to the calculated
+    /// account. An identical retry is a no-op; conflicting amounts are rejected.
+    /// This changes only the account projection, not its order or position history.
+    ///
+    /// # Errors
+    /// Rejects invalid identities, conflicting fees or invalid balance updates.
+    /// The caller must persist the complete account projection and ensure that
+    /// the original execution did not already post this fee through another path.
+    pub fn post_deferred_commission(
+        &mut self,
+        execution_key: &str,
+        fee: Money,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(self.calculate_account_state, "broker owns account balances");
+        anyhow::ensure!(!execution_key.is_empty() && execution_key.len() <= 4096,
+            "invalid deferred commission execution identity");
+        if let Some(existing) = self.deferred_commission_postings.get(execution_key) {
+            anyhow::ensure!(*existing == fee, "conflicting deferred commission posting");
+            return Ok(false);
+        }
+        let (balance, accumulated) = self.prepare_deferred_commission(fee)?;
+        self.balances.insert(fee.currency, balance);
+        if !fee.is_zero() {
+            self.commissions.insert(fee.currency, accumulated);
+        }
+        self.deferred_commission_postings.insert(execution_key.to_owned(), fee);
+        Ok(true)
     }
 
     /// Returns the total commission for the specified currency.
