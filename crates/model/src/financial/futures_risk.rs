@@ -24,6 +24,7 @@ use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
 
 use crate::{identifiers::InstrumentId, types::Currency};
+use super::arithmetic::quantity_add;
 use super::{
     CashAuthority, ExactMoney, FinancialAction, FinancialEvent, FinancialProjection,
     FinancialReceipt, FinancialScope, MarginKind, PositionTreatment, QuantityUnit,
@@ -558,8 +559,8 @@ impl FuturesOrderReservations {
             ensure!(position.instrument() == order.instrument
                 && position.treatment() == PositionTreatment::Futures(order.formula)
                 && !position.quantity().is_zero(), "invalid futures position cycle");
-            let next = position.quantity().checked_add(signed(order.side, order.quantity))
-                .context("futures quantity overflow")?;
+            let next = quantity_add(position.quantity(), signed(order.side, order.quantity))
+                .context("futures order quantity not exactly representable")?;
             ensure!(next.is_zero() || next.is_sign_negative() == position.quantity().is_sign_negative(),
                 "futures position flip requires explicit split");
         }
@@ -601,7 +602,7 @@ impl FuturesOrderReservations {
                 && !position.quantity().is_zero(), "invalid retained cash position cycle");
             position.quantity()
         } else { Decimal::ZERO };
-        let final_qty = title.checked_add(signed(order.side, order.quantity)).context("option order quantity overflow")?;
+        let final_qty = quantity_add(title, signed(order.side, order.quantity)).context("cash order quantity not exactly representable")?;
         ensure!(title.is_zero() || final_qty.is_zero() || title.is_sign_negative() == final_qty.is_sign_negative(),
             "cash order position flip requires explicit split");
         ensure!(order.treatment != PositionTreatment::Spot || final_qty >= Decimal::ZERO,
@@ -697,7 +698,7 @@ impl FuturesOrderReservations {
         let mut staged = self.clone();
         if partial {
             let remainder = staged.cash_open.get_mut(id).context("missing staged cash reservation")?;
-            remainder.quantity = remainder.quantity.checked_sub(qty).context("cash order remainder overflow")?;
+            remainder.quantity = quantity_add(remainder.quantity, -qty).context("cash order remainder not exactly representable")?;
             remainder.fee_bound = remainder.fee_bound.checked_sub(commission)?;
         } else {
             staged.cash_open.remove(id);
@@ -1045,12 +1046,12 @@ impl FuturesOrderReservations {
             ensure!(position.instrument() == order.instrument
                 && position.treatment() == PositionTreatment::Futures(order.formula)
                 && !position.quantity().is_zero(), "invalid retained futures cycle");
-            let next_qty = position.quantity().checked_add(*delta).context("futures quantity overflow")?;
+            let next_qty = quantity_add(position.quantity(), *delta).context("futures fill quantity not exactly representable")?;
             ensure!(next_qty.is_zero() || next_qty.is_sign_negative() == position.quantity().is_sign_negative(),
                 "futures position flip requires explicit split");
             if partial {
-                let remainder = order.quantity.checked_sub(quantity).context("futures remainder overflow")?;
-                let final_qty = next_qty.checked_add(signed(order.side, remainder)).context("futures final quantity overflow")?;
+                let remainder = quantity_add(order.quantity, -quantity).context("futures remainder not exactly representable")?;
+                let final_qty = quantity_add(next_qty, signed(order.side, remainder)).context("futures final quantity not exactly representable")?;
                 ensure!(!next_qty.is_zero() && (final_qty.is_zero()
                     || final_qty.is_sign_negative() == next_qty.is_sign_negative()),
                     "partial execution would strand or reverse a position cycle");
@@ -1063,7 +1064,7 @@ impl FuturesOrderReservations {
         let mut staged = self.clone();
         if partial {
             let remainder = staged.open.get_mut(id).context("missing staged futures reservation")?;
-            remainder.quantity = remainder.quantity.checked_sub(quantity).context("futures remainder overflow")?;
+            remainder.quantity = quantity_add(remainder.quantity, -quantity).context("futures remainder not exactly representable")?;
             remainder.fee_bound.amount_nanos = remainder.fee_bound.amount_nanos.checked_sub(fee_used)
                 .context("futures fee ceiling overflow")?;
         } else {
@@ -1083,6 +1084,17 @@ impl FuturesOrderReservations {
 mod tests {
     use super::*;
     use crate::financial::{DatedTerms, MarginRates, MoneyTerms};
+
+    #[test]
+    fn reservation_quantity_arithmetic_rejects_rounded_residuals() {
+        let fractional = Decimal::new(1, 1);
+        assert!(quantity_add(Decimal::MAX, -fractional).is_err());
+        assert!(quantity_add(Decimal::MAX, fractional).is_err());
+        assert_eq!(quantity_add(Decimal::MAX, -Decimal::ONE).unwrap(),
+            Decimal::MAX - Decimal::ONE);
+        assert_eq!(quantity_add(Decimal::new(23, 1), -Decimal::new(12, 1)).unwrap(),
+            Decimal::new(11, 1));
+    }
 
     #[test]
     fn fx_collateral_rounds_down_over_full_wallet_range() {
@@ -1194,6 +1206,12 @@ mod tests {
         assert_eq!(partial.cash, money(229));
         assert_eq!(partial.position_initial, money(100));
         assert_eq!(partial.cash_order_reserve, money(101));
+        let residual = orders.cash_order("sell").unwrap();
+        assert_eq!(residual.quantity, Decimal::ONE);
+        assert_eq!(residual.fee_bound, money(1));
+        assert!(orders.execute_cash_order(&mut projection, &book, "sell", fill(1, 3, -1), 3_u64.into(), false).is_err());
+        assert_eq!(projection.revision(), 1);
+        assert_eq!(orders.collateral(&projection, &book, 3_u64.into()).unwrap(), partial);
         orders.execute_cash_order(&mut projection, &book, "sell", fill(2, 4, -1), 4_u64.into(), false).unwrap();
         assert_eq!(projection.position("short").unwrap().quantity(), Decimal::from(-2));
         let full = orders.collateral(&projection, &book, 4_u64.into()).unwrap();
