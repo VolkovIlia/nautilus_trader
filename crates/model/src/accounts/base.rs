@@ -220,6 +220,34 @@ impl BaseAccount {
         Ok(())
     }
 
+    /// Prepare a fee-only posting without replaying trade notional or quantity.
+    /// The caller must supply an independently deduplicated final commission
+    /// and persist the posting identity together with the account update.
+    ///
+    /// # Errors
+    /// Rejects broker-reported accounts, unsupported currency conversion,
+    /// missing balances, overflow, or a fee exceeding available free funds.
+    pub fn prepare_deferred_commission(
+        &self,
+        fee: Money,
+    ) -> anyhow::Result<(AccountBalance, Money)> {
+        anyhow::ensure!(self.calculate_account_state, "broker owns account balances");
+        anyhow::ensure!(self.base_currency.is_none_or(|currency| currency == fee.currency),
+            "deferred commission requires explicit currency conversion");
+        let balance = self.balances.get(&fee.currency)
+            .ok_or_else(|| anyhow::anyhow!("missing deferred commission balance"))?;
+        let total = balance.total.checked_sub(fee)
+            .ok_or_else(|| anyhow::anyhow!("deferred commission balance overflow"))?;
+        anyhow::ensure!(total >= balance.locked,
+            "deferred commission exceeds available free funds");
+        let updated = AccountBalance::from_money_total_and_locked(total, balance.locked)?;
+        let accumulated = self.commissions.get(&fee.currency).copied()
+            .unwrap_or_else(|| Money::zero(fee.currency))
+            .checked_add(fee)
+            .ok_or_else(|| anyhow::anyhow!("deferred commission total overflow"))?;
+        Ok((updated, accumulated))
+    }
+
     /// Returns the total commission for the specified currency.
     #[must_use]
     pub fn commission(&self, currency: &Currency) -> Option<Money> {
