@@ -125,6 +125,18 @@ pub(super) fn allocate(nanos: i128, part: Decimal, whole: Decimal) -> anyhow::Re
         return Ok(0);
     }
 
+    // Reduce the decimal ratio independently of the monetary basis. When
+    // both factors fit u128, bounded_mul_div can allocate even if multiplying
+    // the monetary basis by the numerator would overflow.
+    let mut ratio_top = [part.mantissa().unsigned_abs(), power(whole.scale())?];
+    let mut ratio_bottom = [whole.mantissa().unsigned_abs(), power(part.scale())?];
+    reduce(&mut ratio_top, &mut ratio_bottom);
+    if let (Ok(n), Ok(d)) = (multiply(&ratio_top), multiply(&ratio_bottom)) {
+        return allocate_ratio(nanos, n, d);
+    }
+
+    // Preserve the original cancellation path for ratios that cannot be
+    // represented in u128 on their own, but fit after basis cancellation.
     let mut top = [nanos.unsigned_abs(), part.mantissa().unsigned_abs(), power(whole.scale())?];
     let mut bottom = [whole.mantissa().unsigned_abs(), power(part.scale())?];
     reduce(&mut top, &mut bottom);
@@ -253,6 +265,25 @@ mod tests {
         // The intermediate product exceeds u128, but the result is exact.
         let (q, rem) = bounded_mul_div(whole - 1, whole - 1, whole);
         assert_eq!((q, rem), (whole - 2, 1));
+    }
+
+    #[test]
+    fn decimal_basis_allocation_avoids_intermediate_overflow() {
+        let part = Decimal::new(3, 1);
+        let whole = Decimal::new(7, 1);
+        let max_allocation = (i128::MAX / 7) * 3;
+        let min_allocation = (i128::MIN / 7) * 3 - 1;
+        assert_eq!(allocate(i128::MAX, part, whole).unwrap(), max_allocation);
+        assert_eq!(allocate(i128::MIN, part, whole).unwrap(), min_allocation);
+        assert_eq!(allocate(i128::MAX, Decimal::new(30, 2), whole).unwrap(), max_allocation);
+        assert_eq!(allocate(5, Decimal::new(1, 1), Decimal::new(20, 2)).unwrap(), 2);
+        assert_eq!(allocate(7, Decimal::new(1, 1), Decimal::new(20, 2)).unwrap(), 4);
+
+        let basis = i128::MAX;
+        let allocated = allocate(basis, part, whole).unwrap();
+        let remaining = basis.checked_sub(allocated).unwrap();
+        let final_close = allocate(remaining, Decimal::new(4, 1), Decimal::new(4, 1)).unwrap();
+        assert_eq!(allocated.checked_add(final_close).unwrap(), basis);
     }
 
     #[test]
