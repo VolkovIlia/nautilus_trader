@@ -78,6 +78,20 @@ impl SandboxOrderClient {
             projection, book, order, observation, &stages, costs, context)
     }
 
+    /// Read genuine retained spot facts without network access or dispatch.
+    /// Unknown individual fees remain unknown until matched costs are durable.
+    pub fn retained_execution_facts(&self, request_id: UUID4,
+        verified: &crate::provider::VerifiedInstrument)
+        -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
+        let order = self.journal.order(request_id).context("unknown retained order")?;
+        let observation = self.journal.latest(request_id).context("missing retained observation")?;
+        let stages = self.journal.complete_execution_prefix(request_id)?;
+        let account = nautilus_model::identifiers::AccountId::new_checked(
+            format!("TBANK_SANDBOX-{}", self.journal.account()))?;
+        crate::reports::execution_fill_facts(account, order, observation, &stages,
+            verified, self.journal.matched_costs(request_id))
+    }
+
     /// Open one private trades session bound to this journal's account.
     pub async fn private_stream(&self)->anyhow::Result<crate::private_stream::PrivateTradeStream>{
         self.client.sandbox_private_trades(self.journal.account().to_owned()).await
