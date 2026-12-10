@@ -61,6 +61,7 @@ pub(crate) fn mixed_reports_json(
             "initial_margin_nanos": s.collateral.position_initial.amount_nanos.to_string(),
             "maintenance_margin_nanos": s.collateral.position_maintenance.amount_nanos.to_string(),
             "futures_order_reserve_nanos": s.collateral.order_reserve.amount_nanos.to_string(),
+            "cash_order_reserve_nanos": s.collateral.cash_order_reserve.amount_nanos.to_string(),
             "premium_reserve_nanos": s.collateral.premium_reserve.amount_nanos.to_string(),
             "bond_order_reserve_nanos": s.collateral.bond_order_reserve.amount_nanos.to_string(),
             "bond_settlement_reserve_nanos": s.collateral.bond_settlement_reserve.amount_nanos.to_string(),

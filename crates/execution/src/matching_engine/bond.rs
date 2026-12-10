@@ -527,6 +527,40 @@ impl BondReplayDepth {
             order_id, event, now, max_age_ns)
     }
 
+    /// Match a reserved stock or premium option against executable L3 depth.
+    ///
+    /// # Errors
+    /// Rejects incompatible evidence or shared collateral without consuming depth.
+    pub fn execute_cash_slice(&mut self,
+        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        projection: &mut FinancialProjection, terms: &TermsBook, order_id: &str,
+        event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+        use nautilus_model::financial::{FuturesOrderIntent, VariationFormula};
+        let order = reservations.cash_order(order_id).context("unknown cash reservation")?;
+        let limit = FuturesOrderIntent {
+            id: order.id.clone(), position_id: order.position_id.clone(), instrument: order.instrument,
+            terms_id: order.terms_id.clone(), source_sha256: order.source_sha256.clone(),
+            formula: VariationFormula::PriceDifferenceCurrentPointValue, side: order.side,
+            quantity: order.quantity, limit: order.limit, fee_bound: order.fee_bound,
+            at: order.at, expires_at: order.expires_at,
+        };
+        let Some(preview) = preview_reserved_futures_slice(&self.depth, &limit, now, max_age_ns)?
+            else { return Ok(None); };
+        let (price, delta) = match &event.action {
+            FinancialAction::Fill { price, delta, .. } => (*price, *delta),
+            FinancialAction::DeferredOptionFill(fill) => (fill.price, fill.delta),
+            _ => anyhow::bail!("expected cash execution evidence"),
+        };
+        ensure!(price == preview.price.as_decimal() && delta.abs() == preview.quantity.as_decimal(),
+            "cash evidence differs from executable depth");
+        let partial = preview.quantity.as_decimal() < order.quantity;
+        let staged = stage_fifo_consumption(&self.depth, preview.side, preview.price, preview.quantity)?;
+        let receipt = reservations.execute_cash_order(projection, terms, order_id, event, now, partial)?;
+        self.depth = staged;
+        Ok(Some((preview, receipt)))
+    }
+
     /// Execute a forced reduction through the source-debit-aware replay book.
     ///
     /// # Errors

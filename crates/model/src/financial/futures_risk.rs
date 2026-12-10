@@ -48,6 +48,24 @@ pub struct FuturesOrderIntent {
     pub expires_at: UnixNanos,
 }
 
+/// Long-only stock or premium-option limit order in native units.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CashOrderIntent {
+    pub id: String,
+    pub position_id: String,
+    pub instrument: InstrumentId,
+    pub terms_id: String,
+    pub source_sha256: String,
+    pub treatment: PositionTreatment,
+    pub side: Side,
+    pub quantity: Decimal,
+    pub limit: Decimal,
+    pub fee_bound: ExactMoney,
+    pub at: UnixNanos,
+    pub expires_at: UnixNanos,
+}
+
 /// Gross requirements; initial and maintenance are alternatives for the same
 /// positions. Pending orders are conservatively funded independently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +74,7 @@ pub struct FuturesCollateral {
     pub position_initial: ExactMoney,
     pub position_maintenance: ExactMoney,
     pub order_reserve: ExactMoney,
+    pub cash_order_reserve: ExactMoney,
     pub premium_reserve: ExactMoney,
     pub bond_order_reserve: ExactMoney,
     pub bond_settlement_reserve: ExactMoney,
@@ -76,7 +95,7 @@ impl FuturesCollateral {
 
     /// Total cash lock other than open derivative position margin.
     pub fn cash_reserves(self) -> anyhow::Result<ExactMoney> {
-        self.order_reserve.checked_add(self.premium_reserve)?
+        self.order_reserve.checked_add(self.cash_order_reserve)?.checked_add(self.premium_reserve)?
             .checked_add(self.bond_order_reserve)?.checked_add(self.bond_settlement_reserve)
     }
 }
@@ -114,6 +133,7 @@ pub struct FuturesOrderReservations {
     scope: FinancialScope,
     currency: Currency,
     open: BTreeMap<String, FuturesOrderIntent>,
+    cash_open: BTreeMap<String, CashOrderIntent>,
     seen: HashSet<String>,
     last_at: Option<UnixNanos>,
     mixed_cash: bool,
@@ -133,7 +153,7 @@ impl FuturesOrderReservations {
         ensure!(scope.environment == "backtest" && valid_id(&scope.dataset)
             && valid_id(&scope.account) && currency.code.as_str() == "RUB",
             "invalid futures reservation scope");
-        Ok(Self { scope, currency, open: BTreeMap::new(), seen: HashSet::new(), last_at: None, mixed_cash: false })
+        Ok(Self { scope, currency, open: BTreeMap::new(), cash_open: BTreeMap::new(), seen: HashSet::new(), last_at: None, mixed_cash: false })
     }
 
     /// Opt in to a shared RUB cash ledger. All non-reserved admissions
@@ -203,6 +223,10 @@ impl FuturesOrderReservations {
         for order in self.open.values() {
             order_reserve = order_reserve.checked_add(self.order_margin(book, order, at)?)?;
         }
+        let mut cash_order_reserve = zero;
+        for order in self.cash_open.values() {
+            cash_order_reserve = cash_order_reserve.checked_add(self.cash_order_margin(projection, book, order, at)?)?;
+        }
         let premium_reserve = ExactMoney { currency: self.currency,
             amount_nanos: projection.reserved_premium_cash(self.currency)? };
         let bond_order_reserve = ExactMoney { currency: self.currency,
@@ -212,11 +236,11 @@ impl FuturesOrderReservations {
         let required = ExactMoney { currency: self.currency,
             amount_nanos: initial.amount_nanos.max(maintenance.amount_nanos) }
             .checked_add(order_reserve)?.checked_add(premium_reserve)?
-            .checked_add(bond_order_reserve)?.checked_add(bond_settlement_reserve)?;
+            .checked_add(bond_order_reserve)?.checked_add(bond_settlement_reserve)?.checked_add(cash_order_reserve)?;
         let cash = ExactMoney { currency: self.currency, amount_nanos:
             projection.balance(self.currency).context("missing futures cash")? };
         Ok(FuturesCollateral { cash, position_initial: initial, position_maintenance: maintenance,
-            order_reserve, premium_reserve, bond_order_reserve, bond_settlement_reserve, required })
+            order_reserve, cash_order_reserve, premium_reserve, bond_order_reserve, bond_settlement_reserve, required })
     }
 
     /// Stage a cash-security, option or cash event on the shared ledger.
@@ -230,12 +254,14 @@ impl FuturesOrderReservations {
         let recovery = match &event.action {
             FinancialAction::Fill { position_id, treatment, .. } => {
                 ensure!(!matches!(treatment, PositionTreatment::Futures(_))
-                    && !self.open.values().any(|o| &o.position_id == position_id),
+                    && !self.open.values().any(|o| &o.position_id == position_id)
+                    && !self.cash_open.values().any(|o| &o.position_id == position_id),
                     "reserved futures execution requires dedicated owner");
                 false
             }
             FinancialAction::DeferredOptionFill(f) => {
-                ensure!(!self.open.values().any(|o| o.position_id == f.position_id),
+                ensure!(!self.open.values().any(|o| o.position_id == f.position_id)
+                    && !self.cash_open.values().any(|o| o.position_id == f.position_id),
                     "option conflicts with active futures order");
                 false
             }
@@ -263,8 +289,9 @@ impl FuturesOrderReservations {
         order: FuturesOrderIntent, now: UnixNanos) -> anyhow::Result<FuturesCollateral> {
         self.check(projection, now)?;
         ensure!(order.at == now && valid_id(&order.id) && valid_id(&order.position_id)
-            && !self.seen.contains(&order.id) && self.open.len() < 4096
-            && !self.open.values().any(|o| o.position_id == order.position_id),
+            && !self.seen.contains(&order.id) && self.open.len() + self.cash_open.len() < 4096
+            && !self.open.values().any(|o| o.position_id == order.position_id)
+            && !self.cash_open.values().any(|o| o.position_id == order.position_id),
             "invalid, duplicate or concurrent futures order identity");
         self.order_margin(book, &order, now)?;
         if let Some(position) = projection.position(&order.position_id) {
@@ -286,11 +313,115 @@ impl FuturesOrderReservations {
         Ok(collateral)
     }
 
+    fn cash_order_margin(&self, projection: &FinancialProjection, book: &TermsBook,
+        order: &CashOrderIntent, at: UnixNanos) -> anyhow::Result<ExactMoney> {
+        ensure!(self.mixed_cash && order.at <= at && at < order.expires_at
+            && matches!(order.treatment, PositionTreatment::Spot | PositionTreatment::PremiumOption),
+            "invalid cash order treatment or clock");
+        let terms = book.resolve(order.instrument, at, at)?;
+        let money = terms.money;
+        ensure!(terms.id == order.terms_id && terms.source_sha256 == order.source_sha256
+            && money.currency == self.currency
+            && (matches!(money.quotation, QuoteConvention::CurrencyPerUnit)
+                || order.treatment == PositionTreatment::PremiumOption
+                    && matches!(money.quotation, QuoteConvention::Points { .. }))
+            && order.quantity > Decimal::ZERO && order.limit > Decimal::ZERO
+            && order.fee_bound.currency == self.currency && order.fee_bound.amount_nanos >= 0
+            && order.quantity.checked_rem(money.lot_size).is_some_and(|r| r.is_zero()),
+            "invalid dated cash order economics");
+        let value = money.consideration(order.limit, order.quantity, QuantityUnit::Native)?;
+        let title = if let Some(position) = projection.position(&order.position_id) {
+            ensure!(position.instrument() == order.instrument && position.treatment() == order.treatment
+                && position.quantity() > Decimal::ZERO, "invalid retained cash position");
+            position.quantity()
+        } else { Decimal::ZERO };
+        ensure!(order.side == Side::Buy || title >= order.quantity, "insufficient settled long title");
+        ensure!(!projection.reserved_bond_orders().any(|(_, o)| o.position_id == order.position_id)
+            && !projection.pending_bond_fills().any(|o| o.position_id == order.position_id),
+            "cash order conflicts with reserved bond position");
+        if order.side == Side::Buy { value.checked_add(order.fee_bound) } else { Ok(order.fee_bound) }
+    }
+
+    /// Reserve purchase cash and fees or settled sale title.
+    ///
+    /// # Errors
+    /// Rejects inconsistent order identity, title, terms, clock or shared collateral.
+    pub fn reserve_cash(&mut self, projection: &FinancialProjection, book: &TermsBook,
+        order: CashOrderIntent, now: UnixNanos) -> anyhow::Result<FuturesCollateral> {
+        self.check(projection, now)?;
+        ensure!(order.at == now && valid_id(&order.id) && valid_id(&order.position_id)
+            && !self.seen.contains(&order.id) && self.open.len() + self.cash_open.len() < 4096
+            && !self.open.values().any(|o| o.position_id == order.position_id)
+            && !self.cash_open.values().any(|o| o.position_id == order.position_id),
+            "invalid or concurrent cash order identity");
+        self.cash_order_margin(projection, book, &order, now)?;
+        let mut staged = self.clone();
+        staged.seen.insert(order.id.clone());
+        staged.cash_open.insert(order.id.clone(), order);
+        staged.last_at = Some(now);
+        let collateral = staged.collateral(projection, book, now)?;
+        ensure!(collateral.available()?.amount_nanos >= 0, "insufficient shared cash order collateral");
+        *self = staged;
+        Ok(collateral)
+    }
+
+    #[must_use]
+    pub fn cash_order(&self, id: &str) -> Option<&CashOrderIntent> { self.cash_open.get(id) }
+
+    /// Execute reserved cash order with an actual fee, including full-cash deferred option premiums.
+    ///
+    /// # Errors
+    /// Rejects mismatched evidence, duplicate executions or insufficient collateral.
+    pub fn execute_cash_order(&mut self, projection: &mut FinancialProjection, book: &TermsBook,
+        id: &str, event: FinancialEvent, now: UnixNanos, partial: bool) -> anyhow::Result<FinancialReceipt> {
+        self.check(projection, now)?;
+        let order = self.cash_open.get(id).context("unknown cash order")?;
+        self.cash_order_margin(projection, book, order, now)?;
+        let (position_id, instrument, terms_id, treatment, delta, price, commission) = match &event.action {
+            FinancialAction::Fill { position_id, instrument, terms_id, treatment, delta, price,
+                accrued_per_bond: None, commission, .. } =>
+                (position_id, *instrument, terms_id, *treatment, *delta, *price, *commission),
+            FinancialAction::DeferredOptionFill(f) if f.funding == super::PremiumFunding::FullCash =>
+                (&f.position_id, f.instrument, &f.terms_id, PositionTreatment::PremiumOption,
+                    f.delta, f.price, f.commission),
+            _ => anyhow::bail!("cash order requires supported execution evidence"),
+        };
+        let qty = delta.abs();
+        let terms = book.resolve(order.instrument, now, now)?;
+        ensure!(event.effective_at == now && event.available_at == now
+            && position_id == &order.position_id && instrument == order.instrument && terms_id == &order.terms_id
+            && treatment == order.treatment && qty > Decimal::ZERO
+            && qty.checked_rem(terms.money.lot_size).is_some_and(|r| r.is_zero())
+            && (if partial { qty < order.quantity } else { qty == order.quantity })
+            && delta == signed(order.side, qty) && price > Decimal::ZERO
+            && (if order.side == Side::Buy { price <= order.limit } else { price >= order.limit })
+            && commission.currency == self.currency && commission.amount_nanos >= 0
+            && commission.amount_nanos <= order.fee_bound.amount_nanos,
+            "cash execution differs from reservation");
+        let mut staged_projection = projection.clone();
+        let receipt = staged_projection.apply(book, event)?;
+        ensure!(receipt.revision > projection.revision(), "duplicate cash order execution");
+        let mut staged = self.clone();
+        if partial {
+            let remainder = staged.cash_open.get_mut(id).context("missing staged cash reservation")?;
+            remainder.quantity = remainder.quantity.checked_sub(qty).context("cash order remainder overflow")?;
+            remainder.fee_bound = remainder.fee_bound.checked_sub(commission)?;
+        } else {
+            staged.cash_open.remove(id);
+        }
+        staged.last_at = Some(now);
+        ensure!(staged.collateral(&staged_projection, book, now)?.available()?.amount_nanos >= 0,
+            "insufficient shared collateral after cash order execution");
+        *projection = staged_projection;
+        *self = staged;
+        Ok(receipt)
+    }
+
     /// Cancel an unexecuted order. Identity remains retired.
     pub fn cancel(&mut self, id: &str, now: UnixNanos) -> anyhow::Result<()> {
         ensure!(!now.is_zero() && self.last_at.is_none_or(|last| last <= now),
             "out-of-order futures cancellation");
-        self.open.remove(id).context("unknown futures reservation")?;
+        ensure!(self.open.remove(id).is_some() || self.cash_open.remove(id).is_some(), "unknown order reservation");
         self.last_at = Some(now);
         Ok(())
     }
@@ -308,16 +439,18 @@ impl FuturesOrderReservations {
     /// Earliest active order expiration, for native simulation timers.
     #[must_use]
     pub fn next_expiry(&self) -> Option<UnixNanos> {
-        self.open.values().map(|order| order.expires_at).min()
+        self.open.values().map(|order| order.expires_at).chain(self.cash_open.values().map(|order| order.expires_at)).min()
     }
 
     /// Release every expired reservation in stable identity order.
     pub fn expire(&mut self, now: UnixNanos) -> anyhow::Result<Vec<String>> {
         ensure!(!now.is_zero() && self.last_at.is_none_or(|last| last <= now),
             "out-of-order futures expiration");
-        let ids: Vec<_> = self.open.iter().filter(|(_, o)| o.expires_at <= now)
-            .map(|(id, _)| id.clone()).collect();
-        for id in &ids { self.open.remove(id); }
+        let mut ids: Vec<_> = self.open.iter().filter(|(_, o)| o.expires_at <= now)
+            .map(|(id, _)| id.clone()).chain(self.cash_open.iter().filter(|(_, o)| o.expires_at <= now)
+                .map(|(id, _)| id.clone())).collect();
+        ids.sort_unstable();
+        for id in &ids { self.open.remove(id); self.cash_open.remove(id); }
         self.last_at = Some(now);
         Ok(ids)
     }
@@ -333,7 +466,7 @@ impl FuturesOrderReservations {
     pub fn execute_cash_liquidation(&mut self, projection: &mut FinancialProjection,
         book: &TermsBook, event: FinancialEvent, now: UnixNanos) -> anyhow::Result<FinancialReceipt> {
         self.check(projection, now)?;
-        ensure!(self.open.is_empty(), "cancel all active orders before futures liquidation");
+        ensure!(self.open.is_empty() && self.cash_open.is_empty(), "cancel all active orders before futures liquidation");
         let before = self.collateral(projection, book, now)?;
         ensure!(matches!(before.cash_status(), FuturesCashMarginStatus::MaintenanceDeficit
             | FuturesCashMarginStatus::NegativeCash), "no cash maintenance breach");

@@ -23,7 +23,7 @@ use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     accounts::{Account, AccountAny}, data::{Data, OrderBookDelta},
-    financial::{CashAuthority, CashReason, DatedTerms, ExactMoney, FinancialAction,
+    financial::{CashAuthority, CashOrderIntent, CashReason, DatedTerms, ExactMoney, FinancialAction,
         FinancialEvent, FinancialProjection, FinancialScope, FuturesClearingSchedule,
         FuturesClearingSession, FuturesOrderIntent, FuturesOrderReservations, TermsBook},
     identifiers::{AccountId, InstrumentId, Venue}, types::{Currency, Money},
@@ -45,6 +45,8 @@ pub enum MixedReplayAction {
     Cancel { order_id: String, at: UnixNanos },
     /// Historical L3 update with independent exchange and availability clocks.
     MarketDelta(OrderBookDelta),
+    ReserveCash(CashOrderIntent),
+    MatchCash { order_id: String, event: FinancialEvent, max_age_ns: u64 },
     /// Confirmed execution must agree with the executable best level and size.
     MatchFutures { order_id: String, event: FinancialEvent, partial: bool, max_age_ns: u64 },
     /// Confirmed bond execution with dated settlement quote and actual fees.
@@ -54,9 +56,11 @@ impl MixedReplayAction {
     fn at(&self) -> UnixNanos {
         match self {
             Self::Financial(e) | Self::Execute { event: e, .. }
-            | Self::MatchFutures { event: e, .. } | Self::MatchBond { event: e, .. } => e.effective_at,
+            | Self::MatchFutures { event: e, .. } | Self::MatchBond { event: e, .. }
+            | Self::MatchCash { event: e, .. } => e.effective_at,
             Self::MarketDelta(delta) => delta.ts_init,
             Self::Reserve(o) => o.at,
+            Self::ReserveCash(o) => o.at,
             Self::Cancel { at, .. } => *at,
         }
     }
@@ -237,8 +241,14 @@ impl DatedMixedModule {
             if let MixedReplayAction::Reserve(order) = action {
                 deadlines.insert(order.expires_at);
             }
+            if let MixedReplayAction::ReserveCash(order) = action {
+                ensure!(order.instrument.venue == config.venue && order.at < order.expires_at,
+                    "invalid mixed cash order venue or expiry");
+                deadlines.insert(order.expires_at);
+            }
             if let MixedReplayAction::Financial(event) | MixedReplayAction::Execute { event, .. }
-                | MixedReplayAction::MatchFutures { event, .. } | MixedReplayAction::MatchBond { event, .. } = action {
+                | MixedReplayAction::MatchFutures { event, .. } | MixedReplayAction::MatchBond { event, .. }
+                | MixedReplayAction::MatchCash { event, .. } = action {
                 ensure!(event.scope == scope && event.effective_at == event.available_at,
                     "mixed event scope or availability mismatch");
                 ensure!(!matches!(&event.action, FinancialAction::ExternalCash {
@@ -336,6 +346,17 @@ impl DatedMixedModule {
                             order_id, event.clone(), at, *max_age_ns)?
                     };
                     ensure!(result.is_some(), "confirmed futures execution lacks executable depth");
+                }
+                MixedReplayAction::ReserveCash(order) => {
+                    ensure!(next.depth.contains_key(&order.instrument), "missing cash order L3 book");
+                    next.orders.reserve_cash(&next.projection, &self.book, order.clone(), at)?;
+                }
+                MixedReplayAction::MatchCash { order_id, event, max_age_ns } => {
+                    let instrument = next.orders.cash_order(order_id).context("missing mixed cash reservation")?.instrument;
+                    let depth = next.depth.get_mut(&instrument).context("missing mixed cash L3 book")?;
+                    let matched = depth.execute_cash_slice(&mut next.orders, &mut next.projection,
+                        &self.book, order_id, event.clone(), at, *max_age_ns)?;
+                    ensure!(matched.is_some(), "confirmed cash execution lacks executable depth");
                 }
                 MixedReplayAction::MatchBond { event, max_age_ns } => {
                     let instrument = match &event.action {
