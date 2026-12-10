@@ -195,9 +195,11 @@ impl DataClient for RussianHistoryDataClient {
         ensure!(from < to, "invalid historical window");
         ensure!(request.limit.is_none(), "limit is unsupported; specify a bounded time window");
         ensure!(request.params.is_none(), "provider-specific request params are unsupported");
-        if matches!(&selection, Selection::TBank(..)) {
-            ensure!(to.as_nanosecond() - from.as_nanosecond() <= 43_200_000_000_000,
-                "T-Bank request exceeds 12 hours");
+        // Bound the number of broker calls before admitting a task. The
+        // fixed configured mapping must remain valid throughout the window.
+        const TBANK_REQUEST_BUDGET: usize = 64;
+        if let Selection::TBank(mapping, _) = &selection {
+            crate::tbank::validate_history_range(*mapping, from, to, TBANK_REQUEST_BUDGET)?;
         }
         let client_id = request.client_id.unwrap_or(self.id);
         let provider = self.provider.clone();
@@ -212,7 +214,7 @@ impl DataClient for RussianHistoryDataClient {
                         (Provider::Moex(client, pages), Selection::Moex(mapping, security)) =>
                             client.bars(&security, mapping, from, to, pages).await,
                         (Provider::TBank(client), Selection::TBank(mapping, uid)) =>
-                            client.bars(&uid, mapping, from, to).await,
+                            client.bars_range(&uid, mapping, from, to, TBANK_REQUEST_BUDGET).await,
                         _ => anyhow::bail!("provider/selection mismatch"),
                     }
                 } => result,
