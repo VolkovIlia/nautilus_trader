@@ -49,8 +49,10 @@ impl ExecutionFactIndex {
         batch.validate()?;
         let mut delta = Vec::new();
         let mut additions = 0_usize;
+        let mut seen = std::collections::HashSet::with_capacity(batch.facts.len());
         for fact in &batch.facts {
             let key = (fact.account_id, fact.instrument_id, fact.trade_id);
+            ensure!(seen.insert(key), "duplicate execution identity in observation batch");
             if let Some((source, prior)) = self.facts.get(&key) {
                 ensure!(*source == batch.client_id && same_execution(prior, fact),
                     "retained execution identity or source changed");
@@ -107,6 +109,15 @@ mod tests {
         assert!(index.admit(&batch()).unwrap().facts.is_empty());
         b.facts[0].commission = FillCommission::Final(Money::new(2.0, Currency::USD()));
         assert!(index.admit(&b).is_err());
+    }
+
+    #[test]
+    fn duplicate_batch_is_rejected_without_admission() {
+        let mut index = ExecutionFactIndex::default();
+        let mut b = batch();
+        b.facts.push(b.facts[0].clone());
+        assert!(index.admit(&b).is_err());
+        assert_eq!(index.admit(&batch()).unwrap().facts.len(), 1);
     }
 
     #[test]
