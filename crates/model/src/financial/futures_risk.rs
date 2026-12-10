@@ -195,6 +195,9 @@ impl FuturesCollateral {
 
 const RESERVATION_CHECKPOINT_VERSION: u32 = 1;
 const MAX_RESERVATION_CHECKPOINT_BYTES: usize = 32 * 1024 * 1024;
+const RECOVERY_MAGIC: &[u8; 8] = b"NAUTREC1";
+const RECOVERY_HEADER_BYTES: usize = 24;
+const MAX_RECOVERY_BYTES: usize = RECOVERY_HEADER_BYTES + 160 * 1024 * 1024;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -363,6 +366,67 @@ impl FuturesOrderReservations {
         owner.fx_margin_marks = checkpoint.fx_margin_marks;
         owner.collateral(projection, book, at)?;
         Ok(owner)
+    }
+
+    /// Capture one versioned binary recovery package containing the financial
+    /// replay archive and its corresponding reservation checkpoint.
+    ///
+    /// The package is a single persistence unit. Its digest, expected scope,
+    /// revision and clock must be committed by a trusted durable owner; this
+    /// method performs no filesystem operations.
+    ///
+    /// # Errors
+    /// Rejects inconsistent state, expired orders and oversized packages.
+    pub fn capture_recovery_package(&self, projection: &FinancialProjection, book: &TermsBook,
+        at: UnixNanos) -> anyhow::Result<(Vec<u8>, String)> {
+        let financial = super::capture_financial_archive(projection, book)?;
+        let (reservations, _) = self.capture_checkpoint(projection, book, at)?;
+        let size = RECOVERY_HEADER_BYTES.checked_add(financial.bytes.len())
+            .and_then(|n| n.checked_add(reservations.len())).context("recovery package size overflow")?;
+        ensure!(size <= MAX_RECOVERY_BYTES, "recovery package too large");
+        let mut bytes = Vec::with_capacity(size);
+        bytes.extend_from_slice(RECOVERY_MAGIC);
+        bytes.extend_from_slice(&u64::try_from(financial.bytes.len())?.to_le_bytes());
+        bytes.extend_from_slice(&u64::try_from(reservations.len())?.to_le_bytes());
+        bytes.extend_from_slice(&financial.bytes);
+        bytes.extend_from_slice(&reservations);
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        Ok((bytes, digest))
+    }
+
+    /// Verify the package commitment, replay the financial archive, then
+    /// restore and revalidate reservations against that exact replay.
+    ///
+    /// No state is returned unless both components succeed. Expected inputs
+    /// must come from an independent trusted checkpoint, not package contents.
+    ///
+    /// # Errors
+    /// Rejects corrupt framing, unknown versions, trailing data, stale or
+    /// mismatched commitments and invalid reconstructed state.
+    pub fn restore_recovery_package(bytes: &[u8], expected_digest: &str,
+        expected_scope: &FinancialScope, expected_revision: u64, at: UnixNanos)
+        -> anyhow::Result<(FinancialProjection, TermsBook, Self)> {
+        ensure!((RECOVERY_HEADER_BYTES..=MAX_RECOVERY_BYTES).contains(&bytes.len())
+            && blake3::hash(bytes).to_hex().as_str() == expected_digest,
+            "recovery package size or digest mismatch");
+        ensure!(&bytes[..8] == RECOVERY_MAGIC, "unknown recovery package version");
+        let financial_len = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into()?))?;
+        let reservation_len = usize::try_from(u64::from_le_bytes(bytes[16..24].try_into()?))?;
+        ensure!(financial_len <= 128 * 1024 * 1024
+            && reservation_len <= MAX_RESERVATION_CHECKPOINT_BYTES,
+            "recovery component too large");
+        let boundary = RECOVERY_HEADER_BYTES.checked_add(financial_len)
+            .context("financial recovery boundary overflow")?;
+        ensure!(boundary.checked_add(reservation_len) == Some(bytes.len()),
+            "recovery package framing mismatch");
+        let financial = &bytes[RECOVERY_HEADER_BYTES..boundary];
+        let reservations = &bytes[boundary..];
+        let financial_digest = blake3::hash(financial).to_hex().to_string();
+        let reservation_digest = blake3::hash(reservations).to_hex().to_string();
+        let (projection, book) = super::restore_financial_archive(financial, &financial_digest,
+            expected_scope, CashAuthority::Calculated, expected_revision)?;
+        let owner = Self::restore_checkpoint(reservations, &reservation_digest, &projection, &book, at)?;
+        Ok((projection, book, owner))
     }
 
     pub(super) fn check(&self, projection: &FinancialProjection, at: UnixNanos) -> anyhow::Result<()> {
@@ -1449,8 +1513,32 @@ mod tests {
             &bytes, &digest, &wallet, &book, 4_u64.into()).is_err());
         assert!(FuturesOrderReservations::restore_checkpoint(
             &bytes, &digest, &projection, &book, at).is_err());
-        partial = restored;
-        wallet = restored_wallet;
+        let (package, commitment) = restored.capture_recovery_package(
+            &restored_wallet, &restored_book, at).unwrap();
+        let (recovered_wallet, recovered_book, recovered_orders) =
+            FuturesOrderReservations::restore_recovery_package(
+                &package, &commitment, &scope, 1, at).unwrap();
+        assert_eq!(recovered_orders.collateral(&recovered_wallet, &recovered_book, at).unwrap(), snapshot);
+        assert_eq!(recovered_orders.capture_recovery_package(
+            &recovered_wallet, &recovered_book, at).unwrap(), (package.clone(), commitment.clone()));
+        assert!(FuturesOrderReservations::restore_recovery_package(
+            &package, &commitment, &scope, 0, at).is_err());
+        assert!(FuturesOrderReservations::restore_recovery_package(
+            &package, &commitment, &scope, 1, 4_u64.into()).is_err());
+        let mut malformed = package.clone();
+        malformed[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        let malformed_digest = blake3::hash(&malformed).to_hex().to_string();
+        assert!(FuturesOrderReservations::restore_recovery_package(
+            &malformed, &malformed_digest, &scope, 1, at).is_err());
+        let mut trailing = package.clone();
+        trailing.push(0);
+        let trailing_digest = blake3::hash(&trailing).to_hex().to_string();
+        assert!(FuturesOrderReservations::restore_recovery_package(
+            &trailing, &trailing_digest, &scope, 1, at).is_err());
+        assert!(FuturesOrderReservations::restore_recovery_package(
+            &package[..package.len() - 1], &commitment, &scope, 1, at).is_err());
+        partial = recovered_orders;
+        wallet = recovered_wallet;
         assert_eq!(snapshot.order_reserve, money(183));
         assert_eq!(snapshot.position_initial, money(180));
         assert!(partial.execute(&mut wallet, &book, "partial", slice, 3_u64.into()).is_err());
