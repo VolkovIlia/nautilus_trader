@@ -101,6 +101,45 @@ pub(crate) fn native_recovery_inventory(
     Ok(NativeRecoveryInventory { cash, account_event_id, positions })
 }
 
+/// Aggregate cash is not a per-order broker reserve field. Attribute it only
+/// within the single-active-buy scope; preserve any excess as unexplained,
+/// never as an inferred execution commission.
+#[derive(Debug,PartialEq,Eq)]
+pub(crate) struct BuyReservationEvidence {
+    pub request_id:UUID4,
+    pub observed_blocked_nanos:i128,
+    pub remaining_limit_notional_nanos:i128,
+    pub unexplained_nanos:i128,
+}
+
+pub(crate) fn verify_buy_reservation(
+    buys:&[(UUID4,i128)],blocked_nanos:i128,
+)->anyhow::Result<Option<BuyReservationEvidence>>{
+    ensure!(blocked_nanos>=0,"negative broker cash reservation");
+    let mut ids=HashSet::with_capacity(buys.len());
+    let mut notional=0_i128;
+    for (id,amount) in buys{
+        ensure!(*amount>0&&ids.insert(*id),"invalid or duplicate active buy reservation");
+        notional=notional.checked_add(*amount).context("buy reservation total overflow")?;
+    }
+    match buys{
+        []=>{
+            ensure!(blocked_nanos==0,"blocked cash without a retained active buy");
+            Ok(None)
+        }
+        [(request_id,remaining)]=>{
+            // A conservative cash-only limit recovery cannot certify a reserve
+            // below its remaining limit notional. Excess is not fee authority.
+            ensure!(blocked_nanos>=notional,"observed cash reserve below remaining buy limit notional");
+            Ok(Some(BuyReservationEvidence{
+                request_id:*request_id,observed_blocked_nanos:blocked_nanos,
+                remaining_limit_notional_nanos:*remaining,unexplained_nanos:blocked_nanos-notional,
+            }))
+        }
+        _=>anyhow::bail!("aggregate cash reserve cannot be uniquely attributed to multiple active buys"),
+    }
+}
+
 /// Verify active orders and aggregate native exposure against an independently
 /// checked broker cut. This does not infer a free/total cash balance from
 /// broker withdrawal limits or authorize new orders.
@@ -345,6 +384,22 @@ mod tests{
         assert!(event.is_reported);
         account.set_calculate_account_state(true);
         assert!(cash_refresh_event(&account,make_balance("90"),11_u64.into()).is_err());
+    }
+
+    #[test]
+    fn buy_reservation_preserves_unexplained_cash_and_rejects_ambiguous_allocation(){
+        let id=UUID4::new();
+        assert_eq!(verify_buy_reservation(&[],0).unwrap(),None);
+        assert!(verify_buy_reservation(&[],1).is_err());
+        assert!(verify_buy_reservation(&[(id,100)],99).is_err());
+        let evidence=verify_buy_reservation(&[(id,100)],105).unwrap().unwrap();
+        assert_eq!(evidence.request_id,id);
+        assert_eq!(evidence.observed_blocked_nanos,105);
+        assert_eq!(evidence.remaining_limit_notional_nanos,100);
+        assert_eq!(evidence.unexplained_nanos,5);
+        assert!(verify_buy_reservation(&[(id,100),(UUID4::new(),50)],150).is_err());
+        assert!(verify_buy_reservation(&[(id,i128::MAX),(UUID4::new(),1)],i128::MAX).is_err());
+        assert!(verify_buy_reservation(&[(id,100),(id,50)],150).is_err());
     }
 
     #[test]
