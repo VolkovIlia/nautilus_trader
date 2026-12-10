@@ -52,7 +52,9 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Native monetary and dated terms tests
-        run: cargo test --locked -p nautilus-model --lib financial
+        run: |
+          cargo test --locked -p nautilus-model --lib financial
+          cargo test --locked -p nautilus-model --lib test_fee_replacement_requires_canonical_replay
       - name: Bond metadata and cache checks
         run: |
           cargo test --locked -p nautilus-model --lib everdeep_bond

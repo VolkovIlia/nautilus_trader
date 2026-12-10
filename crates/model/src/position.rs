@@ -1767,6 +1767,65 @@ impl Position {
         Ok(prior_pnl)
     }
 
+    /// Validate a proposed fee-only position replacement against its predecessor.
+    ///
+    /// The original execution history is immutable except for resolving an
+    /// unknown commission. Rebuild the proposed projection from that history
+    /// rather than trusting supplied PnL, cost basis or aggregate commissions.
+    /// This also permits an exact financial projection repair with unchanged
+    /// replay events.
+    ///
+    /// # Errors
+    /// Rejects changed execution identities, previously final commissions,
+    /// ambiguous corrections, changed exposure or inconsistent derived state.
+    pub fn validate_fee_replacement(&self, replacement: &Self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.replay_events.is_empty()
+            && self.replay_events.len() == replacement.replay_events.len(),
+            "fee replacement changes retained execution history length");
+        anyhow::ensure!(self.quantity == replacement.quantity
+            && self.signed_qty == replacement.signed_qty && self.side == replacement.side
+            && self.ts_opened == replacement.ts_opened && self.ts_closed == replacement.ts_closed,
+            "fee replacement changes position exposure or lifecycle");
+
+        let restatements = Self::price_restatement_indexes(&self.replay_events);
+        let mut next = self.clone();
+        for (index, (prior, proposed)) in next.replay_events.iter_mut()
+            .zip(replacement.replay_events.iter()).enumerate()
+        {
+            match (prior, proposed) {
+                (PositionReplayEvent::Filled(prior), PositionReplayEvent::Filled(proposed)) => {
+                    if prior.commission != proposed.commission {
+                        let fee = proposed.commission
+                            .ok_or_else(|| anyhow::anyhow!("fee replacement removes a final commission"))?;
+                        anyhow::ensure!(prior.commission.is_none(),
+                            "fee replacement changes a final commission");
+                        anyhow::ensure!(!restatements.contains(&index)
+                            && !self.fill_voids.iter().any(|voided|
+                                voided.event.client_order_id == prior.client_order_id
+                                    && voided.event.trade_id == prior.trade_id),
+                            "corrected execution requires explicit fee reconciliation");
+                        anyhow::ensure!(!self.is_currency_pair || self.base_currency != Some(fee.currency),
+                            "base-currency fee requires quantity reconciliation");
+                        amount(fee)?;
+                        prior.commission = Some(fee);
+                    }
+                    anyhow::ensure!(serde_json::to_value(&*prior)? == serde_json::to_value(proposed)?,
+                        "fee replacement changes retained fill identity or economics");
+                }
+                (prior, proposed) => {
+                    anyhow::ensure!(serde_json::to_value(&*prior)? == serde_json::to_value(proposed)?,
+                        "fee replacement changes retained non-fill event");
+                }
+            }
+        }
+
+        let _ = next.rebuild_from_replay(|_| {})?;
+        next.check_accounting()?;
+        anyhow::ensure!(serde_json::to_value(&next)? == serde_json::to_value(replacement)?,
+            "fee replacement is not the canonical replay projection");
+        Ok(())
+    }
+
     /// Rebuild financial projections from retained history without inventing
     /// executions or changing exposure. The caller must independently verify
     /// broker quantity and settle any affected historical snapshots.
@@ -8336,6 +8395,48 @@ mod tests {
         assert_eq!(restored.realized_pnl, expected.realized_pnl);
         assert_eq!(restored.commissions, expected.commissions);
         assert_eq!(restored.quantity, quantity);
+    }
+
+    #[rstest]
+    fn test_fee_replacement_requires_canonical_replay(audusd_sim: CurrencyPair) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+        let mut fill = OrderFilledSpec::builder()
+            .position_id(PositionId::from("1")).build();
+        fill.commission = None;
+        let order_id = fill.client_order_id;
+        let trade_id = fill.trade_id;
+        let prior = Position::new(&instrument, fill);
+        let fee = Money::from("2 USD");
+        let mut settled = prior.clone();
+        settled.finalize_execution_commission(order_id, trade_id, fee).unwrap();
+        prior.validate_fee_replacement(&settled).unwrap();
+        settled.validate_fee_replacement(&settled).unwrap();
+        assert!(settled.validate_fee_replacement(&prior).is_err());
+
+        let mut changed_fee = settled.clone();
+        let PositionReplayEvent::Filled(fill) = &mut changed_fee.replay_events[0] else {
+            unreachable!();
+        };
+        fill.commission = Some(Money::from("3 USD"));
+        changed_fee.repair_financial_projection().unwrap();
+        assert!(settled.validate_fee_replacement(&changed_fee).is_err());
+
+        let mut changed_trade = settled.clone();
+        let PositionReplayEvent::Filled(fill) = &mut changed_trade.replay_events[0] else {
+            unreachable!();
+        };
+        fill.trade_id = TradeId::from("UNAUTHORIZED-TRADE");
+        assert!(prior.validate_fee_replacement(&changed_trade).is_err());
+
+        let mut forged = settled.clone();
+        forged.realized_pnl = Some(Money::from("100 USD"));
+        assert!(prior.validate_fee_replacement(&forged).is_err());
+
+        // A genuine repair of an inconsistent financial projection is allowed
+        // only if the immutable replay history reconstructs the replacement.
+        let mut repaired = forged.clone();
+        repaired.repair_financial_projection().unwrap();
+        forged.validate_fee_replacement(&repaired).unwrap();
     }
 
     #[rstest]

@@ -2654,6 +2654,16 @@ impl DatabaseQueries {
             anyhow::ensure!(previous.replay_state.is_some()
                 && replay_state == previous.replay_state,
                 "stale or missing persisted predecessor replay state; reload canonical position");
+            let prior: Position = serde_json::from_value(
+                replay_state.context("missing persisted predecessor replay state")?,
+            )?;
+            let replacement: Position = serde_json::from_value(
+                position.replay_state.clone().context("missing replacement replay state")?,
+            )?;
+            prior.validate_fee_replacement(&replacement)?;
+            let canonical = PositionSnapshot::from_replay_state(&replacement, position.unrealized_pnl);
+            anyhow::ensure!(serde_json::to_value(&canonical)? == serde_json::to_value(position)?,
+                "fee settlement snapshot disagrees with canonical replay state");
         }
         Ok(())
     }

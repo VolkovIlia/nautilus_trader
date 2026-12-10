@@ -38,7 +38,7 @@ use nautilus_common::{
     runner::{TradingCommandMessage, try_get_trading_cmd_sender},
     throttler::Throttler,
 };
-use nautilus_core::{UUID4, WeakCell};
+use nautilus_core::{UUID4, UnixNanos, WeakCell};
 use nautilus_execution::trailing::{
     trailing_stop_calculate_with_bid_ask, trailing_stop_calculate_with_last,
 };
