@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use crate::{market::MarketMapping, common::segment, tbank::{Quotation, TBankClient}};
 
 /// Endpoint family is explicit rather than guessed from ticker or FIGI.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InstrumentFamily {
     Share,
     Fund,
@@ -37,7 +38,8 @@ impl InstrumentFamily {
 
 /// Manifest binding from an external, sourced native instrument definition.
 /// Identity, board, lot size and economics must agree with the broker response.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstrumentManifest {
     pub mapping: MarketMapping,
     pub family: InstrumentFamily,

@@ -23425,6 +23425,162 @@ fn test_register_clients_share_venue_without_replacing_route(
 }
 
 #[rstest]
+fn test_query_order_uses_retained_client_on_shared_venue(mut execution_engine: ExecutionEngine) {
+    let instrument = audusd_sim();
+    let direct = ClientId::from("DIRECT");
+    let broker = ClientId::from("BROKER");
+
+    for (client_id, account_id) in [(direct, "SIM-001"), (broker, "SIM-002")] {
+        execution_engine
+            .register_client(Box::new(StubExecutionClient::new(
+                client_id,
+                AccountId::from(account_id),
+                instrument.id.venue,
+                OmsType::Netting,
+                None,
+            )))
+            .unwrap();
+    }
+    execution_engine
+        .register_venue_routing(direct, instrument.id.venue)
+        .unwrap();
+
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id)
+        .quantity(Quantity::from(1))
+        .build();
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(broker), true)
+        .unwrap();
+
+    let mut query = QueryOrder::new(
+        order.trader_id(),
+        None,
+        order.strategy_id(),
+        instrument.id,
+        order.client_order_id(),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+    let selected = execution_engine
+        .find_client_for_command(&TradingCommand::QueryOrder(query.clone()))
+        .unwrap();
+    assert_eq!(selected.client_id(), broker);
+
+    let clients = execution_engine.get_clients_for_orders(std::slice::from_ref(&order));
+    assert_eq!(clients.len(), 1);
+    assert_eq!(clients[0].client_id(), broker);
+
+    query.client_id = Some(direct);
+    assert!(
+        execution_engine
+            .find_client_for_command(&TradingCommand::QueryOrder(query.clone()))
+            .is_none()
+    );
+    execution_engine.deregister_client(broker).unwrap();
+    assert!(execution_engine.get_clients_for_orders(&[order]).is_empty());
+    query.client_id = None;
+    assert!(
+        execution_engine
+            .find_client_for_command(&TradingCommand::QueryOrder(query))
+            .is_none()
+    );
+}
+
+#[rstest]
+#[case::same_owner(false)]
+#[case::different_owners(true)]
+fn test_modify_batch_respects_retained_client(
+    mut execution_engine: ExecutionEngine,
+    #[case] separate_routes: bool,
+) {
+    let instrument = audusd_sim();
+    let direct = ClientId::from("DIRECT");
+    let broker = ClientId::from("BROKER");
+    let direct_client = StubExecutionClient::new(
+        direct,
+        AccountId::from("SIM-001"),
+        instrument.id.venue,
+        OmsType::Netting,
+        None,
+    );
+    let broker_client = StubExecutionClient::new(
+        broker,
+        AccountId::from("SIM-002"),
+        instrument.id.venue,
+        OmsType::Netting,
+        None,
+    );
+    let direct_commands = direct_client.modified_order_ids();
+    let broker_commands = broker_client.modified_order_ids();
+    execution_engine
+        .register_client(Box::new(direct_client))
+        .unwrap();
+    execution_engine
+        .register_client(Box::new(broker_client))
+        .unwrap();
+    execution_engine
+        .register_venue_routing(direct, instrument.id.venue)
+        .unwrap();
+
+    let mut children = Vec::new();
+    for (id, owner) in [
+        ("O-BATCH-1", broker),
+        ("O-BATCH-2", if separate_routes { direct } else { broker }),
+    ] {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id)
+            .client_order_id(ClientOrderId::from(id))
+            .quantity(Quantity::from(1))
+            .price(Price::from("1.00000"))
+            .build();
+        execution_engine
+            .cache()
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(owner), true)
+            .unwrap();
+        children.push(ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            instrument.id,
+            order.client_order_id(),
+            None,
+            Some(Quantity::from(2)),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ));
+    }
+
+    execution_engine.execute(TradingCommand::ModifyOrders(BatchModifyOrders::new(
+        TraderId::test_default(),
+        None,
+        StrategyId::test_default(),
+        instrument.id,
+        children,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )));
+
+    assert!(direct_commands.borrow().is_empty());
+    assert_eq!(
+        broker_commands.borrow().len(),
+        if separate_routes { 0 } else { 2 }
+    );
+}
+
+#[rstest]
 fn test_submit_order_list_with_no_client_denies_all_orders(execution_engine: ExecutionEngine) {
     let trader_id = TraderId::test_default();
     let strategy_id = StrategyId::test_default();

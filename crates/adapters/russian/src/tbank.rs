@@ -695,11 +695,17 @@ impl TBankClient {
         decode(&page.bytes, mapping, from, to, page.received_at)
     }
 
-    async fn candle_evidence(&self, instrument: &str, period: &str,
-        from: Timestamp, to: Timestamp) -> anyhow::Result<CandleEvidence> {
+    async fn candle_evidence(
+        &self,
+        instrument: &str,
+        period: &str,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<CandleEvidence> {
+        // The API rejects a limit when requesting exchange-only candles
         let bytes = self.post_bytes("MarketDataService", "GetCandles", json!({
             "instrumentId":instrument, "from":from.to_string(), "to":to.to_string(),
-            "interval":period, "candleSourceType":"CANDLE_SOURCE_EXCHANGE", "limit":1000
+            "interval":period, "candleSourceType":"CANDLE_SOURCE_EXCHANGE"
         })).await?;
         let received_at = get_atomic_clock_realtime().get_time_ns();
         Ok(CandleEvidence { environment: self.environment, instrument: instrument.to_owned(),

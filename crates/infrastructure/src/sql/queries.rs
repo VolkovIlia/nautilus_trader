@@ -137,6 +137,14 @@ pub struct StagedExecutionFeeCorrection {
     pub prior_cycles_pnl: Vec<Option<Money>>,
 }
 
+/// Account, positions and fee evidence recovered from one committed database snapshot.
+#[derive(Debug)]
+pub struct RecoveredExecutionFeeCorrection {
+    pub account: AccountAny,
+    pub positions: Vec<Position>,
+    pub records: Vec<ExecutionFeeCorrectionFact>,
+}
+
 #[derive(Debug)]
 pub struct DatabaseQueries;
 
@@ -3099,6 +3107,88 @@ impl DatabaseQueries {
         Ok(stage)
     }
 
+    /// Reads the committed account, affected instrument inventory, and fee evidence together.
+    ///
+    /// The caller must independently verify current broker evidence before trusting the
+    /// recovered projection for trading.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stage is absent or mismatched, or the committed batch
+    /// is incomplete or inconsistent with the account, order or position data.
+    pub async fn load_committed_fee_correction(
+        pool: &PgPool,
+        trader_id: TraderId,
+        draft: &ExecutionFeeCorrectionDraft,
+    ) -> anyhow::Result<Option<RecoveredExecutionFeeCorrection>> {
+        draft.validate()?;
+        let mut transaction = pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let stage = Self::load_fee_correction_stage(&mut transaction, trader_id, draft).await?;
+        let recovered =
+            Self::read_committed_fee_correction(&mut transaction, trader_id, &stage).await?;
+        transaction.commit().await?;
+        Ok(recovered)
+    }
+
+    /// Commits a staged calculated-account correction on an offline cache.
+    ///
+    /// The caller must stop and drain cache writers, hold the trading quarantine,
+    /// and supply a draft independently refreshed against the broker. The
+    /// receipt, position snapshots and separate execution facts commit together.
+    /// Retrying with the same draft checks the durable batch and returns its
+    /// existing receipt, including after an unknown commit outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if another writer holds a lock, the cut is stale, or
+    /// the durable batch is incomplete or inconsistent. On an uncertain
+    /// commit, retry with the same draft while the cache remains offline.
+    pub async fn commit_staged_calculated_fee_correction(
+        pool: &PgPool,
+        trader_id: TraderId,
+        draft: &ExecutionFeeCorrectionDraft,
+        ts_init: nautilus_core::UnixNanos,
+    ) -> anyhow::Result<AccountState> {
+        draft.validate()?;
+        let mut transaction = pool.begin().await?;
+
+        // Prevent concurrent inserts as well as changes to existing rows. Fail
+        // immediately if another writer is active on any of the affected tables.
+        sqlx::query(
+            r#"LOCK TABLE general, "account", account_event, order_event, "position",
+                position_event IN SHARE ROW EXCLUSIVE MODE NOWAIT"#,
+        )
+        .execute(&mut *transaction)
+        .await
+        .context("fee correction requires an offline cache")?;
+
+        let stage = Self::load_fee_correction_stage(&mut transaction, trader_id, draft).await?;
+        let receipt =
+            match Self::read_committed_fee_correction(&mut transaction, trader_id, &stage).await? {
+                Some(recovered) => recovered
+                    .account
+                    .last_event()
+                    .context("missing correction receipt")?,
+                None => {
+                    Self::write_staged_fee_correction(&mut transaction, trader_id, draft, ts_init)
+                        .await?
+                }
+            };
+
+        if let Err(e) = transaction.commit().await {
+            return Self::load_committed_fee_correction(pool, trader_id, draft)
+                .await
+                .with_context(|| format!("fee correction commit and recovery uncertain: {e}"))?
+                .and_then(|recovered| recovered.account.last_event())
+                .with_context(|| {
+                    format!("fee correction commit uncertain; retry with the same draft: {e}")
+                });
+        }
+        Ok(receipt)
+    }
+
     /// Exercise the calculated-account correction transaction against a
     /// quiescent database, with mandatory rollback on success AND failure.
     ///
@@ -3120,7 +3210,7 @@ impl DatabaseQueries {
         let mut transaction = pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
             .execute(&mut *transaction).await?;
-        let result = Self::write_rehearsed_fee_correction(
+        let result = Self::write_staged_fee_correction(
             &mut transaction, trader_id, draft, ts_init,
         ).await;
         // Never commit this path. In particular, a successful readback is
@@ -3129,7 +3219,7 @@ impl DatabaseQueries {
         result
     }
 
-    async fn write_rehearsed_fee_correction(
+    async fn write_staged_fee_correction(
         transaction: &mut Transaction<'_, Postgres>,
         trader_id: TraderId,
         draft: &ExecutionFeeCorrectionDraft,
@@ -3168,56 +3258,153 @@ impl DatabaseQueries {
             Self::insert_position_snapshot(transaction, position.clone()).await?;
         }
 
-        // Reconstruct from the actual written account events, not from the
-        // precomputed balance. The recovery path must not charge the fee again.
-        let events = Self::load_account_events_on(transaction, &draft.account_id, &trader_id).await?;
-        anyhow::ensure!(events.len() == stage.account_history.len() + 1
-            && serde_json::to_value(&events[..stage.account_history.len()])?
-                == serde_json::to_value(&stage.account_history)?
-            && serde_json::to_value(events.last().context("missing written correction receipt")?)?
+        let recovered = Self::read_committed_fee_correction(transaction, trader_id, &stage)
+            .await?
+            .context("missing written fee correction batch")?;
+        anyhow::ensure!(
+            serde_json::to_value(recovered.account.last_event().context("missing correction receipt")?)?
                 == serde_json::to_value(&receipt)?,
-            "fee correction account readback differs from expected history");
-        let restored = AccountAny::from_events(&events)?;
-        for change in &draft.changes {
-            let key = deferred_execution_fee_key(draft.instrument_id, change.trade_id);
-            anyhow::ensure!(restored.deferred_commission_posting(&key) == Some(change.corrected),
-                "fee correction receipt recovery differs from corrected fee");
-        }
+            "fee correction account readback differs from written receipt",
+        );
         for change in &plan.balances {
-            anyhow::ensure!(restored.balance(Some(change.corrected_balance.currency))
-                == Some(&change.corrected_balance), "fee correction balance recovery mismatch");
+            anyhow::ensure!(
+                recovered.account.balance(Some(change.corrected_balance.currency))
+                    == Some(&change.corrected_balance),
+                "fee correction balance recovery mismatch",
+            );
         }
-        for position in &stage.corrected_positions {
-            let replay: Option<serde_json::Value> = sqlx::query_scalar(
-                r#"SELECT replay_state FROM "position" WHERE trader_id = $1 AND id = $2"#,
-            ).bind(trader_id.to_string()).bind(position.position_id.to_string())
-                .fetch_one(&mut **transaction).await?;
-            anyhow::ensure!(replay.is_some() && replay == position.replay_state,
-                "fee correction position readback mismatch");
-        }
-        let mut restored_corrections = Vec::with_capacity(correction_facts.len());
-        for expected in &correction_facts {
-            let original_key = format!("{}{}", trader_general_key_prefix(trader_id),
-                execution_fact_storage_key_for(expected.original.account_id,
-                    expected.original.instrument_id, expected.original.trade_id));
-            let original_bytes: Vec<u8> = sqlx::query_scalar("SELECT value FROM general WHERE id = $1")
-                .bind(original_key).fetch_one(&mut **transaction).await?;
-            let (source, original): (ClientId, ExecutionFillFact) = serde_json::from_slice(&original_bytes)?;
-            let key = Self::fee_correction_fact_key(trader_id, &original);
-            let bytes: Vec<u8> = sqlx::query_scalar("SELECT value FROM general WHERE id = $1")
-                .bind(key).fetch_one(&mut **transaction).await?;
-            let stored: ExecutionFeeCorrectionFact = serde_json::from_slice(&bytes)?;
-            anyhow::ensure!(serde_json::to_value(&stored)? == serde_json::to_value(expected)?
-                && stored.account_event_id == receipt.event_id,
-                "fee correction fact readback differs from staged record");
-            let projection = stored.financial_projection(source, &original)?;
-            anyhow::ensure!(projection.same_execution(&original)
-                && projection.commission == FillCommission::Final(expected.corrected_fee),
-                "fee correction projection readback mismatch");
-            restored_corrections.push(stored);
-        }
-        restored.validate_retained_execution_fee_correction(&restored_corrections)?;
         Ok(receipt)
+    }
+
+    async fn read_committed_fee_correction(
+        transaction: &mut Transaction<'_, Postgres>,
+        trader_id: TraderId,
+        stage: &StagedExecutionFeeCorrection,
+    ) -> anyhow::Result<Option<RecoveredExecutionFeeCorrection>> {
+        let draft = &stage.draft;
+        anyhow::ensure!(
+            stage.original_facts.len() == draft.changes.len(),
+            "incomplete staged fee correction facts",
+        );
+        let mut records = Vec::with_capacity(draft.changes.len());
+
+        for original in &stage.original_facts {
+            let key = Self::fee_correction_fact_key(trader_id, original);
+            let bytes: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT value FROM general WHERE id = $1")
+                    .bind(key)
+                    .fetch_optional(&mut **transaction)
+                    .await?;
+
+            let Some(bytes) = bytes else { continue };
+            let record: ExecutionFeeCorrectionFact = serde_json::from_slice(&bytes)?;
+            let original_key = format!(
+                "{}{}",
+                trader_general_key_prefix(trader_id),
+                execution_fact_storage_key_for(
+                    original.account_id,
+                    original.instrument_id,
+                    original.trade_id
+                ),
+            );
+            let original_bytes: Vec<u8> =
+                sqlx::query_scalar("SELECT value FROM general WHERE id = $1")
+                    .bind(original_key)
+                    .fetch_one(&mut **transaction)
+                    .await?;
+            let (source, retained): (ClientId, ExecutionFillFact) =
+                serde_json::from_slice(&original_bytes)?;
+            record.validate_against(source, &retained)?;
+            record.validate_against(draft.client_id, original)?;
+            records.push(record);
+        }
+
+        let Some(first) = records.first() else {
+            // The original cut is revalidated by the write path, including
+            // account history and position replay, before any mutation.
+            return Ok(None);
+        };
+        ExecutionFeeCorrectionFact::verify_draft_batch(draft, &records)?;
+
+        let events =
+            Self::load_account_events_on(transaction, &draft.account_id, &trader_id).await?;
+        let receipt = events
+            .last()
+            .context("missing fee correction account receipt")?;
+        anyhow::ensure!(
+            events.len() == stage.account_history.len() + 1
+                && serde_json::to_value(&events[..stage.account_history.len()])?
+                    == serde_json::to_value(&stage.account_history)?
+                && receipt.event_id == first.account_event_id,
+            "fee correction account history differs from staged cut",
+        );
+        let account = AccountAny::from_events(&events)?;
+        account.validate_retained_execution_fee_correction(&records)?;
+
+        let order_events =
+            Self::load_order_events_on(transaction, &draft.client_order_id, &trader_id).await?;
+        anyhow::ensure!(
+            serde_json::to_value(&order_events)? == serde_json::to_value(&stage.order_history)?,
+            "fee correction order differs from staged history",
+        );
+
+        let mut expected = std::collections::BTreeMap::new();
+        for position in &stage.position_inventory {
+            anyhow::ensure!(
+                expected
+                    .insert(position.position_id.to_string(), &position.replay_state)
+                    .is_none(),
+                "duplicate staged fee correction position",
+            );
+        }
+
+        for position in &stage.corrected_positions {
+            let replay = expected
+                .get_mut(&position.position_id.to_string())
+                .context("corrected position missing from staged inventory")?;
+            *replay = &position.replay_state;
+        }
+
+        let rows: Vec<(String, Option<serde_json::Value>)> = sqlx::query_as(
+            r#"SELECT id, replay_state FROM "position"
+               WHERE trader_id = $1 AND account_id = $2 AND instrument_id = $3
+               ORDER BY id"#,
+        )
+        .bind(trader_id.to_string())
+        .bind(draft.account_id.to_string())
+        .bind(draft.instrument_id.to_string())
+        .fetch_all(&mut **transaction)
+        .await?;
+        anyhow::ensure!(
+            rows.len() == expected.len(),
+            "fee correction position inventory changed"
+        );
+
+        let mut positions = Vec::with_capacity(rows.len());
+        for (id, replay) in rows {
+            anyhow::ensure!(
+                expected.get(&id).copied() == Some(&replay),
+                "fee correction position readback mismatch",
+            );
+            let position: Position = serde_json::from_value(
+                replay.context("missing fee correction position replay state")?,
+            )?;
+            anyhow::ensure!(
+                position.id.to_string() == id
+                    && position.trader_id == trader_id
+                    && position.account_id == draft.account_id
+                    && position.instrument_id == draft.instrument_id,
+                "fee correction position identity mismatch",
+            );
+            position.check_accounting()?;
+            positions.push(position);
+        }
+
+        Ok(Some(RecoveredExecutionFeeCorrection {
+            account,
+            positions,
+            records,
+        }))
     }
 
     async fn revalidate_fee_correction_cut(
@@ -3225,16 +3412,31 @@ impl DatabaseQueries {
         trader_id: TraderId,
         draft: &ExecutionFeeCorrectionDraft,
     ) -> anyhow::Result<StagedExecutionFeeCorrection> {
-        let key = Self::fee_correction_stage_key(trader_id, draft);
-        let bytes: Vec<u8> = sqlx::query_scalar("SELECT value FROM general WHERE id = $1 FOR UPDATE")
-            .bind(key).fetch_one(&mut **transaction).await.context("missing staged fee correction")?;
-        let retained: StagedExecutionFeeCorrection = serde_json::from_slice(&bytes)?;
-        anyhow::ensure!(retained.draft == *draft, "conflicting staged fee correction");
+        let retained = Self::load_fee_correction_stage(transaction, trader_id, draft).await?;
         let fresh = Self::prepare_fee_correction_cut(transaction, trader_id, draft).await?;
         // Position and order equality can compare only identifiers. Compare
         // their complete serialized financial and replay representations.
         anyhow::ensure!(serde_json::to_value(&retained)? == serde_json::to_value(&fresh)?,
             "stale or inconsistent staged fee correction; explicit reconciliation required");
+        Ok(retained)
+    }
+
+    async fn load_fee_correction_stage(
+        transaction: &mut Transaction<'_, Postgres>,
+        trader_id: TraderId,
+        draft: &ExecutionFeeCorrectionDraft,
+    ) -> anyhow::Result<StagedExecutionFeeCorrection> {
+        let key = Self::fee_correction_stage_key(trader_id, draft);
+        let bytes: Vec<u8> = sqlx::query_scalar("SELECT value FROM general WHERE id = $1")
+            .bind(key)
+            .fetch_one(&mut **transaction)
+            .await
+            .context("missing staged fee correction")?;
+        let retained: StagedExecutionFeeCorrection = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(
+            retained.draft == *draft,
+            "conflicting staged fee correction"
+        );
         Ok(retained)
     }
 

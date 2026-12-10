@@ -140,8 +140,10 @@ fn blocked()->anyhow::Result<()>{
     anyhow::bail!("read-only T-Bank reconciliation client; execution admission unavailable")
 }
 #[async_trait(?Send)]
-impl ExecutionClient for TBankReconciliationClient{
-    fn is_connected(&self)->bool{self.connected}
+impl ExecutionClient for TBankReconciliationClient {
+    fn is_connected(&self) -> bool {
+        self.connected && (self.sandbox.is_none() || self.private_health.is_active())
+    }
     fn client_id(&self)->ClientId{self.id}
     fn account_id(&self)->AccountId{self.account}
     fn venue(&self)->Venue{Venue::from("MOEX")}
@@ -169,7 +171,7 @@ impl ExecutionClient for TBankReconciliationClient{
     }
     fn reset(&mut self)->anyhow::Result<()>{self.stop()}
     fn dispose(&mut self)->anyhow::Result<()>{self.stop()}
-    async fn connect(&mut self)->anyhow::Result<()>{
+    async fn connect(&mut self) -> anyhow::Result<()> {
         ensure!(!self.connected,"disconnect before opening a new private generation");
         self.private_health.clear();
         if !self.tasks.is_open(){
@@ -184,12 +186,40 @@ impl ExecutionClient for TBankReconciliationClient{
                 self.private_tasks.start_generation()?;
             }
             ensure!(self.private_tasks.is_empty(),"previous private generation still active");
-            let (mut trades,mut orders,positions,portfolio)={
+            let (mut trades, mut orders, mut positions, mut portfolio) = {
                 let owner=self.inner.lock().await;
                 tokio::try_join!(owner.private_stream(),owner.private_order_stream(),
                     owner.financial_stream(true),owner.financial_stream(false))?
             };
-            tokio::try_join!(trades.acknowledge(),orders.acknowledge())?;
+            orders.acknowledge().await.inspect_err(|_| {
+                log::warn!("T-Bank sandbox OrderStateStream acknowledgement failed");
+            })?;
+            trades.acknowledge(&orders).await.inspect_err(|_| {
+                log::warn!("T-Bank sandbox TradesStream handshake failed");
+            })?;
+
+            // Do not race startup reconciliation against the first financial
+            // messages. Both sessions must supply broker evidence before a
+            // generation can be installed or its account projected into cache.
+            let (initial_positions, initial_portfolio) = tokio::try_join!(
+                async {
+                    positions.next_observation().await.inspect_err(|_| {
+                        log::warn!("T-Bank sandbox initial positions unavailable");
+                    })
+                },
+                async {
+                    tokio::time::timeout(Duration::from_secs(15), portfolio.next_observation())
+                        .await
+                        .context("T-Bank sandbox initial portfolio snapshot timed out")?
+                },
+            )?;
+            let financial_sessions = (positions.session(), portfolio.session());
+            {
+                let mut owner = self.inner.lock().await;
+                owner.retain_financial(initial_positions)?;
+                owner.retain_financial(initial_portfolio)?;
+                owner.journal().verify_financial_membership(financial_sessions.0, financial_sessions.1)?;
+            }
             // Bootstrap only when no native account is present, never overwrite
             // a recovered account or invent existing acquisition history.
             let needs_bootstrap={
@@ -213,7 +243,7 @@ impl ExecutionClient for TBankReconciliationClient{
             // Do not reuse health across generations: a delayed old task drop
             // must never clear a new generation.
             self.private_health=Default::default();
-            self.financial_sessions=Some((positions.session(),portfolio.session()));
+            self.financial_sessions = Some(financial_sessions);
             self.private_tasks.spawn_named("tbank-private-supervisor",
                 crate::private_supervisor::supervise(Arc::clone(&self.inner),trades,orders,positions,portfolio,
                     self.private_health.clone(),self.private_tasks.cancellation_token()))?;

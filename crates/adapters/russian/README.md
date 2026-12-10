@@ -311,3 +311,77 @@ Confirmed option terminal instructions may now name a Security target with a nat
 ### Deferred option premium (PR #2)
 
 A PremiumOption fill can declare optional deferred_premium with claim_id, payment_at (strictly later than the trade) and source_sha256 for the payment schedule. The commission posts immediately; premium consideration becomes a signed payable or receivable. Payables use FullCash funding and are locked separately from order reserves and derivative margin. Receivables cannot fund new risk. Native wallet reconciliation includes premium reserves. At the exact payment deadline the existing PayPremium event releases the reserve and posts cash once, before other scheduled actions. Payment can follow expiry, and outstanding claims remain visible after the position closes. Economic equity includes the signed outstanding premium alongside option market value, not as realized trading PnL. Explicit credit funding is intentionally not supported by this historical contour. CI verification is pending.
+
+## Native T-Bank clients in Python
+
+Use `TBankDataClientConfig` and `TBankDataClientFactory` to register the Rust
+market-data client with `LiveNodeBuilder.add_data_client`. Supply a
+`RussianBarMapping` and T-Bank instrument UID for each subscribed instrument.
+Configure venue routing explicitly when an instrument can be served by
+multiple clients.
+
+Use `verify_tbank_sandbox_instrument` to check a current broker instrument
+against the source manifest and the JSON array of dated terms. The manifest
+contains the native instrument ID, T-Bank instrument UID, lot size and
+precision in `mapping`, plus the instrument family, position UID, ticker,
+class code, exchange and optional ISIN and lifecycle data. The verified
+result is the input to `TBankSandboxExecutionClientConfig`. Supply the same
+terms, the sandbox account, token and journal path. Call
+`create_journal()` once for a fresh account and reopen the same path on
+subsequent runs.
+
+```python
+node = (
+    LiveNode.builder("TBANK-SANDBOX", TraderId("SANDBOX-001"), Environment.SANDBOX)
+    .add_data_client(None, TBankDataClientFactory(), data_config)
+    .add_exec_client(None, TBankSandboxExecutionClientFactory(), execution_config)
+    .build()
+)
+```
+
+The execution factory supports the sandbox cash workflow for shares and
+funds. It requires independently reconciled cash, positions and retained
+order history before admitting new orders. Receiving a private heartbeat
+alone gives no authority over the account or its positions.
+
+In the authenticated smoke run, a fresh funded sandbox account acknowledged
+the private subscriptions but sent no initial Positions snapshot before the
+startup deadline. LiveNode stopped before order admission. The run verified
+factory registration and the private handshake. Sandbox order placement,
+fills, and restart reconciliation still require external acceptance.
+
+## External acceptance
+
+The direct MOEX scenarios below require the exchange-assigned UAT profile.
+The profile owner should supply the approved network path, FAST templates and
+channel assignments, transactional session identities, and enabled boards and
+permissions. Include ASTS Bridge and Plaza II read permissions where the UAT
+profile supports them. Record the actual board, session and permitted order
+operations in each acceptance result.
+
+| Market | Instruments | Data | Order and reconciliation interfaces |
+| --- | --- | --- | --- |
+| MOEX ASTS equity and bond market | Shares, funds, bonds | FAST ASTS | MFIX Transactional and ASTS Bridge |
+| MOEX ASTS FX market | Currency spot | FAST ASTS | MFIX Transactional and ASTS Bridge |
+| MOEX SPECTRA | Futures, options | FAST SPECTRA | TWIME and Plaza II |
+| T-Bank Invest API sandbox | Instruments admitted by the sandbox profile | Invest API streams | Sandbox order, execution and account APIs |
+
+For each MOEX profile, verify a limit order through placement, amendment,
+partial fill and cancellation of the remainder. Disconnect with an active
+order and compare the recovered open orders, executions, positions and
+available limits with the exchange. Where the profile exposes both feed legs,
+check duplicate suppression, loss on both legs, recovery and session rollover.
+Verify that strategy-visible data stays invalid while a gap remains.
+
+For T-Bank, use a dedicated sandbox account. The gRPC client uses platform
+and bundled trust roots. When the endpoint presents a Russian Trusted CA chain,
+configure the official root for the test process and keep hostname verification
+enabled. Compare order state, operations, positions and cash after restarting
+with outstanding orders or executions.
+Record the release SHA and environment with each run. MOEX certification
+requires the exchange's own procedures and acceptance results.
+
+- [MOEX ASTS interfaces](https://www.moex.com/a1520)
+- [MOEX SPECTRA interfaces](https://www.moex.com/a1558)
+- [MOEX certification procedure](https://www.moex.com/files/4qg0gqtzcxkep68687ah1bwq5e)
+- [T-Bank sandbox service](https://developer.tbank.ru/invest/api/sandbox-service)

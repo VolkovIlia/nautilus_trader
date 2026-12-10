@@ -342,30 +342,42 @@ async fn receive<T: 'static>(stream:&mut Streaming<T>)->anyhow::Result<T>{
 }
 
 /// Explicit single-use positions or portfolio stream. No automatic reconnect.
-pub struct FinancialStream{
-    positions:Option<Streaming<wire::PositionsResponse>>,
-    portfolio:Option<Streaming<wire::PortfolioResponse>>,
-    gate:Gate,
+pub struct FinancialStream {
+    positions: Option<Streaming<wire::PositionsResponse>>,
+    portfolio: Option<Streaming<wire::PortfolioResponse>>,
+    initial_positions_deadline: Option<tokio::time::Instant>,
+    gate: Gate,
 }
 impl std::fmt::Debug for FinancialStream{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
         f.debug_struct("FinancialStream").field("failed",&self.gate.failed).finish_non_exhaustive()
     }
 }
-impl FinancialStream{
-    pub(crate) async fn connect(account:String,token:SecretString,timeout_secs:u64,positions:bool)
-        ->anyhow::Result<Self>{
+impl FinancialStream {
+    pub(crate) async fn connect(
+        account: String,
+        token: SecretString,
+        timeout_secs: u64,
+        positions: bool,
+    ) -> anyhow::Result<Self> {
         segment(&account)?;
         ensure!((1..=120).contains(&timeout_secs),"invalid financial stream timeout");
         let req=wire::Request{accounts:vec![account.clone()],initial:positions,
             ping:Some(wire::PingSettings{delay:Some(5000)})};
         let timeout=Duration::from_secs(timeout_secs);
+        let with_initial_positions = positions;
         let (positions,portfolio)=if positions{
             (Some(open_rpc_stream(Environment::Sandbox,token,req,timeout,StreamRpc::PrivatePositions).await?),None)
         }else{
             (None,Some(open_rpc_stream(Environment::Sandbox,token,req,timeout,StreamRpc::PrivatePortfolio).await?))
         };
-        Ok(Self{positions,portfolio,gate:Gate::new(account)})
+        Ok(Self {
+            positions,
+            portfolio,
+            initial_positions_deadline: with_initial_positions
+                .then(|| tokio::time::Instant::now() + timeout),
+            gate: Gate::new(account),
+        })
     }
     pub(crate) fn session(&self)->UUID4{self.gate.session}
     pub(crate) fn invalidate(&mut self){self.gate.failed=true;self.gate.stream=None;}
@@ -389,22 +401,51 @@ impl FinancialStream{
     }
     /// Read one normalized payload; heartbeats do not invent financial data.
     /// Dropping the pending read requires discarding the stream.
-    pub async fn next_observation(&mut self)->anyhow::Result<FinancialObservation>{
+    pub async fn next_observation(&mut self) -> anyhow::Result<FinancialObservation> {
         ensure!(!self.gate.failed,"financial stream invalidated");
-        let result=async{
-            loop{
-                let observation=if let Some(stream)=&mut self.positions{
-                    let r=receive(stream).await?;
-                    self.gate.positions(r,get_atomic_clock_realtime().get_time_ns())?
-                }else{
-                    let r=receive(self.portfolio.as_mut().context("portfolio stream absent")?).await?;
-                    self.gate.portfolio(r,get_atomic_clock_realtime().get_time_ns())?
-                };
-                if let Some(o)=observation{return Ok::<_,anyhow::Error>(o);}
+        let result = if let Some(deadline) = self.initial_positions_deadline {
+            match tokio::time::timeout_at(deadline, self.read_observation()).await {
+                Ok(Ok(observation))
+                    if matches!(observation.payload, FinancialPayload::Initial { .. }) =>
+                {
+                    self.initial_positions_deadline = None;
+                    Ok(observation)
+                }
+                Ok(Ok(_)) => Err(anyhow::anyhow!(
+                    "position update arrived before initial positions"
+                )),
+                Ok(Err(e)) => Err(e),
+                Err(e) => {
+                    Err(anyhow::Error::new(e).context("initial positions snapshot timed out"))
+                }
             }
-        }.await;
-        if result.is_err(){self.invalidate();}
+        } else {
+            self.read_observation().await
+        };
+
+        if result.is_err() {
+            self.invalidate();
+        }
         result
+    }
+
+    async fn read_observation(&mut self) -> anyhow::Result<FinancialObservation> {
+        loop {
+            let observation = if let Some(stream) = &mut self.positions {
+                let response = receive(stream).await?;
+                self.gate
+                    .positions(response, get_atomic_clock_realtime().get_time_ns())?
+            } else {
+                let response =
+                    receive(self.portfolio.as_mut().context("portfolio stream absent")?).await?;
+                self.gate
+                    .portfolio(response, get_atomic_clock_realtime().get_time_ns())?
+            };
+
+            if let Some(observation) = observation {
+                return Ok(observation);
+            }
+        }
     }
 }
 

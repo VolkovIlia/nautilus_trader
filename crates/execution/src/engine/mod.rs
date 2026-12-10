@@ -593,13 +593,15 @@ impl ExecutionEngine {
         let mut client_ids: IndexSet<ClientId> = IndexSet::new();
         let mut venues: IndexSet<Venue> = IndexSet::new();
 
-        // Collect client IDs from cache and venues for fallback
+        let cache = self.cache.borrow();
         for order in orders {
-            venues.insert(order.instrument_id().venue);
-            if let Some(client_id) = self.cache.borrow().client_id(&order.client_order_id()) {
+            if let Some(client_id) = cache.client_id(&order.client_order_id()) {
                 client_ids.insert(*client_id);
+            } else {
+                venues.insert(order.instrument_id().venue);
             }
         }
+        drop(cache);
 
         let mut clients: Vec<&dyn ExecutionClient> = Vec::new();
 
@@ -3762,7 +3764,16 @@ impl ExecutionEngine {
             }
         }
 
-        if let Some(cid) = command.client_id()
+        let retained_client_id = match self.retained_client_for_command(&command) {
+            Ok(client_id) => client_id,
+            Err(e) => {
+                log::warn!("Rejected conflicting execution route: {e}");
+                self.deny_unroutable_command(command);
+                return;
+            }
+        };
+
+        if let Some(cid) = retained_client_id.or_else(|| command.client_id())
             && self.external_clients.contains(&cid)
         {
             let topic = format!("commands.trading.{cid}");
@@ -3996,11 +4007,54 @@ impl ExecutionEngine {
         }
     }
 
+    fn retained_client_for_command(
+        &self,
+        command: &TradingCommand,
+    ) -> anyhow::Result<Option<ClientId>> {
+        let cache = self.cache.borrow();
+        let mut selected = command.client_id();
+        let mut retained = false;
+        let mut check_order = |order_id, requested| {
+            let origin = cache.client_id(&order_id).copied();
+            for candidate in [requested, origin].into_iter().flatten() {
+                anyhow::ensure!(
+                    selected.is_none_or(|client_id| client_id == candidate),
+                    "order {order_id} belongs to a different execution route",
+                );
+                selected = Some(candidate);
+            }
+            retained |= origin.is_some() || requested.is_some();
+            Ok(())
+        };
+
+        match command {
+            TradingCommand::ModifyOrder(cmd) => check_order(cmd.client_order_id, None)?,
+            TradingCommand::CancelOrder(cmd) => check_order(cmd.client_order_id, None)?,
+            TradingCommand::QueryOrder(cmd) => check_order(cmd.client_order_id, None)?,
+            TradingCommand::ModifyOrders(cmd) => {
+                for child in &cmd.modifies {
+                    check_order(child.client_order_id, child.client_id)?;
+                }
+            }
+            TradingCommand::CancelOrders(cmd) => {
+                for child in &cmd.cancels {
+                    check_order(child.client_order_id, child.client_id)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(selected.filter(|_| retained))
+    }
+
     /// Returns the execution client selected by the command routing rules.
     pub fn find_client_for_command(
         &self,
         command: &TradingCommand,
     ) -> Option<&ExecutionClientAdapter> {
+        if let Some(client_id) = self.retained_client_for_command(command).ok()? {
+            return self.clients.get(&client_id);
+        }
+
         if let Some(client_id) = command.client_id()
             && let Some(adapter) = self.clients.get(&client_id)
         {

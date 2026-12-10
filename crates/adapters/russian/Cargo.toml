@@ -18,7 +18,7 @@ workspace = true
 [features]
 default = ["high-precision"]
 high-precision = ["nautilus-model/high-precision"]
-python = ["dep:pyo3", "dep:pyo3-async-runtimes", "dep:pyo3-stub-gen", "nautilus-model/python", "nautilus-core/python"]
+python = ["dep:pyo3", "dep:pyo3-async-runtimes", "dep:pyo3-stub-gen", "nautilus-system/python", "nautilus-model/python", "nautilus-core/python"]
 extension-module = ["python", "pyo3/extension-module"]
 
 [dependencies]
@@ -27,13 +27,14 @@ async-trait = { workspace = true }
 log = { workspace = true }
 nautilus-common = { workspace = true, features = ["live"] }
 nautilus-live = { workspace = true }
+nautilus-system = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 jiff = { workspace = true }
 http = { workspace = true }
 prost = "0.13.5"
 prost-types = "0.13.5"
-tonic = { workspace = true, features = ["prost", "codegen"] }
+tonic = { workspace = true, features = ["codegen", "prost", "tls-native-roots"] }
 nautilus-core = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-network = { workspace = true }
@@ -49,4 +50,5 @@ pyo3-stub-gen = { workspace = true, optional = true }
 
 [dev-dependencies]
 nautilus-model = { workspace = true, features = ["test-support"] }
+rstest = { workspace = true }
 tempfile = { workspace = true }

@@ -140,6 +140,7 @@ pub const PAYLOAD_TYPE_ORDER_FILL_VOIDED: &str = "OrderFillVoided";
 pub const PAYLOAD_TYPE_ORDER_STATUS_REPORT: &str = "OrderStatusReport";
 /// The canonical `payload_type` tag for [`FillReport`].
 pub const PAYLOAD_TYPE_FILL_REPORT: &str = "FillReport";
+pub(crate) const PAYLOAD_TYPE_EXECUTION_FACT_BATCH: &str = "ExecutionFactBatch";
 /// The canonical `payload_type` tag for the [`ExecutionReport::OrderWithFills`] bundle.
 pub const PAYLOAD_TYPE_ORDER_WITH_FILLS: &str = "OrderWithFills";
 /// The canonical `payload_type` tag for [`PositionStatusReport`].
@@ -251,6 +252,7 @@ pub(crate) const DEFAULT_CAPTURE_PAYLOAD_TYPES: &[&str] = &[
     PAYLOAD_TYPE_ORDER_FILL_VOIDED,
     PAYLOAD_TYPE_ORDER_STATUS_REPORT,
     PAYLOAD_TYPE_FILL_REPORT,
+    PAYLOAD_TYPE_EXECUTION_FACT_BATCH,
     PAYLOAD_TYPE_ORDER_WITH_FILLS,
     PAYLOAD_TYPE_POSITION_STATUS_REPORT,
     PAYLOAD_TYPE_EXECUTION_MASS_STATUS,
@@ -668,6 +670,34 @@ pub fn encode_execution_report(report: &ExecutionReport) -> Result<EncodedPayloa
             PAYLOAD_TYPE_ORDER_STATUS_REPORT,
         )),
         ExecutionReport::Fill(r) => encode_fill_report(r),
+        ExecutionReport::Facts(batch) => {
+            let mut index_keys = Vec::new();
+            let mut seen = HashSet::new();
+
+            for fact in &batch.facts {
+                push_unique_index_key(
+                    &mut index_keys,
+                    &mut seen,
+                    IndexKind::VenueOrderId,
+                    fact.venue_order_id.to_string(),
+                );
+
+                if let Some(client_order_id) = fact.client_order_id {
+                    push_unique_index_key(
+                        &mut index_keys,
+                        &mut seen,
+                        IndexKind::ClientOrderId,
+                        client_order_id.to_string(),
+                    );
+                }
+            }
+
+            Ok(EncodedPayload::with_payload_type(
+                payload_type(PAYLOAD_TYPE_EXECUTION_FACT_BATCH),
+                encode_serde(batch.as_ref())?,
+                index_keys,
+            ))
+        }
         ExecutionReport::OrderWithFills(order, fills) => encode_order_with_fills(order, fills),
         ExecutionReport::Position(r) => encode_position_status_report(r),
         ExecutionReport::MassStatus(s) => encode_execution_mass_status(s),
@@ -2841,6 +2871,44 @@ mod tests {
         assert!(client_keys.contains(&client_order_id().to_string().as_str()));
         assert!(client_keys.contains(&"O-B"));
         assert!(client_keys.contains(&"O-C"));
+    }
+
+    #[rstest]
+    fn execution_report_captures_unknown_commission_without_creating_a_fill() {
+        use nautilus_common::messages::execution::ExecutionFactBatch;
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+
+        let fill = make_fill_report();
+        let batch = ExecutionFactBatch {
+            client_id: ClientId::from("BROKER"),
+            facts: vec![ExecutionFillFact {
+                account_id: fill.account_id,
+                instrument_id: fill.instrument_id,
+                venue_order_id: fill.venue_order_id,
+                trade_id: fill.trade_id,
+                order_side: fill.order_side,
+                last_qty: fill.last_qty,
+                last_px: fill.last_px,
+                commission: FillCommission::Unknown,
+                liquidity_side: fill.liquidity_side,
+                client_order_id: fill.client_order_id,
+                venue_position_id: fill.venue_position_id,
+                ts_event: fill.ts_event,
+                ts_init: fill.ts_init,
+            }],
+        };
+        let report = ExecutionReport::Facts(Box::new(batch.clone()));
+        let encoded = encode_execution_report(&report).unwrap();
+
+        assert_eq!(
+            encoded.payload_type.unwrap().as_str(),
+            PAYLOAD_TYPE_EXECUTION_FACT_BATCH
+        );
+        let restored: ExecutionFactBatch = rmp_serde::from_slice(&encoded.payload).unwrap();
+        assert_eq!(restored, batch);
+        assert!(encoded.index_keys.iter().any(|key| {
+            key.kind == IndexKind::VenueOrderId && key.key.as_str() == fill.venue_order_id.as_str()
+        }));
     }
 
     // Walks every ExecutionReport variant and asserts the dispatcher stamps the

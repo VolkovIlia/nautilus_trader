@@ -2037,6 +2037,19 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
             let revision = envelope["revision"].as_u64().unwrap();
             assert_eq!(envelope["at"], 4);
             assert!(engine.py_take_mixed_strategy_checkpoint(py).is_none());
+            engine.py_reset().unwrap();
+            engine.py_run(Some(1), Some(10), None, false).unwrap();
+            let repeated: serde_json::Value =
+                serde_json::from_str(&engine.py_mixed_run_reports_json().unwrap()).unwrap();
+            assert_eq!(repeated, wire);
+            assert_eq!(
+                strategy.getattr("accepted").unwrap().extract::<Vec<String>>().unwrap(),
+                accepted,
+            );
+            assert_eq!(
+                strategy.getattr("fills").unwrap().extract::<Vec<String>>().unwrap(),
+                fills,
+            );
             engine.py_dispose();
             let mut recovered = super::PyBacktestEngine(
                 BacktestEngine::new(BacktestEngineConfig::default()).unwrap());

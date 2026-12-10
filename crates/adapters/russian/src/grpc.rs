@@ -259,7 +259,11 @@ impl StreamRpc {
 }
 
 pub(crate) async fn open_rpc_stream<Req, Resp>(
-    environment: Environment, token: SecretString, body: Req, duration: Duration, rpc: StreamRpc,
+    environment: Environment,
+    token: SecretString,
+    body: Req,
+    duration: Duration,
+    rpc: StreamRpc,
 ) -> anyhow::Result<Streaming<Resp>>
 where
     Req: prost::Message + Default + Send + Sync + 'static,
@@ -272,7 +276,7 @@ where
     authorization.set_sensitive(true);
     let channel: Channel = Endpoint::from_static(endpoint(environment))
         .connect_timeout(duration)
-        .tls_config(ClientTlsConfig::new().with_webpki_roots())?
+        .tls_config(ClientTlsConfig::new().with_enabled_roots())?
         .connect().await.map_err(|_| anyhow::anyhow!("T-Bank gRPC TLS connection failed"))?;
     let mut client = Grpc::new(channel).max_decoding_message_size(MAX_MESSAGE)
         .max_encoding_message_size(MAX_MESSAGE);

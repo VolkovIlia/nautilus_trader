@@ -12,17 +12,28 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
-"""Read-only native Russian market history clients."""
+"""Native Russian market history and T-Bank LiveNode clients."""
 
-from nautilus_trader._libnautilus.russian import MoexHistoryClient
-from nautilus_trader._libnautilus.russian import MoexSecurity
-from nautilus_trader._libnautilus.russian import RussianBarMapping
-from nautilus_trader._libnautilus.russian import TBankHistoryClient
+from nautilus_trader._fixup import fixup_module_names
+from nautilus_trader._libnautilus.russian import *  # noqa: F403 (undefined-local-with-import-star)
 
 
 __all__ = [
+    "TBANK",
+    "TBANK_CLIENT_ID",
+    "TBANK_VENUE",
     "MoexHistoryClient",
     "MoexSecurity",
     "RussianBarMapping",
+    "TBankDataClientConfig",
+    "TBankDataClientFactory",
     "TBankHistoryClient",
+    "TBankSandboxExecutionClientConfig",
+    "TBankSandboxExecutionClientFactory",
+    "TBankVerifiedInstrument",
+    "verify_tbank_sandbox_instrument",
 ]
+
+
+fixup_module_names(globals(), __name__)
+del fixup_module_names

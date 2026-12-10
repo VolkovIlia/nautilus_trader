@@ -185,6 +185,36 @@ impl Gate {
     fn new(account:String)->Self{
         Self{account,session:UUID4::new(),stream_id:None,ordinal:0,failed:false}
     }
+    fn accept_first_heartbeat(
+        &mut self,
+        ping: wire::Ping,
+        order_gate: &Self,
+        received: UnixNanos,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            !self.failed
+                && self.stream_id.is_none()
+                && order_gate.account == self.account
+                && order_gate.stream_id.is_some()
+                && !order_gate.failed,
+            "private trades require a verified order stream for the same account",
+        );
+        id(&ping.stream_id)?;
+
+        // Some sandbox TradesStream sessions begin with a heartbeat. The
+        // paired OrderStateStream confirms the account, and every trade still
+        // has to match the requested account before it reaches the journal.
+        self.stream_id = Some(ping.stream_id.clone());
+        self.accept(
+            wire::Response {
+                ping: Some(ping),
+                ..Default::default()
+            },
+            received,
+        )?;
+        Ok(())
+    }
+
     fn accept(&mut self,response:wire::Response,received:UnixNanos)->anyhow::Result<Option<PrivateTradeBatch>>{
         ensure!(!self.failed,"private session invalidated");
         let result=self.inner(response,received);
@@ -244,7 +274,7 @@ impl std::fmt::Debug for PrivateTradeStream{
             .field("failed",&self.gate.failed).finish_non_exhaustive()
     }
 }
-impl PrivateTradeStream{
+impl PrivateTradeStream {
     pub(crate) async fn connect(account:String,token:SecretString,timeout_secs:u64)->anyhow::Result<Self>{
         segment(&account)?;
         ensure!((1..=120).contains(&timeout_secs),"invalid connection timeout");
@@ -259,20 +289,36 @@ impl PrivateTradeStream{
         self.gate.stream_id=None;
     }
 
-    // Read exactly the first response before admitting a supervised session.
-    pub(crate) async fn acknowledge(&mut self)->anyhow::Result<()>{
-        ensure!(!self.gate.failed&&self.gate.stream_id.is_none(),"invalid acknowledgement state");
-        let result=async{
-            let response=tokio::time::timeout(self.heartbeat_timeout,self.stream.message()).await
+    pub(crate) async fn acknowledge(&mut self, orders: &PrivateOrderStream) -> anyhow::Result<()> {
+        ensure!(
+            !self.gate.failed && self.gate.stream_id.is_none(),
+            "invalid acknowledgement state"
+        );
+        let result = async {
+            let response = tokio::time::timeout(self.heartbeat_timeout, self.stream.message())
+                .await
                 .context("private trade acknowledgement timeout")?
-                .map_err(|s|anyhow::anyhow!("private trade stream error: {:?}",s.code()))?
+                .map_err(|status| anyhow::anyhow!("private trade stream error: {:?}", status.code()))?
                 .context("private trade stream ended before acknowledgement")?;
-            ensure!(response.ack.is_some(),"first private trade response is not acknowledgement");
-            self.gate.accept(response,get_atomic_clock_realtime().get_time_ns())?;
-            ensure!(self.gate.stream_id.is_some(),"private trade acknowledgement missing");
+            let received = get_atomic_clock_realtime().get_time_ns();
+
+            if response.ack.is_some() {
+                self.gate.accept(response, received)?;
+            } else {
+                ensure!(response.trades.is_none(), "private trade arrived before acknowledgement");
+                self.gate.accept_first_heartbeat(
+                    response.ping.context("missing first private trades heartbeat")?,
+                    &orders.gate,
+                    received,
+                )?;
+            }
+            ensure!(self.gate.stream_id.is_some(), "private trade acknowledgement missing");
             Ok(())
         }.await;
-        if result.is_err(){self.invalidate();}
+
+        if result.is_err() {
+            self.invalidate();
+        }
         result
     }
 
@@ -489,7 +535,7 @@ impl PrivateOrderStream{
 }
 
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
     use prost::Message;
     fn ts(n:i64)->Option<prost_types::Timestamp>{
@@ -521,6 +567,34 @@ mod tests{
         assert!(gate.accept(wrong,now).is_err());
         assert!(gate.accept(trades(),now).is_err());
     }
+    #[rstest::rstest]
+    fn first_trade_heartbeat_requires_an_account_scoped_order_stream() {
+        let now = 12_000_000_000_u64.into();
+        let heartbeat = || wire::Ping {
+            stream_id: "trade-stream".into(),
+            time: ts(11),
+            ..Default::default()
+        };
+        let mut orders = Gate::new("a".into());
+        let mut private = Gate::new("a".into());
+        assert!(
+            private
+                .accept_first_heartbeat(heartbeat(), &orders, now)
+                .is_err()
+        );
+        orders.accept(ack(), now).unwrap();
+        let mut wrong = Gate::new("other".into());
+        assert!(
+            wrong
+                .accept_first_heartbeat(heartbeat(), &orders, now)
+                .is_err()
+        );
+        private
+            .accept_first_heartbeat(heartbeat(), &orders, now)
+            .unwrap();
+        assert!(private.accept(trades(), now).unwrap().is_some());
+    }
+
     #[test]
     fn private_state_preserves_separate_creation_and_completion_clocks(){
         let mut gate=Gate::new("a".into());

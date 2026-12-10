@@ -4487,6 +4487,10 @@ mod serial_tests {
             let result = DatabaseQueries::rehearse_staged_calculated_fee_correction(
                 &database.pool, trader, &draft, UnixNanos::from(5),
             ).await;
+            let failed_commit = DatabaseQueries::commit_staged_calculated_fee_correction(
+                &database.pool, trader, &draft, UnixNanos::from(5),
+            ).await.unwrap_err();
+            assert!(format!("{failed_commit:#}").contains("injected correction rehearsal failure"));
             sqlx::raw_sql(r#"
                 DROP TRIGGER fee_correction_rehearsal_failure ON "position";
                 DROP FUNCTION fee_correction_rehearsal_fail();
@@ -4532,6 +4536,71 @@ mod serial_tests {
                 &database.pool, &trader, events[1].clone(), positions.clone(), positions,
             ).await.unwrap_err();
             assert!(format!("{error:#}").contains("stale or ambiguous fee settlement account state"), "{error:#}");
+
+            // Reject the transaction at COMMIT after all its readback checks have passed.
+            sqlx::raw_sql(r#"
+                CREATE FUNCTION reject_fee_correction_commit() RETURNS trigger LANGUAGE plpgsql
+                AS $function$
+                BEGIN
+                    RAISE EXCEPTION 'injected correction commit failure';
+                END $function$;
+                CREATE CONSTRAINT TRIGGER fee_correction_commit_failure
+                    AFTER INSERT ON account_event
+                    DEFERRABLE INITIALLY DEFERRED
+                    FOR EACH ROW
+                    WHEN (NEW.info->'execution.fee_correction.v1' IS NOT NULL)
+                    EXECUTE FUNCTION reject_fee_correction_commit();
+            "#).execute(&database.pool).await.unwrap();
+            let failed_commit = DatabaseQueries::commit_staged_calculated_fee_correction(
+                &database.pool, trader, &draft, UnixNanos::from(5),
+            ).await.unwrap_err();
+            assert!(format!("{failed_commit:#}").contains("injected correction commit failure"));
+            sqlx::raw_sql(r#"
+                DROP TRIGGER fee_correction_commit_failure ON account_event;
+                DROP FUNCTION reject_fee_correction_commit();
+            "#).execute(&database.pool).await.unwrap();
+            DatabaseQueries::revalidate_staged_fee_correction(&database.pool, trader, &draft)
+                .await.unwrap();
+
+            let mut competing_writer = database.pool.begin().await.unwrap();
+            sqlx::query("LOCK TABLE account_event IN ROW EXCLUSIVE MODE")
+                .execute(&mut *competing_writer).await.unwrap();
+            let conflict = DatabaseQueries::commit_staged_calculated_fee_correction(
+                &database.pool, trader, &draft, UnixNanos::from(5),
+            ).await.unwrap_err();
+            assert!(format!("{conflict:#}").contains("fee correction requires an offline cache"));
+            competing_writer.rollback().await.unwrap();
+
+            let committed = DatabaseQueries::commit_staged_calculated_fee_correction(
+                &database.pool, trader, &draft, UnixNanos::from(5),
+            ).await.unwrap();
+            assert_eq!(committed.balances[0].total, Money::from("92 USD"));
+
+            // Discard the successful response and retry using a new transaction.
+            let retried = DatabaseQueries::commit_staged_calculated_fee_correction(
+                &database.pool, trader, &draft, UnixNanos::from(6),
+            ).await.unwrap();
+            assert_eq!(retried.event_id, committed.event_id);
+            let restored = DatabaseQueries::load_committed_fee_correction(
+                &database.pool, trader, &draft,
+            ).await.unwrap().unwrap();
+            assert_eq!(restored.account.events_ref().len(), expected_events + 1);
+            assert_eq!(restored.account.last_event().unwrap().event_id, committed.event_id);
+            assert_eq!(restored.records.len(), 1);
+            assert_eq!(restored.records[0].account_event_id, committed.event_id);
+            assert_eq!(restored.positions.len(), stage.corrected_positions.len());
+            for (position, snapshot) in restored.positions.iter().zip(&stage.corrected_positions) {
+                assert_eq!(
+                    serde_json::to_value(position).unwrap(),
+                    snapshot.replay_state.clone().unwrap(),
+                );
+            }
+
+            // Ordinary startup still requires explicit broker reconciliation.
+            let error = database.load_full_recovery().await.unwrap_err();
+            assert!(format!("{error:#}").contains("committed fee correction recovery is not activated"));
+            database.close().unwrap();
+            return;
         } else {
             // The position-only transaction also compares the exact old
             // replay state. Try the pre-crash snapshots against settled rows.

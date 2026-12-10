@@ -999,6 +999,12 @@ impl ClientOutput {
             ExecutionEvent::Report(report) => match report {
                 ExecutionReport::Order(report) => report.account_id == account_id,
                 ExecutionReport::Fill(report) => report.account_id == account_id,
+                ExecutionReport::Facts(batch) => {
+                    let state = self.state.lock();
+                    Some(batch.client_id) == state.client_id
+                        && batch.validate().is_ok()
+                        && batch.facts.iter().all(|fact| fact.account_id == account_id)
+                }
                 ExecutionReport::Position(report) => report.account_id == account_id,
                 ExecutionReport::OrderWithFills(report, fills) => {
                     report.account_id == account_id

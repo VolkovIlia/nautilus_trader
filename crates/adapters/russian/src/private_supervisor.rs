@@ -15,7 +15,13 @@ struct HealthState{active:AtomicBool,pending:AtomicUsize}
 #[derive(Clone,Debug,Default)]
 pub(crate) struct PrivateHealth(Arc<HealthState>);
 impl PrivateHealth{
-    pub(crate) fn is_healthy(&self)->bool{self.0.active.load(Ordering::Acquire)&&self.0.pending.load(Ordering::Acquire)==0}
+    pub(crate) fn is_active(&self) -> bool {
+        self.0.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_healthy(&self) -> bool {
+        self.is_active() && self.0.pending.load(Ordering::Acquire) == 0
+    }
     pub(crate) fn clear(&self){self.0.active.store(false,Ordering::Release);}
     fn activate(&self){self.0.active.store(true,Ordering::Release);}
     fn pending(&self)->Pending{
@@ -118,6 +124,7 @@ mod tests{
         let lease=Lease(health.clone());
         assert!(health.is_healthy());
         let pending=health.pending();
+        assert!(health.is_active());
         assert!(!health.is_healthy());
         drop(pending);
         assert!(health.is_healthy());
