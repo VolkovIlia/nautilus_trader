@@ -3618,6 +3618,7 @@ impl ExecutionManager {
     /// - `Order`: updates reconciliation tracking based on order status
     /// - `Fill`: records order activity and advances the position revision once, without marking
     ///   the fill as processed; continuous fill recovery checks this increment after dispatch
+    /// - `Facts`: invalidates affected order/position observations without marking fills processed
     /// - `OrderWithFills`: updates order tracking and records position activity per fill
     /// - `Position`: records position activity
     /// - `MassStatus`: no-op (handled separately via startup reconciliation)
@@ -3639,6 +3640,31 @@ impl ExecutionManager {
                 }
 
                 self.record_position_activity(fill_report.instrument_id, fill_report.account_id);
+            }
+            ExecutionReport::Facts(batch) => {
+                if batch.validate().is_err() {
+                    return;
+                }
+                for fact in &batch.facts {
+                    let client_order_id = {
+                        let cache = self.cache.borrow();
+                        fact.client_order_id.or_else(|| {
+                            cache.client_order_id(&fact.venue_order_id).copied()
+                        }).filter(|id| {
+                            cache.client_id(id) == Some(&batch.client_id)
+                                && cache.order(id).is_some_and(|order| {
+                                    order.account_id() == Some(fact.account_id)
+                                        && order.instrument_id() == fact.instrument_id
+                                        && order.venue_order_id() == Some(fact.venue_order_id)
+                                        && order.order_side() == fact.order_side
+                                })
+                        })
+                    };
+                    if let Some(id) = client_order_id {
+                        self.record_local_activity(id);
+                        self.record_position_activity(fact.instrument_id, fact.account_id);
+                    }
+                }
             }
             ExecutionReport::OrderWithFills(order_report, fills) => {
                 self.observe_order_report(order_report);
