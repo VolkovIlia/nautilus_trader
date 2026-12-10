@@ -2669,6 +2669,55 @@ mod tests {
         assert_eq!(result.margin_calls[0].fx_liquidation_net_nanos, money(rub, 396).amount_nanos);
         assert_eq!(result.orders.collateral(&result.projection, &module.book, 5_u64.into()).unwrap()
             .cash_status(), FuturesCashMarginStatus::Funded);
+
+        // One FX quote has only three lots; two successive equity price
+        // levels consume two and one respectively, never four.
+        let mut sliced = config(Decimal::ZERO, true);
+        for action in &mut sliced.actions {
+            match action {
+                MixedReplayAction::FxLiquidationBid(bid) => bid.capacity_lots = 3,
+                MixedReplayAction::MarketDelta(delta) if delta.instrument_id == stock
+                    && delta.ts_init == 5_u64.into() => {
+                    *delta = OrderBookDelta::new(stock, BookAction::Add,
+                        BookOrder::new(OrderSide::Buy, Price::from("3"), Quantity::from(1), 2),
+                        0, 2, 5_u64.into(), 5_u64.into());
+                }
+                _ => {}
+            }
+        }
+        sliced.actions.push(MixedReplayAction::MarketDelta(OrderBookDelta::new(
+            stock, BookAction::Add, BookOrder::new(OrderSide::Buy, Price::from("2"), Quantity::from(1), 3),
+            0, 3, 5_u64.into(), 5_u64.into())));
+        let module = DatedMixedModule::new(sliced).unwrap();
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let opened = module.stage(&reserved, 3_u64.into()).unwrap();
+        let result = module.stage(&opened, 5_u64.into()).unwrap();
+        assert_eq!(result.projection.balance(usd), Some(0));
+        assert_eq!(result.projection.balance(rub), Some(money(rub, 275).amount_nanos));
+        assert_eq!(result.projection.position("stock").unwrap().quantity(), Decimal::ZERO);
+        assert!(result.depth[&stock].book().best_bid_price().is_none());
+        assert_eq!(result.margin_calls[0].liquidation_fills, 2);
+        assert_eq!(result.margin_calls[0].fx_liquidation_fills, 2);
+        assert_eq!(result.margin_calls[0].fx_liquidation_net_nanos, money(rub, 297).amount_nanos);
+        assert_eq!(result.orders.collateral(&result.projection, &module.book, 5_u64.into()).unwrap()
+            .cash_status(), FuturesCashMarginStatus::InitialDeficit);
+        let replayed = module.stage(&opened, 5_u64.into()).unwrap();
+        assert_eq!(result.projection.committed_events(), replayed.projection.committed_events());
+
+        // With no executable conversion and no accepted FX collateral,
+        // a negative RUB wallet cannot be repaired by a standalone sale.
+        let mut unavailable = config(Decimal::ZERO, true);
+        unavailable.actions.retain(|action| !matches!(action, MixedReplayAction::FxLiquidationBid(_)));
+        let module = DatedMixedModule::new(unavailable).unwrap();
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let opened = module.stage(&reserved, 3_u64.into()).unwrap();
+        let result = module.stage(&opened, 5_u64.into()).unwrap();
+        assert_eq!(result.projection.balance(rub), Some(money(rub, -22).amount_nanos));
+        assert_eq!(result.projection.balance(usd), Some(0));
+        assert_eq!(result.projection.position("stock").unwrap().quantity(), Decimal::from(2));
+        assert_eq!(result.depth[&stock].book().best_bid_price(), Some(Price::from("3")));
+        assert_eq!(result.margin_calls[0].liquidation_fills, 0);
+        assert_eq!(result.margin_calls[0].fx_liquidation_fills, 0);
     }
 
     #[test]
