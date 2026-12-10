@@ -70,6 +70,29 @@ jobs:
         run: cargo test --locked -p nautilus-portfolio --lib everdeep_
       - name: Native backtest dated cash integration
         run: cargo test --locked -p nautilus-backtest --lib moex_cash_schedule
+      - name: Mixed portfolio valuation and performance
+        run: |
+          set -o pipefail
+          cargo test --locked -p nautilus-portfolio --lib mixed -- --list | tee /tmp/mixed-portfolio-tests.txt
+          grep -F 'mixed_equity_is_continuous_across_clearing_and_security_settlement: test' /tmp/mixed-portfolio-tests.txt
+          grep -F 'mixed_performance_measures_economic_equity_and_sample_risk: test' /tmp/mixed-portfolio-tests.txt
+          cargo test --locked -p nautilus-portfolio --lib mixed
+      - name: Mixed replay monetary and corporate action invariants
+        run: |
+          set -o pipefail
+          cargo test --locked -p nautilus-backtest --lib dated_mixed::tests -- --list | tee /tmp/mixed-replay-tests.txt
+          grep -F 'mixed_bond_principal_amortizes_basis_and_retires_redeemed_title: test' /tmp/mixed-replay-tests.txt
+          grep -F 'mixed_security_exchange_preserves_basis_and_successor_dividend_title: test' /tmp/mixed-replay-tests.txt
+          grep -F 'mixed_stock_split_preserves_basis_cancels_orders_and_resets_depth: test' /tmp/mixed-replay-tests.txt
+          grep -F 'mixed_foreign_dividend_values_claim_and_pays_net_withholding: test' /tmp/mixed-replay-tests.txt
+          cargo test --locked -p nautilus-backtest --lib dated_mixed::tests
+      - name: Mixed native engine integration
+        run: |
+          set -o pipefail
+          cargo test --locked -p nautilus-backtest --lib moex_mixed -- --list | tee /tmp/mixed-engine-tests.txt
+          grep -F 'moex_mixed_json_replay_samples_and_resets_without_market_data: test' /tmp/mixed-engine-tests.txt
+          grep -F 'moex_mixed_foreign_orders_reconcile_native_wallet_and_report_locks_on_reset: test' /tmp/mixed-engine-tests.txt
+          cargo test --locked -p nautilus-backtest --lib moex_mixed
   python-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
