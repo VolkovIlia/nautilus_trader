@@ -2211,14 +2211,6 @@ impl DatabaseQueries {
 
     // Full execution state must be replayed from the same MVCC snapshot as
     // account receipts, position histories and general metadata.
-    pub(super) async fn load_financial_recovery_with_orders(
-        pool: &PgPool,
-        trader_id: TraderId,
-    ) -> anyhow::Result<(Vec<GeneralRow>, Vec<Position>, Vec<AccountAny>, Vec<OrderAny>)> {
-        let snapshot = Self::load_financial_recovery_with_indexes(pool, trader_id).await?;
-        Ok((snapshot.general, snapshot.positions, snapshot.accounts, snapshot.orders))
-    }
-
     pub(super) async fn load_financial_recovery_with_indexes(
         pool: &PgPool,
         trader_id: TraderId,
