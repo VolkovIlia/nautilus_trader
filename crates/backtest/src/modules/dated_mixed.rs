@@ -1522,6 +1522,79 @@ impl DatedMixedModule {
         self.encode_core_checkpoint(&next, &samples, next_sample, published, next_at)
     }
 
+    /// Persist the complete scripted core package under its content digest.
+    /// The caller must retain the returned digest and revision independently.
+    /// Only a complete, acknowledged boundary is eligible for publication.
+    ///
+    /// # Errors
+    /// Rejects inconsistent state, an invalid directory or filesystem failures.
+    #[cfg(unix)]
+    pub fn persist_core_checkpoint(&self, directory: &std::path::Path, at: UnixNanos)
+        -> anyhow::Result<String> {
+        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt,
+            sync::atomic::{AtomicU64, Ordering}};
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let (bytes, digest) = self.capture_core_checkpoint(at)?;
+        let dir = fs::File::open(directory)?;
+        ensure!(dir.metadata()?.is_dir(), "mixed checkpoint destination must be a directory");
+        let target = directory.join(format!("{digest}.mixed-core"));
+        let (temporary, mut file) = (0..128).find_map(|_| {
+            let path = directory.join(format!(".mixed-core-{}-{}.tmp", std::process::id(),
+                NONCE.fetch_add(1, Ordering::Relaxed)));
+            match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                Ok(file) => Some(Ok((path, file))),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(err) => Some(Err(err)),
+            }
+        }).context("temporary mixed checkpoint filename exhausted")??;
+        let result = (|| -> anyhow::Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            match fs::hard_link(&temporary, &target) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    ensure!(Self::read_core_checkpoint(directory, &digest)? == bytes,
+                        "existing mixed checkpoint differs");
+                    fs::File::open(&target)?.sync_all()?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+            dir.sync_all()?;
+            Ok(())
+        })();
+        let cleanup = fs::remove_file(&temporary);
+        result?;
+        cleanup?;
+        dir.sync_all()?;
+        Ok(digest)
+    }
+
+    /// Read a content-addressed core package. This verifies byte integrity,
+    /// not semantic compatibility; use verify_core_checkpoint before resuming.
+    ///
+    /// # Errors
+    /// Rejects invalid digests, nonregular files, oversized or changed bytes.
+    #[cfg(unix)]
+    pub fn read_core_checkpoint(directory: &std::path::Path, digest: &str)
+        -> anyhow::Result<Vec<u8>> {
+        use std::{fs, io::Read};
+        const LIMIT: u64 = 768 * 1024 * 1024;
+        ensure!(digest.len() == 64 && digest.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid mixed core digest");
+        let path = directory.join(format!("{digest}.mixed-core"));
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(meta.file_type().is_file() && meta.len() <= LIMIT,
+            "invalid mixed core checkpoint file");
+        let mut bytes = Vec::new();
+        fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        ensure!(u64::try_from(bytes.len())? <= LIMIT
+            && blake3::hash(&bytes).to_hex().as_str() == digest,
+            "mixed core checkpoint file digest mismatch");
+        Ok(bytes)
+    }
+
     /// Opening native wallet balances.
     ///
     /// # Errors
@@ -5057,6 +5130,22 @@ mod tests {
         let at = UnixNanos::from(3_u64);
         let (bytes, digest) = module.capture_core_checkpoint(at).unwrap();
         module.verify_core_checkpoint(&bytes, &digest, 1, at).unwrap();
+        #[cfg(unix)]
+        {
+            let directory = tempfile::tempdir().unwrap();
+            assert_eq!(module.persist_core_checkpoint(directory.path(), at).unwrap(), digest);
+            assert_eq!(module.persist_core_checkpoint(directory.path(), at).unwrap(), digest);
+            let restored = DatedMixedModule::read_core_checkpoint(directory.path(), &digest).unwrap();
+            assert_eq!(restored, bytes);
+            module.verify_core_checkpoint(&restored, &digest, 1, at).unwrap();
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+            assert!(DatedMixedModule::read_core_checkpoint(directory.path(), "../invalid").is_err());
+            let target = directory.path().join(format!("{digest}.mixed-core"));
+            std::fs::write(&target, b"damaged").unwrap();
+            assert!(DatedMixedModule::read_core_checkpoint(directory.path(), &digest).is_err());
+            assert!(module.persist_core_checkpoint(directory.path(), at).is_err());
+            assert_eq!(std::fs::read(target).unwrap(), b"damaged");
+        }
         assert_eq!(module.capture_core_checkpoint(at).unwrap(), (bytes.clone(), digest.clone()));
         assert!(module.verify_core_checkpoint(&bytes, &digest, 0, at).is_err());
         assert!(module.verify_core_checkpoint(&bytes, &digest, 1, 4_u64.into()).is_err());
