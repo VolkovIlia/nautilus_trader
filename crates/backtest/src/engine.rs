@@ -5648,6 +5648,107 @@ mod tests {
     }
 
     #[rstest]
+    #[case(false, false, false, true, 1045)]
+    #[case(false, true, false, true, 945)]
+    #[case(false, false, true, true, 977)]
+    #[case(true, false, false, true, 1045)]
+    #[case(true, true, false, true, 945)]
+    #[case(true, false, true, true, 977)]
+    #[case(false, false, false, false, 0)]
+    fn moex_cash_schedule_historical_option_cash_lifecycle(
+        #[case] margined: bool, #[case] short: bool, #[case] lapse: bool,
+        #[case] confirmed: bool, #[case] expected_cash: i128,
+    ) {
+        use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig,
+            ScheduledOptionFill, ScheduledOptionSettlement};
+        use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
+            FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula,
+            PositionTreatment, TerminalSettlement, TerminalContract, SettlementMode,
+            OptionKind, ExerciseStyle, ExerciseAction};
+        use rust_decimal::Decimal;
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("OPT.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let treatment = if margined { PositionTreatment::MarginedOption(formula) }
+            else { PositionTreatment::PremiumOption };
+        let terms = DatedTerms {
+            id: "option".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: if margined {
+                    QuoteConvention::Points { tick_value: Decimal::ONE }
+                } else { QuoteConvention::CurrencyPerUnit },
+                margin: MarginRates { initial_buy: Some(Decimal::from(100)), initial_sell: Some(Decimal::from(200)),
+                    maintenance_buy: Some(Decimal::from(80)), maintenance_sell: Some(Decimal::from(150)) },
+            },
+        };
+        let fill = ScheduledOptionFill {
+            id: "trade".into(), instrument, position_id: "option-cycle".into(), terms_id: "option".into(),
+            source_sha256: "b".repeat(64), at: 2_u64.into(), cutoff: 5_u64.into(), treatment,
+            delta: Decimal::from(if short { -1 } else { 1 }), price: Decimal::from(20), commission: money(2),
+        };
+        let terminal = ScheduledOptionSettlement {
+            at: 5_u64.into(), available_at: 5_u64.into(), source_sha256: "a".repeat(64),
+            instruction: TerminalSettlement {
+                position_id: "option-cycle".into(), instrument, terms_id: "option".into(),
+                authorization_id: "exchange-final".into(), settlement_at: 5_u64.into(),
+                mode: SettlementMode::Cash, settlement_fee_per_contract: Decimal::ONE,
+                contract: TerminalContract::Option {
+                    kind: OptionKind::Call, style: ExerciseStyle::European,
+                    action: if lapse { ExerciseAction::Lapse } else if short { ExerciseAction::Assignment }
+                        else { ExerciseAction::Exercise },
+                    decision_at: 5_u64.into(), cutoff: 5_u64.into(), strike: Decimal::from(100),
+                    settlement_price: Decimal::from(if lapse { 90 } else { 170 }),
+                    units_per_contract: Decimal::ONE, underlying_point_value: Decimal::ONE,
+                    exercise_fee_per_contract: Decimal::from(2),
+                },
+                delivery: None,
+            },
+        };
+        let config = HistoricalFuturesReplayConfig {
+            schema: "nautilus-historical-futures-replay/v1".into(), venue,
+            dataset: "option-lifecycle".into(), opening_cash_nanos: money(1000).amount_nanos.to_string(),
+            terms: vec![terms], fills: vec![], expiry_settlements: vec![], order_actions: vec![],
+            option_fills: vec![fill], option_settlements: if confirmed { vec![terminal] } else { vec![] },
+            sessions: if margined { vec![FuturesClearingSession {
+                id: "day".into(), at: 3_u64.into(), marks: vec![FuturesClearingMark {
+                    instrument, terms_id: "option".into(), source_sha256: "a".repeat(64),
+                    available_at: 3_u64.into(), price: Decimal::from(30), formula,
+                }],
+            }] } else { vec![] },
+            fill_orders: Default::default(), liquidation_fills: Default::default(),
+            cancel_on_margin_call: false, equity_sampling: None,
+        };
+        let mut bad = config.clone();
+        bad.option_fills[0].at = 5_u64.into();
+        assert!(engine.add_historical_futures_replay(bad).is_err());
+        assert!(engine.list_venues().is_empty());
+        engine.add_historical_futures_replay_json(&serde_json::to_string(&config).unwrap()).unwrap();
+        for _ in 0..2 {
+            let result = engine.run(Some(1_u64.into()), Some(6_u64.into()), None, false);
+            if !confirmed {
+                assert!(format!("{:#}", result.unwrap_err()).contains("open option reached cutoff"));
+            } else {
+                result.unwrap();
+                let wire: serde_json::Value = serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
+                let report = &wire["accounts"][0];
+                let expected = money(expected_cash).amount_nanos.to_string();
+                assert_eq!(report["collateral"]["cash_nanos"].as_str(), Some(expected.as_str()));
+                assert_eq!(report["valuation"]["equity_nanos"].as_str(), Some(expected.as_str()));
+                assert_eq!(report["collateral"]["position_initial_nanos"], "0");
+                assert_eq!(report["collateral"]["position_maintenance_nanos"], "0");
+                assert!(report["open_options"].as_array().unwrap().is_empty());
+                assert_eq!(report["revision"], if margined { "3" } else { "2" });
+            }
+            engine.reset().unwrap();
+        }
+    }
+
+    #[rstest]
     fn moex_cash_schedule_futures_clearing_replays_wallet_and_resets() {
         use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule, ScheduledFuturesFill};
         use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
