@@ -2426,6 +2426,56 @@ mod tests {
         let replayed = module.stage(&after, 7_u64.into()).unwrap();
         assert_eq!(paid.projection.committed_events(), replayed.projection.committed_events());
 
+        // Dividend entitlement follows normalized successor units, including
+        // consolidation with cash-in-lieu. Pending orders are not title.
+        let dividend = DatedDividend {
+            claim_id: "post-split-div".into(), instrument: stock, terms_id: "reverse".into(),
+            source_sha256: "c".repeat(64), available_at: 7_u64.into(),
+            history_start: 1_u64.into(), record_at: 8_u64.into(), ex_at: 8_u64.into(),
+            payment_at: 10_u64.into(), amount_per_unit: Decimal::from(10),
+            calendar_id: "split-title-calendar".into(),
+            windows: vec![super::super::dated_dividend::SettlementWindow {
+                from: 2_u64.into(), until: 4_u64.into(), settled_at: 4_u64.into(),
+            }],
+        };
+        for (mut replay, expected_qty, expected_cash) in [
+            (config(2), Decimal::from(2), 820_i128),
+            (compensated.clone(), Decimal::ONE, 870_i128),
+        ] {
+            replay.actions.push(MixedReplayAction::Dividend(dividend.clone()));
+            let module = DatedMixedModule::new(replay).unwrap();
+            let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+            let bought = module.stage(&reserved, 3_u64.into()).unwrap();
+            let pending = module.stage(&bought, 4_u64.into()).unwrap();
+            let split = module.stage(&pending, 5_u64.into()).unwrap();
+            let consolidated = module.stage(&split, 7_u64.into()).unwrap();
+            let detached = module.stage(&consolidated, 8_u64.into()).unwrap();
+            let claim = detached.projection.claim("post-split-div").unwrap();
+            assert_eq!(claim.quantity(), expected_qty);
+            assert_eq!(claim.outstanding(), Some(money(if expected_qty == Decimal::ONE { 10 } else { 20 }).amount_nanos));
+            let expired = module.stage(&detached, 9_u64.into()).unwrap();
+            let paid = module.stage(&expired, 10_u64.into()).unwrap();
+            assert_eq!(paid.projection.balance(currency), Some(money(expected_cash).amount_nanos));
+            assert!(paid.projection.claim("post-split-div").unwrap().settled());
+            let repeated = module.stage(&expired, 10_u64.into()).unwrap();
+            assert_eq!(paid.projection.committed_events(), repeated.projection.committed_events());
+        }
+
+        // If a pre-split trade has not settled by the transformation, the
+        // publication is insufficient to establish the successor title.
+        let mut replay = config(2);
+        let mut unsettled = dividend.clone();
+        unsettled.windows[0].settled_at = 6_u64.into();
+        replay.actions.push(MixedReplayAction::Dividend(unsettled));
+        let module = DatedMixedModule::new(replay).unwrap();
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let bought = module.stage(&reserved, 3_u64.into()).unwrap();
+        let pending = module.stage(&bought, 4_u64.into()).unwrap();
+        let split = module.stage(&pending, 5_u64.into()).unwrap();
+        let consolidated = module.stage(&split, 7_u64.into()).unwrap();
+        assert!(module.stage(&consolidated, 8_u64.into()).is_err());
+        assert!(consolidated.projection.claim("post-split-div").is_none());
+
         // Extra compensation for nonexistent title is an atomic error.
         for action in &mut compensated.actions {
             if let MixedReplayAction::StockSplit(split) = action {
