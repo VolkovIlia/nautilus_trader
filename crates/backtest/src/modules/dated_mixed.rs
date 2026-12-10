@@ -319,6 +319,50 @@ pub struct MixedSecurityExchange {
 pub struct MixedCorporatePayment {
     pub at: UnixNanos,
     pub source_sha256: String,
+    /// Require explicit outcomes instead of assuming full payment on the due date.
+    #[serde(default)]
+    pub manual_resolution: bool,
+}
+
+/// Stable origin of a corporate receivable; never a guessed cash balance.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MixedCorporateOrigin {
+    Exchange { source_position_id: String, target_position_id: String, at: UnixNanos },
+    Split { instrument: InstrumentId, terms_id: String, at: UnixNanos },
+    Principal { action_id: String, position_id: String, at: UnixNanos },
+}
+
+impl MixedCorporateOrigin {
+    fn event_id(&self, scope: &FinancialScope) -> anyhow::Result<String> {
+        let (prefix, key) = match self {
+            Self::Exchange { source_position_id, target_position_id, at } =>
+                ("mixed-security-exchange", serde_json::to_vec(&(scope, source_position_id, target_position_id, at))?),
+            Self::Split { instrument, terms_id, at } =>
+                ("mixed-stock-split", serde_json::to_vec(&(scope, instrument, terms_id, at))?),
+            Self::Principal { action_id, position_id, at } =>
+                ("mixed-principal", serde_json::to_vec(&(scope, action_id, position_id, at))?),
+        };
+        Ok(format!("{prefix}:{}", blake3::hash(&key).to_hex()))
+    }
+
+    fn at(&self) -> UnixNanos {
+        match self {
+            Self::Exchange { at, .. } | Self::Split { at, .. } | Self::Principal { at, .. } => *at,
+        }
+    }
+}
+
+/// Independently sourced outcome at a retained receivable's due boundary.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedCorporateResolution {
+    pub origin: MixedCorporateOrigin,
+    pub at: UnixNanos,
+    pub source_sha256: String,
+    pub paid: ExactMoney,
+    pub written_off: ExactMoney,
+    pub next_payment_at: Option<UnixNanos>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -344,6 +388,7 @@ pub enum MixedReplayAction {
     SecurityExchange(MixedSecurityExchange),
     /// Internal cash settlement generated from a deferred exchange.
     CorporatePayment(MixedSecurityExchange),
+    CorporateResolution(MixedCorporateResolution),
     /// Published amortization or redemption with actual cash per position cycle.
     BondPrincipal(ScheduledBondPrincipal),
     /// Published reduction of nominal before actual principal settlement.
@@ -391,6 +436,7 @@ impl MixedReplayAction {
             Self::SecurityExchange(exchange) => exchange.at,
             Self::CorporatePayment(exchange) => exchange.deferred_payment.as_ref()
                 .map_or(exchange.at, |payment| payment.at),
+            Self::CorporateResolution(resolution) => resolution.at,
             Self::BondPrincipal(principal) | Self::DeferredBondPrincipal { principal, .. } => principal.effective_at,
             Self::BondPrincipalPayment { payment, .. } => payment.at,
             Self::BondBuyback(buyback) => buyback.settlement_at,
@@ -532,7 +578,8 @@ impl MixedStrategyReplayConfig {
                 | MixedReplayAction::Dividend(_) | MixedReplayAction::DividendWithTax { .. }
                 | MixedReplayAction::StockSplit(_) | MixedReplayAction::BondPrincipal(_)
                 | MixedReplayAction::BondCoupon(_) | MixedReplayAction::BondBuyback(_)
-                | MixedReplayAction::SecurityExchange(_) | MixedReplayAction::DeferredBondPrincipal { .. } => {}
+                | MixedReplayAction::SecurityExchange(_) | MixedReplayAction::DeferredBondPrincipal { .. }
+                | MixedReplayAction::CorporateResolution(_) => {}
                 _ => anyhow::bail!("mixed strategy replay cannot contain scheduled order or fill actions"),
             }
         }
@@ -761,19 +808,21 @@ impl DatedMixedModule {
         let mut payments = Vec::new();
         for action in &config.actions {
             if let MixedReplayAction::DeferredBondPrincipal { principal, payment } = action {
-                payments.push(MixedReplayAction::BondPrincipalPayment {
-                    principal: principal.clone(), payment: payment.clone(),
-                });
+                if !payment.manual_resolution {
+                    payments.push(MixedReplayAction::BondPrincipalPayment {
+                        principal: principal.clone(), payment: payment.clone(),
+                    });
+                }
                 continue;
             }
             if let MixedReplayAction::StockSplit(split) = action {
-                if split.deferred_payment.is_some() {
+                if split.deferred_payment.as_ref().is_some_and(|p| !p.manual_resolution) {
                     payments.push(MixedReplayAction::StockSplitPayment(split.clone()));
                 }
                 continue;
             }
             if let MixedReplayAction::SecurityExchange(exchange) = action {
-                if exchange.deferred_payment.is_some() {
+                if exchange.deferred_payment.as_ref().is_some_and(|p| !p.manual_resolution) {
                     payments.push(MixedReplayAction::CorporatePayment(exchange.clone()));
                 }
                 continue;
@@ -801,7 +850,7 @@ impl DatedMixedModule {
         config.actions.sort_by_key(|action| (action.at(), match action {
             MixedReplayAction::DividendPayment { .. } | MixedReplayAction::BondCouponPayment(_)
             | MixedReplayAction::CorporatePayment(_) | MixedReplayAction::StockSplitPayment(_)
-            | MixedReplayAction::BondPrincipalPayment { .. } => 0,
+            | MixedReplayAction::BondPrincipalPayment { .. } | MixedReplayAction::CorporateResolution(_) => 0,
             MixedReplayAction::StockSplit(_) | MixedReplayAction::BondPrincipal(_) | MixedReplayAction::BondCoupon(_)
             | MixedReplayAction::DeferredBondPrincipal { .. } => 1,
             MixedReplayAction::BondBuybackAcceptance(_) => 3,
@@ -942,7 +991,8 @@ impl DatedMixedModule {
                     | FinancialAction::StockSplit { .. } | FinancialAction::Principal { .. }
                     | FinancialAction::DeferredPrincipal { .. }
                     | FinancialAction::ReserveBondBuyback { .. } | FinancialAction::BondBuyback { .. }
-                    | FinancialAction::SecurityExchange { .. } | FinancialAction::PayCorporateCompensation { .. }),
+                    | FinancialAction::SecurityExchange { .. } | FinancialAction::PayCorporateCompensation { .. }
+                    | FinancialAction::ResolveCorporateCompensation { .. }),
                     "mixed replay requires explicit FX schedule and no external transfers");
             }
             if let MixedReplayAction::Reserve(order) = action {
@@ -962,6 +1012,7 @@ impl DatedMixedModule {
         let mut coupon_cutoffs = BTreeSet::new();
         let mut buyback_ids = BTreeSet::new();
         let mut exchange_targets = BTreeSet::new();
+        let mut resolution_ids = BTreeSet::new();
         for action in &config.actions {
             match action {
                 MixedReplayAction::BondCoupon(coupon) => {
@@ -993,6 +1044,18 @@ impl DatedMixedModule {
                         && accrual.attached_per_unit >= accrual.ex_per_unit && accrual.ex_per_unit >= Decimal::ZERO
                         && e.amount_per_unit == accrual.attached_per_unit.checked_sub(accrual.ex_per_unit),
                         "invalid mixed coupon publication");
+                }
+                MixedReplayAction::CorporateResolution(resolution) => {
+                    ensure!(resolution.origin.at() < resolution.at
+                        && resolution.next_payment_at.is_none_or(|next| next > resolution.at)
+                        && resolution.paid.currency == resolution.written_off.currency
+                        && resolution.paid.amount_nanos >= 0 && resolution.written_off.amount_nanos >= 0
+                        && resolution.source_sha256.len() == 64 && resolution.source_sha256.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        && resolution_ids.insert((resolution.origin.event_id(&scope)?, resolution.at)),
+                        "invalid or duplicate corporate resolution publication");
+                    native(resolution.paid)?;
+                    native(resolution.written_off)?;
                 }
                 MixedReplayAction::SecurityExchange(exchange) => {
                     let old = book.resolve(exchange.source, exchange.at, exchange.available_at)?;
@@ -1225,7 +1288,7 @@ impl DatedMixedModule {
                 | MixedReplayAction::BondBuyback(_) | MixedReplayAction::BondBuybackAcceptance(_)
                 | MixedReplayAction::SecurityExchange(_) | MixedReplayAction::CorporatePayment(_)
                 | MixedReplayAction::StockSplitPayment(_) | MixedReplayAction::DeferredBondPrincipal { .. }
-                | MixedReplayAction::BondPrincipalPayment { .. })),
+                | MixedReplayAction::BondPrincipalPayment { .. } | MixedReplayAction::CorporateResolution(_))),
             "native mixed mirrors require an exclusive runtime-only replay");
         let ids: BTreeSet<_> = definitions.iter().map(Instrument::id).collect();
         ensure!(!ids.is_empty() && ids.len() == definitions.len() && ids == self.market_instruments,
@@ -2286,6 +2349,24 @@ impl DatedMixedModule {
         Ok(())
     }
 
+    fn apply_corporate_resolution(&self, ledger: &mut Ledger, resolution: &MixedCorporateResolution,
+        at: UnixNanos) -> anyhow::Result<()> {
+        ensure!(at == resolution.at, "corporate resolution clock mismatch");
+        let exchange_event_id = resolution.origin.event_id(ledger.projection.scope())?;
+        let key = serde_json::to_vec(&(ledger.projection.scope(), &exchange_event_id, at))?;
+        let sequence = ledger.projection.last_sequence().unwrap_or(0).checked_add(1)
+            .context("corporate resolution sequence overflow")?;
+        let event = FinancialEvent { scope: ledger.projection.scope().clone(),
+            event_id: format!("mixed-corporate-resolution:{}", blake3::hash(&key).to_hex()),
+            source_sha256: resolution.source_sha256.clone(), effective_at: at, available_at: at,
+            sequence, expected_revision: ledger.projection.revision(),
+            action: FinancialAction::ResolveCorporateCompensation { exchange_event_id,
+                paid: resolution.paid, written_off: resolution.written_off,
+                next_payment_at: resolution.next_payment_at } };
+        ledger.orders.apply_mixed_event(&mut ledger.projection, &self.book, event, at)?;
+        Ok(())
+    }
+
     fn apply_corporate_payment(&self, ledger: &mut Ledger, exchange: &MixedSecurityExchange, at: UnixNanos)
         -> anyhow::Result<()> {
         let payment = exchange.deferred_payment.as_ref().context("missing corporate payment evidence")?;
@@ -2491,6 +2572,9 @@ impl DatedMixedModule {
                 }
                 MixedReplayAction::CorporatePayment(exchange) => {
                     self.apply_corporate_payment(&mut next, exchange, at)?;
+                }
+                MixedReplayAction::CorporateResolution(resolution) => {
+                    self.apply_corporate_resolution(&mut next, resolution, at)?;
                 }
                 MixedReplayAction::SecurityExchange(exchange) => {
                     self.apply_security_exchange(&mut next, exchange, at)?;
@@ -3040,7 +3124,7 @@ mod tests {
         let mut deferred = mixed.clone();
         if let MixedReplayAction::SecurityExchange(exchange) = &mut deferred.actions[1] {
             exchange.deferred_payment = Some(MixedCorporatePayment {
-                at: 9_u64.into(), source_sha256: "d".repeat(64),
+                at: 9_u64.into(), source_sha256: "d".repeat(64), manual_resolution: false,
             });
         }
         let module = DatedMixedModule::new(deferred).unwrap();
@@ -3203,7 +3287,7 @@ mod tests {
             if let MixedReplayAction::StockSplit(split) = action {
                 if split.at == 7_u64.into() {
                     split.deferred_payment = Some(MixedCorporatePayment {
-                        at: 11_u64.into(), source_sha256: "f".repeat(64),
+                        at: 11_u64.into(), source_sha256: "f".repeat(64), manual_resolution: false,
                     });
                 }
             }
@@ -3743,7 +3827,7 @@ mod tests {
             if let MixedReplayAction::BondPrincipal(principal) = action {
                 let payment = MixedCorporatePayment {
                     at: if principal.effective_at == 6_u64.into() { 9_u64.into() } else { 10_u64.into() },
-                    source_sha256: "f".repeat(64),
+                    source_sha256: "f".repeat(64), manual_resolution: false,
                 };
                 *action = MixedReplayAction::DeferredBondPrincipal { principal: principal.clone(), payment };
             }
