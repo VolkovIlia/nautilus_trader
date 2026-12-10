@@ -1151,12 +1151,34 @@ impl ExecutionEngine {
     /// Retry recovered observations after clients, instruments and orders are
     /// available. Does not republish historical observation events.
     pub fn retry_recovered_execution_facts(&mut self) {
+        use ExecutionFactApplicationState::{Applied, FeePending, Pending, Settled};
+        use nautilus_model::reports::FillCommission;
         for (client_id, fact) in self.execution_facts.recovery_rows() {
-            if self.clients.get(&client_id).is_some_and(|client| {
+            if !self.clients.get(&client_id).is_some_and(|client| {
                 client.account_id == fact.account_id
                     && client.handles_order_venue(fact.instrument_id.venue)
             }) {
-                self.apply_retained_execution_fact(client_id, &fact);
+                log::warn!("Recovered execution {} has no matching registered source", fact.trade_id);
+                continue;
+            }
+            match self.execution_fact_application_state(client_id, &fact) {
+                Settled => continue,
+                FeePending if !matches!(fact.commission, FillCommission::Final(_)) => continue,
+                Applied => {
+                    // The order already records this execution. Replaying its
+                    // quantity could double exposure or bypass snapshot coverage.
+                    log::warn!("Recovered execution {} has incomplete native position evidence",
+                        fact.trade_id);
+                    continue;
+                }
+                Pending | FeePending => self.apply_retained_execution_fact(client_id, &fact),
+            }
+            match self.execution_fact_application_state(client_id, &fact) {
+                Pending | Applied => log::warn!(
+                    "Recovered execution {} remains unresolved after retry", fact.trade_id),
+                FeePending if matches!(fact.commission, FillCommission::Final(_)) => log::warn!(
+                    "Recovered execution {} has an unresolved final commission", fact.trade_id),
+                _ => {}
             }
         }
     }
