@@ -96,6 +96,20 @@ jobs:
   postgres-fee-recovery:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: nautilus
+          POSTGRES_PASSWORD: pass
+          POSTGRES_DB: nautilus
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nautilus -d nautilus"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -110,6 +124,12 @@ jobs:
           cargo test --locked -p nautilus-infrastructure --features postgres --lib fee_settlement
       - name: PostgreSQL recovery read fence
         run: cargo test --locked -p nautilus-infrastructure --features postgres --lib test_recovery_read_drains_predecessors_without_clearing_failure
+      - name: PostgreSQL fee rollback and abrupt process restart
+        run: |
+          set -o pipefail
+          cargo test --locked -p nautilus-infrastructure --features postgres --test integration test_postgres_fee_settlement_rollback_and_abrupt_restart -- --list | tee /tmp/postgres-fee-integration-tests.txt
+          grep -F 'test_postgres_fee_settlement_rollback_and_abrupt_restart: test' /tmp/postgres-fee-integration-tests.txt
+          cargo test --locked -p nautilus-infrastructure --features postgres --test integration test_postgres_fee_settlement_rollback_and_abrupt_restart -- --nocapture
   python-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
