@@ -34,7 +34,12 @@ use crate::{
 /// Explicit native bar mapping; volume conversion is never inferred.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
-#[pyclass(name = "RussianBarMapping", module = "nautilus_trader.adapters.russian", frozen, from_py_object)]
+#[pyclass(
+    name = "RussianBarMapping",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    from_py_object
+)]
 pub struct PyBarMapping {
     inner: BarMapping,
 }
@@ -43,13 +48,18 @@ pub struct PyBarMapping {
 #[pymethods]
 impl PyBarMapping {
     #[new]
-    fn py_new(bar_type: BarType, price_precision: u8, size_precision: u8,
-        volume_multiplier: &str) -> PyResult<Self> {
+    fn py_new(
+        bar_type: BarType,
+        price_precision: u8,
+        size_precision: u8,
+        volume_multiplier: &str,
+    ) -> PyResult<Self> {
         let inner = BarMapping {
             bar_type,
             price_precision,
             size_precision,
-            volume_multiplier: Decimal::from_str_exact(volume_multiplier).map_err(to_pyvalue_err)?,
+            volume_multiplier: Decimal::from_str_exact(volume_multiplier)
+                .map_err(to_pyvalue_err)?,
         };
         inner.minutes().map_err(to_pyvalue_err)?;
         Ok(Self { inner })
@@ -59,7 +69,12 @@ impl PyBarMapping {
 /// Explicit exchange engine, market, board and security identity.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
-#[pyclass(name = "MoexSecurity", module = "nautilus_trader.adapters.russian", frozen, from_py_object)]
+#[pyclass(
+    name = "MoexSecurity",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    from_py_object
+)]
 pub struct PySecurity {
     inner: Security,
 }
@@ -69,7 +84,12 @@ pub struct PySecurity {
 impl PySecurity {
     #[new]
     fn py_new(engine: String, market: String, board: String, secid: String) -> PyResult<Self> {
-        let inner = Security { engine, market, board, secid };
+        let inner = Security {
+            engine,
+            market,
+            board,
+            secid,
+        };
         inner.validate().map_err(to_pyvalue_err)?;
         Ok(Self { inner })
     }
@@ -78,7 +98,11 @@ impl PySecurity {
 /// Read-only MOEX ISS client. Construction does not perform network I/O.
 #[derive(Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
-#[pyclass(name = "MoexHistoryClient", module = "nautilus_trader.adapters.russian", frozen)]
+#[pyclass(
+    name = "MoexHistoryClient",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
 pub struct PyMoexHistoryClient {
     inner: MoexIssClient,
 }
@@ -89,19 +113,30 @@ impl PyMoexHistoryClient {
     #[new]
     #[pyo3(signature = (timeout_secs=30))]
     fn py_new(timeout_secs: u64) -> PyResult<Self> {
-        Ok(Self { inner: MoexIssClient::new(timeout_secs).map_err(to_pyvalue_err)? })
+        Ok(Self {
+            inner: MoexIssClient::new(timeout_secs).map_err(to_pyvalue_err)?,
+        })
     }
 
     /// Returns fully contained native bars; the caller supplies dated instrument terms.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.Bar]]", imports = ("typing", "nautilus_trader.model")))]
-    fn bars<'py>(&self, py: Python<'py>, security: PySecurity, mapping: PyBarMapping,
-        start: Timestamp, end: Timestamp, max_pages: usize) -> PyResult<Bound<'py, PyAny>> {
+    fn bars<'py>(
+        &self,
+        py: Python<'py>,
+        security: PySecurity,
+        mapping: PyBarMapping,
+        start: Timestamp,
+        end: Timestamp,
+        max_pages: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
         try_datetime_to_unix_nanos(start).map_err(to_pyvalue_err)?;
         try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let records = client.bars(&security.inner, mapping.inner, start, end, max_pages)
-                .await.map_err(to_pyruntime_err)?;
+            let records = client
+                .bars(&security.inner, mapping.inner, start, end, max_pages)
+                .await
+                .map_err(to_pyruntime_err)?;
             Python::attach(|py| records.into_py_any(py))
         })
     }
@@ -110,7 +145,11 @@ impl PyMoexHistoryClient {
 /// Read-only T-Bank history client with explicit sandbox or production endpoint.
 #[derive(Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
-#[pyclass(name = "TBankHistoryClient", module = "nautilus_trader.adapters.russian", frozen)]
+#[pyclass(
+    name = "TBankHistoryClient",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
 pub struct PyTBankHistoryClient {
     inner: TBankClient,
 }
@@ -122,8 +161,10 @@ impl PyTBankHistoryClient {
     #[pyo3(signature = (environment, token, timeout_secs=30))]
     fn py_new(environment: &str, token: String, timeout_secs: u64) -> PyResult<Self> {
         let environment = parse_tbank_environment(environment)?;
-        Ok(Self { inner: TBankClient::new(environment, SecretString::from(token), timeout_secs)
-            .map_err(to_pyvalue_err)? })
+        Ok(Self {
+            inner: TBankClient::new(environment, SecretString::from(token), timeout_secs)
+                .map_err(to_pyvalue_err)?,
+        })
     }
 
     fn __repr__(&self) -> &'static str {
@@ -132,14 +173,22 @@ impl PyTBankHistoryClient {
 
     /// Returns fully contained native bars, with a maximum 12-hour request window.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.Bar]]", imports = ("typing", "nautilus_trader.model")))]
-    fn bars<'py>(&self, py: Python<'py>, instrument_id: String, mapping: PyBarMapping,
-        start: Timestamp, end: Timestamp) -> PyResult<Bound<'py, PyAny>> {
+    fn bars<'py>(
+        &self,
+        py: Python<'py>,
+        instrument_id: String,
+        mapping: PyBarMapping,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> PyResult<Bound<'py, PyAny>> {
         try_datetime_to_unix_nanos(start).map_err(to_pyvalue_err)?;
         try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let records = client.bars(&instrument_id, mapping.inner, start, end)
-                .await.map_err(to_pyruntime_err)?;
+            let records = client
+                .bars(&instrument_id, mapping.inner, start, end)
+                .await
+                .map_err(to_pyruntime_err)?;
             Python::attach(|py| records.into_py_any(py))
         })
     }
@@ -159,13 +208,16 @@ static TBANK_VENUE: std::sync::LazyLock<Venue> = std::sync::LazyLock::new(|| Ven
     frozen,
     from_py_object
 )]
-struct PyTBankDataClientConfig {
-    inner: TBankDataConfig,
+pub struct TBankDataClientConfig {
+    instruments: Vec<(BarMapping, String)>,
+    environment: Environment,
+    token: SecretString,
+    timeout_secs: u64,
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
-impl PyTBankDataClientConfig {
+impl TBankDataClientConfig {
     #[new]
     #[pyo3(signature = (instruments, environment, token, timeout_secs=30))]
     fn new(
@@ -174,18 +226,43 @@ impl PyTBankDataClientConfig {
         token: String,
         timeout_secs: u64,
     ) -> PyResult<Self> {
-        let environment = parse_tbank_environment(environment)?;
         Ok(Self {
-            inner: TBankDataConfig {
-                instruments: instruments
-                    .into_iter()
-                    .map(|(mapping, uid)| (mapping.inner, uid))
-                    .collect(),
-                environment,
-                token: SecretString::from(token),
-                timeout_secs,
-            },
+            instruments: instruments
+                .into_iter()
+                .map(|(mapping, uid)| (mapping.inner, uid))
+                .collect(),
+            environment: parse_tbank_environment(environment)?,
+            token: token.into(),
+            timeout_secs,
         })
+    }
+
+    #[getter]
+    fn instruments(&self) -> Vec<(PyBarMapping, String)> {
+        self.instruments
+            .iter()
+            .map(|(mapping, uid)| {
+                (
+                    PyBarMapping {
+                        inner: mapping.clone(),
+                    },
+                    uid.clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn environment(&self) -> &'static str {
+        match self.environment {
+            Environment::Sandbox => "sandbox",
+            Environment::Production => "production",
+        }
+    }
+
+    #[getter]
+    fn timeout_secs(&self) -> u64 {
+        self.timeout_secs
     }
 }
 
@@ -271,13 +348,15 @@ fn verify_tbank_sandbox_instrument<'py>(
     frozen,
     from_py_object
 )]
-struct PyTBankSandboxExecutionClientConfig {
-    inner: TBankSandboxExecutionConfig,
+pub struct TBankSandboxExecutionClientConfig {
+    reconciliation: TBankReconciliationConfig,
+    terms: Vec<DatedTerms>,
+    max_age_ns: u64,
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
-impl PyTBankSandboxExecutionClientConfig {
+impl TBankSandboxExecutionClientConfig {
     #[new]
     #[expect(clippy::too_many_arguments)]
     #[pyo3(signature = (broker_account, token, journal_path, instruments, terms_json, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000))]
@@ -292,27 +371,65 @@ impl PyTBankSandboxExecutionClientConfig {
         max_age_ns: u64,
     ) -> PyResult<Self> {
         Ok(Self {
-            inner: TBankSandboxExecutionConfig {
-                reconciliation: TBankReconciliationConfig {
-                    broker_account,
-                    token: token.into(),
-                    journal_path,
-                    timeout_secs,
-                    max_operation_pages,
-                    instruments: instruments
-                        .into_iter()
-                        .map(|instrument| instrument.inner)
-                        .collect(),
-                },
-                terms: parse_terms(terms_json)?,
-                max_age_ns,
+            reconciliation: TBankReconciliationConfig {
+                broker_account,
+                token: token.into(),
+                journal_path,
+                timeout_secs,
+                max_operation_pages,
+                instruments: instruments
+                    .into_iter()
+                    .map(|instrument| instrument.inner)
+                    .collect(),
             },
+            terms: parse_terms(terms_json)?,
+            max_age_ns,
         })
+    }
+
+    #[getter]
+    fn broker_account(&self) -> &str {
+        &self.reconciliation.broker_account
+    }
+
+    #[getter]
+    fn journal_path(&self) -> PathBuf {
+        self.reconciliation.journal_path.clone()
+    }
+
+    #[getter]
+    fn instruments(&self) -> Vec<PyTBankVerifiedInstrument> {
+        self.reconciliation
+            .instruments
+            .iter()
+            .cloned()
+            .map(|inner| PyTBankVerifiedInstrument { inner })
+            .collect()
+    }
+
+    #[getter]
+    fn terms_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.terms).map_err(to_pyruntime_err)
+    }
+
+    #[getter]
+    fn timeout_secs(&self) -> u64 {
+        self.reconciliation.timeout_secs
+    }
+
+    #[getter]
+    fn max_operation_pages(&self) -> usize {
+        self.reconciliation.max_operation_pages
+    }
+
+    #[getter]
+    fn max_age_ns(&self) -> u64 {
+        self.max_age_ns
     }
 
     /// Creates a fresh, empty journal for this sandbox account without contacting the broker.
     fn create_journal(&self) -> PyResult<()> {
-        let config = &self.inner.reconciliation;
+        let config = &self.reconciliation;
         OrderJournal::create(&config.journal_path, &config.broker_account)
             .map(drop)
             .map_err(to_pyruntime_err)
@@ -372,9 +489,9 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
     m.add_class::<PyTBankHistoryClient>()?;
-    m.add_class::<PyTBankDataClientConfig>()?;
+    m.add_class::<TBankDataClientConfig>()?;
     m.add_class::<PyTBankDataClientFactory>()?;
-    m.add_class::<PyTBankSandboxExecutionClientConfig>()?;
+    m.add_class::<TBankSandboxExecutionClientConfig>()?;
     m.add_class::<PyTBankSandboxExecutionClientFactory>()?;
     m.add_class::<PyTBankVerifiedInstrument>()?;
     m.add_function(wrap_pyfunction!(verify_tbank_sandbox_instrument, m)?)?;
@@ -397,16 +514,25 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
         .map_err(to_pyruntime_err)?;
     registry
         .register_config_extractor("TBankDataClientConfig".to_owned(), |py, config| {
-            let config = config.extract::<PyTBankDataClientConfig>(py)?;
-            Ok(Box::new(config.inner) as Box<dyn ClientConfig>)
+            let config = config.extract::<TBankDataClientConfig>(py)?;
+            Ok(Box::new(TBankDataConfig {
+                instruments: config.instruments,
+                environment: config.environment,
+                token: config.token,
+                timeout_secs: config.timeout_secs,
+            }) as Box<dyn ClientConfig>)
         })
         .map_err(to_pyruntime_err)?;
     registry
         .register_config_extractor(
             "TBankSandboxExecutionClientConfig".to_owned(),
             |py, config| {
-                let config = config.extract::<PyTBankSandboxExecutionClientConfig>(py)?;
-                Ok(Box::new(config.inner) as Box<dyn ClientConfig>)
+                let config = config.extract::<TBankSandboxExecutionClientConfig>(py)?;
+                Ok(Box::new(TBankSandboxExecutionConfig {
+                    reconciliation: config.reconciliation,
+                    terms: config.terms,
+                    max_age_ns: config.max_age_ns,
+                }) as Box<dyn ClientConfig>)
             },
         )
         .map_err(to_pyruntime_err)?;

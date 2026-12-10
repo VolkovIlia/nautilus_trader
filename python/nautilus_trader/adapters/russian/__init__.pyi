@@ -56,6 +56,12 @@ class RussianBarMapping:
 
 @typing.final
 class TBankDataClientConfig:
+    @property
+    def instruments(self) -> list[tuple[RussianBarMapping, str]]: ...
+    @property
+    def environment(self) -> str: ...
+    @property
+    def timeout_secs(self) -> int: ...
     def __new__(
         cls,
         instruments: typing.Sequence[tuple[RussianBarMapping, str]],
@@ -84,6 +90,20 @@ class TBankHistoryClient:
 
 @typing.final
 class TBankSandboxExecutionClientConfig:
+    @property
+    def broker_account(self) -> str: ...
+    @property
+    def journal_path(self) -> pathlib.Path: ...
+    @property
+    def instruments(self) -> list[TBankVerifiedInstrument]: ...
+    @property
+    def terms_json(self) -> str: ...
+    @property
+    def timeout_secs(self) -> int: ...
+    @property
+    def max_operation_pages(self) -> int: ...
+    @property
+    def max_age_ns(self) -> int: ...
     def __new__(
         cls,
         broker_account: str,
