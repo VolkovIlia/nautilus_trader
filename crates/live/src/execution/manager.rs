@@ -8211,6 +8211,55 @@ mod tests {
     }
 
     #[rstest]
+    fn test_observe_execution_facts_invalidates_only_matching_native_activity() {
+        use nautilus_common::messages::execution::ExecutionFactBatch;
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+        let client_id = ClientId::from("TEST");
+        let client_order_id = ClientOrderId::from("O-FACT-ACTIVITY");
+        let venue_order_id = VenueOrderId::from("V-FACT-ACTIVITY");
+        let instrument_id = crypto_perpetual_ethusdt().id();
+        insert_accepted_limit_order(
+            &cache, client_order_id, venue_order_id, instrument_id, client_id,
+        );
+        let order = cache.borrow().order_owned(&client_order_id).unwrap();
+        let account_id = order.account_id().unwrap();
+        let key = (instrument_id, account_id);
+        let fact = ExecutionFillFact {
+            account_id,
+            instrument_id,
+            venue_order_id,
+            trade_id: TradeId::from("T-FACT-ACTIVITY"),
+            order_side: order.order_side(),
+            last_qty: Quantity::from("1.0"),
+            last_px: Price::from("100.0"),
+            commission: FillCommission::Unknown,
+            liquidity_side: LiquiditySide::NoLiquiditySide,
+            client_order_id: Some(client_order_id),
+            venue_position_id: None,
+            ts_event: UnixNanos::from(1_000),
+            ts_init: UnixNanos::from(1_001),
+        };
+        let report = |source, facts| ExecutionReport::Facts(Box::new(ExecutionFactBatch {
+            client_id: source, facts,
+        }));
+        manager.observe_execution_report(&report(ClientId::from("OTHER"), vec![fact.clone()]));
+        assert_eq!(manager.position_activity_revision(&key), 0);
+        assert!(!manager.order_activity.contains_key(&client_order_id));
+
+        manager.observe_execution_report(&report(client_id, vec![fact.clone(), fact.clone()]));
+        assert_eq!(manager.position_activity_revision(&key), 0);
+        manager.observe_execution_report(&report(client_id, vec![fact]));
+        assert_eq!(manager.position_activity_revision(&key), 1);
+        assert!(manager.order_activity.contains_key(&client_order_id));
+        assert_eq!(cache.borrow().order_owned(&client_order_id).unwrap().filled_qty(), Quantity::from("0.0"));
+    }
+
+    #[rstest]
     #[case(false, OrderStatus::PendingUpdate, true, true, true)]
     #[case(false, OrderStatus::Accepted, false, true, true)]
     #[case(false, OrderStatus::Canceled, false, true, false)]
