@@ -1916,6 +1916,51 @@ impl Trader {
         }
     }
 
+    /// Capture explicit strategy-owned state without requiring a cache database.
+    /// Timer callbacks, subscriptions and framework-owned execution state are
+    /// not included. The caller must establish a quiescent checkpoint boundary.
+    ///
+    /// # Errors
+    /// Rejects unsupported component owners or failed state callbacks.
+    pub fn capture_backtest_strategy_state(trader: &Rc<RefCell<Self>>)
+        -> anyhow::Result<Vec<(StrategyId, IndexMap<String, Vec<u8>>)>> {
+        let callbacks = {
+            let trader = trader.try_borrow()?;
+            anyhow::ensure!(trader.actor_ids.is_empty() && trader.exec_algorithm_ids.is_empty(),
+                "backtest strategy checkpoint does not support actors or execution algorithms");
+            trader.strategy_state_callbacks()?
+        };
+        callbacks.into_iter().map(|(id, callbacks)| {
+            let state = (callbacks.save)(id.inner())?;
+            Ok((id, state))
+        }).collect()
+    }
+
+    /// Load explicitly supplied strategy memory into matching registered
+    /// strategies before startup. No persistence backend is involved.
+    /// On a callback failure the caller must discard or reset the runtime;
+    /// arbitrary user callback effects cannot be rolled back.
+    ///
+    /// # Errors
+    /// Rejects mismatched strategy registration or failed load callbacks.
+    pub fn restore_backtest_strategy_state(trader: &Rc<RefCell<Self>>,
+        states: Vec<(StrategyId, IndexMap<String, Vec<u8>>)>) -> anyhow::Result<()> {
+        let callbacks = {
+            let trader = trader.try_borrow()?;
+            anyhow::ensure!(!trader.is_running() && trader.actor_ids.is_empty()
+                && trader.exec_algorithm_ids.is_empty(),
+                "backtest strategy restore requires a stopped strategy-only trader");
+            trader.strategy_state_callbacks()?
+        };
+        anyhow::ensure!(callbacks.iter().map(|(id, _)| id).eq(states.iter().map(|(id, _)| id)),
+            "backtest strategy checkpoint registration mismatch");
+        for ((id, callbacks), (_, state)) in callbacks.into_iter().zip(states) {
+            (callbacks.load)(id.inner(), state)
+                .map_err(|error| anyhow::anyhow!("Failed to restore backtest strategy {id}: {error:#}"))?;
+        }
+        Ok(())
+    }
+
     fn actor_state_callbacks(&self) -> anyhow::Result<Vec<(ActorId, ComponentStateCallbacks)>> {
         self.actor_ids
             .iter()
