@@ -748,6 +748,29 @@ pub trait CacheDatabaseAdapter {
     /// Returns an error if updating an account fails.
     fn update_account(&self, account: &AccountAny) -> anyhow::Result<()>;
 
+    /// Whether the backing supports acknowledged atomic fee settlement writes.
+    ///
+    /// Queue acceptance alone is not a durability acknowledgement. Backends
+    /// must implement both this capability and the settlement operation before
+    /// calculated accounts can admit deferred executions with persistence.
+    fn supports_atomic_fee_settlement(&self) -> bool {
+        false
+    }
+
+    /// Atomically persist the fee receipt, account balance and every affected
+    /// position, returning success only after the backing commits the write.
+    ///
+    /// # Errors
+    /// Returns an error on unsupported backends or failed transactions.
+    /// Implementations must not leave partial financial state on rejection.
+    fn commit_fee_settlement(
+        &self,
+        _account: &AccountAny,
+        _positions: &[&Position],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("atomic fee settlement is not supported by this backing")
+    }
+
     /// Updates an order in the cache with an order event.
     ///
     /// # Errors
