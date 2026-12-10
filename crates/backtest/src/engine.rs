@@ -5469,13 +5469,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false, false)]
-    #[case(true, false)]
-    #[case(true, true)]
-    fn moex_cash_schedule_historical_futures_json_configuration(#[case] terminal: bool, #[case] short: bool) {
-        use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig, ScheduledFuturesFill, ScheduledFuturesExpiry};
+    #[case(false, false, false, false)]
+    #[case(true, false, false, false)]
+    #[case(true, true, false, false)]
+    #[case(true, false, true, true)]
+    #[case(true, false, true, false)]
+    #[case(true, true, true, false)]
+    fn moex_cash_schedule_historical_futures_json_configuration(#[case] terminal: bool,
+        #[case] short: bool, #[case] physical: bool, #[case] marked: bool) {
+        use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig, ScheduledFuturesFill, ScheduledFuturesExpiry,
+            HistoricalFuturesSamplingConfig, HistoricalFuturesMark};
         use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
-            FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula};
+            FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula,
+            PhysicalDelivery, DeliveryTarget, DeliveryConvention, PositionTreatment};
         use rust_decimal::Decimal;
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
@@ -5498,22 +5504,47 @@ mod tests {
             position_id: "long".into(), instrument, terms_id: "future".into(), formula,
             delta: Decimal::from(delta), price: Decimal::from(price), commission: money(2),
         };
+        let security = InstrumentId::from("SHARE.MOEX");
+        let mut terms_inventory = vec![terms];
+        if physical {
+            terms_inventory.push(DatedTerms {
+                id: "share".into(), instrument: security, effective_from: 1_u64.into(),
+                effective_to: None, available_at: 1_u64.into(), source_sha256: "c".repeat(64),
+                supersedes: None, money: MoneyTerms {
+                    currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                    price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                    margin: MarginRates::default(),
+                },
+            });
+        }
+        let delivery = physical.then(|| PhysicalDelivery {
+            target: DeliveryTarget::Position { position_id: "delivered-share".into(), instrument: security,
+                terms_id: "share".into(), treatment: PositionTreatment::Spot, expiry: None },
+            convention: DeliveryConvention::StrikeBasis, units_per_contract: Decimal::TEN,
+            basis_price: Decimal::from(120), underlying_point_value: Decimal::ONE,
+        });
         let direction = if short { -1 } else { 1 };
         let mut fills = vec![fill("open", 2, direction, 100)];
         if !terminal { fills.push(fill("close", 5, -direction, 120)); }
         let config = HistoricalFuturesReplayConfig {
             schema: "nautilus-historical-futures-replay/v1".into(), venue,
-            dataset: "json-fixture".into(), opening_cash_nanos: money(1000).amount_nanos.to_string(),
-            terms: vec![terms], fills,
+            dataset: "json-fixture".into(),
+            opening_cash_nanos: money(if physical { 2000 } else { 1000 }).amount_nanos.to_string(),
+            terms: terms_inventory, fills,
             expiry_settlements: if terminal { vec![ScheduledFuturesExpiry { id: "final".into(), instrument,
                 terms_id: "future".into(), source_sha256: "a".repeat(64), at: 5_u64.into(),
                 available_at: 5_u64.into(), price: Decimal::from(120), formula,
-                fee_per_contract: Decimal::from(2), delivery: None }] } else { vec![] },
+                fee_per_contract: Decimal::from(2), delivery }] } else { vec![] },
             sessions: vec![FuturesClearingSession { id: "day".into(), at: 3_u64.into(),
                 marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
                     source_sha256: "a".repeat(64), available_at: 3_u64.into(), price: Decimal::from(110), formula }] }],
             order_actions: vec![], fill_orders: Default::default(), liquidation_fills: Default::default(),
-            cancel_on_margin_call: true, equity_sampling: None,
+            cancel_on_margin_call: true, equity_sampling: marked.then(|| HistoricalFuturesSamplingConfig {
+                marks: vec![HistoricalFuturesMark { instrument: security, terms_id: "share".into(),
+                    source_sha256: "d".repeat(64), observed_at: 6_u64.into(), available_at: 6_u64.into(),
+                    price: Decimal::from(125), formula }],
+                max_age_ns: 0,
+            }),
         };
         let json = serde_json::to_string(&config).unwrap();
         let mut bad = config.clone();
@@ -5535,14 +5566,38 @@ mod tests {
         assert_eq!(engine.list_venues(), vec![venue]);
         assert!(engine.add_historical_futures_replay_json(&json).is_err());
         for _ in 0..2 {
-            engine.run(Some(1_u64.into()), Some(6_u64.into()), None, false).unwrap();
+            let result = engine.run(Some(1_u64.into()), Some(6_u64.into()), None, false);
+            if physical && short {
+                assert!(format!("{:#}", result.unwrap_err()).contains("insufficient owned securities"));
+                engine.reset().unwrap();
+                continue;
+            }
+            result.unwrap();
             let wire: serde_json::Value = serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
             let report = &wire["accounts"][0];
             assert_eq!(report["account"], "MOEX-001");
             assert_eq!(report["revision"], "3");
-            let expected = if short { "796000000000" } else { "1196000000000" };
+            let expected = if physical { "996000000000" }
+                else if short { "796000000000" } else { "1196000000000" };
             assert_eq!(report["collateral"]["cash_nanos"], expected);
-            assert_eq!(report["valuation"]["equity_nanos"], expected);
+            if physical {
+                let delivered = &report["delivered_positions"][0];
+                assert_eq!(delivered["instrument"], "SHARE.MOEX");
+                assert_eq!(delivered["quantity"], "10");
+                assert_eq!(delivered["basis_nanos"], "1200000000000");
+                if marked {
+                    assert_eq!(report["valuation"]["equity_nanos"], "2246000000000");
+                    assert_eq!(report["valuation"]["delivered_security_value_nanos"], "1250000000000");
+                    assert_eq!(report["valuation"]["available_cash_nanos"], expected);
+                    assert_eq!(report["valuation"]["unrealized_nanos"], "50000000000");
+                } else {
+                    assert!(report["valuation"].is_null());
+                    assert!(report["valuation_error"].is_string());
+                }
+            } else {
+                assert_eq!(report["valuation"]["equity_nanos"], expected);
+                assert!(report["delivered_positions"].as_array().unwrap().is_empty());
+            }
             assert_eq!(report["collateral"]["position_initial_nanos"], "0");
             assert_eq!(report["collateral"]["position_maintenance_nanos"], "0");
             assert_eq!(report["residual"].as_array().unwrap().len(), 0);

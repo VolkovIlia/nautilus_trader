@@ -354,7 +354,7 @@ pub struct HistoricalFuturesReplayConfig {
     pub equity_sampling: Option<HistoricalFuturesSamplingConfig>,
 }
 
-/// Explicit cash settlement at the exchange's contract expiry boundary.
+/// Explicit terminal settlement at the exchange's contract expiry boundary.
 /// The digest must match the applicable authenticated dated terms publication.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -661,7 +661,7 @@ impl DatedFuturesClearingModule {
         Ok(self)
     }
 
-    /// Schedule explicit cash settlement of every remaining position in each
+    /// Schedule explicit cash or supported security settlement of remaining positions in each
     /// expiring contract. No synthetic closing trade or book liquidity is used.
     ///
     /// # Errors
@@ -706,11 +706,15 @@ impl DatedFuturesClearingModule {
                     && delivery.units_per_contract > Decimal::ZERO
                     && delivery.basis_price > Decimal::ZERO
                     && delivery.underlying_point_value == Decimal::ONE
-                    && underlying.id == *terms_id
+                    && &underlying.id == terms_id
                     && self.book.resolve(*instrument, expiry.at, expiry.at)?.id == underlying.id
                     && underlying.money.currency == self.opening.currency
                     && matches!(underlying.money.quotation, QuoteConvention::CurrencyPerUnit)
-                    && self.fills.iter().all(|f| f.instrument != *instrument),
+                    && self.fills.iter().all(|f| f.instrument != *instrument)
+                    && self.order_actions.iter().all(|action| match action {
+                        ScheduledFuturesOrderAction::Reserve(order) => order.instrument != *instrument,
+                        ScheduledFuturesOrderAction::Cancel { .. } => true,
+                    }),
                     "invalid futures security delivery terms");
                 underlying.money.consideration(delivery.basis_price, delivery.units_per_contract,
                     nautilus_model::financial::QuantityUnit::Native)?;

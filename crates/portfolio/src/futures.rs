@@ -13,8 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Exact read-only futures valuation: equity is cash plus unsettled variation,
-//! not cash plus contract notional or already settled realized gains.
+//! Exact read-only futures valuation: equity is cash plus unsettled variation
+//! and independently marked delivered securities, not futures contract notional
+//! or already settled realized gains.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -121,6 +122,7 @@ pub fn value_account(
     }
     let mut exposures = BTreeMap::new();
     let mut used = HashSet::new();
+    let mut futures_unrealized = 0;
     // Stable ordering makes checked accumulation deterministic.
     let mut positions: Vec<_> = projection.positions().collect();
     positions.sort_unstable_by_key(|(id, _)| *id);
@@ -149,6 +151,8 @@ pub fn value_account(
         entry.gross_notional_nanos = add(entry.gross_notional_nanos, notional)?;
         if delivered {
             entry.delivered_security_value_nanos = add(entry.delivered_security_value_nanos, notional)?;
+        } else {
+            futures_unrealized = add(futures_unrealized, vm)?;
         }
         entry.unrealized_nanos = add(entry.unrealized_nanos, vm)?;
     }
@@ -156,17 +160,10 @@ pub fn value_account(
     let mut realized = 0;
     let mut unrealized = 0;
     let mut delivered_value = 0;
-    let mut futures_unrealized = 0;
     for exposure in exposures.values() {
         realized = add(realized, exposure.realized_nanos)?;
         unrealized = add(unrealized, exposure.unrealized_nanos)?;
         delivered_value = add(delivered_value, exposure.delivered_security_value_nanos)?;
-        if exposure.delivered_security_value_nanos == 0 {
-            // A zero-priced delivered security can still have nonzero basis.
-            let is_spot = projection.positions().any(|(_, p)| p.instrument() == exposure.instrument
-                && p.treatment() == PositionTreatment::Spot);
-            if !is_spot { futures_unrealized = add(futures_unrealized, exposure.unrealized_nanos)?; }
-        }
     }
     let cash = collateral.cash.amount_nanos;
     let eligible_equity = add(cash, futures_unrealized)?;
