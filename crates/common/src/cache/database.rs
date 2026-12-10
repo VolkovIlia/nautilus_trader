@@ -128,6 +128,17 @@ pub struct CacheOrderIndexes {
     pub order_client: AHashMap<ClientOrderId, ClientId>,
 }
 
+/// Core entities, metadata and persisted routing indexes needed for full recovery.
+#[derive(Debug)]
+pub struct CacheRecovery {
+    /// Raw persisted metadata.
+    pub general: AHashMap<String, Bytes>,
+    /// Replayed cache entities.
+    pub cache: CacheMap,
+    /// Persisted order routing indexes.
+    pub order_indexes: CacheOrderIndexes,
+}
+
 /// Factory for constructing cache database adapters at runtime.
 ///
 /// Implementations own the concrete database configuration and return the transport-neutral
@@ -194,6 +205,22 @@ pub trait CacheDatabaseAdapter {
             };
 
             Ok((self.load()?, cache))
+        })
+    }
+
+    /// Loads a complete recovery bundle before any in-memory state is replaced.
+    ///
+    /// Backends with transactional snapshots should override this method to load
+    /// entities and indexes from the same snapshot. The default preserves the
+    /// existing behavior of adapters without such a capability.
+    ///
+    /// # Errors
+    /// Returns an error if any backing read fails.
+    fn load_full_recovery(&self) -> LocalBoxFuture<'_, anyhow::Result<CacheRecovery>> {
+        Box::pin(async move {
+            let (general, cache) = self.load_for_recovery(false).await?;
+            let order_indexes = self.load_order_indexes().await?;
+            Ok(CacheRecovery { general, cache, order_indexes })
         })
     }
 
