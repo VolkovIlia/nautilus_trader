@@ -3195,6 +3195,7 @@ impl DatabaseQueries {
             anyhow::ensure!(replay.is_some() && replay == position.replay_state,
                 "fee correction position readback mismatch");
         }
+        let mut restored_corrections = Vec::with_capacity(correction_facts.len());
         for expected in &correction_facts {
             let original_key = format!("{}{}", trader_general_key_prefix(trader_id),
                 execution_fact_storage_key_for(expected.original.account_id,
@@ -3213,7 +3214,9 @@ impl DatabaseQueries {
             anyhow::ensure!(projection.same_execution(&original)
                 && projection.commission == FillCommission::Final(expected.corrected_fee),
                 "fee correction projection readback mismatch");
+            restored_corrections.push(stored);
         }
+        restored.validate_retained_execution_fee_correction(&restored_corrections)?;
         Ok(receipt)
     }
 

@@ -1176,6 +1176,32 @@ impl ExecutionEngine {
         Ok(())
     }
 
+    /// Inspect the financial projection of a retained fee correction without
+    /// changing execution admission, order lifecycle, positions or balances.
+    /// This does not authorize applying the correction, clearing quarantine,
+    /// or routing the returned facts as ordinary observations.
+    ///
+    /// # Errors
+    /// Rejects unregistered sources, foreign scopes, missing account receipts
+    /// and batches inconsistent with independently retained execution facts.
+    pub fn inspect_retained_execution_fee_correction(
+        &self,
+        records: &[nautilus_model::reports::ExecutionFeeCorrectionFact],
+    ) -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
+        let first = records.first()
+            .ok_or_else(|| anyhow::anyhow!("empty retained fee correction"))?;
+        let client = self.clients.get(&first.client_id)
+            .ok_or_else(|| anyhow::anyhow!("unregistered correction execution source"))?;
+        anyhow::ensure!(records.iter().all(|record| record.client_id == first.client_id
+            && record.original.account_id == client.account_id
+            && client.handles_order_venue(record.original.instrument_id.venue)),
+            "retained fee correction outside registered client scope");
+        let cache = self.cache.borrow();
+        let account = cache.account(&client.account_id)
+            .ok_or_else(|| anyhow::anyhow!("missing retained fee correction account"))?;
+        self.execution_facts.inspect_fee_correction(&account, records)
+    }
+
     /// Returns execution clients with retained broker observations requiring
     /// startup reconciliation, including observations with nonfinal fees.
     #[must_use]

@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 use anyhow::ensure;
 use nautilus_model::{
+    accounts::AccountAny,
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TradeId},
-    reports::{ExecutionFillFact, ExecutionMassStatus, FillCommission, FillReport},
+    reports::{ExecutionFeeCorrectionFact, ExecutionFillFact, ExecutionMassStatus, FillCommission, FillReport},
 };
 use nautilus_common::messages::execution::ExecutionFactBatch;
 
@@ -189,6 +190,24 @@ impl ExecutionFactIndex {
         Ok(())
     }
 
+    /// Inspect a complete correction without admitting any new execution or
+    /// replacing original observation authority. Reconcile both the account
+    /// receipt and the independent execution index before returning a
+    /// financial-only view. Never feed these projections back into admit_with.
+    pub(super) fn inspect_fee_correction(
+        &self,
+        account: &AccountAny,
+        records: &[ExecutionFeeCorrectionFact],
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        account.validate_retained_execution_fee_correction(records)?;
+        records.iter().map(|record| {
+            let fact = &record.original;
+            let (source, original) = self.facts.get(&(fact.account_id, fact.instrument_id, fact.trade_id))
+                .ok_or_else(|| anyhow::anyhow!("missing independently retained correction execution"))?;
+            record.financial_projection(*source, original)
+        }).collect()
+    }
+
     /// Return the latest retained authority for a trade, never the stale
     /// commission supplied by a repeated broker observation.
     pub(super) fn authoritative(
@@ -340,6 +359,76 @@ mod tests {
             commission: FillCommission::Unknown, liquidity_side: LiquiditySide::NoLiquiditySide,
             client_order_id: None, venue_position_id: None, ts_event: 10_u64.into(), ts_init: 11_u64.into(),
         }] }
+    }
+
+    #[test]
+    fn correction_inspection_requires_complete_receipt_and_original_authority() {
+        use nautilus_model::{
+            events::account::stubs::cash_account_state,
+            reports::{ExecutionFeeChange, ExecutionFeeCorrectionDraft, deferred_execution_fee_key},
+        };
+        let mut index = ExecutionFactIndex::default();
+        let mut b = batch();
+        let previous = Money::from("1 USD");
+        let corrected = Money::from("3 USD");
+        let order = ClientOrderId::from("O-CORRECTION");
+        b.facts[0].commission = FillCommission::Final(previous);
+        b.facts[0].client_order_id = Some(order);
+        let mut second = b.facts[0].clone();
+        second.trade_id = TradeId::from("trade-2");
+        b.facts.push(second);
+        index.admit(&b).unwrap();
+        let original = index.checkpoint();
+
+        let mut initial = cash_account_state();
+        initial.account_id = b.facts[0].account_id;
+        let mut account = AccountAny::try_from_state(initial).unwrap();
+        account.set_calculate_account_state(true);
+        for fact in &b.facts {
+            let key = deferred_execution_fee_key(fact.instrument_id, fact.trade_id);
+            account.settle_deferred_commission(&key, previous, 12_u64.into()).unwrap().unwrap();
+        }
+        let draft = ExecutionFeeCorrectionDraft {
+            client_id: b.client_id, account_id: account.id(),
+            instrument_id: b.facts[0].instrument_id, client_order_id: order,
+            evidence_sha256: "a".repeat(64), verified_at: 13_u64.into(),
+            changes: b.facts.iter().map(|fact| ExecutionFeeChange {
+                trade_id: fact.trade_id, previous, corrected,
+            }).collect(),
+        };
+        let receipt = account.prepare_execution_fee_correction_event(&draft, 14_u64.into()).unwrap();
+        let records = ExecutionFeeCorrectionFact::prepare_batch(
+            &draft, &b.facts, receipt.event_id, receipt.ts_init,
+        ).unwrap();
+        assert!(index.inspect_fee_correction(&account, &records).is_err());
+        let mut history = account.events();
+        history.push(receipt);
+        let recovered = AccountAny::from_events(&history).unwrap();
+        let projected = index.inspect_fee_correction(&recovered, &records).unwrap();
+        assert_eq!(projected.len(), 2);
+        for (prior, next) in b.facts.iter().zip(&projected) {
+            assert!(prior.same_execution(next));
+            assert_eq!(next.commission, FillCommission::Final(corrected));
+        }
+
+        assert!(index.inspect_fee_correction(&recovered, &records[..1]).is_err());
+        let mut forged = records.clone();
+        forged[0].corrected_fee = Money::from("4 USD");
+        assert!(index.inspect_fee_correction(&recovered, &forged).is_err());
+        let mut foreign = records.clone();
+        foreign[0].client_id = ClientId::from("OTHER");
+        assert!(index.inspect_fee_correction(&recovered, &foreign).is_err());
+        let mut changed = records.clone();
+        changed[0].original.last_px = Price::from("101");
+        assert!(index.inspect_fee_correction(&recovered, &changed).is_err());
+
+        let mut incomplete = ExecutionFactIndex::default();
+        incomplete.restore(vec![original[0].clone()]).unwrap();
+        assert!(incomplete.inspect_fee_correction(&recovered, &records).is_err());
+        // Ordinary admission must continue to reject changed final fees,
+        // even after a successful read-only financial inspection.
+        assert!(index.admit(&ExecutionFactBatch { client_id: b.client_id, facts: projected }).is_err());
+        assert_eq!(index.checkpoint(), original);
     }
 
     #[test]

@@ -6638,6 +6638,14 @@ fn test_add_general_when_value(mut cache: Cache) {
     assert_eq!(result, Some(&value));
 }
 
+#[rstest]
+fn test_generic_cache_cannot_admit_fee_correction_records(mut cache: Cache) {
+    for key in ["execution.fee_correction.stage.v1:order", "execution.fee_correction.fact.v1:trade"] {
+        assert!(cache.add(key, Bytes::from_static(&[1])).is_err());
+        assert!(cache.get(key).unwrap().is_none());
+    }
+}
+
 // Snapshot keys embed the position ID, so general keys must accept UTF-8
 #[rstest]
 fn test_add_and_get_general_when_key_is_non_ascii(mut cache: Cache) {

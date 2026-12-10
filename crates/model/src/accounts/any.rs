@@ -32,7 +32,7 @@ use crate::{
     identifiers::AccountId,
     instruments::InstrumentAny,
     position::Position,
-    reports::{ExecutionFeeCorrectionDraft, deferred_execution_fee_key},
+    reports::{ExecutionFeeCorrectionDraft, ExecutionFeeCorrectionFact, deferred_execution_fee_key},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 
@@ -277,6 +277,46 @@ impl AccountAny {
             && expected.has_same_balances_and_margins(proposed),
             "fee correction changes balances or margins beyond the exact difference");
         Ok(plan)
+    }
+
+    /// Verify a complete retained correction batch against the account's
+    /// already recovered receipt and fee posting index. This is a read-only
+    /// consistency check; it does not authenticate broker evidence or prove
+    /// that the supplied original facts came from durable execution storage.
+    ///
+    /// # Errors
+    /// Rejects missing receipts, partial or conflicting batches, duplicate
+    /// event identities, and fee postings inconsistent with the receipt.
+    pub fn validate_retained_execution_fee_correction(
+        &self,
+        records: &[ExecutionFeeCorrectionFact],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!records.is_empty() && records.len() <= 4096,
+            "invalid retained correction fact inventory");
+        let first = &records[0];
+        let mut events = self.events_ref().iter()
+            .filter(|event| event.event_id == first.account_event_id);
+        let event = events.next()
+            .ok_or_else(|| anyhow::anyhow!("missing retained fee correction account receipt"))?;
+        anyhow::ensure!(events.next().is_none() && event.account_id == self.id()
+            && !event.is_reported && event.ts_event == event.ts_init,
+            "ambiguous or invalid retained fee correction receipt");
+        let receipt = correction_receipt(event)?
+            .ok_or_else(|| anyhow::anyhow!("missing retained fee correction metadata"))?;
+        anyhow::ensure!(receipt.draft.account_id == self.id(),
+            "retained fee correction receipt belongs to another account");
+        let originals: Vec<_> = records.iter().map(|record| record.original.clone()).collect();
+        let expected = ExecutionFeeCorrectionFact::prepare_batch(
+            &receipt.draft, &originals, event.event_id, event.ts_init,
+        )?;
+        anyhow::ensure!(serde_json::to_value(&expected)? == serde_json::to_value(records)?,
+            "retained correction fact batch differs from account receipt");
+        for change in &receipt.draft.changes {
+            let key = deferred_execution_fee_key(receipt.draft.instrument_id, change.trade_id);
+            anyhow::ensure!(self.deferred_commission_posting(&key) == Some(change.corrected),
+                "retained correction fact differs from recovered fee posting");
+        }
+        Ok(())
     }
 
     /// Returns a copy without stored account state events.

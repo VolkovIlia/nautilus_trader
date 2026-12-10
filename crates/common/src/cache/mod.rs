@@ -737,6 +737,14 @@ impl Cache {
             None => (AHashMap::new(), CacheMap::default(), None),
         };
 
+        // A non-Postgres backing must not bypass the live correction fence.
+        // Validate before replacing any cache maps or publishing new state.
+        anyhow::ensure!(!general.keys().any(|key|
+            key.starts_with("execution.fee_correction.fact.v1:"))
+            && !cache_map.accounts.values().any(|account|
+                account.events_ref().iter().any(|event| event.info.as_ref().is_some_and(|info|
+                    info.contains_key(nautilus_model::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY)))),
+            "committed fee correction recovery is not activated; explicit reconciliation required");
         for curve in cache_map.yield_curves.values() {
             curve.validate()?;
         }
@@ -2907,6 +2915,10 @@ impl Cache {
             !key.starts_with(POSITION_OMS_KEY_PREFIX),
             "Cache key prefix {POSITION_OMS_KEY_PREFIX} is reserved for position OMS metadata"
         );
+
+        anyhow::ensure!(!key.starts_with("execution.fee_correction.stage.v1:")
+            && !key.starts_with("execution.fee_correction.fact.v1:"),
+            "fee correction records require the dedicated transactional path");
 
         log::debug!("Adding general {key}");
         self.general.insert(key.to_string(), value.clone());
