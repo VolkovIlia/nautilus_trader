@@ -121,6 +121,67 @@ impl FillReport {
     }
 }
 
+/// Commission authority for a confirmed execution fact. An unknown fee
+/// is not a zero fee; an estimate is not an authoritative settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "amount", rename_all = "snake_case")]
+pub enum FillCommission {
+    Unknown,
+    Provisional(Money),
+    Final(Money),
+}
+
+/// Confirmed execution with independently stated commission authority.
+/// Kept separate from legacy FillReport to prevent consumers accidentally
+/// treating a provisional commission as a final accounting entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionFillFact {
+    pub account_id: AccountId,
+    pub instrument_id: InstrumentId,
+    pub venue_order_id: VenueOrderId,
+    pub trade_id: TradeId,
+    pub order_side: OrderSide,
+    pub last_qty: Quantity,
+    pub last_px: Price,
+    pub commission: FillCommission,
+    pub liquidity_side: LiquiditySide,
+    pub client_order_id: Option<ClientOrderId>,
+    pub venue_position_id: Option<PositionId>,
+    pub ts_event: UnixNanos,
+    pub ts_init: UnixNanos,
+}
+
+impl ExecutionFillFact {
+    /// Validate execution facts without requiring financial finality.
+    ///
+    /// # Errors
+    /// Rejects empty execution quantity or inconsistent observation clocks.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.last_qty.non_zero(), "zero execution quantity");
+        anyhow::ensure!(self.ts_event <= self.ts_init, "execution observed before occurrence");
+        Ok(())
+    }
+
+    /// Legacy reports are authoritative and cannot carry an unknown fee.
+    ///
+    /// # Errors
+    /// Rejects an invalid execution fact or nonfinal commission.
+    pub fn into_final_report(self) -> anyhow::Result<FillReport> {
+        self.validate()?;
+        let FillCommission::Final(commission) = self.commission else {
+            anyhow::bail!("final commission authority required");
+        };
+        Ok(FillReport::new(self.account_id, self.instrument_id, self.venue_order_id,
+            self.trade_id, self.order_side, self.last_qty, self.last_px, commission,
+            self.liquidity_side, self.client_order_id, self.venue_position_id,
+            self.ts_event, self.ts_init, None))
+    }
+}
+
+impl crate::data::HasTsInit for ExecutionFillFact {
+    fn ts_init(&self) -> UnixNanos { self.ts_init }
+}
+
 impl Display for FillReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -167,6 +228,26 @@ mod tests {
             UnixNanos::from(2_000_000_000),
             None,
         )
+    }
+
+    #[test]
+    fn execution_fact_does_not_convert_unknown_or_provisional_fees() {
+        let report = test_fill_report();
+        let mut fact = ExecutionFillFact {
+            account_id: report.account_id, instrument_id: report.instrument_id,
+            venue_order_id: report.venue_order_id, trade_id: report.trade_id,
+            order_side: report.order_side, last_qty: report.last_qty, last_px: report.last_px,
+            commission: FillCommission::Unknown, liquidity_side: report.liquidity_side,
+            client_order_id: report.client_order_id, venue_position_id: report.venue_position_id,
+            ts_event: report.ts_event, ts_init: report.ts_init,
+        };
+        assert!(fact.clone().into_final_report().is_err());
+        fact.commission = FillCommission::Provisional(report.commission);
+        assert!(fact.clone().into_final_report().is_err());
+        fact.commission = FillCommission::Final(report.commission);
+        let final_report = fact.into_final_report().unwrap();
+        assert_eq!(final_report.commission, report.commission);
+        assert_eq!(final_report.trade_id, report.trade_id);
     }
 
     #[rstest]
