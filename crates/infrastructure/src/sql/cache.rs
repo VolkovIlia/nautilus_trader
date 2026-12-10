@@ -613,6 +613,11 @@ enum WriteCommand {
         snapshot: Option<Box<PositionSnapshot>>,
         oms_type: OmsType,
     },
+    FeeSettlement {
+        account: AccountState,
+        positions: Vec<PositionSnapshot>,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    },
     Flush(tokio::sync::oneshot::Sender<anyhow::Result<()>>),
 }
 
@@ -893,6 +898,14 @@ async fn handle_query(
             }
 
             let result = DatabaseQueries::add_defi_instrument(pool, instrument, migration).await;
+            let _ = reply.send(result);
+            return ControlFlow::Continue(());
+        }
+        WriteCommand::FeeSettlement { account, positions, reply } => {
+            drain_buffer(pool, trader_id, buffer).await;
+            let result = DatabaseQueries::commit_fee_settlement(
+                pool, trader_id, account, positions,
+            ).await;
             let _ = reply.send(result);
             return ControlFlow::Continue(());
         }
@@ -1806,6 +1819,23 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         })
     }
 
+    // Capability remains disabled until the FIFO predecessor failure policy
+    // and transaction/restart tests are verified.
+    fn commit_fee_settlement(
+        &self,
+        account: &AccountAny,
+        positions: &[&Position],
+    ) -> anyhow::Result<()> {
+        let account = account_last_event(account)?;
+        let positions = positions.iter().map(|position|
+            PositionSnapshot::from_replay_state(position, None)).collect();
+        block_on_nautilus_with(|| async {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            self.tx.send(WriteCommand::FeeSettlement { account, positions, reply })?;
+            result.await?
+        })
+    }
+
     fn update_order(&self, event: &OrderEventAny) -> anyhow::Result<()> {
         let query = DatabaseQuery::UpdateOrder(event.clone());
         self.tx.send(query).map_err(|e| {
@@ -1927,6 +1957,8 @@ async fn drain_buffer(pool: &PgPool, trader_id: &TraderId, buffer: &mut WriteBuf
                 )
                 .await
             }
+            WriteCommand::FeeSettlement { .. } =>
+                unreachable!("FeeSettlement runs before buffering"),
             WriteCommand::Flush(_) => unreachable!("Flush runs before buffering"),
         };
 
