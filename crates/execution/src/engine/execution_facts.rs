@@ -48,6 +48,44 @@ impl ExecutionFactIndex {
         self.facts.values().map(|(source, _)| *source).collect()
     }
 
+    /// Validate a refreshed, journal-scoped prefix without treating it as
+    /// complete account history. Every locally retained fact for this source
+    /// must still be evidenced by its durable broker journal.
+    pub(super) fn verify_retained_source(
+        &self,
+        client_id: ClientId,
+        observations: &[ExecutionFillFact],
+    ) -> anyhow::Result<()> {
+        let mut seen = std::collections::HashSet::with_capacity(observations.len());
+        for fact in observations {
+            fact.validate()?;
+            let key = (fact.account_id, fact.instrument_id, fact.trade_id);
+            ensure!(seen.insert(key), "duplicate journal recovery execution {}", fact.trade_id);
+            if let Some((source, prior)) = self.facts.get(&key) {
+                ensure!(*source == client_id && same_execution(prior, fact),
+                    "journal recovery execution {} conflicts with retained identity", fact.trade_id);
+                ensure!(fact.ts_init >= prior.ts_init,
+                    "stale journal recovery execution {}", fact.trade_id);
+                let _ = advances(prior.commission, fact.commission)?;
+                if let FillCommission::Final(fee) = prior.commission {
+                    ensure!(fact.commission == FillCommission::Final(fee),
+                        "journal recovery lost final commission for execution {}", fact.trade_id);
+                }
+                if let FillCommission::Provisional(_) = prior.commission {
+                    ensure!(!matches!(fact.commission, FillCommission::Unknown),
+                        "journal recovery lost provisional commission for execution {}", fact.trade_id);
+                }
+            }
+        }
+        for (key, (source, fact)) in &self.facts {
+            if *source == client_id {
+                ensure!(seen.contains(key),
+                    "retained execution {} missing from recovered broker journal", fact.trade_id);
+            }
+        }
+        Ok(())
+    }
+
     /// Compare retained facts with a complete broker report before reconciliation
     /// can mutate the native order and position state.
     pub(super) fn verify_mass_status(
@@ -371,6 +409,21 @@ mod tests {
         assert!(index.verify_mass_status(status.client_id, &status).is_err());
         status.set_execution_facts(vec![final_fact]);
         assert!(index.verify_mass_status(status.client_id, &status).is_ok());
+    }
+
+    #[test]
+    fn journal_recovery_requires_every_retained_identity_and_preserves_fee_authority() {
+        let mut index = ExecutionFactIndex::default();
+        let mut b = batch();
+        index.admit(&b).unwrap();
+        assert!(index.verify_retained_source(b.client_id, &[]).is_err());
+        assert!(index.verify_retained_source(b.client_id, &b.facts).is_ok());
+        b.facts[0].commission = FillCommission::Final(Money::new(1.0, Currency::USD()));
+        b.facts[0].ts_init = 12_u64.into();
+        assert!(index.verify_retained_source(b.client_id, &b.facts).is_ok());
+        index.admit(&b).unwrap();
+        b.facts[0].commission = FillCommission::Unknown;
+        assert!(index.verify_retained_source(b.client_id, &b.facts).is_err());
     }
 
     #[test]
