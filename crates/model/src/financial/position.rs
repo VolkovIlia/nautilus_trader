@@ -450,6 +450,37 @@ impl FinancialPosition {
         Ok((next, paid))
     }
 
+    /// Settle an explicitly accepted bond buyback without a simulated book
+    /// execution or a change to the nominal of outstanding securities.
+    /// The actual dirty cash payment releases the proportional clean and ACI
+    /// basis; any separately detached coupon remains a distinct claim.
+    ///
+    /// # Errors
+    /// Rejects unowned title, off-grid quantities or invalid cash evidence.
+    pub fn prepare_bond_buyback(&self, terms: MoneyTerms, at: UnixNanos,
+        quantity: Decimal, paid: ExactMoney, commission: ExactMoney)
+        -> anyhow::Result<(Self, PositionEffects)> {
+        self.admit(terms, at)?;
+        ensure!(self.treatment == PositionTreatment::Bond && self.quantity > Decimal::ZERO
+            && quantity > Decimal::ZERO && quantity <= self.quantity
+            && paid.currency == self.currency && commission.currency == self.currency
+            && paid.amount_nanos > 0 && commission.amount_nanos >= 0
+            && commission.amount_nanos <= paid.amount_nanos,
+            "invalid bond buyback title or cash");
+        scaled(&[quantity], &[terms.quantity_increment], 0)?;
+        let clean = allocate(self.clean_basis, quantity, self.quantity)?;
+        let accrued = allocate(self.accrued_basis, quantity, self.quantity)?;
+        let mut next = self.clone();
+        next.quantity = quantity_add(self.quantity, -quantity)?;
+        next.clean_basis = sub(self.clean_basis, clean)?;
+        next.accrued_basis = sub(self.accrued_basis, accrued)?;
+        let fee = self.money(neg(commission.amount_nanos)?);
+        next.add_realized(self.money(sub(sub(paid.amount_nanos, clean)?, accrued)?))?;
+        next.add_realized(fee)?;
+        next.last_at = at;
+        Ok((next, PositionEffects { consideration: paid, commission: Some(fee) }))
+    }
+
     /// Prepares sourced partial principal repayment or redemption.
     /// The payment is actual signed cash, not an inferred amount from nominal.
     ///
