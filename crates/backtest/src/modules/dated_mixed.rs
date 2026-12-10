@@ -2692,6 +2692,51 @@ mod tests {
     }
 
     #[test]
+    fn mixed_strategy_accepts_foreign_stock_with_matching_dated_currency() {
+        use nautilus_model::{identifiers::{StrategyId, Symbol}, instruments::Equity};
+        let venue = Venue::from("MOEX");
+        let rub: Currency = "RUB".parse().unwrap();
+        let usd: Currency = "USD".parse().unwrap();
+        let instrument = InstrumentId::from("USDSTOCK.MOEX");
+        let definition = InstrumentAny::Equity(Equity::builder()
+            .instrument_id(instrument).raw_symbol(Symbol::from("USDSTOCK"))
+            .currency(usd).price_precision(0).price_increment(Price::from("1"))
+            .ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap());
+        let config = |terms_currency, fee_currency| MixedStrategyReplayConfig {
+            schema: "nautilus-mixed-strategy-replay/v1".into(),
+            strategy_id: StrategyId::from("TEST-001"), client_id: None,
+            instruments: vec![MixedStrategyInstrument { instrument,
+                treatment: MixedStrategyInstrumentTreatment::Stock }],
+            historical: HistoricalMixedReplayConfig {
+                schema: "nautilus-historical-mixed-replay/v1".into(),
+                venue, dataset: "foreign-strategy".into(), opening_cash_nanos: "1000000000000".into(),
+                terms: vec![DatedTerms { id: "stock".into(), instrument,
+                    effective_from: 1_u64.into(), effective_to: None, available_at: 1_u64.into(),
+                    source_sha256: "a".repeat(64), supersedes: None, money: MoneyTerms {
+                        currency: terms_currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                        price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                        margin: MarginRates::default() } }],
+                actions: vec![
+                    MixedReplayAction::EnableAutoMatch(MixedAutoMatchPolicy { instrument, at: 2_u64.into(),
+                        fee_per_unit: ExactMoney { currency: fee_currency, amount_nanos: 1_000_000_000 },
+                        source_sha256: "b".repeat(64), max_age_ns: 1 }),
+                    MixedReplayAction::MarketDelta(OrderBookDelta::new(instrument, BookAction::Add,
+                        BookOrder::new(OrderSide::Sell, Price::from("4"), Quantity::from(1), 1),
+                        0, 1, 3_u64.into(), 3_u64.into())),
+                ],
+                clearing: vec![], samples: vec![], max_mark_age_ns: 0,
+            },
+        };
+        let definitions = [definition];
+        assert!(config(usd, rub).build(&definitions).is_err());
+        assert!(config(rub, usd).build(&definitions).is_err());
+        let (historical, evidence) = config(usd, usd).build(&definitions).unwrap();
+        assert_eq!(evidence.policies[&instrument].1.fee_per_unit.currency, usd);
+        let module = DatedMixedModule::new(historical).unwrap();
+        assert_eq!(module.initial.projection.balance(usd), Some(0));
+    }
+
+    #[test]
     fn mixed_foreign_automatic_matching_reserves_and_charges_local_wallet() {
         let venue = Venue::from("MOEX");
         let rub: Currency = "RUB".parse().unwrap();
