@@ -14,7 +14,7 @@ use nautilus_model::{
     },
 };
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -47,7 +47,44 @@ pub struct VerifiedFeeCorrection {
     evidence_sha256: String,
 }
 
+/// Wire form for the trusted, append-only order journal. Loading these bytes
+/// is insufficient to construct authority: the original quarantine and both
+/// complete cuts must pass verification again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FeeCorrectionEvidence {
+    first: BrokerOrderObservation,
+    first_costs: MatchedCosts,
+    second: BrokerOrderObservation,
+    second_costs: MatchedCosts,
+    verified_at: UnixNanos,
+    evidence_sha256: String,
+}
+
+impl FeeCorrectionEvidence {
+    pub(crate) fn verify(&self, review: ExecutionConflictReview) -> anyhow::Result<VerifiedFeeCorrection> {
+        let verified = verify_fee_correction(
+            review, self.first.clone(), self.first_costs.clone(),
+            self.second.clone(), self.second_costs.clone(), self.verified_at,
+        )?;
+        ensure!(verified.evidence_sha256 == self.evidence_sha256,
+            "retained fee correction evidence digest mismatch");
+        Ok(verified)
+    }
+}
+
 impl VerifiedFeeCorrection {
+    pub(crate) fn journal_evidence(&self) -> FeeCorrectionEvidence {
+        FeeCorrectionEvidence {
+            first: self.first.clone(),
+            first_costs: self.first_costs.clone(),
+            second: self.second.clone(),
+            second_costs: self.second_costs.clone(),
+            verified_at: self.verified_at,
+            evidence_sha256: self.evidence_sha256.clone(),
+        }
+    }
+
     #[must_use]
     pub fn changes(&self) -> &[FeeChange] { &self.changes }
 
@@ -276,6 +313,62 @@ mod tests {
             contradiction: ExecutionConflictEvidence::Observation(next.clone()),
         };
         (review, next, costs, TermsBook::new(vec![terms]).unwrap())
+    }
+
+    #[test]
+    fn verified_fee_correction_survives_journal_restart_without_new_identity() {
+        use crate::order_journal::OrderJournal;
+
+        let (review, first, costs, book) = evidence();
+        let second = BrokerOrderObservation { observed_at: 17_u64.into(), ..first.clone() };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        let mut journal = OrderJournal::create(&path, &review.account).unwrap();
+        journal.admit_submit(review.original_order.clone()).unwrap();
+        journal.observe(review.retained_observation.clone()).unwrap();
+        journal.retain_costs(review.request_id, review.retained_costs.clone().unwrap()).unwrap();
+        assert!(journal.verified_fee_correction().unwrap().is_none());
+        assert!(journal.observe(first.clone()).is_err());
+        let original_review = journal.execution_conflict_review().unwrap().unwrap();
+        let plan = verify_fee_correction(original_review.clone(), first.clone(), costs.clone(),
+            second.clone(), costs.clone(), 18_u64.into()).unwrap();
+        journal.retain_verified_fee_correction(&plan).unwrap();
+        journal.retain_verified_fee_correction(&plan).unwrap();
+        let other = verify_fee_correction(original_review, first, costs.clone(),
+            second, costs, 19_u64.into()).unwrap();
+        assert!(journal.retain_verified_fee_correction(&other).is_err());
+        assert!(journal.require_consistent_executions().is_err());
+
+        let scope = FinancialScope { dataset: "fixture".into(), environment: "research".into(),
+            account: review.account.clone() };
+        let currency = plan.changes()[0].previous.currency;
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![ExactMoney { currency, amount_nanos: 10_000_000_000_000 }]).unwrap();
+        let ctx = SpotReplayContext { scope: scope.clone(), position_id: "p".into(),
+            source_sha256: "a".repeat(64), available_at: 14_u64.into(),
+            first_sequence: 1, expected_revision: 0 };
+        replay_spot_order(&mut projection, &book, &review.original_order,
+            review.retained_costs.as_ref().unwrap(), &ctx).unwrap();
+        let receipts = plan.apply_to_research(&mut projection, &book, &scope, "p", 3, 2).unwrap();
+        let balance = projection.balance(currency);
+        drop(journal);
+
+        let journal = OrderJournal::reopen(&path, &review.account).unwrap();
+        let restored = journal.verified_fee_correction().unwrap().unwrap();
+        assert_eq!(restored.evidence_sha256(), plan.evidence_sha256());
+        assert_eq!(restored.changes(), plan.changes());
+        assert!(journal.require_consistent_executions().is_err());
+        assert_eq!(restored.apply_to_research(&mut projection, &book, &scope, "p", 3, 2).unwrap(), receipts);
+        assert_eq!(projection.balance(currency), balance);
+        assert_eq!(projection.revision(), 4);
+        drop(journal);
+
+        // A syntactically valid but changed digest cannot survive replay.
+        let original = std::fs::read_to_string(&path).unwrap();
+        let corrupted = original.replace(plan.evidence_sha256(), &"0".repeat(64));
+        assert_ne!(original, corrupted);
+        std::fs::write(&path, corrupted).unwrap();
+        assert!(OrderJournal::reopen(&path, &review.account).is_err());
     }
 
     #[test]

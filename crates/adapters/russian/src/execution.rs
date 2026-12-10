@@ -47,18 +47,22 @@ impl SandboxOrderClient {
     #[must_use]
     pub const fn journal(&self) -> &OrderJournal { &self.journal }
 
-    /// Independently reread terminal order state and complete executed-operation
-    /// costs twice. Only fee-only contradictions with unchanged trade identity
-    /// are supported. This does not resolve quarantine or mutate a live account.
+    /// Restore the retained correction proof, or independently reread terminal
+    /// order state and complete executed-operation costs twice and fsync the
+    /// resulting proof. Only fee-only contradictions are supported. This does
+    /// not resolve quarantine or mutate a live account.
     ///
     /// # Errors
     /// Rejects missing authority, sparse stages, changed execution economics,
     /// incomplete operations coverage or an unstable reconciliation cut.
     pub async fn verify_fee_correction(
-        &self,
+        &mut self,
         verified: &crate::provider::VerifiedInstrument,
         max_pages: usize,
     ) -> anyhow::Result<crate::corrections::VerifiedFeeCorrection> {
+        if let Some(retained) = self.journal.verified_fee_correction()? {
+            return Ok(retained);
+        }
         let review = self.journal.execution_conflict_review()?
             .context("no quarantined execution conflict")?;
         let order = &review.original_order;
@@ -76,9 +80,11 @@ impl SandboxOrderClient {
         let second_costs = crate::reconciliation::terminal_costs(
             &self.client, order, &second, &second.stages, verified, max_pages,
         ).await?;
-        crate::corrections::verify_fee_correction(
+        let correction = crate::corrections::verify_fee_correction(
             review, first, first_costs, second, second_costs, now(),
-        )
+        )?;
+        self.journal.retain_verified_fee_correction(&correction)?;
+        Ok(correction)
     }
 
     /// Replay an already retained terminal spot execution into the research ledger.

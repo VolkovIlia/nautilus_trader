@@ -113,6 +113,12 @@ pub struct FuturesRuntimeCommands {
     lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
 }
 
+impl Debug for FuturesRuntimeCommands {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FuturesRuntimeCommands").field("lane", &self.lane).finish_non_exhaustive()
+    }
+}
+
 impl FuturesRuntimeCommands {
     /// Submit a standard explicit-position limit command with sourced terms
     /// and a fee bound. Success means collateral is committed, not filled.

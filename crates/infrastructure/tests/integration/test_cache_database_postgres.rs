@@ -3966,9 +3966,6 @@ mod serial_tests {
         match std::env::var(PHASE).as_deref() {
             Ok("writer") => {
                 postgres_fee_settlement_writer(calculated).await;
-                // Deliberately skip cache.close(), runtime shutdown and Rust
-                // destructors. Only the acknowledged SQL commit may survive.
-                std::process::exit(0);
             }
             Ok("reader") => {
                 let mut command = Command::new(std::env::current_exe().unwrap());
@@ -4284,7 +4281,9 @@ mod serial_tests {
             database.commit_position_fee_settlement(&[&after[0], &after[1]], &before).unwrap();
         }
         assert_eq!(account.deferred_commission_posting(&fee_restart_key()), calculated.then_some(fee));
-        // No close or extra queued persistence before the process exits.
+        // Exit while the adapter and its writer are still alive. Returning
+        // first would drop the adapter and could accidentally test a clean stop.
+        std::process::exit(0);
     }
 
     async fn postgres_fee_settlement_reader(calculated: bool) {

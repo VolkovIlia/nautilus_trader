@@ -33,6 +33,7 @@ enum Record {
     Costs { request_id:UUID4, matched:MatchedCosts },
     // Additive v2 record: old readers fail closed on this unknown variant.
     ExecutionConflict(ExecutionConflictEvidence),
+    VerifiedFeeCorrection(crate::corrections::FeeCorrectionEvidence),
     Cancel { request_id: UUID4, target: UUID4, at: UnixNanos },
     CancelAck { request_id: UUID4, at: UnixNanos },
 }
@@ -95,6 +96,7 @@ pub struct OrderJournal {
     bytes: u64,
     poisoned: bool,
     execution_conflict: Option<ExecutionConflictEvidence>,
+    verified_fee_correction: Option<crate::corrections::FeeCorrectionEvidence>,
     entries: HashMap<UUID4, Entry>,
     clients: HashMap<ClientOrderId, UUID4>,
     aliases: HashMap<String, UUID4>,
@@ -133,6 +135,7 @@ impl OrderJournal {
     fn empty(file: File, account: &str) -> Self {
         Self { file, account: account.to_owned(), bytes: 0, poisoned: false,
             execution_conflict: None,
+            verified_fee_correction: None,
             entries: HashMap::new(), clients: HashMap::new(), aliases: HashMap::new(),
             cancellations: HashMap::new(), cancelled_targets: HashSet::new(),
             private_sessions:HashMap::new(),private_trades:HashMap::new(),private_states:HashMap::new(),private_request_aliases:HashMap::new(),financial_latest:HashMap::new(),financial_initial:HashSet::new(),financial_inventory:HashMap::new() }
@@ -232,6 +235,30 @@ impl OrderJournal {
             retained_private_state: self.private_states.get(&observation.venue_order_id).cloned(),
             contradiction: evidence.clone(),
         }))
+    }
+
+    /// Recover the already verified correction without changing its identity.
+    /// The account stays quarantined even when this proof is present.
+    ///
+    /// # Errors
+    /// Rejects inconsistent or corrupted correction evidence.
+    pub fn verified_fee_correction(&self) -> anyhow::Result<Option<crate::corrections::VerifiedFeeCorrection>> {
+        let Some(evidence) = &self.verified_fee_correction else { return Ok(None); };
+        let review = self.execution_conflict_review()?.context("missing original execution conflict")?;
+        Ok(Some(evidence.verify(review)?))
+    }
+
+    pub(crate) fn retain_verified_fee_correction(
+        &mut self,
+        verified: &crate::corrections::VerifiedFeeCorrection,
+    ) -> anyhow::Result<()> {
+        ensure!(!self.poisoned, "journal requires manual recovery");
+        let evidence = verified.journal_evidence();
+        if let Some(prior) = &self.verified_fee_correction {
+            ensure!(prior == &evidence, "verified correction already retained; original identity required");
+            return Ok(());
+        }
+        self.commit(Record::VerifiedFeeCorrection(evidence))
     }
 
     /// Reject new economic admissions while contradictory execution evidence
@@ -644,6 +671,11 @@ impl OrderJournal {
             Record::ExecutionConflict(evidence) => {
                 self.validate_execution_conflict(evidence)?;
             }
+            Record::VerifiedFeeCorrection(evidence) => {
+                ensure!(self.verified_fee_correction.is_none(), "duplicate verified fee correction record");
+                let review = self.execution_conflict_review()?.context("missing original execution conflict")?;
+                evidence.verify(review)?;
+            }
             Record::Costs { request_id, matched }=>{
                 self.require_consistent_executions()?;
                 let entry=self.entries.get(request_id).context("unknown cost request")?;
@@ -786,6 +818,9 @@ impl OrderJournal {
             }
             Record::ExecutionConflict(evidence) => {
                 self.execution_conflict = Some(evidence);
+            }
+            Record::VerifiedFeeCorrection(evidence) => {
+                self.verified_fee_correction = Some(evidence);
             }
             Record::PrivateFinancial(observation)=>{
                 if matches!(&observation.payload,FinancialPayload::Initial{..}){

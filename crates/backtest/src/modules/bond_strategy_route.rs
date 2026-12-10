@@ -28,6 +28,7 @@ use rust_decimal::Decimal;
 use super::dated_bond_settlement::NativeBondExecution;
 
 /// A marketable reserved order (or slice) at a single executable price.
+#[derive(Debug)]
 pub struct BondExecutionCandidate<'a> {
     pub instrument: InstrumentId,
     pub client_order_id: ClientOrderId,
