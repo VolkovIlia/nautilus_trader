@@ -999,6 +999,24 @@ impl LiveNode {
                     self.kernel.exec_engine.borrow()
                         .verify_retained_execution_source(client_id, &facts)?;
                     log::info!("Verified {} retained journal executions for {client_id}", facts.len());
+
+                    let remaining = timeout.checked_sub(start.elapsed())
+                        .filter(|duration| !duration.is_zero())
+                        .ok_or_else(|| anyhow::anyhow!("Startup reconciliation timeout reached"))?;
+                    let verified = dst::time::timeout(
+                        remaining,
+                        client.verify_retained_financial_state(),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!(
+                        "Startup reconciliation timeout while checking financial state from {client_id}"
+                    ))?
+                    .with_context(|| format!("Failed to verify retained financial state from {client_id}"))?;
+                    if verified {
+                        log::info!("Verified scoped native financial inventory for {client_id}");
+                    }
+                    // Scoped financial verification does not establish full
+                    // account history or remove the mass-status requirement.
                 }
                 timeout.checked_sub(start.elapsed())
                     .filter(|duration| !duration.is_zero())
