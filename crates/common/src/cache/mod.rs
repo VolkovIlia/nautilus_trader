@@ -5188,6 +5188,53 @@ impl Cache {
         Ok(())
     }
 
+    /// Replace several existing positions as one in-memory update before
+    /// attempting best-effort persistence. All identities are checked first.
+    ///
+    /// This does not provide a durable database transaction; the backing
+    /// retains its normal persistence failure policy.
+    ///
+    /// # Errors
+    /// Rejects missing positions, duplicate IDs, or changed ownership.
+    /// Backing integrity errors may be reported after the memory update.
+    pub fn update_positions_for_fee_settlement(
+        &mut self,
+        positions: &[&Position],
+    ) -> anyhow::Result<()> {
+        let mut seen = AHashSet::new();
+        for position in positions {
+            anyhow::ensure!(seen.insert(position.id), "duplicate position in fee settlement");
+            let current = self.positions.get(&position.id)
+                .ok_or_else(|| anyhow::anyhow!("position {} missing", position.id))?
+                .borrow();
+            anyhow::ensure!(
+                current.instrument_id == position.instrument_id
+                    && current.account_id == position.account_id
+                    && current.strategy_id == position.strategy_id
+                    && current.quantity == position.quantity
+                    && current.signed_qty == position.signed_qty
+                    && current.side == position.side,
+                "position identity or quantity changed during fee settlement",
+            );
+        }
+
+        for position in positions {
+            let cell = self.positions.get(&position.id).expect("validated position").clone();
+            *cell.borrow_mut() = (*position).clone();
+            self.refresh_position_indexes(position);
+        }
+
+        if let Some(database) = &mut self.database {
+            for position in positions {
+                handle_persistence_result(
+                    format_args!("persist fee settlement position {}", position.id),
+                    database.update_position(position),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Updates a cached position by applying an order fill in place.
     ///
     /// Returns a history-free copy of the current state. An ignored fill leaves the canonical
