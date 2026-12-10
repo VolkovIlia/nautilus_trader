@@ -2317,7 +2317,7 @@ impl DatabaseQueries {
         }
 
         let mut transaction = pool.begin().await?;
-        Self::insert_account_event(&mut transaction, account_event, trader_id).await?;
+        Self::insert_account_event(&mut transaction, account_event, trader_id, false).await?;
         transaction.commit().await?;
         Ok(())
     }
@@ -2326,6 +2326,7 @@ impl DatabaseQueries {
         transaction: &mut Transaction<'_, Postgres>,
         account_event: AccountState,
         trader_id: &TraderId,
+        append_only: bool,
     ) -> anyhow::Result<()> {
         let event = serde_json::to_value(&account_event)
             .map_err(|e| anyhow::anyhow!("Failed to serialize account event: {e}"))?;
@@ -2378,6 +2379,9 @@ impl DatabaseQueries {
                 base_currency = $4, balances = $5, margins = $6, info = $11::json, is_reported = $7,
                 ts_event = $8, ts_init = $9, updated_at = CURRENT_TIMESTAMP
             WHERE "account_event".trader_id = $10
+              AND "account_event".account_id = $3
+              AND NOT $12
+              AND ("account_event".info->'execution.deferred_fee.v1') IS NULL
         "#)
             .bind(account_event.event_id.to_string())
             .bind(account_event.account_type.to_string())
@@ -2390,6 +2394,7 @@ impl DatabaseQueries {
             .bind(account_event.ts_init.to_string())
             .bind(trader_id.to_string())
             .bind(info)
+            .bind(append_only)
             .execute(&mut **transaction)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to insert into account_event table: {e}"))?;
@@ -2397,6 +2402,7 @@ impl DatabaseQueries {
         // Event IDs are shared when two traders persist the same account state, and the existing
         // row belongs to its first writer (or awaits assignment if it has no trader)
         if inserted.rows_affected() == 0 {
+            anyhow::ensure!(!append_only, "fee settlement event ID already exists");
             anyhow::bail!(
                 "Account event {} for {} is already persisted for another trader, not {trader_id}",
                 account_event.event_id,
@@ -2532,7 +2538,7 @@ impl DatabaseQueries {
         .await?;
         anyhow::ensure!(!event_exists, "fee settlement event ID already exists");
 
-        Self::insert_account_event(&mut transaction, account_event, trader_id).await?;
+        Self::insert_account_event(&mut transaction, account_event, trader_id, true).await?;
         for position in positions {
             Self::insert_position_snapshot(&mut transaction, position).await?;
         }
