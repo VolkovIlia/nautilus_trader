@@ -636,6 +636,30 @@ impl BondReplayDepth {
             event, now, max_age_ns)
     }
 
+    /// Commit foreign spot depth only after both the sale and the FX
+    /// conversion have passed the same atomic financial admission.
+    ///
+    /// # Errors
+    /// Rejects inconsistent market evidence or financial transitions.
+    pub fn execute_foreign_spot_fx_liquidation(&mut self,
+        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        projection: &mut FinancialProjection, terms: &TermsBook,
+        sale: FinancialEvent, conversion: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+        let FinancialAction::Fill { position_id, instrument, price, delta, .. } = &sale.action
+            else { anyhow::bail!("expected paired spot sale evidence"); };
+        let Some(preview) = preview_cash_futures_liquidation(&self.depth, projection, terms,
+            position_id, now, max_age_ns)? else { return Ok(None); };
+        ensure!(preview.side == OrderSide::Sell && *instrument == preview.instrument
+            && *price == preview.price.as_decimal() && *delta == -preview.quantity.as_decimal(),
+            "paired liquidation differs from executable slice");
+        let staged = stage_fifo_consumption(&self.depth, preview.side, preview.price, preview.quantity)?;
+        let Some(receipt) = reservations.try_execute_foreign_spot_fx_liquidation(
+            projection, terms, sale, conversion, now)? else { return Ok(None); };
+        self.depth = staged;
+        Ok(Some((preview, receipt)))
+    }
+
     /// Execute an explicitly requested best-level futures slice atomically.
     pub fn execute_futures_slice(&mut self,
         reservations: &mut nautilus_model::financial::FuturesOrderReservations,
