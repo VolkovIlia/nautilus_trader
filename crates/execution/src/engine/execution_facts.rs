@@ -56,7 +56,9 @@ impl ExecutionFactIndex {
         client_id: ClientId,
         observations: &[ExecutionFillFact],
     ) -> anyhow::Result<()> {
+        ensure!(observations.len() <= MAX_FACTS, "execution recovery observation capacity exceeded");
         let mut seen = std::collections::HashSet::with_capacity(observations.len());
+        let mut additions = 0_usize;
         for fact in observations {
             fact.validate()?;
             let key = (fact.account_id, fact.instrument_id, fact.trade_id);
@@ -75,8 +77,12 @@ impl ExecutionFactIndex {
                     ensure!(!matches!(fact.commission, FillCommission::Unknown),
                         "journal recovery lost provisional commission for execution {}", fact.trade_id);
                 }
+            } else {
+                additions += 1;
             }
         }
+        ensure!(self.facts.len().saturating_add(additions) <= MAX_FACTS,
+            "execution recovery observation capacity exceeded");
         for (key, (source, fact)) in &self.facts {
             if *source == client_id {
                 ensure!(seen.contains(key),
