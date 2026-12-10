@@ -93,6 +93,23 @@ jobs:
           grep -F 'moex_mixed_json_replay_samples_and_resets_without_market_data: test' /tmp/mixed-engine-tests.txt
           grep -F 'moex_mixed_foreign_orders_reconcile_native_wallet_and_report_locks_on_reset: test' /tmp/mixed-engine-tests.txt
           cargo test --locked -p nautilus-backtest --lib moex_mixed
+  postgres-fee-recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - name: PostgreSQL fee settlement writer failure tests
+        run: |
+          set -o pipefail
+          cargo test --locked -p nautilus-infrastructure --features postgres --lib fee_settlement -- --list | tee /tmp/postgres-fee-tests.txt
+          grep -F 'test_fee_settlement_fence_rejects_producer_and_prequeued_writes: test' /tmp/postgres-fee-tests.txt
+          cargo test --locked -p nautilus-infrastructure --features postgres --lib fee_settlement
+      - name: PostgreSQL recovery read fence
+        run: cargo test --locked -p nautilus-infrastructure --features postgres --lib test_recovery_read_drains_predecessors_without_clearing_failure
   python-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

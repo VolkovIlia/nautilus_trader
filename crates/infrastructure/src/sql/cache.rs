@@ -200,14 +200,20 @@ mod tests {
         // the fence. A closed pool deliberately forces the read to fail.
         let (reply, receiver) = tokio::sync::oneshot::channel();
         writer.send(WriteCommand::ReadRecovery(reply)).unwrap();
-        handle_query(rx.try_recv().ok(), &mut buffer, Duration::ZERO, &pool, &trader_id).await;
+        let flow = handle_query(
+            rx.try_recv().ok(), &mut buffer, Duration::ZERO, &pool, &trader_id,
+        ).await;
+        assert!(matches!(flow, ControlFlow::Continue(())));
         assert!(receiver.await.unwrap().is_err());
         assert!(buffer.settlement_fence.load(Ordering::Acquire));
 
         // A failed destructive reset must not clear the fence either.
         let (reply, receiver) = tokio::sync::oneshot::channel();
         writer.send(WriteCommand::Flush(reply)).unwrap();
-        handle_query(rx.try_recv().ok(), &mut buffer, Duration::ZERO, &pool, &trader_id).await;
+        let flow = handle_query(
+            rx.try_recv().ok(), &mut buffer, Duration::ZERO, &pool, &trader_id,
+        ).await;
+        assert!(matches!(flow, ControlFlow::Continue(())));
         assert!(receiver.await.unwrap().is_err());
         assert!(buffer.settlement_fence.load(Ordering::Acquire));
         writer.send(DatabaseQuery::Close).unwrap();
