@@ -29,7 +29,7 @@ use nautilus_model::{
     },
     instruments::InstrumentAny,
     orders::OrderAny,
-    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -461,6 +461,19 @@ pub trait ExecutionClient {
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         log_not_implemented(self.client_id(), cmd);
         Ok(Vec::new())
+    }
+
+    /// Refresh execution facts for orders retained by this client's durable journal.
+    ///
+    /// This is scoped evidence only, not complete account history or position
+    /// reconciliation. `None` means the client does not support this operation.
+    ///
+    /// # Errors
+    /// Returns an error if collection or verification of retained orders fails.
+    async fn generate_retained_execution_facts(
+        &self,
+    ) -> anyhow::Result<Option<Vec<ExecutionFillFact>>> {
+        Ok(None)
     }
 
     /// Generates mass status for executions.
