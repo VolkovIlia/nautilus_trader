@@ -67,7 +67,7 @@ use bounded::BoundedVecDeque;
 use bytes::Bytes;
 pub use config::CacheConfig; // Re-export
 use database::{
-    CacheDatabaseAdapter, CacheMap, POSITION_OMS_KEY_PREFIX, register_loaded_currencies,
+    CacheDatabaseAdapter, CacheMap, CacheOrderIndexes, POSITION_OMS_KEY_PREFIX, register_loaded_currencies,
 };
 pub use error::{
     ACCOUNT_NOT_FOUND, AccountLookupError, CURRENCY_NOT_FOUND, CurrencyLookupError,
@@ -686,10 +686,44 @@ impl Cache {
         self.cache_all_inner(true).await
     }
 
+    // Validate hard identity invariants before replacing any live cache maps.
+    // Missing targets are not rejected: a position can be purged or not yet
+    // opened, and a position can exist without its opening order.
+    fn validate_recovered_identities(
+        cache: &CacheMap,
+        indexes: &CacheOrderIndexes,
+    ) -> anyhow::Result<()> {
+        for (id, account) in &cache.accounts {
+            anyhow::ensure!(*id == account.id(), "recovered account key mismatch: {id}");
+        }
+        for (id, order) in &cache.orders {
+            anyhow::ensure!(*id == order.client_order_id(), "recovered order key mismatch: {id}");
+        }
+        for (id, position) in &cache.positions {
+            anyhow::ensure!(*id == position.id, "recovered position key mismatch: {id}");
+        }
+        for (order_id, position_id) in &indexes.order_position {
+            if let (Some(order), Some(position)) =
+                (cache.orders.get(order_id), cache.positions.get(position_id))
+            {
+                anyhow::ensure!(
+                    order.instrument_id() == position.instrument_id,
+                    "recovered order {order_id} links to position {position_id} for another instrument",
+                );
+                anyhow::ensure!(
+                    order.account_id().is_none_or(|id| id == position.account_id),
+                    "recovered order {order_id} links to position {position_id} for another account",
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn cache_all_inner(&mut self, reload_general: bool) -> anyhow::Result<()> {
         let (general, mut cache_map, order_indexes) = match &self.database {
             Some(db) => {
                 let recovery = db.load_full_recovery().await?;
+                Self::validate_recovered_identities(&recovery.cache, &recovery.order_indexes)?;
                 (recovery.general, recovery.cache, Some(recovery.order_indexes))
             }
             None => (AHashMap::new(), CacheMap::default(), None),
