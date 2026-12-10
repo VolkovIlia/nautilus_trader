@@ -341,6 +341,82 @@ pub(crate) fn validate_history_range(mapping: BarMapping, from: Timestamp, to: T
     history_windows(mapping, from, to, max_requests).map(|_| ())
 }
 
+/// A half-open historical request segment with a single published lot/tick
+/// specification. This plan is resolved at candle start, never using a
+/// publication made later than the corresponding candle.
+#[derive(Clone, Debug)]
+pub struct DatedCandleWindow {
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub mapping: BarMapping,
+    pub terms_id: String,
+    pub source_sha256: String,
+    pub price_increment: Decimal,
+}
+
+/// Resolve historical lot sizes and tick precision before issuing any network
+/// requests. A terms change inside a candle is rejected rather than silently
+/// normalizing the entire candle using the wrong specification.
+///
+/// # Errors
+/// Rejects missing/ambiguous terms, off-grid changes and exhausted budgets.
+pub fn dated_history_windows(mapping: BarMapping, book: &nautilus_model::financial::TermsBook,
+    from: Timestamp, to: Timestamp, max_requests: usize) -> anyhow::Result<Vec<DatedCandleWindow>> {
+    use nautilus_core::datetime::try_datetime_to_unix_nanos;
+    use nautilus_model::types::{Price, Quantity};
+    validate_history_range(mapping, from, to, max_requests)?;
+    let instrument = mapping.bar_type.instrument_id();
+    let start = try_datetime_to_unix_nanos(from)?;
+    let end = try_datetime_to_unix_nanos(to)?;
+    let step = i128::try_from(mapping.minutes()?)? * 60_000_000_000;
+    let mut boundaries = vec![start, end];
+    for terms in book.ordered_versions().into_iter().filter(|terms| terms.instrument == instrument) {
+        for clock in [Some(terms.effective_from), terms.effective_to, Some(terms.available_at)].into_iter().flatten() {
+            if start < clock && clock < end {
+                boundaries.push(clock);
+            }
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut segments: Vec<DatedCandleWindow> = Vec::new();
+    for pair in boundaries.windows(2) {
+        let terms = book.resolve(instrument, pair[0], pair[0])?;
+        let money = terms.money;
+        ensure!(money.lot_size.fract().is_zero(), "dated T-Bank lot size must be integral");
+        let mut dated = mapping;
+        dated.volume_multiplier = money.lot_size;
+        // Use the caller's fixed native precision as a compatibility floor,
+        // increasing it only when a published tick or quantity step requires it.
+        dated.price_precision = dated.price_precision.max(u8::try_from(money.price_increment.normalize().scale())?);
+        dated.size_precision = dated.size_precision.max(u8::try_from(money.quantity_increment.normalize().scale())?);
+        ensure!(Price::from_decimal_dp(money.price_increment, dated.price_precision)?.as_decimal() == money.price_increment
+            && Quantity::from_decimal_dp(money.quantity_increment, dated.size_precision)?.as_decimal() == money.quantity_increment,
+            "dated T-Bank increments cannot be represented");
+        let segment_from = Timestamp::from_nanosecond(i128::from(pair[0].as_u64()))?;
+        let segment_to = Timestamp::from_nanosecond(i128::from(pair[1].as_u64()))?;
+        if let Some(prior) = segments.last_mut() {
+            if prior.terms_id == terms.id {
+                prior.to = segment_to;
+                continue;
+            }
+            ensure!(segment_from.as_nanosecond().rem_euclid(step) == 0,
+                "dated terms change inside a candle");
+        }
+        segments.push(DatedCandleWindow { from: segment_from, to: segment_to, mapping: dated,
+            terms_id: terms.id.clone(), source_sha256: terms.source_sha256.clone(),
+            price_increment: money.price_increment });
+    }
+    let mut result = Vec::new();
+    for segment in segments {
+        let budget = max_requests.checked_sub(result.len()).context("dated history budget exhausted")?;
+        for (start, end) in history_windows(segment.mapping, segment.from, segment.to, budget)? {
+            result.push(DatedCandleWindow { from: start, to: end, ..segment.clone() });
+        }
+    }
+    Ok(result)
+}
+
 impl TBankClient {
     /// Creates a direct client. Token is never part of the URL or Debug output.
     pub fn new(environment: Environment, token: SecretString, timeout_secs: u64) -> anyhow::Result<Self> {
@@ -449,6 +525,38 @@ impl TBankClient {
         }
         ordered(&all)?;
         Ok(all)
+    }
+
+    /// Download historical candles using independently published dated terms.
+    /// Return the terms identity and raw evidence for every request segment.
+    pub async fn dated_history(&self, instrument: &str, mapping: BarMapping,
+        book: &nautilus_model::financial::TermsBook, from: Timestamp, to: Timestamp,
+        max_requests: usize) -> anyhow::Result<Vec<(DatedCandleWindow, CandleHistory)>> {
+        segment(instrument)?;
+        let windows = dated_history_windows(mapping, book, from, to, max_requests)?;
+        let mut total = 0_usize;
+        let mut count = 0_usize;
+        let mut previous = None;
+        let mut result = Vec::with_capacity(windows.len());
+        for window in windows {
+            let history = self.history(instrument, window.mapping, window.from, window.to, 1).await?;
+            for page in &history.evidence {
+                total = total.checked_add(page.bytes.len()).context("dated evidence size overflow")?;
+            }
+            ensure!(total <= MAX_HISTORY_BYTES, "dated T-Bank evidence budget exceeded");
+            count = count.checked_add(history.bars.len()).context("dated history size overflow")?;
+            ensure!(count <= 1_000_000, "dated T-Bank history bar budget exceeded");
+            for bar in &history.bars {
+                ensure!(previous.is_none_or(|at| at < bar.ts_event), "dated T-Bank bars overlap");
+                for price in [bar.open, bar.high, bar.low, bar.close] {
+                    ensure!(price.as_decimal().checked_rem(window.price_increment) == Some(Decimal::ZERO),
+                        "historical T-Bank price is off published tick grid");
+                }
+                previous = Some(bar.ts_event);
+            }
+            result.push((window, history));
+        }
+        Ok(result)
     }
 
     /// Retrieve a bounded history and retain the original broker responses.
@@ -598,6 +706,34 @@ mod tests {
         }
         history.evidence[0].bytes.push(b' ');
         assert!(history.replay(Environment::Sandbox, "uid", mapping(), from, to).is_err());
+    }
+
+    #[test]
+    fn dated_history_uses_published_lot_changes_without_lookahead() {
+        use nautilus_core::datetime::try_datetime_to_unix_nanos;
+        use nautilus_model::financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook};
+        let (from, to, _) = window();
+        let start = try_datetime_to_unix_nanos(from).unwrap();
+        let change = try_datetime_to_unix_nanos("2025-02-03T07:01:00Z".parse::<Timestamp>().unwrap()).unwrap();
+        let term = |id: &str, effective_from, effective_to, available_at, lot| DatedTerms {
+            id: id.into(), instrument: mapping().bar_type.instrument_id(), effective_from, effective_to,
+            available_at, source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency: "RUB".parse().unwrap(), lot_size: Decimal::from(lot),
+                quantity_increment: Decimal::ONE, price_increment: Decimal::new(1, 2),
+                quotation: QuoteConvention::CurrencyPerUnit, margin: MarginRates::default() },
+        };
+        let first = term("old", start, Some(change), start, 10_i64);
+        let second = term("new", change, None, change, 1_i64);
+        let book = TermsBook::new(vec![first.clone(), second.clone()]).unwrap();
+        let windows = dated_history_windows(mapping(), &book, from, to, 2).unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].mapping.volume_multiplier, Decimal::TEN);
+        assert_eq!(windows[1].mapping.volume_multiplier, Decimal::ONE);
+        assert_eq!(windows[1].terms_id, "new");
+        assert!(dated_history_windows(mapping(), &book, from, to, 1).is_err());
+        let late = DatedTerms { available_at: (change.as_u64() + 1).into(), ..second };
+        let book = TermsBook::new(vec![first, late]).unwrap();
+        assert!(dated_history_windows(mapping(), &book, from, to, 2).is_err());
     }
 
     #[test]
