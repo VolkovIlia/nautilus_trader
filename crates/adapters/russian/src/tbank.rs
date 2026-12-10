@@ -757,6 +757,31 @@ impl TBankClient {
         Ok(result)
     }
 
+    /// Read a retained historical observation or populate the immutable cache.
+    /// Offline mode never contacts the broker, including on missing evidence.
+    #[cfg(unix)]
+    pub async fn cached_history(&self, cache: &crate::history_cache::HistoryCache,
+        instrument: &str, mapping: BarMapping, from: Timestamp, to: Timestamp,
+        max_requests: usize, offline: bool) -> anyhow::Result<CandleHistory> {
+        segment(instrument)?;
+        validate_history_range(mapping, from, to, max_requests)?;
+        let key = crate::history_cache::HistoryCache::key("tbank", &(
+            self.environment, instrument, mapping.bar_type.to_string(), mapping.price_precision,
+            mapping.size_precision, mapping.volume_multiplier.to_string(),
+            from.to_string(), to.to_string()))?;
+        if let Some(hash) = cache.lookup(&key)? {
+            return CandleHistory::load(cache.directory(), &hash, self.environment, instrument, mapping, from, to);
+        }
+        ensure!(!offline, "offline T-Bank historical cache miss");
+        ensure!(to.as_nanosecond() <= i128::from(get_atomic_clock_realtime().get_time_ns().as_u64()),
+            "cannot cache an unfinished T-Bank history range");
+        let history = self.history(instrument, mapping, from, to, max_requests).await?;
+        let hash = history.persist(cache.directory(), self.environment, instrument, mapping, from, to)?;
+        let winner = cache.publish(&key, &hash)?;
+        if winner == hash { return Ok(history); }
+        CandleHistory::load(cache.directory(), &winner, self.environment, instrument, mapping, from, to)
+    }
+
     /// Retrieve a bounded history and retain the original broker responses.
     /// No partially downloaded archive is returned on error.
     pub async fn history(&self, instrument: &str, mapping: BarMapping,
