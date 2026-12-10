@@ -59,6 +59,8 @@ pub struct MixedAccountSnapshot {
     pub premium_option_value_nanos: i128,
     pub premium_cash_due_nanos: i128,
     pub detached_rights_value_nanos: i128,
+    /// Exact contractual compensation outstanding, excluded from cash collateral.
+    pub corporate_receivables_nanos: i128,
     pub unsettled_variation_nanos: i128,
     pub realized_nanos: i128,
     pub unrealized_nanos: i128,
@@ -96,7 +98,8 @@ pub fn value_account(
         && projection.is_mixed_cash_book(currency)
         && !at.is_zero() && projection.last_effective().is_none_or(|last| last <= at)
         && projection.next_bond_deadline().is_none_or(|deadline| at < deadline)
-        && projection.next_premium_deadline().is_none_or(|deadline| at < deadline),
+        && projection.next_premium_deadline().is_none_or(|deadline| at < deadline)
+        && projection.next_corporate_deadline().is_none_or(|deadline| at < deadline),
         "mixed valuation requires a current calculated cash ledger");
     let collateral = reservations.collateral(projection, book, at)?;
     ensure!(collateral.cash.currency == currency, "mixed collateral currency mismatch");
@@ -165,7 +168,7 @@ pub fn value_account(
         foreign_cash_value_nanos, foreign_cash, foreign_cash_reserves,
         spot_value_nanos: 0, settled_bond_value_nanos: 0, pending_bond_value_nanos: 0,
         pending_bond_cash_nanos: 0, premium_option_value_nanos: 0, premium_cash_due_nanos: 0,
-        detached_rights_value_nanos: 0, unsettled_variation_nanos: 0,
+        detached_rights_value_nanos: 0, corporate_receivables_nanos: 0, unsettled_variation_nanos: 0,
         realized_nanos: 0, unrealized_nanos: 0, equity_nanos: collateral.cash.amount_nanos,
     };
     let mut positions: Vec<_> = projection.positions().collect();
@@ -242,6 +245,9 @@ pub fn value_account(
         add(&mut out.unrealized_nanos, translate(ExactMoney { currency,
             amount_nanos: sub(value, claim.outstanding_basis())? })?)?;
     }
+    for (_, money, _) in projection.corporate_receivables() {
+        add(&mut out.corporate_receivables_nanos, translate(money)?)?;
+    }
     ensure!(fx.keys().all(|key| used_fx.contains(*key)), "unused mixed FX mark");
     let mut premiums: Vec<_> = projection.pending_premiums().collect();
     premiums.sort_unstable_by_key(|(id, _)| *id);
@@ -250,7 +256,8 @@ pub fn value_account(
     }
     for value in [out.foreign_cash_value_nanos, out.spot_value_nanos, out.settled_bond_value_nanos,
         out.pending_bond_value_nanos, out.pending_bond_cash_nanos, out.premium_option_value_nanos,
-        out.premium_cash_due_nanos, out.detached_rights_value_nanos, out.unsettled_variation_nanos] {
+        out.premium_cash_due_nanos, out.detached_rights_value_nanos, out.corporate_receivables_nanos,
+        out.unsettled_variation_nanos] {
         add(&mut out.equity_nanos, value)?;
     }
     Ok(out)
