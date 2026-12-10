@@ -2029,6 +2029,62 @@ mod tests {
     };
 
     #[test]
+    fn mixed_dividend_uses_settled_cutoff_and_survives_sale() {
+        use super::super::dated_dividend::SettlementWindow;
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let stock = InstrumentId::from("STOCK.MOEX");
+        let scope = FinancialScope { dataset: "mixed-dividend".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let terms = DatedTerms { id: "stock".into(), instrument: stock,
+            effective_from: 1_u64.into(), effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None, money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates::default() } };
+        let fill = |id: &str, position_id: &str, at: u64, seq: u64, delta: i64| MixedReplayAction::Financial(
+            FinancialEvent { scope: scope.clone(), event_id: id.into(), source_sha256: "b".repeat(64),
+                effective_at: at.into(), available_at: at.into(), sequence: seq, expected_revision: seq - 1,
+                action: FinancialAction::Fill { position_id: position_id.into(), instrument: stock,
+                    terms_id: "stock".into(), treatment: PositionTreatment::Spot, trade_id: id.into(),
+                    delta: Decimal::from(delta), price: Decimal::from(100), accrued_per_bond: None,
+                    commission: money(0) } });
+        let dividend = DatedDividend { claim_id: "div".into(), instrument: stock,
+            terms_id: "stock".into(), source_sha256: "a".repeat(64), available_at: 1_u64.into(),
+            history_start: 1_u64.into(), record_at: 5_u64.into(), ex_at: 4_u64.into(), payment_at: 8_u64.into(),
+            amount_per_unit: Decimal::from(10), calendar_id: "explicit-calendar".into(),
+            windows: vec![
+                SettlementWindow { from: 1_u64.into(), until: 3_u64.into(), settled_at: 3_u64.into() },
+                SettlementWindow { from: 3_u64.into(), until: 4_u64.into(), settled_at: 6_u64.into() },
+            ] };
+        let config = MixedReplayConfig { venue, dataset: scope.dataset.clone(), opening: money(1000),
+            terms: vec![terms], clearing: vec![], samples: vec![], max_mark_age_ns: 0,
+            actions: vec![fill("early", "early", 2, 1, 2), fill("late", "late", 3, 2, 1),
+                MixedReplayAction::Dividend(dividend.clone()), fill("sell", "early", 6, 4, -2)] };
+        let mut duplicate = config.clone();
+        duplicate.actions.push(MixedReplayAction::Dividend(dividend.clone()));
+        assert!(DatedMixedModule::new(duplicate).is_err());
+        let module = DatedMixedModule::new(config).unwrap();
+        let first = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let bought = module.stage(&first, 3_u64.into()).unwrap();
+        let detached = module.stage(&bought, 5_u64.into()).unwrap();
+        let claim = detached.projection.claim("div").unwrap();
+        assert_eq!(claim.quantity(), Decimal::from(2));
+        assert_eq!(claim.outstanding(), Some(money(20).amount_nanos));
+        assert_eq!(detached.projection.balance(currency), Some(money(700).amount_nanos));
+        let sold = module.stage(&detached, 6_u64.into()).unwrap();
+        assert_eq!(sold.projection.position("early").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(sold.projection.claim("div").unwrap().outstanding(), Some(money(20).amount_nanos));
+        let paid = module.stage(&sold, 8_u64.into()).unwrap();
+        assert_eq!(paid.projection.revision(), 5);
+        assert_eq!(paid.projection.balance(currency), Some(money(920).amount_nanos));
+        assert!(paid.projection.claim("div").unwrap().settled());
+        let replayed = module.stage(&sold, 8_u64.into()).unwrap();
+        assert_eq!(paid.projection.committed_events(), replayed.projection.committed_events());
+    }
+
+    #[test]
     fn mixed_stock_and_deferred_option_orders_share_cash_and_consume_depth() {
         use nautilus_model::financial::{DeferredOptionFill, PremiumFunding};
         let venue = Venue::from("MOEX");
