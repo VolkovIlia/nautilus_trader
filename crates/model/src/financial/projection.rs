@@ -82,6 +82,15 @@ pub enum FinancialAction {
         terms_id: String,
         paid: ExactMoney,
     },
+    /// Reduce bond nominal at the effective date while retaining a cash receivable.
+    DeferredPrincipal {
+        position_id: String,
+        instrument: InstrumentId,
+        previous_terms_id: String,
+        terms_id: String,
+        amount: ExactMoney,
+        payment_at: UnixNanos,
+    },
     /// Whole-cycle noncash equity exchange with an independently identified successor.
     SecurityExchange {
         source_position_id: String,
@@ -1142,7 +1151,8 @@ impl FinancialProjection {
                 replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
                 effects(effect)
             }
-            FinancialAction::Principal { position_id, instrument, previous_terms_id, terms_id, paid } => {
+            FinancialAction::Principal { position_id, instrument, previous_terms_id, terms_id, paid }
+            | FinancialAction::DeferredPrincipal { position_id, instrument, previous_terms_id, terms_id, amount: paid, .. } => {
                 ensure!(!self.bond_orders.values().any(|p| p.bond.id() == *instrument),
                     "cancel outstanding bond orders before principal transition");
                 let prior = self.positions.get(position_id).context("unknown principal position")?;
@@ -1156,8 +1166,21 @@ impl FinancialProjection {
                     "invalid prior terms evidence");
                 let (state, effect) = prior.state.prepare_principal(old.money, terms.money,
                     event.effective_at, *paid)?;
-                replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
-                effects(effect)
+                if let FinancialAction::DeferredPrincipal { payment_at, .. } = &event.action {
+                    ensure!(self.authority == CashAuthority::Calculated && *payment_at > event.effective_at
+                        && prior.state.quantity() > Decimal::ZERO && paid.amount_nanos > 0
+                        && self.balances.contains_key(&paid.currency)
+                        && !self.pending_bonds.values().any(|fill| fill.quote.instrument == *instrument)
+                        && terms.supersedes.as_ref() == Some(previous_terms_id)
+                        && terms.effective_from == event.effective_at,
+                        "invalid deferred principal title, amount, terms or payment clock");
+                    corporate_add = Some((event.event_id.clone(), (*paid, *payment_at)));
+                    replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                    Vec::new()
+                } else {
+                    replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                    effects(effect)
+                }
             }
             FinancialAction::StockSplit { instrument, previous_terms_id, terms_id, numerator, denominator,
                 cash_in_lieu, compensation_payment_at } => {
@@ -1464,6 +1487,7 @@ impl FinancialProjection {
             FinancialAction::Clearing { .. } | FinancialAction::PayPremium { .. }
             | FinancialAction::StockSplit { .. } | FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. } => true,
             FinancialAction::Principal { paid, .. } => paid.amount_nanos >= 0,
+            FinancialAction::DeferredPrincipal { .. } => true,
             FinancialAction::ReserveBondBuyback { .. } | FinancialAction::BondBuyback { .. }
             | FinancialAction::SecurityExchange { .. } | FinancialAction::PayCorporateCompensation { .. } => true,
             FinancialAction::DetachRight(_) | FinancialAction::PayRight(_) =>
