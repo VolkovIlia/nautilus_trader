@@ -63,7 +63,8 @@ use crate::sql::{
     models::general::GeneralRow,
     pg::get_postgres_connect_options,
     queries::{
-        CACHE_DATABASE_KEY_PREFIX, DatabaseQueries, trader_general_key_prefix, trader_key_prefix,
+        CACHE_DATABASE_KEY_PREFIX, DatabaseQueries, FinancialRecoveryRows,
+        trader_general_key_prefix, trader_key_prefix,
     },
 };
 
@@ -202,6 +203,30 @@ mod tests {
         assert!(error.to_string().contains("fee settlement blocked by earlier writer failure"));
         assert!(buffer.first_write_failure.is_some());
         assert!(buffer.commands.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_recovery_read_drains_predecessors_without_clearing_failure() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let trader_id = TraderId::from("TRADER-001");
+        let mut buffer = WriteBuffer::default();
+        buffer.commands.push_back(WriteCommand::Query(DatabaseQuery::Add(
+            "failed-predecessor".to_owned(), vec![1],
+        )));
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        let flow = handle_query(
+            Some(WriteCommand::ReadRecovery(reply)),
+            &mut buffer,
+            Duration::ZERO,
+            &pool,
+            &trader_id,
+        ).await;
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert!(receiver.await.unwrap().is_err());
+        assert!(buffer.commands.is_empty());
+        assert!(buffer.first_write_failure.is_some());
     }
 
     #[tokio::test]
@@ -661,6 +686,7 @@ enum WriteCommand {
         previous_positions: Vec<PositionSnapshot>,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
+    ReadRecovery(tokio::sync::oneshot::Sender<anyhow::Result<FinancialRecoveryRows>>),
     Flush(tokio::sync::oneshot::Sender<anyhow::Result<()>>),
 }
 
@@ -975,6 +1001,15 @@ async fn handle_query(
             acknowledge_fee_settlement(buffer, reply, result);
             return ControlFlow::Continue(());
         }
+        WriteCommand::ReadRecovery(reply) => {
+            // A recovery read must follow all previously admitted writes.
+            // Reading canonical state is allowed even after a write failure,
+            // but must never clear the failure fence implicitly.
+            drain_buffer(pool, trader_id, buffer).await;
+            let result = DatabaseQueries::load_financial_recovery_with_indexes(pool, *trader_id).await;
+            let _ = reply.send(result);
+            return ControlFlow::Continue(());
+        }
         WriteCommand::Flush(reply) => {
             drain_buffer(pool, trader_id, buffer).await;
             let result = DatabaseQueries::delete_trader(pool, trader_id).await;
@@ -1105,12 +1140,9 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     fn load_full_recovery(&self) -> LocalBoxFuture<'_, anyhow::Result<CacheRecovery>> {
         Box::pin(async move {
             let mut cache = self.load_nonfinancial_cache().await?;
-            let pool = self.pool.clone();
-            let trader_id = self.trader_id;
-            let snapshot = tokio::spawn(async move {
-                DatabaseQueries::load_financial_recovery_with_indexes(&pool, trader_id).await
-            })
-            .await??;
+            let (reply, receiver) = tokio::sync::oneshot::channel();
+            self.tx.send(WriteCommand::ReadRecovery(reply))?;
+            let snapshot = receiver.await??;
             cache.accounts = snapshot.accounts
                 .into_iter()
                 .map(|account| (account.id(), account))
@@ -2057,6 +2089,7 @@ async fn drain_buffer(pool: &PgPool, trader_id: &TraderId, buffer: &mut WriteBuf
             }
             WriteCommand::FeeSettlement { .. } =>
                 unreachable!("FeeSettlement runs before buffering"),
+            WriteCommand::ReadRecovery(_) => unreachable!("ReadRecovery runs before buffering"),
             WriteCommand::Flush(_) => unreachable!("Flush runs before buffering"),
         };
 
