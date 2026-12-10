@@ -276,6 +276,8 @@ pub struct MixedBondBuyback {
     pub published_at: UnixNanos,
     pub acceptance_deadline: UnixNanos,
     pub accepted_at: UnixNanos,
+    /// Independent acceptance evidence visible at accepted_at, not settlement evidence.
+    pub acceptance_source_sha256: String,
     pub settlement_at: UnixNanos,
     pub available_at: UnixNanos,
     pub source_sha256: String,
@@ -325,6 +327,8 @@ pub enum MixedReplayAction {
     /// Published amortization or redemption with actual cash per position cycle.
     BondPrincipal(ScheduledBondPrincipal),
     BondBuyback(MixedBondBuyback),
+    /// Internal title reservation boundary generated from confirmed acceptance.
+    BondBuybackAcceptance(MixedBondBuyback),
     /// Coupon publication with title and basis derived from the settled journal.
     BondCoupon(super::dated_bond_settlement::ScheduledBondCoupon),
     /// Internal payment boundary derived from the coupon publication.
@@ -361,6 +365,7 @@ impl MixedReplayAction {
             Self::SecurityExchange(exchange) => exchange.at,
             Self::BondPrincipal(principal) => principal.effective_at,
             Self::BondBuyback(buyback) => buyback.settlement_at,
+            Self::BondBuybackAcceptance(buyback) => buyback.accepted_at,
             Self::BondCoupon(coupon) => coupon.entitlement.record_at,
             Self::BondCouponPayment(coupon) => coupon.entitlement.payment_at,
             Self::Dividend(dividend) | Self::DividendWithTax { dividend, .. } => dividend.detach_at(),
@@ -718,12 +723,16 @@ impl DatedMixedModule {
                 || matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit))),
             "mixed replay foreign settlement is limited to cash securities");
         ensure!(!config.actions.iter().any(|action| matches!(action, MixedReplayAction::DividendPayment { .. }
-            | MixedReplayAction::BondCouponPayment(_))),
+            | MixedReplayAction::BondCouponPayment(_) | MixedReplayAction::BondBuybackAcceptance(_))),
             "dividend payment boundaries are generated internally");
         let mut dividend_ids = BTreeSet::new();
         let mut dividend_cutoffs = BTreeSet::new();
         let mut payments = Vec::new();
         for action in &config.actions {
+            if let MixedReplayAction::BondBuyback(buyback) = action {
+                payments.push(MixedReplayAction::BondBuybackAcceptance(buyback.clone()));
+                continue;
+            }
             if let MixedReplayAction::BondCoupon(coupon) = action {
                 payments.push(MixedReplayAction::BondCouponPayment(coupon.clone()));
                 continue;
@@ -743,7 +752,7 @@ impl DatedMixedModule {
         config.actions.sort_by_key(|action| (action.at(), match action {
             MixedReplayAction::DividendPayment { .. } | MixedReplayAction::BondCouponPayment(_) => 0,
             MixedReplayAction::StockSplit(_) | MixedReplayAction::BondPrincipal(_) | MixedReplayAction::BondCoupon(_) => 1,
-            MixedReplayAction::BondBuyback(_) | MixedReplayAction::SecurityExchange(_) => 2,
+            MixedReplayAction::BondBuybackAcceptance(_) => 3,
             _ => 2,
         }));
         config.samples.sort_by_key(|sample| sample.at);
@@ -879,7 +888,8 @@ impl DatedMixedModule {
                 ensure!(!matches!(&event.action, FinancialAction::ExternalCash {
                     reason: CashReason::Transfer, .. } | FinancialAction::FxConversion { .. }
                     | FinancialAction::StockSplit { .. } | FinancialAction::Principal { .. }
-                    | FinancialAction::BondBuyback { .. } | FinancialAction::SecurityExchange { .. }),
+                    | FinancialAction::ReserveBondBuyback { .. } | FinancialAction::BondBuyback { .. }
+                    | FinancialAction::SecurityExchange { .. }),
                     "mixed replay requires explicit FX schedule and no external transfers");
             }
             if let MixedReplayAction::Reserve(order) = action {
@@ -962,6 +972,10 @@ impl DatedMixedModule {
                         && !buyback.published_at.is_zero() && buyback.published_at <= buyback.accepted_at
                         && buyback.accepted_at <= buyback.acceptance_deadline
                         && buyback.acceptance_deadline <= buyback.settlement_at
+                        && buyback.accepted_at < buyback.settlement_at
+                        && buyback.acceptance_source_sha256.len() == 64
+                        && buyback.acceptance_source_sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        && book.resolve(buyback.instrument, buyback.accepted_at, buyback.accepted_at)?.id == terms.id
                         && buyback.accepted_at <= buyback.available_at && buyback.available_at <= buyback.settlement_at
                         && terms.id == buyback.terms_id
                         && book.resolve(buyback.instrument, buyback.settlement_at, buyback.settlement_at)?.id == terms.id
@@ -1123,7 +1137,8 @@ impl DatedMixedModule {
                 | MixedReplayAction::DividendWithTax { .. } | MixedReplayAction::DividendPayment { .. }
                 | MixedReplayAction::StockSplit(_) | MixedReplayAction::BondPrincipal(_)
                 | MixedReplayAction::BondCoupon(_) | MixedReplayAction::BondCouponPayment(_)
-                | MixedReplayAction::BondBuyback(_) | MixedReplayAction::SecurityExchange(_))),
+                | MixedReplayAction::BondBuyback(_) | MixedReplayAction::BondBuybackAcceptance(_)
+                | MixedReplayAction::SecurityExchange(_))),
             "native mixed mirrors require an exclusive runtime-only replay");
         let ids: BTreeSet<_> = definitions.iter().map(Instrument::id).collect();
         ensure!(!ids.is_empty() && ids.len() == definitions.len() && ids == self.market_instruments,
@@ -1811,7 +1826,8 @@ impl DatedMixedModule {
                     sum.checked_add(gross.amount_nanos).context("pending bond gross overflow")
                 })?;
             if pending >= deficit { break; }
-            if ledger.projection.pending_bond_fills().any(|fill| fill.position_id == id) { continue; }
+            if ledger.projection.pending_bond_fills().any(|fill| fill.position_id == id)
+                || !ledger.projection.reserved_buyback_title(&id).is_zero() { continue; }
             let Some(policy) = ledger.auto_match.get(&instrument) else { continue; };
             let Some(evidence) = ledger.bond_evidence.get(&instrument).filter(|e| e.trade_at == at) else { continue; };
             if self.samples.last().is_some_and(|sample| evidence.settlement_at > sample.at) { continue; }
@@ -2051,9 +2067,11 @@ impl DatedMixedModule {
         Ok(())
     }
 
-    fn apply_bond_buyback(&self, ledger: &mut Ledger, buyback: &MixedBondBuyback, at: UnixNanos)
+    fn apply_bond_buyback(&self, ledger: &mut Ledger, buyback: &MixedBondBuyback, at: UnixNanos,
+        acceptance: bool)
         -> anyhow::Result<()> {
         let instrument = buyback.instrument;
+        let source = if acceptance { &buyback.acceptance_source_sha256 } else { &buyback.source_sha256 };
         ensure!(!ledger.expired.contains(&instrument)
             && !ledger.projection.pending_bond_fills().any(|fill| fill.quote.instrument == instrument),
             "buyback crosses pending settlement or redemption");
@@ -2067,7 +2085,7 @@ impl DatedMixedModule {
             let key = serde_json::to_vec(&(ledger.projection.scope(), &buyback.offer_id, &id, at))?;
             let event = FinancialEvent { scope: ledger.projection.scope().clone(),
                 event_id: format!("mixed-buyback-cancel:{}", blake3::hash(&key).to_hex()),
-                source_sha256: buyback.source_sha256.clone(), effective_at: at, available_at: at,
+                source_sha256: source.clone(), effective_at: at, available_at: at,
                 sequence, expected_revision: ledger.projection.revision(),
                 action: FinancialAction::CancelBondOrder { order_id: id.clone() } };
             ledger.projection.apply(&self.book, event)?;
@@ -2080,11 +2098,17 @@ impl DatedMixedModule {
             &buyback.offer_id, &buyback.position_id, at))?;
         let event = FinancialEvent { scope: ledger.projection.scope().clone(),
             event_id: format!("mixed-buyback:{}", blake3::hash(&key).to_hex()),
-            source_sha256: buyback.source_sha256.clone(), effective_at: at, available_at: at,
+            source_sha256: source.clone(), effective_at: at, available_at: at,
             sequence, expected_revision: ledger.projection.revision(),
-            action: FinancialAction::BondBuyback { position_id: buyback.position_id.clone(), instrument,
-                terms_id: buyback.terms_id.clone(), offer_id: buyback.offer_id.clone(),
-                quantity: buyback.quantity, paid: buyback.paid, commission: buyback.commission } };
+            action: if acceptance {
+                FinancialAction::ReserveBondBuyback { position_id: buyback.position_id.clone(), instrument,
+                    terms_id: buyback.terms_id.clone(), offer_id: buyback.offer_id.clone(),
+                    quantity: buyback.quantity, settlement_at: buyback.settlement_at }
+            } else {
+                FinancialAction::BondBuyback { position_id: buyback.position_id.clone(), instrument,
+                    terms_id: buyback.terms_id.clone(), offer_id: buyback.offer_id.clone(),
+                    quantity: buyback.quantity, paid: buyback.paid, commission: buyback.commission }
+            } };
         ledger.orders.apply_mixed_event(&mut ledger.projection, &self.book, event, at)?;
         Ok(())
     }
@@ -2288,8 +2312,11 @@ impl DatedMixedModule {
                 MixedReplayAction::BondCouponPayment(coupon) => {
                     self.apply_bond_coupon(&mut next, coupon, at, true)?;
                 }
+                MixedReplayAction::BondBuybackAcceptance(buyback) => {
+                    self.apply_bond_buyback(&mut next, buyback, at, true)?;
+                }
                 MixedReplayAction::BondBuyback(buyback) => {
-                    self.apply_bond_buyback(&mut next, buyback, at)?;
+                    self.apply_bond_buyback(&mut next, buyback, at, false)?;
                 }
                 MixedReplayAction::BondPrincipal(principal) => {
                     self.apply_bond_principal(&mut next, principal, at)?;
@@ -3414,6 +3441,7 @@ mod tests {
             offer_id: "issuer-offer".into(), instrument, terms_id: "before".into(),
             position_id: "bond".into(), published_at: 2_u64.into(),
             accepted_at: 4_u64.into(), acceptance_deadline: 4_u64.into(),
+            acceptance_source_sha256: "e".repeat(64),
             settlement_at: 5_u64.into(), available_at: 5_u64.into(),
             source_sha256: "f".repeat(64), quantity: Decimal::ONE,
             paid: money(95), commission: money(1),
@@ -3435,7 +3463,10 @@ mod tests {
         assert!(DatedMixedModule::new(late).is_err());
         let module = DatedMixedModule::new(tender.clone()).unwrap();
         let bought = module.stage(&module.initial, 4_u64.into()).unwrap();
+        assert_eq!(bought.projection.reserved_buyback_title("bond"), Decimal::ONE);
+        assert_eq!(bought.projection.balance(currency), Some(money(319).amount_nanos));
         let accepted = module.stage(&bought, 5_u64.into()).unwrap();
+        assert_eq!(accepted.projection.reserved_buyback_title("bond"), Decimal::ZERO);
         let position = accepted.projection.position("bond").unwrap();
         assert_eq!(position.quantity(), Decimal::ONE);
         assert_eq!(position.clean_basis(), money(90).amount_nanos);
@@ -3452,10 +3483,9 @@ mod tests {
             offer.quantity = Decimal::from(3);
         }
         let module = DatedMixedModule::new(tender).unwrap();
-        let bought = module.stage(&module.initial, 4_u64.into()).unwrap();
-        assert!(module.stage(&bought, 5_u64.into()).is_err());
-        assert_eq!(bought.projection.balance(currency), Some(money(319).amount_nanos));
-        assert_eq!(bought.projection.position("bond").unwrap().quantity(), Decimal::from(2));
+        assert!(module.stage(&module.initial, 4_u64.into()).is_err());
+        assert_eq!(module.initial.projection.balance(currency), Some(money(500).amount_nanos));
+        assert!(module.initial.projection.position("bond").is_none());
 
         // Coupon title is derived from the settled fill, not from caller-
         // asserted inventory. Payment survives final principal redemption.
