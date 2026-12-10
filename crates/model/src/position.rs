@@ -8228,6 +8228,47 @@ mod tests {
     }
 
     #[rstest]
+    fn test_finalize_execution_commission_is_idempotent(audusd_sim: CurrencyPair) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+        let mut fill = OrderFilledSpec::builder()
+            .position_id(PositionId::from("1"))
+            .build();
+        fill.commission = None;
+        let order_id = fill.client_order_id;
+        let trade_id = fill.trade_id;
+        let mut position = Position::new(&instrument, fill.clone());
+        let fee = Money::from("2 USD");
+        fill.commission = Some(fee);
+        let expected = Position::new(&instrument, fill);
+        let quantity = position.quantity;
+        let average = position.avg_px_open;
+
+        position.finalize_execution_commission(order_id, trade_id, fee).unwrap();
+        assert_eq!(position.quantity, quantity);
+        assert_eq!(position.avg_px_open, average);
+        assert_eq!(position.realized_pnl, expected.realized_pnl);
+        assert_eq!(position.commissions, expected.commissions);
+        assert_eq!(position.events.len(), 1);
+
+        position.finalize_execution_commission(order_id, trade_id, fee).unwrap();
+        assert_eq!(position.realized_pnl, expected.realized_pnl);
+        assert_eq!(position.commissions, expected.commissions);
+
+        assert!(position.finalize_execution_commission(
+            order_id, trade_id, Money::from("3 USD"),
+        ).is_err());
+        assert_eq!(position.realized_pnl, expected.realized_pnl);
+        assert_eq!(position.commissions, expected.commissions);
+
+        let serialized = serde_json::to_string(&position).unwrap();
+        let mut restored: Position = serde_json::from_str(&serialized).unwrap();
+        restored.finalize_execution_commission(order_id, trade_id, fee).unwrap();
+        assert_eq!(restored.realized_pnl, expected.realized_pnl);
+        assert_eq!(restored.commissions, expected.commissions);
+        assert_eq!(restored.quantity, quantity);
+    }
+
+    #[rstest]
     fn test_position_with_commission_zero(audusd_sim: CurrencyPair) {
         let audusd_sim = InstrumentAny::CurrencyPair(audusd_sim);
         let fill = OrderFilledSpec::builder()
