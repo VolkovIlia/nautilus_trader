@@ -25,7 +25,8 @@ use nautilus_model::{
     accounts::{Account, AccountAny}, data::{Data, OrderBookDelta},
     financial::{CashAuthority, CashOrderIntent, CashReason, DatedTerms, ExactMoney, FinancialAction,
         FinancialEvent, FinancialProjection, FinancialScope, FuturesClearingSchedule,
-        FuturesClearingSession, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment, Side, TermsBook},
+        FuturesClearingSession, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment,
+        PublishedBondQuote, QuoteConvention, Side, TermsBook},
     identifiers::{AccountId, InstrumentId, Venue}, types::{Currency, Money},
 };
 use nautilus_portfolio::{Portfolio, mixed::{MixedAccountSnapshot, MixedMark, value_account}};
@@ -48,6 +49,29 @@ pub struct MixedAutoMatchPolicy {
     pub max_age_ns: u64,
 }
 
+/// Published settlement economics for a single execution timestamp. The
+/// executable clean price is obtained from L3, never from this publication.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedBondSettlementEvidence {
+    pub instrument: InstrumentId,
+    pub terms_id: String,
+    pub trade_at: UnixNanos,
+    pub settlement_at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub accrual_source_sha256: String,
+    pub accrued_per_bond: Decimal,
+}
+
+impl MixedBondSettlementEvidence {
+    fn quote(&self, clean_percent: Decimal) -> PublishedBondQuote {
+        PublishedBondQuote { instrument: self.instrument, terms_id: self.terms_id.clone(),
+            trade_at: self.trade_at, settlement_at: self.settlement_at, available_at: self.available_at,
+            accrual_source_sha256: self.accrual_source_sha256.clone(),
+            clean_percent, accrued_per_bond: self.accrued_per_bond }
+    }
+}
+
 /// Historical actions and explicit opt-in simulated matching.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -59,6 +83,7 @@ pub enum MixedReplayAction {
     /// Historical L3 update with independent exchange and availability clocks.
     MarketDelta(OrderBookDelta),
     EnableAutoMatch(MixedAutoMatchPolicy),
+    BondSettlementEvidence(MixedBondSettlementEvidence),
     ReserveCash(CashOrderIntent),
     MatchCash { order_id: String, event: FinancialEvent, max_age_ns: u64 },
     /// Confirmed execution must agree with the executable best level and size.
@@ -74,6 +99,7 @@ impl MixedReplayAction {
             | Self::MatchCash { event: e, .. } => e.effective_at,
             Self::MarketDelta(delta) => delta.ts_init,
             Self::EnableAutoMatch(policy) => policy.at,
+            Self::BondSettlementEvidence(evidence) => evidence.trade_at,
             Self::Reserve(o) => o.at,
             Self::ReserveCash(o) => o.at,
             Self::Cancel { at, .. } => *at,
@@ -184,6 +210,7 @@ struct Ledger {
     native_margin: Option<(Money, Money)>,
     depth: BTreeMap<InstrumentId, BondReplayDepth>,
     auto_match: BTreeMap<InstrumentId, MixedAutoMatchPolicy>,
+    bond_evidence: BTreeMap<InstrumentId, MixedBondSettlementEvidence>,
 }
 #[derive(Debug)]
 struct State {
@@ -253,6 +280,7 @@ impl DatedMixedModule {
             id.venue == config.venue && config.terms.iter().any(|terms| terms.instrument == *id)),
             "mixed market instrument lacks local dated terms");
         let mut automatic = BTreeSet::new();
+        let mut bond_publications = BTreeSet::new();
         for action in &config.actions {
             deadlines.insert(action.at());
             if let MixedReplayAction::EnableAutoMatch(policy) = action {
@@ -263,6 +291,17 @@ impl DatedMixedModule {
                     && policy.source_sha256.len() == 64 && policy.source_sha256.bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
                     "invalid or duplicate mixed automatic matching policy");
+            }
+            if let MixedReplayAction::BondSettlementEvidence(evidence) = action {
+                ensure!(market_instruments.contains(&evidence.instrument)
+                    && bond_publications.insert((evidence.instrument, evidence.trade_at))
+                    && !evidence.available_at.is_zero() && evidence.available_at <= evidence.trade_at
+                    && evidence.trade_at < evidence.settlement_at
+                    && evidence.accrued_per_bond >= Decimal::ZERO
+                    && evidence.accrual_source_sha256.len() == 64
+                    && evidence.accrual_source_sha256.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "invalid or duplicate mixed bond settlement publication");
             }
             if let MixedReplayAction::Reserve(order) = action {
                 deadlines.insert(order.expires_at);
@@ -290,13 +329,21 @@ impl DatedMixedModule {
         ensure!(deadlines.len() <= 10_000 && deadlines.iter().all(|at| !at.is_zero()),
             "invalid mixed deadline inventory");
         let book = TermsBook::new(config.terms)?;
+        for action in &config.actions {
+            if let MixedReplayAction::BondSettlementEvidence(evidence) = action {
+                let terms = book.resolve(evidence.instrument, evidence.settlement_at, evidence.available_at)?;
+                ensure!(terms.id == evidence.terms_id
+                    && matches!(terms.money.quotation, QuoteConvention::CleanPercent { .. }),
+                    "mixed bond settlement publication differs from visible terms");
+            }
+        }
         let initial = Ledger {
             projection: FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![config.opening])?,
             orders: FuturesOrderReservations::new_mixed_cash(scope.clone(), config.opening.currency)?,
             clearing: FuturesClearingSchedule::new(scope, config.opening.currency, config.clearing)?,
             next_action: 0, native_margin: None,
             depth: market_instruments.iter().map(|id| (*id, BondReplayDepth::new(*id))).collect(),
-            auto_match: BTreeMap::new(),
+            auto_match: BTreeMap::new(), bond_evidence: BTreeMap::new(),
         };
         Ok(Self { venue: config.venue, account, opening: config.opening, book,
             actions: config.actions, samples: config.samples, max_mark_age_ns: config.max_mark_age_ns,
@@ -333,6 +380,9 @@ impl DatedMixedModule {
         // new exposures on a distressed account until coverage is restored.
         if ledger.orders.collateral(&ledger.projection, &self.book, at)?.available()?.amount_nanos < 0 {
             return Ok(());
+        }
+        if matches!(self.book.resolve(instrument, at, at)?.money.quotation, QuoteConvention::CleanPercent { .. }) {
+            return self.match_automatic_bonds(ledger, instrument, at, &policy);
         }
         let mut candidates: Vec<_> = ledger.orders.orders().filter(|o| o.instrument == instrument)
             .map(|o| (o.id.clone(), o.side, o.limit, o.at, false))
@@ -395,6 +445,75 @@ impl DatedMixedModule {
         Ok(())
     }
 
+    fn match_automatic_bonds(&self, ledger: &mut Ledger, instrument: InstrumentId,
+        at: UnixNanos, policy: &MixedAutoMatchPolicy) -> anyhow::Result<()> {
+        let Some(evidence) = ledger.bond_evidence.get(&instrument).filter(|e| e.trade_at == at).cloned()
+            else { return Ok(()); };
+        let mut candidates: Vec<_> = ledger.projection.reserved_bond_orders()
+            .filter(|(_, o)| o.limit.instrument == instrument)
+            .map(|(id, o)| (id.to_owned(), o.delta > Decimal::ZERO, o.limit.clean_percent,
+                o.reservation_sequence)).collect();
+        candidates.sort_by(|a, b| b.1.cmp(&a.1)
+            .then_with(|| if a.1 { b.2.cmp(&a.2) } else { a.2.cmp(&b.2) })
+            .then_with(|| a.3.cmp(&b.3)).then_with(|| a.0.cmp(&b.0)));
+        let mut slices = 0_usize;
+        for (id, _, _, _) in candidates {
+            while let Some(order) = ledger.projection.reserved_bond_order(&id).cloned() {
+                if order.expires_at.is_some_and(|end| at >= end)
+                    || evidence.settlement_at != order.limit.settlement_at
+                    || evidence.terms_id != order.limit.terms_id {
+                    break;
+                }
+                let depth = ledger.depth.get_mut(&instrument).context("missing automatic bond book")?;
+                let Some(preview) = depth.preview_bond_slice(&order, at, policy.max_age_ns)? else { break; };
+                ensure!(slices < 4096, "automatic bond slice budget exceeded");
+                slices += 1;
+                let qty = preview.quantity.as_decimal();
+                let units = qty.to_i128().context("automatic bond quantity overflow")?;
+                let fee = policy.fee_per_unit.amount_nanos.checked_mul(units).context("automatic bond fee overflow")?;
+                ensure!(units > 0 && fee <= order.fee_bound.amount_nanos,
+                    "automatic bond fee exceeds remaining order ceiling");
+                let commission = ExactMoney { currency: order.fee_bound.currency, amount_nanos: fee };
+                let sequence = ledger.projection.last_sequence().unwrap_or(0).checked_add(1)
+                    .context("automatic bond sequence overflow")?;
+                let identity = serde_json::to_vec(&(ledger.projection.scope(), instrument, &id, at,
+                    sequence, preview.source_sequence))?;
+                let trade_id = format!("sim-mixed-bond-{}", blake3::hash(&identity).to_hex());
+                let quote = evidence.quote(preview.price.as_decimal());
+                let action = if qty < order.delta.abs() {
+                    FinancialAction::PartiallyExecuteReservedBondOrder { order_id: id.clone(),
+                        trade_id: trade_id.clone(), quote, quantity: qty, commission }
+                } else {
+                    FinancialAction::ExecuteReservedBondOrder { order_id: id.clone(),
+                        trade_id: trade_id.clone(), quote, commission }
+                };
+                let event = FinancialEvent { scope: ledger.projection.scope().clone(), event_id: trade_id,
+                    source_sha256: policy.source_sha256.clone(), effective_at: at, available_at: at,
+                    sequence, expected_revision: ledger.projection.revision(), action };
+                ensure!(depth.execute(&mut ledger.projection, &self.book, event, at, policy.max_age_ns)?.is_some(),
+                    "automatic bond executable depth changed during matching");
+                ensure!(ledger.orders.collateral(&ledger.projection, &self.book, at)?.available()?.amount_nanos >= 0,
+                    "insufficient shared collateral after automatic bond match");
+            }
+        }
+        Ok(())
+    }
+
+    // Only opted-in automatic bond orders/fills may use the generated clock
+    // transitions. Explicit replay retains its original evidence boundary.
+    fn advance_automatic_bonds(&self, ledger: &mut Ledger, at: UnixNanos) -> anyhow::Result<()> {
+        if ledger.projection.next_bond_deadline() != Some(at) { return Ok(()); }
+        let automatic = |instrument: InstrumentId| ledger.auto_match.contains_key(&instrument);
+        ensure!(ledger.projection.reserved_bond_orders().filter(|(_, o)| o.expires_at == Some(at))
+                .all(|(_, o)| automatic(o.limit.instrument))
+            && ledger.projection.pending_bond_fills().filter(|f| f.quote.settlement_at == at)
+                .all(|f| automatic(f.quote.instrument)),
+            "missing explicit due bond expiry or settlement");
+        ledger.projection.advance_bond_deadline(&self.book, at)?;
+        let _ = ledger.orders.collateral(&ledger.projection, &self.book, at)?;
+        Ok(())
+    }
+
     fn stage(&self, ledger: &Ledger, at: UnixNanos) -> anyhow::Result<Ledger> {
         let mut next = ledger.clone();
         let mut touched = BTreeSet::new();
@@ -419,6 +538,9 @@ impl DatedMixedModule {
                     let before = next.projection.revision();
                     let receipt = next.orders.apply_mixed_event(&mut next.projection, &self.book, event.clone(), at)?;
                     ensure!(receipt.revision > before, "duplicate scheduled financial event");
+                    if let FinancialAction::ReserveBondOrder { limit, .. } = &event.action {
+                        touched.insert(limit.instrument);
+                    }
                 }
                 MixedReplayAction::Reserve(order) => {
                     next.orders.reserve(&next.projection, &self.book, order.clone(), at)?;
@@ -444,6 +566,13 @@ impl DatedMixedModule {
                     ensure!(next.auto_match.insert(policy.instrument, policy.clone()).is_none(),
                         "automatic matching already enabled");
                     touched.insert(policy.instrument);
+                }
+                MixedReplayAction::BondSettlementEvidence(evidence) => {
+                    ensure!(next.bond_evidence.get(&evidence.instrument)
+                        .is_none_or(|prior| prior.trade_at < evidence.trade_at),
+                        "out-of-order mixed bond settlement evidence");
+                    next.bond_evidence.insert(evidence.instrument, evidence.clone());
+                    touched.insert(evidence.instrument);
                 }
                 MixedReplayAction::MatchFutures { order_id, event, partial, max_age_ns } => {
                     let instrument = next.orders.order(order_id).context("missing mixed futures reservation")?.instrument;
@@ -477,6 +606,7 @@ impl DatedMixedModule {
                         | FinancialAction::PartiallyExecuteReservedBondOrder { quote, .. } => quote.instrument,
                         _ => anyhow::bail!("mixed bond matching requires reserved execution evidence"),
                     };
+                    ensure!(!next.auto_match.contains_key(&instrument), "explicit and automatic bond matching cannot mix");
                     let depth = next.depth.get_mut(&instrument).context("missing mixed bond L3 book")?;
                     let matched = depth.execute(&mut next.projection, &self.book, event.clone(), at, *max_age_ns)?;
                     ensure!(matched.is_some(), "confirmed bond execution lacks executable depth");
@@ -489,6 +619,7 @@ impl DatedMixedModule {
             }
             next.next_action += 1;
         }
+        self.advance_automatic_bonds(&mut next, at)?;
         if next.clearing.next_deadline() == Some(at) {
             next.clearing.advance_with_reservations(&mut next.projection, &next.orders, &self.book, at)?;
         }
@@ -714,6 +845,71 @@ mod tests {
         assert_eq!(paid.projection.balance(currency), Some(money(113).amount_nanos));
         let expired = module.stage(&paid, 9_u64.into()).unwrap();
         assert_eq!(expired.orders.collateral(&expired.projection, &module.book, 9_u64.into()).unwrap().available().unwrap(), money(113));
+    }
+
+    #[test]
+    fn mixed_automatic_bonds_require_visible_aci_and_settle_generated_trades() {
+        use nautilus_model::{identifiers::Symbol, instruments::Bond};
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("BOND.MOEX");
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let scope = FinancialScope { dataset: "mixed-bond-auto".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let terms = DatedTerms { id: "bond".into(), instrument, effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(100), nominal_currency: currency, nominal_fx: None },
+                margin: MarginRates::default() } };
+        let book = TermsBook::new(vec![terms.clone()]).unwrap();
+        let bond = Bond::new(instrument, Symbol::from("BOND"), 1_u64.into(), 100_u64.into(),
+            1_u64.into(), 1_u64.into(), 0, &book).unwrap();
+        let evidence = |at: u64| MixedBondSettlementEvidence { instrument, terms_id: "bond".into(),
+            trade_at: at.into(), settlement_at: 8_u64.into(), available_at: at.into(),
+            accrual_source_sha256: "c".repeat(64), accrued_per_bond: Decimal::from(5) };
+        let reserve = FinancialEvent { scope: scope.clone(), event_id: "reserve".into(),
+            source_sha256: "d".repeat(64), effective_at: 2_u64.into(), available_at: 2_u64.into(),
+            sequence: 1, expected_revision: 0, action: FinancialAction::ReserveBondOrder {
+                order_id: "bond-order".into(), position_id: "bond-position".into(), bond,
+                limit: evidence(2).quote(Decimal::from(100)), delta: Decimal::from(2),
+                fee_bound: money(2), expires_at: Some(8_u64.into()),
+            } };
+        let delta = |seq: u64, price: &str, at: u64| OrderBookDelta::new(instrument, BookAction::Add,
+            BookOrder::new(OrderSide::Sell, Price::from(price), Quantity::from(1), seq),
+            0, seq, at.into(), at.into());
+        let module = DatedMixedModule::new(MixedReplayConfig {
+            venue, dataset: scope.dataset.clone(), opening: money(500), terms: vec![terms],
+            clearing: vec![], samples: vec![], max_mark_age_ns: 0,
+            actions: vec![
+                MixedReplayAction::EnableAutoMatch(MixedAutoMatchPolicy { instrument, at: 2_u64.into(),
+                    fee_per_unit: money(1), source_sha256: "b".repeat(64), max_age_ns: 1 }),
+                MixedReplayAction::Financial(reserve),
+                MixedReplayAction::MarketDelta(delta(1, "90", 3)),
+                MixedReplayAction::BondSettlementEvidence(evidence(4)),
+                MixedReplayAction::MarketDelta(delta(2, "95", 5)),
+                MixedReplayAction::BondSettlementEvidence(evidence(5)),
+            ],
+        }).unwrap();
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        assert_eq!(reserved.projection.reserved_bond_order_cash(currency).unwrap(), money(212).amount_nanos);
+        let no_aci = module.stage(&reserved, 3_u64.into()).unwrap();
+        assert_eq!(no_aci.projection.revision(), 1);
+        assert!(no_aci.depth[&instrument].book().best_ask_price().is_some());
+        let partial = module.stage(&no_aci, 4_u64.into()).unwrap();
+        assert_eq!(partial.projection.reserved_bond_cash(currency).unwrap(), money(96).amount_nanos);
+        assert_eq!(partial.projection.reserved_bond_order("bond-order").unwrap().delta, Decimal::ONE);
+        let filled = module.stage(&partial, 5_u64.into()).unwrap();
+        assert!(filled.projection.reserved_bond_order("bond-order").is_none());
+        assert_eq!(filled.projection.reserved_bond_cash(currency).unwrap(), money(197).amount_nanos);
+        assert_eq!(filled.projection.balance(currency), Some(money(500).amount_nanos));
+        assert_eq!(module.next_boundary(&filled), Some(8_u64.into()));
+        let settled = module.stage(&filled, 8_u64.into()).unwrap();
+        assert_eq!(settled.projection.balance(currency), Some(money(303).amount_nanos));
+        assert_eq!(settled.projection.position("bond-position").unwrap().quantity(), Decimal::from(2));
+        assert_eq!(settled.projection.reserved_bond_cash(currency).unwrap(), 0);
+        assert_eq!(settled.projection.revision(), 5);
+        assert!(module.next_boundary(&settled).is_none());
     }
 
     #[test]

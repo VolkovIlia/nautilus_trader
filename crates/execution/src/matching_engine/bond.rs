@@ -527,6 +527,33 @@ impl BondReplayDepth {
             order_id, event, now, max_age_ns)
     }
 
+    /// Inspect a marketable bond slice in clean-price quotation units.
+    /// No accrued interest, fee or settlement date is inferred.
+    ///
+    /// # Errors
+    /// Rejects inconsistent book, clock or native quantity.
+    pub fn preview_bond_slice(&self, order: &ReservedBondOrder,
+        now: UnixNanos, max_age_ns: u64) -> anyhow::Result<Option<FuturesFillPreview>> {
+        use nautilus_model::financial::{FuturesOrderIntent, Side, VariationFormula};
+        let limit = FuturesOrderIntent {
+            id: String::new(), position_id: order.position_id.clone(), instrument: order.limit.instrument,
+            terms_id: order.limit.terms_id.clone(), source_sha256: order.source_sha256.clone(),
+            formula: VariationFormula::PriceDifferenceCurrentPointValue,
+            side: if order.delta > Decimal::ZERO { Side::Buy } else { Side::Sell },
+            quantity: order.delta.abs(), limit: order.limit.clean_percent, fee_bound: order.fee_bound,
+            at: order.limit.trade_at, expires_at: order.expires_at.unwrap_or(order.limit.settlement_at),
+        };
+        let Some(mut preview) = preview_reserved_futures_slice(&self.depth, &limit, now, max_age_ns)?
+            else { return Ok(None); };
+        let lot = order.bond.lot_size();
+        let qty = preview.quantity.as_decimal();
+        let aligned = qty.checked_sub(qty.checked_rem(lot).context("invalid bond lot size")?)
+            .context("bond slice lot alignment overflow")?;
+        if aligned.is_zero() { return Ok(None); }
+        preview.quantity = Quantity::from_decimal_dp(aligned, 0)?;
+        Ok(Some(preview))
+    }
+
     /// Inspect a marketable cash order slice without consuming liquidity.
     ///
     /// # Errors
