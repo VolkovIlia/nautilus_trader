@@ -305,7 +305,149 @@ impl MoexIssClient {
     }
 }
 
+#[cfg(unix)]
+const MAX_ARCHIVE_BYTES: usize = MAX_HISTORY_BYTES + 64 * 1024;
+
+#[cfg(unix)]
+fn archive_metadata(security: &Security, mapping: BarMapping, from: Timestamp, to: Timestamp)
+    -> anyhow::Result<Vec<u8>> {
+    security.validate()?;
+    Ok(serde_json::to_vec(&(&security.engine, &security.market, &security.board, &security.secid,
+        mapping.bar_type.to_string(), mapping.price_precision, mapping.size_precision,
+        mapping.volume_multiplier.to_string(), from.to_string(), to.to_string()))?)
+}
+
+#[cfg(unix)]
+fn archive_put(bytes: &mut Vec<u8>, field: &[u8]) -> anyhow::Result<()> {
+    bytes.extend_from_slice(&u32::try_from(field.len())?.to_le_bytes());
+    bytes.extend_from_slice(field);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn archive_take<'a>(rest: &mut &'a [u8], len: usize) -> anyhow::Result<&'a [u8]> {
+    let (head, tail) = rest.split_at_checked(len).context("truncated ISS archive")?;
+    *rest = tail;
+    Ok(head)
+}
+
+#[cfg(unix)]
+fn archive_field<'a>(rest: &mut &'a [u8], limit: usize) -> anyhow::Result<&'a [u8]> {
+    let len = u32::from_le_bytes(archive_take(rest, 4)?.try_into()?) as usize;
+    ensure!(len <= limit, "ISS archive field exceeds budget");
+    archive_take(rest, len)
+}
+
+#[cfg(unix)]
+fn read_archive(directory: &std::path::Path, expected: &str) -> anyhow::Result<Vec<u8>> {
+    use std::{fs, io::Read};
+    ensure!(expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_digit()
+        || (b'a'..=b'f').contains(&b)), "invalid ISS archive digest");
+    let path = directory.join(format!("{expected}.isshist"));
+    let meta = fs::symlink_metadata(&path)?;
+    ensure!(meta.file_type().is_file() && meta.len() <= MAX_ARCHIVE_BYTES as u64, "invalid ISS archive file");
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(MAX_ARCHIVE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_ARCHIVE_BYTES && digest(&bytes) == expected, "ISS archive digest mismatch");
+    Ok(bytes)
+}
+
 impl IssHistory {
+    /// Persist original ISS pages as an immutable, content-addressed archive.
+    /// Retain the returned digest independently of the archive directory.
+    #[cfg(unix)]
+    pub fn persist(&self, directory: &std::path::Path, security: &Security,
+        mapping: BarMapping, from: Timestamp, to: Timestamp) -> anyhow::Result<String> {
+        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt,
+            sync::atomic::{AtomicU64, Ordering}};
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        self.replay(security, mapping, from, to, ReplayAvailability::Observed)?;
+        let mut bytes = b"ISSHIST1".to_vec();
+        archive_put(&mut bytes, &archive_metadata(security, mapping, from, to)?)?;
+        bytes.extend_from_slice(&u32::try_from(self.pages.len())?.to_le_bytes());
+        for page in &self.pages {
+            bytes.extend_from_slice(&page.received_at.as_u64().to_le_bytes());
+            archive_put(&mut bytes, &page.bytes)?;
+        }
+        ensure!(bytes.len() <= MAX_ARCHIVE_BYTES, "ISS archive exceeds budget");
+        let expected = digest(&bytes);
+        let dir = fs::File::open(directory)?;
+        ensure!(dir.metadata()?.is_dir(), "ISS archive destination must be a directory");
+        let target = directory.join(format!("{expected}.isshist"));
+        let (temporary, mut file) = (0..128).find_map(|_| {
+            let path = directory.join(format!(".isshist-{}-{}.tmp", std::process::id(),
+                NONCE.fetch_add(1, Ordering::Relaxed)));
+            match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                Ok(file) => Some(Ok((path, file))),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(error) => Some(Err(error)),
+            }
+        }).context("ISS temporary filename exhausted")??;
+        let result = (|| -> anyhow::Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            match fs::hard_link(&temporary, &target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    ensure!(read_archive(directory, &expected)? == bytes, "existing ISS archive differs");
+                    fs::File::open(&target)?.sync_all()?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            dir.sync_all()?;
+            Ok(())
+        })();
+        let cleanup = fs::remove_file(&temporary);
+        result?;
+        cleanup?;
+        dir.sync_all()?;
+        Ok(expected)
+    }
+
+    /// Reconstruct original page identities and native bars without networking.
+    #[cfg(unix)]
+    pub fn load(directory: &std::path::Path, expected: &str, security: &Security,
+        mapping: BarMapping, from: Timestamp, to: Timestamp) -> anyhow::Result<Self> {
+        let bytes = read_archive(directory, expected)?;
+        let mut rest = bytes.as_slice();
+        ensure!(archive_take(&mut rest, 8)? == b"ISSHIST1", "invalid ISS archive version");
+        ensure!(archive_field(&mut rest, 4096)? == archive_metadata(security, mapping, from, to)?,
+            "ISS archive request mismatch");
+        let count = u32::from_le_bytes(archive_take(&mut rest, 4)?.try_into()?) as usize;
+        let minutes = mapping.minutes()?;
+        ensure!((1..=1000).contains(&count) && matches!(minutes, 1 | 10 | 60) && from < to,
+            "invalid ISS archive request");
+        let tz = jiff::tz::TimeZone::get("Europe/Moscow")?;
+        let first = from.to_zoned(tz.clone()).date().to_string();
+        let last = to.to_zoned(tz).date().to_string();
+        let mut offset = 0_usize;
+        let mut total = 0_usize;
+        let mut pages = Vec::with_capacity(count);
+        let mut bars = Vec::new();
+        for _ in 0..count {
+            let received_at = UnixNanos::from(u64::from_le_bytes(archive_take(&mut rest, 8)?.try_into()?));
+            ensure!(!received_at.is_zero(), "invalid ISS receipt clock");
+            let body = archive_field(&mut rest, MAX_PAGE_BYTES)?;
+            total = total.checked_add(body.len()).context("ISS archive size overflow")?;
+            ensure!(total <= MAX_HISTORY_BYTES, "ISS archive evidence budget exceeded");
+            let mut url = security.url()?;
+            url.query_pairs_mut().append_pair("iss.meta","off").append_pair("iss.only","candles")
+                .append_pair("from",&first).append_pair("till",&last)
+                .append_pair("interval",&minutes.to_string()).append_pair("start",&offset.to_string());
+            let (rows, decoded) = decode(body, mapping, from, to, received_at)?;
+            pages.push(IssPage { url: url.to_string(), offset, received_at, sha256: digest(body), bytes: body.to_vec() });
+            offset = offset.checked_add(rows).context("ISS offset overflow")?;
+            bars.extend(decoded);
+            ensure!(bars.len() <= 1_000_000, "ISS archive bar budget exceeded");
+        }
+        ensure!(rest.is_empty(), "trailing ISS archive bytes");
+        let history = Self { bars, pages };
+        history.replay(security, mapping, from, to, ReplayAvailability::Observed)?;
+        Ok(history)
+    }
+
+
     /// Re-decode every retained original response and prove that normalized
     /// bars match. This validates content and request identity, not a licence
     /// or external signature. The trusted caller owns the evidence archive.
