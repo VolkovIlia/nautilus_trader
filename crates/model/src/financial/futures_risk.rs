@@ -193,8 +193,28 @@ impl FuturesCollateral {
     }
 }
 
+const RESERVATION_CHECKPOINT_VERSION: u32 = 1;
+const MAX_RESERVATION_CHECKPOINT_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReservationCheckpoint {
+    version: u32,
+    financial_digest: String,
+    financial_revision: u64,
+    scope: FinancialScope,
+    currency: Currency,
+    at: UnixNanos,
+    mixed_cash: bool,
+    open: BTreeMap<String, FuturesOrderIntent>,
+    cash_open: BTreeMap<String, CashOrderIntent>,
+    seen: Vec<String>,
+    fx_margin_marks: BTreeMap<String, FxMarginMark>,
+}
+
 /// In-memory reservation owner. Intents and cancellations are not journaled
-/// by FinancialProjection; this book is not a durable recovery mechanism.
+/// by FinancialProjection. A separate durable owner must atomically persist
+/// the financial archive and reservation checkpoint with trusted commitments.
 #[derive(Clone, Debug)]
 pub struct FuturesOrderReservations {
     scope: FinancialScope,
@@ -260,6 +280,88 @@ impl FuturesOrderReservations {
     pub fn new_mixed_cash(scope: FinancialScope, currency: Currency) -> anyhow::Result<Self> {
         let mut owner = Self::new(scope, currency)?;
         owner.mixed_cash = true;
+        Ok(owner)
+    }
+
+    /// Capture reservations at a validated observation boundary.
+    ///
+    /// The returned bytes and digest must be persisted atomically with the
+    /// financial archive. Retain the expected digest and clock independently
+    /// of these bytes. This API does not provide durable storage itself.
+    ///
+    /// # Errors
+    /// Rejects inconsistent ledgers, expired orders and oversized checkpoints.
+    pub fn capture_checkpoint(&self, projection: &FinancialProjection, book: &TermsBook,
+        at: UnixNanos) -> anyhow::Result<(Vec<u8>, String)> {
+        self.collateral(projection, book, at)?;
+        let financial = super::capture_financial_archive(projection, book)?;
+        let mut seen: Vec<_> = self.seen.iter().cloned().collect();
+        seen.sort_unstable();
+        let checkpoint = ReservationCheckpoint {
+            version: RESERVATION_CHECKPOINT_VERSION,
+            financial_digest: financial.blake3, financial_revision: financial.revision,
+            scope: self.scope.clone(), currency: self.currency, at,
+            mixed_cash: self.mixed_cash, open: self.open.clone(),
+            cash_open: self.cash_open.clone(), seen,
+            fx_margin_marks: self.fx_margin_marks.clone(),
+        };
+        let bytes = serde_json::to_vec(&checkpoint)?;
+        ensure!(bytes.len() <= MAX_RESERVATION_CHECKPOINT_BYTES, "reservation checkpoint too large");
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        Ok((bytes, digest))
+    }
+
+    /// Restore a checkpoint against an already verified financial projection.
+    ///
+    /// The digest and clock must come from an independently trusted durable
+    /// commitment; a digest obtained from untrusted checkpoint bytes is not
+    /// authentication. Active orders, retired identities and FX publications
+    /// are restored together. Cash and margin are recomputed, not trusted.
+    ///
+    /// # Errors
+    /// Rejects corrupt, noncanonical, mismatched or inconsistent checkpoints.
+    pub fn restore_checkpoint(bytes: &[u8], expected_digest: &str,
+        projection: &FinancialProjection, book: &TermsBook, at: UnixNanos)
+        -> anyhow::Result<Self> {
+        ensure!(bytes.len() <= MAX_RESERVATION_CHECKPOINT_BYTES
+            && blake3::hash(bytes).to_hex().as_str() == expected_digest,
+            "reservation checkpoint size or digest mismatch");
+        let checkpoint: ReservationCheckpoint = serde_json::from_slice(bytes)?;
+        ensure!(serde_json::to_vec(&checkpoint)? == bytes, "noncanonical reservation checkpoint");
+        let financial = super::capture_financial_archive(projection, book)?;
+        ensure!(checkpoint.version == RESERVATION_CHECKPOINT_VERSION
+            && checkpoint.financial_digest == financial.blake3
+            && checkpoint.financial_revision == financial.revision
+            && &checkpoint.scope == projection.scope() && checkpoint.at == at,
+            "reservation checkpoint financial identity or clock mismatch");
+        ensure!(checkpoint.open.len().saturating_add(checkpoint.cash_open.len()) <= 4096
+            && checkpoint.seen.iter().all(|id| valid_id(id))
+            && checkpoint.seen.windows(2).all(|pair| pair[0] < pair[1]),
+            "invalid reservation checkpoint identity set");
+        let mut owner = Self::new(checkpoint.scope, checkpoint.currency)?;
+        owner.mixed_cash = checkpoint.mixed_cash;
+        owner.last_at = Some(at);
+        owner.seen = checkpoint.seen.into_iter().collect();
+        let mut active_ids = HashSet::new();
+        let mut positions = HashSet::new();
+        for (key, id, position) in checkpoint.open.iter()
+            .map(|(key, order)| (key, &order.id, &order.position_id))
+            .chain(checkpoint.cash_open.iter()
+                .map(|(key, order)| (key, &order.id, &order.position_id))) {
+            ensure!(key == id && owner.seen.contains(id) && active_ids.insert(id)
+                && valid_id(position) && positions.insert(position),
+                "duplicate or invalid active reservation identity");
+        }
+        for (key, mark) in &checkpoint.fx_margin_marks {
+            mark.validate(owner.currency)?;
+            ensure!(owner.mixed_cash && key == mark.currency.code.as_str()
+                && mark.available_at <= at && projection.balance(mark.currency).is_some(),
+                "invalid restored FX collateral mark");
+        }
+        owner.open = checkpoint.open;
+        owner.cash_open = checkpoint.cash_open;
+        owner.fx_margin_marks = checkpoint.fx_margin_marks;
+        owner.collateral(projection, book, at)?;
         Ok(owner)
     }
 
@@ -1293,6 +1395,9 @@ mod tests {
         assert!(orders.reserve(&projection, &book, second.clone(), 2_u64.into()).is_err());
         assert_eq!(orders.collateral(&projection, &book, 2_u64.into()).unwrap(), snapshot);
         orders.cancel("first", 2_u64.into()).unwrap();
+        let (bytes, digest) = orders.capture_checkpoint(&projection, &book, 2_u64.into()).unwrap();
+        orders = FuturesOrderReservations::restore_checkpoint(
+            &bytes, &digest, &projection, &book, 2_u64.into()).unwrap();
         assert!(orders.reserve(&projection, &book, first, 2_u64.into()).is_err());
         assert_eq!(orders.reserve(&projection, &book, second, 2_u64.into()).unwrap().order_reserve, money(185));
         let event = |price: i64, fee: i128| FinancialEvent {
@@ -1327,6 +1432,25 @@ mod tests {
         assert_eq!(remainder.quantity, Decimal::ONE);
         assert_eq!(remainder.fee_bound, money(3));
         let snapshot = partial.collateral(&wallet, &book, 3_u64.into()).unwrap();
+        let at = 3_u64.into();
+        let (bytes, digest) = partial.capture_checkpoint(&wallet, &book, at).unwrap();
+        let archive = super::super::capture_financial_archive(&wallet, &book).unwrap();
+        let (restored_wallet, restored_book) = super::super::restore_financial_archive(
+            &archive.bytes, &archive.blake3, &scope, CashAuthority::Calculated, archive.revision).unwrap();
+        let restored = FuturesOrderReservations::restore_checkpoint(
+            &bytes, &digest, &restored_wallet, &restored_book, at).unwrap();
+        assert_eq!(restored.order("partial"), partial.order("partial"));
+        assert_eq!(restored.collateral(&restored_wallet, &restored_book, at).unwrap(), snapshot);
+        assert_eq!(restored.capture_checkpoint(&restored_wallet, &restored_book, at).unwrap(),
+            (bytes.clone(), digest.clone()));
+        assert!(FuturesOrderReservations::restore_checkpoint(
+            &bytes[..bytes.len() - 1], &digest, &wallet, &book, at).is_err());
+        assert!(FuturesOrderReservations::restore_checkpoint(
+            &bytes, &digest, &wallet, &book, 4_u64.into()).is_err());
+        assert!(FuturesOrderReservations::restore_checkpoint(
+            &bytes, &digest, &projection, &book, at).is_err());
+        partial = restored;
+        wallet = restored_wallet;
         assert_eq!(snapshot.order_reserve, money(183));
         assert_eq!(snapshot.position_initial, money(180));
         assert!(partial.execute(&mut wallet, &book, "partial", slice, 3_u64.into()).is_err());
