@@ -1350,8 +1350,12 @@ impl ExecutionEngine {
     ) -> anyhow::Result<()> {
         let hedging = self.prepare_hedging_deferred_fee(client_id, report)?;
         if !hedging.is_empty() {
+            {
+                let positions: Vec<_> = hedging.iter().map(|(position, _)| position).collect();
+                self.cache.borrow_mut().update_positions_for_fee_settlement(&positions)?;
+            }
             for (position, prior) in hedging {
-                self.persist_observed_fee_position(&position, prior, report)?;
+                self.publish_observed_fee_position(&position, prior, report);
             }
             return Ok(());
         }
@@ -1430,6 +1434,16 @@ impl ExecutionEngine {
         report: &FillReport,
     ) -> anyhow::Result<()> {
         self.cache.borrow_mut().update_position(position)?;
+        self.publish_observed_fee_position(position, prior_cycles, report);
+        Ok(())
+    }
+
+    fn publish_observed_fee_position(
+        &self,
+        position: &Position,
+        prior_cycles: Option<Money>,
+        report: &FillReport,
+    ) {
         if prior_cycles.is_some() {
             self.cache.borrow_mut().settle_position_snapshots(position, prior_cycles);
         }
@@ -1445,7 +1459,6 @@ impl ExecutionEngine {
             UUID4::new(), report.ts_event, ts_init,
         );
         self.publish_position_events(vec![PositionEvent::PositionAdjusted(event)]);
-        Ok(())
     }
 
     /// Reconciles an order status report received at runtime.
