@@ -390,6 +390,12 @@ impl FuturesOrderReservations {
                     "option conflicts with active futures order");
                 false
             }
+            FinancialAction::ReserveBondBuyback { instrument, .. } => {
+                ensure!(!self.open.values().any(|o| o.instrument == *instrument)
+                    && !self.cash_open.values().any(|o| o.instrument == *instrument),
+                    "cancel conflicting orders before issuer acceptance");
+                true
+            }
             FinancialAction::BondBuyback { instrument, paid, commission, .. } => {
                 ensure!(paid.currency == self.currency && commission.currency == self.currency
                     && paid.amount_nanos > 0 && commission.amount_nanos >= 0
