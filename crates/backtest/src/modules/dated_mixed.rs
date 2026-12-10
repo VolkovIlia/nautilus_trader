@@ -768,6 +768,17 @@ struct MixedCoreCheckpoint {
     next_sample: usize,
 }
 
+/// Local pointer to a complete scripted simulation checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedCoreHead {
+    pub generation: u64,
+    pub revision: u64,
+    pub at: UnixNanos,
+    pub digest: String,
+    pub config_digest: String,
+}
+
 #[derive(Debug)]
 struct State {
     committed: Ledger,
@@ -801,6 +812,8 @@ pub struct DatedMixedModule {
     publishing: Cell<bool>,
     #[cfg(unix)]
     recovery: RefCell<Option<(std::path::PathBuf, Option<nautilus_model::financial::RecoveryHead>)>>,
+    #[cfg(unix)]
+    core_head: RefCell<Option<MixedCoreHead>>,
 }
 // Automatic matching fees are quoted per whole native unit. Reject a
 // fractional slice instead of truncating it and understating the fee.
@@ -1296,6 +1309,8 @@ impl DatedMixedModule {
             runtime_cache: RefCell::new(None), published: Cell::new(0), publishing: Cell::new(false),
             #[cfg(unix)]
             recovery: RefCell::new(None),
+            #[cfg(unix)]
+            core_head: RefCell::new(None),
         })
     }
 
@@ -1313,7 +1328,8 @@ impl DatedMixedModule {
             && state.committed.projection.revision() == 0
             && self.recovery.borrow().is_none()
             && directory.is_dir(), "invalid mixed recovery configuration");
-        ensure!(FuturesOrderReservations::read_recovery_head(&directory)?.is_none(),
+        ensure!(FuturesOrderReservations::read_recovery_head(&directory)?.is_none()
+            && Self::read_core_head(&directory)?.is_none(),
             "mixed checkpoint directory already contains a recovery head");
         *self.recovery.borrow_mut() = Some((directory, None));
         Ok(())
@@ -1344,7 +1360,10 @@ impl DatedMixedModule {
         }
         let (bytes, digest) = self.encode_core_checkpoint(&state.committed, &state.samples,
             state.next_sample, self.published.get(), at)?;
-        Self::persist_core_bytes(directory, &bytes, &digest)?;
+        let mut head = self.core_head.borrow_mut();
+        let committed = self.commit_core_head(directory, &bytes, &digest,
+            state.committed.projection.revision(), at, head.as_ref())?;
+        *head = Some(committed);
         Ok(())
     }
 
@@ -1593,6 +1612,103 @@ impl DatedMixedModule {
         cleanup?;
         dir.sync_all()?;
         Ok(())
+    }
+
+    /// Read the local complete-core pointer. An external trusted generation
+    /// floor is required to detect rollback of the entire directory.
+    #[cfg(unix)]
+    pub fn read_core_head(directory: &std::path::Path) -> anyhow::Result<Option<MixedCoreHead>> {
+        use std::{fs, io::Read};
+        let path = directory.join("mixed-core.head");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => ensure!(meta.file_type().is_file() && meta.len() <= 4096,
+                "invalid mixed core head file"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)?.take(4097).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 4096, "mixed core head too large");
+        let head: MixedCoreHead = serde_json::from_slice(&bytes)?;
+        let valid = |digest: &str| digest.len() == 64 && digest.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        ensure!(head.generation > 0 && !head.at.is_zero() && valid(&head.digest)
+            && valid(&head.config_digest) && serde_json::to_vec(&head)? == bytes,
+            "invalid mixed core head");
+        Ok(Some(head))
+    }
+
+    // Only the acknowledged simulation owner publishes this pointer. The
+    // immutable package is synced before atomic replacement of the head.
+    #[cfg(unix)]
+    fn commit_core_head(&self, directory: &std::path::Path, bytes: &[u8], digest: &str,
+        revision: u64, at: UnixNanos, expected: Option<&MixedCoreHead>)
+        -> anyhow::Result<MixedCoreHead> {
+        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt,
+            sync::atomic::{AtomicU64, Ordering}};
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let lock = fs::OpenOptions::new().read(true).write(true).create(true)
+            .truncate(false).mode(0o600).open(directory.join("mixed-core.lock"))?;
+        lock.lock()?;
+        let current = Self::read_core_head(directory)?;
+        ensure!(current.as_ref() == expected, "mixed core head compare-and-swap conflict");
+        let config_digest = self.core_config_digest()?;
+        if let Some(prior) = expected {
+            ensure!(prior.config_digest == config_digest && prior.revision <= revision
+                && prior.at <= at, "regressing mixed core head");
+            if prior.digest == digest {
+                ensure!(prior.revision == revision && prior.at == at,
+                    "mixed core retry metadata mismatch");
+                ensure!(Self::read_core_checkpoint(directory, digest)? == bytes,
+                    "mixed core retry package mismatch");
+                fs::File::open(directory)?.sync_all()?;
+                return Ok(prior.clone());
+            }
+            ensure!(prior.at < at, "conflicting complete core at same boundary");
+        }
+        self.verify_core_checkpoint(bytes, digest, revision, at)?;
+        let generation = expected.map_or(Ok(1), |prior|
+            prior.generation.checked_add(1).context("mixed core generation overflow"))?;
+        Self::persist_core_bytes(directory, bytes, digest)?;
+        let head = MixedCoreHead { generation, revision, at, digest: digest.to_owned(), config_digest };
+        let encoded = serde_json::to_vec(&head)?;
+        let (temporary, mut file) = (0..128).find_map(|_| {
+            let path = directory.join(format!(".mixed-core-head-{}-{}.tmp",
+                std::process::id(), NONCE.fetch_add(1, Ordering::Relaxed)));
+            match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                Ok(file) => Some(Ok((path, file))),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(error) => Some(Err(error)),
+            }
+        }).context("temporary mixed core head filename exhausted")??;
+        let result = (|| -> anyhow::Result<()> {
+            file.write_all(&encoded)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, directory.join("mixed-core.head"))?;
+            fs::File::open(directory)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() { let _ = fs::remove_file(&temporary); }
+        result?;
+        Ok(head)
+    }
+
+    /// Load the latest complete scripted package, never the potentially
+    /// newer financial-only head. The supplied generation floor must come
+    /// from a trusted source independent of this directory.
+    ///
+    /// # Errors
+    /// Rejects missing, stale, corrupt or incompatible checkpoints.
+    #[cfg(unix)]
+    pub fn load_latest_core_checkpoint(&self, directory: &std::path::Path,
+        minimum_generation: u64) -> anyhow::Result<(MixedCoreHead, Vec<u8>)> {
+        let head = Self::read_core_head(directory)?.context("missing complete mixed core head")?;
+        ensure!(head.generation >= minimum_generation && head.config_digest == self.core_config_digest()?,
+            "stale or foreign complete mixed core head");
+        let bytes = Self::read_core_checkpoint(directory, &head.digest)?;
+        self.verify_core_checkpoint(&bytes, &head.digest, head.revision, head.at)?;
+        Ok((head, bytes))
     }
 
     /// Read a content-addressed core package. This verifies byte integrity,
@@ -5180,7 +5296,14 @@ mod tests {
             let restored = DatedMixedModule::read_core_checkpoint(directory.path(), &digest).unwrap();
             assert_eq!(restored, bytes);
             module.verify_core_checkpoint(&restored, &digest, 1, at).unwrap();
-            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+            let (head, latest) = module.load_latest_core_checkpoint(directory.path(), 1).unwrap();
+            assert_eq!(head.generation, 1);
+            assert_eq!(head.digest, digest);
+            assert_eq!(latest, bytes);
+            assert!(module.load_latest_core_checkpoint(directory.path(), 2).is_err());
+            assert!(module.commit_core_head(directory.path(), &bytes, &digest, 1, at, None).is_err());
+            assert_eq!(module.commit_core_head(directory.path(), &bytes, &digest, 1, at, Some(&head)).unwrap(), head);
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 3);
             assert!(DatedMixedModule::read_core_checkpoint(directory.path(), "../invalid").is_err());
             let target = directory.path().join(format!("{digest}.mixed-core"));
             std::fs::write(&target, b"damaged").unwrap();
