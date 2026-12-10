@@ -5340,7 +5340,11 @@ impl Cache {
             anyhow::ensure!(database.supports_atomic_fee_settlement(),
                 "backing does not support atomic fee settlement");
             // No ordinary queued writes are allowed on this path.
-            database.commit_fee_settlement(&account, positions)?;
+            let previous_positions: Vec<_> = positions.iter().map(|position| {
+                self.positions.get(&position.id).expect("validated position")
+                    .borrow().clone()
+            }).collect();
+            database.commit_fee_settlement(&account, positions, &previous_positions)?;
         }
         self.apply_fee_settlement_positions(positions);
         self.cache_account_owned(account);
