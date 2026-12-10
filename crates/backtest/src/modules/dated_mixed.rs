@@ -1743,6 +1743,34 @@ impl DatedMixedModule {
         Ok(Some(committed))
     }
 
+    /// Resume up to a caller-specified number of complete boundaries.
+    /// Each successful step is durable; failures leave the last committed
+    /// head available for recovery. No native strategy runtime is resumed.
+    ///
+    /// # Errors
+    /// Rejects invalid budgets, stale checkpoints and failed replay steps.
+    #[cfg(unix)]
+    pub fn resume_latest_core(&self, directory: &std::path::Path,
+        minimum_generation: u64, max_steps: usize)
+        -> anyhow::Result<(MixedCoreHead, MixedRunReport)> {
+        ensure!((1..=100_000).contains(&max_steps), "invalid mixed recovery step budget");
+        let (mut head, _) = self.load_latest_core_checkpoint(directory, minimum_generation)?;
+        for _ in 0..max_steps {
+            let Some(next) = self.resume_latest_core_step(directory, head.generation)? else { break; };
+            head = next;
+        }
+        let bytes = Self::read_core_checkpoint(directory, &head.digest)?;
+        let (ledger, samples, next_sample, published) = self.decode_core_checkpoint(
+            &bytes, &head.digest, head.revision, head.at)?;
+        ensure!(ledger.runtime_orders.is_empty() && ledger.notifications.is_empty()
+            && published == 0, "strategy runtime checkpoint requires native recovery");
+        let complete = next_sample == self.samples.len()
+            && self.next_boundary(&ledger).is_none();
+        Ok((head, MixedRunReport { account: self.account, revision: ledger.projection.revision(),
+            samples, failed: false, cash_default_nanos: None,
+            margin_calls: ledger.margin_calls, complete }))
+    }
+
     /// Read a content-addressed core package. This verifies byte integrity,
     /// not semantic compatibility; use verify_core_checkpoint before resuming.
     ///
@@ -5347,6 +5375,11 @@ mod tests {
             assert_eq!(resumed.projection.balance(currency), Some(money(113).amount_nanos));
             assert!(module.resume_latest_core_step(directory.path(), 4).is_err());
             assert!(module.resume_latest_core_step(directory.path(), 3).unwrap().is_none());
+            let (done, report) = module.resume_latest_core(directory.path(), 3, 10).unwrap();
+            assert_eq!(done, final_head);
+            assert!(report.complete);
+            assert_eq!(report.revision, 2);
+            assert!(module.resume_latest_core(directory.path(), 3, 0).is_err());
             assert!(DatedMixedModule::read_core_checkpoint(directory.path(), "../invalid").is_err());
             let target = directory.path().join(format!("{digest}.mixed-core"));
             std::fs::write(&target, b"damaged").unwrap();
