@@ -1129,15 +1129,15 @@ impl ExecutionEngine {
             };
             if ready {
                 self.reconcile_fill_report(&report);
-            } else if let Err(error) = self.finalize_observed_open_position_fee(batch.client_id, &report) {
+            } else if let Err(error) = self.finalize_observed_position_fee(batch.client_id, &report) {
                 log::warn!("Deferred execution fee reconciliation: {error:#}");
             }
         }
         Ok(())
     }
 
-    // Admit opening, increasing and strictly reducing fills in a single
-    // equity cycle. Full closes and reversals await archived fee settlement.
+    // Admit opening, increasing and reducing fills (including full closes)
+    // in a single equity cycle. Reversals await split fee settlement.
     fn apply_observed_quantity_without_fee(
         &mut self,
         client_id: ClientId,
@@ -1186,7 +1186,7 @@ impl ExecutionEngine {
                 if !position.is_open() || position.account_id != fact.account_id
                     || position.instrument_id != fact.instrument_id
                     || (position.is_opposite_side(fact.order_side)
-                        && fact.last_qty >= position.quantity)
+                        && fact.last_qty > position.quantity)
                     || (order.is_reduce_only() && !position.is_opposite_side(fact.order_side))
                     || position.replay_closed_cycles().map_or(true, |cycles| !cycles.is_empty())
                 {
@@ -1210,9 +1210,9 @@ impl ExecutionEngine {
         self.handle_event(&OrderEventAny::Filled(fill));
     }
 
-    // Initially restrict deferred fee reconciliation to a single open cycle.
+    // Reconcile deferred fees in a single open or closed cycle.
     // Archived cycles and split executions require coordinated settlement.
-    fn finalize_observed_open_position_fee(
+    fn finalize_observed_position_fee(
         &self,
         client_id: ClientId,
         report: &FillReport,
@@ -1233,7 +1233,7 @@ impl ExecutionEngine {
             }
             let Some(position_id) = cache.position_id(&order_id) else { return Ok(()); };
             let Some(position) = cache.position(position_id) else { return Ok(()); };
-            if !position.is_open() || position.account_id != report.account_id {
+            if position.account_id != report.account_id {
                 return Ok(());
             }
             let fragments = position.fill_fragments(order_id, report.trade_id);
