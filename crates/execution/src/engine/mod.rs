@@ -1175,6 +1175,7 @@ impl ExecutionEngine {
         );
         anyhow::ensure!(status.reports_complete(),
             "incomplete startup mass status for execution fact source {client_id}");
+        self.execution_facts.verify_mass_status(client_id, status)?;
         Ok(())
     }
 
