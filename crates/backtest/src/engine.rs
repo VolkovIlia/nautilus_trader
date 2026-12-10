@@ -85,6 +85,22 @@ use crate::{
 
 const CALLBACK_DRAIN_BUDGET: usize = 1024;
 
+type MixedStrategyMemory = Vec<(StrategyId, IndexMap<String, Vec<u8>>)>;
+ 
+/// Runtime and explicit user-owned strategy memory at one checkpoint boundary.
+/// Subscriptions and timers must be recreated by recovery-aware startup code.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MixedStrategyCheckpoint {
+    version: u32,
+    at: UnixNanos,
+    revision: u64,
+    runtime: Vec<u8>,
+    runtime_digest: String,
+    strategies: MixedStrategyMemory,
+}
+
+
 /// Explicit strategy-side handle for an isolated dated futures venue.
 /// The normal generic order cache is deliberately not mutated by this API.
 /// Call from strategy or timer callbacks on the simulation thread.
@@ -661,16 +677,71 @@ impl BacktestEngine {
     pub fn run_recovered_mixed_runtime(&mut self, runtime: &MixedRuntimeCommands,
         bytes: &[u8], digest: &str, revision: u64, at: UnixNanos, end: UnixNanos,
         run_config_id: Option<String>) -> anyhow::Result<()> {
+        self.run_recovered_mixed_runtime_inner(runtime, bytes, digest, revision, at, end,
+            run_config_id, None)
+    }
+
+    /// Capture strategy-owned memory with the native runtime at a caller-established
+    /// quiescent boundary. Save callbacks must be side-effect free. Strategy startup
+    /// must recreate subscriptions and timers and must not duplicate historical orders.
+    pub fn capture_mixed_strategy_checkpoint(&self, runtime: &MixedRuntimeCommands,
+        revision: u64) -> anyhow::Result<(Vec<u8>, String)> {
+        anyhow::ensure!(self.run_id.is_some() && self.run_finished.is_none()
+            && !self.mixed_recovery_failed && self.venues.len() == 1 && self.data_len == 0
+            && data_cmd_queue_is_empty() && trading_cmd_queue_is_empty(),
+            "mixed strategy checkpoint requires an active quiescent scheduled engine");
+        let exchange = runtime.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        anyhow::ensure!(self.venues.values().any(|venue| Rc::ptr_eq(venue, &exchange)),
+            "mixed runtime does not belong to this engine");
+        let at = self.kernel.clock.try_borrow()?.timestamp_ns();
+        let (bytes, digest) = runtime.capture_checkpoint()?;
+        runtime.verify_checkpoint(&bytes, &digest, revision, at)?;
+        let strategies = nautilus_system::trader::Trader::capture_backtest_strategy_state(&self.kernel.trader)?;
+        anyhow::ensure!(data_cmd_queue_is_empty() && trading_cmd_queue_is_empty(),
+            "strategy save callback queued commands");
+        let (after, after_digest) = runtime.capture_checkpoint()?;
+        anyhow::ensure!(after == bytes && after_digest == digest,
+            "strategy save callback changed mixed runtime");
+        let package = MixedStrategyCheckpoint { version: 1, at, revision, runtime: bytes,
+            runtime_digest: digest, strategies };
+        let bytes = serde_json::to_vec(&package)?;
+        anyhow::ensure!(bytes.len() <= 1536 * 1024 * 1024, "mixed strategy checkpoint too large");
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        Ok((bytes, digest))
+    }
+
+    /// Resume a checkpoint with explicitly recovery-aware strategies. Strategy
+    /// load callbacks run before on_start; on_start must recreate future-only
+    /// subscriptions and timers. Arbitrary callback or timer images are not supported.
+    pub fn run_recovered_mixed_strategy(&mut self, runtime: &MixedRuntimeCommands,
+        bytes: &[u8], digest: &str, revision: u64, at: UnixNanos, end: UnixNanos,
+        run_config_id: Option<String>) -> anyhow::Result<()> {
+        anyhow::ensure!(bytes.len() <= 1536 * 1024 * 1024
+            && blake3::hash(bytes).to_hex().as_str() == digest,
+            "mixed strategy checkpoint size or digest mismatch");
+        let package: MixedStrategyCheckpoint = serde_json::from_slice(bytes)?;
+        anyhow::ensure!(package.version == 1 && package.at == at && package.revision == revision,
+            "mixed strategy checkpoint metadata mismatch");
+        self.run_recovered_mixed_runtime_inner(runtime, &package.runtime, &package.runtime_digest,
+            revision, at, end, run_config_id, Some(package.strategies))
+    }
+
+    fn run_recovered_mixed_runtime_inner(&mut self, runtime: &MixedRuntimeCommands,
+        bytes: &[u8], digest: &str, revision: u64, at: UnixNanos, end: UnixNanos,
+        run_config_id: Option<String>, strategy_memory: Option<MixedStrategyMemory>) -> anyhow::Result<()> {
         anyhow::ensure!(self.run_id.is_none() && !self.mixed_recovery_failed
             && self.venues.len() == 1 && self.data_len == 0 && at < end
             && !self.kernel.is_event_store_replay_configured(),
             "mixed runtime recovery requires a fresh dedicated scheduled engine");
         {
             let trader = self.kernel.trader.borrow();
-            anyhow::ensure!(trader.actor_ids().into_iter().next().is_none()
-                && trader.strategy_ids().into_iter().next().is_none()
-                && trader.exec_algorithm_ids().into_iter().next().is_none(),
-                "strategy/actor recovery requires an explicit state protocol");
+            anyhow::ensure!(trader.actor_ids().is_empty() && trader.exec_algorithm_ids().is_empty(),
+                "actor/algorithm recovery requires an explicit state protocol");
+            let ids = trader.strategy_ids();
+            anyhow::ensure!(match &strategy_memory {
+                Some(states) => ids.iter().eq(states.iter().map(|(id, _)| id)),
+                None => ids.is_empty(),
+            }, "mixed strategy recovery registration mismatch");
         }
         let exchange = runtime.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
         let handle: Rc<dyn crate::modules::SimulationModule> = runtime.module.clone();
@@ -700,6 +771,11 @@ impl BacktestEngine {
                     venue.open_module_portfolios(&portfolio, at)?;
                 }
                 engine.set_scheduled_module_timers(at)?;
+                if let Some(states) = strategy_memory {
+                    nautilus_system::trader::Trader::restore_backtest_strategy_state(&engine.kernel.trader, states)?;
+                    anyhow::ensure!(data_cmd_queue_is_empty() && trading_cmd_queue_is_empty(),
+                        "strategy load callback queued commands before startup");
+                }
                 engine.start_trader()?;
                 engine.run_batch(Some(at), Some(end), None, false)
             })();
