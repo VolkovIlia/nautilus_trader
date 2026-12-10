@@ -1,0 +1,125 @@
+//! Process-local admission index for commission-aware execution observations.
+//! Durable source journals remain authoritative; this index is not a financial ledger.
+use std::collections::HashMap;
+use anyhow::ensure;
+use nautilus_model::{
+    identifiers::{AccountId, ClientId, InstrumentId, TradeId},
+    reports::{ExecutionFillFact, FillCommission},
+};
+use nautilus_common::messages::execution::ExecutionFactBatch;
+
+type Key = (AccountId, InstrumentId, TradeId);
+const MAX_FACTS: usize = 1_000_000;
+
+#[derive(Default)]
+pub(super) struct ExecutionFactIndex {
+    facts: HashMap<Key, (ClientId, ExecutionFillFact)>,
+}
+
+fn same_execution(a: &ExecutionFillFact, b: &ExecutionFillFact) -> bool {
+    a.account_id == b.account_id && a.instrument_id == b.instrument_id
+        && a.venue_order_id == b.venue_order_id && a.trade_id == b.trade_id
+        && a.order_side == b.order_side && a.last_qty == b.last_qty
+        && a.last_px == b.last_px && a.liquidity_side == b.liquidity_side
+        && a.client_order_id == b.client_order_id && a.venue_position_id == b.venue_position_id
+        && a.ts_event == b.ts_event
+}
+
+fn advances(old: FillCommission, new: FillCommission) -> anyhow::Result<bool> {
+    use FillCommission::{Unknown, Provisional, Final};
+    if old == new { return Ok(false); }
+    match (old, new) {
+        (Unknown, Provisional(_) | Final(_)) => Ok(true),
+        (Provisional(a), Provisional(b) | Final(b)) => {
+            ensure!(a.currency == b.currency, "execution commission currency changed");
+            Ok(true)
+        }
+        (Provisional(_) | Final(_), Unknown) | (Final(_), Provisional(_)) => Ok(false),
+        (Final(_), Final(_)) => anyhow::bail!("final execution commission changed; explicit correction required"),
+        (Unknown, Unknown) => Ok(false),
+    }
+}
+
+impl ExecutionFactIndex {
+    pub(super) fn clear(&mut self) { self.facts.clear(); }
+
+    /// Validate the entire batch before changing the index. Return only new
+    /// trades and genuine commission transitions, preserving source order.
+    pub(super) fn admit(&mut self, batch: &ExecutionFactBatch) -> anyhow::Result<ExecutionFactBatch> {
+        batch.validate()?;
+        let mut delta = Vec::new();
+        let mut additions = 0_usize;
+        for fact in &batch.facts {
+            let key = (fact.account_id, fact.instrument_id, fact.trade_id);
+            if let Some((source, prior)) = self.facts.get(&key) {
+                ensure!(*source == batch.client_id && same_execution(prior, fact),
+                    "retained execution identity or source changed");
+                if fact.ts_init < prior.ts_init {
+                    // Older snapshots cannot upgrade or replace newer fee authority.
+                    ensure!(!advances(prior.commission, fact.commission)?,
+                        "stale execution commission transition");
+                    continue;
+                }
+                if advances(prior.commission, fact.commission)? {
+                    delta.push(fact.clone());
+                }
+            } else {
+                additions += 1;
+                delta.push(fact.clone());
+            }
+        }
+        ensure!(self.facts.len().saturating_add(additions) <= MAX_FACTS,
+            "execution observation index capacity exceeded");
+        for fact in &delta {
+            self.facts.insert((fact.account_id, fact.instrument_id, fact.trade_id),
+                (batch.client_id, fact.clone()));
+        }
+        Ok(ExecutionFactBatch { client_id: batch.client_id, facts: delta })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_model::{enums::{LiquiditySide, OrderSide},
+        identifiers::VenueOrderId, types::{Currency, Money, Price, Quantity}};
+
+    fn batch() -> ExecutionFactBatch {
+        ExecutionFactBatch { client_id: ClientId::from("TEST"), facts: vec![ExecutionFillFact {
+            account_id: AccountId::from("TEST-001"), instrument_id: InstrumentId::from("SBER.MOEX"),
+            venue_order_id: VenueOrderId::from("order"), trade_id: TradeId::from("trade"),
+            order_side: OrderSide::Buy, last_qty: Quantity::from("10"), last_px: Price::from("100"),
+            commission: FillCommission::Unknown, liquidity_side: LiquiditySide::NoLiquiditySide,
+            client_order_id: None, venue_position_id: None, ts_event: 10_u64.into(), ts_init: 11_u64.into(),
+        }] }
+    }
+
+    #[test]
+    fn deduplicates_and_accepts_final_fee_once() {
+        let mut index = ExecutionFactIndex::default();
+        let mut b = batch();
+        assert_eq!(index.admit(&b).unwrap().facts.len(), 1);
+        assert!(index.admit(&b).unwrap().facts.is_empty());
+        b.facts[0].commission = FillCommission::Final(Money::new(1.0, Currency::USD()));
+        b.facts[0].ts_init = 12_u64.into();
+        assert_eq!(index.admit(&b).unwrap().facts.len(), 1);
+        assert!(index.admit(&b).unwrap().facts.is_empty());
+        assert!(index.admit(&batch()).unwrap().facts.is_empty());
+        b.facts[0].commission = FillCommission::Final(Money::new(2.0, Currency::USD()));
+        assert!(index.admit(&b).is_err());
+    }
+
+    #[test]
+    fn conflicting_batch_does_not_admit_other_trades() {
+        let mut index = ExecutionFactIndex::default();
+        let mut b = batch();
+        index.admit(&b).unwrap();
+        let mut new = b.facts[0].clone();
+        new.trade_id = TradeId::from("new");
+        b.facts[0].last_qty = Quantity::from("20");
+        b.facts.insert(0, new.clone());
+        assert!(index.admit(&b).is_err());
+        b.facts = vec![new];
+        assert_eq!(index.admit(&b).unwrap().facts.len(), 1);
+    }
+}
