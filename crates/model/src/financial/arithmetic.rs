@@ -81,6 +81,22 @@ pub(super) fn scaled(
     signed(multiply(&top)?, negative)
 }
 
+// Exact positive rational quotient and remainder. The remainder/total
+// fraction is the share of the original basis represented by discarded units.
+pub(super) fn split_unit_parts(quantity: Decimal, numerator: u64, denominator: u64,
+    increment: Decimal) -> anyhow::Result<(u128, u128, u128)> {
+    ensure!(quantity > Decimal::ZERO && numerator > 0 && denominator > 0
+        && increment > Decimal::ZERO, "invalid split unit factors");
+    let mut top = [quantity.mantissa().unsigned_abs(), u128::from(numerator),
+        power(increment.scale())?];
+    let mut bottom = [power(quantity.scale())?, u128::from(denominator),
+        increment.mantissa().unsigned_abs()];
+    reduce(&mut top, &mut bottom);
+    let n = multiply(&top)?;
+    let d = multiply(&bottom)?;
+    Ok((n / d, n % d, n))
+}
+
 // Conservative rounding for collateral only: exact integer factor
 // cancellation, then floor in the declared cash precision.
 pub(super) fn scaled_floor_nonnegative(numerator: &[Decimal], scale: u32) -> anyhow::Result<i128> {
