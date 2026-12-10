@@ -1164,7 +1164,12 @@ impl FinancialProjection {
         for (currency, reserved) in reserves {
             let remaining = staged.get(&currency).or_else(|| self.balances.get(&currency))
                 .context("opening cash unavailable for financial reserve")?;
-            ensure!(*remaining >= reserved, "insufficient cash after financial reserves");
+            // Clearing is a mandatory settlement, not a discretionary purchase.
+            // Post its actual cash effect even if it impairs existing collateral;
+            // the reservation stays outstanding and the clearing report exposes
+            // the deficit. Other admissions still require full reserve coverage.
+            ensure!(matches!(&event.action, FinancialAction::Clearing { .. })
+                || *remaining >= reserved, "insufficient cash after financial reserves");
         }
         if let Some(key) = &pending_remove {
             let pending = self.pending_bonds.get(key).context("missing pending bond execution")?;

@@ -25,8 +25,8 @@ use rust_decimal::Decimal;
 use crate::{identifiers::InstrumentId, types::Currency};
 use super::{
     CashAuthority, ExactMoney, FinancialAction, FinancialEvent, FinancialProjection,
-    FinancialReceipt, FinancialScope, MarginKind, PositionTreatment, QuantityUnit,
-    QuoteConvention, Side, TermsBook, VariationFormula,
+    FinancialReceipt, FinancialScope, FuturesOrderReservations, PositionTreatment, QuantityUnit,
+    QuoteConvention, TermsBook, VariationFormula,
 };
 
 /// Explicit clearing publication. Its source must be authenticated by the
@@ -126,6 +126,18 @@ impl FuturesClearingSchedule {
     /// financial or evidence inconsistencies.
     pub fn advance(&mut self, projection: &mut FinancialProjection, book: &TermsBook, at: UnixNanos)
         -> anyhow::Result<FuturesClearingResult> {
+        let reservations = FuturesOrderReservations::new(self.scope.clone(), self.currency)?;
+        self.advance_with_reservations(projection, &reservations, book, at)
+    }
+
+    /// Apply clearing with the actual outstanding order book. Initial deficit
+    /// includes cancellable order reserves; maintenance deficit excludes them
+    /// but includes cash-backed premium obligations and short option margin.
+    /// The order book is read-only and remains available for cancellation.
+    pub fn advance_with_reservations(
+        &mut self, projection: &mut FinancialProjection, reservations: &FuturesOrderReservations,
+        book: &TermsBook, at: UnixNanos,
+    ) -> anyhow::Result<FuturesClearingResult> {
         let session = self.sessions.get(self.next).context("no pending futures clearing")?;
         ensure!(at == session.at && projection.scope() == &self.scope
             && projection.cash_authority() == CashAuthority::Calculated,
@@ -156,8 +168,6 @@ impl FuturesClearingSchedule {
         positions.sort_unstable_by(|a, b| a.0.cmp(b.0));
         ensure!(positions.len() <= 4096, "clearing position budget exceeded");
         let zero = ExactMoney { currency: self.currency, amount_nanos: 0 };
-        let mut initial = zero;
-        let mut maintenance = zero;
         let mut variation = zero;
         let mut sequence = projection.last_sequence().unwrap_or(0);
         let mut revision = projection.revision();
@@ -168,10 +178,6 @@ impl FuturesClearingSchedule {
                 | PositionTreatment::MarginedOption(formula) if formula == mark.formula),
                 "clearing variation formula differs from retained position");
             let terms = book.resolve(mark.instrument, at, mark.available_at)?;
-            let side = if position.quantity() > Decimal::ZERO { Side::Buy } else { Side::Sell };
-            let qty = position.quantity().abs();
-            initial = initial.checked_add(terms.money.margin(side, MarginKind::Initial, qty, QuantityUnit::Native)?)?;
-            maintenance = maintenance.checked_add(terms.money.margin(side, MarginKind::Maintenance, qty, QuantityUnit::Native)?)?;
             let (_, effects) = position.prepare_clearing(terms.money, at, mark.price)?;
             variation = variation.checked_add(effects.consideration)?;
             sequence = sequence.checked_add(1).context("clearing sequence overflow")?;
@@ -199,11 +205,13 @@ impl FuturesClearingSchedule {
                 amount_nanos: margin.amount_nanos.checked_sub(expected)
                     .context("clearing collateral deficit overflow")?.max(0) })
         };
+        let collateral = reservations.collateral(&staged, book, at)?;
+        let maintenance_required = collateral.position_maintenance.checked_add(collateral.premium_reserve)?;
         let result = FuturesClearingResult {
             session_id: session.id.clone(), at, receipts, variation,
-            cash_after: ExactMoney { currency: self.currency, amount_nanos: expected },
-            initial_margin: initial, maintenance_margin: maintenance,
-            initial_deficit: deficit(initial)?, maintenance_deficit: deficit(maintenance)?,
+            cash_after: collateral.cash,
+            initial_margin: collateral.position_initial, maintenance_margin: collateral.position_maintenance,
+            initial_deficit: deficit(collateral.required)?, maintenance_deficit: deficit(maintenance_required)?,
         };
         let next = self.next.checked_add(1).context("clearing cursor overflow")?;
         *projection = staged;
@@ -280,6 +288,57 @@ mod tests {
         projection.apply(&book, fill(&scope, instrument, 3, 4, "long", -1, 120)).unwrap();
         assert_eq!(projection.balance(money(0).currency), Some(money(1200).amount_nanos));
         assert_eq!(projection.position("long").unwrap().quantity(), Decimal::ZERO);
+    }
+
+    #[test]
+    fn clearing_posts_loss_through_premium_reserve_and_reports_live_order_collateral() {
+        use crate::financial::{DeferredOptionFill, FuturesOrderIntent, PremiumFunding, Side};
+
+        let (scope, instrument, original_book) = fixture();
+        let option: InstrumentId = "OPT.MOEX".parse().unwrap();
+        let future_terms = original_book.get("future").unwrap().clone();
+        let mut option_terms = future_terms.clone();
+        option_terms.id = "option".into();
+        option_terms.instrument = option;
+        option_terms.money.quotation = QuoteConvention::CurrencyPerUnit;
+        let book = TermsBook::new(vec![future_terms, option_terms]).unwrap();
+        let currency = money(0).currency;
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![money(400)]).unwrap();
+        projection.apply(&book, fill(&scope, instrument, 1, 2, "short", -1, 100)).unwrap();
+        let premium = FinancialEvent {
+            event_id: "premium-fill".into(), sequence: 2, expected_revision: 1,
+            action: FinancialAction::DeferredOptionFill(DeferredOptionFill {
+                claim_id: "premium".into(), position_id: "option".into(), instrument: option,
+                terms_id: "option".into(), trade_id: "option-trade".into(),
+                delta: Decimal::ONE, price: Decimal::from(50), commission: money(0),
+                payment_at: 10_u64.into(), funding: PremiumFunding::FullCash,
+            }),
+            ..fill(&scope, instrument, 2, 2, "unused", 1, 100)
+        };
+        projection.apply(&book, premium).unwrap();
+        let mut orders = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
+        orders.reserve(&projection, &book, FuturesOrderIntent {
+            id: "resting".into(), position_id: "resting-long".into(), instrument,
+            terms_id: "future".into(), source_sha256: "a".repeat(64),
+            formula: VariationFormula::PriceDifferenceCurrentPointValue, side: Side::Buy,
+            quantity: Decimal::ONE, limit: Decimal::from(100), fee_bound: money(5),
+            at: 2_u64.into(), expires_at: 5_u64.into(),
+        }, 2_u64.into()).unwrap();
+        let mut schedule = FuturesClearingSchedule::new(scope, currency,
+            vec![session(instrument, 3, 137)]).unwrap();
+        let result = schedule.advance_with_reservations(&mut projection, &orders, &book, 3_u64.into()).unwrap();
+        assert_eq!(result.variation, money(-370));
+        assert_eq!(result.cash_after, money(30));
+        assert_eq!(result.initial_margin, money(180));
+        assert_eq!(result.maintenance_margin, money(120));
+        assert_eq!(result.initial_deficit, money(355));
+        assert_eq!(result.maintenance_deficit, money(140));
+        assert_eq!(projection.reserved_premium_cash(currency).unwrap(), money(50).amount_nanos);
+        assert!(orders.order("resting").is_some());
+        assert_eq!(projection.revision(), 3);
+        assert_eq!(schedule.applied_count(), 1);
+        assert!(schedule.advance_with_reservations(&mut projection, &orders, &book, 3_u64.into()).is_err());
     }
 
     #[test]

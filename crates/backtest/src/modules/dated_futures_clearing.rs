@@ -1897,7 +1897,8 @@ impl DatedFuturesClearingModule {
         }
         self.apply_option_fills(&mut next, at)?;
         if next.clearing.next_deadline() == Some(at) {
-            next.last_clearing = Some(next.clearing.advance(&mut next.projection, &self.book, at)?);
+            next.last_clearing = Some(next.clearing.advance_with_reservations(
+                &mut next.projection, &next.reservations, &self.book, at)?);
             self.assess_clearing_margin(&mut next, at)?;
             if self.matching.as_ref().is_some_and(|config| config.liquidate)
                 && self.cash_maintenance_breach(&next, at)? && !self.market_due(&next, at) {
