@@ -5334,6 +5334,10 @@ impl Cache {
                     && current.side == position.side,
                 "position identity or quantity changed during fee settlement",
             );
+            // Enforce the same replay contract even without a database. The
+            // ordinary settlement path may resolve an unknown fee or repair
+            // its derived projection, but must never correct a final fee.
+            current.validate_fee_replacement(position)?;
         }
 
         Ok(())

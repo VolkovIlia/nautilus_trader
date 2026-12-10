@@ -7338,6 +7338,47 @@ fn test_try_position_when_empty(cache: Cache) {
 }
 
 #[rstest]
+fn test_in_memory_fee_settlement_rejects_final_correction_and_stale_projection(
+    mut cache: Cache,
+    audusd_sim: CurrencyPair,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+    let mut fill = OrderFilledSpec::builder()
+        .position_id(PositionId::from("P-FEE-TEST"))
+        .build();
+    fill.commission = None;
+    let original = Position::new(&instrument, fill.clone());
+    cache.add_position(&original, OmsType::Netting).unwrap();
+
+    let previous = Money::from("2 USD");
+    let corrected = Money::from("3 USD");
+    let mut settled = original.clone();
+    settled
+        .finalize_execution_commission(fill.client_order_id, fill.trade_id, previous)
+        .unwrap();
+    cache.update_positions_for_fee_settlement(&[&settled]).unwrap();
+    cache.update_positions_for_fee_settlement(&[&settled]).unwrap();
+
+    // A prepared explicit correction is still not authorized by the
+    // ordinary fee-settlement path, even though its exposure is unchanged.
+    let plan = Position::prepare_execution_fee_correction(
+        &fill, previous, corrected, &[&settled],
+    ).unwrap();
+    assert!(cache.update_positions_for_fee_settlement(&[&plan[0].replacement]).is_err());
+    assert!(cache.update_positions_for_fee_settlement(&[&original]).is_err());
+
+    let mut forged = settled.clone();
+    forged.realized_pnl = Some(Money::from("100 USD"));
+    assert!(cache.update_positions_for_fee_settlement(&[&forged]).is_err());
+
+    let current = cache.position(&settled.id).unwrap();
+    assert_eq!(
+        serde_json::to_value(&*current).unwrap(),
+        serde_json::to_value(&settled).unwrap(),
+    );
+}
+
+#[rstest]
 fn test_position_when_some(mut cache: Cache, audusd_sim: CurrencyPair) {
     let audusd_sim = InstrumentAny::CurrencyPair(audusd_sim);
     let order = OrderTestBuilder::new(OrderType::Market)
