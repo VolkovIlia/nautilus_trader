@@ -143,7 +143,8 @@ pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerfor
         let sigma = (m2.max(0.0) / f64::from(count - 1)).sqrt();
         let downside = (downside_sq / f64::from(count)).sqrt();
         annualized_volatility = finite(sigma * annual);
-        if sigma > f64::EPSILON * mean.abs().max(1.0) {
+        // Use a relative threshold, not an absolute unit-return floor.
+        if sigma > f64::EPSILON * mean.abs() {
             sharpe = finite(mean / sigma * annual);
         }
         if downside > 0.0 {
@@ -185,6 +186,19 @@ mod tests {
         close(result.sortino.unwrap(), mean / (0.25 / 3.0_f64.sqrt()) * annual);
         close(result.annualized_volatility.unwrap(), sigma * annual);
         close(result.calmar.unwrap(), result.cagr.unwrap() / 0.25);
+    }
+
+    #[test]
+    fn mixed_performance_preserves_small_nonzero_return_volatility() {
+        let capital = 1_000_000_000_000_000_000_i128;
+        let result = analyze(&[
+            point(0, capital),
+            point(1, capital + 1),
+            point(2, capital + 3),
+        ]).unwrap();
+        assert_eq!(result.pnl_nanos, 3);
+        assert!(result.annualized_volatility.unwrap() > 0.0);
+        close(result.sharpe.unwrap(), 3.0 / 2.0_f64.sqrt() * 365.25_f64.sqrt());
     }
 
     #[test]
