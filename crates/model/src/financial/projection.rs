@@ -18,7 +18,7 @@
 //! This is not the live execution engine or a durable broker journal. The caller
 //! must authenticate source evidence before admission and persist events itself.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
@@ -89,6 +89,9 @@ pub enum FinancialAction {
         terms_id: String,
         numerator: u64,
         denominator: u64,
+        /// Actual same-boundary compensation, keyed by retained position cycle.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        cash_in_lieu: BTreeMap<String, ExactMoney>,
     },
     DetachRight(Entitlement),
     PayRight(ClaimPayment),
@@ -981,7 +984,7 @@ impl FinancialProjection {
                 replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
                 effects(effect)
             }
-            FinancialAction::StockSplit { instrument, previous_terms_id, terms_id, numerator, denominator } => {
+            FinancialAction::StockSplit { instrument, previous_terms_id, terms_id, numerator, denominator, cash_in_lieu } => {
                 ensure!(self.authority == CashAuthority::Calculated && *numerator > 0
                     && *denominator > 0 && numerator != denominator, "invalid stock split ratio or authority");
                 let old = book.get(previous_terms_id).context("missing stock split predecessor terms")?;
@@ -998,13 +1001,18 @@ impl FinancialProjection {
                     .filter(|(_, record)| record.state.instrument() == *instrument && !record.state.quantity().is_zero())
                     .collect();
                 positions.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                let mut remaining = cash_in_lieu.clone();
+                let mut payments = Vec::new();
                 for (id, prior) in positions {
                     ensure!(&prior.terms_id == previous_terms_id, "stock split position predecessor mismatch");
-                    let state = prior.state.prepare_stock_split(old.money, terms.money, event.effective_at,
-                        *numerator, *denominator)?;
+                    let (state, payment) = prior.state.prepare_stock_split_with_cash(
+                        old.money, terms.money, event.effective_at, *numerator, *denominator,
+                        remaining.remove(id))?;
+                    if let Some(payment) = payment { payments.push(payment); }
                     replacements.push((id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
                 }
-                Vec::new()
+                ensure!(remaining.is_empty(), "stock split compensation refers to unknown or flat title");
+                payments
             }
             FinancialAction::DetachRight(e) => {
                 ensure!(!self.bond_orders.values().any(|p| p.bond.id() == e.instrument),
@@ -1257,7 +1265,7 @@ impl FinancialProjection {
         // None of these exceptions authorizes a new exposure or a withdrawal.
         let mandatory_or_recovery = match &event.action {
             FinancialAction::Clearing { .. } | FinancialAction::PayPremium { .. }
-            | FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. } => true,
+            | FinancialAction::StockSplit { .. } | FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. } => true,
             FinancialAction::SettleDerivative(instruction) => instruction.delivery.is_none(),
             FinancialAction::FxConversion { foreign, .. } => foreign.amount_nanos < 0,
             FinancialAction::ExternalCash { money, .. } => money.amount_nanos > 0,
