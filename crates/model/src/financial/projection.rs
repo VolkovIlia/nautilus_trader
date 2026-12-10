@@ -479,7 +479,9 @@ impl FinancialProjection {
                 && p.reserved_cash.currency == currency
                 && if p.settled { p.reserved_cash.amount_nanos == 0 }
                     else { p.reserved_cash.amount_nanos == p.amount.amount_nanos.saturating_neg().max(0) })
-            && self.claims.values().all(|c| c.currency() == currency
+            && self.claims.values().all(|c| (c.currency() == currency
+                || (c.kind() == RightKind::Dividend && c.quantity() >= Decimal::ZERO
+                    && self.balances.contains_key(&c.currency())))
                 && c.funding().iter().all(|money| money.amount_nanos == 0))
             && self.pending_bonds.values().all(|p| p.reserved_cash.currency == currency)
             && self.bond_orders.values().all(|p| p.reserved_cash.currency == currency)
