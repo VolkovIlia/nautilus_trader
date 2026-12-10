@@ -250,6 +250,31 @@ impl MixedRuntimeCommands {
         self.commit(&venue, &update)
     }
 
+    /// Export an acknowledged native mixed runtime boundary. The caller must
+    /// retain the digest independently and capture strategy state separately.
+    ///
+    /// # Errors
+    /// Rejects dropped runtime, queued venue commands or incomplete boundaries.
+    pub fn capture_checkpoint(&self) -> anyhow::Result<(Vec<u8>, String)> {
+        let clock = self.clock.upgrade().ok_or_else(|| anyhow::anyhow!("mixed clock dropped"))?;
+        let at = clock.try_borrow()?.timestamp_ns();
+        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        let venue = exchange.try_borrow()?;
+        venue.check_callback_error()?;
+        anyhow::ensure!(!venue.has_pending_commands(at), "mixed checkpoint has pending venue commands");
+        self.module.capture_runtime_checkpoint(at)
+    }
+
+    /// Validate a recovery package against this runtime's configuration
+    /// without changing the native account, clock or cache.
+    ///
+    /// # Errors
+    /// Rejects invalid packages and incompatible financial or mirror state.
+    pub fn verify_checkpoint(&self, bytes: &[u8], digest: &str,
+        revision: u64, at: UnixNanos) -> anyhow::Result<()> {
+        self.module.verify_runtime_checkpoint(bytes, digest, revision, at)
+    }
+
     fn commit(&self, venue: &SimulatedExchange, update: &crate::modules::IsolatedFuturesWalletUpdate)
         -> anyhow::Result<()> {
         use crate::modules::{AccountAdjustmentError, AccountAdjustmentOutcome, SimulationModule};
