@@ -133,6 +133,16 @@ impl AccountAny {
         Ok(Some(state))
     }
 
+    /// Returns the recorded fee-only posting for a canonical execution key.
+    #[must_use]
+    pub fn deferred_commission_posting(&self, key: &str) -> Option<Money> {
+        match self {
+            Self::Cash(account) => account.base.deferred_commission_postings.get(key).copied(),
+            Self::Margin(account) => account.base.deferred_commission_postings.get(key).copied(),
+            _ => None,
+        }
+    }
+
     /// Sets whether account state should be recalculated from order fills.
     pub fn set_calculate_account_state(&mut self, calculate_account_state: bool) {
         match self {
