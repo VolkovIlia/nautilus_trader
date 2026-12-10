@@ -173,7 +173,8 @@ pub struct MixedMarginPolicy {
     pub liquidate: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MixedMarginCall {
     pub at: UnixNanos,
     pub before_cash_nanos: i128,
@@ -759,6 +760,12 @@ struct MixedCoreCheckpoint {
     expired: BTreeSet<InstrumentId>,
     margin_policy: Option<MixedMarginPolicy>,
     fx_margin_clock: Option<UnixNanos>,
+    runtime_orders: BTreeMap<String, FuturesOrderIntent>,
+    notifications: Vec<FuturesOrderNotification>,
+    published: usize,
+    margin_calls: Vec<MixedMarginCall>,
+    samples: Vec<MixedAccountSnapshot>,
+    next_sample: usize,
 }
 
 #[derive(Debug)]
@@ -1331,7 +1338,7 @@ impl DatedMixedModule {
 
     /// Capture the acknowledged financial, clearing and market owners at
     /// a complete boundary. The caller must retain the digest independently.
-    /// This does not capture strategies, native caches or report history.
+    /// This does not capture strategy state or native caches.
     ///
     /// # Errors
     /// Rejects unacknowledged or incomplete boundaries and oversized packages.
@@ -1345,7 +1352,7 @@ impl DatedMixedModule {
         let (financial, financial_digest) = ledger.orders.capture_recovery_package(
             &ledger.projection, &self.book, at)?;
         let checkpoint = MixedCoreCheckpoint {
-            version: 2, at, config_digest: self.core_config_digest()?,
+            version: 3, at, config_digest: self.core_config_digest()?,
             financial, financial_digest, revision: ledger.projection.revision(),
             clearing: ledger.clearing.checkpoint(&ledger.projection, &self.book, at)?,
             depth: ledger.depth.iter().map(|(id, depth)| (*id, depth.checkpoint())).collect(),
@@ -1356,6 +1363,12 @@ impl DatedMixedModule {
             expired: ledger.expired.clone(),
             margin_policy: ledger.margin_policy.clone(),
             fx_margin_clock: ledger.fx_margin_clock,
+            runtime_orders: ledger.runtime_orders.clone(),
+            notifications: ledger.notifications.clone(),
+            published: self.published.get(),
+            margin_calls: ledger.margin_calls.clone(),
+            samples: state.samples.clone(),
+            next_sample: state.next_sample,
         };
         let bytes = serde_json::to_vec(&checkpoint)?;
         ensure!(bytes.len() <= 768 * 1024 * 1024, "mixed core checkpoint too large");
@@ -1374,12 +1387,32 @@ impl DatedMixedModule {
             && blake3::hash(bytes).to_hex().as_str() == expected_digest,
             "mixed core checkpoint size or digest mismatch");
         let checkpoint: MixedCoreCheckpoint = serde_json::from_slice(bytes)?;
-        ensure!(checkpoint.version == 2 && checkpoint.at == at
+        ensure!(checkpoint.version == 3 && checkpoint.at == at
             && checkpoint.revision == expected_revision
             && checkpoint.config_digest == self.core_config_digest()?
             && checkpoint.next_action == self.actions.partition_point(|action| action.at() <= at)
             && checkpoint.depth.keys().copied().eq(self.market_instruments.iter().copied()),
             "mixed core checkpoint configuration or cursor mismatch");
+        ensure!(checkpoint.published <= checkpoint.notifications.len()
+            && checkpoint.notifications.iter().enumerate().all(|(index, n)|
+                u64::try_from(index).ok().and_then(|i| i.checked_add(1)) == Some(n.sequence)
+                    && n.financial_revision <= expected_revision)
+            && checkpoint.notifications.windows(2).all(|pair|
+                pair[0].financial_revision <= pair[1].financial_revision)
+            && checkpoint.runtime_orders.iter().all(|(id, order)| id == &order.id && order.at <= at)
+            && checkpoint.margin_calls.iter().all(|call| call.at <= at)
+            && checkpoint.margin_calls.windows(2).all(|pair| pair[0].at <= pair[1].at)
+            && checkpoint.next_sample <= self.samples.len()
+            && checkpoint.samples.len() == checkpoint.next_sample.saturating_add(1)
+            && checkpoint.samples.first().is_some_and(|sample| sample.revision == 0)
+            && checkpoint.samples.iter().all(|sample| sample.account == self.account
+                && sample.currency == self.opening.currency && sample.at <= at
+                && sample.revision <= expected_revision)
+            && checkpoint.samples.windows(2).all(|pair|
+                pair[0].at < pair[1].at && pair[0].revision <= pair[1].revision)
+            && checkpoint.samples.iter().skip(1).zip(&self.samples).all(|(actual, configured)|
+                actual.at == configured.at),
+            "mixed core report or notification history mismatch");
         // Validate policies against the processed configuration prefix.
         // Bond evidence may have been retired by a corporate action.
         let mut policies = BTreeMap::new();
@@ -4949,6 +4982,8 @@ mod tests {
         {
             let mut state = module.state.borrow_mut();
             state.opened = true;
+            state.samples.push(value_account(&module.initial.projection, &module.initial.orders,
+                &module.book, module.account, currency, &[], 1_u64.into(), 0).unwrap());
             state.committed = partial.clone();
         }
         let at = UnixNanos::from(3_u64);
@@ -4960,6 +4995,11 @@ mod tests {
         assert!(module.verify_core_checkpoint(&bytes[..bytes.len() - 1], &digest, 1, at).is_err());
         let mut malformed: MixedCoreCheckpoint = serde_json::from_slice(&bytes).unwrap();
         assert!(malformed.auto_match.contains_key(&instrument));
+        let mut bad_report: MixedCoreCheckpoint = serde_json::from_slice(&bytes).unwrap();
+        bad_report.published = bad_report.notifications.len() + 1;
+        let bad_report = serde_json::to_vec(&bad_report).unwrap();
+        let report_digest = blake3::hash(&bad_report).to_hex().to_string();
+        assert!(module.verify_core_checkpoint(&bad_report, &report_digest, 1, at).is_err());
         let mut missing_policy: MixedCoreCheckpoint = serde_json::from_slice(&bytes).unwrap();
         missing_policy.auto_match.clear();
         let missing_policy = serde_json::to_vec(&missing_policy).unwrap();
