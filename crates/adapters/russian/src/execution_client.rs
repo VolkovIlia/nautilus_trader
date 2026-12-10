@@ -267,16 +267,17 @@ impl ExecutionClient for TBankReconciliationClient{
         ensure!(self.tasks.len()==0,"sandbox command already in progress");
         let health=self.private_health.clone();
         let (positions_session,portfolio_session)=self.financial_sessions.context("financial sessions unavailable")?;
-        let (local_positions,prior_orders,local_cash)={
+        let (local_positions,prior_orders,local_cash,fee_evidence)={
             let owner=self.inner.try_lock().context("another reconciliation in progress")?;
             let cache=mode.cache.try_borrow()?;
             let native=cache.account(&self.account).context("native account not initialized")?;
-            ensure!(matches!(&*native,AccountAny::Cash(_)),"native account is not cash");
+            crate::recovery::verify_reported_cash_account(&native)?;
             let balances=native.balances();
             ensure!(balances.len()==1,"one native RUB wallet required");
             let local_cash=balances.values().next().context("native balance absent")?.clone();
             let order=cache.try_order_owned(&cmd.client_order_id)?;
             ensure!(matches!(order.status(),OrderStatus::Initialized|OrderStatus::Released)
+                &&cache.client_id(&cmd.client_order_id)==Some(&self.id)
                 &&order.trader_id()==cmd.trader_id&&order.strategy_id()==cmd.strategy_id
                 &&order.instrument_id()==cmd.instrument_id
                 &&order.account_id().is_none_or(|id|id==self.account)
@@ -296,11 +297,14 @@ impl ExecutionClient for TBankReconciliationClient{
             for id in owner.journal().requests(){
                 let intent=owner.journal().order(id).context("missing retained intent")?;
                 let cached=cache.try_order_owned(&intent.client_order_id())?;
+                ensure!(cache.client_id(&intent.client_order_id())==Some(&self.id),
+                    "retained order has a different execution source");
                 prior_orders.push((id,cached));
             }
             owner.journal().verify_financial_membership(positions_session,portfolio_session)?;
-            crate::recovery::verify_applied(owner.journal(),self.account,mode.trader,&prior_orders)?;
-            (positions,prior_orders,local_cash)
+            let fee_evidence=crate::recovery::RecoveryFeeEvidence::capture(&cache,self.account,&prior_orders)?;
+            fee_evidence.verify_applied(owner.journal(),self.account,mode.trader,&prior_orders)?;
+            (positions,prior_orders,local_cash,fee_evidence)
         };
         let trader=mode.trader;
         let manifest=self.instruments.iter().find(|v|v.manifest.mapping.instrument==cmd.instrument_id)
@@ -326,7 +330,7 @@ impl ExecutionClient for TBankReconciliationClient{
                     let prepared=async{
                         ensure!(health.is_healthy(),"private stream generation unavailable");
                         owner.journal().verify_financial_membership(positions_session,portfolio_session)?;
-                        crate::recovery::verify_applied(owner.journal(),account,trader,&prior_orders)?;
+                        fee_evidence.verify_applied(owner.journal(),account,trader,&prior_orders)?;
                         owner.verify_no_stops().await?;
                         let before=owner.account_observation(&instruments).await?;
                         let left=owner.withdrawal_observation().await?;
