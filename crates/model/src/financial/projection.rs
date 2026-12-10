@@ -374,6 +374,9 @@ pub struct FinancialProjection {
     premiums: HashMap<String, DeferredPremium>,
     corporate_receivables: BTreeMap<String, (ExactMoney, UnixNanos)>,
     corporate_losses: HashMap<Currency, i128>,
+    // Net actual cash exchange legs, including delivery and FX fees.
+    // These are not position PnL and are valued at the observation FX rate.
+    fx_cash_flows: HashMap<Currency, i128>,
     rights: HashSet<(InstrumentId, RightKind, UnixNanos, UnixNanos)>,
     receipts: HashMap<String, (FinancialEvent, FinancialReceipt)>,
 }
@@ -462,7 +465,7 @@ impl FinancialProjection {
                 "duplicate opening cash currency");
         }
         Ok(Self { scope, authority, revision: 0, last_sequence: None, last_effective: None,
-            balances, opening_cash, positions: HashMap::new(), trades: HashMap::new(), pending_bonds: HashMap::new(), bond_orders: HashMap::new(), bond_order_ids: HashSet::new(), buybacks: HashMap::new(), claims: HashMap::new(), premiums: HashMap::new(), corporate_receivables: BTreeMap::new(), corporate_losses: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
+            balances, opening_cash, positions: HashMap::new(), trades: HashMap::new(), pending_bonds: HashMap::new(), bond_orders: HashMap::new(), bond_order_ids: HashSet::new(), buybacks: HashMap::new(), claims: HashMap::new(), premiums: HashMap::new(), corporate_receivables: BTreeMap::new(), corporate_losses: HashMap::new(), fx_cash_flows: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
     }
 
     // Serialize admitted events in receipt order, rather than arbitrary map order.
@@ -589,6 +592,14 @@ impl FinancialProjection {
 
     #[must_use]
     pub const fn last_sequence(&self) -> Option<u64> { self.last_sequence }
+
+    /// Cumulative signed cash exchange legs outside the security position basis.
+    /// Their observation-currency sum includes exchange fees and FX gains/losses.
+    pub fn fx_cash_flows(&self) -> impl Iterator<Item = ExactMoney> + '_ {
+        self.fx_cash_flows.iter().map(|(currency, amount_nanos)| ExactMoney {
+            currency: *currency, amount_nanos: *amount_nanos,
+        })
+    }
 
     /// Retained exact cash balances, including explicitly initialized zero wallets.
     pub fn cash_balances(&self) -> impl Iterator<Item = ExactMoney> + '_ {
@@ -808,6 +819,7 @@ impl FinancialProjection {
         let mut corporate_add = None;
         let mut corporate_remove = None;
         let mut corporate_loss = None;
+        let mut fx_changes = Vec::new();
         let mut right = None;
         let mut pending_add = None;
         let mut pending_remove = None;
@@ -1421,8 +1433,10 @@ impl FinancialProjection {
                             cash.push(consideration);
                         }
                         super::DeliveryTarget::Currency { currency } => {
-                            cash.extend(super::terminal::currency_delivery(delivery, *currency,
-                                terms.money.currency, quantity)?);
+                            let legs = super::terminal::currency_delivery(delivery, *currency,
+                                terms.money.currency, quantity)?;
+                            cash.extend(legs);
+                            fx_changes.extend(legs);
                         }
                     }
                 }
@@ -1445,7 +1459,9 @@ impl FinancialProjection {
                 ensure!(foreign_after >= 0 && (if foreign.amount_nanos > 0 {
                     rub_after >= 0 && cash_change < 0
                 } else { cash_change > 0 }), "unfunded or uneconomic FX conversion");
-                vec![*foreign, ExactMoney { currency: commission.currency, amount_nanos: cash_change }]
+                let legs = [*foreign, ExactMoney { currency: commission.currency, amount_nanos: cash_change }];
+                fx_changes.extend(legs);
+                legs.to_vec()
             }
             FinancialAction::ExternalCash { money, reason } => {
                 ensure!(*reason != CashReason::Tax || money.amount_nanos <= 0, "tax debit must not be positive");
@@ -1463,6 +1479,16 @@ impl FinancialProjection {
         } else {
             HashMap::new()
         };
+        let fx_staged = if self.authority == CashAuthority::Calculated {
+            let mut next = HashMap::new();
+            for money in fx_changes {
+                let prior = next.get(&money.currency).copied()
+                    .or_else(|| self.fx_cash_flows.get(&money.currency).copied()).unwrap_or(0_i128);
+                next.insert(money.currency, prior.checked_add(money.amount_nanos)
+                    .context("cumulative FX cash flow overflow")?);
+            }
+            next
+        } else { HashMap::new() };
         // Normal settled bond trading can use the untendered quantity only.
         // All other corporate changes remain fenced during irrevocable acceptance.
         for (id, entry) in &self.buybacks {
@@ -1598,6 +1624,7 @@ impl FinancialProjection {
         if let Some(id) = corporate_remove { self.corporate_receivables.remove(&id); }
         if let Some((id, value)) = corporate_add { self.corporate_receivables.insert(id, value); }
         if let Some((currency, loss)) = corporate_loss { self.corporate_losses.insert(currency, loss); }
+        self.fx_cash_flows.extend(fx_staged);
         self.balances.extend(staged);
         if let Some(money) = reported {
             self.balances.insert(money.currency, money.amount_nanos);
