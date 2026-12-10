@@ -181,6 +181,74 @@ impl FuturesRuntimeCommands {
 }
 
 
+/// Explicit callback-side mixed runtime handle. It deliberately does not
+/// route generic native order events or create generic native positions.
+#[derive(Clone)]
+pub struct MixedRuntimeCommands {
+    module: Rc<crate::modules::dated_mixed::DatedMixedModule>,
+    exchange: Weak<RefCell<SimulatedExchange>>,
+    risk: Weak<RefCell<nautilus_risk::engine::RiskEngine>>,
+    clock: Weak<RefCell<dyn Clock>>,
+    lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
+}
+
+impl Debug for MixedRuntimeCommands {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MixedRuntimeCommands").field("lane", &self.lane).finish_non_exhaustive()
+    }
+}
+
+impl MixedRuntimeCommands {
+    /// Reserve a standard native GTD limit instruction from a strategy callback.
+    /// The next eligible market observation may generate a simulated fill.
+    ///
+    /// # Errors
+    /// Rejects invalid command, inactive runtime, risk or wallet mismatch.
+    pub fn submit(&self, command: &nautilus_common::messages::execution::SubmitOrder,
+        treatment: crate::modules::dated_mixed::MixedRuntimeTreatment,
+        fee_bound: nautilus_model::financial::ExactMoney) -> anyhow::Result<()> {
+        let clock = self.clock.upgrade().ok_or_else(|| anyhow::anyhow!("mixed clock dropped"))?;
+        let now = clock.try_borrow()?.timestamp_ns();
+        let risk = self.risk.upgrade().ok_or_else(|| anyhow::anyhow!("mixed risk engine dropped"))?;
+        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        let venue = exchange.try_borrow_mut()?;
+        venue.check_callback_error()?;
+        venue.set_clock_time(now);
+        let update = {
+            let mut risk = risk.try_borrow_mut()?;
+            self.module.stage_runtime_submit(&mut risk, &self.lane, command, treatment, fee_bound, now)?
+        };
+        self.commit(&venue, &update)
+    }
+
+    /// Cancel an outstanding owned reservation.
+    ///
+    /// # Errors
+    /// Rejects wrong owner, unavailable state or wallet mismatch.
+    pub fn cancel(&self, command: &nautilus_common::messages::execution::CancelOrder) -> anyhow::Result<()> {
+        let clock = self.clock.upgrade().ok_or_else(|| anyhow::anyhow!("mixed clock dropped"))?;
+        let now = clock.try_borrow()?.timestamp_ns();
+        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        let venue = exchange.try_borrow_mut()?;
+        venue.check_callback_error()?;
+        venue.set_clock_time(now);
+        let update = self.module.stage_runtime_cancel(&self.lane, command, now)?;
+        self.commit(&venue, &update)
+    }
+
+    fn commit(&self, venue: &SimulatedExchange, update: &crate::modules::IsolatedFuturesWalletUpdate)
+        -> anyhow::Result<()> {
+        use crate::modules::{AccountAdjustmentError, AccountAdjustmentOutcome, SimulationModule};
+        let result = venue.apply_isolated_futures_wallet(update);
+        let outcome = match &result {
+            Ok(()) => AccountAdjustmentOutcome::Applied,
+            Err(error) => AccountAdjustmentOutcome::Failed(AccountAdjustmentError::AccountStateGeneration(error.to_string())),
+        };
+        let ack = self.module.acknowledge(&[outcome]);
+        result.and(ack)
+    }
+}
+
 /// Core backtesting engine for running event-driven strategy backtests on historical data.
 ///
 /// The `BacktestEngine` provides a high-fidelity simulation environment that processes
@@ -429,11 +497,32 @@ impl BacktestEngine {
     pub fn add_historical_mixed_replay(
         &mut self, config: crate::modules::dated_mixed::MixedReplayConfig,
     ) -> anyhow::Result<()> {
+        self.install_mixed_replay(config).map(|_| ())
+    }
+
+    /// Configure an explicit mixed strategy callback lane. Generic Strategy
+    /// submit_order routing remains disabled until order mirrors are installed.
+    ///
+    /// # Errors
+    /// Rejects invalid owner, duplicate venue or incompatible replay configuration.
+    pub fn add_mixed_runtime_replay(&mut self, config: crate::modules::dated_mixed::MixedReplayConfig,
+        lane: nautilus_common::messages::execution::futures::FuturesCommandLane)
+        -> anyhow::Result<MixedRuntimeCommands> {
+        anyhow::ensure!(lane.trader_id == self.config.trader_id(), "mixed runtime trader mismatch");
+        let venue = config.venue;
+        let module = self.install_mixed_replay(config)?;
+        let exchange = self.venues.get(&venue).ok_or_else(|| anyhow::anyhow!("missing installed mixed venue"))?;
+        Ok(MixedRuntimeCommands { module, exchange: Rc::downgrade(exchange),
+            risk: Rc::downgrade(&self.kernel.risk_engine), clock: Rc::downgrade(&self.kernel.clock), lane })
+    }
+
+    fn install_mixed_replay(&mut self, config: crate::modules::dated_mixed::MixedReplayConfig)
+        -> anyhow::Result<Rc<crate::modules::dated_mixed::DatedMixedModule>> {
         use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
         use crate::modules::{SimulationModuleHandle, dated_mixed::DatedMixedModule};
         anyhow::ensure!(self.run_id.is_none(), "configure mixed replay before running");
         let venue = config.venue;
-        let module = DatedMixedModule::new(config)?;
+        let module = Rc::new(DatedMixedModule::new(config)?);
         let balances = module.starting_balances()?;
         let config = SimulatedVenueConfig::builder().venue(venue)
             .oms_type(nautilus_model::enums::OmsType::Netting)
@@ -441,8 +530,9 @@ impl BacktestEngine {
             .book_type(BookType::L1_MBP)
             .starting_balances(balances)
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::new(module)]).build()?;
-        self.add_venue(config)
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build()?;
+        self.add_venue(config)?;
+        Ok(module)
     }
 
     /// Decode a versioned historical mixed configuration before registering a venue.

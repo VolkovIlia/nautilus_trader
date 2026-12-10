@@ -19,6 +19,9 @@
 //! no generic native orders or positions are fabricated.
 
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}};
+use nautilus_common::messages::execution::{SubmitOrder, CancelOrder,
+    futures::FuturesCommandLane, bond::{BondCommandLane, BondCommandClock}};
+use nautilus_risk::engine::RiskEngine;
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
@@ -26,7 +29,7 @@ use nautilus_model::{
     financial::{CashAuthority, CashOrderIntent, CashReason, DatedTerms, ExactMoney, FinancialAction,
         FinancialEvent, FinancialProjection, FinancialScope, FuturesClearingSchedule,
         FuturesClearingSession, FuturesOrderIntent, FuturesOrderReservations, PositionTreatment,
-        PublishedBondQuote, QuoteConvention, Side, TermsBook},
+        PublishedBondQuote, QuantityUnit, QuoteConvention, Side, TermsBook, VariationFormula},
     identifiers::{AccountId, InstrumentId, Venue}, types::{Currency, Money},
 };
 use nautilus_portfolio::{Portfolio, mixed::{MixedAccountSnapshot, MixedMark, value_account}};
@@ -70,6 +73,14 @@ impl MixedBondSettlementEvidence {
             accrual_source_sha256: self.accrual_source_sha256.clone(),
             clean_percent, accrued_per_bond: self.accrued_per_bond }
     }
+}
+
+/// Explicit economic treatment for a native strategy command.
+#[derive(Clone, Debug)]
+pub enum MixedRuntimeTreatment {
+    Futures(VariationFormula),
+    Cash(PositionTreatment),
+    Bond { bond: nautilus_model::instruments::Bond, limit: PublishedBondQuote, source_sha256: String },
 }
 
 /// Historical actions and explicit opt-in simulated matching.
@@ -356,6 +367,103 @@ impl DatedMixedModule {
     /// # Errors
     /// Rejects amounts outside native money precision.
     pub fn starting_balances(&self) -> anyhow::Result<Vec<Money>> { Ok(vec![native(self.opening)?]) }
+
+    fn check_runtime(&self, state: &State, instrument: InstrumentId, at: UnixNanos) -> anyhow::Result<()> {
+        ensure!(state.opened && !state.failed && state.pending.is_none()
+            && self.market_instruments.contains(&instrument)
+            && state.committed.auto_match.contains_key(&instrument)
+            && self.next_boundary(&state.committed).is_none_or(|due| at < due)
+            && self.samples.last().is_some_and(|sample| at < sample.at)
+            && state.samples.last().is_some_and(|sample| sample.at <= at),
+            "mixed runtime command outside active automatic matching window");
+        Ok(())
+    }
+
+    fn bond_lane(&self, lane: &FuturesCommandLane, ledger: &Ledger) -> BondCommandLane {
+        BondCommandLane { scope: ledger.projection.scope().clone(), trader_id: lane.trader_id,
+            strategy_id: lane.strategy_id, client_id: lane.client_id }
+    }
+
+    fn command_clock(ledger: &Ledger, at: UnixNanos, source_sha256: String) -> anyhow::Result<BondCommandClock> {
+        Ok(BondCommandClock { at, sequence: ledger.projection.last_sequence().unwrap_or(0)
+            .checked_add(1).context("mixed runtime sequence overflow")?,
+            expected_revision: ledger.projection.revision(), source_sha256 })
+    }
+
+    pub(crate) fn stage_runtime_submit(&self, risk: &mut RiskEngine, lane: &FuturesCommandLane,
+        command: &SubmitOrder, treatment: MixedRuntimeTreatment, fee_bound: ExactMoney, at: UnixNanos)
+        -> anyhow::Result<IsolatedFuturesWalletUpdate> {
+        let mut state = self.state.try_borrow_mut().context("mixed state is borrowed")?;
+        self.check_runtime(&state, command.instrument_id, at)?;
+        let end = self.samples.last().context("missing mixed final sample")?.at;
+        ensure!(command.order_init.expire_time.is_some_and(|expiry| expiry <= end),
+            "mixed runtime order expiry exceeds replay end");
+        let prior = state.committed.orders.collateral(&state.committed.projection, &self.book, at)?;
+        let mut next = state.committed.clone();
+        let notional = match treatment {
+            MixedRuntimeTreatment::Futures(formula) => {
+                let order = lane.submit_intent(command, &self.book, formula, fee_bound, at)?;
+                let terms = self.book.resolve(order.instrument, at, at)?;
+                let notional = terms.money.consideration(order.limit, order.quantity, QuantityUnit::Native)?;
+                next.orders.reserve(&next.projection, &self.book, order, at)?;
+                notional
+            }
+            MixedRuntimeTreatment::Cash(treatment) => {
+                let order = lane.submit_cash_intent(command, &self.book, treatment, fee_bound, at)?;
+                let terms = self.book.resolve(order.instrument, at, at)?;
+                let notional = terms.money.consideration(order.limit, order.quantity, QuantityUnit::Native)?;
+                next.orders.reserve_cash(&next.projection, &self.book, order, at)?;
+                notional
+            }
+            MixedRuntimeTreatment::Bond { bond, limit, source_sha256 } => {
+                ensure!(limit.settlement_at <= end, "mixed runtime bond settlement exceeds replay end");
+                let clock = Self::command_clock(&next, at, source_sha256)?;
+                let event = self.bond_lane(lane, &next).submit_event(command, &bond, &self.book,
+                    limit.clone(), fee_bound, &clock)?;
+                let notional = limit.consideration(&self.book, command.order_init.quantity.as_decimal(),
+                    QuantityUnit::Native)?.dirty()?;
+                next.orders.apply_mixed_event(&mut next.projection, &self.book, event, at)?;
+                notional
+            }
+        };
+        let update = self.wallet_update(&state.committed, &mut next, at)?;
+        risk.admit_mixed_runtime_order(self.account, command.instrument_id, at, prior, notional)?;
+        state.pending = Some(next);
+        Ok(update)
+    }
+
+    pub(crate) fn stage_runtime_cancel(&self, lane: &FuturesCommandLane, command: &CancelOrder,
+        at: UnixNanos) -> anyhow::Result<IsolatedFuturesWalletUpdate> {
+        let mut state = self.state.try_borrow_mut().context("mixed state is borrowed")?;
+        self.check_runtime(&state, command.instrument_id, at)?;
+        ensure!(command.venue_order_id.is_none(), "explicit mixed runtime has no native venue order mirror");
+        let id = lane.cancel_key(command, at)?;
+        let mut next = state.committed.clone();
+        if let Some(order) = next.projection.reserved_bond_order(&id) {
+            let clock = Self::command_clock(&next, at, order.source_sha256.clone())?;
+            let event = self.bond_lane(lane, &next).cancel_event(command, &clock)?;
+            next.orders.apply_mixed_event(&mut next.projection, &self.book, event, at)?;
+        } else {
+            next.orders.cancel(&id, at)?;
+        }
+        let update = self.wallet_update(&state.committed, &mut next, at)?;
+        state.pending = Some(next);
+        Ok(update)
+    }
+
+    fn wallet_update(&self, prior: &Ledger, next: &mut Ledger, at: UnixNanos)
+        -> anyhow::Result<IsolatedFuturesWalletUpdate> {
+        let cash = self.cash(next)?;
+        ensure!(cash.amount_nanos >= 0, "negative mixed native wallet");
+        let collateral = next.orders.collateral(&next.projection, &self.book, at)?;
+        let reserves = collateral.cash_reserves()?;
+        let initial = native(collateral.position_initial.checked_add(reserves)?)?;
+        let maintenance = native(collateral.position_maintenance.checked_add(reserves)?)?;
+        next.native_margin = (!(initial.is_zero() && maintenance.is_zero())).then_some((initial, maintenance));
+        Ok(IsolatedFuturesWalletUpdate { account: self.account, before_total: native(self.cash(prior)?)?,
+            before_foreign: Vec::new(), foreign: Vec::new(), before_margin: prior.native_margin,
+            total: native(cash)?, initial, maintenance })
+    }
 
     fn cash(&self, ledger: &Ledger) -> anyhow::Result<ExactMoney> {
         Ok(ExactMoney { currency: self.opening.currency,
@@ -648,6 +756,7 @@ impl SimulationModule for DatedMixedModule {
         let state = self.state.borrow();
         state.committed.projection.next_bond_deadline().into_iter()
             .chain(state.committed.projection.next_premium_deadline())
+            .chain(state.committed.orders.next_expiry())
             .min()
     }
 
@@ -713,14 +822,7 @@ impl SimulationModule for DatedMixedModule {
             state.cash_default_nanos = Some(cash.amount_nanos);
             anyhow::bail!("mixed cash default; native wallet unchanged");
         }
-        let collateral = next.orders.collateral(&next.projection, &self.book, at)?;
-        let reserves = collateral.cash_reserves()?;
-        let initial = native(collateral.position_initial.checked_add(reserves)?)?;
-        let maintenance = native(collateral.position_maintenance.checked_add(reserves)?)?;
-        next.native_margin = (!(initial.is_zero() && maintenance.is_zero())).then_some((initial, maintenance));
-        let update = IsolatedFuturesWalletUpdate { account: self.account, before_total: before,
-            before_foreign: Vec::new(), foreign: Vec::new(), before_margin: expected,
-            total: native(cash)?, initial, maintenance };
+        let update = self.wallet_update(&state.committed, &mut next, at)?;
         state.pending = Some(next);
         Ok(SimulationModuleResult::IsolatedFuturesWallet(update))
     }

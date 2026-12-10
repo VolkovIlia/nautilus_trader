@@ -739,6 +739,43 @@ impl RiskEngine {
         Ok(result)
     }
 
+    /// Check the native risk budget before committing a staged mixed-wallet order.
+    /// The caller must independently validate the command and stage its reservation.
+    ///
+    /// # Errors
+    /// Rejects inactive trading, mismatched clocks or wallet, generic account
+    /// ownership, excessive monetary notional or submission rate.
+    pub fn admit_mixed_runtime_order(&mut self, account_id: AccountId, instrument: InstrumentId,
+        at: UnixNanos, prior: nautilus_model::financial::FuturesCollateral,
+        notional: nautilus_model::financial::ExactMoney) -> anyhow::Result<()> {
+        anyhow::ensure!(self.trading_state == TradingState::Active
+            && self.clock.borrow().timestamp_ns() == at
+            && notional.currency == prior.cash.currency && notional.amount_nanos > 0,
+            "invalid mixed runtime risk state or economics");
+        if let Some(maximum) = self.max_notional_per_order.get(&instrument) {
+            let value = Decimal::try_from_i128_with_scale(notional.amount_nanos, 9)?;
+            anyhow::ensure!(*maximum > Decimal::ZERO && value <= *maximum,
+                "mixed order exceeds maximum monetary notional");
+        }
+        {
+            let cache = self.cache.borrow();
+            let account = cache.try_account(&account_id)?;
+            anyhow::ensure!(account.is_margin_account()
+                && cache.orders(None, None, None, Some(&account_id), None).is_empty()
+                && cache.positions(None, None, None, Some(&account_id), None).is_empty(),
+                "mixed explicit runtime requires exclusive margin account");
+            let native = account.balance(Some(prior.cash.currency))
+                .ok_or_else(|| anyhow::anyhow!("missing mixed wallet"))?;
+            let total = Decimal::try_from_i128_with_scale(prior.cash.amount_nanos, 9)?;
+            let locked = Decimal::try_from_i128_with_scale(
+                prior.required.amount_nanos.min(prior.cash.amount_nanos).max(0), 9)?;
+            anyhow::ensure!(native.total.as_decimal() == total && native.locked.as_decimal() == locked,
+                "native mixed wallet diverges from reservation owner");
+        }
+        anyhow::ensure!(self.throttler_submit.try_reserve(1), "exceeded mixed submission rate");
+        Ok(())
+    }
+
     fn handle_submit_order(&mut self, command: SubmitOrder) {
         if let Some(route) = self.futures_submit_routes.get(&command.instrument_id).cloned() {
             if let Err(error) = route(self, &command) {

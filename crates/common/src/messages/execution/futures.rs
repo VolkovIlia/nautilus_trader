@@ -19,7 +19,7 @@ use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::{OrderSide, OrderType, TimeInForce},
-    financial::{ExactMoney, FuturesOrderIntent, Side, TermsBook, VariationFormula},
+    financial::{CashOrderIntent, ExactMoney, FuturesOrderIntent, PositionTreatment, QuoteConvention, Side, TermsBook, VariationFormula},
     identifiers::{ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId},
 };
 
@@ -45,6 +45,32 @@ impl FuturesCommandLane {
     /// # Errors
     /// Rejects unsupported instructions, wrong ownership, clocks and terms.
     pub fn submit_intent(&self, command: &SubmitOrder, book: &TermsBook, formula: VariationFormula,
+        fee_bound: ExactMoney, now: UnixNanos) -> anyhow::Result<FuturesOrderIntent> {
+        let order = self.limit_intent(command, book, formula, fee_bound, now)?;
+        ensure!(matches!(book.resolve(order.instrument, now, now)?.money.quotation, QuoteConvention::Points { .. }),
+            "invalid futures quotation");
+        Ok(order)
+    }
+
+    /// Translate a native stock or premium-option GTD limit instruction.
+    ///
+    /// # Errors
+    /// Rejects unsupported instructions, wrong ownership, clocks or terms.
+    pub fn submit_cash_intent(&self, command: &SubmitOrder, book: &TermsBook,
+        treatment: PositionTreatment, fee_bound: ExactMoney, now: UnixNanos) -> anyhow::Result<CashOrderIntent> {
+        let order = self.limit_intent(command, book, VariationFormula::PriceDifferenceCurrentPointValue, fee_bound, now)?;
+        let quote = book.resolve(order.instrument, now, now)?.money.quotation;
+        ensure!(matches!(treatment, PositionTreatment::Spot | PositionTreatment::PremiumOption)
+            && (matches!(quote, QuoteConvention::CurrencyPerUnit)
+                || treatment == PositionTreatment::PremiumOption && matches!(quote, QuoteConvention::Points { .. })),
+            "invalid cash instrument treatment or quotation");
+        Ok(CashOrderIntent { id: order.id, position_id: order.position_id, instrument: order.instrument,
+            terms_id: order.terms_id, source_sha256: order.source_sha256, treatment, side: order.side,
+            quantity: order.quantity, limit: order.limit, fee_bound: order.fee_bound,
+            at: order.at, expires_at: order.expires_at })
+    }
+
+    fn limit_intent(&self, command: &SubmitOrder, book: &TermsBook, formula: VariationFormula,
         fee_bound: ExactMoney, now: UnixNanos) -> anyhow::Result<FuturesOrderIntent> {
         let init = &command.order_init;
         ensure!(command.trader_id == self.trader_id && command.strategy_id == self.strategy_id
@@ -73,9 +99,8 @@ impl FuturesCommandLane {
             command.instrument_id, position))?;
         ensure!(position_id.len() <= 480, "futures position identity too long");
         let terms = book.resolve(command.instrument_id, now, now)?;
-        ensure!(matches!(terms.money.quotation, nautilus_model::financial::QuoteConvention::Points { .. })
-            && terms.money.currency == fee_bound.currency && fee_bound.amount_nanos >= 0,
-            "invalid futures quotation or fee ceiling");
+        ensure!(terms.money.currency == fee_bound.currency && fee_bound.amount_nanos >= 0,
+            "invalid dated limit fee ceiling");
         Ok(FuturesOrderIntent {
             id: self.order_key(command.instrument_id, command.client_order_id)?,
             position_id, instrument: command.instrument_id, terms_id: terms.id.clone(),
