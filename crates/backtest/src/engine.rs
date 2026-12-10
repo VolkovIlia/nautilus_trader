@@ -5648,23 +5648,35 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false, false, false, true, 1045, false)]
-    #[case(false, true, false, true, 945, false)]
-    #[case(false, false, true, true, 977, false)]
-    #[case(true, false, false, true, 1045, false)]
-    #[case(true, true, false, true, 945, false)]
-    #[case(true, false, true, true, 977, false)]
-    #[case(false, false, false, false, 0, false)]
-    #[case(false, false, false, true, 1045, true)]
-    #[case(false, true, false, true, 945, true)]
-    #[case(true, false, false, true, 1045, true)]
-    #[case(true, true, false, true, 945, true)]
+    #[case(false, false, false, true, 1045, false, 0, 6)]
+    #[case(false, true, false, true, 945, false, 0, 6)]
+    #[case(false, false, true, true, 977, false, 0, 6)]
+    #[case(true, false, false, true, 1045, false, 0, 6)]
+    #[case(true, true, false, true, 945, false, 0, 6)]
+    #[case(true, false, true, true, 977, false, 0, 6)]
+    #[case(false, false, false, false, 0, false, 0, 6)]
+    #[case(false, false, false, true, 1045, true, 0, 6)]
+    #[case(false, true, false, true, 945, true, 0, 6)]
+    #[case(true, false, false, true, 1045, true, 0, 6)]
+    #[case(true, true, false, true, 945, true, 0, 6)]
+    #[case(false, false, false, true, 1045, true, 7, 4)]
+    #[case(false, true, false, true, 945, true, 7, 4)]
+    #[case(false, false, false, true, 1045, true, 3, 4)]
+    #[case(false, true, false, true, 945, true, 3, 4)]
+    #[case(false, false, false, true, 1045, false, 7, 6)]
+    #[case(false, true, false, true, 945, false, 7, 6)]
+    #[case(false, false, false, true, 1045, false, 7, 8)]
+    #[case(false, true, false, true, 945, false, 7, 8)]
+    #[case(false, false, false, true, 1045, false, 5, 6)]
+    #[case(false, false, false, true, 0, false, 7, 8)]
     fn moex_cash_schedule_historical_option_cash_lifecycle(
         #[case] margined: bool, #[case] short: bool, #[case] lapse: bool,
         #[case] confirmed: bool, #[case] expected_cash: i128, #[case] pre_expiry: bool,
+        #[case] payment_at: u64, #[case] end: u64,
     ) {
         use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig,
-            ScheduledOptionFill, ScheduledOptionSettlement, HistoricalFuturesSamplingConfig, HistoricalFuturesMark};
+            ScheduledOptionFill, ScheduledOptionSettlement, HistoricalFuturesSamplingConfig, HistoricalFuturesMark,
+            ScheduledDeferredPremium};
         use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
             FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula,
             PositionTreatment, TerminalSettlement, TerminalContract, SettlementMode,
@@ -5694,7 +5706,9 @@ mod tests {
             id: "trade".into(), instrument, position_id: "option-cycle".into(), terms_id: "option".into(),
             source_sha256: "b".repeat(64), at: 2_u64.into(), cutoff: 5_u64.into(), treatment,
             delta: Decimal::from(if short { -1 } else { 1 }), price: Decimal::from(20), commission: money(2),
-            deferred_premium: None,
+            deferred_premium: (payment_at != 0).then(|| ScheduledDeferredPremium {
+                claim_id: "premium-1".into(), payment_at: payment_at.into(), source_sha256: "d".repeat(64),
+            }),
         };
         let terminal = ScheduledOptionSettlement {
             at: 5_u64.into(), available_at: 5_u64.into(), source_sha256: "a".repeat(64),
@@ -5716,7 +5730,8 @@ mod tests {
         };
         let config = HistoricalFuturesReplayConfig {
             schema: "nautilus-historical-futures-replay/v1".into(), venue,
-            dataset: "option-lifecycle".into(), opening_cash_nanos: money(1000).amount_nanos.to_string(),
+            dataset: "option-lifecycle".into(), opening_cash_nanos: money(
+                if payment_at != 0 && expected_cash == 0 { 21 } else { 1000 }).amount_nanos.to_string(),
             terms: vec![terms], fills: vec![], expiry_settlements: vec![], order_actions: vec![],
             option_fills: vec![fill], option_settlements: if confirmed { vec![terminal] } else { vec![] },
             sessions: if margined { vec![FuturesClearingSession {
@@ -5731,6 +5746,14 @@ mod tests {
         let mut bad = config.clone();
         bad.option_fills[0].at = 5_u64.into();
         assert!(engine.add_historical_futures_replay(bad).is_err());
+        if payment_at != 0 {
+            let mut bad = config.clone();
+            bad.option_fills[0].deferred_premium.as_mut().unwrap().payment_at = 2_u64.into();
+            assert!(engine.add_historical_futures_replay(bad).is_err());
+            let mut bad = config.clone();
+            bad.option_fills[0].treatment = PositionTreatment::MarginedOption(formula);
+            assert!(engine.add_historical_futures_replay(bad).is_err());
+        }
         assert!(engine.list_venues().is_empty());
         // Independently value the open option before expiry. A premium option
         // is a signed asset/liability, not just its unrealized PnL.
@@ -5751,25 +5774,58 @@ mod tests {
             let premium_value = money(if margined { 0 } else if short { -35 } else { 35 }).amount_nanos.to_string();
             assert_eq!(report["valuation"]["premium_option_value_nanos"].as_str(), Some(premium_value.as_str()));
             assert_eq!(report["open_options"].as_array().unwrap().len(), 1);
+            if payment_at != 0 {
+                let pending = payment_at > 4;
+                let cash = if pending { 998 } else if short { 1018 } else { 978 };
+                let reserve = if pending && !short { 20 } else { 0 };
+                assert_eq!(report["collateral"]["cash_nanos"], money(cash).amount_nanos.to_string());
+                assert_eq!(report["collateral"]["premium_reserve_nanos"], money(reserve).amount_nanos.to_string());
+                assert_eq!(report["valuation"]["premium_payable_nanos"], money(reserve).amount_nanos.to_string());
+                assert_eq!(report["valuation"]["premium_receivable_nanos"],
+                    money(if pending && short { 20 } else { 0 }).amount_nanos.to_string());
+                assert_eq!(report["pending_premiums"].as_array().unwrap().len(), usize::from(pending));
+                {
+                    let cache = engine.kernel.cache.borrow();
+                    let account = cache.account_for_venue(&venue).unwrap();
+                    let wallet = account.balance(Some(currency)).unwrap();
+                    assert_eq!(wallet.locked, Money::from(format!("{} RUB", if short { 200 } else { reserve }).as_str()));
+                }
+            }
             engine.reset().unwrap();
             return;
         }
         engine.add_historical_futures_replay_json(&serde_json::to_string(&config).unwrap()).unwrap();
         for _ in 0..2 {
-            let result = engine.run(Some(1_u64.into()), Some(6_u64.into()), None, false);
-            if !confirmed {
+            let result = engine.run(Some(1_u64.into()), Some(end.into()), None, false);
+            if payment_at != 0 && expected_cash == 0 {
+                assert!(format!("{:#}", result.unwrap_err()).contains("insufficient cash or option margin"));
+                let cache = engine.kernel.cache.borrow();
+                let account = cache.account_for_venue(&venue).unwrap();
+                let balance = account.balance(Some(currency)).unwrap();
+                assert_eq!(balance.total, Money::from("21 RUB"));
+                assert!(balance.locked.is_zero());
+            } else if !confirmed {
                 assert!(format!("{:#}", result.unwrap_err()).contains("open option reached cutoff"));
             } else {
                 result.unwrap();
                 let wire: serde_json::Value = serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
                 let report = &wire["accounts"][0];
                 let expected = money(expected_cash).amount_nanos.to_string();
-                assert_eq!(report["collateral"]["cash_nanos"].as_str(), Some(expected.as_str()));
+                let pending = payment_at > end;
+                let cash = if pending { expected_cash + if short { -20 } else { 20 } } else { expected_cash };
+                assert_eq!(report["collateral"]["cash_nanos"], money(cash).amount_nanos.to_string());
                 assert_eq!(report["valuation"]["equity_nanos"].as_str(), Some(expected.as_str()));
+                assert_eq!(report["pending_premiums"].as_array().unwrap().len(), usize::from(pending));
+                assert_eq!(report["collateral"]["premium_reserve_nanos"],
+                    money(if pending && !short { 20 } else { 0 }).amount_nanos.to_string());
+                assert_eq!(report["valuation"]["premium_receivable_nanos"],
+                    money(if pending && short { 20 } else { 0 }).amount_nanos.to_string());
+                assert_eq!(report["valuation"]["premium_payable_nanos"],
+                    money(if pending && !short { 20 } else { 0 }).amount_nanos.to_string());
                 assert_eq!(report["collateral"]["position_initial_nanos"], "0");
                 assert_eq!(report["collateral"]["position_maintenance_nanos"], "0");
                 assert!(report["open_options"].as_array().unwrap().is_empty());
-                assert_eq!(report["revision"], if margined { "3" } else { "2" });
+                assert_eq!(report["revision"], if margined || (payment_at != 0 && !pending) { "3" } else { "2" });
             }
             engine.reset().unwrap();
         }
