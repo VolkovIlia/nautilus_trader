@@ -82,6 +82,7 @@ pub(crate) fn mixed_reports_json(
             "premium_cash_due_nanos": s.premium_cash_due_nanos.to_string(),
             "detached_rights_value_nanos": s.detached_rights_value_nanos.to_string(),
             "corporate_receivables_nanos": s.corporate_receivables_nanos.to_string(),
+            "corporate_losses_nanos": s.corporate_losses_nanos.to_string(),
             "unsettled_variation_nanos": s.unsettled_variation_nanos.to_string(),
             "realized_nanos": s.realized_nanos.to_string(), "unrealized_nanos": s.unrealized_nanos.to_string(),
         })).collect::<Vec<_>>();
