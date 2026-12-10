@@ -232,15 +232,17 @@ pub fn value_account(
         add(&mut out.unrealized_nanos, signed.checked_add(cash).context("pending bond PnL overflow")?)?;
     }
     ensure!(index.values().all(|(_, used)| *used), "unused mixed mark");
-    ensure!(fx.keys().all(|key| used_fx.contains(*key)), "unused mixed FX mark");
     let mut claims: Vec<_> = projection.claims().collect();
     claims.sort_unstable_by_key(|(id, _)| *id);
     for (_, claim) in claims {
         let value = claim.outstanding().context("unknown detached right amount")?;
-        add(&mut out.detached_rights_value_nanos, value)?;
-        add(&mut out.realized_nanos, claim.realized())?;
-        add(&mut out.unrealized_nanos, sub(value, claim.outstanding_basis())?)?;
+        let currency = claim.currency();
+        add(&mut out.detached_rights_value_nanos, translate(ExactMoney { currency, amount_nanos: value })?)?;
+        add(&mut out.realized_nanos, translate(ExactMoney { currency, amount_nanos: claim.realized() })?)?;
+        add(&mut out.unrealized_nanos, translate(ExactMoney { currency,
+            amount_nanos: sub(value, claim.outstanding_basis())? })?)?;
     }
+    ensure!(fx.keys().all(|key| used_fx.contains(*key)), "unused mixed FX mark");
     let mut premiums: Vec<_> = projection.pending_premiums().collect();
     premiums.sort_unstable_by_key(|(id, _)| *id);
     for (_, premium) in premiums {
