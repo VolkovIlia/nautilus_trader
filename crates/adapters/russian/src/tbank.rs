@@ -806,9 +806,9 @@ impl TBankClient {
             if matches!(response.status.as_u16(), 429 | 503) {
                 // Apply shared backpressure even for a non-retryable command.
                 // Never resubmit a mutation on ambiguous provider outcomes.
-                let delay = std::time::Duration::from_secs(1_u64 << (retries + 1));
+                let (delay, allowed) = crate::common::retry_delay(&response.headers, Timestamp::now(), retries);
                 pacer.defer(delay).await;
-                if retryable && retries < 3 {
+                if retryable && allowed && retries < 3 {
                     retries += 1;
                     continue;
                 }
