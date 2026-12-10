@@ -638,6 +638,7 @@ impl ExecutionClient for TBankReconciliationClient{
         }
         let after=inner.active_requests().await?;
         ensure!(before==after&&after==active,"active broker inventory incomplete or changed");
+        inner.journal().verify_private_recovery_inventory()?;
         facts.sort_by_cached_key(|fact|(fact.ts_event,fact.instrument_id.to_string(),fact.trade_id.to_string()));
         Ok(Some(facts))
     }
@@ -648,6 +649,14 @@ impl ExecutionClient for TBankReconciliationClient{
             "private recovery generation or command lane unavailable");
         let sessions=self.financial_sessions.context("financial sessions unavailable")?;
         let owner=self.inner.lock().await;
+        if !owner.journal().pending().is_empty(){
+            owner.verify_active_recovery_inventory(&self.instruments,sessions,mode.max_age_ns).await?;
+            ensure!(self.private_health.is_healthy(),"private generation changed during active recovery");
+            // Broker reservations are now checked, but native active order
+            // application and cash attribution are not yet proven.
+            log::info!("Verified broker-side active reservations; native financial recovery remains incomplete");
+            return Ok(false);
+        }
         let before={
             let cache=mode.cache.try_borrow()?;
             crate::recovery::native_recovery_inventory(
