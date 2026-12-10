@@ -393,6 +393,27 @@ impl FinancialPosition {
             .map(|(position, _)| position)
     }
 
+    // Shared exact successor-grid arithmetic for position and title replay.
+    fn stock_split_parts(quantity: Decimal, numerator: u64, denominator: u64,
+        increment: Decimal) -> anyhow::Result<(Decimal, u128, u128)> {
+        let (units, remainder, total) = split_unit_parts(quantity, numerator, denominator, increment)?;
+        let mantissa = i128::try_from(units)?.checked_mul(increment.mantissa())
+            .context("stock split quantity overflow")?;
+        Ok((Decimal::try_from_i128_with_scale(mantissa, increment.scale())?, remainder, total))
+    }
+
+    /// Reconstruct successor title on its published grid using the exact same
+    /// arithmetic as the position transformation. Returns whether a residual
+    /// needs explicit compensation.
+    ///
+    /// # Errors
+    /// Rejects invalid ratios, quantities, increments or arithmetic overflow.
+    pub fn stock_split_title(quantity: Decimal, numerator: u64, denominator: u64,
+        increment: Decimal) -> anyhow::Result<(Decimal, bool)> {
+        let (title, remainder, _) = Self::stock_split_parts(quantity, numerator, denominator, increment)?;
+        Ok((title, remainder != 0))
+    }
+
     /// Transform a long spot position, disposing of a fractional unit only
     /// when the caller provides its actual cash compensation. Retained basis
     /// is allocated in nanounits, ties-to-even, with the final residual conserved.
@@ -412,12 +433,8 @@ impl FinancialPosition {
             && matches!(old.quotation, QuoteConvention::CurrencyPerUnit)
             && matches!(new.quotation, QuoteConvention::CurrencyPerUnit),
             "unsupported stock split terms");
-        let (units, remainder, total) = split_unit_parts(self.quantity, numerator, denominator,
+        let (quantity, remainder, total) = Self::stock_split_parts(self.quantity, numerator, denominator,
             new.quantity_increment)?;
-        let scale = new.quantity_increment.scale();
-        let mantissa = i128::try_from(units)?.checked_mul(new.quantity_increment.mantissa())
-            .context("stock split quantity overflow")?;
-        let quantity = Decimal::try_from_i128_with_scale(mantissa, scale)?;
         ensure!(paid.is_some() == (remainder != 0),
             "stock split requires explicit compensation exactly for fractional title");
         let mut next = self.clone();
