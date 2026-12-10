@@ -695,6 +695,8 @@ impl FuturesOrderReservations {
         let position = projection.position(position_id).context("missing liquidation position")?;
         let terms = book.resolve(*instrument, now, now)?;
         let quantity = position.quantity();
+        let foreign_spot = self.mixed_cash && *treatment == PositionTreatment::Spot
+            && position.currency() != self.currency;
         ensure!(event.effective_at == now && event.available_at == now
             && position.instrument() == *instrument && position.treatment() == *treatment
             && (matches!(treatment, PositionTreatment::Futures(_))
@@ -705,7 +707,10 @@ impl FuturesOrderReservations {
             && quantity.is_sign_negative() != delta.is_sign_negative()
             && delta.abs() <= quantity.abs() && terms.id == *terms_id
             && delta.abs().checked_rem(terms.money.lot_size).is_some_and(|r| r.is_zero())
-            && accrued_per_bond.is_none() && commission.currency == self.currency
+            && accrued_per_bond.is_none()
+            && terms.money.currency == position.currency()
+            && commission.currency == position.currency()
+            && (position.currency() == self.currency || foreign_spot)
             && commission.amount_nanos >= 0, "liquidation must strictly reduce the retained futures cycle");
         terms.money.consideration(*price, delta.abs(), QuantityUnit::Native)?;
         let cash_asset = matches!(treatment, PositionTreatment::Spot | PositionTreatment::PremiumOption);
@@ -722,6 +727,18 @@ impl FuturesOrderReservations {
         if cash_asset {
             let prior_gap = before.cash.checked_sub(before.maintenance_required()?)?.amount_nanos;
             let next_gap = after.cash.checked_sub(after.maintenance_required()?)?.amount_nanos;
+            // Foreign sales credit only their settlement wallet. Without
+            // an eligible FX haircut mark they cannot repair RUB maintenance.
+            // A negative RUB balance requires actual conversion, not credit.
+            if foreign_spot {
+                let currency = commission.currency;
+                let prior_foreign = projection.balance(currency).context("missing foreign liquidation wallet")?;
+                let next_foreign = staged.balance(currency).context("missing staged foreign liquidation wallet")?;
+                if next_foreign <= prior_foreign || after.cash != before.cash
+                    || before.cash.amount_nanos < 0 || next_gap <= prior_gap {
+                    return Ok(None);
+                }
+            }
             if next_gap <= prior_gap || (after.cash.amount_nanos < 0
                 && after.cash.amount_nanos <= before.cash.amount_nanos) {
                 return Ok(None);
