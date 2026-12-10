@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use anyhow::ensure;
 use nautilus_model::{
     identifiers::{AccountId, ClientId, InstrumentId, TradeId},
-    reports::{ExecutionFillFact, FillCommission},
+    reports::{ExecutionFillFact, ExecutionMassStatus, FillCommission, FillReport},
 };
 use nautilus_common::messages::execution::ExecutionFactBatch;
 
@@ -46,6 +46,73 @@ impl ExecutionFactIndex {
     /// The distinct execution clients whose retained facts require reconciliation.
     pub(super) fn source_ids(&self) -> std::collections::HashSet<ClientId> {
         self.facts.values().map(|(source, _)| *source).collect()
+    }
+
+    /// Compare retained facts with a complete broker report before reconciliation
+    /// can mutate the native order and position state.
+    pub(super) fn verify_mass_status(
+        &self,
+        client_id: ClientId,
+        status: &ExecutionMassStatus,
+    ) -> anyhow::Result<()> {
+        if !self.facts.values().any(|(source, _)| *source == client_id) {
+            return Ok(());
+        }
+        ensure!(status.client_id == client_id && status.reports_complete(),
+            "incomplete or foreign broker report for retained execution facts");
+        let reports = status.fill_reports();
+        let mut observed: HashMap<Key, &FillReport> = HashMap::new();
+        for (venue_order_id, fills) in &reports {
+            for fill in fills {
+                ensure!(fill.account_id == status.account_id
+                    && fill.venue_order_id == *venue_order_id,
+                    "broker execution report outside account or order scope");
+                let key = (fill.account_id, fill.instrument_id, fill.trade_id);
+                ensure!(observed.insert(key, fill).is_none(),
+                    "duplicate broker execution identity {}", fill.trade_id);
+                if let Some((source, fact)) = self.facts.get(&key) {
+                    ensure!(*source == client_id,
+                        "broker execution {} belongs to another retained source", fill.trade_id);
+                    ensure!(fact.venue_order_id == fill.venue_order_id
+                        && fact.order_side == fill.order_side
+                        && fact.last_qty == fill.last_qty
+                        && fact.last_px == fill.last_px
+                        && fact.ts_event == fill.ts_event,
+                        "broker execution {} differs from retained execution", fill.trade_id);
+                    ensure!(fact.client_order_id.zip(fill.client_order_id)
+                        .is_none_or(|(a, b)| a == b)
+                        && fact.venue_position_id.zip(fill.venue_position_id)
+                            .is_none_or(|(a, b)| a == b),
+                        "broker execution {} has conflicting routing identity", fill.trade_id);
+                    match fact.commission {
+                        FillCommission::Final(fee) => ensure!(fee == fill.commission,
+                            "broker execution {} has conflicting final commission", fill.trade_id),
+                        FillCommission::Provisional(fee) => ensure!(fee.currency == fill.commission.currency,
+                            "broker execution {} has conflicting commission currency", fill.trade_id),
+                        FillCommission::Unknown => {}
+                    }
+                }
+            }
+        }
+        for (key, (source, fact)) in &self.facts {
+            if *source != client_id {
+                continue;
+            }
+            ensure!(fact.account_id == status.account_id,
+                "retained execution {} outside broker account scope", fact.trade_id);
+            // Legacy fill reports only represent final commissions. Missing
+            // nonfinal executions require separate journal evidence, not an
+            // invented zero fee. Historical facts outside the covered window
+            // also cannot be proven absent by this report.
+            if matches!(fact.commission, FillCommission::Final(_))
+                && fact.ts_event <= status.ts_init
+                && status.lookback_start().is_none_or(|start| fact.ts_event >= start)
+            {
+                ensure!(observed.contains_key(key),
+                    "final retained execution {} missing from covered broker report", fact.trade_id);
+            }
+        }
+        Ok(())
     }
 
     /// Return the latest retained authority for a trade, never the stale
@@ -188,6 +255,58 @@ mod tests {
         assert_eq!(restored.checkpoint(), rows);
         b.facts[0].commission = FillCommission::Final(Money::new(2.0, Currency::USD()));
         assert!(restored.admit(&b).is_err());
+    }
+
+    fn final_fact_and_status() -> (ExecutionFactIndex, ExecutionMassStatus, FillReport) {
+        let mut index = ExecutionFactIndex::default();
+        let mut b = batch();
+        b.facts[0].commission = FillCommission::Final(Money::new(1.0, Currency::USD()));
+        index.admit(&b).unwrap();
+        let report = b.facts[0].clone().into_final_report().unwrap();
+        let status = ExecutionMassStatus::new(
+            b.client_id, report.account_id, report.instrument_id.venue, 20_u64.into(), None,
+        );
+        (index, status, report)
+    }
+
+    #[test]
+    fn broker_recovery_rejects_missing_and_conflicting_final_executions() {
+        let (index, mut status, report) = final_fact_and_status();
+        assert!(index.verify_mass_status(status.client_id, &status).is_err());
+        status.add_fill_reports(vec![report.clone()]);
+        assert!(index.verify_mass_status(status.client_id, &status).is_ok());
+
+        let (index, mut status, mut report) = final_fact_and_status();
+        report.last_qty = Quantity::from("11");
+        status.add_fill_reports(vec![report]);
+        assert!(index.verify_mass_status(status.client_id, &status).is_err());
+
+        let (index, mut status, mut report) = final_fact_and_status();
+        report.commission = Money::new(2.0, Currency::USD());
+        status.add_fill_reports(vec![report]);
+        assert!(index.verify_mass_status(status.client_id, &status).is_err());
+    }
+
+    #[test]
+    fn broker_recovery_respects_report_window_and_rejects_duplicates() {
+        let (index, mut status, report) = final_fact_and_status();
+        status.set_report_window(Some(11_u64.into()), true);
+        assert!(index.verify_mass_status(status.client_id, &status).is_ok());
+        status.set_report_window(None, true);
+        status.add_fill_reports(vec![report.clone(), report]);
+        assert!(index.verify_mass_status(status.client_id, &status).is_err());
+    }
+
+    #[test]
+    fn broker_recovery_does_not_require_legacy_report_for_unknown_fee() {
+        let mut index = ExecutionFactIndex::default();
+        let b = batch();
+        index.admit(&b).unwrap();
+        let fact = &b.facts[0];
+        let status = ExecutionMassStatus::new(
+            b.client_id, fact.account_id, fact.instrument_id.venue, 20_u64.into(), None,
+        );
+        assert!(index.verify_mass_status(b.client_id, &status).is_ok());
     }
 
     #[test]
