@@ -1192,6 +1192,7 @@ impl FinancialProjection {
         let mandatory_or_recovery = match &event.action {
             FinancialAction::Clearing { .. } | FinancialAction::PayPremium { .. }
             | FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. } => true,
+            FinancialAction::SettleDerivative(instruction) => instruction.delivery.is_none(),
             FinancialAction::ExternalCash { money, .. } => money.amount_nanos > 0,
             FinancialAction::Fill { position_id, treatment, delta, .. }
                 if matches!(treatment, PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)) =>

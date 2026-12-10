@@ -283,6 +283,47 @@ impl FuturesOrderReservations {
         Ok(receipt)
     }
 
+    /// Settle an authenticated derivative terminal instruction on the mixed
+    /// ledger. Outstanding orders cannot survive on either affected cycle.
+    /// Cash-only mandatory obligations may reveal a deficit; physical delivery
+    /// must remain fully funded and cannot create short stock or foreign cash.
+    ///
+    /// # Errors
+    /// Rejects inconsistent scope, clocks, active reservations, delivery or collateral.
+    pub fn settle_mixed_derivative(&mut self, projection: &mut FinancialProjection, book: &TermsBook,
+        event: FinancialEvent, now: UnixNanos) -> anyhow::Result<FinancialReceipt> {
+        ensure!(self.mixed_cash, "mixed terminal settlement not enabled");
+        self.check(projection, now)?;
+        ensure!(event.effective_at == now && event.available_at == now,
+            "mixed terminal event clock mismatch");
+        let FinancialAction::SettleDerivative(instruction) = &event.action else {
+            anyhow::bail!("expected mixed derivative terminal instruction");
+        };
+        let delivery_position = match instruction.delivery.as_ref().map(|d| &d.target) {
+            Some(super::DeliveryTarget::Position { position_id, instrument, .. }) => {
+                ensure!(*instrument != instruction.instrument, "self delivery unsupported");
+                Some(position_id.as_str())
+            }
+            Some(super::DeliveryTarget::Currency { .. }) => anyhow::bail!("mixed terminal foreign currency delivery unsupported"),
+            None => None,
+        };
+        let conflicts = |position: &str, instrument: InstrumentId| instrument == instruction.instrument
+            || delivery_position == Some(position);
+        ensure!(!self.open.values().any(|o| conflicts(&o.position_id, o.instrument))
+            && !self.cash_open.values().any(|o| conflicts(&o.position_id, o.instrument)),
+            "cancel affected orders before mixed terminal settlement");
+        let physical = instruction.delivery.is_some();
+        let mut staged = projection.clone();
+        let receipt = staged.apply(book, event)?;
+        ensure!(receipt.revision > projection.revision(), "duplicate mixed terminal transition");
+        let collateral = self.collateral(&staged, book, now)?;
+        ensure!(!physical || collateral.available()?.amount_nanos >= 0,
+            "insufficient shared collateral after physical delivery");
+        *projection = staged;
+        self.last_at = Some(now);
+        Ok(receipt)
+    }
+
     /// Reserve full directional collateral and the maximum fee, without
     /// assuming netting credits or anticipated PnL. Failure is atomic.
     pub fn reserve(&mut self, projection: &FinancialProjection, book: &TermsBook,
