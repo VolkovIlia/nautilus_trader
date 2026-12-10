@@ -38,7 +38,7 @@ use std::{
 use async_trait::async_trait;
 use indexmap::{IndexMap, map::Entry};
 use nautilus_common::{
-    clients::{ExecutionClient, ExecutionReportTask},
+    clients::{ExecutionClient, ExecutionReportTask, RetainedExecutionRecovery},
     live::dst::task::JoinHandle,
     messages::execution::{
         BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
@@ -521,6 +521,13 @@ impl ExecutionClient for LiveExecutionClient {
     ) -> anyhow::Result<Option<Vec<ExecutionFillFact>>> {
         let _guard = self.reserve_report_task().await?;
         self.client.borrow().generate_retained_execution_facts().await
+    }
+
+    async fn generate_retained_execution_recovery(
+        &self,
+    ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
+        let _guard = self.reserve_report_task().await?;
+        self.client.borrow().generate_retained_execution_recovery().await
     }
 
     async fn verify_retained_financial_state(&self) -> anyhow::Result<bool> {
