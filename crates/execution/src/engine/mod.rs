@@ -7588,6 +7588,42 @@ mod tests {
 
     // Engine holding one accepted BUY 100 limit order O-NACK (venue V-NACK), with a recorder of
     // every event republished on the fill-declined topics
+    #[rstest]
+    fn retained_journal_preflight_rejects_overfill_before_admission() {
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-NACK");
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            client_id, account_id, instrument.id().venue, OmsType::Netting, None,
+        ))).unwrap();
+        engine.cache.borrow_mut().claim_order_clients(&[(order_id, client_id)]).unwrap();
+
+        let fact = |trade_id: &str| ExecutionFillFact {
+            account_id,
+            instrument_id: instrument.id(),
+            venue_order_id: VenueOrderId::from("V-NACK"),
+            trade_id: TradeId::from(trade_id),
+            order_side: OrderSide::Buy,
+            last_qty: Quantity::from(60),
+            last_px: Price::from("1.00000"),
+            commission: FillCommission::Unknown,
+            liquidity_side: LiquiditySide::Taker,
+            client_order_id: Some(order_id),
+            venue_position_id: None,
+            ts_event: UnixNanos::default(),
+            ts_init: UnixNanos::default(),
+        };
+        let error = engine.recover_retained_execution_source(
+            client_id, vec![fact("T-RECOVERY-A"), fact("T-RECOVERY-B")],
+        ).unwrap_err();
+        assert!(error.to_string().contains("exceed native leaves quantity"));
+        assert!(engine.retained_execution_fact_sources().is_empty());
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().filled_qty(), Quantity::zero(0));
+    }
+
     fn nack_engine() -> (
         ExecutionEngine,
         InstrumentAny,
