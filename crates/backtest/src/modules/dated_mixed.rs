@@ -1371,6 +1371,8 @@ impl DatedMixedModule {
         let (projection, book, orders) = FuturesOrderReservations::restore_recovery_package(
             &checkpoint.financial, &checkpoint.financial_digest,
             self.initial.projection.scope(), expected_revision, at)?;
+        ensure!(book.ordered_versions() == self.book.ordered_versions(),
+            "mixed core checkpoint terms mismatch");
         let mut clearing = self.initial.clearing.clone();
         clearing.restore_checkpoint(&checkpoint.clearing, &projection, &book, at)?;
         for (instrument, depth) in checkpoint.depth {
@@ -4905,6 +4907,24 @@ mod tests {
         let partial = module.stage(&reserved, 3_u64.into()).unwrap();
         assert_eq!(partial.projection.balance(currency), Some(money(209).amount_nanos));
         assert_eq!(partial.orders.cash_order("order").unwrap().quantity, Decimal::ONE);
+        {
+            let mut state = module.state.borrow_mut();
+            state.opened = true;
+            state.committed = partial.clone();
+        }
+        let at = UnixNanos::from(3_u64);
+        let (bytes, digest) = module.capture_core_checkpoint(at).unwrap();
+        module.verify_core_checkpoint(&bytes, &digest, 1, at).unwrap();
+        assert_eq!(module.capture_core_checkpoint(at).unwrap(), (bytes.clone(), digest.clone()));
+        assert!(module.verify_core_checkpoint(&bytes, &digest, 0, at).is_err());
+        assert!(module.verify_core_checkpoint(&bytes, &digest, 1, 4_u64.into()).is_err());
+        assert!(module.verify_core_checkpoint(&bytes[..bytes.len() - 1], &digest, 1, at).is_err());
+        let mut malformed: MixedCoreCheckpoint = serde_json::from_slice(&bytes).unwrap();
+        malformed.next_action = 0;
+        let malformed = serde_json::to_vec(&malformed).unwrap();
+        let malformed_digest = blake3::hash(&malformed).to_hex().to_string();
+        assert!(module.verify_core_checkpoint(&malformed, &malformed_digest, 1, at).is_err());
+        assert_eq!(module.state.borrow().committed.projection.revision(), 1);
         let outside_limit = module.stage(&partial, 4_u64.into()).unwrap();
         assert_eq!(outside_limit.projection.revision(), 1);
         let filled = module.stage(&outside_limit, 5_u64.into()).unwrap();
