@@ -407,6 +407,24 @@ pub fn execute_cash_futures_liquidation(
     Ok(Some((preview, receipt)))
 }
 
+/// Versioned L3 replay state. The live orders are stored in FIFO order,
+/// not sorted by order ID. The durable owner must authenticate this snapshot
+/// together with its financial checkpoint before restoring it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BondDepthCheckpoint {
+    version: u32,
+    instrument: InstrumentId,
+    source: std::collections::BTreeMap<u64, BookOrder>,
+    debits: std::collections::BTreeMap<u64, Decimal>,
+    live: Vec<BookOrder>,
+    last_sequence: Option<u64>,
+    last_available: Option<UnixNanos>,
+    sequence: u64,
+    ts_last: UnixNanos,
+    update_count: u64,
+}
+
 /// Owns the executable L3 replay depth and retains source order sizes separately.
 /// Replaying an absolute size update must not restore simulated consumption.
 /// Strict single-record sequences are required; snapshots and ambiguous
@@ -439,6 +457,70 @@ impl BondReplayDepth {
     /// Availability of the last retained source event, distinct from exchange time.
     #[must_use]
     pub const fn last_available(&self) -> Option<UnixNanos> { self.last_available }
+
+    /// Capture authoritative source sizes, recorded consumption and executable
+    /// FIFO order. Consumption since the last source update is represented by
+    /// the live sizes, including completely consumed (absent) orders.
+    #[must_use]
+    pub fn checkpoint(&self) -> BondDepthCheckpoint {
+        BondDepthCheckpoint {
+            version: 1, instrument: self.depth.instrument_id,
+            source: self.source.clone(), debits: self.debits.clone(),
+            live: self.depth.bids(None).chain(self.depth.asks(None))
+                .flat_map(|level| level.iter().copied()).collect(),
+            last_sequence: self.last_sequence, last_available: self.last_available,
+            sequence: self.depth.sequence, ts_last: self.depth.ts_last,
+            update_count: self.depth.update_count,
+        }
+    }
+
+    /// Rebuild executable depth without inventing liquidity or changing FIFO.
+    /// The caller must verify the snapshot's external commitment first.
+    ///
+    /// # Errors
+    /// Rejects inconsistent instrument, source clocks, order identities or sizes.
+    pub fn restore_checkpoint(checkpoint: BondDepthCheckpoint, instrument: InstrumentId,
+        at: UnixNanos) -> anyhow::Result<Self> {
+        ensure!(checkpoint.version == 1 && checkpoint.instrument == instrument
+            && checkpoint.source.len() <= 1_000_000
+            && checkpoint.live.len() <= checkpoint.source.len()
+            && checkpoint.debits.len() == checkpoint.source.len(),
+            "invalid replay depth checkpoint inventory");
+        match (checkpoint.last_sequence, checkpoint.last_available) {
+            (None, None) => ensure!(checkpoint.source.is_empty() && checkpoint.live.is_empty()
+                && checkpoint.sequence == 0 && checkpoint.ts_last.is_zero()
+                && checkpoint.update_count == 0, "nonempty uninitialized replay depth"),
+            (Some(sequence), Some(available)) => ensure!(sequence == checkpoint.sequence
+                && !checkpoint.ts_last.is_zero() && checkpoint.ts_last <= available
+                && available <= at, "invalid restored replay depth clock"),
+            _ => anyhow::bail!("incomplete replay depth clock"),
+        }
+        for (id, order) in &checkpoint.source {
+            ensure!(*id != 0 && *id == order.order_id && order.side.is_some()
+                && order.price.as_decimal() > Decimal::ZERO && order.size.is_positive()
+                && order.size.as_decimal().fract().is_zero()
+                && checkpoint.debits.get(id).is_some_and(|debit|
+                    *debit >= Decimal::ZERO && debit.fract().is_zero()),
+                "invalid restored source order or debit");
+        }
+        let mut depth = OrderBook::new(instrument, BookType::L3_MBO);
+        let mut seen = std::collections::HashSet::new();
+        for order in &checkpoint.live {
+            let source = checkpoint.source.get(&order.order_id).context("restored live order missing source")?;
+            let debit = checkpoint.debits[&order.order_id];
+            let maximum = (source.size.as_decimal() - debit).max(Decimal::ZERO);
+            ensure!(seen.insert(order.order_id) && order.side == source.side
+                && order.price == source.price && order.size.precision == source.size.precision
+                && order.size.is_positive() && order.size.as_decimal().fract().is_zero()
+                && order.size.as_decimal() <= maximum, "restored live order exceeds source liquidity");
+            depth.add(*order, 0, checkpoint.sequence, checkpoint.ts_last);
+        }
+        depth.sequence = checkpoint.sequence;
+        depth.ts_last = checkpoint.ts_last;
+        depth.update_count = checkpoint.update_count;
+        Ok(Self { depth, source: checkpoint.source, debits: checkpoint.debits,
+            last_sequence: checkpoint.last_sequence, last_available: checkpoint.last_available })
+    }
 
     /// Applies a visible, ordered source delta without restoring consumed size.
     /// An initial clear is allowed, but midstream resets require a new replay.
@@ -848,6 +930,11 @@ mod tests {
         // Simulate the same book reduction performed by execute_reserved_limit.
         replay.depth.update(BookOrder::new(OrderSide::Sell, price, Quantity::from(2), 42),
             0, 1, 1_u64.into());
+        // Restore before the next feed update: the three consumed units
+        // have not yet been folded into the recorded debit.
+        let checkpoint = replay.checkpoint();
+        replay = BondReplayDepth::restore_checkpoint(checkpoint, instrument, 1_u64.into()).unwrap();
+        assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(2)));
         let update = delta(BookAction::Update, 2, 5, 2);
         replay.apply_delta(&update, 2_u64.into()).unwrap();
         assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(2)));
@@ -866,6 +953,29 @@ mod tests {
         assert!(replay.book().best_ask_size().is_none());
         replay.apply_delta(&delta(BookAction::Add, 6, 5, 6), 6_u64.into()).unwrap();
         assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(5)));
+    }
+
+    #[test]
+    fn replay_depth_checkpoint_preserves_fifo_and_rejects_invented_liquidity() {
+        let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
+        let mut replay = BondReplayDepth::new(instrument);
+        let at = UnixNanos::from(1_u64);
+        let price = Price::from("98.00");
+        for (sequence, id) in [(1_u64, 42_u64), (2, 7)] {
+            replay.apply_delta(&OrderBookDelta::new(instrument, BookAction::Add,
+                BookOrder::new(OrderSide::Sell, price, Quantity::from(5), id),
+                0, sequence, at, at), at).unwrap();
+        }
+        let checkpoint = replay.checkpoint();
+        let mut invalid = checkpoint.clone();
+        invalid.live[0].size = Quantity::from(6);
+        assert!(BondReplayDepth::restore_checkpoint(invalid, instrument, at).is_err());
+        let restored = BondReplayDepth::restore_checkpoint(checkpoint, instrument, at).unwrap();
+        let ids: Vec<_> = restored.book().get_orders_at_level(price, OrderSide::Buy)
+            .iter().map(|order| order.order_id).collect();
+        assert_eq!(ids, vec![42, 7]);
+        assert_eq!(restored.book().update_count, replay.book().update_count);
+        assert_eq!(restored.book().sequence, replay.book().sequence);
     }
 
     #[test]
