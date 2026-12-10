@@ -57,6 +57,8 @@ pub struct FuturesCollateral {
     pub position_maintenance: ExactMoney,
     pub order_reserve: ExactMoney,
     pub premium_reserve: ExactMoney,
+    pub bond_order_reserve: ExactMoney,
+    pub bond_settlement_reserve: ExactMoney,
     pub required: ExactMoney,
 }
 
@@ -64,6 +66,18 @@ impl FuturesCollateral {
     /// Negative available cash indicates a deficit, not credit permission.
     pub fn available(self) -> anyhow::Result<ExactMoney> {
         self.cash.checked_sub(self.required)
+    }
+
+    /// Noncancellable settlement obligations plus derivative maintenance.
+    pub fn maintenance_required(self) -> anyhow::Result<ExactMoney> {
+        self.position_maintenance.checked_add(self.premium_reserve)?
+            .checked_add(self.bond_settlement_reserve)
+    }
+
+    /// Total cash lock other than open derivative position margin.
+    pub fn cash_reserves(self) -> anyhow::Result<ExactMoney> {
+        self.order_reserve.checked_add(self.premium_reserve)?
+            .checked_add(self.bond_order_reserve)?.checked_add(self.bond_settlement_reserve)
     }
 }
 
@@ -82,7 +96,8 @@ impl FuturesCollateral {
     pub fn cash_status(self) -> FuturesCashMarginStatus {
         if self.cash.amount_nanos < 0 {
             FuturesCashMarginStatus::NegativeCash
-        } else if self.cash.amount_nanos < self.position_maintenance.amount_nanos.saturating_add(self.premium_reserve.amount_nanos) {
+        } else if self.cash.amount_nanos < self.position_maintenance.amount_nanos.saturating_add(self.premium_reserve.amount_nanos)
+            .saturating_add(self.bond_settlement_reserve.amount_nanos) {
             FuturesCashMarginStatus::MaintenanceDeficit
         } else if self.cash.amount_nanos < self.required.amount_nanos {
             FuturesCashMarginStatus::InitialDeficit
@@ -101,6 +116,7 @@ pub struct FuturesOrderReservations {
     open: BTreeMap<String, FuturesOrderIntent>,
     seen: HashSet<String>,
     last_at: Option<UnixNanos>,
+    mixed_cash: bool,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -117,13 +133,22 @@ impl FuturesOrderReservations {
         ensure!(scope.environment == "backtest" && valid_id(&scope.dataset)
             && valid_id(&scope.account) && currency.code.as_str() == "RUB",
             "invalid futures reservation scope");
-        Ok(Self { scope, currency, open: BTreeMap::new(), seen: HashSet::new(), last_at: None })
+        Ok(Self { scope, currency, open: BTreeMap::new(), seen: HashSet::new(), last_at: None, mixed_cash: false })
     }
 
-    fn check(&self, projection: &FinancialProjection, at: UnixNanos) -> anyhow::Result<()> {
+    /// Opt in to a shared RUB cash ledger. All non-reserved admissions
+    /// must go through apply_mixed_event on this same reservation owner.
+    pub fn new_mixed_cash(scope: FinancialScope, currency: Currency) -> anyhow::Result<Self> {
+        let mut owner = Self::new(scope, currency)?;
+        owner.mixed_cash = true;
+        Ok(owner)
+    }
+
+    pub(super) fn check(&self, projection: &FinancialProjection, at: UnixNanos) -> anyhow::Result<()> {
         ensure!(projection.scope() == &self.scope
             && projection.cash_authority() == CashAuthority::Calculated
-            && projection.is_futures_delivery_book(self.currency),
+            && if self.mixed_cash { projection.is_mixed_cash_book(self.currency) }
+                else { projection.is_futures_delivery_book(self.currency) },
             "futures reservation scope or financial inventory mismatch");
         ensure!(!at.is_zero() && self.last_at.is_none_or(|last| last <= at)
             && projection.last_effective().is_none_or(|last| last <= at),
@@ -180,13 +205,56 @@ impl FuturesOrderReservations {
         }
         let premium_reserve = ExactMoney { currency: self.currency,
             amount_nanos: projection.reserved_premium_cash(self.currency)? };
+        let bond_order_reserve = ExactMoney { currency: self.currency,
+            amount_nanos: projection.reserved_bond_order_cash(self.currency)? };
+        let bond_settlement_reserve = ExactMoney { currency: self.currency,
+            amount_nanos: projection.reserved_bond_cash(self.currency)? };
         let required = ExactMoney { currency: self.currency,
             amount_nanos: initial.amount_nanos.max(maintenance.amount_nanos) }
-            .checked_add(order_reserve)?.checked_add(premium_reserve)?;
+            .checked_add(order_reserve)?.checked_add(premium_reserve)?
+            .checked_add(bond_order_reserve)?.checked_add(bond_settlement_reserve)?;
         let cash = ExactMoney { currency: self.currency, amount_nanos:
             projection.balance(self.currency).context("missing futures cash")? };
         Ok(FuturesCollateral { cash, position_initial: initial, position_maintenance: maintenance,
-            order_reserve, premium_reserve, required })
+            order_reserve, premium_reserve, bond_order_reserve, bond_settlement_reserve, required })
+    }
+
+    /// Stage a cash-security, option or cash event on the shared ledger.
+    /// Futures fills and clearing must use their dedicated admission paths.
+    pub fn apply_mixed_event(&mut self, projection: &mut FinancialProjection, book: &TermsBook,
+        event: FinancialEvent, now: UnixNanos) -> anyhow::Result<FinancialReceipt> {
+        ensure!(self.mixed_cash, "mixed cash admission not enabled");
+        self.check(projection, now)?;
+        ensure!(event.effective_at == now && event.available_at == now,
+            "mixed cash event clock mismatch");
+        let recovery = match &event.action {
+            FinancialAction::Fill { position_id, treatment, .. } => {
+                ensure!(!matches!(treatment, PositionTreatment::Futures(_))
+                    && !self.open.values().any(|o| &o.position_id == position_id),
+                    "reserved futures execution requires dedicated owner");
+                false
+            }
+            FinancialAction::DeferredOptionFill(f) => {
+                ensure!(!self.open.values().any(|o| o.position_id == f.position_id),
+                    "option conflicts with active futures order");
+                false
+            }
+            FinancialAction::FlipFill { .. } | FinancialAction::Clearing { .. }
+            | FinancialAction::SettleDerivative(_) =>
+                anyhow::bail!("mixed event requires dedicated derivative transition"),
+            FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. }
+            | FinancialAction::PayPremium { .. } => true,
+            FinancialAction::ExternalCash { money, .. } => money.amount_nanos > 0,
+            _ => false,
+        };
+        let mut staged = projection.clone();
+        let receipt = staged.apply(book, event)?;
+        let collateral = self.collateral(&staged, book, now)?;
+        ensure!(recovery || collateral.available()?.amount_nanos >= 0,
+            "insufficient shared cash collateral");
+        *projection = staged;
+        self.last_at = Some(now);
+        Ok(receipt)
     }
 
     /// Reserve full directional collateral and the maximum fee, without

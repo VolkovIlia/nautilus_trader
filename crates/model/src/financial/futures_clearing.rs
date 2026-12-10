@@ -144,8 +144,8 @@ impl FuturesClearingSchedule {
             "clearing clock, scope or authority mismatch");
         ensure!(projection.last_effective().is_none_or(|last| last <= at),
             "missed futures clearing deadline");
-        ensure!(projection.is_futures_delivery_book(self.currency),
-            "mixed financial book cannot use isolated futures clearing");
+        // The reservation owner selects isolated or explicitly mixed scope.
+        reservations.check(projection, at)?;
         ensure!(!projection.committed_events().iter().any(|(event, _)|
             event.effective_at == at && matches!(&event.action, FinancialAction::Clearing { .. })),
             "clearing already posted at this timestamp");
@@ -206,7 +206,7 @@ impl FuturesClearingSchedule {
                     .context("clearing collateral deficit overflow")?.max(0) })
         };
         let collateral = reservations.collateral(&staged, book, at)?;
-        let maintenance_required = collateral.position_maintenance.checked_add(collateral.premium_reserve)?;
+        let maintenance_required = collateral.maintenance_required()?;
         let result = FuturesClearingResult {
             session_id: session.id.clone(), at, receipts, variation,
             cash_after: collateral.cash,
@@ -410,6 +410,81 @@ mod tests {
         projection.apply(&book, payment).unwrap();
         assert_eq!(projection.balance(currency), Some(money(-25).amount_nanos));
         assert_eq!(projection.reserved_premium_cash(currency).unwrap(), 0);
+    }
+
+    #[test]
+    fn mixed_cash_owner_prevents_cross_instrument_double_spending() {
+        use crate::financial::{FuturesOrderIntent, PublishedBondQuote, Side};
+        let (scope, instrument, original_book) = fixture();
+        let future_terms = original_book.get("future").unwrap().clone();
+        let bond: InstrumentId = "BOND.MOEX".parse().unwrap();
+        let stock: InstrumentId = "STOCK.MOEX".parse().unwrap();
+        let mut bond_terms = future_terms.clone();
+        bond_terms.id = "bond".into();
+        bond_terms.instrument = bond;
+        bond_terms.money.quotation = QuoteConvention::CleanPercent {
+            nominal: Decimal::from(100), nominal_currency: money(0).currency, nominal_fx: None,
+        };
+        bond_terms.money.margin = MarginRates::default();
+        let mut stock_terms = future_terms.clone();
+        stock_terms.id = "stock".into();
+        stock_terms.instrument = stock;
+        stock_terms.money.quotation = QuoteConvention::CurrencyPerUnit;
+        stock_terms.money.margin = MarginRates::default();
+        let book = TermsBook::new(vec![future_terms, bond_terms, stock_terms]).unwrap();
+        let currency = money(0).currency;
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![money(300)]).unwrap();
+        let mut owner = FuturesOrderReservations::new_mixed_cash(scope.clone(), currency).unwrap();
+        let reserve = FinancialEvent {
+            action: FinancialAction::ReserveBondFill {
+                position_id: "bond".into(), trade_id: "bond-trade".into(),
+                quote: PublishedBondQuote {
+                    instrument: bond, terms_id: "bond".into(), trade_at: 2_u64.into(),
+                    settlement_at: 6_u64.into(), available_at: 2_u64.into(),
+                    accrual_source_sha256: "c".repeat(64), clean_percent: Decimal::from(80),
+                    accrued_per_bond: Decimal::ZERO,
+                }, delta: Decimal::ONE, commission: money(0),
+            },
+            ..fill(&scope, instrument, 1, 2, "unused", 1, 100)
+        };
+        owner.apply_mixed_event(&mut projection, &book, reserve, 2_u64.into()).unwrap();
+        let order = FuturesOrderIntent {
+            id: "future-order".into(), position_id: "long".into(), instrument,
+            terms_id: "future".into(), source_sha256: "a".repeat(64),
+            formula: VariationFormula::PriceDifferenceCurrentPointValue, side: Side::Buy,
+            quantity: Decimal::ONE, limit: Decimal::from(100), fee_bound: money(5),
+            at: 2_u64.into(), expires_at: 5_u64.into(),
+        };
+        let snapshot = owner.reserve(&projection, &book, order, 2_u64.into()).unwrap();
+        assert_eq!(snapshot.bond_settlement_reserve, money(80));
+        assert_eq!(snapshot.required, money(235));
+        assert_eq!(snapshot.available().unwrap(), money(65));
+        let isolated = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
+        assert!(isolated.collateral(&projection, &book, 2_u64.into()).is_err());
+        let purchase = |price: i64| FinancialEvent {
+            action: FinancialAction::Fill {
+                position_id: "stock".into(), instrument: stock, terms_id: "stock".into(),
+                treatment: PositionTreatment::Spot, trade_id: "stock-trade".into(),
+                delta: Decimal::ONE, price: Decimal::from(price), accrued_per_bond: None,
+                commission: money(0),
+            },
+            ..fill(&scope, instrument, 2, 2, "unused", 1, 100)
+        };
+        assert!(owner.apply_mixed_event(&mut projection, &book, purchase(70), 2_u64.into()).is_err());
+        assert_eq!(projection.revision(), 1);
+        assert!(projection.position("stock").is_none());
+        owner.apply_mixed_event(&mut projection, &book, purchase(65), 2_u64.into()).unwrap();
+        owner.execute(&mut projection, &book, "future-order",
+            fill(&scope, instrument, 3, 3, "long", 1, 100), 3_u64.into()).unwrap();
+        let mut schedule = FuturesClearingSchedule::new(scope, currency,
+            vec![session(instrument, 4, 98)]).unwrap();
+        let result = schedule.advance_with_reservations(&mut projection, &owner, &book, 4_u64.into()).unwrap();
+        assert_eq!(result.cash_after, money(215));
+        assert_eq!(result.initial_deficit, money(15));
+        assert_eq!(result.maintenance_deficit, money(0));
+        assert_eq!(projection.position("stock").unwrap().quantity(), Decimal::ONE);
+        assert_eq!(projection.reserved_bond_cash(currency).unwrap(), money(80).amount_nanos);
     }
 
     #[test]

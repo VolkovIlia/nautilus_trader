@@ -1657,7 +1657,7 @@ impl DatedFuturesClearingModule {
         let collateral = state.reservations.collateral(&state.projection, &self.book, at)?;
         // Native account locks max(initial, maintenance); adding the reserve
         // to both alternatives preserves exactly the conservative gross lock.
-        let reserved = collateral.order_reserve.checked_add(collateral.premium_reserve)?;
+        let reserved = collateral.cash_reserves()?;
         Ok((native_money(collateral.position_initial.checked_add(reserved)?)?,
             native_money(collateral.position_maintenance.checked_add(reserved)?)?))
     }
