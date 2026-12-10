@@ -20,7 +20,7 @@ use nautilus_model::{
     events::{AccountState,OrderDenied,OrderEventAny,OrderSubmitted},
     financial::{DatedTerms,TermsBook},orders::Order,
     identifiers::{AccountId,ClientId,InstrumentId,TraderId,Venue,ClientOrderId,VenueOrderId},
-    reports::{OrderStatusReport,FillReport,PositionStatusReport,ExecutionMassStatus},
+    reports::{OrderStatusReport,FillReport,PositionStatusReport,ExecutionMassStatus,ExecutionFillFact},
     types::{AccountBalance,MarginBalance},
 };
 use tokio::sync::Mutex;
@@ -599,6 +599,47 @@ impl ExecutionClient for TBankReconciliationClient{
     async fn generate_position_status_reports(&self,_:&GeneratePositionStatusReports)
         ->anyhow::Result<Vec<PositionStatusReport>>{
         anyhow::bail!("position adoption unavailable; no synthetic reconciliation permitted")
+    }
+    async fn generate_retained_execution_facts(&self)
+        ->anyhow::Result<Option<Vec<ExecutionFillFact>>>{
+        self.ready()?;
+        let mut inner=self.inner.lock().await;
+        let before=inner.active_requests().await?;
+        let mut active=HashSet::new();
+        let mut seen=HashSet::new();
+        let mut facts=Vec::new();
+        let requests=inner.journal().requests();
+        for id in requests{
+            let obs=inner.recover(id).await?;
+            let order=inner.journal().order(id).context("missing retained order")?;
+            let report=crate::reports::order_report(self.account,order,&obs)?;
+            if report.order_status.is_open(){active.insert(id.to_string());}
+            if obs.lots_executed==0{continue;}
+            let verified=self.instruments.iter()
+                .find(|v|v.manifest.mapping.instrument==report.instrument_id)
+                .context("missing verified recovery instrument")?;
+            // Final cost evidence is obtained against exactly the refreshed
+            // observation. Active partial executions keep their unknown fees.
+            if obs.status.is_terminal(){
+                inner.fills_for_observation(self.account,id,&obs,verified,self.max_pages).await?;
+            }else{
+                let order=inner.journal().order(id).context("missing retained order")?;
+                let stages=inner.journal().complete_execution_prefix(id)?;
+                let private=inner.journal().private_trades_for(id)?;
+                if !private.is_empty(){
+                    crate::reports::verify_private_spot(order,&stages,&private,verified)?;
+                }
+            }
+            for fact in inner.retained_execution_facts(id,verified)?{
+                ensure!(seen.insert((fact.account_id,fact.instrument_id,fact.trade_id)),
+                    "duplicate retained broker execution");
+                facts.push(fact);
+            }
+        }
+        let after=inner.active_requests().await?;
+        ensure!(before==after&&after==active,"active broker inventory incomplete or changed");
+        facts.sort_by_cached_key(|fact|(fact.ts_event,fact.instrument_id.to_string(),fact.trade_id.to_string()));
+        Ok(Some(facts))
     }
     async fn generate_mass_status(&self,_:Option<u64>)->anyhow::Result<Option<ExecutionMassStatus>>{
         anyhow::bail!("complete account and execution history authority unavailable")
