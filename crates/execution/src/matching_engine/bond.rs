@@ -527,6 +527,23 @@ impl BondReplayDepth {
             order_id, event, now, max_age_ns)
     }
 
+    /// Inspect a marketable cash order slice without consuming liquidity.
+    ///
+    /// # Errors
+    /// Rejects invalid or stale executable depth.
+    pub fn preview_cash_slice(&self, order: &nautilus_model::financial::CashOrderIntent,
+        now: UnixNanos, max_age_ns: u64) -> anyhow::Result<Option<FuturesFillPreview>> {
+        use nautilus_model::financial::{FuturesOrderIntent, VariationFormula};
+        let limit = FuturesOrderIntent {
+            id: order.id.clone(), position_id: order.position_id.clone(), instrument: order.instrument,
+            terms_id: order.terms_id.clone(), source_sha256: order.source_sha256.clone(),
+            formula: VariationFormula::PriceDifferenceCurrentPointValue, side: order.side,
+            quantity: order.quantity, limit: order.limit, fee_bound: order.fee_bound,
+            at: order.at, expires_at: order.expires_at,
+        };
+        preview_reserved_futures_slice(&self.depth, &limit, now, max_age_ns)
+    }
+
     /// Match a reserved stock or premium option against executable L3 depth.
     ///
     /// # Errors
@@ -536,16 +553,8 @@ impl BondReplayDepth {
         projection: &mut FinancialProjection, terms: &TermsBook, order_id: &str,
         event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
     ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
-        use nautilus_model::financial::{FuturesOrderIntent, VariationFormula};
         let order = reservations.cash_order(order_id).context("unknown cash reservation")?;
-        let limit = FuturesOrderIntent {
-            id: order.id.clone(), position_id: order.position_id.clone(), instrument: order.instrument,
-            terms_id: order.terms_id.clone(), source_sha256: order.source_sha256.clone(),
-            formula: VariationFormula::PriceDifferenceCurrentPointValue, side: order.side,
-            quantity: order.quantity, limit: order.limit, fee_bound: order.fee_bound,
-            at: order.at, expires_at: order.expires_at,
-        };
-        let Some(preview) = preview_reserved_futures_slice(&self.depth, &limit, now, max_age_ns)?
+        let Some(preview) = self.preview_cash_slice(order, now, max_age_ns)?
             else { return Ok(None); };
         let (price, delta) = match &event.action {
             FinancialAction::Fill { price, delta, .. } => (*price, *delta),

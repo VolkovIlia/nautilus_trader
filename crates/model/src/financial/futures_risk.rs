@@ -368,6 +368,11 @@ impl FuturesOrderReservations {
     #[must_use]
     pub fn cash_order(&self, id: &str) -> Option<&CashOrderIntent> { self.cash_open.get(id) }
 
+    /// Active cash intents in stable identity order.
+    pub fn cash_orders(&self) -> impl Iterator<Item = &CashOrderIntent> {
+        self.cash_open.values()
+    }
+
     /// Execute reserved cash order with an actual fee, including full-cash deferred option premiums.
     ///
     /// # Errors
