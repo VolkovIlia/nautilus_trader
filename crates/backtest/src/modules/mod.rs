@@ -218,6 +218,9 @@ pub struct IsolatedFuturesWalletUpdate {
     pub before_total: Money,
     pub before_foreign: Vec<Money>,
     pub foreign: Vec<Money>,
+    /// Sparse exact foreign cash locks (no derivative margin in foreign currency).
+    pub before_foreign_locked: Vec<Money>,
+    pub foreign_locked: Vec<Money>,
     pub before_margin: Option<(Money, Money)>,
     pub total: Money,
     pub initial: Money,
