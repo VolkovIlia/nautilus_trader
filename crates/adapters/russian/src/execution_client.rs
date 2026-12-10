@@ -288,19 +288,15 @@ impl ExecutionClient for TBankReconciliationClient{
                 "native cached order differs from command");
             let mut positions=HashMap::<InstrumentId,Decimal>::new();
             for position in cache.positions(None,None,None,Some(&self.account),None){
+                ensure!(position.trader_id==mode.trader&&position.account_id==self.account,
+                    "foreign native position in sandbox account");
                 if !position.signed_qty.is_zero(){
                     ensure!(positions.insert(position.instrument_id,position.signed_qty).is_none(),
                         "split native position ownership not admitted");
                 }
             }
-            let mut prior_orders=Vec::new();
-            for id in owner.journal().requests(){
-                let intent=owner.journal().order(id).context("missing retained intent")?;
-                let cached=cache.try_order_owned(&intent.client_order_id())?;
-                ensure!(cache.client_id(&intent.client_order_id())==Some(&self.id),
-                    "retained order has a different execution source");
-                prior_orders.push((id,cached));
-            }
+            let prior_orders=crate::recovery::capture_retained_orders(
+                owner.journal(),&cache,self.account,mode.trader,self.id,Some(cmd.client_order_id))?;
             owner.journal().verify_financial_membership(positions_session,portfolio_session)?;
             let fee_evidence=crate::recovery::RecoveryFeeEvidence::capture(&cache,self.account,&prior_orders)?;
             fee_evidence.verify_applied(owner.journal(),self.account,mode.trader,&prior_orders)?;
@@ -476,16 +472,15 @@ impl ExecutionClient for TBankReconciliationClient{
             crate::recovery::verify_reported_cash_account(&native)?;
             let mut positions=HashMap::<InstrumentId,Decimal>::new();
             for position in cache.positions(None,None,None,Some(&self.account),None){
+                ensure!(position.trader_id==mode.trader&&position.account_id==self.account,
+                    "foreign native position in sandbox account");
                 if !position.signed_qty.is_zero(){
                     ensure!(positions.insert(position.instrument_id,position.signed_qty).is_none(),
                         "split native position ownership not admitted");
                 }
             }
-            let mut orders=Vec::new();
-            for id in owner.journal().requests(){
-                let intent=owner.journal().order(id).context("missing retained intent")?;
-                orders.push((id,cache.try_order_owned(&intent.client_order_id())?));
-            }
+            let orders=crate::recovery::capture_retained_orders(
+                owner.journal(),&cache,self.account,mode.trader,self.id,None)?;
             let evidence=crate::recovery::RecoveryFeeEvidence::capture(&cache,self.account,&orders)?;
             evidence.verify_applied(owner.journal(),self.account,mode.trader,&orders)?;
             owner.journal().verify_financial_membership(sessions.0,sessions.1)?;
