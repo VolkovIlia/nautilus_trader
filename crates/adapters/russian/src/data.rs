@@ -72,6 +72,35 @@ impl ClientConfig for TBankDatedDataConfig {
     fn as_any(&self) -> &dyn Any { self }
 }
 
+/// Optional validation policy for historical requests. Missing slots may be
+/// legitimate illiquidity; strict coverage is therefore an explicit opt-in.
+#[derive(Clone, Debug)]
+pub struct CalendarPolicy {
+    pub calendar: crate::calendar::HistoricalCalendar,
+    pub reject_missing_slots: bool,
+    pub reject_outside_session: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MoexCalendarDataConfig {
+    pub base: MoexDatedDataConfig,
+    pub calendars: HashMap<BarType, CalendarPolicy>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TBankCalendarDataConfig {
+    pub base: TBankDatedDataConfig,
+    pub calendars: HashMap<BarType, CalendarPolicy>,
+}
+
+impl ClientConfig for MoexCalendarDataConfig {
+    fn as_any(&self) -> &dyn Any { self }
+}
+
+impl ClientConfig for TBankCalendarDataConfig {
+    fn as_any(&self) -> &dyn Any { self }
+}
+
 impl ClientConfig for MoexDataConfig {
     fn as_any(&self) -> &dyn Any {
         self
@@ -116,6 +145,7 @@ pub struct RussianHistoryDataClient {
     streams: Subscriptions,
     historical_terms: Option<std::sync::Arc<nautilus_model::financial::TermsBook>>,
     iss_volume_units: HashMap<BarType, crate::moex::IssVolumeUnit>,
+    calendars: HashMap<BarType, CalendarPolicy>,
 }
 
 impl RussianHistoryDataClient {
@@ -139,8 +169,21 @@ impl RussianHistoryDataClient {
         }
         ensure!(!index.is_empty(), "at least one explicit mapping is required");
         let sender = try_get_data_event_sender().context("data event sender is not initialized")?;
-        Ok(Self { id, provider, selections: index, sender, tasks: TaskGroup::new(), connected: false, streams: Subscriptions::default(), historical_terms: None, iss_volume_units: HashMap::new() })
+        Ok(Self { id, provider, selections: index, sender, tasks: TaskGroup::new(), connected: false, streams: Subscriptions::default(), historical_terms: None, iss_volume_units: HashMap::new(), calendars: HashMap::new() })
     }
+    fn install_calendars(&mut self, calendars: HashMap<BarType, CalendarPolicy>) -> anyhow::Result<()> {
+        for (bar_type, policy) in &calendars {
+            let selection = self.selections.get(bar_type).context("calendar has unmapped bar type")?;
+            ensure!(policy.calendar.instrument == bar_type.instrument_id(), "calendar instrument mismatch");
+            if let Selection::Moex(_, security) = selection {
+                ensure!(policy.calendar.board == security.board, "calendar ISS board mismatch");
+            }
+            policy.calendar.validate(get_atomic_clock_realtime().get_time_ns())?;
+        }
+        self.calendars = calendars;
+        Ok(())
+    }
+
     fn market_mapping(&self, instrument: InstrumentId) -> anyhow::Result<MarketMapping> {
         let mut selected = None;
         for selection in self.selections.values() {
@@ -240,6 +283,22 @@ impl DataClient for RussianHistoryDataClient {
             let windows = crate::moex::dated_history_windows(*mapping, book, from, to, unit)?;
             ensure!(windows.len() <= *pages / 2, "dated ISS page budget exhausted");
         }
+        let calendar = self.calendars.get(&bar_type).cloned();
+        let calendar_board = match &selection {
+            Selection::Moex(_, security) => Some(security.board.clone()),
+            Selection::TBank(_, _) => calendar.as_ref().map(|policy| policy.calendar.board.clone()),
+        };
+        let mapping = selection.mapping();
+        let start_ns = nautilus_core::datetime::try_datetime_to_unix_nanos(from)?;
+        let end_ns = nautilus_core::datetime::try_datetime_to_unix_nanos(to)?;
+        if let Some(policy) = &calendar {
+            let now = get_atomic_clock_realtime().get_time_ns();
+            policy.calendar.validate(now)?;
+            ensure!(policy.calendar.instrument == bar_type.instrument_id()
+                && calendar_board.as_deref() == Some(policy.calendar.board.as_str())
+                && policy.calendar.from <= start_ns && end_ns <= policy.calendar.to,
+                "historical calendar does not cover request");
+        }
         let client_id = request.client_id.unwrap_or(self.id);
         let provider = self.provider.clone();
         let sender = self.sender.clone();
@@ -249,7 +308,7 @@ impl DataClient for RussianHistoryDataClient {
                 biased;
                 () = cancel.cancelled() => return,
                 result = async {
-                    match (provider, selection) {
+                    let bars: Vec<nautilus_model::data::Bar> = match (provider, selection) {
                         (Provider::Moex(client, pages), Selection::Moex(mapping, security)) => {
                             if let Some(book) = historical_terms {
                                 let unit = iss_volume_unit.context("missing explicit ISS volume semantics")?;
@@ -268,7 +327,23 @@ impl DataClient for RussianHistoryDataClient {
                             }
                         },
                         _ => anyhow::bail!("provider/selection mismatch"),
+                    }?;
+                    if let Some(policy) = calendar {
+                        let report = policy.calendar.assess(mapping,
+                            calendar_board.as_deref().context("missing calendar board")?,
+                            start_ns, end_ns, get_atomic_clock_realtime().get_time_ns(), &bars)?;
+                        ensure!(!policy.reject_missing_slots || report.missing_full_slots.is_empty(),
+                            "historical calendar detected {} missing full slots", report.missing_full_slots.len());
+                        ensure!(!policy.reject_outside_session || report.outside_session.is_empty(),
+                            "historical calendar detected {} outside-session bars", report.outside_session.len());
+                        if !report.missing_full_slots.is_empty() || !report.outside_session.is_empty()
+                            || !report.partial_or_unaligned.is_empty() {
+                            log::warn!("historical coverage {}: missing={}, outside={}, partial={}",
+                                bar_type, report.missing_full_slots.len(), report.outside_session.len(),
+                                report.partial_or_unaligned.len());
+                        }
                     }
+                    Ok(bars)
                 } => result,
             };
             match result {
@@ -481,6 +556,10 @@ impl DataClientFactory for MoexDataClientFactory {
 
     fn create(&self, name: &str, config: &dyn ClientConfig, _cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>) -> anyhow::Result<Box<dyn DataClient>> {
+        let (config, calendars): (&dyn ClientConfig, _) =
+            if let Some(value) = config.as_any().downcast_ref::<MoexCalendarDataConfig>() {
+                (&value.base, value.calendars.clone())
+            } else { (config, HashMap::new()) };
         let (config, terms, units) = if let Some(dated) = config.as_any().downcast_ref::<MoexDatedDataConfig>() {
             ensure!(dated.volume_units.len() == dated.base.instruments.len()
                 && dated.base.instruments.iter().all(|(mapping, _)|
@@ -497,6 +576,7 @@ impl DataClientFactory for MoexDataClientFactory {
         let mut client = RussianHistoryDataClient::new(ClientId::from(name), provider, selections)?;
         client.historical_terms = terms;
         client.iss_volume_units = units;
+        client.install_calendars(calendars)?;
         Ok(Box::new(client))
     }
 }
@@ -511,6 +591,10 @@ impl DataClientFactory for TBankDataClientFactory {
 
     fn create(&self, name: &str, config: &dyn ClientConfig, _cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>) -> anyhow::Result<Box<dyn DataClient>> {
+        let (config, calendars): (&dyn ClientConfig, _) =
+            if let Some(value) = config.as_any().downcast_ref::<TBankCalendarDataConfig>() {
+                (&value.base, value.calendars.clone())
+            } else { (config, HashMap::new()) };
         let (config, terms) = if let Some(dated) = config.as_any().downcast_ref::<TBankDatedDataConfig>() {
             (&dated.base, Some(dated.terms.clone()))
         } else {
@@ -520,6 +604,7 @@ impl DataClientFactory for TBankDataClientFactory {
         let selections = config.instruments.iter().map(|(m, s)| Selection::TBank(*m, s.clone())).collect();
         let mut client = RussianHistoryDataClient::new(ClientId::from(name), provider, selections)?;
         client.historical_terms = terms;
+        client.install_calendars(calendars)?;
         Ok(Box::new(client))
     }
 }
