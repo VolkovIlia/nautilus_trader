@@ -28,6 +28,7 @@ use nautilus_model::{
     types::Currency,
 };
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 
 /// Independently sourced mark and dated monetary terms. Observation and
 /// availability clocks are distinct; a mark cannot look into the future.
@@ -40,6 +41,17 @@ pub struct FuturesMark {
     pub available_at: UnixNanos,
     pub price: Decimal,
     pub formula: VariationFormula,
+}
+
+/// Independent spot FX mark in RUB per one unit of foreign currency.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FuturesFxMark {
+    pub currency: Currency,
+    pub source_sha256: String,
+    pub observed_at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub rub_per_unit: Decimal,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +80,7 @@ pub struct FuturesAccountSnapshot {
     pub initial_deficit_nanos: i128,
     pub maintenance_deficit_nanos: i128,
     pub equity_nanos: i128,
+    pub foreign_cash_value_nanos: i128,
     pub delivered_security_value_nanos: i128,
     pub realized_nanos: i128,
     pub unrealized_nanos: i128,
@@ -88,12 +101,39 @@ pub fn value_account(
     book: &TermsBook, account: AccountId, currency: Currency,
     marks: &[FuturesMark], at: UnixNanos, max_age_ns: u64,
 ) -> anyhow::Result<FuturesAccountSnapshot> {
+    value_account_with_fx(projection, reservations, book, account, currency, marks, &[], at, max_age_ns)
+}
+
+/// Value delivered foreign cash with independently published spot rates.
+/// No conversion is booked and no FX value is admitted as collateral.
+pub fn value_account_with_fx(
+    projection: &FinancialProjection, reservations: &FuturesOrderReservations,
+    book: &TermsBook, account: AccountId, currency: Currency,
+    marks: &[FuturesMark], fx_marks: &[FuturesFxMark], at: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<FuturesAccountSnapshot> {
     ensure!(projection.scope().account == account.to_string()
         && currency.code.as_str() == "RUB" && !at.is_zero(),
         "invalid futures valuation scope or clock");
     let collateral = reservations.collateral(projection, book, at)?;
-    ensure!(projection.cash_balances().all(|cash| cash.currency == currency || cash.amount_nanos == 0),
-        "independent FX valuation required for nonzero delivered currency");
+    let mut fx_index = BTreeMap::new();
+    for mark in fx_marks {
+        ensure!(mark.currency != currency && mark.rub_per_unit > Decimal::ZERO
+            && !mark.observed_at.is_zero() && mark.observed_at <= mark.available_at
+            && mark.available_at <= at && at.as_u64() - mark.observed_at.as_u64() <= max_age_ns
+            && mark.source_sha256.len() == 64 && mark.source_sha256.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "stale, invalid or future FX mark");
+        ensure!(fx_index.insert(mark.currency.code.as_str(), mark).is_none(), "duplicate FX mark");
+    }
+    let mut foreign_value = 0;
+    let mut foreign_cash: Vec<_> = projection.cash_balances()
+        .filter(|cash| cash.currency != currency && cash.amount_nanos != 0).collect();
+    foreign_cash.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
+    for cash in foreign_cash {
+        let mark = fx_index.remove(cash.currency.code.as_str()).context("missing independent FX mark")?;
+        foreign_value = add(foreign_value, cash.convert_at_rate(currency, mark.rub_per_unit)?.amount_nanos)?;
+    }
+    ensure!(fx_index.is_empty(), "unused FX mark");
     ensure!(!projection.committed_events().iter().any(|(event, _)|
         !match &event.action {
             FinancialAction::Fill { .. } | FinancialAction::Clearing { .. } => true,
@@ -172,7 +212,7 @@ pub fn value_account(
     }
     let cash = collateral.cash.amount_nanos;
     let eligible_equity = add(cash, futures_unrealized)?;
-    let equity = add(eligible_equity, delivered_value)?;
+    let equity = add(add(eligible_equity, delivered_value)?, foreign_value)?;
     Ok(FuturesAccountSnapshot {
         account, currency, revision: projection.revision(), at,
         cash_nanos: cash, initial_margin_nanos: collateral.position_initial.amount_nanos,
@@ -183,6 +223,7 @@ pub fn value_account(
         initial_deficit_nanos: sub(collateral.position_initial.amount_nanos, eligible_equity)?.max(0),
         maintenance_deficit_nanos: sub(collateral.position_maintenance.amount_nanos, eligible_equity)?.max(0),
         equity_nanos: equity, delivered_security_value_nanos: delivered_value,
+        foreign_cash_value_nanos: foreign_value,
         realized_nanos: realized, unrealized_nanos: unrealized,
         exposures: exposures.into_values().collect(),
     })

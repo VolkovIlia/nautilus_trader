@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AccountAdjustmentOutcome, ExchangeContext, IsolatedFuturesWalletUpdate, SimulationModule, SimulationModuleResult};
 use nautilus_model::accounts::Account;
-use nautilus_portfolio::{Portfolio, futures::{FuturesMark, FuturesAccountSnapshot}};
+use nautilus_portfolio::{Portfolio, futures::{FuturesMark, FuturesFxMark, FuturesAccountSnapshot}};
 use super::futures_order_notifications::{FuturesOrderNotification, Transition, notification};
 
 /// Explicit historical execution, not a synthetic strategy fill.
@@ -111,6 +111,7 @@ struct MarketMatching {
 #[derive(Debug)]
 struct FuturesEquitySampling {
     marks: BTreeMap<InstrumentId, Vec<FuturesMark>>,
+    fx_marks: BTreeMap<String, Vec<FuturesFxMark>>,
     max_age_ns: u64,
     schedule: RefCell<FuturesSampleSchedule>,
 }
@@ -140,6 +141,20 @@ impl FuturesEquitySampling {
             start: Some(start), deadlines, next: 0, opened: false, drawdown: None,
         };
         Ok(())
+    }
+
+    fn fx_marks_at(&self, projection: &FinancialProjection, at: UnixNanos) -> anyhow::Result<Vec<FuturesFxMark>> {
+        let mut cash: Vec<_> = projection.cash_balances()
+            .filter(|cash| cash.currency.code.as_str() != "RUB" && cash.amount_nanos != 0).collect();
+        cash.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
+        cash.into_iter().map(|cash| {
+            let series = self.fx_marks.get(cash.currency.code.as_str()).context("missing FX mark series")?;
+            let visible = series.partition_point(|mark| mark.available_at <= at);
+            let mark = visible.checked_sub(1).and_then(|i| series.get(i))
+                .context("no visible FX mark")?;
+            ensure!(at.as_u64() - mark.observed_at.as_u64() <= self.max_age_ns, "stale FX mark");
+            Ok(mark.clone())
+        }).collect()
     }
 
     fn marks_at(&self, projection: &FinancialProjection, at: UnixNanos) -> anyhow::Result<Vec<FuturesMark>> {
@@ -498,6 +513,8 @@ impl FuturesStrategyReplayConfig {
 #[serde(deny_unknown_fields)]
 pub struct HistoricalFuturesSamplingConfig {
     pub marks: Vec<HistoricalFuturesMark>,
+    #[serde(default)]
+    pub fx_marks: Vec<FuturesFxMark>,
     pub max_age_ns: u64,
 }
 
@@ -554,7 +571,7 @@ impl HistoricalFuturesReplayConfig {
                 source_sha256: mark.source_sha256, observed_at: mark.observed_at,
                 available_at: mark.available_at, price: mark.price, formula: mark.formula,
             }).collect();
-            module = module.with_equity_sampling(marks, sampling.max_age_ns)?;
+            module = module.with_equity_sampling_and_fx(marks, sampling.fx_marks, sampling.max_age_ns)?;
         }
         Ok((module, balance))
     }
@@ -1214,8 +1231,13 @@ impl DatedFuturesClearingModule {
     /// Enable native economic equity sampling using independently sourced marks.
     /// Opening and final samples are mandatory; UTC day boundaries are sampled
     /// between them, including when there are no market events at the boundary.
-    pub fn with_equity_sampling(mut self, marks: Vec<FuturesMark>, max_age_ns: u64) -> anyhow::Result<Self> {
-        ensure!(self.equity_sampling.is_none() && marks.len() <= 1_000_000,
+    pub fn with_equity_sampling(self, marks: Vec<FuturesMark>, max_age_ns: u64) -> anyhow::Result<Self> {
+        self.with_equity_sampling_and_fx(marks, vec![], max_age_ns)
+    }
+
+    pub fn with_equity_sampling_and_fx(mut self, marks: Vec<FuturesMark>, fx_marks: Vec<FuturesFxMark>,
+        max_age_ns: u64) -> anyhow::Result<Self> {
+        ensure!(self.equity_sampling.is_none() && marks.len() <= 1_000_000 && fx_marks.len() <= 1_000_000,
             "invalid futures sampling configuration");
         let mut index: BTreeMap<InstrumentId, Vec<FuturesMark>> = BTreeMap::new();
         for mark in marks {
@@ -1235,8 +1257,22 @@ impl DatedFuturesClearingModule {
             ensure!(series.windows(2).all(|pair| pair[0].observed_at < pair[1].observed_at
                 && pair[0].available_at <= pair[1].available_at), "ambiguous futures mark series");
         }
+        let mut fx_index: BTreeMap<String, Vec<FuturesFxMark>> = BTreeMap::new();
+        for mark in fx_marks {
+            ensure!(mark.currency != self.opening.currency && mark.rub_per_unit > Decimal::ZERO
+                && self.initial.projection.balance(mark.currency).is_some()
+                && !mark.observed_at.is_zero() && mark.observed_at <= mark.available_at
+                && mark.source_sha256.len() == 64 && mark.source_sha256.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "invalid FX sampling mark");
+            fx_index.entry(mark.currency.code.as_str().to_owned()).or_default().push(mark);
+        }
+        for series in fx_index.values_mut() {
+            series.sort_unstable_by_key(|mark| mark.observed_at);
+            ensure!(series.windows(2).all(|pair| pair[0].observed_at < pair[1].observed_at
+                && pair[0].available_at <= pair[1].available_at), "ambiguous FX mark series");
+        }
         self.equity_sampling = Some(FuturesEquitySampling {
-            marks: index, max_age_ns, schedule: RefCell::new(FuturesSampleSchedule::default()),
+            marks: index, fx_marks: fx_index, max_age_ns, schedule: RefCell::new(FuturesSampleSchedule::default()),
         });
         Ok(self)
     }
@@ -1249,7 +1285,12 @@ impl DatedFuturesClearingModule {
             ensure!(!state.failed && state.pending.is_none(), "futures acknowledgement unresolved");
             (state.committed.projection.clone(), state.committed.reservations.clone())
         };
-        portfolio.record_futures_snapshot(self.account, &projection, &reservations, &self.book, marks, max_age_ns)
+        let fx_marks = match &self.equity_sampling {
+            Some(sampling) => sampling.fx_marks_at(&projection, portfolio.clock().borrow().timestamp_ns())?,
+            None => Vec::new(),
+        };
+        portfolio.record_futures_snapshot_with_fx(self.account, &projection, &reservations, &self.book,
+            marks, &fx_marks, max_age_ns)
     }
 
     /// Opt in to canceling all active reservations on a clearing cash
@@ -1324,14 +1365,15 @@ impl DatedFuturesClearingModule {
             .filter(|cash| cash.currency != self.opening.currency).collect();
         foreign_cash.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
         let valuation_result = (|| {
-            let (marks, max_age) = if residual.is_empty() && delivered_positions.is_empty() {
-                (Vec::new(), 0)
+            let (marks, fx_marks, max_age) = if residual.is_empty() && delivered_positions.is_empty()
+                && foreign_cash.iter().all(|cash| cash.amount_nanos == 0) {
+                (Vec::new(), Vec::new(), 0)
             } else {
                 let sampling = self.equity_sampling.as_ref().context("no independent futures valuation marks configured")?;
-                (sampling.marks_at(projection, at)?, sampling.max_age_ns)
+                (sampling.marks_at(projection, at)?, sampling.fx_marks_at(projection, at)?, sampling.max_age_ns)
             };
-            nautilus_portfolio::futures::value_account(projection, reservations, &self.book,
-                self.account, self.opening.currency, &marks, at, max_age)
+            nautilus_portfolio::futures::value_account_with_fx(projection, reservations, &self.book,
+                self.account, self.opening.currency, &marks, &fx_marks, at, max_age)
         })();
         let (valuation, valuation_error) = match valuation_result {
             Ok(value) => (Some(value), None),

@@ -5544,7 +5544,7 @@ mod tests {
                 marks: vec![HistoricalFuturesMark { instrument: security, terms_id: "share".into(),
                     source_sha256: "d".repeat(64), observed_at: 6_u64.into(), available_at: 6_u64.into(),
                     price: Decimal::from(125), formula }],
-                max_age_ns: 0,
+                fx_marks: vec![], max_age_ns: 0,
             }),
         };
         let json = serde_json::to_string(&config).unwrap();

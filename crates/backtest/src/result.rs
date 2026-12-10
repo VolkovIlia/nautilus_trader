@@ -116,6 +116,7 @@ pub(crate) fn futures_reports_json(
                 "maintenance_deficit_nanos": v.maintenance_deficit_nanos.to_string(),
                 "equity_nanos": v.equity_nanos.to_string(),
                 "delivered_security_value_nanos": v.delivered_security_value_nanos.to_string(),
+                "foreign_cash_value_nanos": v.foreign_cash_value_nanos.to_string(),
                 "realized_nanos": v.realized_nanos.to_string(),
                 "unrealized_nanos": v.unrealized_nanos.to_string(),
                 "exposures": exposures,

@@ -425,9 +425,20 @@ impl Portfolio {
         book: &nautilus_model::financial::TermsBook,
         marks: &[crate::futures::FuturesMark], max_age_ns: u64,
     ) -> anyhow::Result<crate::futures::FuturesAccountSnapshot> {
+        self.futures_account_snapshot_with_fx(account_id, projection, reservations, book, marks, &[], max_age_ns)
+    }
+
+    /// Reconcile all native cash balances and independently marked FX.
+    pub fn futures_account_snapshot_with_fx(
+        &self, account_id: AccountId,
+        projection: &nautilus_model::financial::FinancialProjection,
+        reservations: &nautilus_model::financial::FuturesOrderReservations,
+        book: &nautilus_model::financial::TermsBook,
+        marks: &[crate::futures::FuturesMark], fx_marks: &[crate::futures::FuturesFxMark], max_age_ns: u64,
+    ) -> anyhow::Result<crate::futures::FuturesAccountSnapshot> {
         let currency: Currency = "RUB".parse()?;
-        let exact = crate::futures::value_account(projection, reservations, book,
-            account_id, currency, marks, self.clock.borrow().timestamp_ns(), max_age_ns)?;
+        let exact = crate::futures::value_account_with_fx(projection, reservations, book,
+            account_id, currency, marks, fx_marks, self.clock.borrow().timestamp_ns(), max_age_ns)?;
         let cache = self.cache.borrow();
         let account = cache.try_account(&account_id)?;
         let AccountAny::Margin(margin) = &*account else { anyhow::bail!("expected isolated futures margin account"); };
@@ -439,8 +450,14 @@ impl Portfolio {
             cache.orders(None, None, None, Some(&account_id), None).is_empty()
                 && cache.positions(None, None, None, Some(&account_id), None).is_empty()
         };
-        anyhow::ensure!(isolated && margin.balances().len() == 1 && margin.margins.is_empty(),
-            "futures valuation requires isolated native margin account");
+        anyhow::ensure!(isolated && margin.balances().len() == projection.cash_balances().count()
+            && margin.margins.is_empty(), "futures valuation requires isolated native margin account");
+        for cash in projection.cash_balances().filter(|cash| cash.currency != currency) {
+            let native = margin.balance(Some(cash.currency))
+                .ok_or_else(|| anyhow::anyhow!("missing native foreign cash wallet"))?;
+            anyhow::ensure!(native.total.as_decimal() == Decimal::try_from_i128_with_scale(cash.amount_nanos, 9)?
+                && native.free == native.total && native.locked.is_zero(), "native foreign wallet diverges from projection");
+        }
         let balance = margin.balance(Some(currency)).ok_or_else(|| anyhow::anyhow!("missing native RUB wallet"))?;
         let decimal = |nanos| Decimal::try_from_i128_with_scale(nanos, 9);
         let initial = decimal(exact.initial_margin_nanos.checked_add(exact.order_reserve_nanos)
@@ -465,7 +482,18 @@ impl Portfolio {
         book: &nautilus_model::financial::TermsBook,
         marks: &[crate::futures::FuturesMark], max_age_ns: u64,
     ) -> anyhow::Result<crate::futures::FuturesAccountSnapshot> {
-        let exact = self.futures_account_snapshot(account_id, projection, reservations, book, marks, max_age_ns)?;
+        self.record_futures_snapshot_with_fx(account_id, projection, reservations, book, marks, &[], max_age_ns)
+    }
+
+    /// Record economic equity, including the value of delivered currency.
+    pub fn record_futures_snapshot_with_fx(
+        &self, account_id: AccountId,
+        projection: &nautilus_model::financial::FinancialProjection,
+        reservations: &nautilus_model::financial::FuturesOrderReservations,
+        book: &nautilus_model::financial::TermsBook,
+        marks: &[crate::futures::FuturesMark], fx_marks: &[crate::futures::FuturesFxMark], max_age_ns: u64,
+    ) -> anyhow::Result<crate::futures::FuturesAccountSnapshot> {
+        let exact = self.futures_account_snapshot_with_fx(account_id, projection, reservations, book, marks, fx_marks, max_age_ns)?;
         let money = |nanos| -> anyhow::Result<Money> {
             let decimal = Decimal::try_from_i128_with_scale(nanos, 9)?;
             let value = Money::from_decimal_exact(decimal, exact.currency)?;
@@ -2708,6 +2736,14 @@ impl Portfolio {
             // The standard total PnL uses account_balances - starting balances.
             // For this isolated analysis, the ending economic equity replaces
             // settled cash ONLY in the analyzer, never in the actual wallet.
+            if state.futures_snapshot_accounts.contains(id) {
+                anyhow::ensure!(analyzer.account_balances_starting.iter()
+                    .all(|(currency, amount)| *currency == start.currency || amount.is_zero()),
+                    "foreign opening capital is unsupported in isolated futures analysis");
+                // Foreign balances are already included in RUB equity.
+                analyzer.account_balances.retain(|currency, _| *currency == finish.currency);
+                analyzer.account_balances_starting.retain(|currency, _| *currency == start.currency);
+            }
             analyzer.account_balances.insert(finish.currency, finish);
         }
         Ok(analyzer)

@@ -32,6 +32,14 @@ pub struct ExactMoney {
 }
 
 impl ExactMoney {
+    /// Value at an explicit positive quote-currency-per-unit FX rate.
+    /// Rejects overflow or a result requiring rounding to nanounits.
+    pub fn convert_at_rate(self, quote: Currency, rate: Decimal) -> anyhow::Result<Self> {
+        ensure!(quote != self.currency && rate > Decimal::ZERO, "invalid explicit FX conversion");
+        let units = Decimal::try_from_i128_with_scale(self.amount_nanos, 9)?;
+        Ok(Self { currency: quote, amount_nanos: scaled(&[units, rate], &[], 9)? })
+    }
+
     /// Allocates an existing basis using ties-to-even; the last close consumes the residual.
     ///
     /// # Errors
