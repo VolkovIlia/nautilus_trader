@@ -1145,25 +1145,26 @@ impl FinancialProjection {
             *total = total.checked_add(order.reserved_cash.amount_nanos)
                 .context("combined bond order collateral overflow")?;
         }
-        // Do not count collateral already promised to a deferred option premium
-        // as free cash for a bond. Existing premium-only behavior is unchanged.
-        for (id, value) in &self.premiums {
-            if premium.as_ref().is_some_and(|(changed, _)| changed == id) { continue; }
-            if let Some(total) = reserves.get_mut(&value.reserved_cash.currency) {
-                *total = total.checked_add(value.reserved_cash.amount_nanos)
-                    .context("combined collateral overflow")?;
-            }
-        }
-        if let Some((_, value)) = &premium {
-            if let Some(total) = reserves.get_mut(&value.reserved_cash.currency) {
+        // Calculated cash backs every outstanding full-cash premium, even
+        // when there are no bond orders or unsettled bond trades in this currency.
+        // Broker-reported cash remains an observation, not locally funded cash.
+        if self.authority == CashAuthority::Calculated {
+            let retained = self.premiums.iter().filter(|(id, _)| {
+                premium.as_ref().is_none_or(|(changed, _)| changed != *id)
+            }).map(|(_, value)| value);
+            for value in retained.chain(premium.iter().map(|(_, value)| value)) {
+                if value.reserved_cash.amount_nanos == 0 {
+                    continue;
+                }
+                let total = reserves.entry(value.reserved_cash.currency).or_default();
                 *total = total.checked_add(value.reserved_cash.amount_nanos)
                     .context("combined collateral overflow")?;
             }
         }
         for (currency, reserved) in reserves {
             let remaining = staged.get(&currency).or_else(|| self.balances.get(&currency))
-                .context("opening cash unavailable for bond reserve")?;
-            ensure!(*remaining >= reserved, "insufficient cash after bond reserves");
+                .context("opening cash unavailable for financial reserve")?;
+            ensure!(*remaining >= reserved, "insufficient cash after financial reserves");
         }
         if let Some(key) = &pending_remove {
             let pending = self.pending_bonds.get(key).context("missing pending bond execution")?;
@@ -1850,6 +1851,74 @@ mod tests {
         assert_eq!(restored.premium("premium"), p.premium("premium"));
         assert_eq!(restored.apply(&terms, pay).unwrap(), receipt);
         assert_eq!(restored.balance(rub()), p.balance(rub()));
+    }
+
+    #[test]
+    fn premium_cash_cannot_be_double_spent_by_other_instruments() {
+        let stock: InstrumentId = "STOCK.MOEX".parse().unwrap();
+        let option_terms = book().get("t").unwrap().clone();
+        let mut stock_terms = option_terms.clone();
+        stock_terms.id = "stock".into();
+        stock_terms.instrument = stock;
+        let book = TermsBook::new(vec![option_terms, stock_terms]).unwrap();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 15_000_000_000)]).unwrap();
+        let base = event(rub());
+        let fill = FinancialEvent { action: FinancialAction::DeferredOptionFill(DeferredOptionFill {
+            claim_id: "premium".into(), position_id: "option".into(), instrument: id(),
+            terms_id: "t".into(), trade_id: "option-open".into(), delta: Decimal::from(2),
+            price: Decimal::from(5), commission: money(rub(), 0),
+            payment_at: 10_u64.into(), funding: PremiumFunding::FullCash,
+        }), ..base.clone() };
+        p.apply(&book, fill.clone()).unwrap();
+        let purchase = FinancialEvent { event_id: "stock-buy".into(), sequence: 2,
+            expected_revision: 1, action: FinancialAction::Fill {
+                position_id: "stock-position".into(), instrument: stock, terms_id: "stock".into(),
+                treatment: PositionTreatment::Spot, trade_id: "stock-trade".into(),
+                delta: Decimal::ONE, price: Decimal::from(6), accrued_per_bond: None,
+                commission: money(rub(), 0),
+            }, ..base.clone() };
+        assert!(p.apply(&book, purchase.clone()).is_err());
+        assert_eq!(p.revision(), 1);
+        assert!(p.position("stock-position").is_none());
+        assert_eq!(p.balance(rub()), Some(15_000_000_000));
+        let mut affordable = purchase;
+        if let FinancialAction::Fill { price, .. } = &mut affordable.action {
+            *price = Decimal::from(5);
+        }
+        p.apply(&book, affordable).unwrap();
+        assert_eq!(p.balance(rub()), Some(10_000_000_000));
+        let pay = FinancialEvent { event_id: "pay".into(), sequence: 3, expected_revision: 2,
+            effective_at: 10_u64.into(), available_at: 10_u64.into(),
+            action: FinancialAction::PayPremium { claim_id: "premium".into(), instrument: id() },
+            ..base };
+        p.apply(&book, pay).unwrap();
+        assert_eq!(p.balance(rub()), Some(0));
+        assert_eq!(p.reserved_premium_cash(rub()).unwrap(), 0);
+    }
+
+    #[test]
+    fn full_cash_premium_admission_includes_actual_fee_but_credit_is_explicit() {
+        let book = book();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 10_000_000_000)]).unwrap();
+        let mut fill = FinancialEvent { action: FinancialAction::DeferredOptionFill(DeferredOptionFill {
+            claim_id: "premium".into(), position_id: "option".into(), instrument: id(),
+            terms_id: "t".into(), trade_id: "option-open".into(), delta: Decimal::from(2),
+            price: Decimal::from(5), commission: money(rub(), 1),
+            payment_at: 10_u64.into(), funding: PremiumFunding::FullCash,
+        }), ..event(rub()) };
+        assert!(p.apply(&book, fill.clone()).is_err());
+        assert_eq!(p.revision(), 0);
+        assert!(p.premium("premium").is_none());
+        assert!(p.position("option").is_none());
+        assert_eq!(p.balance(rub()), Some(10_000_000_000));
+        if let FinancialAction::DeferredOptionFill(value) = &mut fill.action {
+            value.funding = PremiumFunding::ExplicitCredit;
+        }
+        p.apply(&book, fill).unwrap();
+        assert_eq!(p.reserved_premium_cash(rub()).unwrap(), 0);
+        assert_eq!(p.balance(rub()), Some(9_999_999_999));
     }
 
     #[test]
