@@ -284,6 +284,25 @@ pub struct MixedBondBuyback {
     pub commission: ExactMoney,
 }
 
+/// Confirmed exchange of a whole equity position into a distinct successor.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedSecurityExchange {
+    pub source_position_id: String,
+    pub target_position_id: String,
+    pub source: InstrumentId,
+    pub target: InstrumentId,
+    pub source_terms_id: String,
+    pub target_terms_id: String,
+    pub source_quantity: Decimal,
+    pub target_quantity: Decimal,
+    pub numerator: u64,
+    pub denominator: u64,
+    pub at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub source_sha256: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MixedReplayAction {
@@ -302,6 +321,7 @@ pub enum MixedReplayAction {
     FxMarginMark(FxMarginMark),
     FxLiquidationBid(MixedFxLiquidationBid),
     StockSplit(MixedStockSplit),
+    SecurityExchange(MixedSecurityExchange),
     /// Published amortization or redemption with actual cash per position cycle.
     BondPrincipal(ScheduledBondPrincipal),
     BondBuyback(MixedBondBuyback),
@@ -338,6 +358,7 @@ impl MixedReplayAction {
             Self::FxMarginMark(mark) => mark.available_at,
             Self::FxLiquidationBid(bid) => bid.available_at,
             Self::StockSplit(split) => split.at,
+            Self::SecurityExchange(exchange) => exchange.at,
             Self::BondPrincipal(principal) => principal.effective_at,
             Self::BondBuyback(buyback) => buyback.settlement_at,
             Self::BondCoupon(coupon) => coupon.entitlement.record_at,
@@ -476,7 +497,8 @@ impl MixedStrategyReplayConfig {
                 | MixedReplayAction::FxMarginMark(_) | MixedReplayAction::FxLiquidationBid(_)
                 | MixedReplayAction::Dividend(_) | MixedReplayAction::DividendWithTax { .. }
                 | MixedReplayAction::StockSplit(_) | MixedReplayAction::BondPrincipal(_)
-                | MixedReplayAction::BondCoupon(_) | MixedReplayAction::BondBuyback(_) => {}
+                | MixedReplayAction::BondCoupon(_) | MixedReplayAction::BondBuyback(_)
+                | MixedReplayAction::SecurityExchange(_) => {}
                 _ => anyhow::bail!("mixed strategy replay cannot contain scheduled order or fill actions"),
             }
         }
@@ -721,7 +743,7 @@ impl DatedMixedModule {
         config.actions.sort_by_key(|action| (action.at(), match action {
             MixedReplayAction::DividendPayment { .. } | MixedReplayAction::BondCouponPayment(_) => 0,
             MixedReplayAction::StockSplit(_) | MixedReplayAction::BondPrincipal(_) | MixedReplayAction::BondCoupon(_) => 1,
-            MixedReplayAction::BondBuyback(_) => 2,
+            MixedReplayAction::BondBuyback(_) | MixedReplayAction::SecurityExchange(_) => 2,
             _ => 2,
         }));
         config.samples.sort_by_key(|sample| sample.at);
@@ -857,7 +879,7 @@ impl DatedMixedModule {
                 ensure!(!matches!(&event.action, FinancialAction::ExternalCash {
                     reason: CashReason::Transfer, .. } | FinancialAction::FxConversion { .. }
                     | FinancialAction::StockSplit { .. } | FinancialAction::Principal { .. }
-                    | FinancialAction::BondBuyback { .. }),
+                    | FinancialAction::BondBuyback { .. } | FinancialAction::SecurityExchange { .. }),
                     "mixed replay requires explicit FX schedule and no external transfers");
             }
             if let MixedReplayAction::Reserve(order) = action {
@@ -876,6 +898,7 @@ impl DatedMixedModule {
         let mut coupon_ids = BTreeSet::new();
         let mut coupon_cutoffs = BTreeSet::new();
         let mut buyback_ids = BTreeSet::new();
+        let mut exchange_targets = BTreeSet::new();
         for action in &config.actions {
             match action {
                 MixedReplayAction::BondCoupon(coupon) => {
@@ -907,6 +930,28 @@ impl DatedMixedModule {
                         && accrual.attached_per_unit >= accrual.ex_per_unit && accrual.ex_per_unit >= Decimal::ZERO
                         && e.amount_per_unit == accrual.attached_per_unit.checked_sub(accrual.ex_per_unit),
                         "invalid mixed coupon publication");
+                }
+                MixedReplayAction::SecurityExchange(exchange) => {
+                    let old = book.resolve(exchange.source, exchange.at, exchange.available_at)?;
+                    let new = book.resolve(exchange.target, exchange.at, exchange.available_at)?;
+                    let (quantity, residual) = nautilus_model::financial::FinancialPosition::stock_split_title(
+                        exchange.source_quantity, exchange.numerator, exchange.denominator, new.money.quantity_increment)?;
+                    ensure!(exchange.source != exchange.target && exchange.source.venue == config.venue
+                        && exchange.target.venue == config.venue && !exchange.available_at.is_zero()
+                        && exchange.available_at <= exchange.at
+                        && !exchange.source_position_id.is_empty() && !exchange.target_position_id.is_empty()
+                        && exchange.source_position_id != exchange.target_position_id
+                        && exchange_targets.insert(exchange.target_position_id.clone())
+                        && old.id == exchange.source_terms_id && new.id == exchange.target_terms_id
+                        && book.resolve(exchange.source, exchange.at, exchange.at)?.id == old.id
+                        && book.resolve(exchange.target, exchange.at, exchange.at)?.id == new.id
+                        && old.money.currency == new.money.currency
+                        && matches!(old.money.quotation, QuoteConvention::CurrencyPerUnit)
+                        && matches!(new.money.quotation, QuoteConvention::CurrencyPerUnit)
+                        && !residual && quantity > Decimal::ZERO && quantity == exchange.target_quantity
+                        && exchange.source_sha256.len() == 64 && exchange.source_sha256.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                        "invalid mixed security exchange publication");
                 }
                 MixedReplayAction::BondBuyback(buyback) => {
                     let terms = book.resolve(buyback.instrument, buyback.settlement_at, buyback.available_at)?;
@@ -1078,7 +1123,7 @@ impl DatedMixedModule {
                 | MixedReplayAction::DividendWithTax { .. } | MixedReplayAction::DividendPayment { .. }
                 | MixedReplayAction::StockSplit(_) | MixedReplayAction::BondPrincipal(_)
                 | MixedReplayAction::BondCoupon(_) | MixedReplayAction::BondCouponPayment(_)
-                | MixedReplayAction::BondBuyback(_))),
+                | MixedReplayAction::BondBuyback(_) | MixedReplayAction::SecurityExchange(_))),
             "native mixed mirrors require an exclusive runtime-only replay");
         let ids: BTreeSet<_> = definitions.iter().map(Instrument::id).collect();
         ensure!(!ids.is_empty() && ids.len() == definitions.len() && ids == self.market_instruments,
@@ -1833,6 +1878,22 @@ impl DatedMixedModule {
                             settled_at: dividend.settled_at(event.effective_at)?,
                         });
                     }
+                    FinancialAction::SecurityExchange { source_position_id, target_position_id, source, target,
+                        source_quantity, target_quantity, .. } if *source == dividend.instrument || *target == dividend.instrument => {
+                        ensure!(event.effective_at < dividend.record_at.min(dividend.ex_at)
+                            && titles.iter().all(|title| title.settled_at <= event.effective_at),
+                            "security exchange overlaps dividend cutoff or unsettled title");
+                        let (id, delta) = if *source == dividend.instrument {
+                            (source_position_id, -*source_quantity)
+                        } else { (target_position_id, *target_quantity) };
+                        let total = totals.entry(id.clone()).or_default();
+                        *total = total.checked_add(delta).context("exchanged dividend title overflow")?;
+                        ensure!(*total >= Decimal::ZERO, "exchanged dividend title underflow");
+                        titles.push(TitleMovement {
+                            title_id: event.event_id.clone(), position_id: id.clone(), quantity: delta,
+                            acquired_basis_nanos: 0, trade_at: event.effective_at, settled_at: event.effective_at,
+                        });
+                    }
                     FinancialAction::StockSplit { instrument, terms_id, numerator, denominator, cash_in_lieu, .. }
                         if *instrument == dividend.instrument => {
                         // Only an unambiguous successor-basis cutoff is admitted.
@@ -2084,6 +2145,38 @@ impl DatedMixedModule {
         Ok(())
     }
 
+    fn apply_security_exchange(&self, ledger: &mut Ledger, exchange: &MixedSecurityExchange,
+        at: UnixNanos) -> anyhow::Result<()> {
+        let affected = |instrument| instrument == exchange.source || instrument == exchange.target;
+        ensure!(!ledger.expired.contains(&exchange.source) && !ledger.expired.contains(&exchange.target),
+            "security exchange crosses retired instrument");
+        let mut ids: Vec<_> = ledger.orders.orders().filter(|o| affected(o.instrument)).map(|o| o.id.clone())
+            .chain(ledger.orders.cash_orders().filter(|o| affected(o.instrument)).map(|o| o.id.clone())).collect();
+        ids.sort_unstable();
+        for id in ids {
+            ledger.orders.cancel(&id, at)?;
+            self.observe(ledger, &id, at, Transition::Canceled)?;
+            ledger.runtime_orders.remove(&id);
+        }
+        let sequence = ledger.projection.last_sequence().unwrap_or(0).checked_add(1)
+            .context("security exchange sequence overflow")?;
+        let key = serde_json::to_vec(&(ledger.projection.scope(), &exchange.source_position_id,
+            &exchange.target_position_id, at))?;
+        let event = FinancialEvent { scope: ledger.projection.scope().clone(),
+            event_id: format!("mixed-security-exchange:{}", blake3::hash(&key).to_hex()),
+            source_sha256: exchange.source_sha256.clone(), effective_at: at, available_at: at,
+            sequence, expected_revision: ledger.projection.revision(),
+            action: FinancialAction::SecurityExchange {
+                source_position_id: exchange.source_position_id.clone(),
+                target_position_id: exchange.target_position_id.clone(),
+                source: exchange.source, target: exchange.target,
+                source_terms_id: exchange.source_terms_id.clone(), target_terms_id: exchange.target_terms_id.clone(),
+                source_quantity: exchange.source_quantity, target_quantity: exchange.target_quantity,
+                numerator: exchange.numerator, denominator: exchange.denominator } };
+        ledger.orders.apply_mixed_event(&mut ledger.projection, &self.book, event, at)?;
+        Ok(())
+    }
+
     fn apply_stock_split(&self, ledger: &mut Ledger, split: &MixedStockSplit, at: UnixNanos)
         -> anyhow::Result<()> {
         let terms = self.book.resolve(split.instrument, at, at)?;
@@ -2201,6 +2294,9 @@ impl DatedMixedModule {
                 MixedReplayAction::BondPrincipal(principal) => {
                     self.apply_bond_principal(&mut next, principal, at)?;
                     touched.remove(&principal.instrument);
+                }
+                MixedReplayAction::SecurityExchange(exchange) => {
+                    self.apply_security_exchange(&mut next, exchange, at)?;
                 }
                 MixedReplayAction::StockSplit(split) => {
                     self.apply_stock_split(&mut next, split, at)?;
