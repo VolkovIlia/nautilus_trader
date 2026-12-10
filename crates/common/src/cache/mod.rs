@@ -5270,10 +5270,7 @@ impl Cache {
     /// # Errors
     /// Rejects missing positions, duplicate IDs, or changed ownership.
     /// Backing integrity errors may be reported after the memory update.
-    pub fn update_positions_for_fee_settlement(
-        &mut self,
-        positions: &[&Position],
-    ) -> anyhow::Result<()> {
+    fn validate_fee_settlement_positions(&self, positions: &[&Position]) -> anyhow::Result<()> {
         let mut seen = AHashSet::new();
         for position in positions {
             anyhow::ensure!(seen.insert(position.id), "duplicate position in fee settlement");
@@ -5291,11 +5288,24 @@ impl Cache {
             );
         }
 
-        for position in positions {
+        Ok(())
+    }
+
+    fn apply_fee_settlement_positions(&mut self, positions: &[&Position]) {
+        for &position in positions {
             let cell = self.positions.get(&position.id).expect("validated position").clone();
-            *cell.borrow_mut() = (*position).clone();
+            *cell.borrow_mut() = position.clone();
             self.refresh_position_indexes(position);
         }
+    }
+
+    /// Update validated positions using ordinary best-effort persistence.
+    pub fn update_positions_for_fee_settlement(
+        &mut self,
+        positions: &[&Position],
+    ) -> anyhow::Result<()> {
+        self.validate_fee_settlement_positions(positions)?;
+        self.apply_fee_settlement_positions(positions);
 
         if let Some(database) = &mut self.database {
             for position in positions {
@@ -5309,8 +5319,8 @@ impl Cache {
     }
 
     /// Commit a prepared fee-only account projection and its affected positions.
-    /// Validate ownership before publishing any financial events. The existing
-    /// backing remains best-effort; this is not a durable database transaction.
+    /// Validate all positions, then require a durable backing acknowledgement
+    /// before replacing the in-memory account and position projections.
     ///
     /// # Errors
     /// Rejects foreign or missing accounts and invalid position updates.
@@ -5325,8 +5335,15 @@ impl Cache {
         anyhow::ensure!(!positions.is_empty()
             && positions.iter().all(|position| position.account_id == account_id),
             "fee settlement position belongs to another account");
-        self.update_positions_for_fee_settlement(positions)?;
-        self.update_account_owned(account)?;
+        self.validate_fee_settlement_positions(positions)?;
+        if let Some(database) = &self.database {
+            anyhow::ensure!(database.supports_atomic_fee_settlement(),
+                "backing does not support atomic fee settlement");
+            // No ordinary queued writes are allowed on this path.
+            database.commit_fee_settlement(&account, positions)?;
+        }
+        self.apply_fee_settlement_positions(positions);
+        self.cache_account_owned(account);
         Ok(())
     }
 
