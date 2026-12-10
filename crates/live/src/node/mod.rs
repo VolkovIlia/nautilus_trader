@@ -986,6 +986,27 @@ impl LiveNode {
             let client = Box::new(client);
             let client = ExecutionClientAdapter::new(client);
 
+            // A refreshed retained-order journal is useful evidence, but
+            // cannot replace complete broker account reconciliation.
+            let remaining = if self.config.exec_engine.load_cache {
+                let facts = dst::time::timeout(remaining, client.generate_retained_execution_facts())
+                    .await
+                    .map_err(|_| anyhow::anyhow!(
+                        "Startup reconciliation timeout while refreshing journal from {client_id}"
+                    ))?
+                    .with_context(|| format!("Failed to refresh retained journal from {client_id}"))?;
+                if let Some(facts) = facts {
+                    self.kernel.exec_engine.borrow()
+                        .verify_retained_execution_source(client_id, &facts)?;
+                    log::info!("Verified {} retained journal executions for {client_id}", facts.len());
+                }
+                timeout.checked_sub(start.elapsed())
+                    .filter(|duration| !duration.is_zero())
+                    .ok_or_else(|| anyhow::anyhow!("Startup reconciliation timeout reached"))?
+            } else {
+                remaining
+            };
+
             let mass_status_query = client.generate_mass_status(lookback_mins);
 
             let mass_status_result = dst::time::timeout(remaining, mass_status_query)
