@@ -111,6 +111,13 @@ pub enum FinancialAction {
     },
     /// Settle the exact retained corporate receivable once, without another gain.
     PayCorporateCompensation { exchange_event_id: String, paid: ExactMoney },
+    /// Explicit installment, impairment or extension of a due receivable.
+    ResolveCorporateCompensation {
+        exchange_event_id: String,
+        paid: ExactMoney,
+        written_off: ExactMoney,
+        next_payment_at: Option<UnixNanos>,
+    },
     /// Irrevocable acceptance of an issuer offer, locking settled title until payment.
     ReserveBondBuyback {
         position_id: String,
@@ -366,6 +373,7 @@ pub struct FinancialProjection {
     claims: HashMap<String, FinancialClaim>,
     premiums: HashMap<String, DeferredPremium>,
     corporate_receivables: BTreeMap<String, (ExactMoney, UnixNanos)>,
+    corporate_losses: HashMap<Currency, i128>,
     rights: HashSet<(InstrumentId, RightKind, UnixNanos, UnixNanos)>,
     receipts: HashMap<String, (FinancialEvent, FinancialReceipt)>,
 }
@@ -454,7 +462,7 @@ impl FinancialProjection {
                 "duplicate opening cash currency");
         }
         Ok(Self { scope, authority, revision: 0, last_sequence: None, last_effective: None,
-            balances, opening_cash, positions: HashMap::new(), trades: HashMap::new(), pending_bonds: HashMap::new(), bond_orders: HashMap::new(), bond_order_ids: HashSet::new(), buybacks: HashMap::new(), claims: HashMap::new(), premiums: HashMap::new(), corporate_receivables: BTreeMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
+            balances, opening_cash, positions: HashMap::new(), trades: HashMap::new(), pending_bonds: HashMap::new(), bond_orders: HashMap::new(), bond_order_ids: HashSet::new(), buybacks: HashMap::new(), claims: HashMap::new(), premiums: HashMap::new(), corporate_receivables: BTreeMap::new(), corporate_losses: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
     }
 
     // Serialize admitted events in receipt order, rather than arbitrary map order.
@@ -504,7 +512,7 @@ impl FinancialProjection {
     #[must_use]
     pub fn is_isolated_futures_book(&self, currency: Currency) -> bool {
         self.balances.len() == 1 && self.balances.contains_key(&currency)
-            && self.premiums.is_empty() && self.claims.is_empty() && self.corporate_receivables.is_empty()
+            && self.premiums.is_empty() && self.claims.is_empty() && self.corporate_receivables.is_empty() && self.corporate_losses.is_empty()
             && self.pending_bonds.is_empty() && self.bond_orders.is_empty()
             && self.positions.values().all(|p| p.state.currency() == currency
                 && matches!(p.state.treatment(), PositionTreatment::Futures(_)))
@@ -521,7 +529,7 @@ impl FinancialProjection {
                 && p.reserved_cash.currency == currency
                 && if p.settled { p.reserved_cash.amount_nanos == 0 }
                     else { p.reserved_cash.amount_nanos == p.amount.amount_nanos.saturating_neg().max(0) })
-            && self.claims.is_empty() && self.corporate_receivables.is_empty()
+            && self.claims.is_empty() && self.corporate_receivables.is_empty() && self.corporate_losses.is_empty()
             && self.pending_bonds.is_empty() && self.bond_orders.is_empty()
             && self.positions.values().all(|p| p.state.currency() == currency
                 && (matches!(p.state.treatment(), PositionTreatment::Futures(_)
@@ -568,7 +576,7 @@ impl FinancialProjection {
     #[must_use]
     pub fn is_single_currency_bond_book(&self, currency: Currency) -> bool {
         self.balances.len() == 1 && self.balances.contains_key(&currency)
-            && self.premiums.is_empty() && self.corporate_receivables.is_empty()
+            && self.premiums.is_empty() && self.corporate_receivables.is_empty() && self.corporate_losses.is_empty()
             && self.positions.values().all(|p| p.state.currency() == currency
                 && p.state.treatment() == PositionTreatment::Bond)
             && self.claims.values().all(|c| c.currency() == currency && c.kind() == RightKind::Coupon)
@@ -629,6 +637,13 @@ impl FinancialProjection {
     /// Outstanding exact corporate compensation, not cash or margin funding.
     pub fn corporate_receivables(&self) -> impl Iterator<Item = (&str, ExactMoney, UnixNanos)> {
         self.corporate_receivables.iter().map(|(id, (money, at))| (id.as_str(), *money, *at))
+    }
+
+    /// Cumulative independently evidenced corporate write-offs, in native currency.
+    pub fn corporate_losses(&self) -> impl Iterator<Item = ExactMoney> + '_ {
+        self.corporate_losses.iter().map(|(currency, amount_nanos)| ExactMoney {
+            currency: *currency, amount_nanos: *amount_nanos,
+        })
     }
 
     #[must_use]
@@ -792,6 +807,7 @@ impl FinancialProjection {
         let mut premium = None;
         let mut corporate_add = None;
         let mut corporate_remove = None;
+        let mut corporate_loss = None;
         let mut right = None;
         let mut pending_add = None;
         let mut pending_remove = None;
@@ -1107,6 +1123,30 @@ impl FinancialProjection {
                     "corporate compensation differs from retained entitlement or payment clock");
                 corporate_remove = Some(exchange_event_id.clone());
                 vec![*paid]
+            }
+            FinancialAction::ResolveCorporateCompensation { exchange_event_id, paid, written_off, next_payment_at } => {
+                let (amount, due) = self.corporate_receivables.get(exchange_event_id)
+                    .context("missing or already settled corporate compensation")?;
+                ensure!(self.authority == CashAuthority::Calculated && event.effective_at == *due
+                    && event.available_at == *due && paid.currency == amount.currency
+                    && written_off.currency == amount.currency && paid.amount_nanos >= 0
+                    && written_off.amount_nanos >= 0, "invalid corporate resolution clock or currency");
+                let reduction = paid.checked_add(*written_off)?;
+                ensure!(reduction.amount_nanos <= amount.amount_nanos, "corporate resolution exceeds outstanding amount");
+                let remaining = amount.checked_sub(reduction)?;
+                ensure!(if remaining.amount_nanos == 0 { next_payment_at.is_none() }
+                    else { next_payment_at.is_some_and(|next| next > *due) },
+                    "remaining corporate debt requires a strictly later payment boundary");
+                corporate_remove = Some(exchange_event_id.clone());
+                if let Some(next) = next_payment_at {
+                    corporate_add = Some((exchange_event_id.clone(), (remaining, *next)));
+                }
+                if written_off.amount_nanos > 0 {
+                    let loss = self.corporate_losses.get(&amount.currency).copied().unwrap_or(0)
+                        .checked_add(written_off.amount_nanos).context("corporate loss overflow")?;
+                    corporate_loss = Some((amount.currency, loss));
+                }
+                if paid.amount_nanos == 0 { Vec::new() } else { vec![*paid] }
             }
             FinancialAction::ReserveBondBuyback { position_id, instrument, terms_id, offer_id, quantity, settlement_at } => {
                 ensure!(self.authority == CashAuthority::Calculated && valid_identity(offer_id)
@@ -1489,7 +1529,8 @@ impl FinancialProjection {
             FinancialAction::Principal { paid, .. } => paid.amount_nanos >= 0,
             FinancialAction::DeferredPrincipal { .. } => true,
             FinancialAction::ReserveBondBuyback { .. } | FinancialAction::BondBuyback { .. }
-            | FinancialAction::SecurityExchange { .. } | FinancialAction::PayCorporateCompensation { .. } => true,
+            | FinancialAction::SecurityExchange { .. } | FinancialAction::PayCorporateCompensation { .. }
+            | FinancialAction::ResolveCorporateCompensation { .. } => true,
             FinancialAction::DetachRight(_) | FinancialAction::PayRight(_) =>
                 claim.as_ref().is_some_and(|(_, right)| right.quantity() >= Decimal::ZERO
                     && right.funding().iter().all(|money| money.amount_nanos == 0))
@@ -1556,6 +1597,7 @@ impl FinancialProjection {
         if let Some((id, entry)) = buyback_add { self.buybacks.insert(id, entry); }
         if let Some(id) = corporate_remove { self.corporate_receivables.remove(&id); }
         if let Some((id, value)) = corporate_add { self.corporate_receivables.insert(id, value); }
+        if let Some((currency, loss)) = corporate_loss { self.corporate_losses.insert(currency, loss); }
         self.balances.extend(staged);
         if let Some(money) = reported {
             self.balances.insert(money.currency, money.amount_nanos);
