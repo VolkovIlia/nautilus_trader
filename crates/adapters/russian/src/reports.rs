@@ -259,6 +259,54 @@ pub fn verify_private_spot(order:&PreparedOrder, stages:&[BrokerFillStage],
     Ok(())
 }
 
+/// Construct commission-aware native facts from a complete retained spot prefix.
+/// Unmatched aggregate fees are not per-trade authority. Until terminal costs
+/// are matched, each individual commission is explicitly Unknown.
+///
+/// # Errors
+/// Rejects unverified instrument identity, incomplete stages or fee conflicts.
+pub fn execution_fill_facts(account: AccountId, order: &PreparedOrder,
+    obs: &BrokerOrderObservation, stages: &[BrokerFillStage],
+    verified: &VerifiedInstrument, matched: Option<&MatchedCosts>)
+    -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
+    use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+    verify_execution_prefix(order, obs, stages)?;
+    ensure!(matches!(verified.manifest.family, InstrumentFamily::Share | InstrumentFamily::Fund)
+        && verified.manifest.mapping.instrument == order.instrument()
+        && verified.manifest.mapping.uid == order.uid(), "spot execution identity mismatch");
+    let mut final_fees = HashMap::new();
+    if let Some(costs) = matched {
+        let indexed: HashMap<_, _> = stages.iter().map(|stage| (stage.trade_id.as_str(), stage)).collect();
+        ensure!(costs.costs.len() == indexed.len() && costs.costs.iter().all(|cost|
+            indexed.get(cost.stage.trade_id.as_str()).is_some_and(|stage| *stage == &cost.stage)),
+            "matched costs do not cover retained execution facts");
+        for report in fill_reports(account, order, obs, costs)? {
+            ensure!(final_fees.insert(report.trade_id, report.commission).is_none(),
+                "duplicate final commission");
+        }
+    }
+    let mut facts = Vec::with_capacity(stages.len());
+    for stage in stages {
+        let trade_id = TradeId::new_checked(&stage.trade_id)?;
+        let px = Decimal::try_from_i128_with_scale(stage.price.amount_nanos, 9)?;
+        let commission = final_fees.get(&trade_id).copied()
+            .map_or(FillCommission::Unknown, FillCommission::Final);
+        let fact = ExecutionFillFact {
+            account_id: account, instrument_id: order.instrument(),
+            venue_order_id: VenueOrderId::new_checked(&obs.venue_order_id)?,
+            trade_id, order_side: order.side(), last_qty: quantity(order, stage.lots)?,
+            last_px: price(px, order.price_precision())?, commission,
+            liquidity_side: LiquiditySide::NoLiquiditySide,
+            client_order_id: Some(order.client_order_id()), venue_position_id: None,
+            ts_event: stage.execution_at, ts_init: obs.observed_at,
+        };
+        fact.validate()?;
+        facts.push(fact);
+    }
+    facts.sort_unstable_by(|a,b| (a.ts_event, a.trade_id.as_str()).cmp(&(b.ts_event,b.trade_id.as_str())));
+    Ok(facts)
+}
+
 /// Convert matched spot trade facts into native FillReports without silently
 /// rounding the allocated fees or assigning a guessed maker/taker side.
 pub fn fill_reports(account: AccountId, order:&PreparedOrder, obs:&BrokerOrderObservation,
