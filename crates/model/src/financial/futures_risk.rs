@@ -538,7 +538,9 @@ impl FuturesOrderReservations {
     pub fn execute_cash_liquidation(&mut self, projection: &mut FinancialProjection,
         book: &TermsBook, event: FinancialEvent, now: UnixNanos) -> anyhow::Result<FinancialReceipt> {
         self.check(projection, now)?;
-        ensure!(self.open.is_empty() && self.cash_open.is_empty(), "cancel all active orders before futures liquidation");
+        ensure!(self.open.is_empty() && self.cash_open.is_empty()
+            && projection.reserved_bond_orders().next().is_none(),
+            "cancel all active orders before futures liquidation");
         let before = self.collateral(projection, book, now)?;
         ensure!(matches!(before.cash_status(), FuturesCashMarginStatus::MaintenanceDeficit
             | FuturesCashMarginStatus::NegativeCash), "no cash maintenance breach");
@@ -550,7 +552,8 @@ impl FuturesOrderReservations {
         let quantity = position.quantity();
         ensure!(event.effective_at == now && event.available_at == now
             && position.instrument() == *instrument && position.treatment() == *treatment
-            && matches!(treatment, PositionTreatment::Futures(_))
+            && (matches!(treatment, PositionTreatment::Futures(_))
+                || self.mixed_cash && matches!(treatment, PositionTreatment::MarginedOption(_)))
             && !quantity.is_zero() && !delta.is_zero()
             && quantity.is_sign_negative() != delta.is_sign_negative()
             && delta.abs() <= quantity.abs() && terms.id == *terms_id

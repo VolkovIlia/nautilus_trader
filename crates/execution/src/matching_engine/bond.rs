@@ -332,8 +332,8 @@ pub fn preview_cash_futures_liquidation(
     use nautilus_model::financial::PositionTreatment;
     let position = projection.position(position_id).context("missing liquidation position")?;
     ensure!(position.instrument() == depth.instrument_id
-        && matches!(position.treatment(), PositionTreatment::Futures(_)),
-        "liquidation position differs from futures depth");
+        && matches!(position.treatment(), PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)),
+        "liquidation position differs from derivative depth");
     let remaining = position.quantity();
     if remaining.is_zero() { return Ok(None); }
     ensure!(depth.book_type == BookType::L3_MBO

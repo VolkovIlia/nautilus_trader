@@ -79,6 +79,17 @@ pub(crate) fn mixed_reports_json(
             "account": report.account.to_string(), "revision": report.revision.to_string(),
             "complete": report.complete, "failed": report.failed,
             "cash_default_nanos": report.cash_default_nanos.map(|v| v.to_string()),
+            "margin_calls": report.margin_calls.iter().map(|call| json!({
+                "at_ns": call.at.as_u64().to_string(),
+                "before_cash_nanos": call.before_cash_nanos.to_string(),
+                "before_required_nanos": call.before_required_nanos.to_string(),
+                "before_maintenance_nanos": call.before_maintenance_nanos.to_string(),
+                "canceled_orders": call.canceled_orders,
+                "liquidation_fills": call.liquidation_fills,
+                "after_cash_nanos": call.after_cash_nanos.to_string(),
+                "after_required_nanos": call.after_required_nanos.to_string(),
+                "after_maintenance_nanos": call.after_maintenance_nanos.to_string(),
+            })).collect::<Vec<_>>(),
             "samples": samples, "performance": metrics,
         }))
     }).collect::<anyhow::Result<Vec<_>>>()?;
