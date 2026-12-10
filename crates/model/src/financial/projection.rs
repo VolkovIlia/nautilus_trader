@@ -443,6 +443,7 @@ impl FinancialProjection {
     #[must_use]
     pub fn is_futures_delivery_book(&self, currency: Currency) -> bool {
         self.balances.contains_key(&currency)
+            && self.opening_cash.iter().all(|cash| cash.currency == currency || cash.amount_nanos == 0)
             && self.balances.iter().all(|(code, amount)| *code == currency || *amount >= 0)
             && self.premiums.is_empty() && self.claims.is_empty()
             && self.pending_bonds.is_empty() && self.bond_orders.is_empty()

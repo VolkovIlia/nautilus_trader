@@ -5470,20 +5470,24 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false, false, false, false)]
-    #[case(true, false, false, false)]
-    #[case(true, true, false, false)]
-    #[case(true, false, true, true)]
-    #[case(true, false, true, false)]
-    #[case(true, true, true, false)]
+    #[case(false, false, false, false, false)]
+    #[case(true, false, false, false, false)]
+    #[case(true, true, false, false, false)]
+    #[case(true, false, true, true, false)]
+    #[case(true, false, true, false, false)]
+    #[case(true, true, true, false, false)]
+    #[case(true, false, true, true, true)]
+    #[case(true, false, true, false, true)]
+    #[case(true, true, true, false, true)]
     fn moex_cash_schedule_historical_futures_json_configuration(#[case] terminal: bool,
-        #[case] short: bool, #[case] physical: bool, #[case] marked: bool) {
+        #[case] short: bool, #[case] physical: bool, #[case] marked: bool, #[case] fx: bool) {
         use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig, ScheduledFuturesFill, ScheduledFuturesExpiry,
             HistoricalFuturesSamplingConfig, HistoricalFuturesMark};
         use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
             FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula,
             PhysicalDelivery, DeliveryTarget, DeliveryConvention, PositionTreatment};
         use rust_decimal::Decimal;
+        use nautilus_portfolio::futures::FuturesFxMark;
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let currency: Currency = "RUB".parse().unwrap();
@@ -5506,8 +5510,9 @@ mod tests {
             delta: Decimal::from(delta), price: Decimal::from(price), commission: money(2),
         };
         let security = InstrumentId::from("SHARE.MOEX");
+        let foreign: Currency = "CNY".parse().unwrap();
         let mut terms_inventory = vec![terms];
-        if physical {
+        if physical && !fx {
             terms_inventory.push(DatedTerms {
                 id: "share".into(), instrument: security, effective_from: 1_u64.into(),
                 effective_to: None, available_at: 1_u64.into(), source_sha256: "c".repeat(64),
@@ -5519,8 +5524,9 @@ mod tests {
             });
         }
         let delivery = physical.then(|| PhysicalDelivery {
-            target: DeliveryTarget::Position { position_id: "delivered-share".into(), instrument: security,
-                terms_id: "share".into(), treatment: PositionTreatment::Spot, expiry: None },
+            target: if fx { DeliveryTarget::Currency { currency: foreign } }
+                else { DeliveryTarget::Position { position_id: "delivered-share".into(), instrument: security,
+                    terms_id: "share".into(), treatment: PositionTreatment::Spot, expiry: None } },
             convention: DeliveryConvention::StrikeBasis, units_per_contract: Decimal::TEN,
             basis_price: Decimal::from(120), underlying_point_value: Decimal::ONE,
         });
@@ -5541,10 +5547,13 @@ mod tests {
                     source_sha256: "a".repeat(64), available_at: 3_u64.into(), price: Decimal::from(110), formula }] }],
             order_actions: vec![], fill_orders: Default::default(), liquidation_fills: Default::default(),
             cancel_on_margin_call: true, equity_sampling: marked.then(|| HistoricalFuturesSamplingConfig {
-                marks: vec![HistoricalFuturesMark { instrument: security, terms_id: "share".into(),
+                marks: if fx { vec![] } else { vec![HistoricalFuturesMark {
+                    instrument: security, terms_id: "share".into(),
                     source_sha256: "d".repeat(64), observed_at: 6_u64.into(), available_at: 6_u64.into(),
-                    price: Decimal::from(125), formula }],
-                fx_marks: vec![], max_age_ns: 0,
+                    price: Decimal::from(125), formula }] },
+                fx_marks: if fx { vec![FuturesFxMark { currency: foreign,
+                    source_sha256: "d".repeat(64), observed_at: 6_u64.into(), available_at: 6_u64.into(),
+                    rub_per_unit: Decimal::from(125) }] } else { vec![] }, max_age_ns: 0,
             }),
         };
         let json = serde_json::to_string(&config).unwrap();
@@ -5559,6 +5568,11 @@ mod tests {
             bad.expiry_settlements[0].available_at = 6_u64.into();
             assert!(engine.add_historical_futures_replay(bad).is_err());
         }
+        if fx && marked {
+            let mut bad = config.clone();
+            bad.equity_sampling.as_mut().unwrap().fx_marks[0].rub_per_unit = Decimal::ZERO;
+            assert!(engine.add_historical_futures_replay(bad).is_err());
+        }
         let mut bad = config;
         bad.opening_cash_nanos = "-1".into();
         assert!(engine.add_historical_futures_replay(bad).is_err());
@@ -5569,7 +5583,13 @@ mod tests {
         for _ in 0..2 {
             let result = engine.run(Some(1_u64.into()), Some(6_u64.into()), None, false);
             if physical && short {
-                assert!(format!("{:#}", result.unwrap_err()).contains("insufficient owned securities"));
+                assert!(format!("{:#}", result.unwrap_err()).contains(
+                    if fx { "insufficient owned currency" } else { "insufficient owned securities" }));
+                if fx {
+                    let cache = engine.kernel.cache.borrow();
+                    let account = cache.account_for_venue(&venue).unwrap();
+                    assert_eq!(account.balance(Some(foreign)).unwrap().total, Money::zero(foreign));
+                }
                 engine.reset().unwrap();
                 continue;
             }
@@ -5581,7 +5601,28 @@ mod tests {
             let expected = if physical { "996000000000" }
                 else if short { "796000000000" } else { "1196000000000" };
             assert_eq!(report["collateral"]["cash_nanos"], expected);
-            if physical {
+            if fx {
+                let cash = &report["foreign_cash"][0];
+                assert_eq!(cash["currency"], "CNY");
+                assert_eq!(cash["amount_nanos"], "10000000000");
+                assert!(report["delivered_positions"].as_array().unwrap().is_empty());
+                {
+                    let cache = engine.kernel.cache.borrow();
+                    let account = cache.account_for_venue(&venue).unwrap();
+                    let balance = account.balance(Some(foreign)).unwrap();
+                    assert_eq!(balance.total, Money::from("10 CNY"));
+                    assert_eq!(balance.free, balance.total);
+                    assert!(balance.locked.is_zero());
+                }
+                if marked {
+                    assert_eq!(report["valuation"]["equity_nanos"], "2246000000000");
+                    assert_eq!(report["valuation"]["foreign_cash_value_nanos"], "1250000000000");
+                    assert_eq!(report["valuation"]["available_cash_nanos"], expected);
+                } else {
+                    assert!(report["valuation"].is_null());
+                    assert!(report["valuation_error"].is_string());
+                }
+            } else if physical {
                 let delivered = &report["delivered_positions"][0];
                 assert_eq!(delivered["instrument"], "SHARE.MOEX");
                 assert_eq!(delivered["quantity"], "10");
