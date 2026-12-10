@@ -147,7 +147,7 @@ impl FillCommission {
     /// # Errors
     /// Rejects currency changes and conflicting final commissions.
     pub fn advances_to(self, new: Self) -> anyhow::Result<bool> {
-        use Self::{Final, Provisional, Unknown};
+        use FillCommission::{Final, Provisional, Unknown};
         if self == new {
             return Ok(false);
         }
