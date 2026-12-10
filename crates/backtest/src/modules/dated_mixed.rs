@@ -187,6 +187,7 @@ impl HistoricalMixedReplayConfig {
 pub enum MixedStrategyInstrumentTreatment {
     Stock,
     PremiumOption,
+    MarginedOption(VariationFormula),
     Futures(VariationFormula),
     Bond,
 }
@@ -259,11 +260,22 @@ impl MixedStrategyReplayConfig {
                 "mixed strategy definition venue or settlement currency mismatch");
             let expected = match treatment {
                 MixedStrategyInstrumentTreatment::Stock => InstrumentClass::Spot,
-                MixedStrategyInstrumentTreatment::PremiumOption => InstrumentClass::Option,
+                MixedStrategyInstrumentTreatment::PremiumOption | MixedStrategyInstrumentTreatment::MarginedOption(_) =>
+                    InstrumentClass::Option,
                 MixedStrategyInstrumentTreatment::Futures(_) => InstrumentClass::Future,
                 MixedStrategyInstrumentTreatment::Bond => InstrumentClass::Bond,
             };
             ensure!(definition.instrument_class() == expected, "mixed strategy treatment differs from native definition");
+            use nautilus_model::enums::OptionPremiumStyle;
+            match treatment {
+                MixedStrategyInstrumentTreatment::PremiumOption => ensure!(
+                    definition.premium_style() == Some(OptionPremiumStyle::Upfront),
+                    "premium option requires explicit upfront premium style"),
+                MixedStrategyInstrumentTreatment::MarginedOption(_) => ensure!(
+                    definition.premium_style() == Some(OptionPremiumStyle::FuturesStyle),
+                    "margined option requires explicit futures-style premium"),
+                _ => {}
+            }
             if let InstrumentAny::Bond(bond) = definition {
                 ensure!(settlements.keys().any(|(instrument, _)| *instrument == id),
                     "mixed strategy bond requires published settlement evidence");
@@ -275,7 +287,8 @@ impl MixedStrategyReplayConfig {
                     MixedStrategyInstrumentTreatment::Stock => matches!(quotation, QuoteConvention::CurrencyPerUnit),
                     MixedStrategyInstrumentTreatment::PremiumOption =>
                         matches!(quotation, QuoteConvention::CurrencyPerUnit | QuoteConvention::Points { .. }),
-                    MixedStrategyInstrumentTreatment::Futures(_) => matches!(quotation, QuoteConvention::Points { .. }),
+                    MixedStrategyInstrumentTreatment::Futures(_) | MixedStrategyInstrumentTreatment::MarginedOption(_) =>
+                        matches!(quotation, QuoteConvention::Points { .. }),
                     MixedStrategyInstrumentTreatment::Bond => matches!(quotation, QuoteConvention::CleanPercent { .. }),
                 }
             }), "mixed strategy quotation differs from configured treatment");
@@ -284,7 +297,9 @@ impl MixedStrategyReplayConfig {
         ensure!(settlements.keys().all(|(id, _)| bonds.contains_key(id)),
             "bond settlement evidence supplied for non-bond strategy instrument");
         for mark in config.clearing.iter().flat_map(|session| &session.marks) {
-            ensure!(rules.get(&mark.instrument) == Some(&MixedStrategyInstrumentTreatment::Futures(mark.formula)),
+            ensure!(matches!(rules.get(&mark.instrument),
+                Some(MixedStrategyInstrumentTreatment::Futures(formula) | MixedStrategyInstrumentTreatment::MarginedOption(formula))
+                    if *formula == mark.formula),
                 "clearing mark differs from mixed strategy variation formula");
         }
         Ok((config, MixedStrategyEvidence { policies, bonds, settlements }))
@@ -307,6 +322,8 @@ impl MixedStrategyEvidence {
         let treatment = match treatment {
             MixedStrategyInstrumentTreatment::Stock => MixedRuntimeTreatment::Cash(PositionTreatment::Spot),
             MixedStrategyInstrumentTreatment::PremiumOption => MixedRuntimeTreatment::Cash(PositionTreatment::PremiumOption),
+            MixedStrategyInstrumentTreatment::MarginedOption(formula) =>
+                MixedRuntimeTreatment::Cash(PositionTreatment::MarginedOption(*formula)),
             MixedStrategyInstrumentTreatment::Futures(formula) => MixedRuntimeTreatment::Futures(*formula),
             MixedStrategyInstrumentTreatment::Bond => {
                 let evidence = self.settlements.get(&(command.instrument_id, at))
@@ -629,7 +646,12 @@ impl DatedMixedModule {
             let compatible = match &treatment {
                 MixedRuntimeTreatment::Futures(_) => definition.instrument_class() == InstrumentClass::Future,
                 MixedRuntimeTreatment::Cash(PositionTreatment::Spot) => definition.instrument_class() == InstrumentClass::Spot,
-                MixedRuntimeTreatment::Cash(PositionTreatment::PremiumOption) => definition.instrument_class() == InstrumentClass::Option,
+                MixedRuntimeTreatment::Cash(PositionTreatment::PremiumOption) =>
+                    definition.instrument_class() == InstrumentClass::Option
+                        && definition.premium_style() == Some(nautilus_model::enums::OptionPremiumStyle::Upfront),
+                MixedRuntimeTreatment::Cash(PositionTreatment::MarginedOption(_)) =>
+                    definition.instrument_class() == InstrumentClass::Option
+                        && definition.premium_style() == Some(nautilus_model::enums::OptionPremiumStyle::FuturesStyle),
                 MixedRuntimeTreatment::Bond { bond, .. } => definition.same_definition(&InstrumentAny::Bond(bond.clone())),
                 _ => false,
             };
@@ -1349,6 +1371,58 @@ mod tests {
         assert_eq!(settled.projection.reserved_bond_cash(currency).unwrap(), 0);
         assert_eq!(settled.projection.revision(), 5);
         assert!(module.next_boundary(&settled).is_none());
+    }
+
+    #[test]
+    fn mixed_margined_option_l3_short_and_clearing_rebase_without_premium_cash() {
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("MOPT.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let terms = DatedTerms { id: "option".into(), instrument, effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
+                margin: MarginRates { initial_buy: Some(Decimal::from(100)), initial_sell: Some(Decimal::from(150)),
+                    maintenance_buy: Some(Decimal::from(80)), maintenance_sell: Some(Decimal::from(120)) } } };
+        let order = CashOrderIntent { id: "short".into(), position_id: "short-position".into(), instrument,
+            terms_id: "option".into(), source_sha256: "a".repeat(64),
+            treatment: PositionTreatment::MarginedOption(formula), side: Side::Sell,
+            quantity: Decimal::from(2), limit: Decimal::from(20), fee_bound: money(2),
+            at: 2_u64.into(), expires_at: 9_u64.into() };
+        let delta = OrderBookDelta::new(instrument, BookAction::Add,
+            BookOrder::new(OrderSide::Buy, Price::from("20"), Quantity::from(2), 1),
+            0, 1, 3_u64.into(), 3_u64.into());
+        let mark = |at: u64, price: i64| nautilus_model::financial::FuturesClearingSession {
+            id: format!("clear-{at}"), at: at.into(),
+            marks: vec![nautilus_model::financial::FuturesClearingMark {
+                instrument, terms_id: "option".into(), source_sha256: "a".repeat(64),
+                available_at: at.into(), price: Decimal::from(price), formula,
+            }],
+        };
+        let module = DatedMixedModule::new(MixedReplayConfig {
+            venue, dataset: "mixed-margined-option".into(), opening: money(500), terms: vec![terms],
+            actions: vec![
+                MixedReplayAction::EnableAutoMatch(MixedAutoMatchPolicy { instrument, at: 2_u64.into(),
+                    fee_per_unit: money(1), source_sha256: "b".repeat(64), max_age_ns: 1 }),
+                MixedReplayAction::ReserveCash(order), MixedReplayAction::MarketDelta(delta),
+            ], clearing: vec![mark(4, 25), mark(5, 23)], samples: vec![], max_mark_age_ns: 0,
+        }).unwrap();
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        assert_eq!(reserved.orders.collateral(&reserved.projection, &module.book, 2_u64.into()).unwrap()
+            .cash_order_reserve, money(302));
+        let filled = module.stage(&reserved, 3_u64.into()).unwrap();
+        assert_eq!(filled.projection.balance(currency), Some(money(498).amount_nanos));
+        assert_eq!(filled.projection.position("short-position").unwrap().quantity(), Decimal::from(-2));
+        let cleared = module.stage(&filled, 4_u64.into()).unwrap();
+        assert_eq!(cleared.projection.balance(currency), Some(money(398).amount_nanos));
+        let recovered = module.stage(&cleared, 5_u64.into()).unwrap();
+        assert_eq!(recovered.projection.balance(currency), Some(money(438).amount_nanos));
+        let collateral = recovered.orders.collateral(&recovered.projection, &module.book, 5_u64.into()).unwrap();
+        assert_eq!(collateral.position_initial, money(300));
+        assert_eq!(collateral.position_maintenance, money(240));
+        assert_eq!(collateral.available().unwrap(), money(138));
     }
 
     #[test]

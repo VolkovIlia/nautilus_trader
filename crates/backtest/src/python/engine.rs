@@ -1829,6 +1829,7 @@ mod model_tests {
             .asset_class(AssetClass::Index).underlying(ustr::Ustr::from("INDEX"))
             .option_kind(OptionKind::Call).strike_price(Price::from("100"))
             .strike_currency(currency).quote_currency(currency).settlement_currency(currency)
+            .premium_style(nautilus_model::enums::OptionPremiumStyle::Upfront)
             .activation_ns(1_u64.into()).expiration_ns(100_u64.into()).price_precision(0)
             .price_increment(Price::from("1")).multiplier(Quantity::from(1)).lot_size(Quantity::from(1))
             .ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();

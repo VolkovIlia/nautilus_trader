@@ -52,7 +52,7 @@ impl FuturesCommandLane {
         Ok(order)
     }
 
-    /// Translate a native stock or premium-option GTD limit instruction.
+    /// Translate a native stock, premium-option or margined-option GTD limit instruction.
     ///
     /// # Errors
     /// Rejects unsupported instructions, wrong ownership, clocks or terms.
@@ -60,10 +60,13 @@ impl FuturesCommandLane {
         treatment: PositionTreatment, fee_bound: ExactMoney, now: UnixNanos) -> anyhow::Result<CashOrderIntent> {
         let order = self.limit_intent(command, book, VariationFormula::PriceDifferenceCurrentPointValue, fee_bound, now)?;
         let quote = book.resolve(order.instrument, now, now)?.money.quotation;
-        ensure!(matches!(treatment, PositionTreatment::Spot | PositionTreatment::PremiumOption)
-            && (matches!(quote, QuoteConvention::CurrencyPerUnit)
-                || treatment == PositionTreatment::PremiumOption && matches!(quote, QuoteConvention::Points { .. })),
-            "invalid cash instrument treatment or quotation");
+        let compatible = match treatment {
+            PositionTreatment::Spot => matches!(quote, QuoteConvention::CurrencyPerUnit),
+            PositionTreatment::PremiumOption => matches!(quote, QuoteConvention::CurrencyPerUnit | QuoteConvention::Points { .. }),
+            PositionTreatment::MarginedOption(_) => matches!(quote, QuoteConvention::Points { .. }),
+            _ => false,
+        };
+        ensure!(compatible, "invalid cash or option instrument treatment or quotation");
         Ok(CashOrderIntent { id: order.id, position_id: order.position_id, instrument: order.instrument,
             terms_id: order.terms_id, source_sha256: order.source_sha256, treatment, side: order.side,
             quantity: order.quantity, limit: order.limit, fee_bound: order.fee_bound,
