@@ -996,9 +996,17 @@ impl LiveNode {
                     ))?
                     .with_context(|| format!("Failed to refresh retained journal from {client_id}"))?;
                 if let Some(facts) = facts {
-                    self.kernel.exec_engine.borrow()
-                        .verify_retained_execution_source(client_id, &facts)?;
-                    log::info!("Verified {} retained journal executions for {client_id}", facts.len());
+                    let count = facts.len();
+                    // Apply only journal-proven fills belonging to accepted
+                    // native orders. Never infer an order or a commission.
+                    while drain_callback_batch()? {}
+                    Self::check_startup_callbacks()?;
+                    self.kernel.exec_engine.borrow_mut()
+                        .recover_retained_execution_source(client_id, facts)
+                        .with_context(|| format!("Failed to recover retained executions from {client_id}"))?;
+                    while drain_callback_batch()? {}
+                    Self::check_startup_callbacks()?;
+                    log::info!("Recovered {count} retained journal executions for {client_id}");
 
                     let remaining = timeout.checked_sub(start.elapsed())
                         .filter(|duration| !duration.is_zero())
