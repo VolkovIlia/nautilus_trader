@@ -2487,15 +2487,15 @@ impl DatabaseQueries {
                 "duplicate position in persisted fee settlement");
             anyhow::ensure!(position.replay_state.is_some(),
                 "fee settlement requires complete serialized position replay state");
-            let current: Option<(String, String, String, String, String)> = sqlx::query_as(
-                r#"SELECT account_id, instrument_id, strategy_id, quantity, ts_last
+            let current: Option<(String, String, String, String, String, String)> = sqlx::query_as(
+                r#"SELECT account_id, instrument_id, strategy_id, quantity, ts_last, signed_qty::text
                     FROM "position" WHERE id = $1 AND trader_id = $2 FOR UPDATE"#,
             )
             .bind(position.position_id.to_string())
             .bind(trader_id.to_string())
             .fetch_optional(&mut *transaction)
             .await?;
-            let Some((owner, instrument, strategy, quantity, ts_last)) = current else {
+            let Some((owner, instrument, strategy, quantity, ts_last, signed_qty)) = current else {
                 anyhow::bail!("missing persisted fee settlement position");
             };
             anyhow::ensure!(owner == account_event.account_id.to_string()
@@ -2503,8 +2503,9 @@ impl DatabaseQueries {
                 && strategy == position.strategy_id.to_string(),
                 "foreign persisted fee settlement position");
             anyhow::ensure!(quantity == position.quantity.to_string()
-                && ts_last == position.ts_last.to_string(),
-                "stale fee settlement position quantity or event timestamp");
+                && ts_last == position.ts_last.to_string()
+                && signed_qty.parse::<rust_decimal::Decimal>()? == position.signed_qty,
+                "stale fee settlement position exposure or event timestamp");
         }
         Self::insert_account_event(&mut transaction, account_event, trader_id).await?;
         for position in positions {
