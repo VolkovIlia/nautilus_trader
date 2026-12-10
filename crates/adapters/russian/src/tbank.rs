@@ -117,6 +117,33 @@ fn decode(body: &[u8], mapping: BarMapping, from: Timestamp, to: Timestamp,
     Ok(out)
 }
 
+// Window boundaries must align with the bar interval; otherwise a candle
+// spanning two requests could be silently omitted by the containment filter.
+fn history_windows(mapping: BarMapping, from: Timestamp, to: Timestamp,
+    max_requests: usize) -> anyhow::Result<Vec<(Timestamp, Timestamp)>> {
+    let minutes = mapping.minutes()?;
+    interval(minutes)?;
+    ensure!(mapping.volume_multiplier.fract().is_zero(), "lot size must be integral");
+    ensure!(from < to && (1..=1000).contains(&max_requests), "invalid T-Bank history range or budget");
+    let step = i128::try_from(minutes)? * 60_000_000_000;
+    let span = 43_200_000_000_000_i128 / step * step;
+    let mut cursor = from.as_nanosecond();
+    let end = to.as_nanosecond();
+    let mut windows = Vec::new();
+    while cursor < end {
+        ensure!(windows.len() < max_requests, "T-Bank history request budget exhausted");
+        // Interior boundaries are aligned to UTC candle starts. The
+        // requested outer boundaries retain their original containment semantics.
+        let next = if end - cursor <= span { end } else {
+            (cursor + span).div_euclid(step) * step
+        };
+        ensure!(next > cursor, "invalid T-Bank history partition");
+        windows.push((Timestamp::from_nanosecond(cursor)?, Timestamp::from_nanosecond(next)?));
+        cursor = next;
+    }
+    Ok(windows)
+}
+
 impl TBankClient {
     /// Creates a direct client. Token is never part of the URL or Debug output.
     pub fn new(environment: Environment, token: SecretString, timeout_secs: u64) -> anyhow::Result<Self> {
@@ -191,6 +218,31 @@ impl TBankClient {
             "interval":period, "candleSourceType":"CANDLE_SOURCE_EXCHANGE", "limit":1000
         })).await?;
         decode(&bytes, mapping, from, to, get_atomic_clock_realtime().get_time_ns())
+    }
+
+    /// Retrieve a long history in consecutive bounded windows with a fixed,
+    /// explicitly verified instrument mapping. Split at any dated lot/price
+    /// specification change before calling this method.
+    ///
+    /// # Errors
+    /// Rejects invalid ranges, exhausted request budgets and inconsistent bars.
+    /// Empty exchange sessions are allowed; this does not certify gap-free data.
+    pub async fn bars_range(&self, instrument: &str, mapping: BarMapping,
+        from: Timestamp, to: Timestamp, max_requests: usize) -> anyhow::Result<Vec<Bar>> {
+        segment(instrument)?;
+        let windows = history_windows(mapping, from, to, max_requests)?;
+        let mut all = Vec::new();
+        for (start, end) in windows {
+            let bars = self.bars(instrument, mapping, start, end).await?;
+            ensure!(all.len() + bars.len() <= 1_000_000, "T-Bank history bar budget exceeded");
+            if let (Some(previous), Some(next)) = (all.last(), bars.first()) {
+                let previous: &Bar = previous;
+                ensure!(previous.ts_event < next.ts_event, "overlapping T-Bank history windows");
+            }
+            all.extend(bars);
+        }
+        ordered(&all)?;
+        Ok(all)
     }
 
     pub(crate) async fn post(&self, service: &str, method: &str, body: Value) -> anyhow::Result<Value> {
@@ -276,6 +328,21 @@ mod tests {
         let received = nautilus_core::datetime::try_datetime_to_unix_nanos(
             "2025-02-03T07:01:30Z".parse::<Timestamp>().unwrap()).unwrap();
         assert!(decode(body, mapping(), from, to, received).unwrap().is_empty());
+    }
+
+    #[test]
+    fn long_history_partitions_without_gaps_and_preflights_budget() {
+        let from: Timestamp = "2025-02-03T07:00:30Z".parse().unwrap();
+        let to: Timestamp = "2025-02-04T08:00:30Z".parse().unwrap();
+        let windows = history_windows(mapping(), from, to, 3).unwrap();
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows.first().unwrap().0, from);
+        assert_eq!(windows.last().unwrap().1, to);
+        assert!(windows.windows(2).all(|pair| pair[0].1 == pair[1].0));
+        assert!(windows.iter().all(|(a,b)| b.as_nanosecond() - a.as_nanosecond() <= 43_200_000_000_000));
+        assert!(windows[..2].iter().all(|(_, b)| b.as_nanosecond() % 60_000_000_000 == 0));
+        assert!(history_windows(mapping(), from, to, 2).is_err());
+        assert!(history_windows(mapping(), to, from, 3).is_err());
     }
 
     #[test]
