@@ -1694,7 +1694,7 @@ impl Position {
         Ok(closed)
     }
 
-    /// Finalizes a previously unknown fee on a single retained execution fragment.
+    /// Finalizes a previously unknown fee on one fill or a causally linked NETTING flip.
     ///
     /// Rebuilds the position from its original execution history rather than
     /// applying another fill. The caller must refresh any archived cycles and
@@ -1723,24 +1723,39 @@ impl Position {
             "voided execution requires explicit commission reconciliation",
         );
         let restatements = Self::price_restatement_indexes(&self.replay_events);
-        let mut indexes = self.replay_events.iter().enumerate().filter_map(|(index, event)| {
+        let fragments: Vec<_> = self.replay_events.iter().enumerate().filter_map(|(index, event)| {
             Self::voidable_replay_fill(
                 &restatements, index, event, (client_order_id, trade_id),
-            ).map(|_| index)
-        });
-        let index = indexes.next().ok_or_else(|| anyhow::anyhow!("execution fragment not found"))?;
-        anyhow::ensure!(indexes.next().is_none(), "ambiguous execution fragments");
-        drop(indexes);
+            ).map(|fill| (index, fill))
+        }).collect();
+        let allocations = match fragments.as_slice() {
+            [(index, _)] => vec![(*index, commission)],
+            [(first_index, first), (second_index, second)]
+                if second.causation_id == Some(first.event_id)
+                    && first.account_id == second.account_id
+                    && first.instrument_id == second.instrument_id
+                    && first.order_side == second.order_side
+                    && first.last_px == second.last_px
+                    && first.ts_event == second.ts_event =>
+            {
+                let total = quantity_add(first.last_qty, second.last_qty, self.size_precision)?;
+                let (closing, opening) = split_commission_qty(commission, first.last_qty, total)?;
+                vec![(*first_index, closing), (*second_index, opening)]
+            }
+            _ => anyhow::bail!("missing or ambiguous execution fragments"),
+        };
 
         let mut next = self.clone();
-        let PositionReplayEvent::Filled(fill) = &mut next.replay_events[index] else {
-            anyhow::bail!("execution fragment is not a fill");
-        };
-        anyhow::ensure!(
-            fill.commission.is_none() || fill.commission == Some(commission),
-            "existing execution commission differs",
-        );
-        fill.commission = Some(commission);
+        for (index, allocated) in allocations {
+            let PositionReplayEvent::Filled(fill) = &mut next.replay_events[index] else {
+                anyhow::bail!("execution fragment is not a fill");
+            };
+            anyhow::ensure!(
+                fill.commission.is_none() || fill.commission == Some(allocated),
+                "existing execution commission differs",
+            );
+            fill.commission = Some(allocated);
+        }
         let prior_pnl = next.rebuild_from_replay(|_| {})?;
         anyhow::ensure!(
             next.quantity == self.quantity && next.signed_qty == self.signed_qty
