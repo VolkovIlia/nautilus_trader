@@ -514,6 +514,40 @@ impl BacktestEngine {
         self.install_mixed_replay(config).map(|_| ())
     }
 
+    /// Install a historical mixed venue with automatic durable financial checkpoints.
+    /// The directory must exist and must not contain a previous recovery head.
+    /// This is checkpoint export, not native engine resume.
+    ///
+    /// # Errors
+    /// Rejects invalid configuration, existing checkpoint state or venue conflicts.
+    #[cfg(unix)]
+    pub fn add_checkpointed_historical_mixed_replay(
+        &mut self, config: crate::modules::dated_mixed::MixedReplayConfig,
+        directory: std::path::PathBuf,
+    ) -> anyhow::Result<()> {
+        use crate::modules::dated_mixed::DatedMixedModule;
+        let venue = config.venue;
+        anyhow::ensure!(self.run_id.is_none() && !self.venues.contains_key(&venue),
+            "configure checkpointed mixed replay before running on a fresh venue");
+        let module = Rc::new(DatedMixedModule::new(config)?);
+        module.enable_financial_checkpoints(directory)?;
+        self.install_mixed_module(venue, module).map(|_| ())
+    }
+
+    /// Verify and advance an isolated historical checkpoint using the supplied
+    /// configuration without mutating a BacktestEngine or native cache.
+    ///
+    /// # Errors
+    /// Rejects invalid configuration, checkpoint or nonconsecutive boundaries.
+    pub fn advance_historical_mixed_checkpoint(
+        config: crate::modules::dated_mixed::MixedReplayConfig,
+        bytes: &[u8], digest: &str, revision: u64,
+        at: UnixNanos, next_at: UnixNanos,
+    ) -> anyhow::Result<(Vec<u8>, String)> {
+        let module = crate::modules::dated_mixed::DatedMixedModule::new(config)?;
+        module.advance_core_checkpoint(bytes, digest, revision, at, next_at)
+    }
+
     /// Configure an explicit mixed strategy callback lane. Generic Strategy
     /// submit_order routing remains disabled until order mirrors are installed.
     ///
@@ -588,11 +622,18 @@ impl BacktestEngine {
 
     fn install_mixed_replay(&mut self, config: crate::modules::dated_mixed::MixedReplayConfig)
         -> anyhow::Result<Rc<crate::modules::dated_mixed::DatedMixedModule>> {
-        use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
-        use crate::modules::{SimulationModuleHandle, dated_mixed::DatedMixedModule};
+        use crate::modules::dated_mixed::DatedMixedModule;
         anyhow::ensure!(self.run_id.is_none(), "configure mixed replay before running");
         let venue = config.venue;
         let module = Rc::new(DatedMixedModule::new(config)?);
+        self.install_mixed_module(venue, module)
+    }
+
+    fn install_mixed_module(&mut self, venue: Venue,
+        module: Rc<crate::modules::dated_mixed::DatedMixedModule>)
+        -> anyhow::Result<Rc<crate::modules::dated_mixed::DatedMixedModule>> {
+        use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+        use crate::modules::SimulationModuleHandle;
         let balances = module.starting_balances()?;
         let config = SimulatedVenueConfig::builder().venue(venue)
             .oms_type(nautilus_model::enums::OmsType::Netting)
