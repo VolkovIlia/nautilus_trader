@@ -110,6 +110,9 @@ impl AccountAny {
         fee: Money,
         ts_init: nautilus_core::UnixNanos,
     ) -> anyhow::Result<Option<AccountState>> {
+        let previous_event_id = self.last_event()
+            .ok_or_else(|| anyhow::anyhow!("fee settlement requires an account state anchor"))?
+            .event_id;
         let mut next = self.clone();
         let (base, margins) = match &mut next {
             Self::Cash(account) => (&mut account.base, Vec::new()),
@@ -126,6 +129,8 @@ impl AccountAny {
         let info = nautilus_core::Params::new(IndexMap::from([
             ("execution.deferred_fee.v1".to_owned(),
                 serde_json::to_value((execution_key, fee))?),
+            ("execution.deferred_fee.previous_event".to_owned(),
+                serde_json::Value::String(previous_event_id.to_string())),
         ]));
         let state = AccountState::new(
             base.id, base.account_type, base.balances.values().copied().collect(),
