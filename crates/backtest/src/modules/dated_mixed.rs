@@ -18,18 +18,19 @@
 //! The existing absolute margin-wallet acknowledgement protocol is reused;
 //! no generic native orders or positions are fabricated.
 
-use std::{cell::RefCell, collections::BTreeSet};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}};
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    accounts::{Account, AccountAny}, data::Data,
+    accounts::{Account, AccountAny}, data::{Data, OrderBookDelta},
     financial::{CashAuthority, CashReason, DatedTerms, ExactMoney, FinancialAction,
         FinancialEvent, FinancialProjection, FinancialScope, FuturesClearingSchedule,
         FuturesClearingSession, FuturesOrderIntent, FuturesOrderReservations, TermsBook},
-    identifiers::{AccountId, Venue}, types::{Currency, Money},
+    identifiers::{AccountId, InstrumentId, Venue}, types::{Currency, Money},
 };
 use nautilus_portfolio::{Portfolio, mixed::{MixedAccountSnapshot, MixedMark, value_account}};
 use rust_decimal::Decimal;
+use nautilus_execution::matching_engine::bond::BondReplayDepth;
 use serde::{Deserialize, Serialize};
 use super::{AccountAdjustmentOutcome, ExchangeContext, IsolatedFuturesWalletUpdate,
     SimulationModule, SimulationModuleResult};
@@ -42,11 +43,19 @@ pub enum MixedReplayAction {
     Reserve(FuturesOrderIntent),
     Execute { order_id: String, event: FinancialEvent, partial: bool },
     Cancel { order_id: String, at: UnixNanos },
+    /// Historical L3 update with independent exchange and availability clocks.
+    MarketDelta(OrderBookDelta),
+    /// Confirmed execution must agree with the executable best level and size.
+    MatchFutures { order_id: String, event: FinancialEvent, partial: bool, max_age_ns: u64 },
+    /// Confirmed bond execution with dated settlement quote and actual fees.
+    MatchBond { event: FinancialEvent, max_age_ns: u64 },
 }
 impl MixedReplayAction {
     fn at(&self) -> UnixNanos {
         match self {
-            Self::Financial(e) | Self::Execute { event: e, .. } => e.effective_at,
+            Self::Financial(e) | Self::Execute { event: e, .. }
+            | Self::MatchFutures { event: e, .. } | Self::MatchBond { event: e, .. } => e.effective_at,
+            Self::MarketDelta(delta) => delta.ts_init,
             Self::Reserve(o) => o.at,
             Self::Cancel { at, .. } => *at,
         }
@@ -154,6 +163,7 @@ struct Ledger {
     clearing: FuturesClearingSchedule,
     next_action: usize,
     native_margin: Option<(Money, Money)>,
+    depth: BTreeMap<InstrumentId, BondReplayDepth>,
 }
 #[derive(Debug)]
 struct State {
@@ -176,6 +186,7 @@ pub struct DatedMixedModule {
     samples: Vec<MixedSample>,
     max_mark_age_ns: u64,
     deadlines: Vec<UnixNanos>,
+    market_instruments: BTreeSet<InstrumentId>,
     initial: Ledger,
     state: RefCell<State>,
 }
@@ -215,12 +226,19 @@ impl DatedMixedModule {
         let scope = FinancialScope { dataset: config.dataset, environment: "backtest".into(),
             account: account.to_string() };
         let mut deadlines = BTreeSet::new();
+        let market_instruments: BTreeSet<_> = config.actions.iter().filter_map(|action| {
+            if let MixedReplayAction::MarketDelta(delta) = action { Some(delta.instrument_id) } else { None }
+        }).collect();
+        ensure!(market_instruments.len() <= 4096 && market_instruments.iter().all(|id|
+            id.venue == config.venue && config.terms.iter().any(|terms| terms.instrument == *id)),
+            "mixed market instrument lacks local dated terms");
         for action in &config.actions {
             deadlines.insert(action.at());
             if let MixedReplayAction::Reserve(order) = action {
                 deadlines.insert(order.expires_at);
             }
-            if let MixedReplayAction::Financial(event) | MixedReplayAction::Execute { event, .. } = action {
+            if let MixedReplayAction::Financial(event) | MixedReplayAction::Execute { event, .. }
+                | MixedReplayAction::MatchFutures { event, .. } | MixedReplayAction::MatchBond { event, .. } = action {
                 ensure!(event.scope == scope && event.effective_at == event.available_at,
                     "mixed event scope or availability mismatch");
                 ensure!(!matches!(&event.action, FinancialAction::ExternalCash {
@@ -241,10 +259,12 @@ impl DatedMixedModule {
             orders: FuturesOrderReservations::new_mixed_cash(scope.clone(), config.opening.currency)?,
             clearing: FuturesClearingSchedule::new(scope, config.opening.currency, config.clearing)?,
             next_action: 0, native_margin: None,
+            depth: market_instruments.iter().map(|id| (*id, BondReplayDepth::new(*id))).collect(),
         };
         Ok(Self { venue: config.venue, account, opening: config.opening, book,
             actions: config.actions, samples: config.samples, max_mark_age_ns: config.max_mark_age_ns,
-            deadlines: deadlines.into_iter().collect(), state: RefCell::new(State::new(initial.clone())), initial })
+            deadlines: deadlines.into_iter().collect(), market_instruments,
+            state: RefCell::new(State::new(initial.clone())), initial })
     }
 
     /// Opening native wallet balances.
@@ -269,6 +289,20 @@ impl DatedMixedModule {
         while let Some(action) = self.actions.get(next.next_action).filter(|action| action.at() == at) {
             match action {
                 MixedReplayAction::Financial(event) => {
+                    // For a depth-backed instrument, confirmed executions must
+                    // consume the same simulated book as all other fills.
+                    let instrument = match &event.action {
+                        FinancialAction::Fill { instrument, .. } => Some(*instrument),
+                        FinancialAction::DeferredOptionFill(fill) => Some(fill.instrument),
+                        FinancialAction::ExecuteReservedBondOrder { quote, .. }
+                        | FinancialAction::PartiallyExecuteReservedBondOrder { quote, .. }
+                        | FinancialAction::ReserveBondFill { quote, .. } => Some(quote.instrument),
+                        FinancialAction::SettledBondFill { quote, trade_id, .. }
+                            if next.projection.pending_bond(quote.instrument, trade_id).is_none() => Some(quote.instrument),
+                        _ => None,
+                    };
+                    ensure!(instrument.is_none_or(|id| !self.market_instruments.contains(&id)),
+                        "depth-backed execution must use the market matching path");
                     let before = next.projection.revision();
                     let receipt = next.orders.apply_mixed_event(&mut next.projection, &self.book, event.clone(), at)?;
                     ensure!(receipt.revision > before, "duplicate scheduled financial event");
@@ -277,6 +311,9 @@ impl DatedMixedModule {
                     next.orders.reserve(&next.projection, &self.book, order.clone(), at)?;
                 }
                 MixedReplayAction::Execute { order_id, event, partial } => {
+                    let order = next.orders.order(order_id).context("missing mixed futures reservation")?;
+                    ensure!(!self.market_instruments.contains(&order.instrument),
+                        "depth-backed futures execution requires MatchFutures");
                     if *partial {
                         next.orders.execute_partial(&mut next.projection, &self.book, order_id, event.clone(), at)?;
                     } else {
@@ -284,6 +321,37 @@ impl DatedMixedModule {
                     }
                 }
                 MixedReplayAction::Cancel { order_id, .. } => { next.orders.cancel(order_id, at)?; }
+                MixedReplayAction::MarketDelta(delta) => {
+                    next.depth.get_mut(&delta.instrument_id).context("unregistered mixed L3 instrument")?
+                        .apply_delta(delta, at)?;
+                }
+                MixedReplayAction::MatchFutures { order_id, event, partial, max_age_ns } => {
+                    let instrument = next.orders.order(order_id).context("missing mixed futures reservation")?.instrument;
+                    let depth = next.depth.get_mut(&instrument).context("missing mixed futures L3 book")?;
+                    let result = if *partial {
+                        depth.execute_futures_slice(&mut next.orders, &mut next.projection, &self.book,
+                            order_id, event.clone(), at, *max_age_ns)?
+                    } else {
+                        depth.execute_futures(&mut next.orders, &mut next.projection, &self.book,
+                            order_id, event.clone(), at, *max_age_ns)?
+                    };
+                    ensure!(result.is_some(), "confirmed futures execution lacks executable depth");
+                }
+                MixedReplayAction::MatchBond { event, max_age_ns } => {
+                    let instrument = match &event.action {
+                        FinancialAction::ExecuteReservedBondOrder { quote, .. }
+                        | FinancialAction::PartiallyExecuteReservedBondOrder { quote, .. } => quote.instrument,
+                        _ => anyhow::bail!("mixed bond matching requires reserved execution evidence"),
+                    };
+                    let depth = next.depth.get_mut(&instrument).context("missing mixed bond L3 book")?;
+                    let matched = depth.execute(&mut next.projection, &self.book, event.clone(), at, *max_age_ns)?;
+                    ensure!(matched.is_some(), "confirmed bond execution lacks executable depth");
+                    // The entire ledger and all books are staged together,
+                    // so failed cross-asset collateral checks undo consumption.
+                    let collateral = next.orders.collateral(&next.projection, &self.book, at)?;
+                    ensure!(collateral.available()?.amount_nanos >= 0,
+                        "insufficient shared collateral after bond match");
+                }
             }
             next.next_action += 1;
         }
@@ -413,5 +481,65 @@ impl SimulationModule for DatedMixedModule {
     fn reset(&self) -> anyhow::Result<()> {
         *self.state.borrow_mut() = State::new(self.initial.clone());
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_model::{
+        data::order::BookOrder,
+        enums::{BookAction, OrderSide},
+        financial::{MarginRates, MoneyTerms, PositionTreatment, QuoteConvention, Side, VariationFormula},
+        types::{Price, Quantity},
+    };
+
+    #[test]
+    fn mixed_l3_matching_rejects_mismatched_evidence_without_consuming_depth() {
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("FUT.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let scope = FinancialScope { dataset: "mixed-depth".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let terms = DatedTerms { id: "future".into(), instrument, effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::TEN },
+                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) } } };
+        let order = FuturesOrderIntent { id: "order".into(), position_id: "long".into(),
+            instrument, terms_id: "future".into(), source_sha256: "a".repeat(64), formula,
+            side: Side::Buy, quantity: Decimal::from(2), limit: Decimal::from(101), fee_bound: money(2),
+            at: 2_u64.into(), expires_at: 8_u64.into() };
+        let delta = OrderBookDelta::new(instrument, BookAction::Add,
+            BookOrder::new(OrderSide::Sell, Price::from("100"), Quantity::from(1), 1),
+            0, 1, 3_u64.into(), 3_u64.into());
+        let event = |price: i64| FinancialEvent { scope: scope.clone(), event_id: "match".into(),
+            source_sha256: "b".repeat(64), effective_at: 4_u64.into(), available_at: 4_u64.into(),
+            sequence: 1, expected_revision: 0,
+            action: FinancialAction::Fill { position_id: "long".into(), instrument, terms_id: "future".into(),
+                treatment: PositionTreatment::Futures(formula), trade_id: "trade".into(),
+                delta: Decimal::ONE, price: Decimal::from(price), accrued_per_bond: None, commission: money(1) } };
+        let config = |price| MixedReplayConfig { venue, dataset: scope.dataset.clone(), opening: money(1000),
+            terms: vec![terms.clone()], clearing: vec![], samples: vec![], max_mark_age_ns: 0,
+            actions: vec![MixedReplayAction::Reserve(order.clone()), MixedReplayAction::MarketDelta(delta),
+                MixedReplayAction::MatchFutures { order_id: "order".into(), event: event(price),
+                    partial: true, max_age_ns: 1 }] };
+        let bad = DatedMixedModule::new(config(101)).unwrap();
+        let good = DatedMixedModule::new(config(100)).unwrap();
+        let reserved = bad.stage(&bad.initial, 2_u64.into()).unwrap();
+        let visible = bad.stage(&reserved, 3_u64.into()).unwrap();
+        assert!(bad.stage(&visible, 4_u64.into()).is_err());
+        assert_eq!(visible.projection.revision(), 0);
+        assert_eq!(visible.orders.order("order").unwrap().quantity, Decimal::from(2));
+        let filled = good.stage(&visible, 4_u64.into()).unwrap();
+        assert_eq!(filled.projection.revision(), 1);
+        assert_eq!(filled.orders.order("order").unwrap().quantity, Decimal::ONE);
+        assert_eq!(filled.projection.balance(currency), Some(money(999).amount_nanos));
+        assert!(filled.depth[&instrument].book().best_ask_price().is_none());
+        assert!(visible.depth[&instrument].book().best_ask_price().is_some());
     }
 }
