@@ -1136,8 +1136,8 @@ impl ExecutionEngine {
         Ok(())
     }
 
-    // Only add exposure to a single open equity cycle while deferred fee
-    // settlement for closing, reversing and archived cycles is incomplete.
+    // Admit opening, increasing and strictly reducing fills in a single
+    // equity cycle. Full closes and reversals await archived fee settlement.
     fn apply_observed_quantity_without_fee(
         &mut self,
         client_id: ClientId,
@@ -1155,7 +1155,6 @@ impl ExecutionEngine {
                 || order.instrument_id() != fact.instrument_id
                 || order.venue_order_id() != Some(fact.venue_order_id)
                 || order.order_side() != fact.order_side
-                || order.is_reduce_only()
                 || order.trade_ids().iter().any(|id| **id == fact.trade_id)
                 || fact.last_qty > order.leaves_qty()
             {
@@ -1186,12 +1185,15 @@ impl ExecutionEngine {
             if let Some(position) = cache.position(&position_id) {
                 if !position.is_open() || position.account_id != fact.account_id
                     || position.instrument_id != fact.instrument_id
-                    || position.entry != fact.order_side
+                    || (position.is_opposite_side(fact.order_side)
+                        && fact.last_qty >= position.quantity)
+                    || (order.is_reduce_only() && !position.is_opposite_side(fact.order_side))
                     || position.replay_closed_cycles().map_or(true, |cycles| !cycles.is_empty())
                 {
                     return;
                 }
             } else if indexed.is_some()
+                || order.is_reduce_only()
                 || cache.resolve_oms_type(order.strategy_id(), Some(client_id)) != OmsType::Netting
                 || order.strategy_id().is_external()
             {
