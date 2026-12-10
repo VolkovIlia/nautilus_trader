@@ -3490,6 +3490,60 @@ mod tests {
         assert_eq!(module.initial.projection.balance(currency), Some(money(500).amount_nanos));
         assert!(module.initial.projection.position("bond").is_none());
 
+        // An accepted tender locks one of two bonds. A market sale can use
+        // only the other bond, with settlement strictly before the tender.
+        let mut residual = config.clone();
+        residual.actions.truncate(1);
+        residual.actions.push(MixedReplayAction::BondBuyback(MixedBondBuyback {
+            settlement_at: 10_u64.into(), available_at: 10_u64.into(), ..offer.clone()
+        }));
+        let sale = |qty: i64, settlement: u64| FinancialEvent {
+            scope: scope.clone(), event_id: "free-sale".into(), source_sha256: "d".repeat(64),
+            effective_at: 6_u64.into(), available_at: 6_u64.into(),
+            sequence: 3, expected_revision: 2, action: FinancialAction::ReserveBondFill {
+                position_id: "bond".into(), trade_id: "free-sale-trade".into(),
+                quote: MixedBondSettlementEvidence { instrument, terms_id: "before".into(),
+                    trade_at: 6_u64.into(), settlement_at: settlement.into(), available_at: 6_u64.into(),
+                    accrual_source_sha256: "d".repeat(64), accrued_per_bond: Decimal::ZERO }.quote(Decimal::from(90)),
+                delta: -Decimal::from(qty), commission: money(1),
+            } };
+        residual.terms.truncate(1);
+        let mut crossed = residual.clone();
+        crossed.actions.push(MixedReplayAction::Financial(sale(1, 10)));
+        let module = DatedMixedModule::new(crossed).unwrap();
+        let accepted = module.stage(&module.initial, 4_u64.into()).unwrap();
+        assert_eq!(accepted.projection.untendered_bond_title("bond").unwrap(), Decimal::ONE);
+        assert!(module.stage(&accepted, 6_u64.into()).is_err());
+        let mut oversold = residual.clone();
+        oversold.actions.push(MixedReplayAction::Financial(sale(2, 8)));
+        let module = DatedMixedModule::new(oversold).unwrap();
+        let accepted = module.stage(&module.initial, 4_u64.into()).unwrap();
+        assert!(module.stage(&accepted, 6_u64.into()).is_err());
+        assert_eq!(accepted.projection.balance(currency), Some(money(319).amount_nanos));
+        let reserve = sale(1, 8);
+        let FinancialAction::ReserveBondFill { position_id, trade_id, quote, delta, commission } = &reserve.action
+            else { unreachable!() };
+        residual.actions.push(MixedReplayAction::Financial(FinancialEvent {
+            scope: scope.clone(), event_id: "free-sale-settlement".into(), source_sha256: "d".repeat(64),
+            effective_at: 8_u64.into(), available_at: 8_u64.into(), sequence: 4, expected_revision: 3,
+            action: FinancialAction::SettledBondFill { position_id: position_id.clone(),
+                trade_id: trade_id.clone(), quote: quote.clone(), delta: *delta, commission: *commission },
+        }));
+        residual.actions.push(MixedReplayAction::Financial(reserve));
+        let module = DatedMixedModule::new(residual).unwrap();
+        let accepted = module.stage(&module.initial, 4_u64.into()).unwrap();
+        let reserved = module.stage(&accepted, 6_u64.into()).unwrap();
+        assert_eq!(reserved.projection.balance(currency), Some(money(319).amount_nanos));
+        assert_eq!(reserved.projection.reserved_buyback_title("bond"), Decimal::ONE);
+        let sold = module.stage(&reserved, 8_u64.into()).unwrap();
+        assert_eq!(sold.projection.balance(currency), Some(money(408).amount_nanos));
+        assert_eq!(sold.projection.position("bond").unwrap().quantity(), Decimal::ONE);
+        assert_eq!(sold.projection.untendered_bond_title("bond").unwrap(), Decimal::ZERO);
+        let settled = module.stage(&sold, 10_u64.into()).unwrap();
+        assert_eq!(settled.projection.balance(currency), Some(money(502).amount_nanos));
+        assert_eq!(settled.projection.position("bond").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(settled.projection.reserved_buyback_title("bond"), Decimal::ZERO);
+
         // Coupon title is derived from the settled fill, not from caller-
         // asserted inventory. Payment survives final principal redemption.
         let mut with_coupon = config.clone();
