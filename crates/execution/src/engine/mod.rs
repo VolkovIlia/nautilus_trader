@@ -1148,6 +1148,36 @@ impl ExecutionEngine {
         Ok(())
     }
 
+    /// Returns execution clients with retained broker observations requiring
+    /// startup reconciliation, including observations with nonfinal fees.
+    #[must_use]
+    pub fn retained_execution_fact_sources(&self) -> HashSet<ClientId> {
+        self.execution_facts.source_ids()
+    }
+
+    /// Validate that a startup mass status is complete and belongs to its
+    /// requested execution client and registered account.
+    ///
+    /// # Errors
+    /// Rejects incomplete or incorrectly scoped broker reports.
+    pub fn validate_execution_fact_mass_status(
+        &self,
+        client_id: ClientId,
+        status: &ExecutionMassStatus,
+    ) -> anyhow::Result<()> {
+        let client = self.clients.get(&client_id)
+            .ok_or_else(|| anyhow::anyhow!("execution fact source {client_id} is not registered"))?;
+        anyhow::ensure!(
+            status.client_id == client_id
+                && status.account_id == client.account_id
+                && client.handles_order_venue(status.venue),
+            "startup mass status outside execution fact source {client_id} scope",
+        );
+        anyhow::ensure!(status.reports_complete(),
+            "incomplete startup mass status for execution fact source {client_id}");
+        Ok(())
+    }
+
     /// Retry recovered observations after clients, instruments and orders are
     /// available. Does not republish historical observation events.
     pub fn retry_recovered_execution_facts(&mut self) {
