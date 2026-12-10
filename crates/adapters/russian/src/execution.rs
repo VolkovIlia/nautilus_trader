@@ -309,7 +309,19 @@ impl SandboxOrderClient {
         max_pages:usize)->anyhow::Result<Vec<nautilus_model::reports::FillReport>>{
         if obs.lots_executed==0 {return Ok(Vec::new());}
         let order=self.journal.order(request_id).context("unknown original request")?;
-        let stages=self.journal.stages(request_id).context("missing stage inventory")?;
+        let stages=self.journal.complete_execution_prefix(request_id)?;
+        // Final fees are immutable once retained. Reuse durable authority
+        // on restart instead of making successful reconciliation depend on
+        // the broker's historical operations endpoint remaining available.
+        if let Some(matched)=self.journal.matched_costs(request_id){
+            ensure!(matched.costs.len()==stages.len(),"retained cost coverage mismatch");
+            let by_id:std::collections::HashMap<_,_>=stages.iter()
+                .map(|stage|(stage.trade_id.as_str(),stage)).collect();
+            ensure!(matched.costs.iter().all(|cost|
+                by_id.get(cost.stage.trade_id.as_str()).is_some_and(|stage|*stage==&cost.stage)),
+                "retained cost stage mismatch");
+            return crate::reports::fill_reports(account,order,obs,matched);
+        }
         let private=self.journal.private_trades_for(request_id)?;
         // Historic orders may predate private capture. Where private evidence
         // exists, require complete agreement, never ignore a conflicting prefix.
