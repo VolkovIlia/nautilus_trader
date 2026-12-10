@@ -4962,9 +4962,9 @@ impl Cache {
                 && clients.insert(id) && self.order_owned(&id).is_none(),
                 "invalid or conflicting restored mixed order");
             for venue in order.venue_order_ids() {
-                anyhow::ensure!(venues.insert(venue, id).is_none_or(|prior| prior == id),
+                anyhow::ensure!(venues.insert(*venue, id).is_none_or(|prior| prior == id),
                     "duplicate restored venue order identity");
-                self.validate_venue_order_id_ownership(&id, &venue)?;
+                self.validate_venue_order_id_ownership(&id, venue)?;
             }
             for event in &checkpoint.events {
                 if let OrderEventAny::Filled(fill) = event {
