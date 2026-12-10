@@ -1202,6 +1202,26 @@ impl ExecutionEngine {
         self.execution_facts.inspect_fee_correction(&account, records)
     }
 
+    /// Refresh the authenticated broker correction and require it to match
+    /// the complete retained account/fact batch. This read-only comparison
+    /// does not authorize applying a correction or opening trading.
+    ///
+    /// # Errors
+    /// Rejects missing or inconsistent broker proof and financial records.
+    pub async fn verify_refreshed_execution_fee_correction(
+        &self,
+        records: &[nautilus_model::reports::ExecutionFeeCorrectionFact],
+    ) -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
+        let first = records.first()
+            .ok_or_else(|| anyhow::anyhow!("empty retained fee correction"))?;
+        let client = self.clients.get(&first.client_id)
+            .ok_or_else(|| anyhow::anyhow!("unregistered correction execution source"))?;
+        let draft = client.refresh_retained_execution_fee_correction().await?
+            .ok_or_else(|| anyhow::anyhow!("missing independently refreshed broker correction"))?;
+        nautilus_model::reports::ExecutionFeeCorrectionFact::verify_draft_batch(&draft, records)?;
+        self.inspect_retained_execution_fee_correction(records)
+    }
+
     /// Returns execution clients with retained broker observations requiring
     /// startup reconciliation, including observations with nonfinal fees.
     #[must_use]

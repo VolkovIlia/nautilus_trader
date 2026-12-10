@@ -219,6 +219,25 @@ impl ExecutionClientAdapter {
         Ok(Some(facts))
     }
 
+    /// Refresh explicit broker correction evidence without accepting any
+    /// executions. Scope-check the returned draft independently of the client.
+    ///
+    /// # Errors
+    /// Rejects malformed or foreign correction evidence.
+    pub async fn refresh_retained_execution_fee_correction(
+        &self,
+    ) -> anyhow::Result<Option<nautilus_model::reports::ExecutionFeeCorrectionDraft>> {
+        let Some(draft) = self.client.refresh_retained_execution_fee_correction().await? else {
+            return Ok(None);
+        };
+        draft.validate()?;
+        anyhow::ensure!(draft.client_id == self.client_id
+            && draft.account_id == self.account_id
+            && self.handles_order_venue(draft.instrument_id.venue),
+            "fee correction outside registered client scope");
+        Ok(Some(draft))
+    }
+
     /// Registers an external order for tracking by the execution client.
     ///
     /// This is called after reconciliation creates an external order, allowing the

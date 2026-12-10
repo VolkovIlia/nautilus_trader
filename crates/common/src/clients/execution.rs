@@ -493,6 +493,19 @@ pub trait ExecutionClient {
         Ok(None)
     }
 
+    /// Explicitly refresh a quarantined, verified fee-only correction from
+    /// authenticated broker evidence. This is separate from ordinary journal
+    /// recovery: it must never dispatch executions or release quarantine.
+    /// None means unsupported or no retained conflict.
+    ///
+    /// # Errors
+    /// Returns an error when the retained correction cannot be verified.
+    async fn refresh_retained_execution_fee_correction(
+        &self,
+    ) -> anyhow::Result<Option<nautilus_model::reports::ExecutionFeeCorrectionDraft>> {
+        Ok(None)
+    }
+
     /// Collect order lifecycle reports and execution facts from one retained
     /// journal observation pass. The default preserves facts-only clients.
     ///

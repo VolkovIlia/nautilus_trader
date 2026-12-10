@@ -213,6 +213,7 @@ impl OrderJournal {
     /// # Errors
     /// Rejects inconsistent or missing original journal evidence.
     pub fn execution_conflict_review(&self) -> anyhow::Result<Option<ExecutionConflictReview>> {
+        ensure!(!self.poisoned, "journal requires manual recovery");
         let Some(evidence) = &self.execution_conflict else { return Ok(None); };
         let request_id = match evidence {
             ExecutionConflictEvidence::Observation(obs) => obs.request_id,
@@ -243,6 +244,7 @@ impl OrderJournal {
     /// # Errors
     /// Rejects inconsistent or corrupted correction evidence.
     pub fn verified_fee_correction(&self) -> anyhow::Result<Option<crate::corrections::VerifiedFeeCorrection>> {
+        ensure!(!self.poisoned, "journal requires manual recovery");
         let Some(evidence) = &self.verified_fee_correction else { return Ok(None); };
         let review = self.execution_conflict_review()?.context("missing original execution conflict")?;
         Ok(Some(evidence.verify(review)?))

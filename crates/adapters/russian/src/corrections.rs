@@ -135,6 +135,25 @@ impl VerifiedFeeCorrection {
         Ok(draft)
     }
 
+    /// Check a fresh authenticated broker cut against this immutable proof.
+    /// No new proof identity is created when a retained correction is retried.
+    /// The caller must collect the cut and complete costs independently.
+    pub(crate) fn reconfirm_cut(
+        &self,
+        cut: &BrokerOrderObservation,
+        mut costs: MatchedCosts,
+    ) -> anyhow::Result<()> {
+        validate_fee_only_cut(&self.review, cut)?;
+        ensure!(cut.observed_at >= self.verified_at, "stale correction reconfirmation");
+        cut.follows(&self.second)?;
+        ensure!(cut.actual_commission == self.second.actual_commission,
+            "broker commission changed since retained correction");
+        normalize_costs(&mut costs);
+        check_costs(&self.review, cut, &costs)?;
+        ensure!(costs == self.second_costs, "broker costs changed since retained correction");
+        Ok(())
+    }
+
     /// Apply exactly the verified fee transition to the native research ledger.
     /// No broker or live cache is modified. Original fill and correction events
     /// remain in the ledger. An exact retry returns the prior receipts.
@@ -410,6 +429,36 @@ mod tests {
         assert_ne!(original, corrupted);
         std::fs::write(&path, corrupted).unwrap();
         assert!(OrderJournal::reopen(&path, &review.account).is_err());
+    }
+
+    #[test]
+    fn retained_fee_correction_reconfirmation_does_not_change_identity() {
+        use nautilus_model::identifiers::ClientId;
+        let (review, first, costs, _) = evidence();
+        let second = BrokerOrderObservation { observed_at: 17_u64.into(), ..first.clone() };
+        let proof = verify_fee_correction(review, first, costs.clone(),
+            second.clone(), costs.clone(), 18_u64.into()).unwrap();
+        let draft = proof.native_draft(ClientId::from("TBANK")).unwrap();
+        assert!(proof.reconfirm_cut(&second, costs.clone()).is_err());
+        let fresh = BrokerOrderObservation { observed_at: 20_u64.into(), ..second };
+        let mut reordered = costs.clone();
+        reordered.costs.reverse();
+        proof.reconfirm_cut(&fresh, reordered).unwrap();
+        let mut redistributed = costs.clone();
+        redistributed.costs[0].commission.amount_nanos += 10_000_000;
+        redistributed.costs[1].commission.amount_nanos -= 10_000_000;
+        assert!(proof.reconfirm_cut(&fresh, redistributed).is_err());
+        let mut foreign_operation = costs.clone();
+        foreign_operation.operation_id = "different-operation".into();
+        assert!(proof.reconfirm_cut(&fresh, foreign_operation).is_err());
+        let mut sparse = fresh.clone();
+        sparse.stages.pop();
+        assert!(proof.reconfirm_cut(&sparse, costs.clone()).is_err());
+        let mut changed_price = fresh.clone();
+        changed_price.stages[0].price.amount_nanos += 10_000_000;
+        assert!(proof.reconfirm_cut(&changed_price, costs.clone()).is_err());
+        proof.reconfirm_cut(&fresh, costs).unwrap();
+        assert_eq!(proof.native_draft(ClientId::from("TBANK")).unwrap(), draft);
     }
 
     #[test]

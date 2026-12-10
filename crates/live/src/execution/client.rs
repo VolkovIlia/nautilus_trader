@@ -523,6 +523,13 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().generate_retained_execution_facts().await
     }
 
+    async fn refresh_retained_execution_fee_correction(
+        &self,
+    ) -> anyhow::Result<Option<nautilus_model::reports::ExecutionFeeCorrectionDraft>> {
+        let _guard = self.reserve_report_task().await?;
+        self.client.borrow().refresh_retained_execution_fee_correction().await
+    }
+
     async fn generate_retained_execution_recovery(
         &self,
     ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {

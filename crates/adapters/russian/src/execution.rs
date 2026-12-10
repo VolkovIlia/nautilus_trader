@@ -87,6 +87,42 @@ impl SandboxOrderClient {
         Ok(correction)
     }
 
+    /// Refresh the already retained correction against two new authenticated
+    /// order/operations cuts, or verify and durably retain the initial proof.
+    /// Reconfirmation never rewrites the original journal or releases quarantine.
+    ///
+    /// # Errors
+    /// Rejects inconsistent terminal executions, changed costs, incomplete
+    /// coverage, stale clocks, or failures collecting authenticated evidence.
+    pub async fn refresh_verified_fee_correction(
+        &mut self,
+        verified: &crate::provider::VerifiedInstrument,
+        max_pages: usize,
+    ) -> anyhow::Result<crate::corrections::VerifiedFeeCorrection> {
+        let Some(proof) = self.journal.verified_fee_correction()? else {
+            return self.verify_fee_correction(verified, max_pages).await;
+        };
+        let review = self.journal.execution_conflict_review()?
+            .context("missing original correction conflict")?;
+        let order = &review.original_order;
+        let first = BrokerOrderObservation::decode(order,
+            self.client.post("SandboxService", "GetSandboxOrderState", order.query_body()).await?,
+            now())?;
+        let first_costs = crate::reconciliation::terminal_costs(
+            &self.client, order, &first, &first.stages, verified, max_pages,
+        ).await?;
+        proof.reconfirm_cut(&first, first_costs)?;
+        let second = BrokerOrderObservation::decode(order,
+            self.client.post("SandboxService", "GetSandboxOrderState", order.query_body()).await?,
+            now())?;
+        second.follows(&first)?;
+        let second_costs = crate::reconciliation::terminal_costs(
+            &self.client, order, &second, &second.stages, verified, max_pages,
+        ).await?;
+        proof.reconfirm_cut(&second, second_costs)?;
+        Ok(proof)
+    }
+
     /// Replay an already retained terminal spot execution into the research ledger.
     /// This does not acknowledge delivery or application by a live ExecutionEngine.
     pub fn replay_spot_order(&self,request_id:UUID4,

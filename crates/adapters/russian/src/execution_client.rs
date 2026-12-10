@@ -610,6 +610,21 @@ impl ExecutionClient for TBankReconciliationClient{
         ->anyhow::Result<Vec<PositionStatusReport>>{
         anyhow::bail!("position adoption unavailable; no synthetic reconciliation permitted")
     }
+    async fn refresh_retained_execution_fee_correction(&self)
+        ->anyhow::Result<Option<nautilus_model::reports::ExecutionFeeCorrectionDraft>>{
+        // Explicit recovery is permitted with the locked journal even when
+        // normal startup is blocked. No trading command or event is dispatched.
+        let mut owner=self.inner.lock().await;
+        let Some(review)=owner.journal().execution_conflict_review()? else{return Ok(None);};
+        let verified=self.instruments.iter()
+            .find(|v|v.manifest.mapping.instrument==review.original_order.instrument()
+                &&v.manifest.mapping.uid==review.original_order.uid())
+            .context("missing verified correction instrument")?;
+        let proof=owner.refresh_verified_fee_correction(verified,self.max_pages).await?;
+        let draft=proof.native_draft(self.id)?;
+        ensure!(draft.account_id==self.account,"correction journal account mismatch");
+        Ok(Some(draft))
+    }
     async fn generate_retained_execution_facts(&self)
         ->anyhow::Result<Option<Vec<ExecutionFillFact>>>{
         Ok(self.generate_retained_execution_recovery().await?.map(|recovery|recovery.facts))

@@ -330,6 +330,29 @@ impl ExecutionFeeCorrectionFact {
         }).collect()
     }
 
+    /// Require the entire retained correction batch to agree with an
+    /// independently refreshed draft, including the immutable proof identity.
+    /// Original facts must still be checked against their independent index.
+    ///
+    /// # Errors
+    /// Rejects empty, partial, reordered or conflicting correction batches.
+    pub fn verify_draft_batch(
+        draft: &ExecutionFeeCorrectionDraft,
+        records: &[Self],
+    ) -> anyhow::Result<()> {
+        let first = records.first()
+            .ok_or_else(|| anyhow::anyhow!("empty fee correction fact batch"))?;
+        anyhow::ensure!(records.len() == draft.changes.len() && records.len() <= 4096,
+            "incomplete fee correction fact inventory");
+        let originals: Vec<_> = records.iter().map(|record| record.original.clone()).collect();
+        let expected = Self::prepare_batch(
+            draft, &originals, first.account_event_id, first.recorded_at,
+        )?;
+        anyhow::ensure!(serde_json::to_value(&expected)? == serde_json::to_value(records)?,
+            "retained correction facts differ from refreshed broker draft");
+        Ok(())
+    }
+
     /// Check the exact original retained observation. Callers must also
     /// independently check the durable batch and matching account receipt.
     ///
@@ -477,6 +500,14 @@ mod tests {
         ).unwrap();
         let record: ExecutionFeeCorrectionFact =
             serde_json::from_slice(&serde_json::to_vec(&records[0]).unwrap()).unwrap();
+        ExecutionFeeCorrectionFact::verify_draft_batch(&draft, &records).unwrap();
+        let mut foreign_proof = draft.clone();
+        foreign_proof.evidence_sha256 = "b".repeat(64);
+        assert!(ExecutionFeeCorrectionFact::verify_draft_batch(&foreign_proof, &records).is_err());
+        let mut mismatched = records.clone();
+        mismatched[0].corrected_fee = Money::from("9 USD");
+        assert!(ExecutionFeeCorrectionFact::verify_draft_batch(&draft, &mismatched).is_err());
+        assert!(ExecutionFeeCorrectionFact::verify_draft_batch(&draft, &[]).is_err());
         let projected = record.financial_projection(client, &original).unwrap();
         assert_eq!(record.account_event_id, event_id);
         assert!(original.same_execution(&projected));
