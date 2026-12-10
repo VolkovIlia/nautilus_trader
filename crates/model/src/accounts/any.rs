@@ -142,6 +142,51 @@ impl AccountAny {
         Ok(Some(state))
     }
 
+    /// Independently reconstruct a proposed calculated fee event from this
+    /// persisted predecessor. This checks the monetary transition, not the
+    /// caller's authority to calculate a particular live account.
+    ///
+    /// # Errors
+    /// Rejects inconsistent receipts, stale clocks, duplicate balances or
+    /// margins, changed reservations and any unrelated monetary change.
+    pub fn validate_deferred_fee_event(&self, proposed: &AccountState) -> anyhow::Result<()> {
+        let prior = self.last_event()
+            .ok_or_else(|| anyhow::anyhow!("missing fee settlement predecessor"))?;
+        anyhow::ensure!(!proposed.is_reported && proposed.account_id == self.id()
+            && proposed.account_type == prior.account_type
+            && proposed.base_currency == self.base_currency()
+            && proposed.event_id != prior.event_id
+            && proposed.ts_event == proposed.ts_init
+            && proposed.ts_event >= prior.ts_event && proposed.ts_init >= prior.ts_init,
+            "invalid fee settlement account identity or clock");
+
+        let info = proposed.info.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing fee settlement metadata"))?;
+        let (key, fee): (String, Money) = serde_json::from_value(
+            info.get("execution.deferred_fee.v1")
+                .ok_or_else(|| anyhow::anyhow!("missing fee settlement receipt"))?.clone(),
+        )?;
+        let mut reference = self.clone();
+        // Recovered account events do not retain runtime calculation policy.
+        // Set it on this disposable verifier only, never on the live account.
+        reference.set_calculate_account_state(true);
+        let expected = reference.settle_deferred_commission(&key, fee, proposed.ts_init)?
+            .ok_or_else(|| anyhow::anyhow!("fee already posted in predecessor"))?;
+        anyhow::ensure!(serde_json::to_value(&expected.info)? == serde_json::to_value(&proposed.info)?,
+            "fee settlement metadata or predecessor anchor mismatch");
+
+        let balances: std::collections::HashSet<_> = proposed.balances.iter()
+            .map(|balance| balance.currency).collect();
+        let margins: std::collections::HashSet<_> = proposed.margins.iter()
+            .map(|margin| (margin.instrument_id, margin.currency)).collect();
+        anyhow::ensure!(balances.len() == proposed.balances.len()
+            && margins.len() == proposed.margins.len(),
+            "duplicate fee settlement balance or margin");
+        anyhow::ensure!(expected.has_same_balances_and_margins(proposed),
+            "fee settlement changes balances or margins beyond the exact commission");
+        Ok(())
+    }
+
     /// Returns the recorded fee-only posting for a canonical execution key.
     #[must_use]
     pub fn deferred_commission_posting(&self, key: &str) -> Option<Money> {
@@ -361,6 +406,60 @@ mod tests {
         ).is_err());
         assert_eq!(restored.balances(), before);
         assert_eq!(restored.deferred_commission_posting("trade-1"), Some(fee));
+    }
+
+    #[test]
+    fn test_deferred_fee_event_rejects_unrelated_monetary_changes() {
+        let mut initial = cash_account_state_multi();
+        initial.ts_event = UnixNanos::from(1);
+        initial.ts_init = initial.ts_event;
+        let currency = initial.balances[0].currency;
+        let prior = AccountAny::from_events(&[initial]).unwrap();
+        let fee = Money::new(0.25, currency);
+        let mut calculated = prior.clone();
+        calculated.set_calculate_account_state(true);
+        let event = calculated.settle_deferred_commission(
+            "trade-exact", fee, UnixNanos::from(2),
+        ).unwrap().unwrap();
+        prior.validate_deferred_fee_event(&event).unwrap();
+        assert!(calculated.validate_deferred_fee_event(&event).is_err());
+
+        let mut duplicate = event.clone();
+        duplicate.balances.push(duplicate.balances[0]);
+        assert!(prior.validate_deferred_fee_event(&duplicate).is_err());
+        let mut missing = event.clone();
+        missing.balances.pop();
+        assert!(prior.validate_deferred_fee_event(&missing).is_err());
+        let mut wrong = event.clone();
+        let other = wrong.balances.iter_mut().find(|b| b.currency != currency).unwrap();
+        let delta = Money::new(1.0, other.currency);
+        other.total = other.total.checked_add(delta).unwrap();
+        other.free = other.free.checked_add(delta).unwrap();
+        assert!(prior.validate_deferred_fee_event(&wrong).is_err());
+
+        let mut wrong = event.clone();
+        let balance = wrong.balances.iter_mut().find(|b| b.currency == currency).unwrap();
+        balance.total = balance.total.checked_sub(fee).unwrap();
+        balance.free = balance.free.checked_sub(fee).unwrap();
+        assert!(prior.validate_deferred_fee_event(&wrong).is_err());
+        let mut wrong = event.clone();
+        let balance = wrong.balances.iter_mut().find(|b| b.currency == currency).unwrap();
+        balance.locked = balance.locked.checked_add(fee).unwrap();
+        balance.free = balance.free.checked_sub(fee).unwrap();
+        assert!(prior.validate_deferred_fee_event(&wrong).is_err());
+
+        let mut stale = event.clone();
+        stale.ts_event = UnixNanos::default();
+        stale.ts_init = stale.ts_event;
+        assert!(prior.validate_deferred_fee_event(&stale).is_err());
+
+        for fee in [Money::zero(currency), Money::new(-0.25, currency)] {
+            let mut reference = prior.clone();
+            reference.set_calculate_account_state(true);
+            let event = reference.settle_deferred_commission("trade-signed", fee, UnixNanos::from(2))
+                .unwrap().unwrap();
+            prior.validate_deferred_fee_event(&event).unwrap();
+        }
     }
 
     #[rstest]

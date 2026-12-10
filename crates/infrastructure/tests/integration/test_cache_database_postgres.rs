@@ -4052,6 +4052,31 @@ mod serial_tests {
         after[0].finalize_execution_commission(client_order_id, trade_id, Money::from("2 USD")).unwrap();
         after[1].finalize_execution_commission(client_order_id, trade_id, Money::from("3 USD")).unwrap();
 
+        if let Some(receipt) = &receipt {
+            // A fee receipt cannot bypass the atomic writer, and a valid
+            // position projection does not authorize an arbitrary cash delta.
+            let error = DatabaseQueries::add_account(
+                &database.pool, true, receipt.clone(), &trader,
+            ).await.unwrap_err();
+            assert!(format!("{error:#}").contains("fee receipt requires atomic settlement"), "{error:#}");
+
+            let mut forged = receipt.clone();
+            forged.balances[0] = AccountBalance::new(
+                Money::from("94 USD"), Money::zero(Currency::USD()), Money::from("94 USD"),
+            );
+            let error = DatabaseQueries::commit_fee_settlement(
+                &database.pool, &trader, forged,
+                after.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+                before.iter().map(|p| PositionSnapshot::from_replay_state(p, None)).collect(),
+            ).await.unwrap_err();
+            assert!(format!("{error:#}").contains("beyond the exact commission"), "{error:#}");
+            assert_eq!(DatabaseQueries::load_account_events(&database.pool, &account_id, &trader)
+                .await.unwrap().len(), 1);
+            for position in &before {
+                assert_entirely_equal(&database.load_position(&position.id).await.unwrap().unwrap(), position);
+            }
+        }
+
         // Fail on the second position update, after the first position and,
         // for calculated accounts only, the fee receipt have changed.
         sqlx::raw_sql(r#"
@@ -4173,6 +4198,18 @@ mod serial_tests {
         let positions: Vec<_> = recovered.cache.positions.values()
             .map(|p| PositionSnapshot::from_replay_state(p, None)).collect();
         if calculated {
+            // The identical publication may be queued again, but an ordinary
+            // writer cannot overwrite even one byte of a committed receipt.
+            DatabaseQueries::add_account(&database.pool, true, events[1].clone(), &trader)
+                .await.unwrap();
+            let mut forged = events[1].clone();
+            forged.balances[0] = AccountBalance::new(
+                Money::from("94 USD"), Money::zero(Currency::USD()), Money::from("94 USD"),
+            );
+            let error = DatabaseQueries::add_account(&database.pool, true, forged, &trader)
+                .await.unwrap_err();
+            assert!(format!("{error:#}").contains("conflicts with committed fee receipt"), "{error:#}");
+
             // A stale caller cannot re-commit an already durable receipt.
             let error = DatabaseQueries::commit_fee_settlement(
                 &database.pool, &trader, events[1].clone(), positions.clone(), positions,

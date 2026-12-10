@@ -2432,11 +2432,42 @@ impl DatabaseQueries {
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("Failed to insert into account table: {e}"))?;
 
+        // Ordinary account writes must use the same lock as atomic fee
+        // settlements, so they cannot race the predecessor verification.
+        let _: String = sqlx::query_scalar(
+            r#"SELECT id FROM "account" WHERE id = $1 FOR UPDATE"#,
+        )
+        .bind(account_event.account_id.to_string())
+        .fetch_one(&mut **transaction)
+        .await?;
+
+        // Fee receipts belong exclusively to the atomic settlement path.
+        // A subsequent publication of the exact committed event is harmless;
+        // an ordinary queued write must never introduce or change a receipt.
+        let has_fee_metadata = account_event.info.as_ref().is_some_and(|info|
+            info.contains_key("execution.deferred_fee.v1")
+                || info.contains_key("execution.deferred_fee.previous_event"));
+        if !append_only && has_fee_metadata {
+            let existing = sqlx::query_as::<_, AccountEventRow>(
+                r#"SELECT * FROM "account_event" WHERE id = $1
+                    AND account_id = $2 AND trader_id = $3"#,
+            )
+            .bind(account_event.event_id.to_string())
+            .bind(account_event.account_id.to_string())
+            .bind(trader_id.to_string())
+            .fetch_optional(&mut **transaction)
+            .await?;
+            let existing = existing.context("fee receipt requires atomic settlement")?.0;
+            anyhow::ensure!(serde_json::to_value(&existing)? == event,
+                "ordinary account write conflicts with committed fee receipt");
+            return Ok(());
+        }
+
         let inserted = sqlx::query(r#"
             INSERT INTO "account_event" (
                 id, kind, account_id, trader_id, base_currency, balances, margins, info, is_reported, ts_event, ts_init, created_at, updated_at
             ) VALUES (
-                $1, $2, $3, $10, $4, $5, $6, $11::json, $7, $8, $9, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                $1, $2, $3, $10, $4, $5, $6, $11::json, $7, $8, $9, clock_timestamp(), CURRENT_TIMESTAMP
             )
             ON CONFLICT (id)
             DO UPDATE
@@ -2556,6 +2587,13 @@ impl DatabaseQueries {
             anyhow::ensure!(existing_fee == fee, "conflicting persisted fee receipt");
             anyhow::bail!("fee receipt already committed; reload canonical account before retry");
         }
+        // Reconstruct from the actual durable account history under the
+        // account lock, not from caller-provided balance snapshots.
+        let events = Self::load_account_events_on(
+            &mut transaction, &account_event.account_id, trader_id,
+        ).await?;
+        let persisted = AccountAny::from_events(&events)?;
+        persisted.validate_deferred_fee_event(&account_event)?;
         Self::validate_fee_position_predecessors(&mut transaction, trader_id, &positions, &previous_positions).await?;
         let event_id = account_event.event_id.to_string();
         let account_id = account_event.account_id.to_string();
