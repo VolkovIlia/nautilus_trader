@@ -47,6 +47,18 @@ pub struct TBankDataConfig {
     pub timeout_secs: u64,
 }
 
+/// Opt-in historical terms for T-Bank. The fixed base mappings still own
+/// live subscriptions; dated publications apply only to historical requests.
+#[derive(Clone, Debug)]
+pub struct TBankDatedDataConfig {
+    pub base: TBankDataConfig,
+    pub terms: std::sync::Arc<nautilus_model::financial::TermsBook>,
+}
+
+impl ClientConfig for TBankDatedDataConfig {
+    fn as_any(&self) -> &dyn Any { self }
+}
+
 impl ClientConfig for MoexDataConfig {
     fn as_any(&self) -> &dyn Any {
         self
@@ -89,6 +101,7 @@ pub struct RussianHistoryDataClient {
     tasks: TaskGroup,
     connected: bool,
     streams: Subscriptions,
+    historical_terms: Option<std::sync::Arc<nautilus_model::financial::TermsBook>>,
 }
 
 impl RussianHistoryDataClient {
@@ -112,7 +125,7 @@ impl RussianHistoryDataClient {
         }
         ensure!(!index.is_empty(), "at least one explicit mapping is required");
         let sender = try_get_data_event_sender().context("data event sender is not initialized")?;
-        Ok(Self { id, provider, selections: index, sender, tasks: TaskGroup::new(), connected: false, streams: Subscriptions::default() })
+        Ok(Self { id, provider, selections: index, sender, tasks: TaskGroup::new(), connected: false, streams: Subscriptions::default(), historical_terms: None })
     }
     fn market_mapping(&self, instrument: InstrumentId) -> anyhow::Result<MarketMapping> {
         let mut selected = None;
@@ -198,8 +211,13 @@ impl DataClient for RussianHistoryDataClient {
         // Bound the number of broker calls before admitting a task. The
         // fixed configured mapping must remain valid throughout the window.
         const TBANK_REQUEST_BUDGET: usize = 64;
+        let historical_terms = self.historical_terms.clone();
         if let Selection::TBank(mapping, _) = &selection {
-            crate::tbank::validate_history_range(*mapping, from, to, TBANK_REQUEST_BUDGET)?;
+            if let Some(book) = &historical_terms {
+                crate::tbank::dated_history_windows(*mapping, book, from, to, TBANK_REQUEST_BUDGET)?;
+            } else {
+                crate::tbank::validate_history_range(*mapping, from, to, TBANK_REQUEST_BUDGET)?;
+            }
         }
         let client_id = request.client_id.unwrap_or(self.id);
         let provider = self.provider.clone();
@@ -213,8 +231,14 @@ impl DataClient for RussianHistoryDataClient {
                     match (provider, selection) {
                         (Provider::Moex(client, pages), Selection::Moex(mapping, security)) =>
                             client.bars(&security, mapping, from, to, pages).await,
-                        (Provider::TBank(client), Selection::TBank(mapping, uid)) =>
-                            client.bars_range(&uid, mapping, from, to, TBANK_REQUEST_BUDGET).await,
+                        (Provider::TBank(client), Selection::TBank(mapping, uid)) => {
+                            if let Some(book) = historical_terms {
+                                let history = client.dated_history(&uid, mapping, &book, from, to, TBANK_REQUEST_BUDGET).await?;
+                                Ok(history.into_iter().flat_map(|(_, segment)| segment.bars).collect())
+                            } else {
+                                client.bars_range(&uid, mapping, from, to, TBANK_REQUEST_BUDGET).await
+                            }
+                        },
                         _ => anyhow::bail!("provider/selection mismatch"),
                     }
                 } => result,
@@ -447,9 +471,15 @@ impl DataClientFactory for TBankDataClientFactory {
 
     fn create(&self, name: &str, config: &dyn ClientConfig, _cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>) -> anyhow::Result<Box<dyn DataClient>> {
-        let config = config.as_any().downcast_ref::<TBankDataConfig>().context("expected TBankDataConfig")?;
+        let (config, terms) = if let Some(dated) = config.as_any().downcast_ref::<TBankDatedDataConfig>() {
+            (&dated.base, Some(dated.terms.clone()))
+        } else {
+            (config.as_any().downcast_ref::<TBankDataConfig>().context("expected TBankDataConfig")?, None)
+        };
         let provider = Provider::TBank(TBankClient::new(config.environment, config.token.clone(), config.timeout_secs)?);
         let selections = config.instruments.iter().map(|(m, s)| Selection::TBank(*m, s.clone())).collect();
-        Ok(Box::new(RussianHistoryDataClient::new(ClientId::from(name), provider, selections)?))
+        let mut client = RussianHistoryDataClient::new(ClientId::from(name), provider, selections)?;
+        client.historical_terms = terms;
+        Ok(Box::new(client))
     }
 }
