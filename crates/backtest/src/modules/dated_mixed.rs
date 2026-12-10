@@ -2753,6 +2753,82 @@ mod tests {
     }
 
     #[test]
+    fn mixed_security_exchange_preserves_basis_and_successor_dividend_title() {
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let source = InstrumentId::from("OLD.MOEX");
+        let target = InstrumentId::from("NEW.MOEX");
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let scope = FinancialScope { dataset: "mixed-exchange".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let term = |id: &str, instrument| DatedTerms { id: id.into(), instrument,
+            effective_from: 1_u64.into(), effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None, money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates::default() } };
+        let fill = FinancialEvent { scope: scope.clone(), event_id: "buy".into(),
+            source_sha256: "b".repeat(64), effective_at: 2_u64.into(), available_at: 2_u64.into(),
+            sequence: 1, expected_revision: 0, action: FinancialAction::Fill {
+                position_id: "old".into(), instrument: source, terms_id: "old-terms".into(),
+                treatment: PositionTreatment::Spot, trade_id: "trade".into(), delta: Decimal::from(2),
+                price: Decimal::from(100), accrued_per_bond: None, commission: money(1),
+            } };
+        let exchange = MixedSecurityExchange { source_position_id: "old".into(),
+            target_position_id: "new".into(), source, target, source_terms_id: "old-terms".into(),
+            target_terms_id: "new-terms".into(), source_quantity: Decimal::from(2),
+            target_quantity: Decimal::from(3), numerator: 3, denominator: 2,
+            at: 5_u64.into(), available_at: 5_u64.into(), source_sha256: "c".repeat(64) };
+        let dividend = |instrument, id: &str, terms: &str| DatedDividend {
+            claim_id: id.into(), instrument, terms_id: terms.into(), source_sha256: "a".repeat(64),
+            available_at: 6_u64.into(), history_start: 1_u64.into(), record_at: 7_u64.into(),
+            ex_at: 7_u64.into(), payment_at: 8_u64.into(), amount_per_unit: Decimal::from(10),
+            calendar_id: "exchange-calendar".into(),
+            windows: vec![super::super::dated_dividend::SettlementWindow {
+                from: 1_u64.into(), until: 3_u64.into(), settled_at: 3_u64.into(),
+            }],
+        };
+        let config = MixedReplayConfig { venue, dataset: scope.dataset.clone(), opening: money(1000),
+            terms: vec![term("old-terms", source), term("new-terms", target)], clearing: vec![],
+            samples: vec![], max_mark_age_ns: 0, actions: vec![MixedReplayAction::Financial(fill),
+                MixedReplayAction::SecurityExchange(exchange),
+                MixedReplayAction::Dividend(dividend(source, "old-div", "old-terms")),
+                MixedReplayAction::Dividend(dividend(target, "new-div", "new-terms"))] };
+        let module = DatedMixedModule::new(config.clone()).unwrap();
+        let bought = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let exchanged = module.stage(&bought, 5_u64.into()).unwrap();
+        let old = exchanged.projection.position("old").unwrap();
+        let new = exchanged.projection.position("new").unwrap();
+        assert_eq!(old.quantity(), Decimal::ZERO);
+        assert_eq!(old.clean_basis(), 0);
+        assert_eq!(old.realized(currency), money(-1).amount_nanos);
+        assert_eq!(new.quantity(), Decimal::from(3));
+        assert_eq!(new.clean_basis(), money(200).amount_nanos);
+        assert_eq!(new.opened_at(), old.opened_at());
+        assert_eq!(new.realized(currency), 0);
+        assert!(new.financial_origin().is_some());
+        assert_eq!(exchanged.projection.balance(currency), Some(money(799).amount_nanos));
+        let detached = module.stage(&exchanged, 7_u64.into()).unwrap();
+        assert_eq!(detached.projection.claim("old-div").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(detached.projection.claim("new-div").unwrap().quantity(), Decimal::from(3));
+        let paid = module.stage(&detached, 8_u64.into()).unwrap();
+        assert_eq!(paid.projection.balance(currency), Some(money(829).amount_nanos));
+        let repeated = module.stage(&bought, 5_u64.into()).unwrap();
+        assert_eq!(exchanged.projection.committed_events(), repeated.projection.committed_events());
+
+        let mut invalid = config;
+        if let MixedReplayAction::SecurityExchange(exchange) = &mut invalid.actions[1] {
+            exchange.source_quantity = Decimal::from(4);
+            exchange.target_quantity = Decimal::from(6);
+        }
+        let module = DatedMixedModule::new(invalid).unwrap();
+        let bought = module.stage(&module.initial, 2_u64.into()).unwrap();
+        assert!(module.stage(&bought, 5_u64.into()).is_err());
+        assert_eq!(bought.projection.position("old").unwrap().quantity(), Decimal::from(2));
+        assert!(bought.projection.position("new").is_none());
+    }
+
+    #[test]
     fn mixed_stock_split_preserves_basis_cancels_orders_and_resets_depth() {
         use nautilus_portfolio::futures::FuturesMark;
         let venue = Venue::from("MOEX");
