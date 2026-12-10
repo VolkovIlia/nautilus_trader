@@ -20,7 +20,7 @@ use anyhow::Context;
 #[cfg(feature = "defi")]
 use nautilus_common::defi::cache::InstrumentMigration;
 use nautilus_common::{
-    cache::{CacheSnapshotRef, database::POSITION_OMS_KEY_PREFIX},
+    cache::{CacheSnapshotRef, database::{CacheOrderIndexes, POSITION_OMS_KEY_PREFIX}},
     signal::Signal,
 };
 use nautilus_model::{
@@ -94,6 +94,15 @@ macro_rules! order_event_replay_order {
     () => {
         "created_at ASC, (kind <> 'OrderInitialized') ASC"
     };
+}
+
+#[derive(Debug)]
+pub(super) struct FinancialRecoveryRows {
+    pub general: Vec<GeneralRow>,
+    pub positions: Vec<Position>,
+    pub accounts: Vec<AccountAny>,
+    pub orders: Vec<OrderAny>,
+    pub order_indexes: CacheOrderIndexes,
 }
 
 #[derive(Debug)]
@@ -2206,6 +2215,14 @@ impl DatabaseQueries {
         pool: &PgPool,
         trader_id: TraderId,
     ) -> anyhow::Result<(Vec<GeneralRow>, Vec<Position>, Vec<AccountAny>, Vec<OrderAny>)> {
+        let snapshot = Self::load_financial_recovery_with_indexes(pool, trader_id).await?;
+        Ok((snapshot.general, snapshot.positions, snapshot.accounts, snapshot.orders))
+    }
+
+    pub(super) async fn load_financial_recovery_with_indexes(
+        pool: &PgPool,
+        trader_id: TraderId,
+    ) -> anyhow::Result<FinancialRecoveryRows> {
         let mut transaction = pool
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await?;
@@ -2221,8 +2238,18 @@ impl DatabaseQueries {
         let positions = Self::load_positions_on(&mut transaction, &trader_id).await?;
         let accounts = Self::load_accounts_on(&mut transaction, &trader_id).await?;
         let orders = Self::load_orders_on(&mut transaction, &trader_id).await?;
+        let order_position =
+            Self::load_index_order_position_on(&mut transaction, &trader_id).await?;
+        let order_client =
+            Self::load_distinct_order_event_client_ids_on(&mut transaction, &trader_id).await?;
         transaction.commit().await?;
-        Ok((general, positions, accounts, orders))
+        Ok(FinancialRecoveryRows {
+            general,
+            positions,
+            accounts,
+            orders,
+            order_indexes: CacheOrderIndexes { order_position, order_client },
+        })
     }
 
     async fn load_positions_on(
@@ -2984,6 +3011,14 @@ impl DatabaseQueries {
         pool: &PgPool,
         trader_id: &TraderId,
     ) -> anyhow::Result<AHashMap<ClientOrderId, ClientId>> {
+        let mut connection = pool.acquire().await?;
+        Self::load_distinct_order_event_client_ids_on(&mut connection, trader_id).await
+    }
+
+    async fn load_distinct_order_event_client_ids_on(
+        connection: &mut PgConnection,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<AHashMap<ClientOrderId, ClientId>> {
         let mut map: AHashMap<ClientOrderId, ClientId> = AHashMap::new();
         let result = sqlx::query_as::<_, OrderEventOrderClientIdCombination>(
             r#"
@@ -2996,7 +3031,7 @@ impl DatabaseQueries {
         "#,
         )
         .bind(trader_id.to_string())
-        .fetch_all(pool)
+        .fetch_all(&mut *connection)
         .await
         .context("failed to load order client index")?;
 
@@ -3150,6 +3185,14 @@ impl DatabaseQueries {
         pool: &PgPool,
         trader_id: &TraderId,
     ) -> anyhow::Result<AHashMap<ClientOrderId, PositionId>> {
+        let mut connection = pool.acquire().await?;
+        Self::load_index_order_position_on(&mut connection, trader_id).await
+    }
+
+    async fn load_index_order_position_on(
+        connection: &mut PgConnection,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<AHashMap<ClientOrderId, PositionId>> {
         let mut map: AHashMap<ClientOrderId, PositionId> = AHashMap::new();
         let result = sqlx::query_as::<_, OrderPositionIndexRow>(
             r#"
@@ -3161,7 +3204,7 @@ impl DatabaseQueries {
         "#,
         )
         .bind(trader_id.to_string())
-        .fetch_all(pool)
+        .fetch_all(&mut *connection)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to load order position index: {e}"))?;
 
