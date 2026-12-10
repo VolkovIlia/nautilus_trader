@@ -56,6 +56,31 @@ impl BarMapping {
     }
 }
 
+/// Shared per-client pacing gate. Clones share the same admission clock.
+/// Only read-only requests use retry logic; order submission never does.
+#[derive(Clone, Debug)]
+pub(crate) struct RequestPacer {
+    next: std::sync::Arc<tokio::sync::Mutex<tokio::time::Instant>>,
+    spacing: std::time::Duration,
+}
+
+impl RequestPacer {
+    pub(crate) fn new(spacing: std::time::Duration) -> Self {
+        Self { next: std::sync::Arc::new(tokio::sync::Mutex::new(tokio::time::Instant::now())), spacing }
+    }
+
+    pub(crate) async fn wait(&self) {
+        let mut next = self.next.lock().await;
+        tokio::time::sleep_until(*next).await;
+        *next = tokio::time::Instant::now() + self.spacing;
+    }
+
+    pub(crate) async fn defer(&self, delay: std::time::Duration) {
+        let mut next = self.next.lock().await;
+        *next = (*next).max(tokio::time::Instant::now() + delay);
+    }
+}
+
 pub(crate) fn transport(timeout_secs: u64) -> anyhow::Result<HttpClient> {
     ensure!((1..=120).contains(&timeout_secs), "timeout outside 1..=120 seconds");
     Ok(HttpClient::builder()
