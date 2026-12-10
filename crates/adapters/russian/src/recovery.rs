@@ -221,8 +221,9 @@ fn match_fill(actual:&OrderFilled,expected:&FillReport)->anyhow::Result<()>{
 
 // The original order event is immutable: a later settlement may place its
 // final commission in causally linked position fragments instead.
-// Distinguish a completely unposted fee from a conflicting financial state.
-// Only the former may be sent to the engine for deferred settlement.
+// Distinguish an unsettled fee (including a correctly posted subset of a
+// flip) from conflicting financial state. Use the same allocation algorithm
+// as the execution engine; a matching aggregate alone is not sufficient.
 fn inspect_deferred_position_fragments<'a>(
     actual:&OrderFilled,expected:&FillReport,
     fragments:impl IntoIterator<Item=&'a OrderFilled>,
@@ -231,8 +232,7 @@ fn inspect_deferred_position_fragments<'a>(
     ensure!(actual.commission.is_none(),"deferred proof requires an originally unknown fee");
     let mut seen=HashSet::new();
     let mut quantity=Quantity::zero(expected.last_qty.precision);
-    let mut fee=Money::zero(expected.commission.currency);
-    let mut unknown=0_usize;
+    let mut retained=Vec::with_capacity(2);
     for fragment in fragments{
         ensure!((fragment.event_id==actual.event_id||fragment.causation_id==Some(actual.event_id))
             &&seen.insert(fragment.event_id)
@@ -244,18 +244,40 @@ fn inspect_deferred_position_fragments<'a>(
             "deferred position fragment identity or causation mismatch");
         ensure!(fragment.last_qty.non_zero(),"zero deferred execution fragment");
         quantity=quantity.checked_add(fragment.last_qty).context("deferred quantity overflow")?;
-        if let Some(amount)=fragment.commission{
-            fee=fee.checked_add(amount).context("deferred fee currency mismatch or overflow")?;
-        }else{
-            unknown+=1;
-        }
+        ensure!(retained.len()<2,"ambiguous deferred execution fragments");
+        retained.push(fragment);
     }
-    ensure!(!seen.is_empty()&&quantity==expected.last_qty,
+    ensure!(!retained.is_empty()&&quantity==expected.last_qty,
         "deferred position quantity differs from broker");
-    if unknown==seen.len(){return Ok(false);}
-    ensure!(unknown==0,"partially settled fragments require explicit financial recovery");
-    ensure!(fee==expected.commission,"deferred position commission differs from broker");
-    Ok(true)
+
+    let verify=|fragment:&OrderFilled,allocated:Money|->anyhow::Result<bool>{
+        if let Some(posted)=fragment.commission{
+            ensure!(posted==allocated,"deferred fragment commission differs from native allocation");
+            Ok(true)
+        }else{
+            Ok(false)
+        }
+    };
+    match retained.as_slice(){
+        [only]=>verify(only,expected.commission),
+        [a,b]=>{
+            // Cache iteration order is not execution order. The closing
+            // fragment keeps the source ID; the opening one points to it.
+            let (first,second)=if a.event_id==actual.event_id{(*a,*b)}else{(*b,*a)};
+            ensure!(first.event_id==actual.event_id&&second.causation_id==Some(actual.event_id),
+                "deferred flip lacks closing/opening provenance");
+            let mut source=actual.clone();
+            source.commission=Some(expected.commission);
+            let (closing,opening)=source.split_for_position_flip(
+                first.last_qty,second.position_id,second.event_id)?;
+            ensure!(closing.last_qty==first.last_qty&&opening.last_qty==second.last_qty,
+                "deferred flip allocation quantity mismatch");
+            let first_settled=verify(first,closing.commission.context("missing closing allocation")?)?;
+            let second_settled=verify(second,opening.commission.context("missing opening allocation")?)?;
+            Ok(first_settled&&second_settled)
+        }
+        _=>anyhow::bail!("missing or ambiguous deferred fragments"),
+    }
 }
 
 fn verify_deferred_position_fragments<'a>(
@@ -403,20 +425,6 @@ impl RecoveryFeeEvidence {
     }
 }
 
-// The snapshots are copied on the core thread, before entering an async
-// worker. The journal is checked again under exclusive ownership before RPC.
-pub(crate) fn verify_applied(journal:&OrderJournal,account:AccountId,trader:TraderId,
-    snapshots:&[(UUID4,OrderAny)])->anyhow::Result<()>{
-    ensure!(journal.requests().len()==snapshots.len(),"retained order inventory changed");
-    let mut seen=HashSet::new();
-    journal.verify_private_inventory()?;
-    for (id,order) in snapshots{
-        ensure!(seen.insert(*id),"duplicate native order snapshot");
-        verify_order_applied(journal,account,trader,*id,order)?;
-    }
-    Ok(())
-}
-
 fn verify_order_report_identity(order:&OrderAny,trader:TraderId,
     report:&OrderStatusReport)->anyhow::Result<()>{
     ensure!(order.account_id()==Some(report.account_id)&&order.trader_id()==trader
@@ -487,14 +495,8 @@ fn verify_active_fill(actual:&OrderFilled,expected:&ExecutionFillFact)->anyhow::
     Ok(())
 }
 
-/// A locally observed order may be missing a suffix of genuine fills, but
-/// must never contain an unknown, changed or duplicate fill. Return true only
-/// when the complete reported state is already present in the native cache.
-pub(crate) fn verify_report_prefix(order:&OrderAny,trader:TraderId,
-    report:&OrderStatusReport,fills:&[FillReport])->anyhow::Result<bool>{
-    verify_report_prefix_with(order,trader,report,fills,match_fill)
-}
-
+// A locally observed order may be missing a suffix of genuine fills, but
+// must never contain a changed or duplicate fill.
 fn verify_report_prefix_with(
     order:&OrderAny,trader:TraderId,report:&OrderStatusReport,fills:&[FillReport],
     verify:impl Fn(&OrderFilled,&FillReport)->anyhow::Result<()>,
@@ -535,23 +537,7 @@ fn verify_report_prefix_with(
     Ok(complete)
 }
 
-pub(crate) fn verify_order_applied(journal:&OrderJournal,account:AccountId,trader:TraderId,
-    id:UUID4,order:&OrderAny)->anyhow::Result<()>{
-    let intent=journal.order(id).context("native snapshot lacks retained intent")?;
-    let obs=journal.latest(id).context("unknown submission outcome")?;
-    ensure!(obs.status.is_terminal(),"active retained order prevents new admission");
-    let report=order_report(account,intent,obs)?;
-    let expected=if obs.lots_executed==0{Vec::new()}else{
-        let matched=journal.matched_costs(id).context("actual costs not retained")?;
-        fill_reports(account,intent,obs,matched)?
-    };
-    ensure!(verify_report_prefix(order,trader,&report,&expected)?,
-        "confirmed broker state has not been applied to native order");
-    Ok(())
-}
-
-// Only cache-aware recovery can accept settled deferred commission evidence.
-// Order-only admission remains strict until it carries a financial proof.
+// Recovery must carry position evidence for any originally unknown fee.
 fn verify_order_applied_with_cache(journal:&OrderJournal,cache:&Cache,account:AccountId,
     trader:TraderId,id:UUID4,order:&OrderAny)->anyhow::Result<()>{
     verify_order_applied_with(journal,account,trader,id,order,
@@ -764,10 +750,42 @@ mod tests{
         first.last_qty=Quantity::from("4");
         let mut second=settled.clone();
         second.last_qty=Quantity::from("6");
+        // A full fee on just one split fragment is not its allocated fee.
         assert!(inspect_deferred_position_fragments(&source,&report,[&first,&second]).is_err());
         second.commission=None;
         assert!(!inspect_deferred_position_fragments(&source,&report,[&first,&second]).unwrap());
         assert!(inspect_deferred_position_fragments(&source,&report,[&first,&first]).is_err());
+
+        // Reuse the native split including its exact remainder. Correctly
+        // settled halves are accepted in either cache order, and a valid
+        // one-sided settlement is retryable without changing the prior fee.
+        let mut final_source=source.clone();
+        final_source.commission=Some(fee);
+        let (mut closing,mut opening)=final_source.split_for_position_flip(
+            first.last_qty,second.position_id,second.event_id).unwrap();
+        assert!(inspect_deferred_position_fragments(&source,&report,[&opening,&closing]).unwrap());
+        let closing_fee=closing.commission;
+        let opening_fee=opening.commission;
+        opening.commission=None;
+        assert!(!inspect_deferred_position_fragments(&source,&report,[&closing,&opening]).unwrap());
+        opening.commission=opening_fee;
+        closing.commission=None;
+        assert!(!inspect_deferred_position_fragments(&source,&report,[&opening,&closing]).unwrap());
+        // Correct aggregate with swapped allocations is still invalid.
+        closing.commission=opening_fee;
+        opening.commission=closing_fee;
+        assert!(inspect_deferred_position_fragments(&source,&report,[&closing,&opening]).is_err());
+
+        for total in ["0","-0.13","0.01"]{
+            let mut signed=report.clone();
+            signed.commission=Money::from_decimal_exact(total.parse().unwrap(),currency).unwrap();
+            final_source.commission=Some(signed.commission);
+            let (a,mut b)=final_source.split_for_position_flip(
+                first.last_qty,second.position_id,second.event_id).unwrap();
+            assert!(inspect_deferred_position_fragments(&source,&signed,[&a,&b]).unwrap());
+            b.commission=None;
+            assert!(!inspect_deferred_position_fragments(&source,&signed,[&a,&b]).unwrap());
+        }
         let mut duplicate=settled.clone();
         duplicate.commission=None;
         captured.fragments.insert((source.client_order_id,source.trade_id),vec![duplicate]);
