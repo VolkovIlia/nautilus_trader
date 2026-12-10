@@ -24,7 +24,7 @@ use nautilus_common::{
     cache::{
         CacheConfig,
         database::{
-            CacheDatabaseAdapter, CacheDatabaseFactory, CacheMap, CacheOrderIndexes,
+            CacheDatabaseAdapter, CacheDatabaseFactory, CacheMap, CacheOrderIndexes, CacheRecovery,
             POSITION_OMS_KEY_PREFIX, register_loaded_currencies,
         },
     },
@@ -1072,8 +1072,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     async fn load_all(&self) -> anyhow::Result<CacheMap> {
-        let (_, cache) = self.load_for_recovery(false).await?;
-        Ok(cache)
+        Ok(self.load_full_recovery().await?.cache)
     }
 
     fn load_for_recovery(
@@ -1081,40 +1080,54 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         positions_only: bool,
     ) -> LocalBoxFuture<'_, anyhow::Result<(AHashMap<String, Bytes>, CacheMap)>> {
         Box::pin(async move {
-            let mut cache = if positions_only {
-                CacheMap::default()
-            } else {
-                self.load_nonfinancial_cache().await?
-            };
+            if !positions_only {
+                let recovery = self.load_full_recovery().await?;
+                return Ok((recovery.general, recovery.cache));
+            }
 
             let pool = self.pool.clone();
             let trader_id = self.trader_id;
-            let (rows, positions) = if positions_only {
-                tokio::spawn(async move {
-                    DatabaseQueries::load_positions_and_general(&pool, trader_id).await
-                })
-                .await??
-            } else {
-                let (rows, positions, accounts, orders) = tokio::spawn(async move {
-                    DatabaseQueries::load_financial_recovery_with_orders(&pool, trader_id).await
-                })
-                .await??;
-                cache.accounts = accounts
+            let (rows, positions) = tokio::spawn(async move {
+                DatabaseQueries::load_positions_and_general(&pool, trader_id).await
+            })
+            .await??;
+            let cache = CacheMap {
+                positions: positions
                     .into_iter()
-                    .map(|account| (account.id(), account))
-                    .collect();
-                cache.orders = orders
-                    .into_iter()
-                    .map(|order| (order.client_order_id(), order))
-                    .collect();
-                (rows, positions)
+                    .map(|position| (position.id, position))
+                    .collect(),
+                ..CacheMap::default()
             };
+            Ok((self.general_entries(rows), cache))
+        })
+    }
 
-            cache.positions = positions
+    fn load_full_recovery(&self) -> LocalBoxFuture<'_, anyhow::Result<CacheRecovery>> {
+        Box::pin(async move {
+            let mut cache = self.load_nonfinancial_cache().await?;
+            let pool = self.pool.clone();
+            let trader_id = self.trader_id;
+            let snapshot = tokio::spawn(async move {
+                DatabaseQueries::load_financial_recovery_with_indexes(&pool, trader_id).await
+            })
+            .await??;
+            cache.accounts = snapshot.accounts
+                .into_iter()
+                .map(|account| (account.id(), account))
+                .collect();
+            cache.orders = snapshot.orders
+                .into_iter()
+                .map(|order| (order.client_order_id(), order))
+                .collect();
+            cache.positions = snapshot.positions
                 .into_iter()
                 .map(|position| (position.id, position))
                 .collect();
-            Ok((self.general_entries(rows), cache))
+            Ok(CacheRecovery {
+                general: self.general_entries(snapshot.general),
+                cache,
+                order_indexes: snapshot.order_indexes,
+            })
         })
     }
 
