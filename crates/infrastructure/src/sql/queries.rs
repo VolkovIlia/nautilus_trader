@@ -1841,6 +1841,15 @@ impl DatabaseQueries {
         client_order_id: &ClientOrderId,
         trader_id: &TraderId,
     ) -> anyhow::Result<Vec<OrderEventAny>> {
+        let mut connection = pool.acquire().await?;
+        Self::load_order_events_on(&mut connection, client_order_id, trader_id).await
+    }
+
+    async fn load_order_events_on(
+        connection: &mut PgConnection,
+        client_order_id: &ClientOrderId,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<Vec<OrderEventAny>> {
         sqlx::query_as::<_, OrderEventAnyRow>(concat!(
             r#"
             SELECT * FROM "order_event" event
@@ -1850,7 +1859,7 @@ impl DatabaseQueries {
         ))
         .bind(client_order_id.to_string())
         .bind(trader_id.to_string())
-        .fetch_all(pool)
+        .fetch_all(&mut *connection)
         .await
         .map(|rows| rows.into_iter().map(|row| row.0).collect())
         .map_err(|e| {
@@ -1883,6 +1892,18 @@ impl DatabaseQueries {
     ///
     /// Returns an error if loading or assembling a discovered order fails.
     pub async fn load_orders(pool: &PgPool, trader_id: &TraderId) -> anyhow::Result<Vec<OrderAny>> {
+        let mut transaction = pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let orders = Self::load_orders_on(&mut transaction, trader_id).await?;
+        transaction.commit().await?;
+        Ok(orders)
+    }
+
+    async fn load_orders_on(
+        connection: &mut PgConnection,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<Vec<OrderAny>> {
         let mut orders: Vec<OrderAny> = Vec::new();
         let client_order_ids: Vec<String> = sqlx::query_scalar(
             r#"
@@ -1891,15 +1912,16 @@ impl DatabaseQueries {
         "#,
         )
         .bind(trader_id.to_string())
-        .fetch_all(pool)
+        .fetch_all(&mut *connection)
         .await
         .context("failed to load order IDs")?;
 
         for id in client_order_ids {
             let id =
                 ClientOrderId::new_checked(&id).context("invalid persisted client order ID")?;
-            let order = Self::load_order(pool, &id, trader_id)
-                .await?
+            let events = Self::load_order_events_on(connection, &id, trader_id).await?;
+            let order = Self::replay_order(events)
+                .with_context(|| format!("failed to assemble order {id}"))?
                 .with_context(|| format!("missing events for order {id}"))?;
             orders.push(order);
         }
@@ -2200,6 +2222,31 @@ impl DatabaseQueries {
         let accounts = Self::load_accounts_on(&mut transaction, &trader_id).await?;
         transaction.commit().await?;
         Ok((general, positions, accounts))
+    }
+
+    // Full execution state must be replayed from the same MVCC snapshot as
+    // account receipts, position histories and general metadata.
+    pub(super) async fn load_financial_recovery_with_orders(
+        pool: &PgPool,
+        trader_id: TraderId,
+    ) -> anyhow::Result<(Vec<GeneralRow>, Vec<Position>, Vec<AccountAny>, Vec<OrderAny>)> {
+        let mut transaction = pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let general = Self::load_cache_general(&mut *transaction, trader_id).await?;
+        let oms_prefix = position_oms_key_prefix(trader_id);
+        for row in &general {
+            if let Some(position_id) = row.id.strip_prefix(&oms_prefix) {
+                serde_json::from_slice::<OmsType>(&row.value).with_context(|| {
+                    format!("invalid OMS metadata for trader {trader_id}, position {position_id}")
+                })?;
+            }
+        }
+        let positions = Self::load_positions_on(&mut transaction, &trader_id).await?;
+        let accounts = Self::load_accounts_on(&mut transaction, &trader_id).await?;
+        let orders = Self::load_orders_on(&mut transaction, &trader_id).await?;
+        transaction.commit().await?;
+        Ok((general, positions, accounts, orders))
     }
 
     async fn load_positions_on(
