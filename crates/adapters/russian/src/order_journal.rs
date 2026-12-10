@@ -181,6 +181,17 @@ impl OrderJournal {
         })
     }
 
+    /// Return complete cumulative execution facts even for a still-active
+    /// order. Sparse unary observations are merged by the durable journal;
+    /// missing trade detail is an error, not an invented fill.
+    pub fn complete_execution_prefix(&self, id: UUID4) -> anyhow::Result<Vec<BrokerFillStage>> {
+        let entry = self.entries.get(&id).context("unknown execution prefix request")?;
+        let observation = entry.latest.as_ref().context("missing execution prefix observation")?;
+        let stages = self.stages(id).context("missing execution stage inventory")?;
+        crate::reports::verify_execution_prefix(&entry.order, observation, &stages)?;
+        Ok(stages)
+    }
+
     /// Return immutable matched actual costs for an explicitly retained request.
     #[must_use]
     pub fn matched_costs(&self,request_id:UUID4)->Option<&MatchedCosts>{
@@ -618,6 +629,37 @@ mod tests {
         let journal=OrderJournal::reopen(&path,"a").unwrap();
         assert!(journal.verify_financial_membership(positions,portfolio).is_ok());
         assert!(journal.verify_financial_membership(UUID4::new(),portfolio).is_err());
+    }
+
+    #[test]
+    fn cumulative_execution_prefix_survives_sparse_observations_and_restart() {
+        use crate::orders::BrokerOrderStatus;
+        use nautilus_model::financial::ExactMoney;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.jsonl");
+        let order = prepared();
+        let id = order.request_id();
+        let mut journal = OrderJournal::create(&path, order.account()).unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        assert!(journal.complete_execution_prefix(id).is_err());
+        let price = ExactMoney { currency: "RUB".parse().unwrap(), amount_nanos: 100_250_000_000 };
+        let a = BrokerFillStage { trade_id: "a".into(), lots: 1, price, execution_at: 12_u64.into() };
+        let partial = BrokerOrderObservation { request_id: id, venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Partial, lots_requested: 2, lots_executed: 1,
+            actual_commission: None, stages: vec![a.clone()], observed_at: 13_u64.into(),
+            order_date: Some(11_u64.into()) };
+        journal.observe(partial.clone()).unwrap();
+        assert_eq!(journal.complete_execution_prefix(id).unwrap(), vec![a.clone()]);
+        journal.observe(BrokerOrderObservation { stages: vec![], observed_at: 14_u64.into(),
+            ..partial.clone() }).unwrap();
+        drop(journal);
+        let mut journal = OrderJournal::reopen(&path, order.account()).unwrap();
+        assert_eq!(journal.complete_execution_prefix(id).unwrap(), vec![a.clone()]);
+        let b = BrokerFillStage { trade_id: "b".into(), lots: 1, price, execution_at: 15_u64.into() };
+        journal.observe(BrokerOrderObservation { status: BrokerOrderStatus::Filled,
+            lots_executed: 2, stages: vec![b.clone()], observed_at: 16_u64.into(), ..partial }).unwrap();
+        assert_eq!(journal.complete_execution_prefix(id).unwrap(), vec![a, b]);
+        assert!(journal.matched_costs(id).is_none());
     }
 
     #[test]
