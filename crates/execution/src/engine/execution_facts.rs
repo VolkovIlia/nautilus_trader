@@ -43,6 +43,11 @@ fn advances(old: FillCommission, new: FillCommission) -> anyhow::Result<bool> {
 impl ExecutionFactIndex {
     pub(super) fn clear(&mut self) { self.facts.clear(); }
 
+    /// The distinct execution clients whose retained facts require reconciliation.
+    pub(super) fn source_ids(&self) -> std::collections::HashSet<ClientId> {
+        self.facts.values().map(|(source, _)| *source).collect()
+    }
+
     /// Return the latest retained authority for a trade, never the stale
     /// commission supplied by a repeated broker observation.
     pub(super) fn authoritative(
@@ -183,6 +188,19 @@ mod tests {
         assert_eq!(restored.checkpoint(), rows);
         b.facts[0].commission = FillCommission::Final(Money::new(2.0, Currency::USD()));
         assert!(restored.admit(&b).is_err());
+    }
+
+    #[test]
+    fn retained_sources_survive_checkpoint_restore() {
+        let mut index = ExecutionFactIndex::default();
+        let b = batch();
+        assert!(index.source_ids().is_empty());
+        index.admit(&b).unwrap();
+        let mut restored = ExecutionFactIndex::default();
+        restored.restore(index.checkpoint()).unwrap();
+        assert_eq!(restored.source_ids(), std::collections::HashSet::from([b.client_id]));
+        restored.clear();
+        assert!(restored.source_ids().is_empty());
     }
 
     #[test]
