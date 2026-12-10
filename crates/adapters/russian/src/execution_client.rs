@@ -6,7 +6,7 @@ use std::{any::Any,cell::RefCell,rc::Rc,path::PathBuf,collections::{HashMap,Hash
 use anyhow::{Context,ensure};
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::CacheView,clock::Clock,clients::ExecutionClient,
+    cache::CacheView,clock::Clock,clients::{ExecutionClient,RetainedExecutionRecovery},
     factories::{ClientConfig,ExecutionClientFactory},
     live::runner::try_get_exec_event_sender,
     messages::{ExecutionEvent,execution::ExecutionReport},
@@ -611,21 +611,28 @@ impl ExecutionClient for TBankReconciliationClient{
     }
     async fn generate_retained_execution_facts(&self)
         ->anyhow::Result<Option<Vec<ExecutionFillFact>>>{
+        Ok(self.generate_retained_execution_recovery().await?.map(|recovery|recovery.facts))
+    }
+    async fn generate_retained_execution_recovery(&self)
+        ->anyhow::Result<Option<RetainedExecutionRecovery>>{
         self.ready()?;
         let mut inner=self.inner.lock().await;
         let before=inner.active_requests().await?;
         let mut active=HashSet::new();
         let mut seen=HashSet::new();
         let mut facts=Vec::new();
+        let mut orders=Vec::new();
         let requests=inner.journal().requests();
         for id in requests{
             let obs=inner.recover(id).await?;
             let order=inner.journal().order(id).context("missing retained order")?;
             let report=crate::reports::order_report(self.account,order,&obs)?;
             if report.order_status.is_open(){active.insert(id.to_string());}
+            let instrument_id=report.instrument_id;
+            orders.push(report);
             if obs.lots_executed==0{continue;}
             let verified=self.instruments.iter()
-                .find(|v|v.manifest.mapping.instrument==report.instrument_id)
+                .find(|v|v.manifest.mapping.instrument==instrument_id)
                 .context("missing verified recovery instrument")?;
             // Final cost evidence is obtained against exactly the refreshed
             // observation. Active partial executions keep their unknown fees.
@@ -649,7 +656,7 @@ impl ExecutionClient for TBankReconciliationClient{
         ensure!(before==after&&after==active,"active broker inventory incomplete or changed");
         inner.journal().verify_private_recovery_inventory()?;
         facts.sort_by_cached_key(|fact|(fact.ts_event,fact.instrument_id.to_string(),fact.trade_id.to_string()));
-        Ok(Some(facts))
+        Ok(Some(RetainedExecutionRecovery{orders:Some(orders),facts}))
     }
     async fn verify_retained_financial_state(&self)->anyhow::Result<bool>{
         self.ready()?;
