@@ -2178,6 +2178,30 @@ impl DatabaseQueries {
         Ok((general, positions))
     }
 
+    // Restore account receipts, position replay state and general metadata from
+    // a single MVCC snapshot, never from independently acquired connections.
+    pub(super) async fn load_financial_recovery(
+        pool: &PgPool,
+        trader_id: TraderId,
+    ) -> anyhow::Result<(Vec<GeneralRow>, Vec<Position>, Vec<AccountAny>)> {
+        let mut transaction = pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let general = Self::load_cache_general(&mut *transaction, trader_id).await?;
+        let oms_prefix = position_oms_key_prefix(trader_id);
+        for row in &general {
+            if let Some(position_id) = row.id.strip_prefix(&oms_prefix) {
+                serde_json::from_slice::<OmsType>(&row.value).with_context(|| {
+                    format!("invalid OMS metadata for trader {trader_id}, position {position_id}")
+                })?;
+            }
+        }
+        let positions = Self::load_positions_on(&mut transaction, &trader_id).await?;
+        let accounts = Self::load_accounts_on(&mut transaction, &trader_id).await?;
+        transaction.commit().await?;
+        Ok((general, positions, accounts))
+    }
+
     async fn load_positions_on(
         connection: &mut PgConnection,
         trader_id: &TraderId,
@@ -2582,6 +2606,15 @@ impl DatabaseQueries {
         account_id: &AccountId,
         trader_id: &TraderId,
     ) -> anyhow::Result<Vec<AccountState>> {
+        let mut connection = pool.acquire().await?;
+        Self::load_account_events_on(&mut connection, account_id, trader_id).await
+    }
+
+    async fn load_account_events_on(
+        connection: &mut PgConnection,
+        account_id: &AccountId,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<Vec<AccountState>> {
         sqlx::query_as::<_, AccountEventRow>(
             r#"
             SELECT * FROM "account_event"
@@ -2591,7 +2624,7 @@ impl DatabaseQueries {
         )
         .bind(account_id.to_string())
         .bind(trader_id.to_string())
-        .fetch_all(pool)
+        .fetch_all(&mut *connection)
         .await
         .map(|rows| rows.into_iter().map(|row| row.0).collect())
         .map_err(|e| anyhow::anyhow!("Failed to load account events: {e}"))
@@ -2633,6 +2666,18 @@ impl DatabaseQueries {
         pool: &PgPool,
         trader_id: &TraderId,
     ) -> anyhow::Result<Vec<AccountAny>> {
+        let mut transaction = pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let accounts = Self::load_accounts_on(&mut transaction, trader_id).await?;
+        transaction.commit().await?;
+        Ok(accounts)
+    }
+
+    async fn load_accounts_on(
+        connection: &mut PgConnection,
+        trader_id: &TraderId,
+    ) -> anyhow::Result<Vec<AccountAny>> {
         let mut accounts: Vec<AccountAny> = Vec::new();
         let account_ids: Vec<String> = sqlx::query_scalar(
             r#"
@@ -2641,15 +2686,16 @@ impl DatabaseQueries {
         "#,
         )
         .bind(trader_id.to_string())
-        .fetch_all(pool)
+        .fetch_all(&mut *connection)
         .await
         .context("failed to load account IDs")?;
 
         for id in account_ids {
             let id = AccountId::new_checked(&id).context("invalid persisted account ID")?;
-            let account = Self::load_account(pool, &id, trader_id)
-                .await?
-                .with_context(|| format!("missing events for account {id}"))?;
+            let events = Self::load_account_events_on(connection, &id, trader_id).await?;
+            anyhow::ensure!(!events.is_empty(), "missing events for account {id}");
+            let account = AccountAny::from_events(&events)
+                .map_err(|e| anyhow::anyhow!("Failed to assemble account {id} from events: {e}"))?;
             accounts.push(account);
         }
         Ok(accounts)
