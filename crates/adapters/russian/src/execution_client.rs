@@ -641,6 +641,29 @@ impl ExecutionClient for TBankReconciliationClient{
         facts.sort_by_cached_key(|fact|(fact.ts_event,fact.instrument_id.to_string(),fact.trade_id.to_string()));
         Ok(Some(facts))
     }
+    async fn verify_retained_financial_state(&self)->anyhow::Result<bool>{
+        self.ready()?;
+        let Some(mode)=&self.sandbox else{return Ok(false);};
+        ensure!(self.tasks.is_empty()&&self.private_health.is_healthy(),
+            "private recovery generation or command lane unavailable");
+        let sessions=self.financial_sessions.context("financial sessions unavailable")?;
+        let owner=self.inner.lock().await;
+        let before={
+            let cache=mode.cache.try_borrow()?;
+            crate::recovery::native_recovery_inventory(
+                owner.journal(),&cache,self.account,mode.trader,self.id)?
+        };
+        let (broker,_)=owner.refresh_cash(&self.instruments,sessions,&before.positions,mode.max_age_ns).await?;
+        let after={
+            let cache=mode.cache.try_borrow()?;
+            crate::recovery::native_recovery_inventory(
+                owner.journal(),&cache,self.account,mode.trader,self.id)?
+        };
+        ensure!(self.private_health.is_healthy(),
+            "private generation changed during financial recovery");
+        crate::recovery::verify_native_cash_cut(&before,&after,&broker)?;
+        Ok(true)
+    }
     async fn generate_mass_status(&self,_:Option<u64>)->anyhow::Result<Option<ExecutionMassStatus>>{
         anyhow::bail!("complete account and execution history authority unavailable")
     }
