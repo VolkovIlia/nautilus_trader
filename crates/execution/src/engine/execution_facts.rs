@@ -43,6 +43,35 @@ fn advances(old: FillCommission, new: FillCommission) -> anyhow::Result<bool> {
 impl ExecutionFactIndex {
     pub(super) fn clear(&mut self) { self.facts.clear(); }
 
+    /// Export a deterministic checkpoint without serializing tuple map keys.
+    pub(super) fn checkpoint(&self) -> Vec<(ClientId, ExecutionFillFact)> {
+        let mut rows: Vec<_> = self.facts.values().cloned().collect();
+        rows.sort_by_cached_key(|(client, fact)| (
+            client.to_string(), fact.account_id.to_string(),
+            fact.instrument_id.to_string(), fact.trade_id.to_string(),
+        ));
+        rows
+    }
+
+    /// Restore a complete checkpoint atomically. Reject corrupt or duplicate
+    /// identities rather than silently replacing the current index.
+    pub(super) fn restore(
+        &mut self,
+        rows: Vec<(ClientId, ExecutionFillFact)>,
+    ) -> anyhow::Result<()> {
+        ensure!(rows.len() <= MAX_FACTS, "execution observation index capacity exceeded");
+        let mut next = HashMap::with_capacity(rows.len());
+        for (client, fact) in rows {
+            fact.validate()?;
+            let key = (fact.account_id, fact.instrument_id, fact.trade_id);
+            ensure!(next.insert(key, (client, fact)).is_none(),
+                "duplicate identity in execution observation checkpoint");
+        }
+        self.facts = next;
+        Ok(())
+    }
+
+
     /// Validate the entire batch before changing the index. Return only new
     /// trades and genuine commission transitions, preserving source order.
     pub(super) fn admit(&mut self, batch: &ExecutionFactBatch) -> anyhow::Result<ExecutionFactBatch> {
@@ -109,6 +138,27 @@ mod tests {
         assert!(index.admit(&batch()).unwrap().facts.is_empty());
         b.facts[0].commission = FillCommission::Final(Money::new(2.0, Currency::USD()));
         assert!(index.admit(&b).is_err());
+    }
+
+    #[test]
+    fn checkpoint_restores_final_authority_and_rejects_duplicate_rows() {
+        let mut index = ExecutionFactIndex::default();
+        let mut b = batch();
+        index.admit(&b).unwrap();
+        b.facts[0].commission = FillCommission::Final(Money::new(1.0, Currency::USD()));
+        b.facts[0].ts_init = 12_u64.into();
+        index.admit(&b).unwrap();
+        let rows = index.checkpoint();
+        let mut restored = ExecutionFactIndex::default();
+        restored.restore(rows.clone()).unwrap();
+        assert!(restored.admit(&b).unwrap().facts.is_empty());
+        assert!(restored.admit(&batch()).unwrap().facts.is_empty());
+        let mut corrupt = rows.clone();
+        corrupt.push(rows[0].clone());
+        assert!(restored.restore(corrupt).is_err());
+        assert_eq!(restored.checkpoint(), rows);
+        b.facts[0].commission = FillCommission::Final(Money::new(2.0, Currency::USD()));
+        assert!(restored.admit(&b).is_err());
     }
 
     #[test]
