@@ -341,7 +341,15 @@ impl FuturesOrderReservations {
         ensure!(event.effective_at == now && event.available_at == now,
             "mixed cash event clock mismatch");
         let recovery = match &event.action {
-            FinancialAction::Fill { position_id, treatment, .. } => {
+            FinancialAction::Fill { position_id, instrument, treatment, commission, .. } => {
+                let terms = book.resolve(*instrument, now, now)?;
+                ensure!(terms.money.currency == self.currency
+                    || (*treatment == PositionTreatment::Spot
+                        && matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
+                        && commission.currency == terms.money.currency
+                        && commission.amount_nanos >= 0
+                        && projection.balance(terms.money.currency).is_some()),
+                    "foreign settlement requires funded long-only spot and local commission");
                 ensure!(!matches!(treatment, PositionTreatment::Futures(_))
                     && !self.open.values().any(|o| &o.position_id == position_id)
                     && !self.cash_open.values().any(|o| &o.position_id == position_id),

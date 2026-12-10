@@ -467,9 +467,9 @@ impl FinancialProjection {
                         && p.state.quantity() >= Decimal::ZERO)))
     }
 
-    /// Same-currency securities and derivatives, plus nonnegative foreign
-    /// cash delivered into explicitly initialized zero-opening wallets.
-    /// Neither securities nor foreign cash are RUB cash collateral.
+    /// RUB derivatives and bonds, plus fully paid long-only spot securities
+    /// in declared settlement currencies and nonnegative foreign cash.
+    /// Foreign cash may cover derivative margin only through the risk owner.
     #[must_use]
     pub fn is_mixed_cash_book(&self, currency: Currency) -> bool {
         self.balances.contains_key(&currency)
@@ -483,12 +483,13 @@ impl FinancialProjection {
                 && c.funding().iter().all(|money| money.amount_nanos == 0))
             && self.pending_bonds.values().all(|p| p.reserved_cash.currency == currency)
             && self.bond_orders.values().all(|p| p.reserved_cash.currency == currency)
-            && self.positions.values().all(|p| p.state.currency() == currency
-                && match p.state.treatment() {
+            && self.positions.values().all(|p| match p.state.treatment() {
                     PositionTreatment::Futures(_) | PositionTreatment::PremiumOption
-                    | PositionTreatment::MarginedOption(_) => true,
-                    PositionTreatment::Spot | PositionTreatment::Bond =>
-                        p.state.quantity() >= Decimal::ZERO,
+                    | PositionTreatment::MarginedOption(_) => p.state.currency() == currency,
+                    PositionTreatment::Spot => self.balances.contains_key(&p.state.currency())
+                        && p.state.quantity() >= Decimal::ZERO,
+                    PositionTreatment::Bond => p.state.currency() == currency
+                        && p.state.quantity() >= Decimal::ZERO,
                     #[allow(unreachable_patterns)]
                     _ => false,
                 })

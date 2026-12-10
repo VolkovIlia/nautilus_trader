@@ -614,8 +614,9 @@ impl DatedMixedModule {
             && config.samples.iter().all(|sample| sample.marks.len() <= 4096),
             "mixed replay capacity exceeded");
         ensure!(config.terms.iter().all(|terms| terms.instrument.venue == config.venue
-            && terms.money.currency == config.opening.currency),
-            "mixed replay terms must belong to the configured RUB venue");
+            && (terms.money.currency == config.opening.currency
+                || matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit))),
+            "mixed replay foreign settlement is limited to cash securities");
         config.actions.sort_by_key(MixedReplayAction::at);
         config.samples.sort_by_key(|sample| sample.at);
         ensure!(config.samples.windows(2).all(|pair| pair[0].at < pair[1].at),
@@ -634,6 +635,12 @@ impl DatedMixedModule {
         let mut bond_publications = BTreeSet::new();
         let mut terminal_publications = BTreeSet::new();
         let mut foreign_currencies = BTreeMap::new();
+        for terms in &config.terms {
+            if terms.money.currency != config.opening.currency {
+                let currency = terms.money.currency;
+                foreign_currencies.insert(currency.code.to_string(), currency);
+            }
+        }
         let mut fx_ids = BTreeSet::new();
         let mut fx_margin_publications = BTreeSet::new();
         let mut fx_bid_ids = BTreeSet::new();
@@ -658,13 +665,13 @@ impl DatedMixedModule {
             if let MixedReplayAction::FxLiquidationBid(bid) = action {
                 bid.validate(config.opening.currency)?;
                 ensure!(fx_bid_ids.insert(bid.id.clone()), "duplicate mixed FX liquidation bid");
-                foreign_currencies.insert(bid.lot.currency.code.as_str(), bid.lot.currency);
+                foreign_currencies.insert(bid.lot.currency.code.to_string(), bid.lot.currency);
             }
             if let MixedReplayAction::FxMarginMark(mark) = action {
                 mark.validate(config.opening.currency)?;
                 ensure!(fx_margin_publications.insert((mark.currency.code.as_str(), mark.available_at)),
                     "duplicate mixed FX collateral publication");
-                foreign_currencies.insert(mark.currency.code.as_str(), mark.currency);
+                foreign_currencies.insert(mark.currency.code.to_string(), mark.currency);
                 if run_end.is_none_or(|end| mark.valid_until <= end) {
                     deadlines.insert(mark.valid_until);
                 }
@@ -685,7 +692,7 @@ impl DatedMixedModule {
                 native(conversion.foreign)?;
                 native(rub)?;
                 native(conversion.commission)?;
-                foreign_currencies.insert(conversion.foreign.currency.code.as_str(), conversion.foreign.currency);
+                foreign_currencies.insert(conversion.foreign.currency.code.to_string(), conversion.foreign.currency);
             }
             if let MixedReplayAction::CashExpiry(expiry) = action {
                 ensure!(expiry.instrument.venue == config.venue
@@ -711,7 +718,7 @@ impl DatedMixedModule {
                 if let Some(nautilus_model::financial::DeliveryTarget::Currency { currency }) =
                     i.delivery.as_ref().map(|delivery| &delivery.target) {
                     ensure!(*currency != config.opening.currency, "foreign delivery cannot target RUB");
-                    foreign_currencies.insert(currency.code.as_str(), *currency);
+                    foreign_currencies.insert(currency.code.to_string(), *currency);
                 }
             }
             if let MixedReplayAction::BondSettlementEvidence(evidence) = action {
@@ -1289,7 +1296,8 @@ impl DatedMixedModule {
             // then premium shorts, then settled liquid cash assets.
             // A real broker may choose a different order.
             let mut candidates: Vec<_> = ledger.projection.positions()
-                .filter(|(_, position)| !position.quantity().is_zero())
+                .filter(|(_, position)| !position.quantity().is_zero()
+                    && position.currency() == self.opening.currency)
                 .filter_map(|(id, position)| {
                     let priority = match position.treatment() {
                         PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_) => 0,
@@ -1907,6 +1915,66 @@ mod tests {
         assert_eq!(paid.projection.balance(currency), Some(money(113).amount_nanos));
         let expired = module.stage(&paid, 9_u64.into()).unwrap();
         assert_eq!(expired.orders.collateral(&expired.projection, &module.book, 9_u64.into()).unwrap().available().unwrap(), money(113));
+    }
+
+    #[test]
+    fn mixed_foreign_spot_settlement_uses_local_wallet_and_fx_equity() {
+        use nautilus_portfolio::futures::{FuturesFxMark, FuturesMark};
+        let venue = Venue::from("MOEX");
+        let rub: Currency = "RUB".parse().unwrap();
+        let usd: Currency = "USD".parse().unwrap();
+        let stock = InstrumentId::from("USDSTOCK.MOEX");
+        let money = |currency, v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let scope = FinancialScope { dataset: "mixed-foreign-stock".into(),
+            environment: "backtest".into(), account: "MOEX-001".into() };
+        let terms = DatedTerms { id: "stock".into(), instrument: stock,
+            effective_from: 1_u64.into(), effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None, money: MoneyTerms {
+                currency: usd, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates::default() } };
+        let fill = |id: &str, at: u64, seq: u64, quantity: i64, price: i64|
+            MixedReplayAction::Financial(FinancialEvent { scope: scope.clone(),
+                event_id: id.into(), source_sha256: "b".repeat(64), effective_at: at.into(),
+                available_at: at.into(), sequence: seq, expected_revision: seq - 1,
+                action: FinancialAction::Fill { position_id: "stock".into(), instrument: stock,
+                    terms_id: "stock".into(), treatment: PositionTreatment::Spot,
+                    trade_id: format!("trade-{id}"), delta: Decimal::from(quantity),
+                    price: Decimal::from(price), accrued_per_bond: None, commission: money(usd, 1) } });
+        let config = |last| MixedReplayConfig { venue, dataset: scope.dataset.clone(),
+            opening: money(rub, 1000), terms: vec![terms.clone()], clearing: vec![], samples: vec![],
+            max_mark_age_ns: 0, actions: vec![
+                MixedReplayAction::FxConversion(MixedFxConversion { id: "buy-usd".into(),
+                    at: 2_u64.into(), available_at: 2_u64.into(), source_sha256: "c".repeat(64),
+                    foreign: money(usd, 10), rub_per_unit: Decimal::from(90), commission: money(rub, 0) }),
+                fill("buy", 3, 2, 2, 4), last,
+            ] };
+        let module = DatedMixedModule::new(config(fill("sell", 4, 3, -2, 5))).unwrap();
+        let converted = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let bought = module.stage(&converted, 3_u64.into()).unwrap();
+        assert_eq!(bought.projection.balance(usd), Some(money(usd, 1).amount_nanos));
+        assert_eq!(bought.projection.balance(rub), Some(money(rub, 100).amount_nanos));
+        let fx = |at: u64| MixedMark::Fx(FuturesFxMark { currency: usd,
+            source_sha256: "d".repeat(64), observed_at: at.into(), available_at: at.into(),
+            rub_per_unit: Decimal::from(100) });
+        let mark = MixedMark::Other(FuturesMark { instrument: stock, terms_id: "stock".into(),
+            source_sha256: "d".repeat(64), observed_at: 3_u64.into(), available_at: 3_u64.into(),
+            price: Decimal::from(5), formula: VariationFormula::PriceDifferenceCurrentPointValue });
+        let value = value_account(&bought.projection, &bought.orders, &module.book,
+            module.account, rub, &[fx(3), mark], 3_u64.into(), 0).unwrap();
+        assert_eq!(value.spot_value_nanos, money(rub, 1000).amount_nanos);
+        assert_eq!(value.foreign_cash_value_nanos, money(rub, 100).amount_nanos);
+        assert_eq!(value.equity_nanos, money(rub, 1200).amount_nanos);
+        assert_eq!(value.collateral.available().unwrap(), money(rub, 100));
+        let sold = module.stage(&bought, 4_u64.into()).unwrap();
+        assert_eq!(sold.projection.balance(usd), Some(money(usd, 10).amount_nanos));
+        assert_eq!(sold.projection.position("stock").unwrap().quantity(), Decimal::ZERO);
+        let invalid = DatedMixedModule::new(config(fill("overspend", 4, 3, 1, 4))).unwrap();
+        let converted = invalid.stage(&invalid.initial, 2_u64.into()).unwrap();
+        let bought = invalid.stage(&converted, 3_u64.into()).unwrap();
+        assert!(invalid.stage(&bought, 4_u64.into()).is_err());
+        assert_eq!(bought.projection.balance(usd), Some(money(usd, 1).amount_nanos));
+        assert_eq!(bought.projection.revision(), 2);
     }
 
     #[test]

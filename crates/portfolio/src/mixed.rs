@@ -16,7 +16,7 @@
 
 //! Exact economic equity and cash collateral for a shared RUB financial ledger.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
@@ -132,7 +132,8 @@ pub fn value_account(
                     "invalid mixed security or derivative mark");
                 let terms = book.resolve(m.instrument, m.observed_at, m.available_at)?;
                 ensure!(terms.id == m.terms_id && book.resolve(m.instrument, at, at)?.id == terms.id
-                    && terms.money.currency == currency
+                    && (terms.money.currency == currency
+                        || matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit))
                     && matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit | QuoteConvention::Points { .. }),
                     "mixed mark terms mismatch");
                 m.instrument
@@ -143,13 +144,18 @@ pub fn value_account(
     let mut foreign_cash: Vec<_> = projection.cash_balances()
         .filter(|cash| cash.currency != currency).collect();
     foreign_cash.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
+    let mut used_fx = BTreeSet::new();
+    let mut translate = |money: ExactMoney| -> anyhow::Result<i128> {
+        if money.currency == currency || money.amount_nanos == 0 { return Ok(money.amount_nanos); }
+        let key = money.currency.code.as_str().to_owned();
+        let mark = fx.get(key.as_str()).context("missing independent mixed FX mark")?;
+        used_fx.insert(key);
+        Ok(money.convert_at_rate(currency, mark.rub_per_unit)?.amount_nanos)
+    };
     let mut foreign_cash_value_nanos = 0_i128;
     for cash in &foreign_cash {
-        if cash.amount_nanos == 0 { continue; }
-        let mark = fx.remove(cash.currency.code.as_str()).context("missing independent mixed FX mark")?;
-        add(&mut foreign_cash_value_nanos, cash.convert_at_rate(currency, mark.rub_per_unit)?.amount_nanos)?;
+        add(&mut foreign_cash_value_nanos, translate(*cash)?)?;
     }
-    ensure!(fx.is_empty(), "unused mixed FX mark");
     let mut out = MixedAccountSnapshot {
         account, currency, revision: projection.revision(), at, collateral,
         foreign_cash_value_nanos, foreign_cash,
@@ -161,7 +167,11 @@ pub fn value_account(
     let mut positions: Vec<_> = projection.positions().collect();
     positions.sort_unstable_by_key(|(id, _)| *id);
     for (_, position) in positions {
-        add(&mut out.realized_nanos, position.realized(currency))?;
+        // Native realized PnL is reported at the observation FX rate, not
+        // as a historical RUB cost-basis gain. Equity uses actual wallets.
+        add(&mut out.realized_nanos, translate(ExactMoney {
+            currency: position.currency(), amount_nanos: position.realized(position.currency()),
+        })?)?;
         let qty = position.quantity();
         if qty.is_zero() { continue; }
         let (mark, used) = index.get_mut(&position.instrument()).context("missing open mixed position mark")?;
@@ -176,12 +186,15 @@ pub fn value_account(
             (MixedMark::Other(m), treatment) => {
                 let terms = book.resolve(m.instrument, at, at)?;
                 ensure!(position.last_at() <= m.observed_at, "mark predates position");
-                let pnl = exact(position.unrealized(terms.money, at, m.price, None)?, currency)?;
+                ensure!(terms.money.currency == position.currency()
+                    && (position.currency() == currency || treatment == PositionTreatment::Spot),
+                    "unsupported foreign settlement treatment");
+                let pnl = translate(position.unrealized(terms.money, at, m.price, None)?)?;
                 match treatment {
                     PositionTreatment::Spot => {
                         ensure!(matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit),
                             "invalid spot quotation");
-                        add(&mut out.spot_value_nanos, exact(terms.money.consideration(m.price, qty, QuantityUnit::Native)?, currency)?)?;
+                        add(&mut out.spot_value_nanos, translate(terms.money.consideration(m.price, qty, QuantityUnit::Native)?)?)?;
                     }
                     PositionTreatment::PremiumOption => {
                         add(&mut out.premium_option_value_nanos,
@@ -215,6 +228,7 @@ pub fn value_account(
         add(&mut out.unrealized_nanos, signed.checked_add(cash).context("pending bond PnL overflow")?)?;
     }
     ensure!(index.values().all(|(_, used)| *used), "unused mixed mark");
+    ensure!(fx.keys().all(|key| used_fx.contains(*key)), "unused mixed FX mark");
     let mut claims: Vec<_> = projection.claims().collect();
     claims.sort_unstable_by_key(|(id, _)| *id);
     for (_, claim) in claims {
