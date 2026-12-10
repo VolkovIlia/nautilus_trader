@@ -2929,6 +2929,45 @@ mod tests {
         assert_eq!(paid.projection.balance(currency), Some(money(909).amount_nanos));
         let repeated = module.stage(&bought, 5_u64.into()).unwrap();
         assert_eq!(exchanged.projection.committed_events(), repeated.projection.committed_events());
+        // The receivable is economically owned at exchange, but cannot fund
+        // new orders until the exact separately sourced payment boundary.
+        let mut deferred = mixed.clone();
+        if let MixedReplayAction::SecurityExchange(exchange) = &mut deferred.actions[1] {
+            exchange.deferred_payment = Some(MixedCorporatePayment {
+                at: 9_u64.into(), source_sha256: "d".repeat(64),
+            });
+        }
+        let module = DatedMixedModule::new(deferred).unwrap();
+        let bought = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let exchanged = module.stage(&bought, 5_u64.into()).unwrap();
+        assert_eq!(exchanged.projection.balance(currency), Some(money(799).amount_nanos));
+        assert_eq!(exchanged.projection.next_corporate_deadline(), Some(9_u64.into()));
+        assert_eq!(exchanged.projection.corporate_receivables().count(), 1);
+        assert_eq!(exchanged.projection.corporate_receivables().next().unwrap().1, money(80));
+        let mark = |at: u64| MixedMark::Other(nautilus_portfolio::futures::FuturesMark {
+            instrument: target, terms_id: "new-terms".into(), source_sha256: "e".repeat(64),
+            observed_at: at.into(), available_at: at.into(), price: Decimal::from(50),
+            formula: VariationFormula::PriceDifferenceCurrentPointValue,
+        });
+        let value = |ledger: &Ledger, at: u64| value_account(&ledger.projection, &ledger.orders,
+            &module.book, module.account, currency, &[mark(at)], at.into(), 0).unwrap();
+        let before = value(&exchanged, 5);
+        assert_eq!(before.corporate_receivables_nanos, money(80).amount_nanos);
+        assert_eq!(before.collateral.cash, money(799));
+        assert_eq!(before.equity_nanos, money(1029).amount_nanos);
+        let detached = module.stage(&exchanged, 7_u64.into()).unwrap();
+        let dividends = module.stage(&detached, 8_u64.into()).unwrap();
+        let before = value(&dividends, 8);
+        let paid = module.stage(&dividends, 9_u64.into()).unwrap();
+        let after = value(&paid, 9);
+        assert_eq!(after.collateral.cash, money(909));
+        assert_eq!(after.corporate_receivables_nanos, 0);
+        assert_eq!(before.equity_nanos, after.equity_nanos);
+        assert_eq!(before.realized_nanos, after.realized_nanos);
+        assert_eq!(paid.projection.next_corporate_deadline(), None);
+        let repeated = module.stage(&dividends, 9_u64.into()).unwrap();
+        assert_eq!(paid.projection.committed_events(), repeated.projection.committed_events());
+
         if let MixedReplayAction::SecurityExchange(exchange) = &mut mixed.actions[1] {
             exchange.compensation = Some((money(80), money(201)));
         }
