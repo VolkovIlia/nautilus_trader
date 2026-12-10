@@ -23,6 +23,7 @@ use nautilus_common::cache::Cache;
 use nautilus_model::{events::OrderEventAny, instruments::{Instrument, InstrumentAny}, orders::Order};
 use super::futures_order_notifications::{FuturesOrderNotification, Transition, notification};
 use super::dated_dividend::DatedDividend;
+use super::dated_bond_settlement::ScheduledBondPrincipal;
 use nautilus_common::messages::execution::{SubmitOrder, CancelOrder,
     futures::FuturesCommandLane, bond::{BondCommandLane, BondCommandClock}};
 use nautilus_risk::engine::RiskEngine;
@@ -282,6 +283,8 @@ pub enum MixedReplayAction {
     FxMarginMark(FxMarginMark),
     FxLiquidationBid(MixedFxLiquidationBid),
     StockSplit(MixedStockSplit),
+    /// Published amortization or redemption with actual cash per position cycle.
+    BondPrincipal(ScheduledBondPrincipal),
     /// Gross equity dividend in its settlement currency with an explicit title calendar.
     Dividend(DatedDividend),
     /// A dividend with independently published, exact withholding at payment.
@@ -311,6 +314,7 @@ impl MixedReplayAction {
             Self::FxMarginMark(mark) => mark.available_at,
             Self::FxLiquidationBid(bid) => bid.available_at,
             Self::StockSplit(split) => split.at,
+            Self::BondPrincipal(principal) => principal.effective_at,
             Self::Dividend(dividend) | Self::DividendWithTax { dividend, .. } => dividend.detach_at(),
             Self::DividendPayment { dividend, .. } => dividend.payment_at,
             Self::Reserve(o) => o.at,
@@ -444,7 +448,7 @@ impl MixedStrategyReplayConfig {
                 | MixedReplayAction::EnableMarginControl(_) | MixedReplayAction::FxConversion(_)
                 | MixedReplayAction::FxMarginMark(_) | MixedReplayAction::FxLiquidationBid(_)
                 | MixedReplayAction::Dividend(_) | MixedReplayAction::DividendWithTax { .. }
-                | MixedReplayAction::StockSplit(_) => {}
+                | MixedReplayAction::StockSplit(_) | MixedReplayAction::BondPrincipal(_) => {}
                 _ => anyhow::bail!("mixed strategy replay cannot contain scheduled order or fill actions"),
             }
         }
@@ -683,7 +687,7 @@ impl DatedMixedModule {
         config.actions.extend(payments);
         config.actions.sort_by_key(|action| (action.at(), match action {
             MixedReplayAction::DividendPayment { .. } => 0,
-            MixedReplayAction::StockSplit(_) => 1,
+            MixedReplayAction::StockSplit(_) | MixedReplayAction::BondPrincipal(_) => 1,
             _ => 2,
         }));
         config.samples.sort_by_key(|sample| sample.at);
@@ -818,7 +822,7 @@ impl DatedMixedModule {
                     "mixed event scope or availability mismatch");
                 ensure!(!matches!(&event.action, FinancialAction::ExternalCash {
                     reason: CashReason::Transfer, .. } | FinancialAction::FxConversion { .. }
-                    | FinancialAction::StockSplit { .. }),
+                    | FinancialAction::StockSplit { .. } | FinancialAction::Principal { .. }),
                     "mixed replay requires explicit FX schedule and no external transfers");
             }
             if let MixedReplayAction::Reserve(order) = action {
@@ -832,8 +836,41 @@ impl DatedMixedModule {
             "invalid mixed deadline inventory");
         let book = TermsBook::new(config.terms)?;
         let mut splits = BTreeSet::new();
+        let mut principal_ids = BTreeSet::new();
+        let mut principal_cutoffs = BTreeSet::new();
         for action in &config.actions {
             match action {
+                MixedReplayAction::BondPrincipal(principal) => {
+                    let old = book.get(&principal.previous_terms_id).context("missing principal predecessor")?;
+                    let terms = book.resolve(principal.instrument, principal.effective_at, principal.available_at)?;
+                    ensure!(principal.instrument.venue == config.venue && !principal.available_at.is_zero()
+                        && principal.available_at <= principal.effective_at
+                        && !principal.action_id.is_empty() && principal.action_id.len() <= 460
+                        && principal.action_id.trim() == principal.action_id
+                        && principal_ids.insert(principal.action_id.clone())
+                        && principal_cutoffs.insert((principal.instrument, principal.effective_at))
+                        && terms.id == principal.terms_id && terms.source_sha256 == principal.source_sha256
+                        && terms.effective_from == principal.effective_at
+                        && terms.supersedes.as_ref() == Some(&old.id)
+                        && book.resolve(principal.instrument, principal.effective_at, principal.effective_at)?.id == terms.id
+                        && old.instrument == principal.instrument && old.available_at <= principal.available_at
+                        && old.effective_from < principal.effective_at
+                        && old.money.currency == config.opening.currency && terms.money.currency == config.opening.currency
+                        && old.money.lot_size == terms.money.lot_size
+                        && old.money.quantity_increment == terms.money.quantity_increment
+                        && matches!((old.money.quotation, terms.money.quotation),
+                            (QuoteConvention::CleanPercent { nominal: before, nominal_currency: a, .. },
+                             QuoteConvention::CleanPercent { nominal: after, nominal_currency: b, .. })
+                             if before > after && a == config.opening.currency && b == config.opening.currency),
+                        "invalid or duplicate mixed bond principal publication");
+                    let mut ids = BTreeSet::new();
+                    ensure!(principal.payments.len() <= 4096, "principal payment inventory capacity exceeded");
+                    for (id, payment) in &principal.payments {
+                        ensure!(!id.is_empty() && ids.insert(id) && payment.currency == config.opening.currency
+                            && payment.amount_nanos >= 0, "invalid principal payment inventory");
+                        native(*payment)?;
+                    }
+                }
                 MixedReplayAction::StockSplit(split) => {
                     let old = book.get(&split.previous_terms_id).context("missing split predecessor")?;
                     let terms = book.resolve(split.instrument, split.at, split.available_at)?;
@@ -946,7 +983,7 @@ impl DatedMixedModule {
                 | MixedReplayAction::FxConversion(_) | MixedReplayAction::FxMarginMark(_)
                 | MixedReplayAction::FxLiquidationBid(_) | MixedReplayAction::Dividend(_)
                 | MixedReplayAction::DividendWithTax { .. } | MixedReplayAction::DividendPayment { .. }
-                | MixedReplayAction::StockSplit(_))),
+                | MixedReplayAction::StockSplit(_) | MixedReplayAction::BondPrincipal(_))),
             "native mixed mirrors require an exclusive runtime-only replay");
         let ids: BTreeSet<_> = definitions.iter().map(Instrument::id).collect();
         ensure!(!ids.is_empty() && ids.len() == definitions.len() && ids == self.market_instruments,
@@ -1768,6 +1805,62 @@ impl DatedMixedModule {
         Ok(())
     }
 
+    fn apply_bond_principal(&self, ledger: &mut Ledger, principal: &ScheduledBondPrincipal,
+        at: UnixNanos) -> anyhow::Result<()> {
+        let instrument = principal.instrument;
+        ensure!(!ledger.expired.contains(&instrument)
+            && !ledger.projection.pending_bond_fills().any(|fill| fill.quote.instrument == instrument),
+            "bond principal boundary crosses pending settlement or redeemed instrument");
+        let open: BTreeSet<_> = ledger.projection.positions()
+            .filter(|(_, position)| position.instrument() == instrument && !position.quantity().is_zero())
+            .map(|(id, _)| id.to_owned()).collect();
+        let payments: BTreeMap<_, _> = principal.payments.iter().cloned().collect();
+        ensure!(payments.len() == principal.payments.len() && open.len() == payments.len()
+            && open.iter().all(|id| payments.contains_key(id)),
+            "principal payment inventory does not cover all retained open title");
+        let mut ids: Vec<_> = ledger.projection.reserved_bond_orders()
+            .filter(|(_, order)| order.limit.instrument == instrument)
+            .map(|(id, _)| id.to_owned()).collect();
+        ids.sort_unstable();
+        for id in ids {
+            let sequence = ledger.projection.last_sequence().unwrap_or(0).checked_add(1)
+                .context("principal cancellation sequence overflow")?;
+            let key = serde_json::to_vec(&(ledger.projection.scope(), &principal.action_id, &id, at))?;
+            let event = FinancialEvent { scope: ledger.projection.scope().clone(),
+                event_id: format!("mixed-principal-cancel:{}", blake3::hash(&key).to_hex()),
+                source_sha256: principal.source_sha256.clone(), effective_at: at, available_at: at,
+                sequence, expected_revision: ledger.projection.revision(),
+                action: FinancialAction::CancelBondOrder { order_id: id.clone() } };
+            // Cancel the whole affected inventory before recalculating margin.
+            ledger.projection.apply(&self.book, event)?;
+            self.observe(ledger, &id, at, Transition::Canceled)?;
+            ledger.runtime_orders.remove(&id);
+        }
+        for (id, paid) in payments {
+            let sequence = ledger.projection.last_sequence().unwrap_or(0).checked_add(1)
+                .context("principal payment sequence overflow")?;
+            let key = serde_json::to_vec(&(ledger.projection.scope(), &principal.action_id, &id, at))?;
+            let event = FinancialEvent { scope: ledger.projection.scope().clone(),
+                event_id: format!("mixed-principal:{}", blake3::hash(&key).to_hex()),
+                source_sha256: principal.source_sha256.clone(), effective_at: at, available_at: at,
+                sequence, expected_revision: ledger.projection.revision(),
+                action: FinancialAction::Principal { position_id: id, instrument,
+                    previous_terms_id: principal.previous_terms_id.clone(),
+                    terms_id: principal.terms_id.clone(), paid } };
+            ledger.orders.apply_mixed_event(&mut ledger.projection, &self.book, event, at)?;
+        }
+        let terms = self.book.resolve(instrument, at, at)?;
+        if matches!(terms.money.quotation, QuoteConvention::CleanPercent { nominal, .. } if nominal.is_zero()) {
+            ledger.expired.insert(instrument);
+        }
+        if let Some(depth) = ledger.depth.get_mut(&instrument) {
+            *depth = BondReplayDepth::new(instrument);
+        }
+        ledger.bond_evidence.remove(&instrument);
+        ledger.split_clocks.insert(instrument, at);
+        Ok(())
+    }
+
     fn apply_stock_split(&self, ledger: &mut Ledger, split: &MixedStockSplit, at: UnixNanos)
         -> anyhow::Result<()> {
         let terms = self.book.resolve(split.instrument, at, at)?;
@@ -1871,6 +1964,10 @@ impl DatedMixedModule {
                 }
                 MixedReplayAction::FxLiquidationBid(bid) => {
                     fx_bids.push(bid.clone());
+                }
+                MixedReplayAction::BondPrincipal(principal) => {
+                    self.apply_bond_principal(&mut next, principal, at)?;
+                    touched.remove(&principal.instrument);
                 }
                 MixedReplayAction::StockSplit(split) => {
                     self.apply_stock_split(&mut next, split, at)?;
