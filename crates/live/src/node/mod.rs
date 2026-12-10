@@ -1007,6 +1007,16 @@ impl LiveNode {
             }
         }
 
+        // Retry journal-backed observations only after broker reconciliation
+        // has established the current order and position state. Do this before
+        // portfolio initialization and before strategies can submit orders.
+        if self.config.exec_engine.load_cache {
+            Self::check_startup_callbacks()?;
+            self.kernel.exec_engine.borrow_mut().retry_recovered_execution_facts();
+            while drain_callback_batch()? {}
+            Self::check_startup_callbacks()?;
+        }
+
         self.kernel.portfolio.borrow_mut().initialize_orders();
         self.kernel.portfolio.borrow_mut().initialize_positions();
         self.kernel
