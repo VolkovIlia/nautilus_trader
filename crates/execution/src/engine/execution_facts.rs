@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use anyhow::ensure;
 use nautilus_model::{
-    identifiers::{AccountId, ClientId, InstrumentId, TradeId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TradeId},
     reports::{ExecutionFillFact, ExecutionMassStatus, FillCommission, FillReport},
 };
 use nautilus_common::messages::execution::ExecutionFactBatch;
