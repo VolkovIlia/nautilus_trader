@@ -287,6 +287,17 @@ impl OrderJournal {
         inventory.verify(rest,&latest.payload)
     }
 
+    /// Compare broker financial observations during recovery, including
+    /// order-blocked components. This does not authorize new submissions.
+    pub(crate) fn verify_financial_recovery_inventory(&self,positions:UUID4,portfolio:UUID4,
+        rest:&crate::accounts::AccountObservation)->anyhow::Result<()>{
+        self.verify_financial_membership(positions,portfolio)?;
+        ensure!(rest.account==self.account,"financial REST recovery scope mismatch");
+        let inventory=self.financial_inventory.get(&positions).context("private inventory missing")?;
+        let latest=self.financial_latest.get(&portfolio).context("private portfolio missing")?;
+        inventory.verify_recovery(rest,&latest.payload)
+    }
+
     /// Reject unresolved external private orders and trades before new admission.
     /// Observation alone never authorizes automatic adoption of an external order.
     pub(crate) fn verify_private_inventory(&self)->anyhow::Result<()>{
