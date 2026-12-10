@@ -25,7 +25,7 @@ use crate::{identifiers::InstrumentId, types::Currency};
 
 use super::{
     ExactMoney, MoneyTerms, QuantityUnit, QuoteConvention, VariationFormula,
-    arithmetic::{allocate, quantity_add, rescale, scaled},
+    arithmetic::{allocate, allocate_ratio, quantity_add, rescale, scaled, split_unit_parts},
 };
 
 /// Explicit financial treatment of a position. Premium options currently settle on fill.
@@ -389,6 +389,20 @@ impl FinancialPosition {
     /// Rejects non-spot title, incompatible terms and off-grid quantities.
     pub fn prepare_stock_split(&self, old: MoneyTerms, new: MoneyTerms, at: UnixNanos,
         numerator: u64, denominator: u64) -> anyhow::Result<Self> {
+        self.prepare_stock_split_with_cash(old, new, at, numerator, denominator, None)
+            .map(|(position, _)| position)
+    }
+
+    /// Transform a long spot position, disposing of a fractional unit only
+    /// when the caller provides its actual cash compensation. Retained basis
+    /// is allocated in nanounits, ties-to-even, with the final residual conserved.
+    ///
+    /// # Errors
+    /// Rejects missing or extraneous compensation, currency mismatches and
+    /// quantities that cannot be represented on the successor grid.
+    pub fn prepare_stock_split_with_cash(&self, old: MoneyTerms, new: MoneyTerms, at: UnixNanos,
+        numerator: u64, denominator: u64, paid: Option<ExactMoney>)
+        -> anyhow::Result<(Self, Option<ExactMoney>)> {
         ensure!(self.treatment == PositionTreatment::Spot && self.quantity > Decimal::ZERO
             && numerator > 0 && denominator > 0 && numerator != denominator,
             "stock split requires positive long spot title and nonunit ratio");
@@ -398,16 +412,25 @@ impl FinancialPosition {
             && matches!(old.quotation, QuoteConvention::CurrencyPerUnit)
             && matches!(new.quotation, QuoteConvention::CurrencyPerUnit),
             "unsupported stock split terms");
+        let (units, remainder, total) = split_unit_parts(self.quantity, numerator, denominator,
+            new.quantity_increment)?;
         let scale = new.quantity_increment.scale();
-        let mantissa = scaled(&[self.quantity, Decimal::from(numerator)],
-            &[Decimal::from(denominator)], scale)?;
+        let mantissa = i128::try_from(units)?.checked_mul(new.quantity_increment.mantissa())
+            .context("stock split quantity overflow")?;
         let quantity = Decimal::try_from_i128_with_scale(mantissa, scale)?;
-        ensure!(quantity > Decimal::ZERO, "stock split produced empty title");
-        scaled(&[quantity], &[new.quantity_increment], 0)?;
+        ensure!(paid.is_some() == (remainder != 0),
+            "stock split requires explicit compensation exactly for fractional title");
         let mut next = self.clone();
+        if let Some(paid) = paid {
+            ensure!(paid.currency == self.currency && paid.amount_nanos >= 0,
+                "invalid fractional stock compensation");
+            let released = allocate_ratio(self.clean_basis, remainder, total)?;
+            next.clean_basis = sub(self.clean_basis, released)?;
+            next.add_realized(self.money(sub(paid.amount_nanos, released)?))?;
+        }
         next.quantity = quantity;
         next.last_at = at;
-        Ok(next)
+        Ok((next, paid))
     }
 
     /// Prepares sourced partial principal repayment or redemption.
