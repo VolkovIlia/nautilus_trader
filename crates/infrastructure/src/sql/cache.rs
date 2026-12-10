@@ -1094,10 +1094,22 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
 
             let pool = self.pool.clone();
             let trader_id = self.trader_id;
-            let (rows, positions) = tokio::spawn(async move {
-                DatabaseQueries::load_positions_and_general(&pool, trader_id).await
-            })
-            .await??;
+            let (rows, positions) = if positions_only {
+                tokio::spawn(async move {
+                    DatabaseQueries::load_positions_and_general(&pool, trader_id).await
+                })
+                .await??
+            } else {
+                let (rows, positions, accounts) = tokio::spawn(async move {
+                    DatabaseQueries::load_financial_recovery(&pool, trader_id).await
+                })
+                .await??;
+                cache.accounts = accounts
+                    .into_iter()
+                    .map(|account| (account.id(), account))
+                    .collect();
+                (rows, positions)
+            };
 
             cache.positions = positions
                 .into_iter()
