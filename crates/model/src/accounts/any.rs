@@ -32,6 +32,7 @@ use crate::{
     identifiers::AccountId,
     instruments::InstrumentAny,
     position::Position,
+    reports::{ExecutionFeeCorrectionDraft, deferred_execution_fee_key},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 
@@ -49,7 +50,119 @@ pub enum AccountAny {
     Wallet(WalletAccount),
 }
 
+/// Exact account projection change for one currency, netted across every
+/// execution in the correction batch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecutionFeeBalanceCorrection {
+    pub previous_balance: AccountBalance,
+    pub corrected_balance: AccountBalance,
+    pub previous_commission_total: Option<Money>,
+    pub corrected_commission_total: Money,
+}
+
+/// Read-only preparation, not an account event or authorization to apply a
+/// broker correction. The eventual durable transaction must independently
+/// verify broker evidence, original order and positions, reconstruct this
+/// plan against locked predecessors, and record its receipt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedExecutionFeeAccountCorrection {
+    pub draft: ExecutionFeeCorrectionDraft,
+    pub previous_event_id: nautilus_core::UUID4,
+    pub balances: Vec<ExecutionFeeBalanceCorrection>,
+}
+
 impl AccountAny {
+    /// Stage the exact cash difference of a final fee correction without
+    /// modifying the account, replaying notional, or accepting new trades.
+    /// Only fees already identified by a deferred posting can be staged.
+    /// Ordinary fill commissions without such a receipt require a separate
+    /// proof of their original cash posting.
+    ///
+    /// # Errors
+    /// Rejects broker-owned balances, unsupported account types, stale or
+    /// missing fee receipts, inconsistent currencies and invalid net balances.
+    pub fn prepare_execution_fee_account_correction(
+        &self,
+        draft: &ExecutionFeeCorrectionDraft,
+    ) -> anyhow::Result<PreparedExecutionFeeAccountCorrection> {
+        draft.validate()?;
+        anyhow::ensure!(draft.account_id == self.id(), "fee correction account mismatch");
+        let previous_event_id = self.last_event()
+            .ok_or_else(|| anyhow::anyhow!("fee correction requires an account state anchor"))?
+            .event_id;
+        let base = match self {
+            Self::Cash(account) => &account.base,
+            Self::Margin(account) => &account.base,
+            _ => anyhow::bail!("unsupported fee correction account type"),
+        };
+        anyhow::ensure!(base.calculate_account_state, "broker owns account balances");
+
+        // Validate every predecessor before producing any balance changes.
+        // Net signed differences per currency: a refund may fund another
+        // fee increase in the same indivisible batch.
+        let mut deltas: IndexMap<Currency, Money> = IndexMap::new();
+        for change in &draft.changes {
+            let key = deferred_execution_fee_key(draft.instrument_id, change.trade_id);
+            let posted = base.deferred_commission_postings.get(&key)
+                .ok_or_else(|| anyhow::anyhow!("missing original fee posting for {}", change.trade_id))?;
+            let currency = posted.currency;
+            anyhow::ensure!(*posted == change.previous
+                && currency.precision == change.previous.currency.precision
+                && currency.precision == change.corrected.currency.precision,
+                "stale or inconsistent fee correction predecessor for {}", change.trade_id);
+            let balance = base.balances.get(&currency)
+                .ok_or_else(|| anyhow::anyhow!("missing correction currency balance"))?;
+            anyhow::ensure!(balance.currency.precision == currency.precision,
+                "fee correction currency precision differs from account balance");
+            let delta = change.corrected.checked_sub(change.previous)
+                .ok_or_else(|| anyhow::anyhow!("fee correction difference overflow"))?;
+            let aggregate = deltas.entry(currency).or_insert_with(|| Money::zero(currency));
+            anyhow::ensure!(aggregate.currency.precision == currency.precision,
+                "inconsistent fee correction currency precision");
+            *aggregate = aggregate.checked_add(delta)
+                .ok_or_else(|| anyhow::anyhow!("net fee correction overflow"))?;
+        }
+
+        let mut balances = Vec::with_capacity(deltas.len());
+        for (currency, delta) in deltas {
+            let previous_balance = *base.balances.get(&currency)
+                .ok_or_else(|| anyhow::anyhow!("missing correction currency balance"))?;
+            let previous_commission_total = base.commission(&currency);
+            if let Some(total) = previous_commission_total {
+                anyhow::ensure!(total.currency.precision == currency.precision,
+                    "fee correction commission total precision mismatch");
+            }
+            let (corrected_balance, corrected_commission_total) =
+                base.prepare_deferred_commission(delta)?;
+            balances.push(ExecutionFeeBalanceCorrection {
+                previous_balance,
+                corrected_balance,
+                previous_commission_total,
+                corrected_commission_total,
+            });
+        }
+        Ok(PreparedExecutionFeeAccountCorrection {
+            draft: draft.clone(),
+            previous_event_id,
+            balances,
+        })
+    }
+
+    /// Check that a prepared correction still matches the current monetary
+    /// projection and fee predecessors. This is a staging check, not a
+    /// substitute for the durable transaction or broker authorization.
+    ///
+    /// # Errors
+    /// Rejects a stale or modified preparation.
+    pub fn validate_prepared_execution_fee_account_correction(
+        &self,
+        prepared: &PreparedExecutionFeeAccountCorrection,
+    ) -> anyhow::Result<()> {
+        let expected = self.prepare_execution_fee_account_correction(&prepared.draft)?;
+        anyhow::ensure!(&expected == prepared, "stale or modified fee correction preparation");
+        Ok(())
+    }
+
     /// Returns a copy without stored account state events.
     #[must_use]
     pub fn clone_without_events(&self) -> Self {
@@ -360,7 +473,8 @@ mod tests {
             margin_model::{MarginModel, MarginModelAny, StandardMarginModel},
         },
         events::{AccountState, account::stubs::*},
-        identifiers::{AccountId, InstrumentId},
+        identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TradeId},
+        reports::{ExecutionFeeChange, ExecutionFeeCorrectionDraft, deferred_execution_fee_key},
         types::Money,
     };
 
@@ -406,6 +520,97 @@ mod tests {
         ).is_err());
         assert_eq!(restored.balances(), before);
         assert_eq!(restored.deferred_commission_posting("trade-1"), Some(fee));
+    }
+
+    #[rstest]
+    fn test_prepare_final_fee_account_correction_is_netted_and_read_only(
+        cash_account_state: AccountState,
+    ) {
+        let currency = cash_account_state.balances[0].currency;
+        let mut account = AccountAny::try_from_state(cash_account_state).unwrap();
+        account.set_calculate_account_state(true);
+        let instrument_id = InstrumentId::from("AUDUSD.SIM");
+        let first = TradeId::from("A");
+        let second = TradeId::from("B");
+        let money = |value| Money::new(value, currency);
+        let first_key = deferred_execution_fee_key(instrument_id, first);
+        let second_key = deferred_execution_fee_key(instrument_id, second);
+        account.settle_deferred_commission(&first_key, money(1.0), UnixNanos::from(1))
+            .unwrap().unwrap();
+        account.settle_deferred_commission(&second_key, money(4.0), UnixNanos::from(2))
+            .unwrap().unwrap();
+        let draft = ExecutionFeeCorrectionDraft {
+            client_id: ClientId::from("SIM"),
+            account_id: account.id(),
+            instrument_id,
+            client_order_id: ClientOrderId::from("O-FEE"),
+            evidence_sha256: "a".repeat(64),
+            verified_at: UnixNanos::from(3),
+            changes: vec![
+                ExecutionFeeChange { trade_id: first, previous: money(1.0), corrected: money(4.0) },
+                ExecutionFeeChange { trade_id: second, previous: money(4.0), corrected: money(2.0) },
+            ],
+        };
+        let before = account.balances();
+        let event_count = account.events().len();
+        let prepared = account.prepare_execution_fee_account_correction(&draft).unwrap();
+        assert_eq!(prepared.previous_event_id, account.last_event().unwrap().event_id);
+        assert_eq!(prepared.balances.len(), 1);
+        let change = &prepared.balances[0];
+        let prior = before.get(&currency).unwrap();
+        assert_eq!(change.previous_balance, *prior);
+        assert_eq!(change.corrected_balance.total, prior.total.checked_sub(money(1.0)).unwrap());
+        assert_eq!(change.corrected_balance.free, prior.free.checked_sub(money(1.0)).unwrap());
+        assert_eq!(change.corrected_balance.locked, prior.locked);
+        assert_eq!(change.previous_commission_total, Some(money(5.0)));
+        assert_eq!(change.corrected_commission_total, money(6.0));
+        account.validate_prepared_execution_fee_account_correction(&prepared).unwrap();
+        assert_eq!(account.prepare_execution_fee_account_correction(&draft).unwrap(), prepared);
+
+        let mut zero_net = draft.clone();
+        zero_net.changes[1].corrected = money(1.0);
+        let zero = account.prepare_execution_fee_account_correction(&zero_net).unwrap();
+        assert_eq!(zero.balances[0].corrected_balance, *prior);
+        assert_eq!(zero.balances[0].corrected_commission_total, money(5.0));
+
+        let mut refund = draft.clone();
+        refund.changes.remove(0);
+        let refunded = account.prepare_execution_fee_account_correction(&refund).unwrap();
+        assert_eq!(refunded.balances[0].corrected_balance.total,
+            prior.total.checked_add(money(2.0)).unwrap());
+
+        let mut stale = draft.clone();
+        stale.changes[1].previous = money(3.0);
+        assert!(account.prepare_execution_fee_account_correction(&stale).is_err());
+        let mut unknown = draft.clone();
+        unknown.changes[1].trade_id = TradeId::from("Z");
+        assert!(account.prepare_execution_fee_account_correction(&unknown).is_err());
+        let mut foreign = draft.clone();
+        foreign.account_id = AccountId::from("OTHER-001");
+        assert!(account.prepare_execution_fee_account_correction(&foreign).is_err());
+        let mut too_large = draft.clone();
+        too_large.changes.truncate(1);
+        too_large.changes[0].corrected = prior.free.checked_add(money(2.0)).unwrap();
+        assert!(account.prepare_execution_fee_account_correction(&too_large).is_err());
+        let mut forged = prepared.clone();
+        forged.balances[0].corrected_commission_total = money(99.0);
+        assert!(account.validate_prepared_execution_fee_account_correction(&forged).is_err());
+
+        assert_eq!(account.balances(), before);
+        assert_eq!(account.events().len(), event_count);
+        assert_eq!(account.deferred_commission_posting(&first_key), Some(money(1.0)));
+        assert_eq!(account.deferred_commission_posting(&second_key), Some(money(4.0)));
+
+        // Even an unrelated intervening account event invalidates the anchor.
+        let mut later = account.last_event().unwrap();
+        later.info = None;
+        later.event_id = UUID4::new();
+        later.ts_event = UnixNanos::from(4);
+        later.ts_init = later.ts_event;
+        account.apply(later).unwrap();
+        assert!(account.validate_prepared_execution_fee_account_correction(&prepared).is_err());
+        account.set_calculate_account_state(false);
+        assert!(account.prepare_execution_fee_account_correction(&draft).is_err());
     }
 
     #[test]
