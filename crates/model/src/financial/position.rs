@@ -450,6 +450,41 @@ impl FinancialPosition {
         Ok((next, paid))
     }
 
+    /// Exchange all retained long spot title for a new security in the same
+    /// settlement currency. Historical trade identities and realized results
+    /// remain on the retired cycle; only the outstanding basis is transferred.
+    ///
+    /// # Errors
+    /// Rejects incompatible title, unsupported fractional delivery or invalid terms.
+    pub fn prepare_security_exchange(&self, old: MoneyTerms, new: MoneyTerms,
+        target: InstrumentId, origin: &str, at: UnixNanos, numerator: u64, denominator: u64)
+        -> anyhow::Result<(Self, Self)> {
+        self.admit(old, at)?;
+        new.validate()?;
+        ensure!(self.treatment == PositionTreatment::Spot && self.quantity > Decimal::ZERO
+            && target != self.instrument && !origin.is_empty()
+            && new.currency == self.currency
+            && matches!(old.quotation, QuoteConvention::CurrencyPerUnit)
+            && matches!(new.quotation, QuoteConvention::CurrencyPerUnit)
+            && self.accrued_basis == 0 && self.clearing_basis == 0,
+            "unsupported security exchange title or terms");
+        let (quantity, residual) = Self::stock_split_title(self.quantity, numerator, denominator,
+            new.quantity_increment)?;
+        ensure!(!residual && quantity > Decimal::ZERO, "security exchange requires exact successor title");
+        let mut retired = self.clone();
+        retired.quantity = Decimal::ZERO;
+        retired.clean_basis = 0;
+        retired.last_at = at;
+        let mut received = Self::empty(target, PositionTreatment::Spot, self.currency);
+        received.quantity = quantity;
+        received.clean_basis = self.clean_basis;
+        received.original_basis = self.clean_basis;
+        received.opened_at = self.opened_at;
+        received.last_at = at;
+        received.financial_origin = Some(origin.to_owned());
+        Ok((retired, received))
+    }
+
     /// Settle an explicitly accepted bond buyback without a simulated book
     /// execution or a change to the nominal of outstanding securities.
     /// The actual dirty cash payment releases the proportional clean and ACI
