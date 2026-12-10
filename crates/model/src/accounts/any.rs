@@ -328,20 +328,34 @@ mod tests {
     #[rstest]
     fn test_deferred_commission_event_replay_does_not_debit_again(cash_account_state: AccountState) {
         let currency = cash_account_state.balances[0].currency;
-        let fee = Money::zero(currency);
+        let fee = Money::new(1.25, currency);
+        let initial = cash_account_state.balances[0];
         let mut account = AccountAny::try_from_state(cash_account_state).unwrap();
         account.set_calculate_account_state(true);
         let state = account.settle_deferred_commission("trade-1", fee, UnixNanos::default())
             .unwrap().unwrap();
         assert!(account.settle_deferred_commission("trade-1", fee, UnixNanos::default())
             .unwrap().is_none());
-        let mut restored = AccountAny::from_events(&account.events()).unwrap();
+        let posted = account.balance(Some(currency)).unwrap();
+        assert_eq!(posted.total, initial.total.checked_sub(fee).unwrap());
+        assert_eq!(posted.free, initial.free.checked_sub(fee).unwrap());
+        assert_eq!(posted.locked, initial.locked);
+        // Exercise the same event serialization boundary used by persistent stores.
+        let events: Vec<AccountState> =
+            serde_json::from_str(&serde_json::to_string(&account.events()).unwrap()).unwrap();
+        let mut restored = AccountAny::from_events(&events).unwrap();
         assert_eq!(restored.deferred_commission_posting("trade-1"), Some(fee));
         assert_eq!(restored.balances(), account.balances());
         restored.set_calculate_account_state(true);
         assert!(restored.settle_deferred_commission("trade-1", fee, UnixNanos::default())
             .unwrap().is_none());
         assert_eq!(restored.last_event().unwrap().event_id, state.event_id);
+        let before = restored.balances();
+        assert!(restored.settle_deferred_commission(
+            "trade-1", Money::new(2.0, currency), UnixNanos::default(),
+        ).is_err());
+        assert_eq!(restored.balances(), before);
+        assert_eq!(restored.deferred_commission_posting("trade-1"), Some(fee));
     }
 
     #[rstest]
