@@ -97,6 +97,70 @@ pub struct MixedDerivativeSettlement {
     pub instruction: TerminalSettlement,
 }
 
+/// Published contract-wide cash expiry. Exercise or assignment is determined
+/// from the retained position direction and the explicit exchange fixing.
+/// No physical deliverable or discretionary exercise is inferred.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedCashExpiry {
+    pub instrument: InstrumentId,
+    pub terms_id: String,
+    pub authorization_id: String,
+    pub at: UnixNanos,
+    pub available_at: UnixNanos,
+    pub source_sha256: String,
+    pub settlement_fee_per_contract: Decimal,
+    pub contract: MixedCashExpiryContract,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MixedCashExpiryContract {
+    Future { formula: VariationFormula, settlement_price: Decimal },
+    EuropeanOption {
+        treatment: PositionTreatment,
+        kind: nautilus_model::financial::OptionKind,
+        strike: Decimal,
+        settlement_price: Decimal,
+        units_per_contract: Decimal,
+        underlying_point_value: Decimal,
+        exercise_fee_per_contract: Decimal,
+    },
+}
+
+impl MixedCashExpiry {
+    fn instruction(&self, id: &str, position: &nautilus_model::financial::FinancialPosition)
+        -> anyhow::Result<TerminalSettlement> {
+        use nautilus_model::financial::{ExerciseAction, ExerciseStyle, OptionKind, SettlementMode, TerminalContract};
+        let contract = match &self.contract {
+            MixedCashExpiryContract::Future { formula, settlement_price } => {
+                ensure!(position.treatment() == PositionTreatment::Futures(*formula), "expiry formula mismatch");
+                TerminalContract::Future { expiry: self.at, settlement_price: *settlement_price }
+            }
+            MixedCashExpiryContract::EuropeanOption { treatment, kind, strike, settlement_price,
+                units_per_contract, underlying_point_value, exercise_fee_per_contract } => {
+                ensure!(position.treatment() == *treatment, "expiry option treatment mismatch");
+                let itm = match kind {
+                    OptionKind::Call => settlement_price > strike,
+                    OptionKind::Put => settlement_price < strike,
+                };
+                let action = if !itm { ExerciseAction::Lapse }
+                    else if position.quantity() > Decimal::ZERO { ExerciseAction::Exercise }
+                    else { ExerciseAction::Assignment };
+                TerminalContract::Option { kind: *kind, style: ExerciseStyle::European, action,
+                    decision_at: self.at, cutoff: self.at, strike: *strike,
+                    settlement_price: *settlement_price, units_per_contract: *units_per_contract,
+                    underlying_point_value: *underlying_point_value,
+                    exercise_fee_per_contract: *exercise_fee_per_contract }
+            }
+        };
+        Ok(TerminalSettlement { position_id: id.to_owned(), instrument: self.instrument,
+            terms_id: self.terms_id.clone(), authorization_id: self.authorization_id.clone(),
+            settlement_at: self.at, mode: SettlementMode::Cash,
+            settlement_fee_per_contract: self.settlement_fee_per_contract, contract, delivery: None })
+    }
+}
+
 /// Historical actions and explicit opt-in simulated matching.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -110,6 +174,7 @@ pub enum MixedReplayAction {
     EnableAutoMatch(MixedAutoMatchPolicy),
     BondSettlementEvidence(MixedBondSettlementEvidence),
     SettleDerivative(MixedDerivativeSettlement),
+    CashExpiry(MixedCashExpiry),
     ReserveCash(CashOrderIntent),
     MatchCash { order_id: String, event: FinancialEvent, max_age_ns: u64 },
     /// Confirmed execution must agree with the executable best level and size.
@@ -127,6 +192,7 @@ impl MixedReplayAction {
             Self::EnableAutoMatch(policy) => policy.at,
             Self::BondSettlementEvidence(evidence) => evidence.trade_at,
             Self::SettleDerivative(settlement) => settlement.at,
+            Self::CashExpiry(expiry) => expiry.at,
             Self::Reserve(o) => o.at,
             Self::ReserveCash(o) => o.at,
             Self::Cancel { at, .. } => *at,
@@ -254,7 +320,7 @@ impl MixedStrategyReplayConfig {
                     ensure!(settlements.insert((evidence.instrument, evidence.trade_at), evidence.clone()).is_none(),
                         "duplicate mixed strategy bond publication");
                 }
-                MixedReplayAction::SettleDerivative(_) => {}
+                MixedReplayAction::SettleDerivative(_) | MixedReplayAction::CashExpiry(_) => {}
                 _ => anyhow::bail!("mixed strategy replay cannot contain scheduled order or fill actions"),
             }
         }
@@ -401,6 +467,7 @@ struct Ledger {
     bond_evidence: BTreeMap<InstrumentId, MixedBondSettlementEvidence>,
     runtime_orders: BTreeMap<String, FuturesOrderIntent>,
     notifications: Vec<FuturesOrderNotification>,
+    expired: BTreeSet<InstrumentId>,
 }
 #[derive(Debug)]
 struct State {
@@ -424,6 +491,7 @@ pub struct DatedMixedModule {
     max_mark_age_ns: u64,
     deadlines: Vec<UnixNanos>,
     market_instruments: BTreeSet<InstrumentId>,
+    expiries: BTreeMap<InstrumentId, UnixNanos>,
     initial: Ledger,
     state: RefCell<State>,
     runtime_cache: RefCell<Option<(Rc<RefCell<Cache>>, Vec<InstrumentId>)>>,
@@ -475,6 +543,7 @@ impl DatedMixedModule {
         let mut automatic = BTreeSet::new();
         let mut bond_publications = BTreeSet::new();
         let mut terminal_publications = BTreeSet::new();
+        let mut expiries = BTreeMap::new();
         for action in &config.actions {
             deadlines.insert(action.at());
             if let MixedReplayAction::EnableAutoMatch(policy) = action {
@@ -485,6 +554,20 @@ impl DatedMixedModule {
                     && policy.source_sha256.len() == 64 && policy.source_sha256.bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
                     "invalid or duplicate mixed automatic matching policy");
+            }
+            if let MixedReplayAction::CashExpiry(expiry) = action {
+                ensure!(expiry.instrument.venue == config.venue
+                    && !expiry.available_at.is_zero() && expiry.available_at <= expiry.at
+                    && !expiry.authorization_id.is_empty() && expiry.settlement_fee_per_contract >= Decimal::ZERO
+                    && expiries.insert(expiry.instrument, expiry.at).is_none(),
+                    "invalid or duplicate contract-wide expiry");
+                if let MixedCashExpiryContract::EuropeanOption { treatment, strike, settlement_price,
+                    units_per_contract, underlying_point_value, exercise_fee_per_contract, .. } = &expiry.contract {
+                    ensure!(matches!(treatment, PositionTreatment::PremiumOption | PositionTreatment::MarginedOption(_))
+                        && *strike >= Decimal::ZERO && *settlement_price >= Decimal::ZERO
+                        && *units_per_contract > Decimal::ZERO && *underlying_point_value > Decimal::ZERO
+                        && *exercise_fee_per_contract >= Decimal::ZERO, "invalid European expiry economics");
+                }
             }
             if let MixedReplayAction::SettleDerivative(settlement) = action {
                 let i = &settlement.instruction;
@@ -532,6 +615,15 @@ impl DatedMixedModule {
             "invalid mixed deadline inventory");
         let book = TermsBook::new(config.terms)?;
         for action in &config.actions {
+            if let MixedReplayAction::CashExpiry(expiry) = action {
+                let terms = book.resolve(expiry.instrument, expiry.at, expiry.available_at)?;
+                ensure!(terms.id == expiry.terms_id && terms.source_sha256 == expiry.source_sha256
+                    && book.resolve(expiry.instrument, expiry.at, expiry.at)?.id == terms.id,
+                    "expiry terms differ from visible publication");
+                if let MixedCashExpiryContract::Future { settlement_price, .. } = &expiry.contract {
+                    terms.money.consideration(*settlement_price, Decimal::ONE, QuantityUnit::Native)?;
+                }
+            }
             if let MixedReplayAction::SettleDerivative(settlement) = action {
                 let i = &settlement.instruction;
                 let visible = book.resolve(i.instrument, settlement.at, settlement.available_at)?;
@@ -553,11 +645,11 @@ impl DatedMixedModule {
             next_action: 0, native_margin: None,
             depth: market_instruments.iter().map(|id| (*id, BondReplayDepth::new(*id))).collect(),
             auto_match: BTreeMap::new(), bond_evidence: BTreeMap::new(),
-            runtime_orders: BTreeMap::new(), notifications: Vec::new(),
+            runtime_orders: BTreeMap::new(), notifications: Vec::new(), expired: BTreeSet::new(),
         };
         Ok(Self { venue: config.venue, account, opening: config.opening, book,
             actions: config.actions, samples: config.samples, max_mark_age_ns: config.max_mark_age_ns,
-            deadlines: deadlines.into_iter().collect(), market_instruments,
+            deadlines: deadlines.into_iter().collect(), market_instruments, expiries,
             state: RefCell::new(State::new(initial.clone())), initial,
             runtime_cache: RefCell::new(None), published: Cell::new(0), publishing: Cell::new(false) })
     }
@@ -575,7 +667,8 @@ impl DatedMixedModule {
         ensure!(self.runtime_cache.borrow().is_none() && !self.state.borrow().opened
             && self.actions.iter().all(|action| matches!(action,
                 MixedReplayAction::MarketDelta(_) | MixedReplayAction::EnableAutoMatch(_)
-                | MixedReplayAction::BondSettlementEvidence(_) | MixedReplayAction::SettleDerivative(_))),
+                | MixedReplayAction::BondSettlementEvidence(_) | MixedReplayAction::SettleDerivative(_)
+                | MixedReplayAction::CashExpiry(_))),
             "native mixed mirrors require an exclusive runtime-only replay");
         let ids: BTreeSet<_> = definitions.iter().map(Instrument::id).collect();
         ensure!(!ids.is_empty() && ids.len() == definitions.len() && ids == self.market_instruments,
@@ -587,6 +680,16 @@ impl DatedMixedModule {
                 && definition.settlement_currency() == self.opening.currency,
                 "unsupported mixed runtime native definition");
             if let InstrumentAny::Bond(bond) = definition { bond.validate_definition(&self.book)?; }
+            if matches!(definition.instrument_class(), InstrumentClass::Future | InstrumentClass::Option) {
+                let end = self.samples.last().context("missing mixed final sample")?.at;
+                if let Some(expiration) = definition.expiration_ns().filter(|at| *at <= end) {
+                    ensure!(self.expiries.get(&definition.id()) == Some(&expiration),
+                        "mixed derivative expires within run without contract-wide cash expiry");
+                }
+                if let Some(at) = self.expiries.get(&definition.id()) {
+                    ensure!(definition.expiration_ns() == Some(*at), "expiry differs from native contract");
+                }
+            }
         }
         let ids: Vec<_> = ids.into_iter().collect();
         {
@@ -631,6 +734,8 @@ impl DatedMixedModule {
         ensure!(state.opened && !state.failed && state.pending.is_none()
             && self.market_instruments.contains(&instrument)
             && state.committed.auto_match.contains_key(&instrument)
+            && !state.committed.expired.contains(&instrument)
+            && self.expiries.get(&instrument).is_none_or(|expiry| at < *expiry)
             && self.next_boundary(&state.committed).is_none_or(|due| at <= due)
             // A timer callback may submit at the timestamp of a visible market
             // publication. Mandatory clearing, expiry and settlement still
@@ -665,8 +770,9 @@ impl DatedMixedModule {
         let mut state = self.state.try_borrow_mut().context("mixed state is borrowed")?;
         self.check_runtime(&state, command.instrument_id, at)?;
         let end = self.samples.last().context("missing mixed final sample")?.at;
-        ensure!(command.order_init.expire_time.is_some_and(|expiry| expiry <= end),
-            "mixed runtime order expiry exceeds replay end");
+        ensure!(command.order_init.expire_time.is_some_and(|expiry| expiry <= end
+            && self.expiries.get(&command.instrument_id).is_none_or(|terminal| expiry <= *terminal)),
+            "mixed runtime order expiry exceeds replay or contract end");
         let mirror = self.runtime_cache.borrow();
         if let Some((cache, ids)) = mirror.as_ref() {
             let cache = cache.try_borrow()?;
@@ -812,6 +918,7 @@ impl DatedMixedModule {
     // Generate simulated executions from the actual best executable level,
     // with an explicit fee policy. No synthetic passive queue fills.
     fn match_automatic(&self, ledger: &mut Ledger, instrument: InstrumentId, at: UnixNanos) -> anyhow::Result<()> {
+        if ledger.expired.contains(&instrument) { return Ok(()); }
         let Some(policy) = ledger.auto_match.get(&instrument).cloned() else { return Ok(()); };
         let depth = ledger.depth.get(&instrument).context("missing automatic matching book")?;
         if depth.book().update_count == 0 || depth.book().ts_last.is_zero()
@@ -977,6 +1084,7 @@ impl DatedMixedModule {
         let mut next = ledger.clone();
         let mut touched = BTreeSet::new();
         let mut terminals = Vec::new();
+        let mut expirations = Vec::new();
         for id in next.orders.expire(at)? {
             self.observe(&mut next, &id, at, Transition::Expired)?;
             next.runtime_orders.remove(&id);
@@ -996,8 +1104,9 @@ impl DatedMixedModule {
                             if next.projection.pending_bond(quote.instrument, trade_id).is_none() => Some(quote.instrument),
                         _ => None,
                     };
-                    ensure!(instrument.is_none_or(|id| !self.market_instruments.contains(&id)),
-                        "depth-backed execution must use the market matching path");
+                    ensure!(instrument.is_none_or(|id| !self.market_instruments.contains(&id)
+                        && self.expiries.get(&id).is_none_or(|end| at < *end)),
+                        "depth-backed or expired instrument cannot use direct execution");
                     let before = next.projection.revision();
                     let receipt = next.orders.apply_mixed_event(&mut next.projection, &self.book, event.clone(), at)?;
                     ensure!(receipt.revision > before, "duplicate scheduled financial event");
@@ -1006,6 +1115,8 @@ impl DatedMixedModule {
                     }
                 }
                 MixedReplayAction::Reserve(order) => {
+                    ensure!(self.expiries.get(&order.instrument).is_none_or(|end| at < *end && order.expires_at <= *end),
+                        "futures order exceeds contract expiry");
                     next.orders.reserve(&next.projection, &self.book, order.clone(), at)?;
                     touched.insert(order.instrument);
                 }
@@ -1040,6 +1151,9 @@ impl DatedMixedModule {
                 MixedReplayAction::SettleDerivative(settlement) => {
                     terminals.push(settlement);
                 }
+                MixedReplayAction::CashExpiry(expiry) => {
+                    expirations.push(expiry);
+                }
                 MixedReplayAction::MatchFutures { order_id, event, partial, max_age_ns } => {
                     let instrument = next.orders.order(order_id).context("missing mixed futures reservation")?.instrument;
                     ensure!(!next.auto_match.contains_key(&instrument), "explicit and automatic futures matching cannot mix");
@@ -1054,6 +1168,8 @@ impl DatedMixedModule {
                     ensure!(result.is_some(), "confirmed futures execution lacks executable depth");
                 }
                 MixedReplayAction::ReserveCash(order) => {
+                    ensure!(self.expiries.get(&order.instrument).is_none_or(|end| at < *end && order.expires_at <= *end),
+                        "cash order exceeds contract expiry");
                     ensure!(next.depth.contains_key(&order.instrument), "missing cash order L3 book");
                     next.orders.reserve_cash(&next.projection, &self.book, order.clone(), at)?;
                     touched.insert(order.instrument);
@@ -1103,6 +1219,30 @@ impl DatedMixedModule {
                 action: FinancialAction::SettleDerivative(i.clone()) };
             next.orders.settle_mixed_derivative(&mut next.projection, &self.book, event, at)?;
             touched.remove(&i.instrument);
+        }
+        for expiry in expirations {
+            ensure!(!next.orders.orders().any(|o| o.instrument == expiry.instrument)
+                && !next.orders.cash_orders().any(|o| o.instrument == expiry.instrument),
+                "active order at contract expiry");
+            let mut ids: Vec<_> = next.projection.positions()
+                .filter(|(_, position)| position.instrument() == expiry.instrument && !position.quantity().is_zero())
+                .map(|(id, _)| id.to_owned()).collect();
+            ids.sort_unstable();
+            ensure!(ids.len() <= 4096, "contract-wide expiry position budget exceeded");
+            for id in ids {
+                let instruction = expiry.instruction(&id, next.projection.position(&id).context("missing expiry position")?)?;
+                let sequence = next.projection.last_sequence().unwrap_or(0).checked_add(1)
+                    .context("mixed expiry sequence overflow")?;
+                let key = serde_json::to_vec(&(next.projection.scope(), &expiry.authorization_id, expiry.instrument, &id, at))?;
+                let event = FinancialEvent { scope: next.projection.scope().clone(),
+                    event_id: format!("mixed-expiry:{}", blake3::hash(&key).to_hex()),
+                    source_sha256: expiry.source_sha256.clone(), effective_at: at, available_at: at,
+                    sequence, expected_revision: next.projection.revision(),
+                    action: FinancialAction::SettleDerivative(instruction) };
+                next.orders.settle_mixed_derivative(&mut next.projection, &self.book, event, at)?;
+            }
+            ensure!(next.expired.insert(expiry.instrument), "duplicate processed expiry");
+            touched.remove(&expiry.instrument);
         }
         for instrument in touched {
             self.match_automatic(&mut next, instrument, at)?;
@@ -1489,6 +1629,51 @@ mod tests {
         let assigned = cash.stage(&short, 5_u64.into()).unwrap();
         assert_eq!(assigned.projection.balance(currency), Some(money(189).amount_nanos));
         assert_eq!(assigned.projection.position("option").unwrap().quantity(), Decimal::ZERO);
+    }
+
+    #[test]
+    fn mixed_contract_wide_expiry_settles_all_cycles_and_retires_instrument() {
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("OPT.MOEX");
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let scope = FinancialScope { dataset: "mixed-expiry".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let terms = DatedTerms { id: "option".into(), instrument, effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates { initial_sell: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(80)),
+                    initial_buy: None, maintenance_buy: None } } };
+        let fill = |id: &str, seq: u64, at: u64, delta: i64| MixedReplayAction::Financial(FinancialEvent {
+            scope: scope.clone(), event_id: format!("event-{id}"), source_sha256: "b".repeat(64),
+            effective_at: at.into(), available_at: at.into(), sequence: seq, expected_revision: seq - 1,
+            action: FinancialAction::Fill { position_id: id.into(), instrument, terms_id: "option".into(),
+                treatment: PositionTreatment::PremiumOption, trade_id: format!("trade-{id}"),
+                delta: Decimal::from(delta), price: Decimal::from(20), accrued_per_bond: None, commission: money(0) },
+        });
+        let expiry = MixedCashExpiry { instrument, terms_id: "option".into(), authorization_id: "fixing".into(),
+            at: 5_u64.into(), available_at: 5_u64.into(), source_sha256: "a".repeat(64),
+            settlement_fee_per_contract: Decimal::ONE,
+            contract: MixedCashExpiryContract::EuropeanOption { treatment: PositionTreatment::PremiumOption,
+                kind: nautilus_model::financial::OptionKind::Call, strike: Decimal::from(100),
+                settlement_price: Decimal::from(130), units_per_contract: Decimal::ONE,
+                underlying_point_value: Decimal::ONE, exercise_fee_per_contract: Decimal::ZERO } };
+        let module = DatedMixedModule::new(MixedReplayConfig { venue, dataset: scope.dataset.clone(),
+            opening: money(500), terms: vec![terms], clearing: vec![], samples: vec![], max_mark_age_ns: 0,
+            actions: vec![fill("long", 1, 2, 2), fill("short", 2, 3, -1),
+                MixedReplayAction::CashExpiry(expiry), fill("late", 5, 6, 1)] }).unwrap();
+        let long = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let both = module.stage(&long, 3_u64.into()).unwrap();
+        let expired = module.stage(&both, 5_u64.into()).unwrap();
+        assert_eq!(expired.projection.revision(), 4);
+        assert_eq!(expired.projection.balance(currency), Some(money(507).amount_nanos));
+        assert_eq!(expired.projection.position("long").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(expired.projection.position("short").unwrap().quantity(), Decimal::ZERO);
+        assert!(expired.expired.contains(&instrument));
+        assert_eq!(expired.orders.collateral(&expired.projection, &module.book, 5_u64.into()).unwrap()
+            .required, money(0));
+        assert!(module.stage(&expired, 6_u64.into()).is_err());
     }
 
     #[test]
