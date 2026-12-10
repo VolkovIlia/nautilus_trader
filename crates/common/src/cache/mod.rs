@@ -125,6 +125,16 @@ pub use view::CacheView; // Re-export
 use crate::defi::cache::IntegrityError;
 use crate::xrate::{get_exchange_rate, get_exchange_rate_with_alternates};
 
+// Length-prefixed components prevent delimiter collisions without relying on
+// unstable process-local hashing.
+fn execution_fact_storage_key(fact: &nautilus_model::reports::ExecutionFillFact) -> String {
+    let account = fact.account_id.to_string();
+    let instrument = fact.instrument_id.to_string();
+    let trade = fact.trade_id.to_string();
+    format!("execution.fact_index.v2:{}:{account}{}:{instrument}{}:{trade}",
+        account.len(), instrument.len(), trade.len())
+}
+
 /// Replayable native order mirror and its explicit cache routing indexes.
 /// Financial positions and account balances belong to a separate owner.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -2886,6 +2896,44 @@ impl Cache {
         self.get("execution.fact_index.v1")?
             .map(|bytes| serde_json::from_slice(bytes).map_err(Into::into))
             .transpose()
+    }
+
+    /// Persist only changed execution observations, one stable key per trade.
+    /// The legacy v1 checkpoint remains a migration baseline.
+    ///
+    /// # Errors
+    /// Returns serialization or cache validation errors.
+    pub fn save_execution_fact_delta(
+        &mut self,
+        batch: &crate::messages::execution::ExecutionFactBatch,
+    ) -> anyhow::Result<()> {
+        for fact in &batch.facts {
+            let key = execution_fact_storage_key(fact);
+            let value = Bytes::from(serde_json::to_vec(&(batch.client_id, fact))?);
+            self.add(&key, value)?;
+        }
+        Ok(())
+    }
+
+    /// Read incremental observation records, checking their storage identity.
+    ///
+    /// # Errors
+    /// Rejects malformed records or mismatched keys.
+    pub fn load_execution_fact_deltas(
+        &self,
+    ) -> anyhow::Result<Vec<(ClientId, nautilus_model::reports::ExecutionFillFact)>> {
+        let mut rows = Vec::new();
+        for (key, value) in &self.general {
+            if !key.starts_with("execution.fact_index.v2:") {
+                continue;
+            }
+            let row: (ClientId, nautilus_model::reports::ExecutionFillFact) =
+                serde_json::from_slice(value)?;
+            anyhow::ensure!(execution_fact_storage_key(&row.1) == *key,
+                "execution observation storage identity mismatch");
+            rows.push(row);
+        }
+        Ok(rows)
     }
 
     /// Adds an `OrderBook` to the cache.
