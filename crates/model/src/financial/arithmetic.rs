@@ -183,20 +183,46 @@ pub(super) fn quantity_mul(left: Decimal, right: Decimal) -> anyhow::Result<Deci
     Ok(result)
 }
 
+// Compute value * part / whole without a wider intermediate. The caller
+// guarantees 0 < part < whole. Every prefix quotient is bounded by the
+// corresponding prefix of value, and the remainder is always below whole.
+fn bounded_mul_div(value: u128, part: u128, whole: u128) -> (u128, u128) {
+    if let Some(product) = value.checked_mul(part) {
+        return (product / whole, product % whole);
+    }
+
+    let mut quotient = 0_u128;
+    let mut remainder = 0_u128;
+    for bit in (0..(u128::BITS - value.leading_zeros())).rev() {
+        quotient *= 2;
+        // Double the remainder modulo whole without overflowing.
+        if remainder >= whole - remainder {
+            remainder -= whole - remainder;
+            quotient += 1;
+        } else {
+            remainder *= 2;
+        }
+        // Include the next bit's contribution, again without overflow.
+        if (value >> bit) & 1 != 0 {
+            if remainder >= whole - part {
+                remainder -= whole - part;
+                quotient += 1;
+            } else {
+                remainder += part;
+            }
+        }
+    }
+    (quotient, remainder)
+}
+
 // Exact cumulative basis allocation for full i128 nanounit payment ratios.
 pub(super) fn allocate_ratio(nanos: i128, part: u128, whole: u128) -> anyhow::Result<i128> {
     ensure!(whole > 0 && part <= whole, "invalid payment fraction");
     if part == whole { return Ok(nanos); }
     if part == 0 || nanos == 0 { return Ok(0); }
-    let mut top = [nanos.unsigned_abs(), part];
-    let mut bottom = [whole];
-    reduce(&mut top, &mut bottom);
-    let n = multiply(&top)?;
-    let d = bottom[0];
-    let quotient = n / d;
-    let remainder = n % d;
-    let round_up = remainder > d - remainder ||
-        (remainder == d - remainder && quotient % 2 == 1);
+    let (quotient, remainder) = bounded_mul_div(nanos.unsigned_abs(), part, whole);
+    let round_up = remainder > whole - remainder ||
+        (remainder == whole - remainder && quotient % 2 == 1);
     signed(quotient.checked_add(u128::from(round_up)).context("basis overflow")?, nanos < 0)
 }
 
@@ -210,6 +236,23 @@ mod tests {
         assert!(scaled(&[Decimal::ONE], &[Decimal::from(3)], 9).is_err());
         assert!(scaled(&[Decimal::new(1, 10)], &[], 9).is_err());
         assert_eq!(scaled(&[Decimal::from(3)], &[Decimal::from(3)], 9).unwrap(), 1_000_000_000);
+    }
+
+    #[test]
+    fn payment_ratio_handles_full_width_without_intermediate_overflow() {
+        let whole = u128::MAX;
+        assert_eq!(allocate_ratio(i128::MAX, whole - 1, whole).unwrap(), i128::MAX);
+        assert_eq!(allocate_ratio(i128::MIN, whole - 1, whole).unwrap(), i128::MIN + 1);
+        assert_eq!(allocate_ratio(i128::MAX, whole - 2, whole).unwrap(), i128::MAX - 1);
+        assert_eq!(allocate_ratio(i128::MIN, whole, whole).unwrap(), i128::MIN);
+        assert_eq!(allocate_ratio(1, 1, 2).unwrap(), 0);
+        assert_eq!(allocate_ratio(-3, 1, 2).unwrap(), -2);
+        assert!(allocate_ratio(1, 2, 1).is_err());
+        assert!(allocate_ratio(1, 0, 0).is_err());
+
+        // The intermediate product exceeds u128, but the result is exact.
+        let (q, rem) = bounded_mul_div(whole - 1, whole - 1, whole);
+        assert_eq!((q, rem), (whole - 2, 1));
     }
 
     #[test]
