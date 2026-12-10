@@ -782,6 +782,41 @@ impl TBankClient {
         CandleHistory::load(cache.directory(), &winner, self.environment, instrument, mapping, from, to)
     }
 
+    /// Resolve dated terms before cache lookup and revalidate every retained
+    /// segment against the published tick grid. No current terms substitution.
+    #[cfg(unix)]
+    pub async fn cached_dated_history(&self, cache: &crate::history_cache::HistoryCache,
+        instrument: &str, mapping: BarMapping, book: &nautilus_model::financial::TermsBook,
+        from: Timestamp, to: Timestamp, max_requests: usize, offline: bool)
+        -> anyhow::Result<Vec<(DatedCandleWindow, CandleHistory)>> {
+        segment(instrument)?;
+        let windows = dated_history_windows(mapping, book, from, to, max_requests)?;
+        let mut total = 0_usize;
+        let mut count = 0_usize;
+        let mut previous = None;
+        let mut result = Vec::with_capacity(windows.len());
+        for window in windows {
+            let history = self.cached_history(cache, instrument, window.mapping,
+                window.from, window.to, 1, offline).await?;
+            for page in &history.evidence {
+                total = total.checked_add(page.bytes.len()).context("T-Bank evidence size overflow")?;
+            }
+            ensure!(total <= MAX_HISTORY_BYTES, "cached dated T-Bank evidence budget exceeded");
+            count = count.checked_add(history.bars.len()).context("T-Bank history size overflow")?;
+            ensure!(count <= 1_000_000, "cached dated T-Bank bar budget exceeded");
+            for bar in &history.bars {
+                ensure!(previous.is_none_or(|at| at < bar.ts_event), "cached dated T-Bank bars overlap");
+                for price in [bar.open, bar.high, bar.low, bar.close] {
+                    ensure!(price.as_decimal().checked_rem(window.price_increment) == Some(Decimal::ZERO),
+                        "cached T-Bank price is off published tick grid");
+                }
+                previous = Some(bar.ts_event);
+            }
+            result.push((window, history));
+        }
+        Ok(result)
+    }
+
     /// Retrieve a bounded history and retain the original broker responses.
     /// No partially downloaded archive is returned on error.
     pub async fn history(&self, instrument: &str, mapping: BarMapping,
