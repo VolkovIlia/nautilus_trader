@@ -3863,6 +3863,61 @@ mod tests {
         assert!(paid.projection.next_corporate_deadline().is_none());
         let repeated = module.stage(&partial, 10_u64.into()).unwrap();
         assert_eq!(paid.projection.committed_events(), repeated.projection.committed_events());
+        // Independently observed installment, extension and ultimate default:
+        // the first obligation pays 30 of 80, extends 50, then pays 20 and
+        // writes off 30. The second principal obligation settles in full.
+        let mut distressed = deferred.clone();
+        if let MixedReplayAction::DeferredBondPrincipal { payment, .. } = &mut distressed.actions[1] {
+            payment.manual_resolution = true;
+        }
+        let origin = MixedCorporateOrigin::Principal {
+            action_id: "amortized".into(), position_id: "bond".into(), at: 6_u64.into(),
+        };
+        let resolution = |at: u64, paid: i128, loss: i128, next: Option<u64>|
+            MixedReplayAction::CorporateResolution(MixedCorporateResolution {
+                origin: origin.clone(), at: at.into(), source_sha256: "e".repeat(64),
+                paid: money(paid), written_off: money(loss), next_payment_at: next.map(UnixNanos::from),
+            });
+        distressed.actions.push(resolution(9, 30, 0, Some(11)));
+        distressed.actions.push(resolution(11, 0, 0, Some(12)));
+        distressed.actions.push(resolution(12, 20, 30, None));
+        let module = DatedMixedModule::new(distressed.clone()).unwrap();
+        let bought = module.stage(&module.initial, 4_u64.into()).unwrap();
+        let amortized = module.stage(&bought, 6_u64.into()).unwrap();
+        let redeemed = module.stage(&amortized, 8_u64.into()).unwrap();
+        let partial = module.stage(&redeemed, 9_u64.into()).unwrap();
+        assert_eq!(partial.projection.balance(currency), Some(money(349).amount_nanos));
+        let paid = module.stage(&partial, 10_u64.into()).unwrap();
+        let extended = module.stage(&paid, 11_u64.into()).unwrap();
+        assert_eq!(extended.projection.balance(currency), Some(money(469).amount_nanos));
+        assert_eq!(extended.projection.next_corporate_deadline(), Some(12_u64.into()));
+        let before = value_account(&extended.projection, &extended.orders,
+            &module.book, module.account, currency, &[], 11_u64.into(), 0).unwrap();
+        assert_eq!(before.equity_nanos, money(519).amount_nanos);
+        let final_state = module.stage(&extended, 12_u64.into()).unwrap();
+        let after = value_account(&final_state.projection, &final_state.orders,
+            &module.book, module.account, currency, &[], 12_u64.into(), 0).unwrap();
+        assert_eq!(after.collateral.cash, money(489));
+        assert_eq!(after.equity_nanos, money(489).amount_nanos);
+        assert_eq!(after.corporate_losses_nanos, money(30).amount_nanos);
+        assert_eq!(after.realized_nanos, money(-11).amount_nanos);
+        assert_eq!(after.corporate_receivables_nanos, 0);
+        let repeated = module.stage(&extended, 12_u64.into()).unwrap();
+        assert_eq!(final_state.projection.committed_events(), repeated.projection.committed_events());
+        if let Some(MixedReplayAction::CorporateResolution(last)) = distressed.actions.last_mut() {
+            last.written_off = money(31);
+        }
+        let module = DatedMixedModule::new(distressed).unwrap();
+        let bought = module.stage(&module.initial, 4_u64.into()).unwrap();
+        let amortized = module.stage(&bought, 6_u64.into()).unwrap();
+        let redeemed = module.stage(&amortized, 8_u64.into()).unwrap();
+        let partial = module.stage(&redeemed, 9_u64.into()).unwrap();
+        let paid = module.stage(&partial, 10_u64.into()).unwrap();
+        let extended = module.stage(&paid, 11_u64.into()).unwrap();
+        assert!(module.stage(&extended, 12_u64.into()).is_err());
+        assert_eq!(extended.projection.balance(currency), Some(money(469).amount_nanos));
+        assert_eq!(extended.projection.corporate_receivables().next().unwrap().1, money(50));
+
         if let MixedReplayAction::DeferredBondPrincipal { principal, payment } = &mut deferred.actions[1] {
             payment.at = principal.effective_at;
         }
