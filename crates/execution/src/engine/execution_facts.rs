@@ -43,6 +43,25 @@ fn advances(old: FillCommission, new: FillCommission) -> anyhow::Result<bool> {
 impl ExecutionFactIndex {
     pub(super) fn clear(&mut self) { self.facts.clear(); }
 
+    /// Return the latest retained authority for a trade, never the stale
+    /// commission supplied by a repeated broker observation.
+    pub(super) fn authoritative(
+        &self,
+        client_id: ClientId,
+        fact: &ExecutionFillFact,
+    ) -> Option<&ExecutionFillFact> {
+        self.facts.get(&(fact.account_id, fact.instrument_id, fact.trade_id))
+            .filter(|(source, _)| *source == client_id)
+            .map(|(_, retained)| retained)
+    }
+
+    /// Deterministic recovery order, distinct from storage key order.
+    pub(super) fn recovery_rows(&self) -> Vec<(ClientId, ExecutionFillFact)> {
+        let mut rows = self.checkpoint();
+        rows.sort_by_key(|(_, fact)| fact.ts_event);
+        rows
+    }
+
     /// Export a deterministic checkpoint without serializing tuple map keys.
     pub(super) fn checkpoint(&self) -> Vec<(ClientId, ExecutionFillFact)> {
         let mut rows: Vec<_> = self.facts.values().cloned().collect();
@@ -136,6 +155,11 @@ mod tests {
         assert_eq!(index.admit(&b).unwrap().facts.len(), 1);
         assert!(index.admit(&b).unwrap().facts.is_empty());
         assert!(index.admit(&batch()).unwrap().facts.is_empty());
+        let stale = batch();
+        assert_eq!(
+            index.authoritative(stale.client_id, &stale.facts[0]).unwrap().commission,
+            b.facts[0].commission,
+        );
         b.facts[0].commission = FillCommission::Final(Money::new(2.0, Currency::USD()));
         assert!(index.admit(&b).is_err());
     }
