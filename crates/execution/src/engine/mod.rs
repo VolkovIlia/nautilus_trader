@@ -1183,6 +1183,41 @@ impl ExecutionEngine {
         }
     }
 
+    /// Refuse to activate trading while recovered execution evidence is
+    /// inconsistent. A nonfinal broker fee alone is not a startup failure.
+    ///
+    /// # Errors
+    /// Returns an error for unresolved execution quantity, source ownership,
+    /// or an authoritative commission that has not been applied.
+    pub fn verify_recovered_execution_facts(&self) -> anyhow::Result<()> {
+        use ExecutionFactApplicationState::{Applied, FeePending, Pending, Settled};
+        use nautilus_model::reports::FillCommission;
+        let mut unresolved = 0_usize;
+        let mut examples = Vec::new();
+        for (client_id, fact) in self.execution_facts.recovery_rows() {
+            let source_ok = self.clients.get(&client_id).is_some_and(|client| {
+                client.account_id == fact.account_id
+                    && client.handles_order_venue(fact.instrument_id.venue)
+            });
+            let state = self.execution_fact_application_state(client_id, &fact);
+            let consistent = source_ok && match state {
+                Settled => true,
+                FeePending => !matches!(fact.commission, FillCommission::Final(_)),
+                Pending | Applied => false,
+            };
+            if !consistent {
+                unresolved += 1;
+                if examples.len() < 8 {
+                    examples.push(format!("{client_id}/{}/{}: {state:?} (source_ok={source_ok})",
+                        fact.instrument_id, fact.trade_id));
+                }
+            }
+        }
+        anyhow::ensure!(unresolved == 0,
+            "Unresolved recovered execution facts ({unresolved}): {}", examples.join("; "));
+        Ok(())
+    }
+
     /// Inspect native execution evidence instead of inferring successful
     /// application from observation admission or a cache write.
     /// The returned state concerns in-memory evidence, not durable settlement.
