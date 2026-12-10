@@ -1251,6 +1251,14 @@ impl Cache {
         self.database.is_some()
     }
 
+    /// Whether the installed backing can acknowledge durable execution fact commits.
+    #[must_use]
+    pub fn supports_durable_execution_facts(&self) -> bool {
+        self.database
+            .as_ref()
+            .is_some_and(|database| database.supports_durable_execution_facts())
+    }
+
     /// Returns the effective cache configuration.
     #[must_use]
     pub const fn config(&self) -> &CacheConfig {

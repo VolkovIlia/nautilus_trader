@@ -2308,6 +2308,9 @@ impl LiveNode {
     }
 
     async fn connect_exec_clients(&mut self, deadline: dst::time::Instant) -> anyhow::Result<()> {
+        // The cache factory has already been installed. Never connect a live
+        // fact-gated client with only a volatile or queued-only backing.
+        self.kernel.exec_engine().borrow().validate_live_execution_fact_backing()?;
         let connect = live_timeout_at(deadline, self.kernel.connect_exec_clients());
 
         let result = match self.runner.as_mut() {

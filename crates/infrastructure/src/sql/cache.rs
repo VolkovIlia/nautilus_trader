@@ -1594,6 +1594,10 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         )
     }
 
+    fn supports_durable_execution_facts(&self) -> bool {
+        true
+    }
+
     fn commit_execution_facts(
         &self,
         batch: &nautilus_common::messages::execution::ExecutionFactBatch,

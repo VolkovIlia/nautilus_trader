@@ -492,6 +492,12 @@ pub trait CacheDatabaseAdapter {
     /// Returns an error if adding a generic key/value fails.
     fn add(&self, key: String, value: Bytes) -> anyhow::Result<()>;
 
+    /// Whether this backing implements synchronous, committed execution fact admission.
+    /// Queued-only and in-memory backings must leave this disabled.
+    fn supports_durable_execution_facts(&self) -> bool {
+        false
+    }
+
     /// Durably admit a complete authoritative observation batch before any
     /// order, position or account projection can consume it. Queue acceptance
     /// is not a commit acknowledgement.

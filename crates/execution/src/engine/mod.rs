@@ -560,6 +560,24 @@ impl ExecutionEngine {
         self.clients.values_mut().collect()
     }
 
+    /// Check the live execution fact durability contract before connecting clients.
+    ///
+    /// # Errors
+    /// Rejects live fact-gated clients without a synchronous durable backing.
+    /// In-memory simulation remains available outside live startup.
+    pub fn validate_live_execution_fact_backing(&self) -> anyhow::Result<()> {
+        if let Some(client) = self.clients.values().find(|client| {
+            client.requires_durable_execution_facts()
+        }) {
+            anyhow::ensure!(
+                self.cache.borrow().supports_durable_execution_facts(),
+                "execution client {} requires a durable execution fact backing",
+                client.client.client_id(),
+            );
+        }
+        Ok(())
+    }
+
     /// Returns all registered execution clients.
     #[must_use]
     pub fn get_all_clients(&self) -> Vec<&dyn ExecutionClient> {
@@ -8085,6 +8103,24 @@ mod tests {
         }
 
         assert_eq!(*nacks.borrow(), expected);
+    }
+
+    #[rstest]
+    fn live_fact_gated_client_requires_durable_backing() {
+        let (mut engine, instrument, _) = nack_engine();
+        assert!(!engine.cache.borrow().supports_durable_execution_facts());
+        engine.validate_live_execution_fact_backing().unwrap();
+
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            ClientId::from("SIM"),
+            AccountId::from("SIM-001"),
+            instrument.id().venue,
+            OmsType::Netting,
+            None,
+        ).with_durable_execution_facts())).unwrap();
+
+        let error = engine.validate_live_execution_fact_backing().unwrap_err();
+        assert!(error.to_string().contains("requires a durable execution fact backing"));
     }
 
     // Engine holding one accepted BUY 100 limit order O-NACK (venue V-NACK), with a recorder of
