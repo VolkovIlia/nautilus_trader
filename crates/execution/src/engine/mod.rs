@@ -1083,8 +1083,8 @@ impl ExecutionEngine {
     }
 
     /// Publish confirmed observations and reconcile final-fee executions for
-    /// already accepted native orders. Unknown and provisional fees remain
-    /// observations until commission-aware position accounting is available.
+    /// already accepted native orders. Nonfinal fees may add exposure to a
+    /// supported open equity cycle without recording an estimated commission.
     ///
     /// # Errors
     /// Rejects an unregistered source, foreign account, or invalid batch.
@@ -1109,6 +1109,7 @@ impl ExecutionEngine {
         // Native order trade IDs, not the observation index, guard application.
         for fact in &batch.facts {
             let Ok(report) = fact.clone().into_final_report() else {
+                self.apply_observed_quantity_without_fee(batch.client_id, fact);
                 continue;
             };
             let ready = {
@@ -1133,6 +1134,60 @@ impl ExecutionEngine {
             }
         }
         Ok(())
+    }
+
+    // Only add exposure to a single open equity cycle while deferred fee
+    // settlement for closing, reversing and archived cycles is incomplete.
+    fn apply_observed_quantity_without_fee(
+        &mut self,
+        client_id: ClientId,
+        fact: &nautilus_model::reports::ExecutionFillFact,
+    ) {
+        let fill = {
+            let cache = self.cache.borrow();
+            let Some(order_id) = fact.client_order_id
+                .or_else(|| cache.client_order_id(&fact.venue_order_id).copied())
+            else { return; };
+            let Some(order) = cache.order(&order_id) else { return; };
+            if !matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+                || cache.client_id(&order_id) != Some(&client_id)
+                || order.account_id() != Some(fact.account_id)
+                || order.instrument_id() != fact.instrument_id
+                || order.venue_order_id() != Some(fact.venue_order_id)
+                || order.order_side() != fact.order_side
+                || order.is_reduce_only()
+                || order.trade_ids().iter().any(|id| **id == fact.trade_id)
+                || fact.last_qty >= order.leaves_qty()
+            {
+                return;
+            }
+            let Some(instrument) = cache.instrument(&fact.instrument_id) else { return; };
+            if !matches!(&*instrument, InstrumentAny::Equity(_))
+                || cache.account(&fact.account_id).is_none()
+            {
+                return;
+            }
+            // Restrict to an already indexed open position. Avoid introducing
+            // an unpriced fee into a close, reversal, or an earlier cycle.
+            let Some(position_id) = cache.position_id(&order_id).copied() else { return; };
+            let Some(position) = cache.position(&position_id) else { return; };
+            if !position.is_open() || position.account_id != fact.account_id
+                || position.instrument_id != fact.instrument_id
+                || position.entry != fact.order_side
+                || position.replay_closed_cycles().map_or(true, |cycles| !cycles.is_empty())
+                || fact.venue_position_id.is_some_and(|id| id != position_id)
+            {
+                return;
+            }
+            OrderFilled::new(
+                order.trader_id(), order.strategy_id(), fact.instrument_id, order_id,
+                fact.venue_order_id, fact.account_id, fact.trade_id, fact.order_side,
+                order.order_type(), fact.last_qty, fact.last_px, instrument.quote_currency(),
+                fact.liquidity_side, UUID4::new(), fact.ts_event, fact.ts_init, true,
+                Some(position_id), None, None,
+            )
+        };
+        self.handle_event(&OrderEventAny::Filled(fill));
     }
 
     // Initially restrict deferred fee reconciliation to a single open cycle.
