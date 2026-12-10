@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     data::InstrumentClose,
     identifiers::{AccountId, ClientId, InstrumentId, Venue, VenueOrderId},
-    reports::{fill::FillReport, order::OrderStatusReport, position::PositionStatusReport},
+    reports::{fill::{ExecutionFillFact, FillReport}, order::OrderStatusReport, position::PositionStatusReport},
 };
 
 /// Venue evidence for the delivery of a dated option in one account.
@@ -68,6 +68,9 @@ pub struct ExecutionMassStatus {
     order_reports: IndexMap<VenueOrderId, OrderStatusReport>,
     /// The fill reports.
     fill_reports: IndexMap<VenueOrderId, Vec<FillReport>>,
+    /// Native execution observations, including executions without final fees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    execution_facts: Vec<ExecutionFillFact>,
     /// The position status reports.
     position_reports: IndexMap<InstrumentId, Vec<PositionStatusReport>>,
     /// Authoritative option deliveries for this account.
@@ -95,6 +98,7 @@ impl ExecutionMassStatus {
             reports_complete: true,
             order_reports: IndexMap::new(),
             fill_reports: IndexMap::new(),
+            execution_facts: Vec::new(),
             position_reports: IndexMap::new(),
             option_deliveries: Vec::new(),
         }
@@ -110,6 +114,17 @@ impl ExecutionMassStatus {
     #[must_use]
     pub fn fill_reports(&self) -> IndexMap<VenueOrderId, Vec<FillReport>> {
         self.fill_reports.clone()
+    }
+
+    /// Returns native execution observations without converting unknown fees to zero.
+    #[must_use]
+    pub fn execution_facts(&self) -> &[ExecutionFillFact] {
+        &self.execution_facts
+    }
+
+    /// Attach native execution observations to the broker report.
+    pub fn set_execution_facts(&mut self, facts: Vec<ExecutionFillFact>) {
+        self.execution_facts = facts;
     }
 
     /// Get a copy of the position reports map.

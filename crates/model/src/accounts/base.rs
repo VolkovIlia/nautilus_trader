@@ -61,6 +61,10 @@ pub struct BaseAccount {
     pub events: Arc<Vec<AccountState>>,
     /// The commissions charged so far, keyed by currency.
     pub commissions: AHashMap<Currency, Money>,
+    /// Final deferred commissions already posted to this account.
+    /// Keys are canonical execution identities supplied by the settlement owner.
+    #[serde(default)]
+    pub deferred_commission_postings: std::collections::BTreeMap<String, Money>,
     /// The current balances in the account, keyed by currency.
     pub balances: IndexMap<Currency, AccountBalance>,
     /// The total balances the account started with, keyed by currency.
@@ -85,6 +89,7 @@ impl BaseAccount {
             calculate_account_state,
             events: Arc::new(vec![event]),
             commissions: AHashMap::new(),
+            deferred_commission_postings: std::collections::BTreeMap::new(),
             balances,
             balances_starting,
         }
@@ -99,6 +104,7 @@ impl BaseAccount {
             calculate_account_state: self.calculate_account_state,
             events: Arc::default(),
             commissions: self.commissions.clone(),
+            deferred_commission_postings: self.deferred_commission_postings.clone(),
             balances: self.balances.clone(),
             balances_starting: self.balances_starting.clone(),
         }
@@ -220,6 +226,63 @@ impl BaseAccount {
         Ok(())
     }
 
+    /// Prepare a fee-only posting without replaying trade notional or quantity.
+    /// The caller must supply an independently deduplicated final commission
+    /// and persist the posting identity together with the account update.
+    ///
+    /// # Errors
+    /// Rejects broker-reported accounts, unsupported currency conversion,
+    /// missing balances, overflow, or a fee exceeding available free funds.
+    pub fn prepare_deferred_commission(
+        &self,
+        fee: Money,
+    ) -> anyhow::Result<(AccountBalance, Money)> {
+        anyhow::ensure!(self.calculate_account_state, "broker owns account balances");
+        anyhow::ensure!(self.base_currency.is_none_or(|currency| currency == fee.currency),
+            "deferred commission requires explicit currency conversion");
+        let balance = self.balances.get(&fee.currency)
+            .ok_or_else(|| anyhow::anyhow!("missing deferred commission balance"))?;
+        let total = balance.total.checked_sub(fee)
+            .ok_or_else(|| anyhow::anyhow!("deferred commission balance overflow"))?;
+        anyhow::ensure!(total >= balance.locked,
+            "deferred commission exceeds available free funds");
+        let updated = AccountBalance::from_money_total_and_locked(total, balance.locked)?;
+        let accumulated = self.commissions.get(&fee.currency).copied()
+            .unwrap_or_else(|| Money::zero(fee.currency))
+            .checked_add(fee)
+            .ok_or_else(|| anyhow::anyhow!("deferred commission total overflow"))?;
+        Ok((updated, accumulated))
+    }
+
+    /// Apply a previously unposted final execution fee to the calculated
+    /// account. An identical retry is a no-op; conflicting amounts are rejected.
+    /// This changes only the account projection, not its order or position history.
+    ///
+    /// # Errors
+    /// Rejects invalid identities, conflicting fees or invalid balance updates.
+    /// The caller must persist the complete account projection and ensure that
+    /// the original execution did not already post this fee through another path.
+    pub fn post_deferred_commission(
+        &mut self,
+        execution_key: &str,
+        fee: Money,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(self.calculate_account_state, "broker owns account balances");
+        anyhow::ensure!(!execution_key.is_empty() && execution_key.len() <= 4096,
+            "invalid deferred commission execution identity");
+        if let Some(existing) = self.deferred_commission_postings.get(execution_key) {
+            anyhow::ensure!(*existing == fee, "conflicting deferred commission posting");
+            return Ok(false);
+        }
+        let (balance, accumulated) = self.prepare_deferred_commission(fee)?;
+        self.balances.insert(fee.currency, balance);
+        if !fee.is_zero() {
+            self.commissions.insert(fee.currency, accumulated);
+        }
+        self.deferred_commission_postings.insert(execution_key.to_owned(), fee);
+        Ok(true)
+    }
+
     /// Returns the total commission for the specified currency.
     #[must_use]
     pub fn commission(&self, currency: &Currency) -> Option<Money> {
@@ -311,16 +374,26 @@ impl BaseAccount {
         let purge_cutoff = ts_now.checked_sub(lookback_ns);
 
         let mut retained_events = Vec::new();
+        // Explicit corrections are validated against the original account
+        // history, not just their resulting snapshot. Until a verifiable
+        // history checkpoint exists, preserve the prefix through the last
+        // correction, including ordinary predecessor events.
+        let correction_prefix = self.events.iter().rposition(|event|
+            event.info.as_ref().is_some_and(|info|
+                info.contains_key(crate::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY)));
 
-        for event in self.events.iter() {
-            if purge_cutoff.is_none_or(|cutoff| event.ts_event > cutoff) {
+        for (index, event) in self.events.iter().enumerate() {
+            // Fee receipts are accounting evidence, not disposable telemetry.
+            // Always keep the latest balance snapshot even when an older
+            // receipt is the only other event surviving the cutoff.
+            let fee_receipt = event.info.as_ref().is_some_and(|info|
+                info.contains_key("execution.deferred_fee.v1"));
+            if fee_receipt || index + 1 == self.events.len()
+                || correction_prefix.is_some_and(|last| index <= last)
+                || purge_cutoff.is_none_or(|cutoff| event.ts_event > cutoff)
+            {
                 retained_events.push(event.clone());
             }
-        }
-
-        // Guarantee ≥ 1 event
-        if retained_events.is_empty() && !self.events.is_empty() {
-            retained_events.push(self.events.last().expect("events not empty").clone());
         }
 
         self.events = Arc::new(retained_events);

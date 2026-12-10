@@ -17,7 +17,7 @@ use enum_dispatch::enum_dispatch;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Instrument, betting::BettingInstrument, binary_option::BinaryOption, cfd::Cfd,
+    Instrument, betting::BettingInstrument, binary_option::BinaryOption, bond::Bond, cfd::Cfd,
     commodity::Commodity, crypto_future::CryptoFuture, crypto_futures_spread::CryptoFuturesSpread,
     crypto_option::CryptoOption, crypto_option_spread::CryptoOptionSpread,
     crypto_perpetual::CryptoPerpetual, currency_pair::CurrencyPair, equity::Equity,
@@ -52,6 +52,8 @@ pub enum InstrumentAny {
     OptionSpread(OptionSpread),
     PerpetualContract(PerpetualContract),
     TokenizedAsset(TokenizedAsset),
+    // Append to preserve the discriminant order of existing serialized variants.
+    Bond(Bond),
 }
 
 impl InstrumentAny {

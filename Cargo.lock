@@ -7023,6 +7023,7 @@ name = "nautilus-risk"
 version = "0.70.0"
 dependencies = [
  "ahash",
+ "anyhow",
  "bon",
  "indexmap 2.14.2",
  "log",

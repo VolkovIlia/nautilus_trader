@@ -4368,6 +4368,26 @@ fn test_cache_orders_when_no_database(mut cache: Cache) {
 }
 
 #[rstest]
+fn test_reload_rejects_mismatched_persisted_order_key(audusd_sim: CurrencyPair) {
+    let actual_id = ClientOrderId::from("O-ACTUAL");
+    let wrong_id = ClientOrderId::from("O-WRONG");
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(audusd_sim.id)
+        .client_order_id(actual_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100_000))
+        .build();
+    let database = SnapshotBlobTestDatabase {
+        orders: AHashMap::from([(wrong_id, order)]),
+        ..Default::default()
+    };
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    let error = futures::executor::block_on(cache.reload()).unwrap_err();
+    assert!(error.to_string().contains("recovered order key mismatch"));
+    assert!(cache.orders.is_empty());
+}
+
+#[rstest]
 fn test_cache_all_filters_legacy_order_position_without_backing_order(audusd_sim: CurrencyPair) {
     let valid_order_id = ClientOrderId::from("O-VALID");
     let stale_order_id = ClientOrderId::from("SPREAD-LEG-STALE");
@@ -6618,6 +6638,14 @@ fn test_add_general_when_value(mut cache: Cache) {
     assert_eq!(result, Some(&value));
 }
 
+#[rstest]
+fn test_generic_cache_cannot_admit_fee_correction_records(mut cache: Cache) {
+    for key in ["execution.fee_correction.stage.v1:order", "execution.fee_correction.fact.v1:trade"] {
+        assert!(cache.add(key, Bytes::from_static(&[1])).is_err());
+        assert!(cache.get(key).unwrap().is_none());
+    }
+}
+
 // Snapshot keys embed the position ID, so general keys must accept UTF-8
 #[rstest]
 fn test_add_and_get_general_when_key_is_non_ascii(mut cache: Cache) {
@@ -7314,6 +7342,47 @@ fn test_try_position_when_empty(cache: Cache) {
     assert_eq!(
         err.to_string(),
         format!("{POSITION_NOT_FOUND}: {position_id}")
+    );
+}
+
+#[rstest]
+fn test_in_memory_fee_settlement_rejects_final_correction_and_stale_projection(
+    mut cache: Cache,
+    audusd_sim: CurrencyPair,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+    let mut fill = OrderFilledSpec::builder()
+        .position_id(PositionId::from("P-FEE-TEST"))
+        .build();
+    fill.commission = None;
+    let original = Position::new(&instrument, fill.clone());
+    cache.add_position(&original, OmsType::Netting).unwrap();
+
+    let previous = Money::from("2 USD");
+    let corrected = Money::from("3 USD");
+    let mut settled = original.clone();
+    settled
+        .finalize_execution_commission(fill.client_order_id, fill.trade_id, previous)
+        .unwrap();
+    cache.update_positions_for_fee_settlement(&[&settled]).unwrap();
+    cache.update_positions_for_fee_settlement(&[&settled]).unwrap();
+
+    // A prepared explicit correction is still not authorized by the
+    // ordinary fee-settlement path, even though its exposure is unchanged.
+    let plan = Position::prepare_execution_fee_correction(
+        &fill, previous, corrected, &[&settled],
+    ).unwrap();
+    assert!(cache.update_positions_for_fee_settlement(&[&plan[0].replacement]).is_err());
+    assert!(cache.update_positions_for_fee_settlement(&[&original]).is_err());
+
+    let mut forged = settled.clone();
+    forged.realized_pnl = Some(Money::from("100 USD"));
+    assert!(cache.update_positions_for_fee_settlement(&[&forged]).is_err());
+
+    let current = cache.position(&settled.id).unwrap();
+    assert_eq!(
+        serde_json::to_value(&*current).unwrap(),
+        serde_json::to_value(&settled).unwrap(),
     );
 }
 
@@ -20178,4 +20247,107 @@ fn test_custom_data_reads_are_available_through_cache_facades() {
     assert_eq!(missing, None);
     assert_eq!(api.custom_data(data_type), None);
     assert_eq!(api.custom_data_history(data_type), Vec::<CustomData>::new());
+}
+
+#[test]
+fn everdeep_bond_definition_roundtrip_in_native_cache() {
+    use nautilus_model::{
+        financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
+        instruments::Bond,
+    };
+    let instrument = InstrumentId::from("OFZ.MOEX");
+    let currency: Currency = "RUB".parse().unwrap();
+    let terms = DatedTerms {
+        id: "bond".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+        available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+        money: MoneyTerms {
+            currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+            price_increment: dec!(0.01), margin: MarginRates::default(),
+            quotation: QuoteConvention::CleanPercent {
+                nominal: dec!(1000), nominal_currency: currency, nominal_fx: None,
+            },
+        },
+    };
+    let book = TermsBook::new(vec![terms.clone()]).unwrap();
+    let bond = Bond::new(instrument, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
+        2_u64.into(), 2_u64.into(), 2, &book).unwrap();
+    let mut cache = Cache::new(None, None);
+    let wrong = TermsBook::new(vec![DatedTerms {
+        money: MoneyTerms { lot_size: dec!(10), ..terms.money }, ..terms
+    }]).unwrap();
+    assert!(cache.add_bond_definition(bond.clone(), &wrong).is_err());
+    assert!(cache.instrument(&instrument).is_none());
+    cache.add_bond_definition(bond.clone(), &book).unwrap();
+    let Some(InstrumentAny::Bond(cached)) = cache.instrument(&instrument) else {
+        panic!("bond definition missing from cache");
+    };
+    assert_eq!(cached, &bond);
+    let mut persistent = Cache::new(None, Some(Box::new(SnapshotBlobTestDatabase::default())));
+    assert!(persistent.add_bond_definition(bond, &book).is_err());
+    assert!(persistent.instrument(&instrument).is_none());
+}
+
+
+#[rstest]
+fn mixed_order_observation_batch_validates_all_instruments_before_mutation(audusd_sim: CurrencyPair) {
+    use nautilus_model::{
+        financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
+        instruments::Bond,
+    };
+    let mut cache = Cache::new(None, None);
+    let account = AccountId::from("SIM-001");
+    let stock = audusd_sim.id;
+    let bond_id = InstrumentId::from("OFZ.SIM");
+    let currency: Currency = "RUB".parse().unwrap();
+    let book = TermsBook::new(vec![DatedTerms {
+        id: "bond".into(), instrument: bond_id, effective_from: 1_u64.into(), effective_to: None,
+        available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+        money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+            price_increment: dec!(0.01), margin: MarginRates::default(),
+            quotation: QuoteConvention::CleanPercent { nominal: dec!(1000),
+                nominal_currency: currency, nominal_fx: None } },
+    }]).unwrap();
+    let bond = Bond::new(bond_id, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
+        2_u64.into(), 2_u64.into(), 2, &book).unwrap();
+    cache.add_bond_definition(bond.clone(), &book).unwrap();
+    cache.add_instrument(InstrumentAny::CurrencyPair(audusd_sim.clone())).unwrap();
+    let make = |instrument, id: &str| OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument).client_order_id(ClientOrderId::from(id))
+        .side(OrderSide::Buy).price(Price::from("1")).quantity(Quantity::from(2)).build();
+    let a = make(stock, "MIX-A");
+    let b = make(bond_id, "MIX-B");
+    cache.add_order(a.clone(), None, None, false).unwrap();
+    cache.add_order(b.clone(), None, None, false).unwrap();
+    let accept = |order: &OrderAny, venue: &str| OrderEventAny::Accepted(OrderAccepted::new(
+        order.trader_id(), order.strategy_id(), order.instrument_id(), order.client_order_id(),
+        VenueOrderId::from(venue), account, UUID4::new(), 3_u64.into(), 3_u64.into(), false));
+    let events = vec![accept(&a, "MIX-V-A"), accept(&b, "MIX-V-B")];
+    let ids = [stock, bond_id];
+    assert!(cache.apply_mixed_order_observations(account, &[stock], &events).is_err());
+    assert_eq!(cache.order(&a.client_order_id()).unwrap().status(), OrderStatus::Initialized);
+    assert_eq!(cache.order(&b.client_order_id()).unwrap().status(), OrderStatus::Initialized);
+    let conflicting = vec![events[0].clone(), accept(&b, "MIX-V-A")];
+    assert!(cache.apply_mixed_order_observations(account, &ids, &conflicting).is_err());
+    assert_eq!(cache.order(&a.client_order_id()).unwrap().status(), OrderStatus::Initialized);
+    cache.validate_mixed_order_observations(account, &ids, &events).unwrap();
+    cache.apply_mixed_order_observations(account, &ids, &events).unwrap();
+    assert_eq!(cache.order(&a.client_order_id()).unwrap().status(), OrderStatus::Accepted);
+    assert_eq!(cache.order(&b.client_order_id()).unwrap().status(), OrderStatus::Accepted);
+    assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
+    assert!(cache.is_isolated_mixed_account(&account, &ids));
+    assert!(!cache.is_isolated_mixed_account(&account, &[stock]));
+    let checkpoints = cache.capture_mixed_order_mirrors(account, &ids).unwrap();
+    assert_eq!(checkpoints.len(), 2);
+    let mut restored = Cache::new(None, None);
+    restored.add_bond_definition(bond, &book).unwrap();
+    restored.add_instrument(InstrumentAny::CurrencyPair(audusd_sim)).unwrap();
+    let duplicate = vec![checkpoints[0].clone(), checkpoints[0].clone()];
+    assert!(restored.restore_mixed_order_mirrors(account, &ids, &duplicate).is_err());
+    assert!(restored.orders(None, None, None, Some(&account), None).is_empty());
+    restored.restore_mixed_order_mirrors(account, &ids, &checkpoints).unwrap();
+    assert_eq!(restored.order(&a.client_order_id()).unwrap().status(), OrderStatus::Accepted);
+    assert_eq!(restored.order(&b.client_order_id()).unwrap().status(), OrderStatus::Accepted);
+    assert_eq!(serde_json::to_vec(&restored.capture_mixed_order_mirrors(account, &ids).unwrap()).unwrap(),
+        serde_json::to_vec(&checkpoints).unwrap());
+    assert!(restored.restore_mixed_order_mirrors(account, &ids, &checkpoints).is_err());
 }

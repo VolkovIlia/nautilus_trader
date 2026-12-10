@@ -38,7 +38,7 @@ use crate::{
     enums::{AssetClass, InstrumentClass},
     identifiers::{Symbol, Venue},
     instruments::{
-        BettingInstrument, BinaryOption, Cfd, Commodity, CryptoFuture, CryptoFuturesSpread,
+        BettingInstrument, BinaryOption, Bond, Cfd, Commodity, CryptoFuture, CryptoFuturesSpread,
         CryptoOptionSpread, CryptoPerpetual, CurrencyPair, Equity, FuturesContract, FuturesSpread,
         IndexInstrument, Instrument, InstrumentAny, NautilusInstrumentType, OptionContract,
         OptionSpread, PerpetualContract, TokenizedAsset, crypto_option::CryptoOption,
@@ -624,6 +624,7 @@ pub fn instrument_any_to_pyobject(py: Python, instrument: InstrumentAny) -> PyRe
         InstrumentAny::OptionSpread(inst) => inst.into_py_any(py),
         InstrumentAny::PerpetualContract(inst) => inst.into_py_any(py),
         InstrumentAny::TokenizedAsset(inst) => inst.into_py_any(py),
+        InstrumentAny::Bond(inst) => inst.into_py_any(py),
     }
 }
 
@@ -641,6 +642,7 @@ pub fn pyobject_to_instrument_any(py: Python, instrument: Py<PyAny>) -> PyResult
         stringify!(BinaryOption) => Ok(InstrumentAny::BinaryOption(
             instrument.extract::<BinaryOption>(py)?,
         )),
+        stringify!(Bond) => Ok(InstrumentAny::Bond(instrument.extract::<Bond>(py)?)),
         stringify!(Cfd) => Ok(InstrumentAny::Cfd(instrument.extract::<Cfd>(py)?)),
         stringify!(Commodity) => Ok(InstrumentAny::Commodity(
             instrument.extract::<Commodity>(py)?,

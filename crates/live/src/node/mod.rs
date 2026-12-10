@@ -86,7 +86,7 @@
 
 use std::{
     any::Any,
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fmt::Debug,
     future::Future,
     pin::Pin,
@@ -932,6 +932,10 @@ impl LiveNode {
     /// is latched before a mass status request or when reconciliation ends.
     async fn perform_startup_reconciliation(&mut self) -> anyhow::Result<()> {
         if !self.config.exec_engine.reconciliation {
+            anyhow::ensure!(
+                self.kernel.exec_engine.borrow().retained_execution_fact_sources().is_empty(),
+                "startup reconciliation is required for retained execution facts",
+            );
             log::info!("Startup reconciliation disabled");
             self.kernel
                 .portfolio
@@ -954,6 +958,7 @@ impl LiveNode {
         let timeout = self.config.timeout_reconciliation;
         let start = dst::time::Instant::now();
         let client_ids = self.kernel.exec_engine.borrow().client_ids();
+        let mut complete_sources = HashSet::new();
         for client_id in client_ids {
             Self::check_startup_callbacks()?;
 
@@ -981,6 +986,68 @@ impl LiveNode {
             let client = Box::new(client);
             let client = ExecutionClientAdapter::new(client);
 
+            // A refreshed retained-order journal is useful evidence, but
+            // cannot replace complete broker account reconciliation.
+            let remaining = if self.config.exec_engine.load_cache {
+                let recovery = dst::time::timeout(remaining, client.generate_retained_execution_recovery())
+                    .await
+                    .map_err(|_| anyhow::anyhow!(
+                        "Startup reconciliation timeout while refreshing journal from {client_id}"
+                    ))?
+                    .with_context(|| format!("Failed to refresh retained journal from {client_id}"))?;
+                if let Some(recovery) = recovery {
+                    let count = recovery.facts.len();
+                    // Recover the missing acceptance before applying real
+                    // executions from the same broker cut. Never adopt an
+                    // external order or infer a fill.
+                    while drain_callback_batch()? {}
+                    Self::check_startup_callbacks()?;
+                    if let Some(orders) = &recovery.orders {
+                        self.kernel.exec_engine.borrow_mut()
+                            .recover_retained_order_acceptance(client_id, orders, &recovery.facts)
+                            .with_context(|| format!("Failed to recover retained order acceptance from {client_id}"))?;
+                        while drain_callback_batch()? {}
+                        Self::check_startup_callbacks()?;
+                    }
+                    self.kernel.exec_engine.borrow_mut()
+                        .recover_retained_execution_source(client_id, recovery.facts)
+                        .with_context(|| format!("Failed to recover retained executions from {client_id}"))?;
+                    while drain_callback_batch()? {}
+                    Self::check_startup_callbacks()?;
+                    if let Some(orders) = &recovery.orders {
+                        self.kernel.exec_engine.borrow_mut()
+                            .recover_retained_order_terminal(client_id, orders)
+                            .with_context(|| format!("Failed to finalize retained order lifecycle from {client_id}"))?;
+                        while drain_callback_batch()? {}
+                        Self::check_startup_callbacks()?;
+                    }
+                    log::info!("Recovered {count} retained journal executions for {client_id}");
+
+                    let remaining = timeout.checked_sub(start.elapsed())
+                        .filter(|duration| !duration.is_zero())
+                        .ok_or_else(|| anyhow::anyhow!("Startup reconciliation timeout reached"))?;
+                    let verified = dst::time::timeout(
+                        remaining,
+                        client.verify_retained_financial_state(),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!(
+                        "Startup reconciliation timeout while checking financial state from {client_id}"
+                    ))?
+                    .with_context(|| format!("Failed to verify retained financial state from {client_id}"))?;
+                    if verified {
+                        log::info!("Verified scoped native financial inventory for {client_id}");
+                    }
+                    // Scoped financial verification does not establish full
+                    // account history or remove the mass-status requirement.
+                }
+                timeout.checked_sub(start.elapsed())
+                    .filter(|duration| !duration.is_zero())
+                    .ok_or_else(|| anyhow::anyhow!("Startup reconciliation timeout reached"))?
+            } else {
+                remaining
+            };
+
             let mass_status_query = client.generate_mass_status(lookback_mins);
 
             let mass_status_result = dst::time::timeout(remaining, mass_status_query)
@@ -993,6 +1060,15 @@ impl LiveNode {
 
             match mass_status_result {
                 Ok(Some(mass_status)) => {
+                    let validation = self.kernel.exec_engine.borrow()
+                        .validate_execution_fact_mass_status(client_id, &mass_status);
+                    if validation.is_ok() {
+                        complete_sources.insert(client_id);
+                    } else if self.kernel.exec_engine.borrow()
+                        .retained_execution_fact_sources().contains(&client_id)
+                    {
+                        validation?;
+                    }
                     self.reconcile_startup_mass_status(client_id, &mass_status)?;
                 }
                 Ok(None) => {
@@ -1005,6 +1081,35 @@ impl LiveNode {
                     return Err(e).context(format!("Failed to get mass status from {client_id}"));
                 }
             }
+        }
+
+        // Retry journal-backed observations only after broker reconciliation
+        // has established the current order and position state. Do this before
+        // portfolio initialization and before strategies can submit orders.
+        if self.config.exec_engine.load_cache {
+            Self::check_startup_callbacks()?;
+            let sources = self.kernel.exec_engine.borrow().retained_execution_fact_sources();
+            anyhow::ensure!(
+                sources.is_subset(&complete_sources),
+                "missing complete broker startup reconciliation for retained execution sources: {:?}",
+                sources.difference(&complete_sources).collect::<Vec<_>>(),
+            );
+            self.kernel.exec_engine.borrow_mut().retry_recovered_execution_facts();
+            while drain_callback_batch()? {}
+            Self::check_startup_callbacks()?;
+            self.kernel.exec_engine.borrow().verify_recovered_execution_facts()
+                .context("Recovered execution evidence is inconsistent; refusing trading startup")?;
+            self.kernel.exec_engine.borrow().repair_recovered_financial_projections()
+                .context("Failed to repair recovered financial projections; refusing trading startup")?;
+            while drain_callback_batch()? {}
+            Self::check_startup_callbacks()?;
+            self.kernel.exec_engine.borrow().verify_recovered_execution_facts()
+                .context("Recovered execution evidence changed during financial repair")?;
+            let sources = self.kernel.exec_engine.borrow().retained_execution_fact_sources();
+            anyhow::ensure!(
+                sources.is_subset(&complete_sources),
+                "execution fact sources changed without complete startup reconciliation",
+            );
         }
 
         self.kernel.portfolio.borrow_mut().initialize_orders();
@@ -2203,6 +2308,9 @@ impl LiveNode {
     }
 
     async fn connect_exec_clients(&mut self, deadline: dst::time::Instant) -> anyhow::Result<()> {
+        // The cache factory has already been installed. Never connect a live
+        // fact-gated client with only a volatile or queued-only backing.
+        self.kernel.exec_engine().borrow().validate_live_execution_fact_backing()?;
         let connect = live_timeout_at(deadline, self.kernel.connect_exec_clients());
 
         let result = match self.runner.as_mut() {

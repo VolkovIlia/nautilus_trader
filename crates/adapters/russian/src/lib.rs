@@ -5,6 +5,9 @@
 #![deny(unsafe_code)]
 
 pub mod accounts;
+pub mod calendar;
+pub mod corrections;
+pub mod history_cache;
 pub mod data;
 pub mod execution;
 pub mod execution_client;

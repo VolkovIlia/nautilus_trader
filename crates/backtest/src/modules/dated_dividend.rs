@@ -66,13 +66,20 @@ pub struct DatedDividend {
 }
 
 impl DatedDividend {
-    fn detach_at(&self)->UnixNanos {self.record_at.max(self.ex_at)}
-    fn settled_at(&self,trade_at:UnixNanos)->anyhow::Result<UnixNanos>{
+    pub(crate) fn detach_at(&self)->UnixNanos {self.record_at.max(self.ex_at)}
+    pub(crate) fn settled_at(&self,trade_at:UnixNanos)->anyhow::Result<UnixNanos>{
         ensure!(trade_at>=self.history_start,"fill precedes declared title history");
         self.windows.iter().find(|w|w.from<=trade_at&&trade_at<w.until)
             .map(|w|w.settled_at).context("missing explicit settlement window for fill")
     }
-    fn validate(&self,venue:Venue,book:&TermsBook)->anyhow::Result<()>{
+    pub(crate) fn validate(&self,venue:Venue,book:&TermsBook)->anyhow::Result<()>{
+        self.validate_mixed(venue,book)?;
+        ensure!(book.resolve(self.instrument,self.detach_at(),self.detach_at())?.money.currency.code.as_str()=="RUB",
+            "standalone dividend requires RUB equity terms");
+        Ok(())
+    }
+
+    pub(crate) fn validate_mixed(&self,venue:Venue,book:&TermsBook)->anyhow::Result<()>{
         ensure!(self.instrument.venue==venue&&self.history_start<=self.record_at.min(self.ex_at)
             &&!self.record_at.is_zero()&&!self.ex_at.is_zero()&&self.detach_at()<self.payment_at
             &&self.available_at<=self.record_at.min(self.ex_at),"invalid dividend chronology");
@@ -90,9 +97,8 @@ impl DatedDividend {
         }
         let terms=book.resolve(self.instrument,self.detach_at(),self.detach_at())?;
         ensure!(terms.id==self.terms_id&&terms.source_sha256==self.source_sha256
-            &&terms.money.currency.code.as_str()=="RUB"
             &&matches!(terms.money.quotation,QuoteConvention::CurrencyPerUnit),
-            "dividend requires matching published RUB equity terms");
+            "dividend requires matching published equity terms");
         Ok(())
     }
 }
@@ -382,7 +388,7 @@ mod tests {
             terms_id:other_terms.id.clone(),amount_per_unit:Decimal::from(2),..first.clone()};
         let module=DatedDividendModule::new(Venue::from("MOEX"),AccountId::from("MOEX-001"),
             "fixture".into(),vec![terms,other_terms],vec![other,first]).unwrap();
-        assert_eq!(module.scheduled_deadlines(),vec![7_u64.into(),10_u64.into()]);
+        assert_eq!(module.scheduled_deadlines(),vec![UnixNanos::from(7_u64), UnixNanos::from(10_u64)]);
         let titles=|_:&DatedDividend|Ok(vec![TitleMovement{title_id:"trade".into(),
             position_id:"p".into(),quantity:Decimal::from(10),acquired_basis_nanos:0,
             trade_at:2_u64.into(),settled_at:5_u64.into()}]);

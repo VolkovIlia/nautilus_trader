@@ -178,6 +178,12 @@ impl FinancialClaim {
     }
 
     #[must_use]
+    pub const fn kind(&self) -> RightKind { self.kind }
+
+    #[must_use]
+    pub const fn instrument(&self) -> InstrumentId { self.instrument }
+
+    #[must_use]
     pub const fn quantity(&self) -> Decimal { self.quantity }
     #[must_use]
     pub const fn currency(&self) -> Currency { self.currency }
@@ -241,6 +247,65 @@ impl FinancialClaim {
 mod tests {
     use super::*;
     fn at(n: u64) -> UnixNanos { n.into() }
+
+    #[test]
+    fn cumulative_coupon_corrections_conserve_basis_and_signed_cash() {
+        let instrument: InstrumentId = "TEST.MOEX".parse().unwrap();
+        let currency: Currency = "RUB".parse().unwrap();
+        for sign in [1_i128, -1_i128] {
+            let quantity = if sign > 0 { Decimal::ONE } else { -Decimal::ONE };
+            let entitlement = Entitlement {
+                claim_id: "coupon".into(), instrument, kind: RightKind::Coupon,
+                terms_id: "t".into(), attached_terms_id: None, accrual: None,
+                record_at: at(4), ex_at: at(4), payment_at: at(10),
+                title_complete_through: at(4), calendar_id: "calendar".into(),
+                titles: vec![], amount_per_unit: Some(Decimal::new(11, 9)),
+                unavailable_reason: None, funding: vec![],
+            };
+            let totals = BTreeMap::from([("p".to_owned(), (quantity, sign * 7))]);
+            let mut claim = FinancialClaim::detach(&entitlement, currency, &totals, at(4), at(4)).unwrap();
+            let mut cumulative_cash = 0_i128;
+            let mut prior_id: Option<String> = None;
+            // Payment, duplicate cumulative facts, final settlement, reversal of
+            // settlement by a sourced correction, and final settlement again.
+            for (index, (paid, tax, final_payment, correction, released)) in [
+                (3, 0, false, false, 2),
+                (3, 0, false, false, 2),
+                (11, 2, true, false, 7),
+                (5, 1, false, true, 3),
+                (11, 1, true, false, 7),
+            ].into_iter().enumerate() {
+                let id = format!("payment-{index}");
+                let clock = at(10 + u64::try_from(index).unwrap());
+                let payment = ClaimPayment {
+                    claim_id: "coupon".into(), instrument, kind: RightKind::Coupon,
+                    total: sign * 11, paid: sign * paid, tax, final_payment,
+                    supersedes: if correction { prior_id.clone() } else { None },
+                    funding: vec![],
+                };
+                if correction {
+                    let wrong = ClaimPayment { supersedes: Some("stale".into()), ..payment.clone() };
+                    assert!(claim.payment(&wrong, &id, clock, clock).is_err());
+                    let unlinked = ClaimPayment { supersedes: None, ..payment.clone() };
+                    assert!(claim.payment(&unlinked, &id, clock, clock).is_err());
+                }
+                let (next, delta) = claim.payment(&payment, &id, clock, clock).unwrap();
+                cumulative_cash += delta.amount_nanos;
+                assert_eq!(delta.currency, currency);
+                if index == 1 { assert_eq!(delta.amount_nanos, 0); }
+                assert_eq!(cumulative_cash, sign * paid - tax);
+                assert_eq!(next.original_basis(), sign * 7);
+                assert_eq!(next.outstanding_basis(), sign * (7 - released));
+                assert_eq!(next.realized(), cumulative_cash - sign * released);
+                assert_eq!(next.outstanding(), Some(sign * (11 - paid)));
+                assert_eq!(next.settled(), final_payment);
+                claim = next;
+                prior_id = Some(id);
+            }
+            assert_eq!(claim.outstanding_basis(), 0);
+            assert_eq!(claim.realized(), sign * 4 - 1);
+        }
+    }
 
     #[test]
     fn title_cutoffs_and_unknown_amount() {

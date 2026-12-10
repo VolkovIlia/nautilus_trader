@@ -25,7 +25,7 @@ use crate::{identifiers::InstrumentId, types::Currency};
 
 use super::{
     ExactMoney, MoneyTerms, QuantityUnit, QuoteConvention, VariationFormula,
-    arithmetic::{allocate, quantity_add, rescale, scaled},
+    arithmetic::{allocate, allocate_ratio, quantity_add, rescale, scaled, split_unit_parts},
 };
 
 /// Explicit financial treatment of a position. Premium options currently settle on fill.
@@ -153,6 +153,13 @@ impl FinancialPosition {
     #[must_use]
     pub fn realized(&self, currency: Currency) -> i128 {
         self.realized.get(&currency).copied().unwrap_or(0)
+    }
+
+    /// Realized PnL in every actual fee and settlement currency, including closed cycles.
+    pub fn realized_money(&self) -> impl Iterator<Item = ExactMoney> + '_ {
+        self.realized.iter().map(|(currency, amount_nanos)| ExactMoney {
+            currency: *currency, amount_nanos: *amount_nanos,
+        })
     }
 
     /// Financial delivery origin, distinct from an executed trade.
@@ -381,6 +388,161 @@ impl FinancialPosition {
         Ok(next)
     }
 
+    /// Apply a published stock split or reverse split without trading or
+    /// repricing the retained aggregate cost basis. Fractional residuals
+    /// requiring cash-in-lieu are deliberately not inferred.
+    ///
+    /// # Errors
+    /// Rejects non-spot title, incompatible terms and off-grid quantities.
+    pub fn prepare_stock_split(&self, old: MoneyTerms, new: MoneyTerms, at: UnixNanos,
+        numerator: u64, denominator: u64) -> anyhow::Result<Self> {
+        self.prepare_stock_split_with_cash(old, new, at, numerator, denominator, None)
+            .map(|(position, _)| position)
+    }
+
+    // Shared exact successor-grid arithmetic for position and title replay.
+    fn stock_split_parts(quantity: Decimal, numerator: u64, denominator: u64,
+        increment: Decimal) -> anyhow::Result<(Decimal, u128, u128)> {
+        let (units, remainder, total) = split_unit_parts(quantity, numerator, denominator, increment)?;
+        let mantissa = i128::try_from(units)?.checked_mul(increment.mantissa())
+            .context("stock split quantity overflow")?;
+        Ok((Decimal::try_from_i128_with_scale(mantissa, increment.scale())?, remainder, total))
+    }
+
+    /// Reconstruct successor title on its published grid using the exact same
+    /// arithmetic as the position transformation. Returns whether a residual
+    /// needs explicit compensation.
+    ///
+    /// # Errors
+    /// Rejects invalid ratios, quantities, increments or arithmetic overflow.
+    pub fn stock_split_title(quantity: Decimal, numerator: u64, denominator: u64,
+        increment: Decimal) -> anyhow::Result<(Decimal, bool)> {
+        let (title, remainder, _) = Self::stock_split_parts(quantity, numerator, denominator, increment)?;
+        Ok((title, remainder != 0))
+    }
+
+    /// Transform a long spot position, disposing of a fractional unit only
+    /// when the caller provides its actual cash compensation. Retained basis
+    /// is allocated in nanounits, ties-to-even, with the final residual conserved.
+    ///
+    /// # Errors
+    /// Rejects missing or extraneous compensation, currency mismatches and
+    /// quantities that cannot be represented on the successor grid.
+    pub fn prepare_stock_split_with_cash(&self, old: MoneyTerms, new: MoneyTerms, at: UnixNanos,
+        numerator: u64, denominator: u64, paid: Option<ExactMoney>)
+        -> anyhow::Result<(Self, Option<ExactMoney>)> {
+        ensure!(self.treatment == PositionTreatment::Spot && self.quantity > Decimal::ZERO
+            && numerator > 0 && denominator > 0 && numerator != denominator,
+            "stock split requires positive long spot title and nonunit ratio");
+        self.admit(old, at)?;
+        new.validate()?;
+        ensure!(new.currency == self.currency
+            && matches!(old.quotation, QuoteConvention::CurrencyPerUnit)
+            && matches!(new.quotation, QuoteConvention::CurrencyPerUnit),
+            "unsupported stock split terms");
+        let (quantity, remainder, total) = Self::stock_split_parts(self.quantity, numerator, denominator,
+            new.quantity_increment)?;
+        ensure!(paid.is_some() == (remainder != 0),
+            "stock split requires explicit compensation exactly for fractional title");
+        let mut next = self.clone();
+        if let Some(paid) = paid {
+            ensure!(paid.currency == self.currency && paid.amount_nanos >= 0,
+                "invalid fractional stock compensation");
+            let released = allocate_ratio(self.clean_basis, remainder, total)?;
+            next.clean_basis = sub(self.clean_basis, released)?;
+            next.add_realized(self.money(sub(paid.amount_nanos, released)?))?;
+        }
+        next.quantity = quantity;
+        next.last_at = at;
+        Ok((next, paid))
+    }
+
+    /// Exchange all retained long spot title for a new security in the same
+    /// settlement currency. Historical trade identities and realized results
+    /// remain on the retired cycle; only the outstanding basis is transferred.
+    ///
+    /// # Errors
+    /// Rejects incompatible title, unsupported fractional delivery or invalid terms.
+    pub fn prepare_security_exchange(&self, old: MoneyTerms, new: MoneyTerms,
+        target: InstrumentId, origin: &str, at: UnixNanos, numerator: u64, denominator: u64)
+        -> anyhow::Result<(Self, Self)> {
+        self.prepare_security_exchange_with_cash(old, new, target, origin, at, numerator, denominator, None)
+    }
+
+    /// Exchange title with an optional actual cash component and explicitly
+    /// allocated acquisition basis. No tax treatment or valuation ratio is inferred.
+    ///
+    /// # Errors
+    /// Rejects inconsistent cash, basis, currency, title or successor terms.
+    pub fn prepare_security_exchange_with_cash(&self, old: MoneyTerms, new: MoneyTerms,
+        target: InstrumentId, origin: &str, at: UnixNanos, numerator: u64, denominator: u64,
+        compensation: Option<(ExactMoney, ExactMoney)>) -> anyhow::Result<(Self, Self)> {
+        self.admit(old, at)?;
+        new.validate()?;
+        ensure!(self.treatment == PositionTreatment::Spot && self.quantity > Decimal::ZERO
+            && target != self.instrument && !origin.is_empty()
+            && new.currency == self.currency
+            && matches!(old.quotation, QuoteConvention::CurrencyPerUnit)
+            && matches!(new.quotation, QuoteConvention::CurrencyPerUnit)
+            && self.accrued_basis == 0 && self.clearing_basis == 0,
+            "unsupported security exchange title or terms");
+        let (quantity, residual) = Self::stock_split_title(self.quantity, numerator, denominator,
+            new.quantity_increment)?;
+        ensure!(!residual && quantity > Decimal::ZERO, "security exchange requires exact successor title");
+        let mut retired = self.clone();
+        retired.quantity = Decimal::ZERO;
+        retired.clean_basis = 0;
+        retired.last_at = at;
+        let mut retained_basis = self.clean_basis;
+        if let Some((paid, allocated_basis)) = compensation {
+            ensure!(paid.currency == self.currency && allocated_basis.currency == self.currency
+                && paid.amount_nanos > 0 && allocated_basis.amount_nanos >= 0
+                && allocated_basis.amount_nanos <= self.clean_basis,
+                "invalid security exchange cash or allocated basis");
+            retained_basis = sub(self.clean_basis, allocated_basis.amount_nanos)?;
+            retired.add_realized(self.money(sub(paid.amount_nanos, allocated_basis.amount_nanos)?))?;
+        }
+        let mut received = Self::empty(target, PositionTreatment::Spot, self.currency);
+        received.quantity = quantity;
+        received.clean_basis = retained_basis;
+        received.original_basis = retained_basis;
+        received.opened_at = self.opened_at;
+        received.last_at = at;
+        received.financial_origin = Some(origin.to_owned());
+        Ok((retired, received))
+    }
+
+    /// Settle an explicitly accepted bond buyback without a simulated book
+    /// execution or a change to the nominal of outstanding securities.
+    /// The actual dirty cash payment releases the proportional clean and ACI
+    /// basis; any separately detached coupon remains a distinct claim.
+    ///
+    /// # Errors
+    /// Rejects unowned title, off-grid quantities or invalid cash evidence.
+    pub fn prepare_bond_buyback(&self, terms: MoneyTerms, at: UnixNanos,
+        quantity: Decimal, paid: ExactMoney, commission: ExactMoney)
+        -> anyhow::Result<(Self, PositionEffects)> {
+        self.admit(terms, at)?;
+        ensure!(self.treatment == PositionTreatment::Bond && self.quantity > Decimal::ZERO
+            && quantity > Decimal::ZERO && quantity <= self.quantity
+            && paid.currency == self.currency && commission.currency == self.currency
+            && paid.amount_nanos > 0 && commission.amount_nanos >= 0
+            && commission.amount_nanos <= paid.amount_nanos,
+            "invalid bond buyback title or cash");
+        scaled(&[quantity], &[terms.quantity_increment], 0)?;
+        let clean = allocate(self.clean_basis, quantity, self.quantity)?;
+        let accrued = allocate(self.accrued_basis, quantity, self.quantity)?;
+        let mut next = self.clone();
+        next.quantity = quantity_add(self.quantity, -quantity)?;
+        next.clean_basis = sub(self.clean_basis, clean)?;
+        next.accrued_basis = sub(self.accrued_basis, accrued)?;
+        let fee = self.money(neg(commission.amount_nanos)?);
+        next.add_realized(self.money(sub(sub(paid.amount_nanos, clean)?, accrued)?))?;
+        next.add_realized(fee)?;
+        next.last_at = at;
+        Ok((next, PositionEffects { consideration: paid, commission: Some(fee) }))
+    }
+
     /// Prepares sourced partial principal repayment or redemption.
     /// The payment is actual signed cash, not an inferred amount from nominal.
     ///
@@ -488,6 +650,43 @@ mod tests {
                 None, cash(rub(), 0)).unwrap();
             assert_eq!(effect.consideration.amount_nanos, 200_000_000_000);
             assert_eq!(closed.realized(rub()), expected + 200_000_000_000);
+        }
+    }
+
+    #[test]
+    fn staged_principal_redemption_conserves_basis_for_long_and_short_positions() {
+        let bond = |nominal| terms(QuoteConvention::CleanPercent {
+            nominal: d(nominal), nominal_currency: rub(), nominal_fx: None,
+        });
+        let initial = bond("1000");
+        for sign in [1_i128, -1_i128] {
+            let empty = FinancialPosition::empty(instrument(), PositionTreatment::Bond, rub());
+            let quantity = if sign > 0 { d("2") } else { d("-2") };
+            let (mut position, opening) = empty.prepare_fill(initial, "open", at(1),
+                quantity, d("90"), Some(Decimal::ZERO), cash(rub(), 0)).unwrap();
+            let original = position.original_basis();
+            let mut net_cash = opening.consideration.amount_nanos;
+            let mut prior = initial;
+            for (clock, nominal, paid) in [
+                (2_u64, "667", 666_000_000_000_i128),
+                (3, "113", 1_108_000_000_000),
+                (4, "0", 200_000_000_000),
+            ] {
+                let next_terms = bond(nominal);
+                let (next, effect) = position.prepare_principal(prior, next_terms, at(clock),
+                    cash(rub(), sign * paid)).unwrap();
+                net_cash += effect.consideration.amount_nanos;
+                assert_eq!(next.realized(rub()) - next.clean_basis(), net_cash);
+                assert_eq!(next.original_basis(), original);
+                assert_eq!(next.accrued_basis(), 0);
+                assert_eq!(next.quantity(), if nominal == "0" { Decimal::ZERO } else { quantity });
+                position = next;
+                prior = next_terms;
+            }
+            assert_eq!(position.clean_basis(), 0);
+            assert_eq!(position.realized(rub()), sign * 174_000_000_000);
+            assert!(position.prepare_principal(bond("113"), prior, at(5),
+                cash(rub(), 0)).is_err());
         }
     }
 

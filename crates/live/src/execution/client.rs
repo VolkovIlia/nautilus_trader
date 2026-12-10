@@ -38,7 +38,7 @@ use std::{
 use async_trait::async_trait;
 use indexmap::{IndexMap, map::Entry};
 use nautilus_common::{
-    clients::{ExecutionClient, ExecutionReportTask},
+    clients::{ExecutionClient, ExecutionReportTask, RetainedExecutionRecovery},
     live::dst::task::JoinHandle,
     messages::execution::{
         BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
@@ -55,7 +55,7 @@ use nautilus_model::{
     },
     instruments::{Instrument, InstrumentAny},
     orders::OrderAny,
-    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -516,6 +516,32 @@ impl ExecutionClient for LiveExecutionClient {
         clippy::await_holding_refcell_ref,
         reason = "report generation uses a shared client handle during lifecycle-controlled calls"
     )]
+    async fn generate_retained_execution_facts(
+        &self,
+    ) -> anyhow::Result<Option<Vec<ExecutionFillFact>>> {
+        let _guard = self.reserve_report_task().await?;
+        self.client.borrow().generate_retained_execution_facts().await
+    }
+
+    async fn refresh_retained_execution_fee_correction(
+        &self,
+    ) -> anyhow::Result<Option<nautilus_model::reports::ExecutionFeeCorrectionDraft>> {
+        let _guard = self.reserve_report_task().await?;
+        self.client.borrow().refresh_retained_execution_fee_correction().await
+    }
+
+    async fn generate_retained_execution_recovery(
+        &self,
+    ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
+        let _guard = self.reserve_report_task().await?;
+        self.client.borrow().generate_retained_execution_recovery().await
+    }
+
+    async fn verify_retained_financial_state(&self) -> anyhow::Result<bool> {
+        let _guard = self.reserve_report_task().await?;
+        self.client.borrow().verify_retained_financial_state().await
+    }
+
     async fn generate_mass_status(
         &self,
         lookback_mins: Option<u64>,

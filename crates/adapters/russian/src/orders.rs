@@ -225,6 +225,33 @@ impl PreparedOrder {
         lots.checked_mul(i64::from(self.lot_size)).context("native quantity overflow")
     }
 
+    /// Remaining limit notional in settlement-currency nanounits for a
+    /// verified spot buy. This is a calculation, not broker reservation or
+    /// commission authority.
+    pub(crate) fn remaining_spot_buy_notional(
+        &self, observation: &BrokerOrderObservation, verified: &VerifiedInstrument,
+    ) -> anyhow::Result<i128> {
+        self.validate()?;
+        observation.validate_retained(self)?;
+        ensure!(matches!(verified.manifest.family, InstrumentFamily::Share | InstrumentFamily::Fund)
+            && verified.manifest.mapping.instrument == self.instrument
+            && verified.manifest.mapping.uid == self.uid
+            && verified.manifest.mapping.lot_size == self.lot_size
+            && verified.terms_id == self.terms_id,
+            "active spot buy reservation instrument identity mismatch");
+        ensure!(self.side == OrderSide::Buy && !observation.status.is_terminal()
+            && self.price_unit == PriceUnit::Currency,
+            "remaining notional requires an active spot buy");
+        let price = self.price_nanos.context("market buy reservation has no bounded limit price")?;
+        ensure!(price > 0 && self.native_price.is_some_and(|p| ratio(p, Decimal::ONE, 9).ok() == Some(price)),
+            "invalid retained spot buy limit price");
+        let remaining = observation.lots_requested.checked_sub(observation.lots_executed)
+            .context("remaining buy lots overflow")?;
+        ensure!(remaining > 0, "active buy has no remaining lots");
+        price.checked_mul(i128::from(self.native_units(remaining)?))
+            .context("remaining buy notional overflow")
+    }
+
     /// Exact REST protobuf-JSON request, with margin consent deliberately disabled.
     ///
     /// # Errors
@@ -478,6 +505,22 @@ pub(crate) mod tests {
             11_u64.into(),5).is_err());
         assert!(ratio(Decimal::ONE, Decimal::from(3),9).is_err());
     }
+    #[test]
+    fn remaining_buy_notional_uses_security_units_and_exact_limit_price() {
+        let order = prepared();
+        let (mut verified, _) = fixture();
+        let value = json!({"orderId":"venue","orderRequestId":order.request_id.to_string(),
+            "instrumentUid":"uid","executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
+            "lotsRequested":"2","lotsExecuted":"1","direction":"ORDER_DIRECTION_BUY","orderType":"ORDER_TYPE_LIMIT"});
+        let mut obs = BrokerOrderObservation::decode(&order,value,12_u64.into()).unwrap();
+        assert_eq!(order.remaining_spot_buy_notional(&obs,&verified).unwrap(),1_002_500_000_000);
+        verified.manifest.mapping.lot_size=1;
+        assert!(order.remaining_spot_buy_notional(&obs,&verified).is_err());
+        verified.manifest.mapping.lot_size=10;
+        obs.status=BrokerOrderStatus::Cancelled;
+        assert!(order.remaining_spot_buy_notional(&obs,&verified).is_err());
+    }
+
     #[test]
     fn aggregate_response_never_becomes_synthetic_fills() {
         let order = prepared();

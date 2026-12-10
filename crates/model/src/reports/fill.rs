@@ -21,9 +21,66 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     enums::{LiquiditySide, OrderSide},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, VenueOrderId},
     types::{Money, Price, Quantity},
 };
+
+/// Stable account-scoped identity of a fee-only posting for a venue execution.
+/// Length prefixes avoid ambiguous concatenation of instrument and trade IDs.
+#[must_use]
+pub fn deferred_execution_fee_key(instrument_id: InstrumentId, trade_id: TradeId) -> String {
+    let instrument = instrument_id.to_string();
+    let trade = trade_id.to_string();
+    format!("execution.fee.v1:{}:{instrument}{}:{trade}", instrument.len(), trade.len())
+}
+
+/// A fee-only change proposed for an immutable native execution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionFeeChange {
+    pub trade_id: TradeId,
+    pub previous: Money,
+    pub corrected: Money,
+}
+
+/// Transport for a verified broker correction into durable staging.
+/// Deserializing this value does not authenticate the evidence or authorize
+/// applying a correction to live state. The evidence digest identifies the
+/// separately retained, authenticated broker proof.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionFeeCorrectionDraft {
+    pub client_id: ClientId,
+    pub account_id: AccountId,
+    pub instrument_id: InstrumentId,
+    pub client_order_id: ClientOrderId,
+    pub evidence_sha256: String,
+    pub verified_at: UnixNanos,
+    pub changes: Vec<ExecutionFeeChange>,
+}
+
+impl ExecutionFeeCorrectionDraft {
+    /// Validate bounded, unique, canonical trade changes.
+    ///
+    /// # Errors
+    /// Rejects invalid digests, empty or duplicate changes, currency changes
+    /// and unchanged fees.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.evidence_sha256.len() == 64
+            && self.evidence_sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "invalid fee correction evidence digest");
+        anyhow::ensure!(!self.changes.is_empty() && self.changes.len() <= 4096,
+            "invalid fee correction change inventory");
+        anyhow::ensure!(self.changes.windows(2).all(|pair|
+            pair[0].trade_id.as_str() < pair[1].trade_id.as_str()),
+            "fee correction trades must be unique and canonically ordered");
+        for change in &self.changes {
+            anyhow::ensure!(change.previous.currency == change.corrected.currency
+                && change.previous != change.corrected, "invalid fee correction transition");
+        }
+        Ok(())
+    }
+}
 
 /// Represents a fill report of a single order execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +178,232 @@ impl FillReport {
     }
 }
 
+/// Commission authority for a confirmed execution fact. An unknown fee
+/// is not a zero fee; an estimate is not an authoritative settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "amount", rename_all = "snake_case")]
+pub enum FillCommission {
+    Unknown,
+    Provisional(Money),
+    Final(Money),
+}
+
+impl FillCommission {
+    /// Whether a new observation advances retained commission authority.
+    /// Older or weaker authority is ignored, never used to downgrade a fee.
+    ///
+    /// # Errors
+    /// Rejects currency changes and conflicting final commissions.
+    pub fn advances_to(self, new: Self) -> anyhow::Result<bool> {
+        use FillCommission::{Final, Provisional, Unknown};
+        if self == new {
+            return Ok(false);
+        }
+        match (self, new) {
+            (Unknown, Provisional(_) | Final(_)) => Ok(true),
+            (Provisional(a), Provisional(b) | Final(b)) => {
+                anyhow::ensure!(a.currency == b.currency, "execution commission currency changed");
+                Ok(true)
+            }
+            (Provisional(_) | Final(_), Unknown) | (Final(_), Provisional(_)) => Ok(false),
+            (Final(_), Final(_)) => anyhow::bail!("final execution commission changed; explicit correction required"),
+            (Unknown, Unknown) => Ok(false),
+        }
+    }
+}
+
+/// Confirmed execution with independently stated commission authority.
+/// Kept separate from legacy FillReport to prevent consumers accidentally
+/// treating a provisional commission as a final accounting entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionFillFact {
+    pub account_id: AccountId,
+    pub instrument_id: InstrumentId,
+    pub venue_order_id: VenueOrderId,
+    pub trade_id: TradeId,
+    pub order_side: OrderSide,
+    pub last_qty: Quantity,
+    pub last_px: Price,
+    pub commission: FillCommission,
+    pub liquidity_side: LiquiditySide,
+    pub client_order_id: Option<ClientOrderId>,
+    pub venue_position_id: Option<PositionId>,
+    pub ts_event: UnixNanos,
+    pub ts_init: UnixNanos,
+}
+
+impl ExecutionFillFact {
+    /// Compare the immutable execution identity, excluding observation time
+    /// and commission authority.
+    #[must_use]
+    pub fn same_execution(&self, other: &Self) -> bool {
+        self.account_id == other.account_id && self.instrument_id == other.instrument_id
+            && self.venue_order_id == other.venue_order_id && self.trade_id == other.trade_id
+            && self.order_side == other.order_side && self.last_qty == other.last_qty
+            && self.last_px == other.last_px && self.liquidity_side == other.liquidity_side
+            && self.client_order_id == other.client_order_id
+            && self.venue_position_id == other.venue_position_id
+            && self.ts_event == other.ts_event
+    }
+
+    /// Validate execution facts without requiring financial finality.
+    ///
+    /// # Errors
+    /// Rejects empty execution quantity or inconsistent observation clocks.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.last_qty.non_zero(), "zero execution quantity");
+        anyhow::ensure!(self.ts_event <= self.ts_init, "execution observed before occurrence");
+        Ok(())
+    }
+
+    /// Legacy reports are authoritative and cannot carry an unknown fee.
+    ///
+    /// # Errors
+    /// Rejects an invalid execution fact or nonfinal commission.
+    pub fn into_final_report(self) -> anyhow::Result<FillReport> {
+        self.validate()?;
+        let FillCommission::Final(commission) = self.commission else {
+            anyhow::bail!("final commission authority required");
+        };
+        Ok(FillReport::new(self.account_id, self.instrument_id, self.venue_order_id,
+            self.trade_id, self.order_side, self.last_qty, self.last_px, commission,
+            self.liquidity_side, self.client_order_id, self.venue_position_id,
+            self.ts_event, self.ts_init, None))
+    }
+}
+
+/// Separate fee authority for one immutable original execution. This is an
+/// audit/financial projection, never a new fill or an ordinary fact upgrade.
+/// A deserialized record is not proof of broker or transaction authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionFeeCorrectionFact {
+    pub client_id: ClientId,
+    pub client_order_id: ClientOrderId,
+    pub original: ExecutionFillFact,
+    pub corrected_fee: Money,
+    pub evidence_sha256: String,
+    pub verified_at: UnixNanos,
+    pub account_event_id: UUID4,
+    pub recorded_at: UnixNanos,
+}
+
+impl ExecutionFeeCorrectionFact {
+    /// Prepare all records in canonical draft order. The original source facts
+    /// must have been independently authenticated and matched to the order.
+    /// No record can be published before the entire correction is durable.
+    ///
+    /// # Errors
+    /// Rejects missing or extra facts, inconsistent identities, changed final
+    /// fee predecessors, invalid clocks and invalid correction drafts.
+    pub fn prepare_batch(
+        draft: &ExecutionFeeCorrectionDraft,
+        originals: &[ExecutionFillFact],
+        account_event_id: UUID4,
+        recorded_at: UnixNanos,
+    ) -> anyhow::Result<Vec<Self>> {
+        draft.validate()?;
+        anyhow::ensure!(originals.len() == draft.changes.len(),
+            "incomplete fee correction fact inventory");
+        anyhow::ensure!(recorded_at >= draft.verified_at, "stale fee correction recording time");
+        draft.changes.iter().zip(originals).map(|(change, original)| {
+            original.validate()?;
+            anyhow::ensure!(original.account_id == draft.account_id
+                && original.instrument_id == draft.instrument_id
+                && original.trade_id == change.trade_id
+                && original.client_order_id.is_none_or(|id| id == draft.client_order_id)
+                && original.ts_init <= draft.verified_at
+                && original.commission == FillCommission::Final(change.previous),
+                "fee correction fact disagrees with original execution authority");
+            let record = Self {
+                client_id: draft.client_id,
+                client_order_id: draft.client_order_id,
+                original: original.clone(),
+                corrected_fee: change.corrected,
+                evidence_sha256: draft.evidence_sha256.clone(),
+                verified_at: draft.verified_at,
+                account_event_id,
+                recorded_at,
+            };
+            record.validate_against(draft.client_id, original)?;
+            Ok(record)
+        }).collect()
+    }
+
+    /// Require the entire retained correction batch to agree with an
+    /// independently refreshed draft, including the immutable proof identity.
+    /// Original facts must still be checked against their independent index.
+    ///
+    /// # Errors
+    /// Rejects empty, partial, reordered or conflicting correction batches.
+    pub fn verify_draft_batch(
+        draft: &ExecutionFeeCorrectionDraft,
+        records: &[Self],
+    ) -> anyhow::Result<()> {
+        let first = records.first()
+            .ok_or_else(|| anyhow::anyhow!("empty fee correction fact batch"))?;
+        anyhow::ensure!(records.len() == draft.changes.len() && records.len() <= 4096,
+            "incomplete fee correction fact inventory");
+        let originals: Vec<_> = records.iter().map(|record| record.original.clone()).collect();
+        let expected = Self::prepare_batch(
+            draft, &originals, first.account_event_id, first.recorded_at,
+        )?;
+        anyhow::ensure!(serde_json::to_value(&expected)? == serde_json::to_value(records)?,
+            "retained correction facts differ from refreshed broker draft");
+        Ok(())
+    }
+
+    /// Check the exact original retained observation. Callers must also
+    /// independently check the durable batch and matching account receipt.
+    ///
+    /// # Errors
+    /// Rejects identity, fee, timestamp and evidence inconsistencies.
+    pub fn validate_against(
+        &self,
+        source: ClientId,
+        original: &ExecutionFillFact,
+    ) -> anyhow::Result<()> {
+        original.validate()?;
+        anyhow::ensure!(self.client_id == source
+            && serde_json::to_value(&self.original)? == serde_json::to_value(original)?
+            && original.client_order_id.is_none_or(|id| id == self.client_order_id),
+            "fee correction record conflicts with retained original fact");
+        let FillCommission::Final(previous) = original.commission else {
+            anyhow::bail!("fee correction record requires a final original commission");
+        };
+        anyhow::ensure!(previous.currency == self.corrected_fee.currency
+            && previous.currency.precision == self.corrected_fee.currency.precision
+            && previous != self.corrected_fee, "invalid corrected fact fee transition");
+        anyhow::ensure!(original.ts_init <= self.verified_at && self.verified_at <= self.recorded_at,
+            "invalid corrected fact clock");
+        anyhow::ensure!(self.evidence_sha256.len() == 64
+            && self.evidence_sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "invalid corrected fact evidence digest");
+        Ok(())
+    }
+
+    /// Construct a financial read projection without altering the original.
+    /// Never route this as a newly observed execution or ordinary fee upgrade.
+    ///
+    /// # Errors
+    /// Rejects an invalid or foreign original observation.
+    pub fn financial_projection(
+        &self,
+        source: ClientId,
+        original: &ExecutionFillFact,
+    ) -> anyhow::Result<ExecutionFillFact> {
+        self.validate_against(source, original)?;
+        let mut projection = original.clone();
+        projection.commission = FillCommission::Final(self.corrected_fee);
+        projection.ts_init = self.recorded_at;
+        Ok(projection)
+    }
+}
+
+impl crate::data::HasTsInit for ExecutionFillFact {
+    fn ts_init(&self) -> UnixNanos { self.ts_init }
+}
+
 impl Display for FillReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -167,6 +450,90 @@ mod tests {
             UnixNanos::from(2_000_000_000),
             None,
         )
+    }
+
+    #[test]
+    fn execution_fact_does_not_convert_unknown_or_provisional_fees() {
+        let report = test_fill_report();
+        let mut fact = ExecutionFillFact {
+            account_id: report.account_id, instrument_id: report.instrument_id,
+            venue_order_id: report.venue_order_id, trade_id: report.trade_id,
+            order_side: report.order_side, last_qty: report.last_qty, last_px: report.last_px,
+            commission: FillCommission::Unknown, liquidity_side: report.liquidity_side,
+            client_order_id: report.client_order_id, venue_position_id: report.venue_position_id,
+            ts_event: report.ts_event, ts_init: report.ts_init,
+        };
+        assert!(fact.clone().into_final_report().is_err());
+        fact.commission = FillCommission::Provisional(report.commission);
+        assert!(fact.clone().into_final_report().is_err());
+        fact.commission = FillCommission::Final(report.commission);
+        let final_report = fact.into_final_report().unwrap();
+        assert_eq!(final_report.commission, report.commission);
+        assert_eq!(final_report.trade_id, report.trade_id);
+    }
+
+    #[test]
+    fn corrected_fact_keeps_original_authority_and_rejects_tampering() {
+        let report = test_fill_report();
+        let original = ExecutionFillFact {
+            account_id: report.account_id, instrument_id: report.instrument_id,
+            venue_order_id: report.venue_order_id, trade_id: report.trade_id,
+            order_side: report.order_side, last_qty: report.last_qty,
+            last_px: report.last_px, commission: FillCommission::Final(report.commission),
+            liquidity_side: report.liquidity_side, client_order_id: report.client_order_id,
+            venue_position_id: report.venue_position_id, ts_event: report.ts_event, ts_init: report.ts_init,
+        };
+        let client = ClientId::from("SIM");
+        let corrected = Money::from("8 USD");
+        let draft = ExecutionFeeCorrectionDraft {
+            client_id: client, account_id: original.account_id, instrument_id: original.instrument_id,
+            client_order_id: original.client_order_id.unwrap(), evidence_sha256: "a".repeat(64),
+            verified_at: UnixNanos::from(3_000_000_000),
+            changes: vec![ExecutionFeeChange {
+                trade_id: original.trade_id, previous: report.commission, corrected,
+            }],
+        };
+        let event_id = UUID4::new();
+        let recorded_at = UnixNanos::from(4_000_000_000);
+        let records = ExecutionFeeCorrectionFact::prepare_batch(
+            &draft, std::slice::from_ref(&original), event_id, recorded_at,
+        ).unwrap();
+        let record: ExecutionFeeCorrectionFact =
+            serde_json::from_slice(&serde_json::to_vec(&records[0]).unwrap()).unwrap();
+        ExecutionFeeCorrectionFact::verify_draft_batch(&draft, &records).unwrap();
+        let mut foreign_proof = draft.clone();
+        foreign_proof.evidence_sha256 = "b".repeat(64);
+        assert!(ExecutionFeeCorrectionFact::verify_draft_batch(&foreign_proof, &records).is_err());
+        let mut mismatched = records.clone();
+        mismatched[0].corrected_fee = Money::from("9 USD");
+        assert!(ExecutionFeeCorrectionFact::verify_draft_batch(&draft, &mismatched).is_err());
+        assert!(ExecutionFeeCorrectionFact::verify_draft_batch(&draft, &[]).is_err());
+        let projected = record.financial_projection(client, &original).unwrap();
+        assert_eq!(record.account_event_id, event_id);
+        assert!(original.same_execution(&projected));
+        assert_eq!(original.commission, FillCommission::Final(report.commission));
+        assert_eq!(projected.commission, FillCommission::Final(corrected));
+        assert_eq!(projected.ts_init, recorded_at);
+        assert!(original.commission.advances_to(projected.commission).is_err());
+        assert!(record.financial_projection(ClientId::from("OTHER"), &original).is_err());
+        let mut tampered = record.clone();
+        tampered.original.last_px = Price::from("0.70000");
+        assert!(tampered.financial_projection(client, &original).is_err());
+        let mut tampered = record.clone();
+        tampered.evidence_sha256 = "bad".into();
+        assert!(tampered.financial_projection(client, &original).is_err());
+        let mut tampered = record;
+        tampered.corrected_fee = Money::from("8 EUR");
+        assert!(tampered.financial_projection(client, &original).is_err());
+        assert!(ExecutionFeeCorrectionFact::prepare_batch(&draft, &[], event_id, recorded_at).is_err());
+        assert!(ExecutionFeeCorrectionFact::prepare_batch(
+            &draft, std::slice::from_ref(&original), event_id, original.ts_init,
+        ).is_err());
+        let mut stale = draft;
+        stale.changes[0].previous = Money::from("6 USD");
+        assert!(ExecutionFeeCorrectionFact::prepare_batch(
+            &stale, std::slice::from_ref(&original), event_id, recorded_at,
+        ).is_err());
     }
 
     #[rstest]

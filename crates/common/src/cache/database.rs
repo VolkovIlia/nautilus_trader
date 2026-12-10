@@ -128,6 +128,17 @@ pub struct CacheOrderIndexes {
     pub order_client: AHashMap<ClientOrderId, ClientId>,
 }
 
+/// Core entities, metadata and persisted routing indexes needed for full recovery.
+#[derive(Debug)]
+pub struct CacheRecovery {
+    /// Raw persisted metadata.
+    pub general: AHashMap<String, Bytes>,
+    /// Replayed cache entities.
+    pub cache: CacheMap,
+    /// Persisted order routing indexes.
+    pub order_indexes: CacheOrderIndexes,
+}
+
 /// Factory for constructing cache database adapters at runtime.
 ///
 /// Implementations own the concrete database configuration and return the transport-neutral
@@ -194,6 +205,22 @@ pub trait CacheDatabaseAdapter {
             };
 
             Ok((self.load()?, cache))
+        })
+    }
+
+    /// Loads a complete recovery bundle before any in-memory state is replaced.
+    ///
+    /// Backends with transactional snapshots should override this method to load
+    /// entities and indexes from the same snapshot. The default preserves the
+    /// existing behavior of adapters without such a capability.
+    ///
+    /// # Errors
+    /// Returns an error if any backing read fails.
+    fn load_full_recovery(&self) -> LocalBoxFuture<'_, anyhow::Result<CacheRecovery>> {
+        Box::pin(async move {
+            let (general, cache) = self.load_for_recovery(false).await?;
+            let order_indexes = self.load_order_indexes().await?;
+            Ok(CacheRecovery { general, cache, order_indexes })
         })
     }
 
@@ -464,6 +491,24 @@ pub trait CacheDatabaseAdapter {
     ///
     /// Returns an error if adding a generic key/value fails.
     fn add(&self, key: String, value: Bytes) -> anyhow::Result<()>;
+
+    /// Whether this backing implements synchronous, committed execution fact admission.
+    /// Queued-only and in-memory backings must leave this disabled.
+    fn supports_durable_execution_facts(&self) -> bool {
+        false
+    }
+
+    /// Durably admit a complete authoritative observation batch before any
+    /// order, position or account projection can consume it. Queue acceptance
+    /// is not a commit acknowledgement.
+    /// # Errors
+    /// Rejects unsupported backings, conflicts and failed or uncertain commits.
+    fn commit_execution_facts(
+        &self,
+        _batch: &crate::messages::execution::ExecutionFactBatch,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("backing does not support durable execution fact admission")
+    }
 
     /// Adds a currency to the cache.
     ///
@@ -747,6 +792,48 @@ pub trait CacheDatabaseAdapter {
     ///
     /// Returns an error if updating an account fails.
     fn update_account(&self, account: &AccountAny) -> anyhow::Result<()>;
+
+    /// Whether the backing supports acknowledged atomic fee settlement writes.
+    ///
+    /// Queue acceptance alone is not a durability acknowledgement. Backends
+    /// must implement both this capability and the settlement operation before
+    /// calculated accounts can admit deferred executions with persistence.
+    fn supports_atomic_fee_settlement(&self) -> bool {
+        false
+    }
+
+    /// Atomically persist the fee receipt, account balance and every affected
+    /// position, returning success only after the backing commits the write.
+    ///
+    /// # Errors
+    /// Returns an error on unsupported backends or failed transactions.
+    /// Implementations must not leave partial financial state on rejection.
+    fn commit_fee_settlement(
+        &self,
+        _account: &AccountAny,
+        _positions: &[&Position],
+        _previous_positions: &[Position],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("atomic fee settlement is not supported by this backing")
+    }
+
+    /// Whether this backing acknowledges atomic position-only fee writes.
+    /// Broker-reported balances must not be changed by this operation.
+    fn supports_atomic_position_fee_settlement(&self) -> bool {
+        false
+    }
+
+    /// Atomically replace complete position replay projections, conditional on
+    /// their exact persisted predecessors, without posting any account event.
+    /// # Errors
+    /// Rejects unsupported backends, stale predecessors or failed commits.
+    fn commit_position_fee_settlement(
+        &self,
+        _positions: &[&Position],
+        _previous_positions: &[Position],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("atomic position fee settlement is not supported by this backing")
+    }
 
     /// Updates an order in the cache with an order event.
     ///

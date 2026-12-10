@@ -21,6 +21,21 @@
 //! endpoints via its registered execution clients.
 
 pub mod config;
+mod execution_facts;
+
+/// Native evidence of execution application, independent of database durability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionFactApplicationState {
+    /// No matching native order execution has been verified.
+    Pending,
+    /// Order execution exists, but position evidence is incomplete or inconsistent.
+    Applied,
+    /// Position quantity is evidenced, but final fee settlement is not.
+    FeePending,
+    /// Matching position fragments contain the authoritative final commission.
+    Settled,
+}
+
 pub mod position;
 pub mod settlement;
 pub mod stubs;
@@ -128,6 +143,9 @@ const TIMER_PURGE_ACCOUNT_EVENTS: &str = "ExecEngine_PURGE_ACCOUNT_EVENTS";
 /// later command fails validation. The record is process-local: a reset clears it, and it is
 /// absent after a restart, where a still-`Initialized` dispatched order is treated like any other
 /// unrouted order until it is resolved by the client's events or a venue cancel or expiry report.
+/// Explicit cancellation route owned by an isolated dated backtest ledger.
+pub type BondCancelRoute = Rc<dyn Fn(&CancelOrder) -> anyhow::Result<()>>;
+
 pub struct ExecutionEngine {
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
@@ -137,6 +155,9 @@ pub struct ExecutionEngine {
     routing_map: AHashMap<Venue, ClientId>,
     instrument_close_venues: AHashSet<Venue>,
     external_clients: HashSet<ClientId>,
+    bond_cancel_routes: AHashMap<InstrumentId, BondCancelRoute>,
+    futures_cancel_routes: AHashMap<InstrumentId, BondCancelRoute>,
+    mixed_cancel_routes: AHashMap<InstrumentId, BondCancelRoute>,
     pos_id_generator: PositionIdGenerator,
     config: ExecutionEngineConfig,
     command_count: Cell<u64>,
@@ -144,6 +165,7 @@ pub struct ExecutionEngine {
     report_count: u64,
     filtered_unclaimed_external_order_count: u64,
     snapshot_anchorer: Option<SnapshotAnchorer>,
+    execution_facts: execution_facts::ExecutionFactIndex,
 }
 
 impl Debug for ExecutionEngine {
@@ -198,6 +220,9 @@ impl ExecutionEngine {
             routing_map: AHashMap::new(),
             instrument_close_venues: AHashSet::new(),
             external_clients,
+            bond_cancel_routes: AHashMap::new(),
+            futures_cancel_routes: AHashMap::new(),
+            mixed_cancel_routes: AHashMap::new(),
             pos_id_generator: PositionIdGenerator::new(trader_id, clock),
             config: config.unwrap_or_default(),
             command_count: Cell::new(0),
@@ -205,6 +230,7 @@ impl ExecutionEngine {
             report_count: 0,
             filtered_unclaimed_external_order_count: 0,
             snapshot_anchorer: None,
+            execution_facts: execution_facts::ExecutionFactIndex::default(),
         }
     }
 
@@ -532,6 +558,24 @@ impl ExecutionEngine {
     /// Returns mutable access to all registered execution clients.
     pub fn get_clients_mut(&mut self) -> Vec<&mut ExecutionClientAdapter> {
         self.clients.values_mut().collect()
+    }
+
+    /// Check the live execution fact durability contract before connecting clients.
+    ///
+    /// # Errors
+    /// Rejects live fact-gated clients without a synchronous durable backing.
+    /// In-memory simulation remains available outside live startup.
+    pub fn validate_live_execution_fact_backing(&self) -> anyhow::Result<()> {
+        if let Some(client) = self.clients.values().find(|client| {
+            client.requires_durable_execution_facts()
+        }) {
+            anyhow::ensure!(
+                self.cache.borrow().supports_durable_execution_facts(),
+                "execution client {} requires a durable execution fact backing",
+                client.client.client_id(),
+            );
+        }
+        Ok(())
     }
 
     /// Returns all registered execution clients.
@@ -995,6 +1039,23 @@ impl ExecutionEngine {
 
         self.cache.borrow_mut().reload().await?;
 
+        let (checkpoint, deltas) = {
+            let cache = self.cache.borrow();
+            (cache.load_execution_fact_checkpoint()?, cache.load_execution_fact_deltas()?)
+        };
+        let mut restored = execution_facts::ExecutionFactIndex::default();
+        restored.restore(checkpoint.unwrap_or_default())?;
+        for (client_id, fact) in deltas {
+            // Restoration only reads canonical durable state; no write-back
+            // until an actual execution is admitted or retried.
+            restored.admit_with(&nautilus_common::messages::execution::ExecutionFactBatch {
+                client_id,
+                facts: vec![fact],
+            }, |_| Ok(()))?;
+        }
+        self.execution_facts = restored;
+
+
         // Snapshot before iterating: `get_or_init_own_order_book` re-enters `self.cache.borrow_mut()`.
         let own_book_entries: Vec<(InstrumentId, OwnBookOrder)> = {
             let mut cache = self.cache.borrow_mut();
@@ -1053,6 +1114,11 @@ impl ExecutionEngine {
             ExecutionReport::Fill(fill_report) => {
                 self.reconcile_fill_report(fill_report);
             }
+            ExecutionReport::Facts(batch) => {
+                if let Err(error) = self.observe_execution_facts(batch) {
+                    log::warn!("Execution fact batch rejected: {error:#}");
+                }
+            }
             ExecutionReport::OrderWithFills(order_report, fills) => {
                 self.reconcile_order_with_fills(order_report, fills);
             }
@@ -1063,6 +1129,1215 @@ impl ExecutionEngine {
                 self.reconcile_execution_mass_status(mass_status);
             }
         }
+    }
+
+    /// Publish confirmed observations and reconcile final-fee executions for
+    /// already accepted native orders. Nonfinal fees may add exposure to a
+    /// supported open equity cycle without recording an estimated commission.
+    ///
+    /// # Errors
+    /// Rejects an unregistered source, foreign account, or invalid batch.
+    pub fn observe_execution_facts(&mut self,
+        batch: &nautilus_common::messages::execution::ExecutionFactBatch) -> anyhow::Result<()> {
+        self.admit_execution_facts(batch)?;
+
+        // Retry authoritative observations even if the observation index has
+        // seen them: the order or instrument might not have been ready earlier.
+        // Native order trade IDs, not the observation index, guard application.
+        for observed in &batch.facts {
+            let Some(fact) = self.execution_facts.authoritative(batch.client_id, observed).cloned()
+            else { continue; };
+            self.apply_retained_execution_fact(batch.client_id, &fact);
+        }
+        Ok(())
+    }
+
+    fn admit_execution_facts(
+        &mut self,
+        batch: &nautilus_common::messages::execution::ExecutionFactBatch,
+    ) -> anyhow::Result<()> {
+        batch.validate()?;
+        let client = self.clients.get(&batch.client_id)
+            .ok_or_else(|| anyhow::anyhow!("execution fact source is not registered"))?;
+        for fact in &batch.facts {
+            anyhow::ensure!(client.account_id == fact.account_id
+                && client.handles_order_venue(fact.instrument_id.venue),
+                "execution fact outside registered client scope");
+        }
+        let cache = &self.cache;
+        let delta = self.execution_facts.admit_with(batch, |authoritative| {
+            cache.borrow_mut().save_execution_fact_delta(authoritative)
+        })?;
+        if !delta.facts.is_empty() {
+            msgbus::publish_any(
+                nautilus_common::messages::execution::EXECUTION_FACT_TOPIC.into(), &delta);
+        }
+
+        Ok(())
+    }
+
+    /// Inspect the financial projection of a retained fee correction without
+    /// changing execution admission, order lifecycle, positions or balances.
+    /// This does not authorize applying the correction, clearing quarantine,
+    /// or routing the returned facts as ordinary observations.
+    ///
+    /// # Errors
+    /// Rejects unregistered sources, foreign scopes, missing account receipts
+    /// and batches inconsistent with independently retained execution facts.
+    pub fn inspect_retained_execution_fee_correction(
+        &self,
+        records: &[nautilus_model::reports::ExecutionFeeCorrectionFact],
+    ) -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
+        let first = records.first()
+            .ok_or_else(|| anyhow::anyhow!("empty retained fee correction"))?;
+        let client = self.clients.get(&first.client_id)
+            .ok_or_else(|| anyhow::anyhow!("unregistered correction execution source"))?;
+        anyhow::ensure!(records.iter().all(|record| record.client_id == first.client_id
+            && record.original.account_id == client.account_id
+            && client.handles_order_venue(record.original.instrument_id.venue)),
+            "retained fee correction outside registered client scope");
+        let cache = self.cache.borrow();
+        let account = cache.account(&client.account_id)
+            .ok_or_else(|| anyhow::anyhow!("missing retained fee correction account"))?;
+        self.execution_facts.inspect_fee_correction(&account, records)
+    }
+
+    /// Refresh the authenticated broker correction and require it to match
+    /// the complete retained account/fact batch. This read-only comparison
+    /// does not authorize applying a correction or opening trading.
+    ///
+    /// # Errors
+    /// Rejects missing or inconsistent broker proof and financial records.
+    pub async fn verify_refreshed_execution_fee_correction(
+        &self,
+        records: &[nautilus_model::reports::ExecutionFeeCorrectionFact],
+    ) -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
+        let first = records.first()
+            .ok_or_else(|| anyhow::anyhow!("empty retained fee correction"))?;
+        let client = self.clients.get(&first.client_id)
+            .ok_or_else(|| anyhow::anyhow!("unregistered correction execution source"))?;
+        let draft = client.refresh_retained_execution_fee_correction().await?
+            .ok_or_else(|| anyhow::anyhow!("missing independently refreshed broker correction"))?;
+        nautilus_model::reports::ExecutionFeeCorrectionFact::verify_draft_batch(&draft, records)?;
+        self.inspect_retained_execution_fee_correction(records)
+    }
+
+    /// Returns execution clients with retained broker observations requiring
+    /// startup reconciliation, including observations with nonfinal fees.
+    #[must_use]
+    pub fn retained_execution_fact_sources(&self) -> HashSet<ClientId> {
+        self.execution_facts.source_ids()
+    }
+
+    /// Verify the refreshed retained-order journal of a registered client.
+    /// This check does not establish complete account coverage or permit trading.
+    ///
+    /// # Errors
+    /// Rejects missing, conflicting or out-of-scope execution observations.
+    pub fn verify_retained_execution_source(
+        &self,
+        client_id: ClientId,
+        facts: &[nautilus_model::reports::ExecutionFillFact],
+    ) -> anyhow::Result<()> {
+        let client = self.clients.get(&client_id)
+            .ok_or_else(|| anyhow::anyhow!("execution fact source {client_id} is not registered"))?;
+        anyhow::ensure!(facts.iter().all(|fact| fact.account_id == client.account_id
+            && client.handles_order_venue(fact.instrument_id.venue)),
+            "retained execution journal outside source {client_id} scope");
+        self.execution_facts.verify_retained_source(client_id, facts)
+    }
+
+    /// Recover missing venue acceptance only for explicitly owned submitted
+    /// orders. Order reports and executions must describe the same broker cut.
+    /// No new orders, inferred fills, or order amendments are admitted here.
+    ///
+    /// # Errors
+    /// Rejects inconsistent order identity, cumulative quantity, source
+    /// ownership or a failed native acceptance transition.
+    pub fn recover_retained_order_acceptance(
+        &mut self,
+        client_id: ClientId,
+        reports: &[OrderStatusReport],
+        facts: &[nautilus_model::reports::ExecutionFillFact],
+    ) -> anyhow::Result<()> {
+        self.verify_retained_execution_source(client_id, facts)?;
+        let client = self.clients.get(&client_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown retained order source {client_id}"))?;
+        let ts_now = self.clock.borrow().timestamp_ns();
+        let mut planned = Vec::new();
+        {
+            let cache = self.cache.borrow();
+            let mut by_order = HashMap::with_capacity(reports.len());
+            let mut by_venue = HashSet::with_capacity(reports.len());
+            for report in reports {
+                let id = report.client_order_id
+                    .ok_or_else(|| anyhow::anyhow!("retained order report missing client identity"))?;
+                anyhow::ensure!(by_order.insert(id, report).is_none()
+                    && by_venue.insert(report.venue_order_id), "duplicate retained order identity");
+                let order = cache.order(&id)
+                    .ok_or_else(|| anyhow::anyhow!("missing native retained order {id}"))?;
+                anyhow::ensure!(client.account_id == report.account_id
+                    && client.handles_order_venue(report.instrument_id.venue)
+                    && cache.client_id(&id) == Some(&client_id)
+                    && order.account_id() == Some(report.account_id)
+                    && order.instrument_id() == report.instrument_id
+                    && Some(order.order_side()) == report.order_side
+                    && order.order_type() == report.order_type
+                    && order.time_in_force() == report.time_in_force
+                    && order.quantity() == report.quantity && order.price() == report.price
+                    && order.filled_qty() <= report.filled_qty
+                    && report.filled_qty <= report.quantity
+                    && order.venue_order_id().is_none_or(|venue| venue == report.venue_order_id)
+                    && cache.client_order_id(&report.venue_order_id).is_none_or(|owner| *owner == id),
+                    "retained order {id} conflicts with native identity");
+                anyhow::ensure!(report.ts_accepted <= report.ts_last && report.ts_last <= report.ts_init,
+                    "invalid retained order report clocks for {id}");
+                anyhow::ensure!(matches!(report.order_status, OrderStatus::Accepted
+                    | OrderStatus::PartiallyFilled | OrderStatus::Filled
+                    | OrderStatus::Canceled | OrderStatus::Rejected),
+                    "unsupported retained broker lifecycle for {id}");
+                let valid_quantity = match report.order_status {
+                    OrderStatus::Accepted | OrderStatus::Rejected => report.filled_qty.is_zero(),
+                    OrderStatus::PartiallyFilled => report.filled_qty.non_zero() && report.filled_qty < report.quantity,
+                    OrderStatus::Filled => report.filled_qty == report.quantity,
+                    OrderStatus::Canceled => report.filled_qty < report.quantity,
+                    _ => false,
+                };
+                anyhow::ensure!(report.quantity.non_zero() && valid_quantity,
+                    "retained broker status and filled quantity disagree for {id}");
+                anyhow::ensure!(!order.is_closed() || (order.status() == report.order_status
+                    && order.filled_qty() == report.filled_qty),
+                    "closed native order {id} conflicts with retained broker lifecycle");
+
+                if order.status() == OrderStatus::Submitted && report.order_status != OrderStatus::Rejected {
+                    anyhow::ensure!(report.ts_accepted >= order.ts_last(),
+                        "broker acceptance predates native submission for {id}");
+                    let event = OrderEventAny::Accepted(OrderAccepted::new(
+                        order.trader_id(), order.strategy_id(), order.instrument_id(), id,
+                        report.venue_order_id, report.account_id, UUID4::new(),
+                        report.ts_accepted, ts_now, true,
+                    ));
+                    let mut trial = order.cloned();
+                    trial.apply(event.clone())?;
+                    planned.push((id, event));
+                } else if !order.is_closed() && report.order_status != OrderStatus::Rejected {
+                    anyhow::ensure!(order.venue_order_id() == Some(report.venue_order_id),
+                        "native order {id} requires explicit submission recovery");
+                }
+            }
+
+            let mut totals = HashMap::<ClientOrderId, Quantity>::new();
+            for fact in facts {
+                let id = fact.client_order_id
+                    .ok_or_else(|| anyhow::anyhow!("retained execution missing explicit order identity"))?;
+                let report = by_order.get(&id)
+                    .ok_or_else(|| anyhow::anyhow!("retained execution {} missing order report", fact.trade_id))?;
+                anyhow::ensure!(fact.account_id == report.account_id
+                    && fact.instrument_id == report.instrument_id
+                    && fact.venue_order_id == report.venue_order_id
+                    && Some(fact.order_side) == report.order_side
+                    && fact.ts_event >= report.ts_accepted && fact.ts_event <= report.ts_last,
+                    "retained execution {} outside its order report scope", fact.trade_id);
+                let total = totals.entry(id).or_insert_with(|| Quantity::zero(report.filled_qty.precision));
+                *total = total.checked_add(fact.last_qty)
+                    .ok_or_else(|| anyhow::anyhow!("retained order {id} execution quantity overflow"))?;
+            }
+            for (id, report) in by_order {
+                let total = totals.get(&id).copied().unwrap_or_else(|| Quantity::zero(report.filled_qty.precision));
+                anyhow::ensure!(total == report.filled_qty,
+                    "retained order {id} lacks complete execution quantity evidence");
+            }
+        }
+
+        for (id, event) in planned {
+            self.handle_event(&event);
+            let cache = self.cache.borrow();
+            let order = cache.order(&id)
+                .ok_or_else(|| anyhow::anyhow!("native order {id} disappeared during acceptance recovery"))?;
+            anyhow::ensure!(order.status() == OrderStatus::Accepted
+                && order.events().into_iter().any(|applied| applied == &event),
+                "retained acceptance was not applied for {id}");
+        }
+        Ok(())
+    }
+
+    /// Apply freshly verified journal facts to existing native orders only.
+    ///
+    /// The entire source is checked before any quantity is applied. Missing
+    /// order acceptance, corrections and ownership conflicts require explicit
+    /// lifecycle recovery rather than automatic order adoption. This operation
+    /// does not prove complete account history or remove startup fences.
+    ///
+    /// # Errors
+    /// Rejects inconsistent journal coverage, native ownership, quantity or
+    /// unresolved execution/commission evidence. Earlier valid fills may
+    /// already have been applied if a later native application fails.
+    pub fn recover_retained_execution_source(
+        &mut self,
+        client_id: ClientId,
+        mut facts: Vec<nautilus_model::reports::ExecutionFillFact>,
+    ) -> anyhow::Result<()> {
+        use nautilus_model::reports::FillCommission;
+        use ExecutionFactApplicationState::{Applied, FeePending, Pending, Settled};
+
+        self.verify_retained_execution_source(client_id, &facts)?;
+        {
+            let cache = self.cache.borrow();
+            let mut missing = HashMap::<ClientOrderId, Quantity>::new();
+            for fact in &facts {
+                let order_id = fact.client_order_id
+                    .or_else(|| cache.client_order_id(&fact.venue_order_id).copied())
+                    .ok_or_else(|| anyhow::anyhow!("missing native recovery order for {}", fact.trade_id))?;
+                let order = cache.order(&order_id)
+                    .ok_or_else(|| anyhow::anyhow!("native recovery order {order_id} unavailable"))?;
+                anyhow::ensure!(cache.account(&fact.account_id).is_some()
+                    && cache.instrument(&fact.instrument_id).is_some(),
+                    "native recovery account or instrument unavailable for {}", fact.trade_id);
+                anyhow::ensure!(
+                    cache.client_id(&order_id) == Some(&client_id)
+                        && order.account_id() == Some(fact.account_id)
+                        && order.instrument_id() == fact.instrument_id
+                        && order.venue_order_id() == Some(fact.venue_order_id)
+                        && order.order_side() == fact.order_side
+                        && cache.client_order_id(&fact.venue_order_id).is_none_or(|id| *id == order_id),
+                    "native recovery order {order_id} has conflicting ownership or acceptance",
+                );
+                let mut existing = false;
+                for event in order.events() {
+                    match event {
+                        OrderEventAny::Filled(fill) if fill.trade_id == fact.trade_id => {
+                            anyhow::ensure!(!existing
+                                && fill.account_id == fact.account_id
+                                && fill.instrument_id == fact.instrument_id
+                                && fill.client_order_id == order_id
+                                && fill.venue_order_id == fact.venue_order_id
+                                && fill.order_side == fact.order_side
+                                && fill.last_qty == fact.last_qty
+                                && fill.last_px == fact.last_px
+                                && fill.ts_event == fact.ts_event,
+                                "native recovery trade {} conflicts with existing fill", fact.trade_id);
+                            if let Some(fee) = fill.commission {
+                                anyhow::ensure!(fact.commission == FillCommission::Final(fee),
+                                    "native recovery trade {} has unverified commission", fact.trade_id);
+                            }
+                            existing = true;
+                        }
+                        OrderEventAny::FillVoided(voided) if voided.trade_id == fact.trade_id => {
+                            anyhow::bail!("native recovery trade {} was corrected; explicit recovery required",
+                                fact.trade_id);
+                        }
+                        _ => {}
+                    }
+                }
+                if !existing {
+                    anyhow::ensure!(matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+                        || (order.status() == OrderStatus::PendingCancel
+                            && matches!(fact.commission, FillCommission::Final(_))),
+                        "native recovery order {order_id} cannot accept a missing execution");
+                    let total = missing.entry(order_id).or_insert_with(|| Quantity::zero(fact.last_qty.precision));
+                    *total = total.checked_add(fact.last_qty)
+                        .ok_or_else(|| anyhow::anyhow!("recovery order {order_id} quantity overflow"))?;
+                    anyhow::ensure!(*total <= order.leaves_qty(),
+                        "recovered executions exceed native leaves quantity for {order_id}");
+                }
+            }
+        }
+
+        // Stable ordering retains broker order for equal timestamps. The
+        // full-source validation precedes all bounded observation batches.
+        facts.sort_by_key(|fact| fact.ts_event);
+        for chunk in facts.chunks(4096) {
+            let batch = nautilus_common::messages::execution::ExecutionFactBatch {
+                client_id,
+                facts: chunk.to_vec(),
+            };
+            self.admit_execution_facts(&batch)?;
+            for fact in chunk {
+                match self.execution_fact_application_state(client_id, fact) {
+                    Settled => continue,
+                    FeePending if !matches!(fact.commission, FillCommission::Final(_)) => continue,
+                    Applied => anyhow::bail!(
+                        "recovered execution {} has inconsistent position evidence", fact.trade_id),
+                    Pending | FeePending => self.apply_retained_execution_fact(client_id, fact),
+                }
+                // Do not apply a later execution after an unresolved earlier one.
+                let state = self.execution_fact_application_state(client_id, fact);
+                let consistent = match state {
+                    Settled => true,
+                    FeePending => !matches!(fact.commission, FillCommission::Final(_)),
+                    Applied | Pending => false,
+                };
+                anyhow::ensure!(consistent,
+                    "recovered execution {} remains unresolved: {state:?}", fact.trade_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Finalize retained lifecycle reports after the actual executions have
+    /// been applied and their financial evidence checked. A Filled status is
+    /// never synthesized: only real fills may complete an order.
+    ///
+    /// # Errors
+    /// Rejects unverified terminal quantities, ownership conflicts, unresolved
+    /// fees, corrections or an unsupported native lifecycle transition.
+    pub fn recover_retained_order_terminal(
+        &mut self,
+        client_id: ClientId,
+        reports: &[OrderStatusReport],
+    ) -> anyhow::Result<()> {
+        use nautilus_model::{events::{OrderCanceled, OrderRejected}, reports::FillCommission};
+
+        let client = self.clients.get(&client_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown retained order source {client_id}"))?;
+        let ts_now = self.clock.borrow().timestamp_ns();
+        let mut planned = Vec::new();
+        // Preflight every report, including orders which have no fills.
+        {
+            let cache = self.cache.borrow();
+            let mut by_order = HashMap::with_capacity(reports.len());
+            let mut by_venue = HashSet::with_capacity(reports.len());
+            for report in reports {
+                let id = report.client_order_id
+                    .ok_or_else(|| anyhow::anyhow!("retained lifecycle report missing client identity"))?;
+                anyhow::ensure!(by_order.insert(id, report).is_none()
+                    && by_venue.insert(report.venue_order_id), "duplicate retained lifecycle identity");
+            }
+
+            let mut facts_by_order = HashMap::<ClientOrderId, Vec<_>>::new();
+            for (source, fact) in self.execution_facts.recovery_rows() {
+                if source != client_id {
+                    continue;
+                }
+                let id = fact.client_order_id
+                    .ok_or_else(|| anyhow::anyhow!("retained execution lacks order identity"))?;
+                anyhow::ensure!(by_order.contains_key(&id),
+                    "retained execution {} lacks lifecycle report", fact.trade_id);
+                facts_by_order.entry(id).or_default().push(fact);
+            }
+
+            for report in reports {
+                let id = report.client_order_id.expect("validated retained client identity");
+                let order = cache.order(&id)
+                    .ok_or_else(|| anyhow::anyhow!("native retained order {id} unavailable"))?;
+                anyhow::ensure!(client.account_id == report.account_id
+                    && client.handles_order_venue(report.instrument_id.venue)
+                    && cache.client_id(&id) == Some(&client_id)
+                    && order.account_id() == Some(report.account_id)
+                    && order.instrument_id() == report.instrument_id
+                    && Some(order.order_side()) == report.order_side
+                    && order.order_type() == report.order_type
+                    && order.time_in_force() == report.time_in_force
+                    && order.quantity() == report.quantity && order.price() == report.price
+                    && order.filled_qty() == report.filled_qty
+                    && (order.venue_order_id() == Some(report.venue_order_id)
+                        || report.order_status == OrderStatus::Rejected && order.venue_order_id().is_none())
+                    && cache.client_order_id(&report.venue_order_id).is_none_or(|owner| *owner == id),
+                    "retained lifecycle {id} conflicts with native identity or applied quantity");
+
+                anyhow::ensure!(report.ts_accepted <= report.ts_last && report.ts_last <= report.ts_init,
+                    "invalid retained lifecycle clocks for {id}");
+                let valid_quantity = match report.order_status {
+                    OrderStatus::Accepted | OrderStatus::Rejected => report.filled_qty.is_zero(),
+                    OrderStatus::PartiallyFilled => report.filled_qty.non_zero() && report.filled_qty < report.quantity,
+                    OrderStatus::Filled => report.filled_qty == report.quantity,
+                    OrderStatus::Canceled => report.filled_qty < report.quantity,
+                    _ => false,
+                };
+                anyhow::ensure!(report.quantity.non_zero() && valid_quantity,
+                    "retained lifecycle status and quantity disagree for {id}");
+                let facts = facts_by_order.remove(&id).unwrap_or_default();
+                let mut total = Quantity::zero(report.filled_qty.precision);
+                let mut trades = HashSet::with_capacity(facts.len());
+                for fact in &facts {
+                    anyhow::ensure!(fact.account_id == report.account_id
+                        && fact.instrument_id == report.instrument_id
+                        && fact.venue_order_id == report.venue_order_id
+                        && Some(fact.order_side) == report.order_side
+                        && fact.ts_event >= report.ts_accepted && fact.ts_event <= report.ts_last,
+                        "retained execution {} outside lifecycle report scope", fact.trade_id);
+                    let state = self.execution_fact_application_state(client_id, fact);
+                    anyhow::ensure!(match state {
+                        ExecutionFactApplicationState::Settled => true,
+                        ExecutionFactApplicationState::FeePending =>
+                            !report.order_status.is_closed()
+                                && !matches!(fact.commission, FillCommission::Final(_)),
+                        _ => false,
+                    }, "retained execution {} unresolved at lifecycle finalization: {state:?}", fact.trade_id);
+                    anyhow::ensure!(trades.insert(fact.trade_id), "duplicate retained execution");
+                    total = total.checked_add(fact.last_qty)
+                        .ok_or_else(|| anyhow::anyhow!("retained lifecycle quantity overflow for {id}"))?;
+                }
+                anyhow::ensure!(total == report.filled_qty,
+                    "retained lifecycle {id} lacks complete execution evidence");
+                for event in order.events() {
+                    match event {
+                        OrderEventAny::Filled(fill) => {
+                            anyhow::ensure!(trades.remove(&fill.trade_id),
+                                "native lifecycle {id} contains an unverified or duplicate fill");
+                        }
+                        OrderEventAny::FillVoided(_) => anyhow::bail!(
+                            "native lifecycle {id} contains a correction; explicit recovery required"),
+                        _ => {}
+                    }
+                }
+                anyhow::ensure!(trades.is_empty(), "retained lifecycle {id} has unapplied trades");
+
+                if order.status() == report.order_status {
+                    continue;
+                }
+                anyhow::ensure!(!order.is_closed(), "closed native order {id} conflicts with broker lifecycle");
+                anyhow::ensure!(report.ts_last >= order.ts_last(),
+                    "retained terminal observation predates native order state for {id}");
+                let event = match report.order_status {
+                    OrderStatus::Canceled if matches!(order.status(), OrderStatus::Accepted
+                        | OrderStatus::PartiallyFilled | OrderStatus::PendingCancel) =>
+                        OrderEventAny::Canceled(OrderCanceled::new(
+                            order.trader_id(), order.strategy_id(), order.instrument_id(), id,
+                            UUID4::new(), report.ts_last, ts_now, true,
+                            order.venue_order_id(), order.account_id(),
+                            report.cancel_reason.as_deref().map(Ustr::from),
+                        )),
+                    OrderStatus::Rejected if order.status() == OrderStatus::Submitted
+                        && order.venue_order_id().is_none() =>
+                        OrderEventAny::Rejected(OrderRejected::new(
+                            order.trader_id(), order.strategy_id(), order.instrument_id(), id,
+                            report.account_id, Ustr::from("BROKER_REJECTED"),
+                            UUID4::new(), report.ts_last, ts_now, true, false,
+                        )),
+                    // Do not infer completion or clear a pending command just
+                    // because a report still describes an active order.
+                    _ => anyhow::bail!("retained lifecycle {id} not fully applied: native {:?}, broker {:?}",
+                        order.status(), report.order_status),
+                };
+                let mut trial = order.cloned();
+                trial.apply(event.clone())?;
+                anyhow::ensure!(trial.status() == report.order_status,
+                    "retained lifecycle transition failed for {id}");
+                planned.push((id, report.order_status, event));
+            }
+        }
+        for (id, status, event) in planned {
+            self.handle_event(&event);
+            let cache = self.cache.borrow();
+            let order = cache.order(&id)
+                .ok_or_else(|| anyhow::anyhow!("native order {id} disappeared during terminal recovery"))?;
+            anyhow::ensure!(order.status() == status
+                && order.events().into_iter().any(|applied| applied == &event),
+                "retained terminal event was not applied for {id}");
+        }
+        Ok(())
+    }
+
+    /// Validate that a startup mass status is complete and belongs to its
+    /// requested execution client and registered account.
+    ///
+    /// # Errors
+    /// Rejects incomplete or incorrectly scoped broker reports.
+    pub fn validate_execution_fact_mass_status(
+        &self,
+        client_id: ClientId,
+        status: &ExecutionMassStatus,
+    ) -> anyhow::Result<()> {
+        let client = self.clients.get(&client_id)
+            .ok_or_else(|| anyhow::anyhow!("execution fact source {client_id} is not registered"))?;
+        anyhow::ensure!(
+            status.client_id == client_id
+                && status.account_id == client.account_id
+                && client.handles_order_venue(status.venue),
+            "startup mass status outside execution fact source {client_id} scope",
+        );
+        anyhow::ensure!(status.reports_complete(),
+            "incomplete startup mass status for execution fact source {client_id}");
+        self.execution_facts.verify_mass_status(client_id, status)?;
+        Ok(())
+    }
+
+    /// Retry recovered observations after clients, instruments and orders are
+    /// available. Does not republish historical observation events.
+    pub fn retry_recovered_execution_facts(&mut self) {
+        use ExecutionFactApplicationState::{Applied, FeePending, Pending, Settled};
+        use nautilus_model::reports::FillCommission;
+        for (client_id, fact) in self.execution_facts.recovery_rows() {
+            if !self.clients.get(&client_id).is_some_and(|client| {
+                client.account_id == fact.account_id
+                    && client.handles_order_venue(fact.instrument_id.venue)
+            }) {
+                log::warn!("Recovered execution {} has no matching registered source", fact.trade_id);
+                continue;
+            }
+            match self.execution_fact_application_state(client_id, &fact) {
+                Settled => continue,
+                FeePending if !matches!(fact.commission, FillCommission::Final(_)) => continue,
+                Applied => {
+                    // The order already records this execution. Replaying its
+                    // quantity could double exposure or bypass snapshot coverage.
+                    log::warn!("Recovered execution {} has incomplete native position evidence",
+                        fact.trade_id);
+                    continue;
+                }
+                Pending | FeePending => {
+                    let batch = nautilus_common::messages::execution::ExecutionFactBatch {
+                        client_id,
+                        facts: vec![fact.clone()],
+                    };
+                    if let Err(error) = self.admit_execution_facts(&batch) {
+                        log::error!("Recovered execution {} durable admission failed: {error:#}", fact.trade_id);
+                        break;
+                    }
+                    self.apply_retained_execution_fact(client_id, &fact);
+                }
+            }
+            match self.execution_fact_application_state(client_id, &fact) {
+                Pending | Applied => log::warn!(
+                    "Recovered execution {} remains unresolved after retry", fact.trade_id),
+                FeePending if matches!(fact.commission, FillCommission::Final(_)) => log::warn!(
+                    "Recovered execution {} has an unresolved final commission", fact.trade_id),
+                _ => {}
+            }
+        }
+    }
+
+    /// Repair financial projections of positions evidenced by recovered facts.
+    /// All candidates are validated before updating the cache.
+    ///
+    /// # Errors
+    /// Rejects replay inconsistencies rather than changing trading exposure.
+    pub fn repair_recovered_financial_projections(&self) -> anyhow::Result<()> {
+        use ExecutionFactApplicationState::{FeePending, Settled};
+        let mut ids = std::collections::HashSet::new();
+        for (client_id, fact) in self.execution_facts.recovery_rows() {
+            if !matches!(self.execution_fact_application_state(client_id, &fact), FeePending | Settled) {
+                continue;
+            }
+            let cache = self.cache.borrow();
+            let Some(order_id) = fact.client_order_id
+                .or_else(|| cache.client_order_id(&fact.venue_order_id).copied())
+            else { continue; };
+            for position in cache.positions(
+                None, Some(&fact.instrument_id), None, Some(&fact.account_id), None,
+            ) {
+                if !position.fill_fragments(order_id, fact.trade_id).is_empty() {
+                    ids.insert(position.id);
+                }
+            }
+        }
+
+        let mut repaired = Vec::new();
+        {
+            let cache = self.cache.borrow();
+            for id in ids {
+                let mut position = cache.position(&id)
+                    .ok_or_else(|| anyhow::anyhow!("recovery position {id} disappeared"))?
+                    .cloned();
+                let (changed, prior) = position.repair_financial_projection()?;
+                if changed {
+                    anyhow::ensure!(prior.is_none() || self.config.carry_replay_events_on_reopen,
+                        "financial repair requires retained archived cycles");
+                    repaired.push((position, prior));
+                }
+            }
+        }
+        if repaired.is_empty() {
+            return Ok(());
+        }
+        {
+            let positions: Vec<_> = repaired.iter().map(|(position, _)| position).collect();
+            self.cache.borrow_mut().update_positions_for_fee_settlement(&positions)?;
+        }
+        for (position, prior) in repaired {
+            self.publish_financial_projection_update(
+                &position, prior, position.ts_last, "execution financial projection repaired",
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuse to activate trading while recovered execution evidence is
+    /// inconsistent. A nonfinal broker fee alone is not a startup failure.
+    ///
+    /// # Errors
+    /// Returns an error for unresolved execution quantity, source ownership,
+    /// or an authoritative commission that has not been applied.
+    pub fn verify_recovered_execution_facts(&self) -> anyhow::Result<()> {
+        use ExecutionFactApplicationState::{Applied, FeePending, Pending, Settled};
+        use nautilus_model::reports::FillCommission;
+        let mut unresolved = 0_usize;
+        let mut examples = Vec::new();
+        for (client_id, fact) in self.execution_facts.recovery_rows() {
+            let source_ok = self.clients.get(&client_id).is_some_and(|client| {
+                client.account_id == fact.account_id
+                    && client.handles_order_venue(fact.instrument_id.venue)
+            });
+            let state = self.execution_fact_application_state(client_id, &fact);
+            let consistent = source_ok && match state {
+                Settled => true,
+                FeePending => !matches!(fact.commission, FillCommission::Final(_)),
+                Pending | Applied => false,
+            };
+            if !consistent {
+                unresolved += 1;
+                if examples.len() < 8 {
+                    examples.push(format!("{client_id}/{}/{}: {state:?} (source_ok={source_ok})",
+                        fact.instrument_id, fact.trade_id));
+                }
+            }
+        }
+        anyhow::ensure!(unresolved == 0,
+            "Unresolved recovered execution facts ({unresolved}): {}", examples.join("; "));
+        Ok(())
+    }
+
+    /// Inspect native execution evidence instead of inferring successful
+    /// application from observation admission or a cache write.
+    /// The returned state concerns in-memory evidence, not durable settlement.
+    #[must_use]
+    pub fn execution_fact_application_state(
+        &self,
+        client_id: ClientId,
+        fact: &nautilus_model::reports::ExecutionFillFact,
+    ) -> ExecutionFactApplicationState {
+        use ExecutionFactApplicationState::{Pending, Applied, FeePending, Settled};
+        use nautilus_model::reports::FillCommission;
+        let cache = self.cache.borrow();
+        let Some(order_id) = fact.client_order_id
+            .or_else(|| cache.client_order_id(&fact.venue_order_id).copied())
+        else { return Pending; };
+        let Some(order) = cache.order(&order_id) else { return Pending; };
+        if cache.client_id(&order_id) != Some(&client_id)
+            || order.account_id() != Some(fact.account_id)
+            || order.instrument_id() != fact.instrument_id
+            || order.venue_order_id() != Some(fact.venue_order_id)
+            || order.order_side() != fact.order_side
+        {
+            return Pending;
+        }
+        let Some(source) = order.events().into_iter().find_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.trade_id == fact.trade_id => Some(fill.clone()),
+            _ => None,
+        }) else { return Pending; };
+        if source.last_qty != fact.last_qty || source.last_px != fact.last_px
+            || source.ts_event != fact.ts_event
+            || source.account_id != fact.account_id
+            || source.instrument_id != fact.instrument_id
+            || source.venue_order_id != fact.venue_order_id
+            || source.client_order_id != order_id
+            || source.order_side != fact.order_side
+            || source.commission.is_some_and(|fee| fact.commission != FillCommission::Final(fee))
+            || order.events().iter().any(|event| matches!(event,
+                OrderEventAny::FillVoided(voided) if voided.trade_id == fact.trade_id))
+        {
+            return Applied;
+        }
+        let mut quantity = Quantity::zero(fact.last_qty.precision);
+        let mut commission: Option<Money> = None;
+        let mut missing_fee = false;
+        let mut seen = std::collections::HashSet::new();
+        for position in cache.positions(
+            None, Some(&fact.instrument_id), None, Some(&fact.account_id), None,
+        ) {
+            for fragment in position.fill_fragments(order_id, fact.trade_id) {
+                if fragment.event_id != source.event_id
+                    && fragment.causation_id != Some(source.event_id)
+                {
+                    continue;
+                }
+                if !seen.insert(fragment.event_id)
+                    || fragment.last_px != fact.last_px
+                    || fragment.order_side != fact.order_side
+                    || fragment.ts_event != fact.ts_event
+                    || fragment.account_id != fact.account_id
+                    || fragment.instrument_id != fact.instrument_id
+                    || fragment.venue_order_id != fact.venue_order_id
+                {
+                    return Applied;
+                }
+                let Some(total) = quantity.checked_add(fragment.last_qty) else { return Applied; };
+                quantity = total;
+                match (commission, fragment.commission) {
+                    (_, None) => missing_fee = true,
+                    (None, Some(fee)) => commission = Some(fee),
+                    (Some(total), Some(fee)) => {
+                        let Some(sum) = total.checked_add(fee) else { return Applied; };
+                        commission = Some(sum);
+                    }
+                }
+            }
+        }
+        if quantity != fact.last_qty {
+            return Applied;
+        }
+        match fact.commission {
+            FillCommission::Final(fee) if !missing_fee && commission == Some(fee) => {
+                let Some(account) = cache.account(&fact.account_id) else { return FeePending; };
+                if account.calculated_account_state() && source.commission.is_none() {
+                    let key = Self::deferred_fee_key(fact.instrument_id, fact.trade_id);
+                    if account.deferred_commission_posting(&key) != Some(fee) {
+                        return FeePending;
+                    }
+                }
+                Settled
+            }
+            FillCommission::Unknown | FillCommission::Provisional(_) if commission.is_some() => Applied,
+            _ => FeePending,
+        }
+    }
+
+    fn apply_retained_execution_fact(
+        &mut self,
+        client_id: ClientId,
+        fact: &nautilus_model::reports::ExecutionFillFact,
+    ) {
+        let Ok(report) = fact.clone().into_final_report() else {
+            self.apply_observed_quantity_without_fee(client_id, fact);
+            return;
+        };
+        let ready = {
+            let cache = self.cache.borrow();
+            let order = report.client_order_id
+                .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
+                .and_then(|id| cache.order(&id));
+            order.is_some_and(|order| {
+                (matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+                    || (order.status() == OrderStatus::PendingCancel && report.last_qty <= order.leaves_qty()))
+                    && order.account_id() == Some(report.account_id)
+                    && order.instrument_id() == report.instrument_id
+                    && order.venue_order_id() == Some(report.venue_order_id)
+                    && order.order_side() == report.order_side
+                    && cache.client_id(&order.client_order_id()) == Some(&client_id)
+                    && !order.trade_ids().iter().any(|id| **id == report.trade_id)
+            })
+        };
+        if ready {
+            // The canonical fact already passed durable admission.
+            self.reconcile_verified_fill_report(&report);
+        } else if let Err(error) = self.finalize_observed_position_fee(client_id, &report) {
+            log::warn!("Deferred execution fee reconciliation: {error:#}");
+        }
+    }
+
+    // Admit equity fills, including retained NETTING reversals and first
+    // virtual HEDGING reversals. Never reverse a reduce-only order.
+    fn apply_observed_quantity_without_fee(
+        &mut self,
+        client_id: ClientId,
+        fact: &nautilus_model::reports::ExecutionFillFact,
+    ) {
+        let fill = {
+            let cache = self.cache.borrow();
+            let Some(order_id) = fact.client_order_id
+                .or_else(|| cache.client_order_id(&fact.venue_order_id).copied())
+            else { return; };
+            let Some(order) = cache.order(&order_id) else { return; };
+            if !matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+                || cache.client_id(&order_id) != Some(&client_id)
+                || order.account_id() != Some(fact.account_id)
+                || order.instrument_id() != fact.instrument_id
+                || order.venue_order_id() != Some(fact.venue_order_id)
+                || order.order_side() != fact.order_side
+                || order.trade_ids().iter().any(|id| **id == fact.trade_id)
+                || fact.last_qty > order.leaves_qty()
+            {
+                return;
+            }
+            let Some(instrument) = cache.instrument(&fact.instrument_id) else { return; };
+            if !matches!(&*instrument, InstrumentAny::Equity(_))
+                || !cache.account(&fact.account_id).is_some_and(|account| {
+                    matches!(&*account, nautilus_model::accounts::AccountAny::Cash(_) | nautilus_model::accounts::AccountAny::Margin(_))
+                        && if account.calculated_account_state() {
+                            !cache.has_backing()
+                        } else {
+                            cache.supports_atomic_position_fee_settlement()
+                        }
+                })
+            {
+                // Calculated accounts can settle deferred fees in memory.
+                // Persistent accounts remain fenced until the account/position
+                // write protocol guarantees recovery of fee posting evidence.
+                return;
+            }
+            let oms_type = cache.resolve_oms_type(order.strategy_id(), Some(client_id));
+            let indexed = if oms_type == OmsType::Hedging {
+                match cache.hedging_flip_position_ids(order_id) {
+                    Ok(Some(ids)) => Some(ids[1]),
+                    Ok(None) => cache.position_id(&order_id).copied(),
+                    Err(error) => {
+                        log::warn!("Cannot route deferred-fee hedging fill: {error}");
+                        return;
+                    }
+                }
+            } else {
+                cache.position_id(&order_id).copied()
+            };
+            let position_id = match indexed {
+                Some(id) => Some(id),
+                None if !order.strategy_id().is_external()
+                    && oms_type == OmsType::Netting
+                    && order.exec_spawn_id().is_none() =>
+                {
+                    Some(netting_position_id(fact.instrument_id, order.strategy_id()))
+                }
+                None if !order.strategy_id().is_external()
+                    && oms_type == OmsType::Hedging
+                    && !order.is_reduce_only()
+                    && order.exec_spawn_id().is_none() =>
+                {
+                    // Existing unindexed venue positions need explicit ownership
+                    // reconciliation; new positions use the native generator.
+                    if fact.venue_position_id.is_some_and(|id| cache.position(&id).is_some()) {
+                        return;
+                    }
+                    fact.venue_position_id
+                }
+                None => return,
+            };
+            if fact.venue_position_id.is_some_and(|id| Some(id) != position_id) {
+                return;
+            }
+            if let Some(position) = position_id.and_then(|id| cache.position(&id)) {
+                let position_id = position.id;
+                let retained_netting = self.config.carry_replay_events_on_reopen
+                    && cache.oms_type(&position_id) == Some(OmsType::Netting)
+                    && cache.resolve_oms_type(order.strategy_id(), Some(client_id)) == OmsType::Netting;
+                if (!position.is_open() && (!retained_netting || order.is_reduce_only()))
+                    || position.account_id != fact.account_id
+                    || position.instrument_id != fact.instrument_id
+                    || (position.is_opposite_side(fact.order_side)
+                        && fact.last_qty > position.quantity
+                        && (order.is_reduce_only()
+                            || !(retained_netting
+                                || (oms_type == OmsType::Hedging
+                                    && cache.oms_type(&position_id) == Some(OmsType::Hedging)
+                                    && position_id.is_virtual()
+                                    && matches!(cache.hedging_flip_position_ids(order_id), Ok(None))))))
+                    || (order.is_reduce_only() && !position.is_opposite_side(fact.order_side))
+                    || (!retained_netting
+                        && position.replay_closed_cycles().map_or(true, |cycles| !cycles.is_empty()))
+                    || position.has_replay_trade_id(fact.trade_id)
+                {
+                    return;
+                }
+            } else if indexed.is_some()
+                || order.is_reduce_only()
+                || !matches!(oms_type, OmsType::Netting | OmsType::Hedging)
+                || order.strategy_id().is_external()
+            {
+                return;
+            }
+            OrderFilled::new(
+                order.trader_id(), order.strategy_id(), fact.instrument_id, order_id,
+                fact.venue_order_id, fact.account_id, fact.trade_id, fact.order_side,
+                order.order_type(), fact.last_qty, fact.last_px, instrument.quote_currency(),
+                fact.liquidity_side, UUID4::new(), fact.ts_event, fact.ts_init, true,
+                position_id, None, None,
+            )
+        };
+        // Only this path may apply a quantity-only fill: it has already
+        // checked the deferred-fee instrument, account and position constraints.
+        self.handle_event_with_fact_authority(&OrderEventAny::Filled(fill), true);
+    }
+
+    // Prepare both HEDGING fragments before updating either position. Reuse
+    // native fill splitting so commission rounding matches normal execution.
+    fn prepare_hedging_deferred_fee(
+        &self,
+        client_id: ClientId,
+        report: &FillReport,
+    ) -> anyhow::Result<Vec<(Position, Option<Money>)>> {
+        let cache = self.cache.borrow();
+        let Some(order_id) = report.client_order_id
+            .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
+        else { return Ok(Vec::new()); };
+        let Some(order) = cache.order(&order_id) else { return Ok(Vec::new()); };
+        if cache.client_id(&order_id) != Some(&client_id)
+            || cache.resolve_oms_type(order.strategy_id(), Some(client_id)) != OmsType::Hedging
+            || order.account_id() != Some(report.account_id)
+            || order.instrument_id() != report.instrument_id
+            || order.venue_order_id() != Some(report.venue_order_id)
+            || order.order_side() != report.order_side
+        {
+            return Ok(Vec::new());
+        }
+        let Some(source) = order.events().into_iter().find_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.trade_id == report.trade_id => Some(fill.clone()),
+            _ => None,
+        }) else { return Ok(Vec::new()); };
+        if source.last_qty != report.last_qty || source.last_px != report.last_px
+            || source.ts_event != report.ts_event || source.commission.is_some()
+        {
+            return Ok(Vec::new());
+        }
+        // Resolve historical fragments by execution provenance rather than the
+        // order's current flip pair: subsequent orders may have moved exposure.
+        let candidates = cache.positions(
+            None, Some(&report.instrument_id), Some(&order.strategy_id()),
+            Some(&report.account_id), None,
+        );
+        let mut closing_id = None;
+        let mut opening_id = None;
+        for position in candidates {
+            for fragment in position.fill_fragments(order_id, report.trade_id) {
+                let target = if fragment.event_id == source.event_id {
+                    &mut closing_id
+                } else if fragment.causation_id == Some(source.event_id) {
+                    &mut opening_id
+                } else {
+                    continue;
+                };
+                anyhow::ensure!(target.replace(position.id).is_none(),
+                    "ambiguous hedging execution provenance");
+            }
+        }
+        let (Some(closing_id), Some(opening_id)) = (closing_id, opening_id)
+        else { return Ok(Vec::new()); };
+        if closing_id == opening_id {
+            return Ok(Vec::new());
+        }
+        let Some(closing) = cache.position(&closing_id) else { return Ok(Vec::new()); };
+        let Some(opening) = cache.position(&opening_id) else { return Ok(Vec::new()); };
+        let closing_fragments = closing.fill_fragments(order_id, report.trade_id);
+        let opening_fragments = opening.fill_fragments(order_id, report.trade_id);
+        let ([first], [second]) = (closing_fragments.as_slice(), opening_fragments.as_slice())
+        else { return Ok(Vec::new()); };
+        anyhow::ensure!(
+            closing.id != opening.id && first.event_id == source.event_id
+                && second.causation_id == Some(source.event_id)
+                && [*first, *second].iter().all(|fill| {
+                    fill.account_id == report.account_id
+                        && fill.instrument_id == report.instrument_id
+                        && fill.venue_order_id == report.venue_order_id
+                        && fill.order_side == report.order_side
+                        && fill.last_px == report.last_px && fill.ts_event == report.ts_event
+                })
+                && first.last_qty.checked_add(second.last_qty) == Some(report.last_qty),
+            "invalid hedging execution fragments",
+        );
+        if first.commission.is_some() && second.commission.is_some()
+            && !Self::needs_deferred_cash_posting(&cache, report)
+        {
+            return Ok(Vec::new());
+        }
+        let mut source = source;
+        source.commission = Some(report.commission);
+        let (first_fee, second_fee) = source.split_for_position_flip(
+            first.last_qty, Some(opening.id), second.event_id,
+        )?;
+        let mut results = Vec::with_capacity(2);
+        for (mut position, fee) in [
+            (closing.cloned(), first_fee.commission),
+            (opening.cloned(), second_fee.commission),
+        ] {
+            let fee = fee.ok_or_else(|| anyhow::anyhow!("missing allocated commission"))?;
+            let prior = position.finalize_execution_commission(order_id, report.trade_id, fee)?;
+            anyhow::ensure!(prior.is_none() || self.config.carry_replay_events_on_reopen,
+                "archived cycles require retained replay history");
+            results.push((position, prior));
+        }
+        Ok(results)
+    }
+
+    // Reconcile deferred fees across retained execution fragments and cycles.
+    fn finalize_observed_position_fee(
+        &self,
+        client_id: ClientId,
+        report: &FillReport,
+    ) -> anyhow::Result<()> {
+        if !self.cache.borrow().account(&report.account_id).is_some_and(|account| {
+            matches!(&*account, nautilus_model::accounts::AccountAny::Cash(_) | nautilus_model::accounts::AccountAny::Margin(_))
+        }) {
+            return Ok(());
+        }
+        let hedging = self.prepare_hedging_deferred_fee(client_id, report)?;
+        if !hedging.is_empty() {
+            {
+                let positions: Vec<_> = hedging.iter().map(|(position, _)| position).collect();
+                self.commit_observed_fee_settlement(client_id, report, &positions)?;
+            }
+            for (position, prior) in hedging {
+                self.publish_observed_fee_position(&position, prior, report);
+            }
+            return Ok(());
+        }
+        let (mut position, order_id) = {
+            let cache = self.cache.borrow();
+            let Some(order_id) = report.client_order_id
+                .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
+            else { return Ok(()); };
+            let Some(order) = cache.order(&order_id) else { return Ok(()); };
+            if cache.client_id(&order_id) != Some(&client_id)
+                || order.account_id() != Some(report.account_id)
+                || order.instrument_id() != report.instrument_id
+                || order.venue_order_id() != Some(report.venue_order_id)
+                || order.order_side() != report.order_side
+            {
+                return Ok(());
+            }
+            let Some(source) = order.events().into_iter().find_map(|event| match event {
+                OrderEventAny::Filled(fill) if fill.trade_id == report.trade_id => Some(fill.clone()),
+                _ => None,
+            }) else { return Ok(()); };
+            if source.commission.is_some() || source.last_qty != report.last_qty
+                || source.last_px != report.last_px || source.ts_event != report.ts_event
+            {
+                return Ok(());
+            }
+            let position_id = if cache.resolve_oms_type(order.strategy_id(), Some(client_id)) == OmsType::Hedging {
+                let source_id = order.events().into_iter().find_map(|event| match event {
+                    OrderEventAny::Filled(fill) if fill.trade_id == report.trade_id => fill.position_id,
+                    _ => None,
+                });
+                source_id.or_else(|| cache.position_id(&order_id).copied())
+            } else {
+                cache.position_id(&order_id).copied()
+            };
+            let Some(position_id) = position_id else { return Ok(()); };
+            let Some(position) = cache.position(&position_id) else { return Ok(()); };
+            if position.account_id != report.account_id {
+                return Ok(());
+            }
+            let fragments = position.fill_fragments(order_id, report.trade_id);
+            if fragments.is_empty() || fragments.len() > 2
+                || (fragments.iter().all(|fill| fill.commission.is_some())
+                    && !Self::needs_deferred_cash_posting(&cache, report))
+                || fragments.iter().any(|fill| {
+                    (fill.event_id != source.event_id
+                        && fill.causation_id != Some(source.event_id))
+                        || fill.account_id != report.account_id
+                        || fill.instrument_id != report.instrument_id
+                        || fill.venue_order_id != report.venue_order_id
+                        || fill.last_px != report.last_px
+                        || fill.order_side != report.order_side
+                        || fill.ts_event != report.ts_event
+                })
+            {
+                return Ok(());
+            }
+            let total = fragments.iter().try_fold(
+                Quantity::zero(report.last_qty.precision),
+                |total, fill| total.checked_add(fill.last_qty),
+            );
+            if total != Some(report.last_qty) {
+                return Ok(());
+            }
+            if !self.config.carry_replay_events_on_reopen
+                && (fragments.len() != 1
+                    || !position.events.iter().any(|event| event.event_id == fragments[0].event_id))
+            {
+                return Ok(());
+            }
+            (position.cloned(), order_id)
+        };
+
+        let prior_cycles = position.finalize_execution_commission(
+            order_id, report.trade_id, report.commission,
+        )?;
+        anyhow::ensure!(
+            prior_cycles.is_none() || self.config.carry_replay_events_on_reopen,
+            "archived cycles require retained replay history",
+        );
+        self.commit_observed_fee_settlement(client_id, report, &[&position])?;
+        self.publish_observed_fee_position(&position, prior_cycles, report);
+        Ok(())
+    }
+
+    // A fully commissioned position is not necessarily a fully settled
+    // execution. Retry only when the calculated account lacks matching
+    // posting evidence; the commit path independently checks the original
+    // commission-free order event and rejects conflicting receipt amounts.
+    fn needs_deferred_cash_posting(cache: &Cache, report: &FillReport) -> bool {
+        cache.account(&report.account_id).is_some_and(|account| {
+            account.calculated_account_state()
+                && account.deferred_commission_posting(
+                    &Self::deferred_fee_key(report.instrument_id, report.trade_id),
+                ) != Some(report.commission)
+        })
+    }
+
+    // Prepare the cash posting before changing any positions. Keep broker
+    // balances authoritative for accounts whose state is externally reported.
+    fn commit_observed_fee_settlement(
+        &self,
+        client_id: ClientId,
+        report: &FillReport,
+        positions: &[&Position],
+    ) -> anyhow::Result<()> {
+        let mut account = {
+            let cache = self.cache.borrow();
+            let account = cache.account(&report.account_id)
+                .ok_or_else(|| anyhow::anyhow!("missing fee settlement account"))?;
+            if !account.calculated_account_state() {
+                drop(account);
+                drop(cache);
+                return self.cache.borrow_mut().update_positions_for_fee_settlement(positions);
+            }
+            let order_id = report.client_order_id
+                .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
+                .ok_or_else(|| anyhow::anyhow!("missing fee settlement order identity"))?;
+            let order = cache.order(&order_id)
+                .ok_or_else(|| anyhow::anyhow!("missing fee settlement order"))?;
+            anyhow::ensure!(cache.client_id(&order_id) == Some(&client_id)
+                && order.account_id() == Some(report.account_id)
+                && order.instrument_id() == report.instrument_id
+                && order.venue_order_id() == Some(report.venue_order_id)
+                && order.order_side() == report.order_side,
+                "fee settlement order ownership mismatch");
+            anyhow::ensure!(order.events().iter().any(|event| {
+                matches!(event, OrderEventAny::Filled(fill)
+                    if fill.trade_id == report.trade_id
+                        && fill.commission.is_none()
+                        && fill.last_qty == report.last_qty
+                        && fill.last_px == report.last_px
+                        && fill.ts_event == report.ts_event)
+            }), "fee-only posting requires original execution without commission");
+            account.cloned()
+        };
+        let key = Self::deferred_fee_key(report.instrument_id, report.trade_id);
+        let ts_init = self.clock.borrow().timestamp_ns();
+        let state = account.settle_deferred_commission(&key, report.commission, ts_init)?;
+        self.cache.borrow_mut().update_account_and_positions_for_fee_settlement(account, positions)?;
+        if let Some(state) = state {
+            msgbus::publish_account_state(format!("events.account.{}", state.account_id).into(), &state);
+        }
+        Ok(())
+    }
+
+    fn deferred_fee_key(instrument_id: InstrumentId, trade_id: TradeId) -> String {
+        nautilus_model::reports::deferred_execution_fee_key(instrument_id, trade_id)
+    }
+
+    fn publish_observed_fee_position(
+        &self,
+        position: &Position,
+        prior_cycles: Option<Money>,
+        report: &FillReport,
+    ) {
+        self.publish_financial_projection_update(
+            position, prior_cycles, report.ts_event, "execution commission finalized",
+        );
+    }
+
+    fn publish_financial_projection_update(
+        &self,
+        position: &Position,
+        prior_cycles: Option<Money>,
+        ts_event: UnixNanos,
+        reason: &str,
+    ) {
+        if prior_cycles.is_some() {
+            self.cache.borrow_mut().settle_position_snapshots(position, prior_cycles);
+        }
+        if self.config.snapshot_positions {
+            self.create_position_state_snapshot(position, false);
+        }
+        let ts_init = self.clock.borrow().timestamp_ns();
+        let event = nautilus_model::events::PositionAdjusted::new(
+            position.trader_id, position.strategy_id, position.instrument_id,
+            position.id, position.account_id,
+            nautilus_model::enums::PositionAdjustmentType::Commission,
+            None, None, Some(Ustr::from(reason)),
+            UUID4::new(), ts_event, ts_init,
+        );
+        self.publish_position_events(vec![PositionEvent::PositionAdjusted(event)]);
     }
 
     /// Reconciles an order status report received at runtime.
@@ -1562,6 +2837,16 @@ impl ExecutionEngine {
     /// Replayed fills update their orders only when a cached synthetic correction already covers
     /// them. Standalone reports check all strategies for the instrument and account.
     pub fn reconcile_fill_report(&mut self, report: &FillReport) {
+        if let Err(error) = self.verify_fact_backed_reports(None, std::slice::from_ref(report)) {
+            log::warn!("Legacy fill report rejected for {}: {error:#}", report.trade_id);
+            return;
+        }
+        self.reconcile_verified_fill_report(report);
+    }
+
+    // Only the fact-application path or the legacy-report preflight may
+    // enter this implementation.
+    fn reconcile_verified_fill_report(&mut self, report: &FillReport) {
         msgbus::publish_any(
             MessagingSwitchboard::reconciliation_raw_fill_report_topic(),
             report,
@@ -1647,6 +2932,96 @@ impl ExecutionEngine {
         }
     }
 
+    // Resolve ownership without using an untrusted report to claim a new
+    // order. Detect either alias pointing to a fact-gated client even when
+    // the report supplies a conflicting account or instrument.
+    fn fact_gated_report_owner(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        client_order_id: Option<ClientOrderId>,
+        venue_order_id: VenueOrderId,
+    ) -> anyhow::Result<Option<(ClientId, ClientOrderId)>> {
+        let cache = self.cache.borrow();
+        let mapped = cache.client_order_id(&venue_order_id).copied();
+        let gated_scope = self.clients.values().any(|client|
+            client.requires_durable_execution_facts() && client.account_id == account_id
+                && client.handles_order_venue(instrument_id.venue));
+        let gated_owner = [client_order_id, mapped].into_iter().flatten().any(|order_id|
+            cache.client_id(&order_id).and_then(|id| self.clients.get(id))
+                .is_some_and(|client| client.requires_durable_execution_facts()));
+        if !gated_scope && !gated_owner {
+            return Ok(None);
+        }
+        anyhow::ensure!(client_order_id.is_none() || mapped.is_none() || client_order_id == mapped,
+            "conflicting fact-gated order aliases");
+        let order_id = client_order_id.or(mapped)
+            .ok_or_else(|| anyhow::anyhow!("fact-gated report requires a retained native order"))?;
+        let order = cache.order(&order_id)
+            .ok_or_else(|| anyhow::anyhow!("fact-gated report cannot bootstrap an external order"))?;
+        let client_id = cache.client_id(&order_id).copied()
+            .ok_or_else(|| anyhow::anyhow!("fact-gated report requires retained client ownership"))?;
+        let client = self.clients.get(&client_id)
+            .ok_or_else(|| anyhow::anyhow!("fact-gated report source is not registered"))?;
+        anyhow::ensure!(client.requires_durable_execution_facts()
+            && client.account_id == account_id && client.handles_order_venue(instrument_id.venue)
+            && order.account_id() == Some(account_id) && order.instrument_id() == instrument_id
+            && order.venue_order_id().is_none_or(|id| id == venue_order_id),
+            "fact-gated report conflicts with native order ownership");
+        Ok(Some((client_id, order_id)))
+    }
+
+    // Validate the entire protected bundle before any acceptance, fill, or
+    // terminal status mutation. Even restored facts must pass the durable
+    // barrier again; legacy v1 checkpoints alone are not acknowledgements.
+    fn verify_fact_backed_reports(
+        &mut self,
+        order_report: Option<&OrderStatusReport>,
+        fills: &[FillReport],
+    ) -> anyhow::Result<()> {
+        if fills.is_empty() {
+            return Ok(());
+        }
+        let bundle_owner = order_report.map(|report| self.fact_gated_report_owner(
+            report.account_id, report.instrument_id, report.client_order_id, report.venue_order_id,
+        )).transpose()?.flatten();
+        let mut source = None;
+        let mut facts = Vec::new();
+        for fill in fills {
+            let owner = self.fact_gated_report_owner(
+                fill.account_id, fill.instrument_id, fill.client_order_id, fill.venue_order_id,
+            )?;
+            if order_report.is_some() {
+                anyhow::ensure!(bundle_owner == owner,
+                    "legacy bundle crosses fact-gated order ownership");
+            }
+            let Some((client_id, order_id)) = owner else { continue; };
+            if let Some(report) = order_report {
+                anyhow::ensure!(fill.account_id == report.account_id
+                    && fill.instrument_id == report.instrument_id
+                    && fill.venue_order_id == report.venue_order_id
+                    && Some(fill.order_side) == report.order_side,
+                    "legacy bundle fill conflicts with order report identity");
+            }
+            {
+                let cache = self.cache.borrow();
+                let order = cache.order(&order_id)
+                    .ok_or_else(|| anyhow::anyhow!("missing fact-gated order"))?;
+                anyhow::ensure!(order.order_side() == fill.order_side,
+                    "legacy fill conflicts with native order side");
+            }
+            anyhow::ensure!(source.is_none_or(|id| id == client_id),
+                "legacy fill bundle contains multiple execution sources");
+            source = Some(client_id);
+            facts.push(self.execution_facts.verified_final_report(client_id, order_id, fill)?);
+        }
+        if let Some(client_id) = source {
+            let batch = nautilus_common::messages::execution::ExecutionFactBatch { client_id, facts };
+            self.admit_execution_facts(&batch)?;
+        }
+        Ok(())
+    }
+
     fn raised_order_for_reconciliation_overfill(
         &mut self,
         order: &OrderAny,
@@ -1729,6 +3104,10 @@ impl ExecutionEngine {
         fills: &[FillReport],
         is_snapshot: bool,
     ) {
+        if let Err(error) = self.verify_fact_backed_reports(Some(report), fills) {
+            log::warn!("Legacy order/fill bundle rejected for {}: {error:#}", report.venue_order_id);
+            return;
+        }
         msgbus::publish_any(
             MessagingSwitchboard::reconciliation_raw_order_status_report_topic(),
             report,
@@ -2185,6 +3564,7 @@ impl ExecutionEngine {
 
         self.cache.borrow_mut().reset();
         self.pos_id_generator.reset();
+        self.execution_facts.clear();
 
         self.stop_snapshot_timer();
         self.stop_purge_timers();
@@ -2213,11 +3593,150 @@ impl ExecutionEngine {
         log::info!("Disposed");
     }
 
+    /// Register an isolated dated bond cancellation route.
+    ///
+    /// # Errors
+    /// Rejects missing/non-bond instruments and duplicate registration.
+    pub fn register_bond_cancel_route(&mut self, instrument: InstrumentId, route: BondCancelRoute)
+        -> anyhow::Result<()> {
+        anyhow::ensure!(self.cache.borrow().instrument(&instrument).is_some_and(|i|
+            i.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
+            && !self.bond_cancel_routes.contains_key(&instrument) && !self.has_mixed_cancel_route(instrument),
+            "invalid or duplicate bond cancel route");
+        self.bond_cancel_routes.insert(instrument, route);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn has_bond_cancel_route(&self, instrument: InstrumentId) -> bool {
+        self.bond_cancel_routes.contains_key(&instrument)
+    }
+
+    /// Register the dedicated financial owner for cancellations of one futures contract.
+    pub fn register_futures_cancel_route(&mut self, instrument: InstrumentId, route: BondCancelRoute)
+        -> anyhow::Result<()> {
+        anyhow::ensure!(self.cache.borrow().instrument(&instrument).is_some_and(|i|
+            i.instrument_class() == nautilus_model::enums::InstrumentClass::Future)
+            && !self.futures_cancel_routes.contains_key(&instrument) && !self.has_mixed_cancel_route(instrument),
+            "invalid or duplicate futures cancel route");
+        self.futures_cancel_routes.insert(instrument, route);
+        Ok(())
+    }
+
+    pub fn has_futures_cancel_route(&self, instrument: InstrumentId) -> bool {
+        self.futures_cancel_routes.contains_key(&instrument)
+    }
+
+    /// Register the exclusive mixed financial cancellation owner.
+    ///
+    /// # Errors
+    /// Rejects missing/unsupported instruments or conflicting routes.
+    pub fn register_mixed_cancel_route(&mut self, instrument: InstrumentId, route: BondCancelRoute)
+        -> anyhow::Result<()> {
+        use nautilus_model::enums::InstrumentClass;
+        anyhow::ensure!(self.cache.borrow().instrument(&instrument).is_some_and(|i|
+            matches!(i.instrument_class(), InstrumentClass::Spot | InstrumentClass::Bond
+                | InstrumentClass::Future | InstrumentClass::Option))
+            && !self.has_mixed_cancel_route(instrument) && !self.has_bond_cancel_route(instrument)
+            && !self.has_futures_cancel_route(instrument), "invalid or conflicting mixed cancel route");
+        self.mixed_cancel_routes.insert(instrument, route);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn has_mixed_cancel_route(&self, instrument: InstrumentId) -> bool {
+        self.mixed_cancel_routes.contains_key(&instrument)
+    }
+
+    fn reject_bond_cancel(&self, command: &CancelOrder, reason: &str) {
+        let order = self.cache.borrow().order_owned(&command.client_order_id);
+        let Some(order) = order else { return; };
+        if !order.is_pending_cancel() || order.strategy_id() != command.strategy_id
+            || order.trader_id() != command.trader_id || order.instrument_id() != command.instrument_id {
+            return;
+        }
+        let now = self.clock.borrow().timestamp_ns();
+        let event = OrderEventAny::CancelRejected(nautilus_model::events::OrderCancelRejected::new(
+            order.trader_id(), order.strategy_id(), order.instrument_id(), order.client_order_id(),
+            reason.into(), UUID4::new(), now, now, false, order.venue_order_id(), order.account_id(),
+        ));
+        if self.update_cached_order(order.client_order_id(), &event, false).is_some() {
+            self.publish_order_event(&event);
+        }
+    }
+
     fn execute_command(&self, command: TradingCommand) {
         self.command_count.set(self.command_count.get() + 1);
 
         if self.config.debug {
             log::debug!("{RECV}{CMD} {command}");
+        }
+
+        if let TradingCommand::CancelOrder(cmd) = &command
+            && let Some(route) = self.mixed_cancel_routes.get(&cmd.instrument_id)
+        {
+            if let Err(error) = route(cmd) {
+                self.reject_bond_cancel(cmd, &format!("{error:#}"));
+            }
+            return;
+        }
+
+        // Refuse alternate execution entry points on mixed-owned instruments.
+        // QueryAccount is the sole command without an instrument identifier.
+        let mixed_owned = match &command {
+            TradingCommand::QueryAccount(_) => false,
+            TradingCommand::SubmitOrderList(cmd) => self.has_mixed_cancel_route(cmd.instrument_id)
+                || cmd.order_inits.iter().any(|init| self.has_mixed_cancel_route(init.instrument_id)),
+            TradingCommand::ModifyOrders(cmd) => self.has_mixed_cancel_route(cmd.instrument_id)
+                || cmd.modifies.iter().any(|child| self.has_mixed_cancel_route(child.instrument_id)),
+            TradingCommand::CancelOrders(cmd) => self.has_mixed_cancel_route(cmd.instrument_id)
+                || cmd.cancels.iter().any(|child| self.has_mixed_cancel_route(child.instrument_id)),
+            _ => self.has_mixed_cancel_route(command.instrument_id()),
+        };
+        if mixed_owned {
+            let reason = "Mixed financial owner requires individual risk-routed submit or cancel";
+            match &command {
+                TradingCommand::SubmitOrder(_) | TradingCommand::SubmitOrderList(_) => {
+                    if matches!(self.validate_submission(&command), SubmissionValidationResult::Valid) {
+                        self.deny_unroutable_command(command);
+                    }
+                }
+                TradingCommand::ModifyOrder(cmd) => self.deny_modify_command(cmd, reason),
+                TradingCommand::ModifyOrders(cmd) => {
+                    for child in &cmd.modifies { self.deny_modify_command(child, reason); }
+                }
+                TradingCommand::CancelOrders(cmd) => {
+                    for child in &cmd.cancels { self.deny_cancel_command(child, reason); }
+                }
+                _ => log::warn!("{reason}"),
+            }
+            return;
+        }
+
+        if let TradingCommand::CancelOrder(cmd) = &command
+            && let Some(route) = self.futures_cancel_routes.get(&cmd.instrument_id)
+        {
+            if let Err(error) = route(cmd) {
+                self.reject_bond_cancel(cmd, &format!("{error:#}"));
+            }
+            return;
+        }
+
+        let is_bond_cancel = match &command {
+            TradingCommand::CancelOrder(cmd) => self.cache.borrow().instrument(&cmd.instrument_id)
+                .is_some_and(|i| i.instrument_class() == nautilus_model::enums::InstrumentClass::Bond),
+            _ => false,
+        };
+        if let TradingCommand::CancelOrder(cmd) = &command
+            && is_bond_cancel
+        {
+            let result = self.bond_cancel_routes.get(&cmd.instrument_id)
+                .ok_or_else(|| anyhow::anyhow!("No dated bond cancel route"))
+                .and_then(|route| route(cmd));
+            if let Err(error) = result {
+                self.reject_bond_cancel(cmd, &format!("{error:#}"));
+            }
+            return;
         }
 
         match self.validate_submission(&command) {
@@ -3168,6 +4687,10 @@ impl ExecutionEngine {
     }
 
     fn handle_event(&mut self, event: &OrderEventAny) {
+        self.handle_event_with_fact_authority(event, false);
+    }
+
+    fn handle_event_with_fact_authority(&mut self, event: &OrderEventAny, allow_nonfinal: bool) {
         let application = match event {
             OrderEventAny::Filled(fill)
                 if fill.reconciliation && self.fill_precedes_reconciliation_snapshot(fill) =>
@@ -3177,7 +4700,7 @@ impl ExecutionEngine {
             _ => PositionApplication::Apply,
         };
 
-        self.handle_event_with_position_application(event, application);
+        self.handle_event_with_position_application_authority(event, application, allow_nonfinal);
     }
 
     fn fill_precedes_reconciliation_snapshot(&self, fill: &OrderFilled) -> bool {
@@ -3228,12 +4751,117 @@ impl ExecutionEngine {
             .is_some_and(|position| is_covered(&position))
     }
 
+    // All native fills, including reconciliation-generated and synthetic
+    // events, enter through the same gate before changing any projections.
+    fn verify_fact_gated_event(
+        &mut self,
+        event: &OrderEventAny,
+        application: &PositionApplication,
+        allow_nonfinal: bool,
+    ) -> anyhow::Result<()> {
+        use nautilus_model::reports::FillCommission;
+        let fill = match event {
+            OrderEventAny::Filled(fill) => fill,
+            OrderEventAny::FillVoided(voided) => {
+                let owner = self.fact_gated_report_owner(
+                    voided.account_id, voided.instrument_id, Some(voided.client_order_id),
+                    voided.venue_order_id,
+                )?;
+                anyhow::ensure!(owner.is_none(),
+                    "fact-gated execution correction requires explicit journal reconciliation");
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        let Some((client_id, order_id)) = self.fact_gated_report_owner(
+            fill.account_id, fill.instrument_id, Some(fill.client_order_id), fill.venue_order_id,
+        )? else {
+            return Ok(());
+        };
+        anyhow::ensure!(matches!(application, PositionApplication::Apply),
+            "fact-gated execution cannot be projected without position accounting");
+        {
+            let cache = self.cache.borrow();
+            let order = cache.order(&order_id)
+                .ok_or_else(|| anyhow::anyhow!("missing fact-gated order"))?;
+            let instrument = cache.instrument(&fill.instrument_id)
+                .ok_or_else(|| anyhow::anyhow!("missing fact-gated instrument"))?;
+            anyhow::ensure!(fill.trader_id == order.trader_id()
+                && fill.strategy_id == order.strategy_id()
+                && fill.order_side == order.order_side()
+                && fill.order_type == order.order_type()
+                && order.venue_order_id() == Some(fill.venue_order_id)
+                && fill.currency == instrument.quote_currency()
+                && fill.causation_id.is_none()
+                && fill.info.is_none()
+                && !is_synthetic_position_fill(&cache, fill)
+                && !is_fill_price_restatement(&order, fill),
+                "native event conflicts with fact-gated order or carries synthetic/correction metadata");
+        }
+        let (source, fact) = self.execution_facts.retained_fill(
+            fill.account_id, fill.instrument_id, fill.trade_id,
+        ).ok_or_else(|| anyhow::anyhow!("missing independently admitted execution fact"))?;
+        anyhow::ensure!(*source == client_id
+            && fact.client_order_id.is_none_or(|id| id == order_id)
+            && fact.venue_order_id == fill.venue_order_id
+            && fact.order_side == fill.order_side
+            && fact.last_qty == fill.last_qty
+            && fact.last_px == fill.last_px
+            && fact.liquidity_side == fill.liquidity_side
+            && fact.ts_event == fill.ts_event,
+            "native fill conflicts with retained execution identity");
+        let fact = fact.clone();
+        match fact.commission {
+            FillCommission::Final(fee) => {
+                anyhow::ensure!(fill.commission == Some(fee),
+                    "native fill conflicts with final execution commission");
+            }
+            FillCommission::Unknown | FillCommission::Provisional(_) => {
+                anyhow::ensure!(allow_nonfinal && fill.commission.is_none(),
+                    "nonfinal execution must use the dedicated quantity-only route");
+            }
+        }
+        // An optional venue position is authoritative. Otherwise a final
+        // fill cannot introduce a caller-selected HEDGING position ID.
+        if let Some(position_id) = fact.venue_position_id {
+            anyhow::ensure!(fill.position_id == Some(position_id),
+                "native fill conflicts with retained venue position");
+        } else if !allow_nonfinal && fill.position_id.is_some() {
+            let oms = self.determine_oms_type(fill);
+            if oms == OmsType::Hedging {
+                let indexed = self.cached_fill_position_id(fill, oms)
+                    .map_err(|()| anyhow::anyhow!("conflicting native position route"))?;
+                anyhow::ensure!(fill.position_id == indexed,
+                    "native fill cannot select an unverified hedging position");
+            }
+        }
+        self.admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            client_id, facts: vec![fact],
+        })?;
+        Ok(())
+    }
+
     fn handle_event_with_position_application(
         &mut self,
         event: &OrderEventAny,
         application: PositionApplication,
     ) {
-        let applied = self.apply_order_event(event, application);
+        self.handle_event_with_position_application_authority(event, application, false);
+    }
+
+    fn handle_event_with_position_application_authority(
+        &mut self,
+        event: &OrderEventAny,
+        application: PositionApplication,
+        allow_nonfinal: bool,
+    ) {
+        let applied = match self.verify_fact_gated_event(event, &application, allow_nonfinal) {
+            Ok(()) => self.apply_order_event(event, application),
+            Err(error) => {
+                log::warn!("Fact-gated native event rejected: {error:#}");
+                false
+            }
+        };
 
         // Negative acknowledgment for clients awaiting application of an enqueued fill or void.
         // The declined event itself is the acknowledgment; each drop site logs its reason.
@@ -3255,6 +4883,19 @@ impl ExecutionEngine {
         event: &OrderEventAny,
         application: PositionApplication,
     ) -> bool {
+        // Native bond execution observations belong to the dated financial
+        // ledger. Never let a percent quote enter immediate fill accounting.
+        if (self.has_mixed_cancel_route(event.instrument_id())
+            || self.has_futures_cancel_route(event.instrument_id())
+            || self.cache.borrow().instrument(&event.instrument_id()).is_some_and(|instrument|
+                instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond))
+            && !matches!(event, OrderEventAny::Denied(_) | OrderEventAny::Rejected(_)
+                | OrderEventAny::CancelDenied(_) | OrderEventAny::ModifyDenied(_)
+                | OrderEventAny::CancelRejected(_) | OrderEventAny::ModifyRejected(_))
+        {
+            log::error!("Rejecting generic dated order event; dedicated financial routing required");
+            return false;
+        }
         let apply_position = matches!(application, PositionApplication::Apply);
 
         if let OrderEventAny::Filled(fill) = event
@@ -6510,8 +8151,347 @@ mod tests {
         assert_eq!(*nacks.borrow(), expected);
     }
 
+    #[rstest]
+    fn live_fact_gated_client_requires_durable_backing() {
+        let (mut engine, instrument, _) = nack_engine();
+        assert!(!engine.cache.borrow().supports_durable_execution_facts());
+        engine.validate_live_execution_fact_backing().unwrap();
+
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            ClientId::from("SIM"),
+            AccountId::from("SIM-001"),
+            instrument.id().venue,
+            OmsType::Netting,
+            None,
+        ).with_durable_execution_facts())).unwrap();
+
+        let error = engine.validate_live_execution_fact_backing().unwrap_err();
+        assert!(error.to_string().contains("requires a durable execution fact backing"));
+    }
+
     // Engine holding one accepted BUY 100 limit order O-NACK (venue V-NACK), with a recorder of
     // every event republished on the fill-declined topics
+    #[rstest]
+    fn fact_gated_native_events_cannot_bypass_admission() {
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-NACK");
+        let venue_order_id = VenueOrderId::from("V-NACK");
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            client_id, account_id, instrument.id().venue, OmsType::Netting, None,
+        ).with_durable_execution_facts())).unwrap();
+        engine.cache.borrow_mut().claim_order_clients(&[(order_id, client_id)]).unwrap();
+        let at = engine.cache.borrow().order(&order_id).unwrap().ts_last();
+        let fee = Money::new(1.0, instrument.quote_currency());
+        let fact = ExecutionFillFact {
+            account_id, instrument_id: instrument.id(), venue_order_id,
+            trade_id: TradeId::from("T-NATIVE-GATED"), order_side: OrderSide::Buy,
+            last_qty: Quantity::from(40), last_px: Price::from("1.00000"),
+            commission: FillCommission::Final(fee),
+            liquidity_side: LiquiditySide::Taker, client_order_id: Some(order_id),
+            venue_position_id: None, ts_event: at, ts_init: at,
+        };
+        let mut fill = nack_order_fill(&instrument, fact.trade_id.as_str(), fact.last_qty);
+        {
+            let cache = engine.cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            fill.trader_id = order.trader_id();
+            fill.strategy_id = order.strategy_id();
+        }
+        fill.ts_event = at;
+        fill.ts_init = at;
+        fill.commission = Some(fee);
+        fill.position_id = None;
+        engine.process(&OrderEventAny::Filled(fill.clone()));
+        assert!(engine.cache.borrow().order(&order_id).unwrap().filled_qty().is_zero());
+        let mut pending = fact.clone();
+        pending.commission = FillCommission::Unknown;
+        engine.admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            client_id, facts: vec![pending],
+        }).unwrap();
+        let mut quantity_only = fill.clone();
+        quantity_only.commission = None;
+        engine.process(&OrderEventAny::Filled(quantity_only));
+        engine.process(&OrderEventAny::Filled(fill.clone()));
+        assert!(engine.cache.borrow().order(&order_id).unwrap().filled_qty().is_zero());
+
+        engine.admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            client_id, facts: vec![fact],
+        }).unwrap();
+        engine.project_reconciliation_fill(&fill);
+        engine.project_reconciliation_fill_with_snapshot(&fill, None);
+        let mut forged = fill.clone();
+        forged.last_px = Price::from("1.10000");
+        engine.process(&OrderEventAny::Filled(forged));
+        assert!(engine.cache.borrow().order(&order_id).unwrap().filled_qty().is_zero());
+
+        engine.process(&OrderEventAny::Filled(fill.clone()));
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().filled_qty(), Quantity::from(40));
+        let voided = nack_order_fill_void(&fill, fill.last_qty);
+        engine.process(&OrderEventAny::FillVoided(voided));
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().filled_qty(), Quantity::from(40));
+        engine.process(&OrderEventAny::Filled(fill));
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().filled_qty(), Quantity::from(40));
+    }
+
+    #[rstest]
+    fn fact_gated_legacy_reports_cannot_bypass_admission() {
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-NACK");
+        let venue_order_id = VenueOrderId::from("V-NACK");
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            client_id, account_id, instrument.id().venue, OmsType::Netting, None,
+        ).with_durable_execution_facts())).unwrap();
+        engine.cache.borrow_mut().claim_order_clients(&[(order_id, client_id)]).unwrap();
+        let at = engine.cache.borrow().order(&order_id).unwrap().ts_last();
+        let fact = ExecutionFillFact {
+            account_id, instrument_id: instrument.id(), venue_order_id,
+            trade_id: TradeId::from("T-GATED-A"), order_side: OrderSide::Buy,
+            last_qty: Quantity::from(40), last_px: Price::from("1.00000"),
+            commission: FillCommission::Final(Money::new(1.0, instrument.quote_currency())),
+            liquidity_side: LiquiditySide::Taker, client_order_id: Some(order_id),
+            venue_position_id: None, ts_event: at, ts_init: at,
+        };
+        let report = fact.clone().into_final_report().unwrap();
+        let status = {
+            let cache = engine.cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            OrderStatusReport::new(account_id, instrument.id(), Some(order_id), venue_order_id,
+                Some(order.order_side()), order.order_type(), order.time_in_force(),
+                OrderStatus::PartiallyFilled, order.quantity(), Quantity::from(40),
+                at, at, at, None).with_price(Price::from("1.00000"))
+        };
+        engine.reconcile_fill_report(&report);
+        engine.reconcile_order_with_fills(&status, std::slice::from_ref(&report));
+        assert!(engine.cache.borrow().order(&order_id).unwrap().filled_qty().is_zero());
+        let mut pending = fact.clone();
+        pending.commission = FillCommission::Unknown;
+        engine.admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            client_id, facts: vec![pending],
+        }).unwrap();
+        engine.reconcile_fill_report(&report);
+        assert!(engine.cache.borrow().order(&order_id).unwrap().filled_qty().is_zero());
+
+        engine.admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            client_id, facts: vec![fact],
+        }).unwrap();
+        let mut changed = report.clone();
+        changed.commission = Money::new(2.0, instrument.quote_currency());
+        engine.reconcile_fill_report(&changed);
+        let mut missing = report.clone();
+        missing.trade_id = TradeId::from("T-GATED-B");
+        engine.reconcile_order_with_fills(&status, &[report.clone(), missing]);
+        engine.reconcile_order_with_fills(&status, &[report.clone(), report.clone()]);
+        assert!(engine.cache.borrow().order(&order_id).unwrap().filled_qty().is_zero());
+        engine.reconcile_order_with_fills(&status, std::slice::from_ref(&report));
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().filled_qty(), Quantity::from(40));
+        engine.reconcile_fill_report(&report);
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().filled_qty(), Quantity::from(40));
+    }
+
+    #[rstest]
+    fn retained_lifecycle_recovers_submitted_order_once_and_rejects_missing_trade() {
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-RECOVERY-ACCEPT");
+        let venue_order_id = VenueOrderId::from("V-RECOVERY-ACCEPT");
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            client_id, account_id, instrument.id().venue, OmsType::Netting, None,
+        ))).unwrap();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(100))
+            .price(Price::from("1.00000"))
+            .build();
+        engine.cache.borrow_mut().add_order(order.clone(), None, Some(client_id), false).unwrap();
+        let submitted = TestOrderEventStubs::submitted(&order, account_id);
+        engine.cache.borrow_mut().update_order(&submitted).unwrap();
+        let at = engine.cache.borrow().order(&order_id).unwrap().ts_last();
+        let report = OrderStatusReport::new(
+            account_id, instrument.id(), Some(order_id), venue_order_id,
+            Some(order.order_side()), order.order_type(), order.time_in_force(),
+            OrderStatus::PartiallyFilled, order.quantity(), Quantity::from(40),
+            at, at, at, None,
+        ).with_price(Price::from("1.00000"));
+        let fact = ExecutionFillFact {
+            account_id, instrument_id: instrument.id(), venue_order_id,
+            trade_id: TradeId::from("T-RECOVERY-ACCEPT"),
+            order_side: OrderSide::Buy, last_qty: Quantity::from(40),
+            last_px: Price::from("1.00000"), commission: FillCommission::Unknown,
+            liquidity_side: LiquiditySide::Taker, client_order_id: Some(order_id),
+            venue_position_id: None, ts_event: at, ts_init: at,
+        };
+
+        assert!(engine.recover_retained_order_acceptance(
+            client_id, std::slice::from_ref(&report), &[],
+        ).is_err());
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().status(), OrderStatus::Submitted);
+        engine.recover_retained_order_acceptance(
+            client_id, std::slice::from_ref(&report), std::slice::from_ref(&fact),
+        ).unwrap();
+        let count = {
+            let cache = engine.cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Accepted);
+            assert_eq!(order.venue_order_id(), Some(venue_order_id));
+            assert!(order.filled_qty().is_zero());
+            order.events().len()
+        };
+        engine.recover_retained_order_acceptance(
+            client_id, &[report], &[fact],
+        ).unwrap();
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().events().len(), count);
+    }
+
+    #[rstest]
+    #[case::unfilled(0, false)]
+    #[case::partial(40, false)]
+    #[case::pending_cancel_with_missing_final_fill(40, true)]
+    fn retained_terminal_cancel_requires_verified_fills_and_is_idempotent(
+        #[case] qty: u64, #[case] pending_cancel: bool,
+    ) {
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-NACK");
+        let venue_order_id = VenueOrderId::from("V-NACK");
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            client_id, account_id, instrument.id().venue, OmsType::Netting, None,
+        ))).unwrap();
+        engine.cache.borrow_mut().claim_order_clients(&[(order_id, client_id)]).unwrap();
+        let order = engine.cache.borrow().order(&order_id).unwrap().cloned();
+        let at = order.ts_last();
+        if pending_cancel {
+            let event = OrderEventAny::PendingCancel(nautilus_model::events::OrderPendingCancel::new(
+                order.trader_id(), order.strategy_id(), order.instrument_id(), order_id,
+                Some(account_id), UUID4::new(), at, at, false, Some(venue_order_id),
+            ));
+            engine.cache.borrow_mut().update_order(&event).unwrap();
+        }
+        let report = OrderStatusReport::new(
+            account_id, instrument.id(), Some(order_id), venue_order_id,
+            Some(order.order_side()), order.order_type(), order.time_in_force(),
+            OrderStatus::Canceled, order.quantity(), Quantity::from(qty),
+            order.ts_accepted().unwrap_or(at), at, at, None,
+        ).with_price(Price::from("1.00000"));
+
+        if qty > 0 {
+            assert!(engine.recover_retained_order_terminal(client_id, std::slice::from_ref(&report)).is_err());
+            let expected = if pending_cancel { OrderStatus::PendingCancel } else { OrderStatus::Accepted };
+            assert_eq!(engine.cache.borrow().order(&order_id).unwrap().status(), expected);
+            let fee = Money::zero(instrument.quote_currency());
+            let fact = ExecutionFillFact {
+                account_id, instrument_id: instrument.id(), venue_order_id,
+                trade_id: TradeId::from("T-RECOVERY-CANCEL"),
+                order_side: OrderSide::Buy, last_qty: Quantity::from(qty),
+                last_px: Price::from("1.00000"), commission: FillCommission::Final(fee),
+                liquidity_side: LiquiditySide::Taker, client_order_id: Some(order_id),
+                venue_position_id: None, ts_event: at, ts_init: at,
+            };
+            engine.recover_retained_order_acceptance(
+                client_id, std::slice::from_ref(&report), std::slice::from_ref(&fact),
+            ).unwrap();
+            engine.recover_retained_execution_source(client_id, vec![fact]).unwrap();
+        }
+
+        engine.recover_retained_order_terminal(client_id, std::slice::from_ref(&report)).unwrap();
+        let count = {
+            let cache = engine.cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Canceled);
+            assert_eq!(order.filled_qty(), Quantity::from(qty));
+            order.events().len()
+        };
+        engine.recover_retained_order_terminal(client_id, &[report]).unwrap();
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().events().len(), count);
+    }
+
+    #[rstest]
+    fn retained_terminal_rejection_does_not_invent_acceptance() {
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-RECOVERY-REJECT");
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            client_id, account_id, instrument.id().venue, OmsType::Netting, None,
+        ))).unwrap();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id()).client_order_id(order_id)
+            .side(OrderSide::Buy).quantity(Quantity::from(100))
+            .price(Price::from("1.00000")).build();
+        engine.cache.borrow_mut().add_order(order.clone(), None, Some(client_id), false).unwrap();
+        engine.cache.borrow_mut().update_order(&TestOrderEventStubs::submitted(&order, account_id)).unwrap();
+        let at = engine.cache.borrow().order(&order_id).unwrap().ts_last();
+        let report = OrderStatusReport::new(
+            account_id, instrument.id(), Some(order_id), VenueOrderId::from("V-RECOVERY-REJECT"),
+            Some(order.order_side()), order.order_type(), order.time_in_force(),
+            OrderStatus::Rejected, order.quantity(), Quantity::zero(order.quantity().precision),
+            at, at, at, None,
+        ).with_price(Price::from("1.00000"));
+
+        engine.recover_retained_order_acceptance(client_id, std::slice::from_ref(&report), &[]).unwrap();
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().status(), OrderStatus::Submitted);
+        engine.recover_retained_order_terminal(client_id, std::slice::from_ref(&report)).unwrap();
+        let count = {
+            let cache = engine.cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Rejected);
+            assert!(order.venue_order_id().is_none());
+            assert!(order.filled_qty().is_zero());
+            order.events().len()
+        };
+        engine.recover_retained_order_terminal(client_id, &[report]).unwrap();
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().events().len(), count);
+    }
+
+    #[rstest]
+    fn retained_journal_preflight_rejects_overfill_before_admission() {
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-NACK");
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            client_id, account_id, instrument.id().venue, OmsType::Netting, None,
+        ))).unwrap();
+        engine.cache.borrow_mut().claim_order_clients(&[(order_id, client_id)]).unwrap();
+
+        let fact = |trade_id: &str| ExecutionFillFact {
+            account_id,
+            instrument_id: instrument.id(),
+            venue_order_id: VenueOrderId::from("V-NACK"),
+            trade_id: TradeId::from(trade_id),
+            order_side: OrderSide::Buy,
+            last_qty: Quantity::from(60),
+            last_px: Price::from("1.00000"),
+            commission: FillCommission::Unknown,
+            liquidity_side: LiquiditySide::Taker,
+            client_order_id: Some(order_id),
+            venue_position_id: None,
+            ts_event: UnixNanos::default(),
+            ts_init: UnixNanos::default(),
+        };
+        let error = engine.recover_retained_execution_source(
+            client_id, vec![fact("T-RECOVERY-A"), fact("T-RECOVERY-B")],
+        ).unwrap_err();
+        assert!(error.to_string().contains("exceed native leaves quantity"));
+        assert!(engine.retained_execution_fact_sources().is_empty());
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().filled_qty(), Quantity::zero(0));
+    }
+
     fn nack_engine() -> (
         ExecutionEngine,
         InstrumentAny,

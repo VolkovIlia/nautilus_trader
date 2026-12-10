@@ -404,6 +404,7 @@ pub const INSTRUMENT_PATH_PREFIXES: &[&str] = &[
     "option_spread",
     "perpetual_contract",
     "tokenized_asset",
+    "bond",
 ];
 
 /// Returns the catalog folder prefix for an instrument type.
@@ -428,6 +429,7 @@ pub const fn instrument_path_prefix(instrument_type: &NautilusInstrumentType) ->
         NautilusInstrumentType::OptionSpread => "option_spread",
         NautilusInstrumentType::PerpetualContract => "perpetual_contract",
         NautilusInstrumentType::TokenizedAsset => "tokenized_asset",
+        NautilusInstrumentType::Bond => "bond",
     }
 }
 
@@ -453,6 +455,7 @@ pub const fn instrument_any_type(instrument: &InstrumentAny) -> NautilusInstrume
         InstrumentAny::OptionSpread(_) => NautilusInstrumentType::OptionSpread,
         InstrumentAny::PerpetualContract(_) => NautilusInstrumentType::PerpetualContract,
         InstrumentAny::TokenizedAsset(_) => NautilusInstrumentType::TokenizedAsset,
+        InstrumentAny::Bond(_) => NautilusInstrumentType::Bond,
     }
 }
 

@@ -29,7 +29,7 @@ use nautilus_model::{
     },
     instruments::InstrumentAny,
     orders::OrderAny,
-    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -42,6 +42,14 @@ use crate::messages::execution::{
     GeneratePositionStatusReportsBuilder, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
     SubmitOrderList,
 };
+
+/// Journal-scoped recovery from one broker observation pass. It never asserts
+/// complete account history. Legacy clients may return facts without order reports.
+#[derive(Clone, Debug)]
+pub struct RetainedExecutionRecovery {
+    pub orders: Option<Vec<OrderStatusReport>>,
+    pub facts: Vec<ExecutionFillFact>,
+}
 
 /// Default maximum absolute position difference tolerated during reconciliation.
 pub const DEFAULT_POSITION_RECONCILIATION_TOLERANCE: Decimal =
@@ -164,6 +172,15 @@ pub trait ExecutionClient {
     /// status transitions wait for venue fills from private updates or reconciliation. Defaults to
     /// `false`. Position-only synthetic corrections are unaffected.
     fn requires_authoritative_fills(&self) -> bool {
+        false
+    }
+
+    /// Whether legacy fill reports must be backed by an independently admitted
+    /// execution fact with a final commission before they can change state.
+    ///
+    /// Clients opting into this contract must publish their facts before fill
+    /// reports. This does not change legacy behavior for other venues.
+    fn requires_durable_execution_facts(&self) -> bool {
         false
     }
 
@@ -463,6 +480,58 @@ pub trait ExecutionClient {
         Ok(Vec::new())
     }
 
+    /// Refresh execution facts for orders retained by this client's durable journal.
+    ///
+    /// This is scoped evidence only, not complete account history or position
+    /// reconciliation. `None` means the client does not support this operation.
+    ///
+    /// # Errors
+    /// Returns an error if collection or verification of retained orders fails.
+    async fn generate_retained_execution_facts(
+        &self,
+    ) -> anyhow::Result<Option<Vec<ExecutionFillFact>>> {
+        Ok(None)
+    }
+
+    /// Explicitly refresh a quarantined, verified fee-only correction from
+    /// authenticated broker evidence. This is separate from ordinary journal
+    /// recovery: it must never dispatch executions or release quarantine.
+    /// None means unsupported or no retained conflict.
+    ///
+    /// # Errors
+    /// Returns an error when the retained correction cannot be verified.
+    async fn refresh_retained_execution_fee_correction(
+        &self,
+    ) -> anyhow::Result<Option<nautilus_model::reports::ExecutionFeeCorrectionDraft>> {
+        Ok(None)
+    }
+
+    /// Collect order lifecycle reports and execution facts from one retained
+    /// journal observation pass. The default preserves facts-only clients.
+    ///
+    /// # Errors
+    /// Returns an error when the retained recovery evidence cannot be collected.
+    async fn generate_retained_execution_recovery(
+        &self,
+    ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
+        Ok(self.generate_retained_execution_facts().await?.map(|facts| RetainedExecutionRecovery {
+            orders: None,
+            facts,
+        }))
+    }
+
+    /// Verify the native financial state against independent broker observations
+    /// for the client's supported recovery scope, without applying account events.
+    ///
+    /// `false` means unsupported. A successful scoped verification is not proof
+    /// of complete account history and does not authorize trading startup.
+    ///
+    /// # Errors
+    /// Returns an error when the supported recovery scope cannot be verified.
+    async fn verify_retained_financial_state(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// Generates mass status for executions.
     ///
     /// The default composes the granular report generators using the realtime atomic clock.
@@ -594,6 +663,7 @@ pub async fn generate_mass_status<C: ExecutionClient + ?Sized>(
         None,
     );
 
+    mass_status.set_report_window(start, true);
     mass_status.add_order_reports(order_reports);
     mass_status.add_fill_reports(fill_reports);
     mass_status.add_position_reports(position_reports);

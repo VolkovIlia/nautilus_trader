@@ -178,6 +178,20 @@ fn family_name(family: InstrumentFamily) -> &'static str {
     }
 }
 
+// Despite the API field name blocked_lots, the Operations contract reports
+// blocked security units (not lots). Never multiply these values by lot size.
+// Exchange/depository restrictions are distinct and remain unsupported.
+fn verify_portfolio_blocked_units(
+    exchange_blocked: bool,
+    blocked_units: Option<&Quotation>,
+    expected: i64,
+) -> anyhow::Result<()> {
+    ensure!(!exchange_blocked && expected >= 0, "exchange-blocked or invalid portfolio holding");
+    let observed = blocked_units.map(Quotation::decimal).transpose()?.unwrap_or(Decimal::ZERO);
+    ensure!(observed == Decimal::from(expected), "portfolio and Positions blocked units disagree");
+    Ok(())
+}
+
 fn decode(account: &str, positions: Value, portfolio: Value, verified: &[VerifiedInstrument],
     windows: (ObservationWindow, ObservationWindow)) -> anyhow::Result<AccountObservation> {
     let p: Positions = serde_json::from_value(positions)?;
@@ -224,16 +238,18 @@ fn decode(account: &str, positions: Value, portfolio: Value, verified: &[Verifie
         ensure!(!row.instrument_uid.is_empty() && !row.position_uid.is_empty() &&
             portfolio_uids.insert(row.instrument_uid.clone()) &&
             portfolio_positions.insert(row.position_uid.clone()), "duplicate or missing portfolio identity");
-        ensure!(!row.blocked && row.blocked_lots.as_ref().map(Quotation::decimal).transpose()?.is_none_or(|q|q.is_zero()),
-            "blocked portfolio row unsupported");
         let quantity = row.quantity.decimal()?;
         if row.instrument_type == "currency" {
+            verify_portfolio_blocked_units(row.blocked, row.blocked_lots.as_ref(), 0)?;
             ensure!(!seen_uid.contains(&row.instrument_uid) && !seen_position.contains(&row.position_uid),
                 "portfolio currency conflicts with security inventory");
             currency_rows.push(ReportedCurrency { uid: row.instrument_uid, position_uid: row.position_uid, quantity });
         } else {
             let h = holdings_by_uid.get(row.instrument_uid.as_str()).context("portfolio holding lacks Positions authority")?;
             let item = by_uid.get(row.instrument_uid.as_str()).context("unmapped portfolio row")?;
+            ensure!(h.blocked == 0 || matches!(item.manifest.family, InstrumentFamily::Share | InstrumentFamily::Fund),
+                "encumbered non-spot holdings unsupported");
+            verify_portfolio_blocked_units(row.blocked, row.blocked_lots.as_ref(), h.blocked)?;
             ensure!(row.position_uid == h.position_uid && quantity == Decimal::from(h.quantity) &&
                 row.instrument_type == family_name(item.manifest.family), "portfolio inventory disagrees with Positions");
         }
@@ -302,6 +318,37 @@ impl WithdrawalObservation {
         Ok(Self{window,money:cash(w.money,false)?,blocked:cash(w.blocked,true)?,
             guarantee:cash(w.blocked_guarantee,true)?})
     }
+}
+
+// Verify the independent available/blocked components without deriving a
+// tradable balance from a withdrawal limit or admitting any new orders.
+pub(crate) fn verify_recovery_wallet_components(
+    before:&AccountObservation,left:&WithdrawalObservation,
+    after:&AccountObservation,right:&WithdrawalObservation,as_of:UnixNanos,max_age_ns:u64,
+)->anyhow::Result<()>{
+    before.verify_convergence(after,as_of,max_age_ns,max_age_ns)?;
+    left.window.validate(as_of,max_age_ns,max_age_ns)?;
+    right.window.validate(as_of,max_age_ns,max_age_ns)?;
+    ensure!(before.portfolio_window.received_at<=left.window.started_at
+        &&left.window.received_at<=after.positions_window.started_at
+        &&after.portfolio_window.received_at<=right.window.started_at,
+        "recovery wallet observations out of order");
+    ensure!(after.money.len()==1&&after.money[0].currency.code.as_str()=="RUB"
+        &&after.money[0].amount_nanos>=0,"one explicit nonnegative RUB recovery wallet required");
+    ensure!(left.money==after.money&&right.money==after.money,
+        "Positions and WithdrawLimits recovery money disagree");
+    let currency=after.money[0].currency;
+    let blocked=|rows:&[ExactMoney]|->anyhow::Result<i128>{
+        ensure!(rows.len()<=1&&rows.iter().all(|m|m.currency==currency&&m.amount_nanos>=0),
+            "invalid recovery blocked wallet");
+        Ok(rows.first().map_or(0,|m|m.amount_nanos))
+    };
+    let expected=blocked(&after.blocked_money)?;
+    ensure!(blocked(&left.blocked)?==expected&&blocked(&right.blocked)?==expected,
+        "Positions and WithdrawLimits blocked money disagree");
+    ensure!(blocked(&left.guarantee)?==0&&blocked(&right.guarantee)?==0,
+        "futures guarantee encumbrance unsupported in spot recovery");
+    Ok(())
 }
 
 /// Narrow bootstrap policy: one explicit RUB wallet, no security positions,
@@ -407,6 +454,24 @@ mod tests {
     }
 
     #[test]
+    fn recovery_wallet_components_preserve_blocks_without_admission(){
+        let p=json!({"accountId":"a","money":[{"currency":"rub","units":"100"}],
+            "blocked":[{"currency":"rub","units":"25"}]});
+        let f=json!({"accountId":"a"});
+        let before=decode("a",p.clone(),f.clone(),&[],(window(1,2),window(2,3))).unwrap();
+        let after=decode("a",p,f,&[],(window(5,6),window(6,7))).unwrap();
+        let w=json!({"money":[{"currency":"rub","units":"100"}],
+            "blocked":[{"currency":"rub","units":"25"}]});
+        let left=WithdrawalObservation::decode(w.clone(),window(3,4)).unwrap();
+        let right=WithdrawalObservation::decode(w,window(7,8)).unwrap();
+        assert!(verify_recovery_wallet_components(&before,&left,&after,&right,8_u64.into(),10).is_ok());
+        assert!(unencumbered_cash_balance(&before,&left,&after,&right,8_u64.into(),10).is_err());
+        let mismatch=WithdrawalObservation::decode(json!({"money":[{"currency":"rub","units":"100"}],
+            "blocked":[{"currency":"rub","units":"24"}]}),window(7,8)).unwrap();
+        assert!(verify_recovery_wallet_components(&before,&left,&after,&mismatch,8_u64.into(),10).is_err());
+    }
+
+    #[test]
     fn cash_preserves_reported_components_without_wallet_inference() {
         let p=json!({"accountId":"a","money":[{"currency":"rub","units":"100"}],
             "blocked":[{"currency":"rub","units":"10"}]});
@@ -424,6 +489,16 @@ mod tests {
         changed["money"][0]["units"]=json!("90");
         let changed=decode("a",changed,f,&[],(window(4,5),window(5,6))).unwrap();
         assert!(before.verify_convergence(&changed,6_u64.into(),10,2).is_err());
+    }
+    #[test]
+    fn portfolio_blocked_units_are_not_multiplied_by_lot_size() {
+        let ten: Quotation = serde_json::from_value(json!({"units":"10"})).unwrap();
+        let one: Quotation = serde_json::from_value(json!({"units":"1"})).unwrap();
+        assert!(verify_portfolio_blocked_units(false, Some(&ten), 10).is_ok());
+        assert!(verify_portfolio_blocked_units(false, Some(&one), 10).is_err());
+        assert!(verify_portfolio_blocked_units(false, None, 10).is_err());
+        assert!(verify_portfolio_blocked_units(true, Some(&ten), 10).is_err());
+        assert!(verify_portfolio_blocked_units(false, None, 0).is_ok());
     }
     #[test]
     fn missing_scope_and_loading_never_admit_empty_inventory() {

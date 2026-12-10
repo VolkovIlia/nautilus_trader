@@ -15,9 +15,14 @@
 
 //! Simulation module trait for extending backtesting with custom venue behaviors.
 
+pub mod bond_order_notifications;
+pub mod bond_strategy_route;
 pub mod cfd_swap;
 pub mod dated_bond_settlement;
 pub mod dated_cash;
+pub mod dated_futures_clearing;
+pub mod dated_mixed;
+pub mod futures_order_notifications;
 pub mod dated_dividend;
 pub mod fx_rollover;
 
@@ -33,9 +38,10 @@ use indexmap::IndexMap;
 use nautilus_common::cache::Cache;
 use nautilus_core::UnixNanos;
 use nautilus_execution::matching_engine::OrderMatchingEngine;
+use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_model::{
     data::Data,
-    identifiers::{InstrumentId, Venue},
+    identifiers::{AccountId, InstrumentId, Venue},
     instruments::InstrumentAny,
     types::{Currency, Money},
 };
@@ -136,6 +142,8 @@ impl SimulationModuleHandle {
     pub fn from_rc(module: Rc<dyn SimulationModule>) -> Self {
         Self(module)
     }
+
+    pub(crate) fn shares(&self, module: &Rc<dyn SimulationModule>) -> bool { Rc::ptr_eq(&self.0, module) }
 }
 
 impl Debug for SimulationModuleHandle {
@@ -147,7 +155,28 @@ impl Debug for SimulationModuleHandle {
 }
 
 impl SimulationModule for SimulationModuleHandle {
+    fn mixed_run_report(&self) -> Option<dated_mixed::MixedRunReport> { self.0.mixed_run_report() }
+    fn mixed_order_instruments(&self) -> Option<Vec<InstrumentId>> { self.0.mixed_order_instruments() }
+    fn publish_mixed_notifications(&self) -> anyhow::Result<()> { self.0.publish_mixed_notifications() }
+
+    fn futures_run_report(&self, at: UnixNanos) -> anyhow::Result<Option<dated_futures_clearing::FuturesRunReport>> {
+        self.0.futures_run_report(at)
+    }
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> { self.0.scheduled_deadlines() }
+    fn next_dynamic_deadline(&self) -> Option<UnixNanos> { self.0.next_dynamic_deadline() }
+
+    fn prepare_portfolio(&self, portfolio: &Portfolio, start: UnixNanos, end: UnixNanos,
+        streaming: bool) -> anyhow::Result<()> {
+        self.0.prepare_portfolio(portfolio, start, end, streaming)
+    }
+
+    fn open_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        self.0.open_portfolio(portfolio, at)
+    }
+
+    fn sample_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        self.0.sample_portfolio(portfolio, at)
+    }
 
     fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
         self.0.pre_process(data)
@@ -180,6 +209,24 @@ impl From<SimulationModuleAny> for SimulationModuleHandle {
     }
 }
 
+/// Absolute wallet transition for a dedicated dated futures replay account.
+/// Initial and maintenance are alternative gross requirements, not additive.
+/// The native account is reconciled against the prior state before replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IsolatedFuturesWalletUpdate {
+    pub account: AccountId,
+    pub before_total: Money,
+    pub before_foreign: Vec<Money>,
+    pub foreign: Vec<Money>,
+    /// Sparse exact foreign cash locks (no derivative margin in foreign currency).
+    pub before_foreign_locked: Vec<Money>,
+    pub foreign_locked: Vec<Money>,
+    pub before_margin: Option<(Money, Money)>,
+    pub total: Money,
+    pub initial: Money,
+    pub maintenance: Money,
+}
+
 /// Result of processing a simulation module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SimulationModuleResult {
@@ -187,6 +234,8 @@ pub enum SimulationModuleResult {
     NotReady,
     /// The module produced a complete batch, which may be empty.
     Completed(Vec<Money>),
+    /// Replace cash and gross collateral together on an isolated margin account.
+    IsolatedFuturesWallet(IsolatedFuturesWalletUpdate),
 }
 
 /// Failure applying an account adjustment produced by a simulation module.
@@ -265,9 +314,54 @@ pub enum AccountAdjustmentOutcome {
 /// Modules use interior mutability (`Cell`/`RefCell`) for state since they
 /// are stored inside `SimulatedExchange` and invoked through shared references.
 pub trait SimulationModule {
+    /// Optional dedicated mixed financial replay report.
+    fn mixed_run_report(&self) -> Option<dated_mixed::MixedRunReport> { None }
+
+    /// Native instrument allowlist owned by an exclusive mixed replay module.
+    fn mixed_order_instruments(&self) -> Option<Vec<InstrumentId>> { None }
+
+    /// Publish committed mixed observations outside exchange and risk borrows.
+    ///
+    /// # Errors
+    /// Rejects a failed financial owner.
+    fn publish_mixed_notifications(&self) -> anyhow::Result<()> { Ok(()) }
+
+    /// Optional exact financial report for dated futures modules.
+    ///
+    /// # Errors
+    /// Rejects inconsistent report clocks or financial state.
+    fn futures_run_report(&self, _at: UnixNanos) -> anyhow::Result<Option<dated_futures_clearing::FuturesRunReport>> {
+        Ok(None)
+    }
+
     /// Explicit simulation-clock deadlines, including those with no market data.
     /// Existing data-driven modules need not declare deadlines.
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> { Vec::new() }
+
+    /// Earliest outstanding runtime deadline, refreshed after each completed timestamp.
+    /// A module must consume every due action at that timestamp before returning.
+    fn next_dynamic_deadline(&self) -> Option<UnixNanos> { None }
+
+    /// Configure optional portfolio sampling before account initialization and
+    /// static timer registration. Existing modules need not implement it.
+    ///
+    /// # Errors
+    /// Rejects incompatible run configuration or account registration.
+    fn prepare_portfolio(&self, _portfolio: &Portfolio, _start: UnixNanos,
+        _end: UnixNanos, _streaming: bool) -> anyhow::Result<()> { Ok(()) }
+
+    /// Sample opening state after account initialization, before strategy start.
+    ///
+    /// # Errors
+    /// Rejects invalid opening valuation.
+    fn open_portfolio(&self, _portfolio: &Portfolio, _at: UnixNanos) -> anyhow::Result<()> { Ok(()) }
+
+    /// Sample after venue modules have acknowledged all financial adjustments
+    /// and after normal timestamp finalization. Called on timer-only timestamps too.
+    ///
+    /// # Errors
+    /// Rejects missed sampling deadlines or invalid valuation evidence.
+    fn sample_portfolio(&self, _portfolio: &Portfolio, _at: UnixNanos) -> anyhow::Result<()> { Ok(()) }
 
     /// Pre-processes market data before matching engine processing.
     ///

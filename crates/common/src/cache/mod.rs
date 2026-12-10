@@ -67,7 +67,7 @@ use bounded::BoundedVecDeque;
 use bytes::Bytes;
 pub use config::CacheConfig; // Re-export
 use database::{
-    CacheDatabaseAdapter, CacheMap, POSITION_OMS_KEY_PREFIX, register_loaded_currencies,
+    CacheDatabaseAdapter, CacheMap, CacheOrderIndexes, POSITION_OMS_KEY_PREFIX, register_loaded_currencies,
 };
 pub use error::{
     ACCOUNT_NOT_FOUND, AccountLookupError, CURRENCY_NOT_FOUND, CurrencyLookupError,
@@ -124,6 +124,34 @@ pub use view::CacheView; // Re-export
 #[cfg(feature = "defi")]
 use crate::defi::cache::IntegrityError;
 use crate::xrate::{get_exchange_rate, get_exchange_rate_with_alternates};
+
+// Length-prefixed components prevent delimiter collisions without relying on
+// unstable process-local hashing.
+/// Canonical storage identity for a retained execution observation.
+#[must_use]
+pub fn execution_fact_storage_key_for(
+    account_id: AccountId, instrument_id: InstrumentId, trade_id: TradeId,
+) -> String {
+    let account = account_id.to_string();
+    let instrument = instrument_id.to_string();
+    let trade = trade_id.to_string();
+    format!("execution.fact_index.v2:{}:{account}{}:{instrument}{}:{trade}",
+        account.len(), instrument.len(), trade.len())
+}
+
+fn execution_fact_storage_key(fact: &nautilus_model::reports::ExecutionFillFact) -> String {
+    execution_fact_storage_key_for(fact.account_id, fact.instrument_id, fact.trade_id)
+}
+
+/// Replayable native order mirror and its explicit cache routing indexes.
+/// Financial positions and account balances belong to a separate owner.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedOrderMirrorCheckpoint {
+    pub events: Vec<OrderEventAny>,
+    pub position_id: Option<PositionId>,
+    pub client_id: Option<ClientId>,
+}
 
 /// A common in-memory `Cache` for market and execution related data.
 #[cfg_attr(
@@ -666,17 +694,57 @@ impl Cache {
         self.cache_all_inner(true).await
     }
 
+    // Validate hard identity invariants before replacing any live cache maps.
+    // Missing targets are not rejected: a position can be purged or not yet
+    // opened, and a position can exist without its opening order.
+    fn validate_recovered_identities(
+        cache: &CacheMap,
+        indexes: &CacheOrderIndexes,
+    ) -> anyhow::Result<()> {
+        for (id, account) in &cache.accounts {
+            anyhow::ensure!(*id == account.id(), "recovered account key mismatch: {id}");
+        }
+        for (id, order) in &cache.orders {
+            anyhow::ensure!(*id == order.client_order_id(), "recovered order key mismatch: {id}");
+        }
+        for (id, position) in &cache.positions {
+            anyhow::ensure!(*id == position.id, "recovered position key mismatch: {id}");
+        }
+        for (order_id, position_id) in &indexes.order_position {
+            if let (Some(order), Some(position)) =
+                (cache.orders.get(order_id), cache.positions.get(position_id))
+            {
+                anyhow::ensure!(
+                    order.instrument_id() == position.instrument_id,
+                    "recovered order {order_id} links to position {position_id} for another instrument",
+                );
+                anyhow::ensure!(
+                    order.account_id().is_none_or(|id| id == position.account_id),
+                    "recovered order {order_id} links to position {position_id} for another account",
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn cache_all_inner(&mut self, reload_general: bool) -> anyhow::Result<()> {
         let (general, mut cache_map, order_indexes) = match &self.database {
             Some(db) => {
-                let (general, cache_map) = db.load_for_recovery(false).await?;
-                let order_indexes = db.load_order_indexes().await?;
-
-                (general, cache_map, Some(order_indexes))
+                let recovery = db.load_full_recovery().await?;
+                Self::validate_recovered_identities(&recovery.cache, &recovery.order_indexes)?;
+                (recovery.general, recovery.cache, Some(recovery.order_indexes))
             }
             None => (AHashMap::new(), CacheMap::default(), None),
         };
 
+        // A non-Postgres backing must not bypass the live correction fence.
+        // Validate before replacing any cache maps or publishing new state.
+        anyhow::ensure!(!general.keys().any(|key|
+            key.starts_with("execution.fee_correction.fact.v1:"))
+            && !cache_map.accounts.values().any(|account|
+                account.events_ref().iter().any(|event| event.info.as_ref().is_some_and(|info|
+                    info.contains_key(nautilus_model::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY)))),
+            "committed fee correction recovery is not activated; explicit reconciliation required");
         for curve in cache_map.yield_curves.values() {
             curve.validate()?;
         }
@@ -1189,6 +1257,14 @@ impl Cache {
     #[must_use]
     pub const fn has_backing(&self) -> bool {
         self.database.is_some()
+    }
+
+    /// Whether the installed backing can acknowledge durable execution fact commits.
+    #[must_use]
+    pub fn supports_durable_execution_facts(&self) -> bool {
+        self.database
+            .as_ref()
+            .is_some_and(|database| database.supports_durable_execution_facts())
     }
 
     /// Returns the effective cache configuration.
@@ -2840,6 +2916,10 @@ impl Cache {
             "Cache key prefix {POSITION_OMS_KEY_PREFIX} is reserved for position OMS metadata"
         );
 
+        anyhow::ensure!(!key.starts_with("execution.fee_correction.stage.v1:")
+            && !key.starts_with("execution.fee_correction.fact.v1:"),
+            "fee correction records require the dedicated transactional path");
+
         log::debug!("Adding general {key}");
         self.general.insert(key.to_string(), value.clone());
 
@@ -2851,6 +2931,76 @@ impl Cache {
         }
 
         Ok(())
+    }
+
+    /// Save a versioned execution observation checkpoint through the existing
+    /// general cache backing. This is best-effort persistence, not a commit
+    /// barrier for execution or financial state.
+    ///
+    /// # Errors
+    /// Returns serialization or cache validation errors.
+    pub fn save_execution_fact_checkpoint(
+        &mut self,
+        rows: &[(ClientId, nautilus_model::reports::ExecutionFillFact)],
+    ) -> anyhow::Result<()> {
+        self.add("execution.fact_index.v1", Bytes::from(serde_json::to_vec(rows)?))
+    }
+
+    /// Decode the execution observation checkpoint, if present.
+    ///
+    /// # Errors
+    /// Returns an error for invalid serialized data.
+    pub fn load_execution_fact_checkpoint(
+        &self,
+    ) -> anyhow::Result<Option<Vec<(ClientId, nautilus_model::reports::ExecutionFillFact)>>> {
+        self.get("execution.fact_index.v1")?
+            .map(|bytes| serde_json::from_slice(bytes).map_err(Into::into))
+            .transpose()
+    }
+
+    /// Commit the authoritative facts before changing the general cache.
+    /// Repeated observations also pass the barrier, including legacy v1
+    /// checkpoint rows which may not have a durable v2 record yet.
+    /// # Errors
+    /// Rejects invalid batches and unsupported or failed durable writes.
+    pub fn save_execution_fact_delta(
+        &mut self,
+        batch: &crate::messages::execution::ExecutionFactBatch,
+    ) -> anyhow::Result<()> {
+        batch.validate()?;
+        let rows = batch.facts.iter().map(|fact| {
+            let key = execution_fact_storage_key(fact);
+            let value = Bytes::from(serde_json::to_vec(&(batch.client_id, fact))?);
+            Ok((key, value))
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        if let Some(database) = &self.database {
+            database.commit_execution_facts(batch)?;
+        }
+        for (key, value) in rows {
+            self.general.insert(key, value);
+        }
+        Ok(())
+    }
+
+    /// Read incremental observation records, checking their storage identity.
+    ///
+    /// # Errors
+    /// Rejects malformed records or mismatched keys.
+    pub fn load_execution_fact_deltas(
+        &self,
+    ) -> anyhow::Result<Vec<(ClientId, nautilus_model::reports::ExecutionFillFact)>> {
+        let mut rows = Vec::new();
+        for (key, value) in &self.general {
+            if !key.starts_with("execution.fact_index.v2:") {
+                continue;
+            }
+            let row: (ClientId, nautilus_model::reports::ExecutionFillFact) =
+                serde_json::from_slice(value)?;
+            anyhow::ensure!(execution_fact_storage_key(&row.1) == *key,
+                "execution observation storage identity mismatch");
+            rows.push(row);
+        }
+        Ok(rows)
     }
 
     /// Adds an `OrderBook` to the cache.
@@ -3425,6 +3575,8 @@ impl Cache {
     /// Returns an error if the instrument or its currency identities conflict with existing state,
     /// or the backing reports a DeFi currency integrity error.
     pub fn add_instrument(&mut self, instrument: InstrumentAny) -> anyhow::Result<()> {
+        anyhow::ensure!(!matches!(&instrument, InstrumentAny::Bond(_)) || self.database.is_none(),
+            "persistent bond instrument storage is not yet supported");
         log::debug!("Adding `Instrument` {}", instrument.id());
 
         #[cfg(feature = "defi")]
@@ -3464,6 +3616,19 @@ impl Cache {
 
         self.instruments.insert(instrument.id(), instrument);
         Ok(())
+    }
+
+    /// Revalidates a bond against retained terms before caching its definition.
+    ///
+    /// # Errors
+    /// Rejects mismatched dated terms or unsupported persistent storage.
+    pub fn add_bond_definition(
+        &mut self,
+        bond: nautilus_model::instruments::Bond,
+        book: &nautilus_model::financial::TermsBook,
+    ) -> anyhow::Result<()> {
+        bond.validate_definition(book)?;
+        self.add_instrument(InstrumentAny::Bond(bond))
     }
 
     /// Adds the `synthetic` instrument to the cache.
@@ -4748,6 +4913,210 @@ impl Cache {
         Ok(snapshot)
     }
 
+    /// An isolated bond account may contain native order-state mirrors, but no
+    /// generic positions, other instrument orders, or persistent order backing.
+    #[must_use]
+    pub fn is_isolated_bond_account(&self, account: &AccountId) -> bool {
+        self.database.is_none()
+            && self.positions(None, None, None, Some(account), None).is_empty()
+            && self.orders(None, None, None, Some(account), None).iter().all(|order|
+                self.instrument(&order.instrument_id()).is_some_and(|instrument|
+                    instrument.instrument_class() == InstrumentClass::Bond))
+    }
+
+    /// Apply committed dated-lane order notifications to the native order cache
+    /// without creating Position objects or applying cash. Only the owner of the
+    /// financial ledger may call this, after staging the corresponding transition.
+    ///
+    /// # Errors
+    /// Refuses persistent backing, unrelated orders, duplicate IDs, invalid
+    /// order-state transitions or conflicting account/venue identities.
+    pub fn apply_bond_order_observations(&mut self, account: AccountId,
+        events: &[OrderEventAny]) -> anyhow::Result<()> {
+        self.validate_dated_order_observations(account, events, InstrumentClass::Bond, None)?;
+        self.commit_dated_order_observations(events)
+    }
+
+    fn is_isolated_dated_account(&self, account: &AccountId, class: InstrumentClass,
+        instrument_id: Option<InstrumentId>) -> bool {
+        self.database.is_none()
+            && self.positions(None, None, None, Some(account), None).is_empty()
+            && self.orders(None, None, None, Some(account), None).iter().all(|order|
+                self.instrument(&order.instrument_id()).is_some_and(|instrument|
+                    instrument.instrument_class() == class
+                        && instrument_id.is_none_or(|id| id == instrument.id())))
+    }
+
+    /// Dedicated native futures order mirrors, without generic positions.
+    #[must_use]
+    pub fn is_isolated_futures_account(&self, account: &AccountId, instrument: InstrumentId) -> bool {
+        self.is_isolated_dated_account(account, InstrumentClass::Future, Some(instrument))
+    }
+
+    /// Preflight a distinct-order batch before applying the financial wallet.
+    pub fn validate_futures_order_observations(&self, account: AccountId,
+        instrument: InstrumentId, events: &[OrderEventAny]) -> anyhow::Result<()> {
+        self.validate_dated_order_observations(account, events, InstrumentClass::Future, Some(instrument))
+    }
+
+    /// Mirror a preflighted batch without applying any position or cash effects.
+    pub fn apply_futures_order_observations(&mut self, account: AccountId,
+        instrument: InstrumentId, events: &[OrderEventAny]) -> anyhow::Result<()> {
+        self.validate_futures_order_observations(account, instrument, events)?;
+        self.commit_dated_order_observations(events)
+    }
+
+    fn validate_dated_order_observations(&self, account: AccountId,
+        events: &[OrderEventAny], class: InstrumentClass, instrument_id: Option<InstrumentId>) -> anyhow::Result<()> {
+        self.validate_order_observation_batch(account, events, |id| {
+            self.instrument(&id).is_some_and(|instrument|
+                instrument.instrument_class() == class && instrument_id.is_none_or(|id| id == instrument.id()))
+        })
+    }
+
+    /// Check that only registered instruments have native order mirrors on
+    /// the dedicated mixed account; no generic positions or persistence.
+    #[must_use]
+    pub fn is_isolated_mixed_account(&self, account: &AccountId, instruments: &[InstrumentId]) -> bool {
+        !instruments.is_empty() && instruments.iter().all(|id| self.instrument(id).is_some_and(|instrument|
+            matches!(instrument.instrument_class(), InstrumentClass::Spot | InstrumentClass::Bond
+                | InstrumentClass::Future | InstrumentClass::Option)))
+            && self.database.is_none()
+            && self.positions(None, None, None, Some(account), None).is_empty()
+            && self.orders(None, None, None, Some(account), None).iter()
+                .all(|order| instruments.contains(&order.instrument_id()))
+    }
+
+    /// Capture native order histories in deterministic client-order identity order.
+    /// No generic positions or persistent cache backend are supported.
+    pub fn capture_mixed_order_mirrors(&self, account: AccountId,
+        instruments: &[InstrumentId]) -> anyhow::Result<Vec<MixedOrderMirrorCheckpoint>> {
+        anyhow::ensure!(self.is_isolated_mixed_account(&account, instruments),
+            "mixed order cache is not isolated");
+        let mut orders = self.orders(None, None, None, Some(&account), None);
+        orders.sort_unstable_by_key(|order| order.client_order_id());
+        Ok(orders.iter().map(|order| {
+            let id = order.client_order_id();
+            MixedOrderMirrorCheckpoint {
+                events: order.events().into_iter().cloned().collect(),
+                position_id: self.position_id(&id).copied(),
+                client_id: self.client_id(&id).copied(),
+            }
+        }).collect())
+    }
+
+    /// Reconstruct authenticated order histories into an empty account mirror.
+    /// Preflight every identity and transition before modifying cache indexes.
+    /// No historical event is dispatched, and no cash or position is posted.
+    ///
+    /// # Errors
+    /// Rejects existing account orders, persistent caches, invalid histories,
+    /// mismatched instruments and conflicting client or venue identities.
+    pub fn restore_mixed_order_mirrors(&mut self, account: AccountId,
+        instruments: &[InstrumentId], checkpoints: &[MixedOrderMirrorCheckpoint])
+        -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_isolated_mixed_account(&account, instruments)
+            && self.orders(None, None, None, Some(&account), None).is_empty()
+            && checkpoints.len() <= 100_000, "mixed recovery requires an empty isolated account");
+        let mut clients = AHashSet::new();
+        let mut venues = AHashMap::new();
+        let mut staged = Vec::with_capacity(checkpoints.len());
+        for checkpoint in checkpoints {
+            let order = OrderAny::from_events(checkpoint.events.clone())?;
+            let id = order.client_order_id();
+            anyhow::ensure!(order.account_id() == Some(account)
+                && instruments.contains(&order.instrument_id())
+                && clients.insert(id) && self.order_owned(&id).is_none(),
+                "invalid or conflicting restored mixed order");
+            for venue in order.venue_order_ids() {
+                anyhow::ensure!(venues.insert(*venue, id).is_none_or(|prior| prior == id),
+                    "duplicate restored venue order identity");
+                self.validate_venue_order_id_ownership(&id, venue)?;
+            }
+            for event in &checkpoint.events {
+                if let OrderEventAny::Filled(fill) = event {
+                    anyhow::ensure!(fill.position_id.is_some() && fill.position_id == checkpoint.position_id,
+                        "restored mixed fill position mismatch");
+                }
+            }
+            staged.push((order, checkpoint.position_id, checkpoint.client_id));
+        }
+        // The isolated in-memory add path has no database effects. All
+        // client and venue identity conflicts were checked above.
+        for (order, position, client) in staged {
+            self.add_order(order, position, client, false)?;
+        }
+        Ok(())
+    }
+
+    /// Validate a mixed-instrument batch against an explicit account allowlist.
+    ///
+    /// # Errors
+    /// Rejects unregistered instruments, persistence, generic positions,
+    /// mismatched ownership, invalid transitions and conflicting order IDs.
+    pub fn validate_mixed_order_observations(&self, account: AccountId,
+        instruments: &[InstrumentId], events: &[OrderEventAny]) -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_isolated_mixed_account(&account, instruments),
+            "mixed order cache is not isolated");
+        self.validate_order_observation_batch(account, events, |id| instruments.contains(&id))
+    }
+
+    /// Apply a preflighted batch without dispatching generic financial effects.
+    ///
+    /// # Errors
+    /// Rejects invalid mixed order observations or cache mutations.
+    pub fn apply_mixed_order_observations(&mut self, account: AccountId,
+        instruments: &[InstrumentId], events: &[OrderEventAny]) -> anyhow::Result<()> {
+        self.validate_mixed_order_observations(account, instruments, events)?;
+        self.commit_dated_order_observations(events)
+    }
+
+    fn validate_order_observation_batch(&self, account: AccountId,
+        events: &[OrderEventAny], accepts: impl Fn(InstrumentId) -> bool) -> anyhow::Result<()> {
+        anyhow::ensure!(self.database.is_none()
+            && self.positions(None, None, None, Some(&account), None).is_empty()
+            && self.orders(None, None, None, Some(&account), None).iter()
+                .all(|order| accepts(order.instrument_id())), "dated order cache is not isolated");
+        let mut snapshots: AHashMap<ClientOrderId, OrderAny> = AHashMap::new();
+        let mut venues = AHashMap::new();
+        for event in events {
+            let id = event.client_order_id();
+            anyhow::ensure!(event.account_id() == Some(account) && accepts(event.instrument_id()),
+                "dated observation identity mismatch");
+            anyhow::ensure!(matches!(event, OrderEventAny::Accepted(_) | OrderEventAny::Canceled(_)
+                | OrderEventAny::Expired(_) | OrderEventAny::Filled(_)), "unsupported dated observation");
+            let mut snapshot = match snapshots.remove(&id) {
+                Some(order) => order,
+                None => self.order_owned(&id).ok_or_else(|| anyhow::anyhow!("missing dated order mirror"))?,
+            };
+            anyhow::ensure!(snapshot.instrument_id() == event.instrument_id()
+                && snapshot.trader_id() == event.trader_id()
+                && snapshot.strategy_id() == event.strategy_id()
+                && snapshot.account_id().is_none_or(|id| id == account),
+                "dated order mirror account/instrument mismatch");
+            if let OrderEventAny::Filled(fill) = event {
+                anyhow::ensure!(fill.position_id.is_some() && self.position_id(&id).copied() == fill.position_id
+                    && fill.last_qty.is_positive() && fill.last_qty <= snapshot.leaves_qty(), "invalid dated observation fill quantity");
+            }
+            snapshot.apply(event.clone())?;
+            if let Some(venue_order) = snapshot.venue_order_id() {
+                anyhow::ensure!(venues.insert(venue_order, id).is_none_or(|prior| prior == id), "duplicate dated venue order");
+                self.validate_venue_order_id_ownership(&id, &venue_order)?;
+            }
+            snapshots.insert(id, snapshot);
+        }
+        Ok(())
+    }
+
+    fn commit_dated_order_observations(&mut self, events: &[OrderEventAny]) -> anyhow::Result<()> {
+        // Every transition has been preflighted in order; there is no persistence.
+        for event in events {
+            self.update_order(event)?;
+            self.clear_order_dispatch(&event.client_order_id());
+        }
+        Ok(())
+    }
+
     /// Records runtime activation on the cached trailing stop and in backends that support it.
     ///
     /// Activation preserves lifecycle events. Ignores other order types and logs an error if the
@@ -4956,6 +5325,133 @@ impl Cache {
             // }
         }
 
+        Ok(())
+    }
+
+    /// Validate ownership and unchanged exposure before a fee-only projection replacement.
+    fn validate_fee_settlement_positions(&self, positions: &[&Position]) -> anyhow::Result<()> {
+        let mut seen = AHashSet::new();
+        for position in positions {
+            anyhow::ensure!(seen.insert(position.id), "duplicate position in fee settlement");
+            let current = self.positions.get(&position.id)
+                .ok_or_else(|| anyhow::anyhow!("position {} missing", position.id))?
+                .try_borrow_mut()
+                .map_err(|_| anyhow::anyhow!("position {} is already borrowed", position.id))?;
+            anyhow::ensure!(
+                current.instrument_id == position.instrument_id
+                    && current.account_id == position.account_id
+                    && current.strategy_id == position.strategy_id
+                    && current.quantity == position.quantity
+                    && current.signed_qty == position.signed_qty
+                    && current.side == position.side,
+                "position identity or quantity changed during fee settlement",
+            );
+            // Enforce the same replay contract even without a database. The
+            // ordinary settlement path may resolve an unknown fee or repair
+            // its derived projection, but must never correct a final fee.
+            current.validate_fee_replacement(position)?;
+        }
+
+        Ok(())
+    }
+
+    /// Whether deferred position fees can be applied without a local cash
+    /// posting. In-memory caches need no backing acknowledgement.
+    #[must_use]
+    pub fn supports_atomic_position_fee_settlement(&self) -> bool {
+        self.database.as_ref().is_none_or(|database| database.supports_atomic_position_fee_settlement())
+    }
+
+    /// Replace position financial projections without changing account balances.
+    /// With a backing, require a durable all-position acknowledgement before
+    /// making any in-memory changes; do not fall back to queued writes.
+    /// # Errors
+    /// Rejects unsupported persistence, invalid ownership or failed commits.
+    pub fn update_positions_for_fee_settlement(
+        &mut self,
+        positions: &[&Position],
+    ) -> anyhow::Result<()> {
+        if positions.is_empty() {
+            return Ok(());
+        }
+        self.validate_fee_settlement_positions(positions)?;
+        let cells: Vec<_> = positions.iter().map(|position| {
+            self.positions.get(&position.id).expect("validated position").clone()
+        }).collect();
+        let mut guards = cells.iter().zip(positions).map(|(cell, position)| {
+            cell.try_borrow_mut()
+                .map_err(|_| anyhow::anyhow!("position {} is already borrowed", position.id))
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        let replacements: Vec<Position> = positions.iter().map(|position| (**position).clone()).collect();
+
+        if let Some(database) = &self.database {
+            anyhow::ensure!(database.supports_atomic_position_fee_settlement(),
+                "backing does not support atomic position fee settlement");
+            let previous_positions: Vec<Position> = guards.iter().map(|guard| (**guard).clone()).collect();
+            database.commit_position_fee_settlement(positions, &previous_positions)?;
+        }
+
+        for (guard, replacement) in guards.iter_mut().zip(replacements) {
+            **guard = replacement;
+        }
+        drop(guards);
+        for position in positions {
+            self.refresh_position_indexes(position);
+        }
+        Ok(())
+    }
+
+    /// Commit a prepared fee-only account projection and its affected positions.
+    /// Validate all positions, then require a durable backing acknowledgement
+    /// before replacing the in-memory account and position projections.
+    ///
+    /// # Errors
+    /// Rejects foreign or missing accounts and invalid position updates.
+    pub fn update_account_and_positions_for_fee_settlement(
+        &mut self,
+        account: AccountAny,
+        positions: &[&Position],
+    ) -> anyhow::Result<()> {
+        let account_id = account.id();
+        let account_cell = self.accounts.get(&account_id)
+            .ok_or_else(|| anyhow::anyhow!("missing fee settlement account"))?
+            .clone();
+        let mut account_guard = account_cell.try_borrow_mut()
+            .map_err(|_| anyhow::anyhow!("fee settlement account {account_id} is already borrowed"))?;
+        anyhow::ensure!(!positions.is_empty()
+            && positions.iter().all(|position| position.account_id == account_id),
+            "fee settlement position belongs to another account");
+        self.validate_fee_settlement_positions(positions)?;
+
+        // Retain all mutable guards across the durable commit. Prepare replacement
+        // values before committing so the publication phase only moves values.
+        let cells: Vec<_> = positions.iter().map(|position| {
+            self.positions.get(&position.id).expect("validated position").clone()
+        }).collect();
+        let mut guards = cells.iter().zip(positions).map(|(cell, position)| {
+            cell.try_borrow_mut()
+                .map_err(|_| anyhow::anyhow!("position {} is already borrowed", position.id))
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        let replacements: Vec<Position> = positions.iter().map(|position| (**position).clone()).collect();
+
+        if let Some(database) = &self.database {
+            anyhow::ensure!(database.supports_atomic_fee_settlement(),
+                "backing does not support atomic fee settlement");
+            // No ordinary queued writes are allowed on this path.
+            let previous_positions: Vec<Position> = guards.iter().map(|guard| (**guard).clone()).collect();
+            database.commit_fee_settlement(&account, positions, &previous_positions)?;
+        }
+
+        for (guard, replacement) in guards.iter_mut().zip(replacements) {
+            **guard = replacement;
+        }
+        *account_guard = account;
+        drop(guards);
+        drop(account_guard);
+        for position in positions {
+            self.refresh_position_indexes(position);
+        }
+        self.index.add_venue_account(account_id);
         Ok(())
     }
 

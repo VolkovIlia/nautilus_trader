@@ -15,6 +15,7 @@
 
 //! Order matching engine components for simulating trading venue behavior.
 
+pub mod bond;
 pub mod config;
 pub mod ids_generator;
 pub mod inflight;
@@ -1416,6 +1417,27 @@ impl OrderMatchingEngine {
     /// Returns a reference to the internal order book.
     pub const fn get_book(&self) -> &OrderBook {
         &self.book
+    }
+
+    /// Previews a full single-price bond execution against this engine's native
+    /// book. This does not consume liquidity, publish fills or authorize orders.
+    ///
+    /// # Errors
+    /// Rejects unsupported engine configuration, stale depth or invalid economics.
+    pub fn preview_bond_limit_execution(
+        &self,
+        order: &nautilus_model::financial::ReservedBondOrder,
+        terms: &nautilus_model::financial::TermsBook,
+        quote: &nautilus_model::financial::PublishedBondQuote,
+        commission: nautilus_model::financial::ExactMoney,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Option<bond::BondFillPreview>> {
+        anyhow::ensure!(self.instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond
+            && self.instrument.id() == order.bond.id(), "bond matching instrument mismatch");
+        anyhow::ensure!(self.market_status == MarketStatus::Open && !self.config.liquidity_consumption,
+            "bond preview requires open market and unadjusted book depth");
+        bond::preview_limit_execution(&self.book, order, terms, quote, commission,
+            self.clock.borrow().timestamp_ns(), max_age_ns)
     }
 
     #[must_use]

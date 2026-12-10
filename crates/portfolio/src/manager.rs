@@ -244,6 +244,10 @@ impl AccountsManager {
         positions: Vec<&Position>,
         ts_event: UnixNanos,
     ) -> Option<AccountState> {
+        if matches!(instrument, InstrumentAny::Bond(_)) {
+            log::error!("Bond maintenance margin requires dated settlement accounting");
+            return None;
+        }
         let mut ordered: Vec<&Position> = positions;
         ordered.sort_by_key(|p| (p.ts_opened, p.id));
 
@@ -348,6 +352,10 @@ impl AccountsManager {
                 InstrumentAny::TokenizedAsset(i) => account
                     .calculate_maintenance_margin(i, quantity, price, None)
                     .ok()?,
+                InstrumentAny::Bond(_) => {
+                    log::error!("Bond maintenance margin requires dated settlement accounting");
+                    return None;
+                }
             };
 
             let source_currency = margin_maint.currency;
@@ -655,6 +663,10 @@ impl AccountsManager {
         orders_open: &[&OrderAny],
         ts_event: UnixNanos,
     ) -> Option<AccountState> {
+        if matches!(instrument, InstrumentAny::Bond(_)) {
+            log::error!("Bond initial margin requires dated settlement accounting");
+            return None;
+        }
         let mut total_margin_init = Decimal::ZERO;
         let mut currency = instrument.settlement_currency();
         let mut source_currency: Option<Currency> = None;
@@ -734,6 +746,10 @@ impl AccountsManager {
                 InstrumentAny::TokenizedAsset(i) => account
                     .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
+                InstrumentAny::Bond(_) => {
+                    log::error!("Bond initial margin requires dated settlement accounting");
+                    return None;
+                }
             };
 
             let margin_currency = margin_init.currency;

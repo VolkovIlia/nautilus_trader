@@ -79,6 +79,10 @@
 // macro expansion; an item-level `allow` cannot reach the expansion
 #![allow(clippy::clone_on_copy)]
 
+pub mod bond;
+pub mod futures;
+pub mod mixed;
+pub mod mixed_performance;
 pub mod config;
 pub mod manager;
 pub mod portfolio;

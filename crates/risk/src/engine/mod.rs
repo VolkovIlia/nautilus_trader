@@ -38,7 +38,7 @@ use nautilus_common::{
     runner::{TradingCommandMessage, try_get_trading_cmd_sender},
     throttler::Throttler,
 };
-use nautilus_core::{UUID4, WeakCell};
+use nautilus_core::{UUID4, UnixNanos, WeakCell};
 use nautilus_execution::trailing::{
     trailing_stop_calculate_with_bid_ask, trailing_stop_calculate_with_last,
 };
@@ -63,6 +63,8 @@ use ustr::Ustr;
 
 type SubmitCommandFn = Box<dyn Fn(TradingCommand)>;
 type ModifyOrderFn = Box<dyn Fn(ModifyOrder)>;
+/// Explicit backtest-owned dated bond admission route.
+pub type BondSubmitRoute = Rc<dyn Fn(&mut RiskEngine, &SubmitOrder) -> anyhow::Result<()>>;
 
 /// Central risk management engine that validates and controls trading operations.
 ///
@@ -81,6 +83,9 @@ pub struct RiskEngine {
     throttler_submit: Throttler<TradingCommand, SubmitCommandFn>,
     throttler_modify: Throttler<ModifyOrder, ModifyOrderFn>,
     reservations: Vec<Reservation>,
+    bond_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
+    futures_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
+    mixed_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     command_count: u64,
     event_count: u64,
 }
@@ -123,6 +128,9 @@ impl RiskEngine {
             throttler_submit,
             throttler_modify,
             reservations: Vec::new(),
+            bond_submit_routes: AHashMap::new(),
+            futures_submit_routes: AHashMap::new(),
+            mixed_submit_routes: AHashMap::new(),
             command_count: 0,
             event_count: 0,
         }
@@ -581,7 +589,258 @@ impl RiskEngine {
         }
     }
 
+    /// Register one explicit dated financial route for a cached bond.
+    /// The route owns financial admission and native order observation delivery.
+    ///
+    /// # Errors
+    /// Rejects missing/non-bond instruments and duplicate registration.
+    pub fn register_bond_submit_route(&mut self, instrument: InstrumentId, route: BondSubmitRoute)
+        -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_bond_instrument(instrument) && !self.bond_submit_routes.contains_key(&instrument)
+            && !self.has_mixed_submit_route(instrument),
+            "invalid or duplicate bond submit route");
+        self.bond_submit_routes.insert(instrument, route);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn has_bond_submit_route(&self, instrument: InstrumentId) -> bool {
+        self.bond_submit_routes.contains_key(&instrument)
+    }
+
+    /// Register an explicit dated futures submission route; generic futures
+    /// elsewhere retain their existing risk and execution path.
+    pub fn register_futures_submit_route(&mut self, instrument: InstrumentId, route: BondSubmitRoute)
+        -> anyhow::Result<()> {
+        anyhow::ensure!(self.cache.borrow().instrument(&instrument).is_some_and(|i|
+            i.instrument_class() == nautilus_model::enums::InstrumentClass::Future)
+            && !self.futures_submit_routes.contains_key(&instrument) && !self.has_mixed_submit_route(instrument),
+            "invalid or duplicate futures route");
+        self.futures_submit_routes.insert(instrument, route);
+        Ok(())
+    }
+
+    pub fn has_futures_submit_route(&self, instrument: InstrumentId) -> bool {
+        self.futures_submit_routes.contains_key(&instrument)
+    }
+
+    /// Register the dedicated mixed financial admission owner.
+    ///
+    /// # Errors
+    /// Rejects missing or unsupported instruments and conflicting routes.
+    pub fn register_mixed_submit_route(&mut self, instrument: InstrumentId, route: BondSubmitRoute)
+        -> anyhow::Result<()> {
+        use nautilus_model::enums::InstrumentClass;
+        anyhow::ensure!(self.cache.borrow().instrument(&instrument).is_some_and(|i|
+            matches!(i.instrument_class(), InstrumentClass::Spot | InstrumentClass::Bond
+                | InstrumentClass::Future | InstrumentClass::Option))
+            && !self.has_mixed_submit_route(instrument) && !self.has_bond_submit_route(instrument)
+            && !self.has_futures_submit_route(instrument), "invalid or conflicting mixed submit route");
+        self.mixed_submit_routes.insert(instrument, route);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn has_mixed_submit_route(&self, instrument: InstrumentId) -> bool {
+        self.mixed_submit_routes.contains_key(&instrument)
+    }
+
+    fn is_dated_instrument(&self, instrument: InstrumentId) -> bool {
+        self.has_mixed_submit_route(instrument) || self.has_futures_submit_route(instrument)
+            || self.is_bond_instrument(instrument)
+    }
+
+    fn is_bond_instrument(&self, id: InstrumentId) -> bool {
+        self.cache.borrow().instrument(&id).is_some_and(|instrument|
+            instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond)
+    }
+
+    /// Admit a staged, explicit bond command to the isolated financial lane.
+    /// Uses the same configured monetary order limit and submission-rate
+    /// budget as native orders. The caller must commit its already validated
+    /// financial reservation immediately after success; this does not dispatch.
+    ///
+    /// # Errors
+    /// Rejects non-active trading state, wallet drift, non-cash accounts,
+    /// invalid quotation economics, exceeded notional or submission rate.
+    #[expect(clippy::too_many_arguments)]
+    pub fn admit_bond_submit(
+        &mut self,
+        account_id: AccountId,
+        projection: &nautilus_model::financial::FinancialProjection,
+        command: &SubmitOrder,
+        bond: &nautilus_model::instruments::Bond,
+        book: &nautilus_model::financial::TermsBook,
+        quote: &nautilus_model::financial::PublishedBondQuote,
+        fee_bound: nautilus_model::financial::ExactMoney,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.trading_state == TradingState::Active,
+            "bond submissions require active trading state");
+        let now = self.clock.borrow().timestamp_ns();
+        anyhow::ensure!(command.instrument_id == bond.id() && command.ts_init <= now
+            && quote.trade_at == now && projection.scope().environment == "backtest"
+            && projection.scope().account == account_id.to_string()
+            && projection.cash_authority() == nautilus_model::financial::CashAuthority::Calculated
+            && projection.is_single_currency_bond_book(bond.currency()),
+            "bond risk scope, instrument or clock mismatch");
+        let economics = bond.order_economics(book, quote, command.order_init.order_side,
+            command.order_init.quantity.as_decimal(), fee_bound)?;
+        let value = economics.consideration.dirty()?;
+        anyhow::ensure!(value.currency == bond.currency() && value.amount_nanos > 0,
+            "invalid bond monetary notional");
+        if let Some(maximum) = self.max_notional_per_order.get(&bond.id()) {
+            let notional = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
+            anyhow::ensure!(*maximum > Decimal::ZERO && notional <= *maximum,
+                "bond order exceeds maximum monetary notional");
+        }
+        {
+            let cache = self.cache.borrow();
+            let account = cache.try_account(&account_id)?;
+            anyhow::ensure!(matches!(&*account, AccountAny::Cash(cash) if !cash.allow_borrowing),
+                "bond lane requires a non-borrowing cash account");
+            anyhow::ensure!(cache.is_isolated_bond_account(&account_id),
+                "bond lane cannot share generic order or position accounting");
+            let currency = bond.currency();
+            let native = account.balance(Some(currency))
+                .ok_or_else(|| anyhow::anyhow!("missing bond cash wallet"))?;
+            let projected = Decimal::try_from_i128_with_scale(projection.balance(currency)
+                .ok_or_else(|| anyhow::anyhow!("missing projected bond cash"))?, 9)?;
+            anyhow::ensure!(native.total.as_decimal() == projected && native.total == native.free,
+                "bond risk wallet diverges from projection");
+        }
+        // Never bypass the dated-lane risk budget, even in a bypass-enabled engine.
+        anyhow::ensure!(self.throttler_submit.try_reserve(1), "exceeded bond order submission rate");
+        Ok(())
+    }
+
+    /// Explicit admission for an isolated futures reservation owner.
+    /// No generic SubmitOrder is dispatched, and the caller must mirror
+    /// the returned collateral into its dedicated account before trading.
+    ///
+    /// # Errors
+    /// Rejects halted/reducing state, clock or wallet mismatch, stale terms,
+    /// monetary limit, insufficient collateral or exceeded submit budget.
+    pub fn admit_futures_reservation(
+        &mut self,
+        account_id: AccountId,
+        projection: &nautilus_model::financial::FinancialProjection,
+        book: &nautilus_model::financial::TermsBook,
+        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        order: nautilus_model::financial::FuturesOrderIntent,
+    ) -> anyhow::Result<nautilus_model::financial::FuturesCollateral> {
+        use nautilus_model::financial::QuantityUnit;
+        anyhow::ensure!(self.trading_state == TradingState::Active,
+            "futures reservations require active trading state");
+        let now = self.clock.borrow().timestamp_ns();
+        anyhow::ensure!(order.at == now && projection.scope().account == account_id.to_string(),
+            "futures risk account or clock mismatch");
+        let prior = reservations.collateral(projection, book, now)?;
+        let terms = book.resolve(order.instrument, now, now)?;
+        let notional = terms.money.consideration(order.limit, order.quantity, QuantityUnit::Native)?;
+        if let Some(maximum) = self.max_notional_per_order.get(&order.instrument) {
+            let magnitude = notional.amount_nanos.checked_abs()
+                .ok_or_else(|| anyhow::anyhow!("futures notional overflow"))?;
+            let value = Decimal::try_from_i128_with_scale(magnitude, 9)?;
+            anyhow::ensure!(*maximum > Decimal::ZERO && value <= *maximum,
+                "futures order exceeds maximum monetary notional");
+        }
+        {
+            let cache = self.cache.borrow();
+            let account = cache.try_account(&account_id)?;
+            anyhow::ensure!(account.is_margin_account()
+                && cache.is_isolated_futures_account(&account_id, order.instrument),
+                "futures risk requires dedicated margin account");
+            let native = account.balance(Some(prior.cash.currency))
+                .ok_or_else(|| anyhow::anyhow!("missing futures wallet"))?;
+            let total = Decimal::try_from_i128_with_scale(prior.cash.amount_nanos, 9)?;
+            let locked = Decimal::try_from_i128_with_scale(
+                prior.required.amount_nanos.min(prior.cash.amount_nanos).max(0), 9)?;
+            anyhow::ensure!(native.total.as_decimal() == total && native.locked.as_decimal() == locked,
+                "native futures wallet diverges from reservation owner");
+        }
+        let mut staged = reservations.clone();
+        let result = staged.reserve(projection, book, order, now)?;
+        anyhow::ensure!(self.throttler_submit.try_reserve(1), "exceeded futures submission rate");
+        *reservations = staged;
+        Ok(result)
+    }
+
+    /// Check the native risk budget before committing a staged mixed-wallet order.
+    /// The caller must independently validate the command and stage its reservation.
+    ///
+    /// # Errors
+    /// Rejects inactive trading, mismatched clocks or wallet, generic account
+    /// ownership, excessive monetary notional or submission rate.
+    pub fn admit_mixed_runtime_order(&mut self, account_id: AccountId, instrument: InstrumentId,
+        at: UnixNanos, prior: nautilus_model::financial::FuturesCollateral,
+        notional: nautilus_model::financial::ExactMoney, allowed: Option<&[InstrumentId]>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.trading_state == TradingState::Active
+            && self.clock.borrow().timestamp_ns() == at
+            && notional.amount_nanos > 0,
+            "invalid mixed runtime risk state or economics");
+        if let Some(maximum) = self.max_notional_per_order.get(&instrument) {
+            let value = Decimal::try_from_i128_with_scale(notional.amount_nanos, 9)?;
+            anyhow::ensure!(*maximum > Decimal::ZERO && value <= *maximum,
+                "mixed order exceeds maximum monetary notional");
+        }
+        {
+            let cache = self.cache.borrow();
+            let account = cache.try_account(&account_id)?;
+            let isolated = if let Some(ids) = allowed {
+                ids.contains(&instrument) && cache.is_isolated_mixed_account(&account_id, ids)
+            } else {
+                cache.orders(None, None, None, Some(&account_id), None).is_empty()
+                    && cache.positions(None, None, None, Some(&account_id), None).is_empty()
+            };
+            anyhow::ensure!(account.is_margin_account() && isolated,
+                "mixed explicit runtime requires exclusive margin account");
+            // Foreign notional is admitted only for an explicitly registered
+            // spot instrument whose quote, settlement and wallet currencies agree.
+            // Per-instrument notional ceilings are denominated in quote currency.
+            if notional.currency != prior.cash.currency {
+                anyhow::ensure!(allowed.is_some() && cache.instrument(&instrument).is_some_and(|definition|
+                    definition.instrument_class() == nautilus_model::enums::InstrumentClass::Spot
+                    && definition.quote_currency() == notional.currency
+                    && definition.settlement_currency() == notional.currency)
+                    && account.balance(Some(notional.currency)).is_some(),
+                    "foreign mixed notional requires registered spot and native wallet");
+            }
+            let native = account.balance(Some(prior.cash.currency))
+                .ok_or_else(|| anyhow::anyhow!("missing mixed wallet"))?;
+            let total = Decimal::try_from_i128_with_scale(prior.cash.amount_nanos, 9)?;
+            let locked = Decimal::try_from_i128_with_scale(
+                prior.required.amount_nanos.min(prior.cash.amount_nanos).max(0), 9)?;
+            anyhow::ensure!(native.total.as_decimal() == total && native.locked.as_decimal() == locked,
+                "native mixed wallet diverges from reservation owner");
+        }
+        anyhow::ensure!(self.throttler_submit.try_reserve(1), "exceeded mixed submission rate");
+        Ok(())
+    }
+
     fn handle_submit_order(&mut self, command: SubmitOrder) {
+        if let Some(route) = self.mixed_submit_routes.get(&command.instrument_id).cloned() {
+            if let Err(error) = route(self, &command) {
+                self.deny_command(TradingCommand::SubmitOrder(command), &format!("Mixed admission failed: {error:#}"));
+            }
+            return;
+        }
+        if let Some(route) = self.futures_submit_routes.get(&command.instrument_id).cloned() {
+            if let Err(error) = route(self, &command) {
+                self.deny_command(TradingCommand::SubmitOrder(command), &format!("Futures admission failed: {error:#}"));
+            }
+            return;
+        }
+        if self.is_bond_instrument(command.instrument_id) {
+            if let Some(route) = self.bond_submit_routes.get(&command.instrument_id).cloned() {
+                if let Err(error) = route(self, &command) {
+                    self.deny_command(TradingCommand::SubmitOrder(command), &format!("Bond admission failed: {error:#}"));
+                }
+                return;
+            }
+            self.deny_command(TradingCommand::SubmitOrder(command),
+                "Bond order requires explicit dated financial routing");
+            return;
+        }
         if self.config.bypass {
             Self::send_to_execution(TradingCommand::SubmitOrder(command));
             return;
@@ -772,6 +1031,20 @@ impl RiskEngine {
     }
 
     fn handle_submit_order_list(&mut self, command: SubmitOrderList) {
+        let contains_bond = self.is_dated_instrument(command.instrument_id)
+            || command.order_inits.iter().any(|init| self.is_dated_instrument(init.instrument_id))
+            || {
+                let cache = self.cache.borrow();
+                command.order_list.client_order_ids.iter().any(|id| cache.order(id)
+                    .is_some_and(|order| cache.instrument(&order.instrument_id()).is_some_and(|instrument|
+                        instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond
+                            || self.has_futures_submit_route(order.instrument_id()))))
+            };
+        if contains_bond {
+            self.deny_command(TradingCommand::SubmitOrderList(command),
+                "Bond order lists require explicit dated financial routing");
+            return;
+        }
         if self.config.bypass {
             Self::send_to_execution(TradingCommand::SubmitOrderList(command));
             return;
@@ -872,6 +1145,11 @@ impl RiskEngine {
     }
 
     fn handle_modify_order(&mut self, command: ModifyOrder) {
+        if self.is_dated_instrument(command.instrument_id) {
+            let order = Self::get_existing_order(&self.cache, &command);
+            self.deny_modify_order(order.as_ref(), &command, "Bond modify requires cancel and new order");
+            return;
+        }
         if self.config.bypass {
             Self::send_to_execution(TradingCommand::ModifyOrder(command));
             return;
@@ -887,6 +1165,13 @@ impl RiskEngine {
     }
 
     fn handle_batch_modify_orders(&mut self, command: BatchModifyOrders) {
+        if command.modifies.iter().any(|modify| self.is_dated_instrument(modify.instrument_id)) {
+            for modify in &command.modifies {
+                let order = Self::get_existing_order(&self.cache, modify);
+                self.deny_modify_order(order.as_ref(), modify, "Bond batch modify unsupported");
+            }
+            return;
+        }
         if self.config.bypass {
             Self::send_to_execution(TradingCommand::ModifyOrders(command));
             return;

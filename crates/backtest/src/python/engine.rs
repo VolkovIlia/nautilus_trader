@@ -109,6 +109,37 @@ impl PyBacktestEngine {
     }
 }
 
+#[cfg(unix)]
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyBacktestEngine {
+    /// Resume the latest complete scripted checkpoint for a bounded number
+    /// of boundaries and return the committed head and exact report as JSON.
+    #[staticmethod]
+    #[pyo3(name = "resume_historical_mixed_checkpoint_json")]
+    fn py_resume_historical_mixed_checkpoint_json(config_json: &str,
+        directory: &str, minimum_generation: u64, max_steps: usize) -> PyResult<String> {
+        BacktestEngine::resume_historical_mixed_checkpoint_json(config_json,
+            std::path::Path::new(directory), minimum_generation, max_steps)
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Installs a fresh historical mixed replay with durable financial checkpoints.
+    #[pyo3(name = "add_checkpointed_historical_mixed_replay_json")]
+    fn py_add_checkpointed_historical_mixed_replay_json(&mut self, config_json: &str,
+        directory: &str) -> PyResult<()> {
+        use crate::modules::dated_mixed::HistoricalMixedReplayConfig;
+        if config_json.len() > 128 * 1024 * 1024 {
+            return Err(pyo3::exceptions::PyValueError::new_err("mixed configuration size limit exceeded"));
+        }
+        let config: HistoricalMixedReplayConfig = serde_json::from_str(config_json)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        self.0.add_checkpointed_historical_mixed_replay(
+            config.into_config().map_err(to_pyvalue_err)?, std::path::PathBuf::from(directory))
+            .map_err(to_pyvalue_err)
+    }
+}
+
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyBacktestEngine {
@@ -295,6 +326,98 @@ impl PyBacktestEngine {
         self.0.add_venue(sim_config).map_err(to_pyruntime_err)?;
 
         Ok(())
+    }
+
+    /// Adds a dedicated mixed historical replay from versioned JSON.
+    /// No generic native orders or positions are generated on the venue.
+    #[pyo3(name = "add_historical_mixed_replay_json")]
+    fn py_add_historical_mixed_replay_json(&mut self, config_json: &str) -> PyResult<()> {
+        self.0.add_historical_mixed_replay_json(config_json).map_err(to_pyvalue_err)
+    }
+
+    /// Advances an isolated scripted mixed checkpoint by one exact boundary.
+    /// The bytes and digest are returned together; retain the digest independently.
+    #[staticmethod]
+    #[pyo3(name = "advance_historical_mixed_checkpoint")]
+    fn py_advance_historical_mixed_checkpoint<'py>(
+        py: Python<'py>, config_json: &str, checkpoint: &Bound<'py, pyo3::types::PyBytes>,
+        digest: &str, revision: u64, at: u64, next_at: u64,
+    ) -> PyResult<(Bound<'py, pyo3::types::PyBytes>, String)> {
+        use crate::modules::dated_mixed::HistoricalMixedReplayConfig;
+        use pyo3::types::PyBytesMethods;
+        if config_json.len() > 128 * 1024 * 1024 {
+            return Err(pyo3::exceptions::PyValueError::new_err("mixed configuration size limit exceeded"));
+        }
+        let config: HistoricalMixedReplayConfig = serde_json::from_str(config_json)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        let (bytes, digest) = BacktestEngine::advance_historical_mixed_checkpoint(
+            config.into_config().map_err(to_pyvalue_err)?, checkpoint.as_bytes(),
+            digest, revision, at.into(), next_at.into()).map_err(to_pyvalue_err)?;
+        Ok((pyo3::types::PyBytes::new(py, &bytes), digest))
+    }
+
+    /// Adds a native mixed strategy venue using data-only historical policies.
+    /// The strategy submits ordinary explicit-position GTD limit orders.
+    #[pyo3(name = "add_mixed_strategy_replay_json")]
+    fn py_add_mixed_strategy_replay_json(&mut self, py: Python, config_json: &str,
+        instruments: Vec<Py<PyAny>>) -> PyResult<()> {
+        let definitions = instruments.into_iter().map(|instrument| pyobject_to_instrument_any(py, instrument))
+            .collect::<PyResult<Vec<_>>>()?;
+        self.0.add_mixed_strategy_replay_json(config_json, definitions).map_err(to_pyvalue_err)
+    }
+
+    /// Request a checkpoint at an exact settled simulation timestamp in nanoseconds.
+    #[pyo3(name = "request_mixed_strategy_checkpoint")]
+    fn py_request_mixed_strategy_checkpoint(&mut self, at: u64) -> PyResult<()> {
+        self.0.request_mixed_strategy_checkpoint(at.into()).map_err(to_pyvalue_err)
+    }
+
+    /// Retrieve the requested checkpoint bytes and digest, or None if not reached.
+    /// The caller must persist the digest independently.
+    #[pyo3(name = "take_mixed_strategy_checkpoint")]
+    fn py_take_mixed_strategy_checkpoint<'py>(&mut self, py: Python<'py>)
+        -> Option<(Bound<'py, pyo3::types::PyBytes>, String)> {
+        self.0.take_mixed_strategy_checkpoint()
+            .map(|(bytes, digest)| (pyo3::types::PyBytes::new(py, &bytes), digest))
+    }
+
+    /// Resume a native mixed strategy replay from a digest-bound checkpoint.
+    /// Register recovery-aware strategies on this fresh engine before calling.
+    /// Their startup hooks must recreate future subscriptions and timers.
+    #[pyo3(name = "run_recovered_mixed_strategy_json")]
+    fn py_run_recovered_mixed_strategy_json(
+        &mut self, py: Python<'_>, config_json: &str,
+        instruments: Vec<Py<PyAny>>, checkpoint: &Bound<'_, pyo3::types::PyBytes>,
+        digest: &str, revision: u64, at: u64, end: u64,
+    ) -> PyResult<()> {
+        use pyo3::types::PyBytesMethods;
+        let definitions = instruments.into_iter()
+            .map(|instrument| pyobject_to_instrument_any(py, instrument))
+            .collect::<PyResult<Vec<_>>>()?;
+        self.0.run_recovered_mixed_strategy_json(config_json, definitions,
+            checkpoint.as_bytes(), digest, revision, at.into(), end.into())
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Adds an isolated historical futures replay from a versioned JSON
+    /// configuration containing sourced terms, fills and clearing sessions.
+    /// No ordinary strategy orders are routed to this venue.
+    #[pyo3(name = "add_historical_futures_replay_json")]
+    fn py_add_historical_futures_replay_json(&mut self, config_json: &str) -> PyResult<()> {
+        self.0.add_historical_futures_replay_json(config_json).map_err(to_pyvalue_err)
+    }
+
+    /// Adds one isolated L3 futures venue and routes the configured strategy's
+    /// ordinary explicit-position GTD limit orders through native dated risk.
+    /// The contract must be a native FuturesContract, not a generic spot instrument.
+    #[pyo3(name = "add_futures_strategy_replay_json")]
+    fn py_add_futures_strategy_replay_json(&mut self, py: Python, config_json: &str,
+        contract: Py<PyAny>) -> PyResult<()> {
+        let instrument = pyobject_to_instrument_any(py, contract)?;
+        let nautilus_model::instruments::InstrumentAny::FuturesContract(contract) = instrument else {
+            return Err(to_pyvalue_err("expected a native FuturesContract"));
+        };
+        self.0.add_futures_strategy_replay_json(config_json, contract).map_err(to_pyvalue_err)
     }
 
     /// Changes the fill model for a venue.
@@ -527,6 +650,18 @@ impl PyBacktestEngine {
     #[pyo3(name = "get_result")]
     fn py_get_result(&self) -> PyResult<BacktestResult> {
         self.0.try_get_result().map_err(to_pyruntime_err)
+    }
+
+    /// Returns versioned futures reports as JSON, preserving exact monetary
+    /// nanos and decimal quantities as strings. Available after a cash default.
+    #[pyo3(name = "mixed_run_reports_json")]
+    fn py_mixed_run_reports_json(&self) -> PyResult<String> {
+        self.0.mixed_run_reports_json().map_err(to_pyruntime_err)
+    }
+
+    #[pyo3(name = "futures_run_reports_json")]
+    fn py_futures_run_reports_json(&self) -> PyResult<String> {
+        self.0.futures_run_reports_json().map_err(to_pyruntime_err)
     }
 
     /// Clears all data from the engine.
@@ -1720,6 +1855,331 @@ mod model_tests {
         config::{BacktestEngineConfig, SimulatedVenueConfig},
         engine::BacktestEngine,
     };
+
+    #[rstest]
+    fn moex_mixed_python_strategy_four_asset_classes() {
+        use nautilus_model::{
+            data::{OrderBookDelta, order::BookOrder},
+            enums::{AssetClass, BookAction, OptionKind, OrderSide, TimeInForce},
+            financial::{DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession,
+                MarginRates, MoneyTerms, PublishedBondQuote, QuoteConvention, TermsBook, VariationFormula},
+            identifiers::{InstrumentId, PositionId, StrategyId, Symbol},
+            instruments::{Bond, Equity, FuturesContract, OptionContract},
+        };
+        use nautilus_portfolio::{bond::BondMark, futures::FuturesMark, mixed::MixedMark};
+        use nautilus_trading::python::strategy::PyStrategy;
+        use rust_decimal::Decimal;
+        use crate::modules::dated_mixed::{HistoricalMixedReplayConfig, MixedAutoMatchPolicy,
+            MixedBondSettlementEvidence, MixedReplayAction, MixedSample, MixedStrategyInstrument,
+            MixedStrategyInstrumentTreatment, MixedStrategyReplayConfig};
+
+        Python::initialize();
+        let mut engine = super::PyBacktestEngine(BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let stock = InstrumentId::from("STOCK.MOEX");
+        let bond_id = InstrumentId::from("BOND.MOEX");
+        let future = InstrumentId::from("FUT.MOEX");
+        let option = InstrumentId::from("OPT.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let term = |id: &str, instrument, quotation, margin| DatedTerms {
+            id: id.into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation, margin },
+        };
+        let terms = vec![
+            term("stock", stock, QuoteConvention::CurrencyPerUnit, MarginRates::default()),
+            term("bond", bond_id, QuoteConvention::CleanPercent { nominal: Decimal::from(100),
+                nominal_currency: currency, nominal_fx: None }, MarginRates::default()),
+            term("future", future, QuoteConvention::Points { tick_value: Decimal::TEN },
+                MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) }),
+            term("option", option, QuoteConvention::CurrencyPerUnit, MarginRates::default()),
+        ];
+        let book = TermsBook::new(terms.clone()).unwrap();
+        let equity = Equity::builder().instrument_id(stock).raw_symbol(Symbol::from("STOCK"))
+            .currency(currency).price_precision(0).price_increment(Price::from("1"))
+            .lot_size(Quantity::from(1)).ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();
+        let bond = Bond::new(bond_id, Symbol::from("BOND"), 1_u64.into(), 100_u64.into(),
+            1_u64.into(), 1_u64.into(), 0, &book).unwrap();
+        let contract = FuturesContract::builder().instrument_id(future).raw_symbol(Symbol::from("FUT"))
+            .asset_class(AssetClass::Index).underlying(ustr::Ustr::from("INDEX"))
+            .activation_ns(1_u64.into()).expiration_ns(100_u64.into())
+            .currency(currency).price_precision(0).price_increment(Price::from("1"))
+            .multiplier(Quantity::from(1)).lot_size(Quantity::from(1))
+            .ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();
+        let option_contract = OptionContract::builder().instrument_id(option).raw_symbol(Symbol::from("OPT"))
+            .asset_class(AssetClass::Index).underlying(ustr::Ustr::from("INDEX"))
+            .option_kind(OptionKind::Call).strike_price(Price::from("100"))
+            .strike_currency(currency).quote_currency(currency).settlement_currency(currency)
+            .premium_style(nautilus_model::enums::OptionPremiumStyle::Upfront)
+            .activation_ns(1_u64.into()).expiration_ns(100_u64.into()).price_precision(0)
+            .price_increment(Price::from("1")).multiplier(Quantity::from(1)).lot_size(Quantity::from(1))
+            .ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();
+        let instruments = [stock, bond_id, future, option];
+        let mut actions = instruments.iter().map(|instrument| MixedReplayAction::EnableAutoMatch(
+            MixedAutoMatchPolicy { instrument: *instrument, at: 2_u64.into(), fee_per_unit: money(1),
+                source_sha256: "b".repeat(64), max_age_ns: 1 })).collect::<Vec<_>>();
+        for at in [3_u64, 4] {
+            actions.push(MixedReplayAction::BondSettlementEvidence(MixedBondSettlementEvidence {
+                instrument: bond_id, terms_id: "bond".into(), trade_at: at.into(),
+                settlement_at: 8_u64.into(), available_at: at.into(),
+                accrual_source_sha256: "c".repeat(64), accrued_per_bond: Decimal::from(5),
+            }));
+        }
+        for (instrument, price) in [(stock, "100"), (bond_id, "90"), (future, "100"), (option, "20")] {
+            actions.push(MixedReplayAction::MarketDelta(OrderBookDelta::new(instrument, BookAction::Add,
+                BookOrder::new(OrderSide::Sell, Price::from(price), Quantity::from(1), 1),
+                0, 1, 4_u64.into(), 4_u64.into())));
+        }
+        let mark = |instrument, id: &str, price: i64| MixedMark::Other(FuturesMark {
+            instrument, terms_id: id.into(), source_sha256: "d".repeat(64),
+            observed_at: 10_u64.into(), available_at: 10_u64.into(), price: Decimal::from(price), formula,
+        });
+        let config = MixedStrategyReplayConfig {
+            schema: "nautilus-mixed-strategy-replay/v1".into(), strategy_id: StrategyId::from("PY-MIX-001"),
+            client_id: None, instruments: vec![
+                MixedStrategyInstrument { instrument: stock, treatment: MixedStrategyInstrumentTreatment::Stock },
+                MixedStrategyInstrument { instrument: bond_id, treatment: MixedStrategyInstrumentTreatment::Bond },
+                MixedStrategyInstrument { instrument: future, treatment: MixedStrategyInstrumentTreatment::Futures(formula) },
+                MixedStrategyInstrument { instrument: option, treatment: MixedStrategyInstrumentTreatment::PremiumOption },
+            ],
+            historical: HistoricalMixedReplayConfig {
+                schema: "nautilus-historical-mixed-replay/v1".into(), venue, dataset: "python-mixed".into(),
+                opening_cash_nanos: money(1000).amount_nanos.to_string(), terms, actions,
+                clearing: vec![FuturesClearingSession { id: "day".into(), at: 6_u64.into(),
+                    marks: vec![FuturesClearingMark { instrument: future, terms_id: "future".into(),
+                        source_sha256: "a".repeat(64), available_at: 6_u64.into(),
+                        price: Decimal::from(110), formula }] }],
+                samples: vec![MixedSample { at: 10_u64.into(), marks: vec![
+                    mark(stock, "stock", 110), mark(future, "future", 110), mark(option, "option", 25),
+                    MixedMark::Bond(BondMark { bond: bond.clone(), quote: PublishedBondQuote {
+                        instrument: bond_id, terms_id: "bond".into(), trade_at: 10_u64.into(),
+                        settlement_at: 10_u64.into(), available_at: 10_u64.into(),
+                        accrual_source_sha256: "e".repeat(64), clean_percent: Decimal::from(100),
+                        accrued_per_bond: Decimal::from(5),
+                    } }),
+                ] }], max_mark_age_ns: 0,
+            },
+        };
+
+        Python::attach(|py| {
+            let config_json = serde_json::to_string(&config).unwrap();
+            let definitions = vec![equity.clone().into_py_any(py).unwrap(), bond.clone().into_py_any(py).unwrap(),
+                contract.clone().into_py_any(py).unwrap(), option_contract.clone().into_py_any(py).unwrap()];
+            engine.py_add_mixed_strategy_replay_json(py, &config_json, definitions).unwrap();
+            engine.py_request_mixed_strategy_checkpoint(4).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("Strategy", py.get_type::<PyStrategy>()).unwrap();
+            globals.set_item("instruments", instruments.to_vec()).unwrap();
+            globals.set_item("positions", (0..4).map(|i| PositionId::from(format!("MIX-P-{i}").as_str())).collect::<Vec<_>>()).unwrap();
+            globals.set_item("prices", vec![Price::from("100"), Price::from("100"),
+                Price::from("100"), Price::from("20")]).unwrap();
+            globals.set_item("buy", OrderSide::Buy).unwrap();
+            globals.set_item("gtd", TimeInForce::Gtd).unwrap();
+            globals.set_item("quantity", Quantity::from(1)).unwrap();
+            py.run(c_str!(r#"
+class MixedStrategy(Strategy):
+    def on_start(self):
+        if not getattr(self, "restored", False):
+            self.fills = []
+            self.accepted = []
+            self.clock.set_time_alert_ns("submit", 3)
+
+    def on_save(self):
+        import json
+        return {"history": json.dumps([self.accepted, self.fills]).encode()}
+
+    def on_load(self, state):
+        import json
+        self.accepted, self.fills = json.loads(state["history"])
+        self.restored = True
+
+    def on_time_event(self, event):
+        for instrument, position, price in zip(instruments, positions, prices):
+            order = self.order_factory.limit(instrument, buy, quantity, price,
+                time_in_force=gtd, expire_time=7)
+            self.submit_order(order, position_id=position)
+
+    def on_order_accepted(self, event):
+        self.accepted.append(str(event.instrument_id))
+
+    def on_order_filled(self, event):
+        self.fills.append(str(event.trade_id))
+
+strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+"#), Some(&globals), None).unwrap();
+            let strategy = globals.get_item("strategy").unwrap().unwrap();
+            engine.py_add_strategy(&strategy).unwrap();
+            engine.py_run(Some(1), Some(10), None, false).unwrap();
+            let accepted: Vec<String> = strategy.getattr("accepted").unwrap().extract().unwrap();
+            let fills: Vec<String> = strategy.getattr("fills").unwrap().extract().unwrap();
+            assert_eq!(accepted.len(), 4);
+            assert_eq!(fills.len(), 4);
+            assert_eq!(fills.iter().collect::<std::collections::BTreeSet<_>>().len(), 4);
+            assert!(fills.iter().all(|id| id.starts_with("sim-") && id.len() <= 36));
+            let wire: serde_json::Value = serde_json::from_str(&engine.py_mixed_run_reports_json().unwrap()).unwrap();
+            let report = &wire["accounts"][0];
+            assert_eq!(report["complete"], true);
+            assert_eq!(report["revision"], "7");
+            let final_sample = &report["samples"][1];
+            assert_eq!(final_sample["cash_nanos"], "881000000000");
+            assert_eq!(final_sample["equity_nanos"], "1121000000000");
+            assert_eq!(final_sample["required_collateral_nanos"], "150000000000");
+            assert_eq!(final_sample["settled_bond_value_nanos"], "105000000000");
+            assert_eq!(final_sample["premium_option_value_nanos"], "25000000000");
+            assert_eq!(report["performance"]["pnl_nanos"], "121000000000");
+            let (checkpoint, digest) = engine.py_take_mixed_strategy_checkpoint(py).unwrap();
+            let envelope: serde_json::Value = serde_json::from_slice(
+                pyo3::types::PyBytesMethods::as_bytes(&checkpoint)).unwrap();
+            let revision = envelope["revision"].as_u64().unwrap();
+            assert_eq!(envelope["at"], 4);
+            assert!(engine.py_take_mixed_strategy_checkpoint(py).is_none());
+            engine.py_dispose();
+            let mut recovered = super::PyBacktestEngine(
+                BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
+            py.run(c_str!("recovered_strategy = MixedStrategy(type('Cfg', (), {'strategy_id': 'PY-MIX-001'})())"),
+                Some(&globals), None).unwrap();
+            let recovered_strategy = globals.get_item("recovered_strategy").unwrap().unwrap();
+            recovered.py_add_strategy(&recovered_strategy).unwrap();
+            let definitions = vec![equity.into_py_any(py).unwrap(), bond.into_py_any(py).unwrap(),
+                contract.into_py_any(py).unwrap(), option_contract.into_py_any(py).unwrap()];
+            recovered.py_run_recovered_mixed_strategy_json(py, &config_json, definitions,
+                &checkpoint, &digest, revision, 4, 10).unwrap();
+            let recovered_wire: serde_json::Value = serde_json::from_str(
+                &recovered.py_mixed_run_reports_json().unwrap()).unwrap();
+            assert_eq!(recovered_wire, wire);
+            assert_eq!(recovered_strategy.getattr("accepted").unwrap().extract::<Vec<String>>().unwrap(), accepted);
+            assert_eq!(recovered_strategy.getattr("fills").unwrap().extract::<Vec<String>>().unwrap(), fills);
+            recovered.py_dispose();
+        });
+    }
+
+    #[rstest]
+    fn moex_cash_schedule_python_strategy_round_trip() {
+        use nautilus_model::{
+            data::{OrderBookDelta, order::BookOrder},
+            enums::{BookAction, OrderSide, TimeInForce, AssetClass},
+            financial::{DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession,
+                MarginRates, MoneyTerms, QuoteConvention, VariationFormula},
+            identifiers::{InstrumentId, PositionId, StrategyId, Symbol},
+            instruments::FuturesContract,
+        };
+        use nautilus_trading::python::strategy::PyStrategy;
+        use rust_decimal::Decimal;
+        use crate::modules::dated_futures_clearing::{
+            FuturesStrategyReplayConfig, FuturesStrategyFeePolicy, HistoricalFuturesReplayConfig,
+        };
+
+        Python::initialize();
+        let mut engine =
+            super::PyBacktestEngine(BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let instrument = InstrumentId::from("FUT.MOEX");
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let terms = DatedTerms {
+            id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
+                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+            },
+        };
+        let config = FuturesStrategyReplayConfig {
+            schema: "nautilus-futures-strategy-replay/v1".into(),
+            historical: HistoricalFuturesReplayConfig {
+                schema: "nautilus-historical-futures-replay/v1".into(), venue,
+                dataset: "python-round-trip".into(), opening_cash_nanos: money(1000).amount_nanos.to_string(),
+                terms: vec![terms], fills: vec![], option_fills: vec![], option_settlements: vec![], expiry_settlements: vec![], order_actions: vec![],
+                fill_orders: Default::default(), liquidation_fills: Default::default(),
+                cancel_on_margin_call: true, equity_sampling: None,
+                sessions: vec![FuturesClearingSession { id: "day".into(), at: 5_u64.into(),
+                    marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
+                        source_sha256: "a".repeat(64), available_at: 5_u64.into(),
+                        price: Decimal::from(110), formula }] }],
+            },
+            strategy_id: StrategyId::from("PY-FUT-001"), client_id: None, max_depth_age_ns: 0,
+            fee_policy: FuturesStrategyFeePolicy { source_sha256: "b".repeat(64),
+                available_at: 1_u64.into(), effective_from: 1_u64.into(), effective_to: 100_u64.into(),
+                commission_per_contract: money(5), formula },
+            partial: true, liquidate: false,
+        };
+        let contract = FuturesContract::builder()
+            .instrument_id(instrument).raw_symbol(Symbol::from("FUT"))
+            .asset_class(AssetClass::Index).underlying(ustr::Ustr::from("INDEX"))
+            .activation_ns(1_u64.into()).expiration_ns(100_u64.into())
+            .currency(currency).price_precision(0).price_increment(Price::from("1"))
+            .multiplier(Quantity::from(1)).lot_size(Quantity::from(1))
+            .ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();
+
+        Python::attach(|py| {
+            let config_json = serde_json::to_string(&config).unwrap();
+            engine.py_add_futures_strategy_replay_json(py, &config_json, contract.into_py_any(py).unwrap()).unwrap();
+            let globals = PyDict::new(py);
+            globals.set_item("Strategy", py.get_type::<PyStrategy>()).unwrap();
+            globals.set_item("instrument", instrument).unwrap();
+            globals.set_item("position", PositionId::from("PY-POS-001")).unwrap();
+            globals.set_item("buy", OrderSide::Buy).unwrap();
+            globals.set_item("sell", OrderSide::Sell).unwrap();
+            globals.set_item("gtd", TimeInForce::Gtd).unwrap();
+            globals.set_item("quantity", Quantity::from(1)).unwrap();
+            globals.set_item("entry_price", Price::from("100")).unwrap();
+            globals.set_item("exit_price", Price::from("120")).unwrap();
+
+            py.run(c_str!(r#"
+class RoundTrip(Strategy):
+    def on_start(self):
+        self.fills = []
+        self.clock.set_time_alert_ns("entry", 2)
+        self.clock.set_time_alert_ns("exit", 6)
+
+    def on_time_event(self, event):
+        is_entry = event.name == "entry"
+        order = self.order_factory.limit(
+            instrument, buy if is_entry else sell, quantity,
+            entry_price if is_entry else exit_price,
+            time_in_force=gtd, expire_time=9,
+        )
+        self.submit_order(order, position_id=position)
+
+    def on_order_filled(self, event):
+        self.fills.append(str(event.trade_id))
+
+strategy = RoundTrip(type("Cfg", (), {"strategy_id": "PY-FUT-001"})())
+"#), Some(&globals), None).unwrap();
+            let strategy = globals.get_item("strategy").unwrap().unwrap();
+            engine.py_add_strategy(&strategy).unwrap();
+
+            let ask = BookOrder::new(OrderSide::Sell, Price::from("100"), Quantity::from(1), 1);
+            let bid = BookOrder::new(OrderSide::Buy, Price::from("120"), Quantity::from(1), 2);
+            let data = vec![
+                OrderBookDelta::new(instrument, BookAction::Add, ask, 0, 1, 4_u64.into(), 4_u64.into()),
+                OrderBookDelta::new(instrument, BookAction::Delete, ask, 0, 2, 7_u64.into(), 7_u64.into()),
+                OrderBookDelta::new(instrument, BookAction::Add, bid, 0, 3, 8_u64.into(), 8_u64.into()),
+            ].into_iter().map(|delta| delta.into_py_any(py).unwrap()).collect();
+            engine.py_add_data(py, data, None, true, true).unwrap();
+
+            engine.py_run(Some(1), Some(10), None, false).unwrap();
+            let fills: Vec<String> = strategy.getattr("fills").unwrap().extract().unwrap();
+            assert_eq!(fills.len(), 2);
+            assert!(fills.iter().all(|id| id.starts_with("sim-") && id.len() <= 36));
+            assert_ne!(fills[0], fills[1]);
+            let wire: serde_json::Value = serde_json::from_str(&engine.py_futures_run_reports_json().unwrap()).unwrap();
+            let report = &wire["accounts"][0];
+            assert_eq!(report["revision"], "3");
+            assert_eq!(report["collateral"]["cash_nanos"], "1190000000000");
+            assert_eq!(report["valuation"]["equity_nanos"], "1190000000000");
+            assert_eq!(report["residual"].as_array().unwrap().len(), 0);
+            assert_eq!(report["cash_default"], false);
+            engine.py_dispose();
+        });
+    }
 
     #[rstest]
     #[case::tick("TICK")]

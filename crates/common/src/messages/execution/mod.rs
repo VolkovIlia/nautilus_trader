@@ -15,6 +15,8 @@
 
 //! Execution specific messages such as order commands.
 
+pub mod bond;
+pub mod futures;
 pub mod cancel;
 pub mod modify;
 pub mod query;
@@ -46,11 +48,43 @@ pub use self::{
 /// Parameter indicating that a conditional order should close the whole position at trigger time.
 pub const PARAMS_CLOSE_POSITION: &str = "close_position";
 
+/// A separate observation envelope for commission-aware executions.
+/// Intentionally not a legacy reconciliation report: consumers must opt in
+/// to provisional accounting rather than silently interpreting unknown fees.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionFactBatch {
+    pub client_id: ClientId,
+    pub facts: Vec<nautilus_model::reports::ExecutionFillFact>,
+}
+
+impl ExecutionFactBatch {
+    /// Validate a bounded batch with unique account/instrument/trade identities.
+    ///
+    /// # Errors
+    /// Rejects invalid facts and duplicate trade identities.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.facts.is_empty() && self.facts.len() <= 4096,
+            "invalid execution fact batch size");
+        let mut seen = std::collections::HashSet::new();
+        for fact in &self.facts {
+            fact.validate()?;
+            anyhow::ensure!(seen.insert((fact.account_id, fact.instrument_id, fact.trade_id)),
+                "duplicate execution fact identity");
+        }
+        Ok(())
+    }
+}
+
+/// Dedicated observation topic, separate from authoritative fill reconciliation.
+pub const EXECUTION_FACT_TOPIC: &str = "events.execution.fill_facts";
+
 /// Execution report variants for reconciliation.
 #[derive(Clone, Debug)]
 pub enum ExecutionReport {
     Order(Box<OrderStatusReport>),
     Fill(Box<FillReport>),
+    /// Observations only; never inferred or authoritative legacy fills.
+    Facts(Box<ExecutionFactBatch>),
     OrderWithFills(Box<OrderStatusReport>, Vec<FillReport>),
     Position(Box<PositionStatusReport>),
     MassStatus(Box<ExecutionMassStatus>),
@@ -61,6 +95,7 @@ impl Display for ExecutionReport {
         match self {
             Self::Order(report) => write!(f, "{report}"),
             Self::Fill(report) => write!(f, "{report}"),
+            Self::Facts(batch) => write!(f, "ExecutionFacts(client={}, count={})", batch.client_id, batch.facts.len()),
             Self::OrderWithFills(report, fills) => {
                 write!(f, "OrderWithFills(order={report}, fills=[")?;
 

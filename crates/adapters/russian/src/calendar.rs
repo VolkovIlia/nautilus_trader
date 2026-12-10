@@ -1,0 +1,157 @@
+//! Explicit sourced historical session coverage for Russian market candles.
+//! A missing candle is not automatically a missing trade: illiquid securities
+//! can have no trades in an otherwise open session.
+use anyhow::{Context, ensure};
+use nautilus_core::UnixNanos;
+use nautilus_model::{data::Bar, identifiers::InstrumentId};
+
+/// An actual published trading window, excluding breaks and auctions not
+/// represented by the chosen candle feed. Half-open UTC nanosecond interval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TradingSession {
+    pub open: UnixNanos,
+    pub close: UnixNanos,
+    pub available_at: UnixNanos,
+    pub source_sha256: String,
+}
+
+/// The caller authenticates the source and attests coverage of the full range,
+/// including nontrading days. An empty session list is not inferred from API gaps.
+#[derive(Clone, Debug)]
+pub struct HistoricalCalendar {
+    pub instrument: InstrumentId,
+    pub board: String,
+    pub from: UnixNanos,
+    pub to: UnixNanos,
+    pub sessions: Vec<TradingSession>,
+}
+
+/// Missing full candle slots are candidates for investigation, not proof of
+/// lost data. Partial session-edge candles are intentionally not assessed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverageReport {
+    pub expected_full_slots: usize,
+    pub observed_full_slots: usize,
+    pub missing_full_slots: Vec<UnixNanos>,
+    pub outside_session: Vec<UnixNanos>,
+    pub partial_or_unaligned: Vec<UnixNanos>,
+}
+
+impl HistoricalCalendar {
+    /// Validate an authenticated calendar and reject overlapping or future
+    /// publications relative to the supplied information cutoff.
+    pub fn validate(&self, as_of: UnixNanos) -> anyhow::Result<()> {
+        crate::common::segment(&self.board)?;
+        ensure!(!self.from.is_zero() && self.from < self.to && self.to <= as_of
+            && self.sessions.len() <= 100_000, "invalid historical calendar bounds");
+        let mut previous = self.from;
+        for s in &self.sessions {
+            ensure!(previous <= s.open && s.open < s.close && s.close <= self.to
+                && !s.available_at.is_zero() && s.available_at <= as_of
+                && s.source_sha256.len() == 64 && s.source_sha256.bytes().all(|b|
+                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "invalid or overlapping historical session");
+            previous = s.close;
+        }
+        Ok(())
+    }
+
+    /// Assess full fixed-width UTC candle slots within the requested range.
+    /// Grid origin is Unix epoch (Moscow UTC+3 aligns with supported intervals).
+    /// Complexity: O(number of sessions + expected slots + observed bars).
+    pub fn assess(&self, mapping: crate::BarMapping, board: &str,
+        from: UnixNanos, to: UnixNanos, as_of: UnixNanos, bars: &[Bar])
+        -> anyhow::Result<CoverageReport> {
+        self.validate(as_of)?;
+        ensure!(mapping.bar_type.instrument_id() == self.instrument && board == self.board
+            && self.from <= from && from < to && to <= self.to && bars.len() <= 1_000_000,
+            "calendar does not cover historical request");
+        let step = u64::try_from(mapping.minutes()?)?.checked_mul(60_000_000_000)
+            .context("calendar interval overflow")?;
+        ensure!(step > 0, "zero calendar candle interval");
+        crate::common::ordered(bars)?;
+        let mut report = CoverageReport { expected_full_slots: 0, observed_full_slots: 0,
+            missing_full_slots: Vec::new(), outside_session: Vec::new(),
+            partial_or_unaligned: Vec::new() };
+        let mut i = 0;
+        let mut session_index = 0;
+        let mut expected = Vec::new();
+        for s in &self.sessions {
+            let lower = s.open.max(from).as_u64();
+            let upper = s.close.min(to).as_u64();
+            if lower >= upper { continue; }
+            let first_start = lower.checked_add((step - lower % step) % step)
+                .context("calendar grid overflow")?;
+            let Some(mut close) = first_start.checked_add(step) else { continue; };
+            while close <= upper {
+                ensure!(expected.len() < 1_000_000, "calendar slot budget exceeded");
+                expected.push(UnixNanos::from(close));
+                let Some(next) = close.checked_add(step) else { break; };
+                close = next;
+            }
+        }
+        report.expected_full_slots = expected.len();
+        for bar in bars {
+            ensure!(bar.bar_type == mapping.bar_type && from < bar.ts_event && bar.ts_event <= to
+                && bar.ts_event <= bar.ts_init && bar.ts_init <= as_of,
+                "bar outside requested scope or information cutoff");
+            let close = bar.ts_event;
+            while i < expected.len() && expected[i] < close {
+                report.missing_full_slots.push(expected[i]);
+                i += 1;
+            }
+            if expected.get(i) == Some(&close) {
+                report.observed_full_slots += 1;
+                i += 1;
+            } else {
+                // Check whether any part of the nominal bar overlaps a session.
+                let start = close.as_u64().saturating_sub(step);
+                while session_index < self.sessions.len()
+                    && self.sessions[session_index].close.as_u64() <= start {
+                    session_index += 1;
+                }
+                if self.sessions.get(session_index).is_some_and(|s| s.open < close) {
+                    report.partial_or_unaligned.push(close);
+                } else {
+                    report.outside_session.push(close);
+                }
+            }
+        }
+        report.missing_full_slots.extend_from_slice(&expected[i..]);
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal::Decimal;
+    use nautilus_model::types::{Price, Quantity};
+    const M: u64 = 60_000_000_000;
+    fn mapping() -> crate::BarMapping {
+        crate::BarMapping { bar_type: "SBER.MOEX-1-MINUTE-LAST-EXTERNAL".parse::<nautilus_model::data::BarType>().unwrap(),
+            price_precision: 2, size_precision: 0, volume_multiplier: Decimal::ONE }
+    }
+    #[test]
+    fn detects_missing_slots_but_not_lunch_break() {
+        let m = mapping();
+        let session = |open: u64, close: u64| TradingSession { open: (open*M).into(),
+            close: (close*M).into(), available_at: M.into(), source_sha256: "a".repeat(64) };
+        let calendar = HistoricalCalendar { instrument: m.bar_type.instrument_id(),
+            board: "TQBR".into(), from: M.into(), to: (8*M).into(),
+            sessions: vec![session(1, 3), session(5, 8)] };
+        let bar = |close: u64| Bar::new_checked(m.bar_type, Price::from("100.00"),
+            Price::from("100.00"), Price::from("100.00"), Price::from("100.00"),
+            Quantity::from(1), (close*M).into(), (8*M).into()).unwrap();
+        let bars = vec![bar(2), bar(4), bar(6), bar(8)];
+        let report = calendar.assess(m, "TQBR", M.into(), (8*M).into(), (8*M).into(), &bars).unwrap();
+        assert_eq!(report.expected_full_slots, 5);
+        assert_eq!(report.observed_full_slots, 3);
+        assert_eq!(report.missing_full_slots, vec![UnixNanos::from(3*M), UnixNanos::from(7*M)]);
+        assert_eq!(report.outside_session, vec![UnixNanos::from(4*M)]);
+        assert!(calendar.assess(m, "TQTF", M.into(), (8*M).into(), (8*M).into(), &bars).is_err());
+        let mut invalid = calendar.clone();
+        invalid.sessions[1].open = (2*M).into();
+        assert!(invalid.validate((8*M).into()).is_err());
+    }
+}

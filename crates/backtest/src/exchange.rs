@@ -73,7 +73,7 @@ use nautilus_model::{
     orders::{Order, OrderAny},
     position::Position,
     types::{
-        AccountBalance, Currency, Money, Price, Quantity,
+        AccountBalance, Currency, MarginBalance, Money, Price, Quantity,
         fixed::{check_float_precision, fixed_i128_to_f64},
     },
 };
@@ -84,7 +84,7 @@ use ustr::Ustr;
 use crate::{
     config::SimulatedVenueConfig,
     modules::{
-        AccountAdjustmentError, AccountAdjustmentOutcome, ExchangeContext, SimulationModule,
+        AccountAdjustmentError, AccountAdjustmentOutcome, ExchangeContext, IsolatedFuturesWalletUpdate, SimulationModule,
         SimulationModuleHandle, SimulationModuleResult,
     },
 };
@@ -186,6 +186,8 @@ pub struct SimulatedExchange {
     option_variation_expirations: BTreeSet<(UnixNanos, InstrumentId)>,
     leverages: AHashMap<InstrumentId, Decimal>,
     modules: Vec<SimulationModuleHandle>,
+    bond_replay_routes: AHashMap<InstrumentId, Rc<super::modules::dated_bond_settlement::DynamicBondSettlementModule>>,
+    futures_replay: Option<(InstrumentId, Rc<super::modules::dated_futures_clearing::DatedFuturesClearingModule>)>,
     callback_error: Option<String>,
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
@@ -280,6 +282,8 @@ impl SimulatedExchange {
             option_variation_expirations: BTreeSet::new(),
             leverages: config.leverages,
             modules: config.modules,
+            bond_replay_routes: AHashMap::new(),
+            futures_replay: None,
             callback_error: None,
             clock,
             cache,
@@ -349,6 +353,25 @@ impl SimulatedExchange {
         self.latency_model = Some(latency_model);
     }
 
+    pub(crate) fn mixed_notification_modules(&self) -> Vec<SimulationModuleHandle> {
+        self.modules.iter().filter(|module| module.mixed_order_instruments().is_some()).cloned().collect()
+    }
+
+    pub(crate) fn mixed_run_reports(&self) -> Vec<super::modules::dated_mixed::MixedRunReport> {
+        self.modules.iter().filter_map(|module| module.mixed_run_report()).collect()
+    }
+
+    pub(crate) fn futures_run_reports(&self, at: UnixNanos)
+        -> anyhow::Result<Vec<super::modules::dated_futures_clearing::FuturesRunReport>> {
+        let mut reports = Vec::new();
+        for module in &self.modules {
+            if let Some(report) = module.futures_run_report(at)? {
+                reports.push(report);
+            }
+        }
+        Ok(reports)
+    }
+
     pub(crate) fn scheduled_module_deadlines(&self) -> anyhow::Result<Vec<UnixNanos>> {
         let mut deadlines:Vec<_>=self.modules.iter().flat_map(|module|module.scheduled_deadlines()).collect();
         deadlines.sort_unstable();
@@ -357,6 +380,41 @@ impl SimulatedExchange {
             "scheduled cash adjustments cannot run on a frozen account");
         anyhow::ensure!(deadlines.len()<=10_000,"simulation module deadline budget exceeded");
         Ok(deadlines)
+    }
+
+    pub(crate) fn contains_module(&self, module: &Rc<dyn super::modules::SimulationModule>) -> bool {
+        self.modules.iter().any(|handle| handle.shares(module))
+    }
+
+    pub(crate) fn prepare_module_portfolios(&self, portfolio: &nautilus_portfolio::portfolio::Portfolio,
+        start: UnixNanos, end: UnixNanos, streaming: bool) -> anyhow::Result<()> {
+        for module in &self.modules {
+            module.prepare_portfolio(portfolio, start, end, streaming)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open_module_portfolios(&self, portfolio: &nautilus_portfolio::portfolio::Portfolio,
+        at: UnixNanos) -> anyhow::Result<()> {
+        for module in &self.modules {
+            module.open_portfolio(portfolio, at)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sample_module_portfolios(&self, portfolio: &nautilus_portfolio::portfolio::Portfolio,
+        at: UnixNanos) -> anyhow::Result<()> {
+        for module in &self.modules {
+            module.sample_portfolio(portfolio, at)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn next_dynamic_module_deadline(&self) -> anyhow::Result<Option<UnixNanos>> {
+        let next = self.modules.iter().filter_map(|module| module.next_dynamic_deadline()).min();
+        anyhow::ensure!(next.is_none() || !self.frozen_account,
+            "dynamic module deadlines cannot run on a frozen account");
+        Ok(next)
     }
 
     #[must_use]
@@ -497,6 +555,9 @@ impl SimulatedExchange {
     ///
     /// Panics if the instrument cannot be added to the exchange.
     pub fn add_instrument(&mut self, instrument: InstrumentAny) -> anyhow::Result<()> {
+        anyhow::ensure!(self.futures_replay.is_none()
+            && self.modules.iter().all(|module| module.mixed_order_instruments().is_none()),
+            "dedicated financial replay cannot create a generic matching engine");
         check_equal(
             &instrument.id().venue,
             &self.id,
@@ -577,6 +638,9 @@ impl SimulatedExchange {
 
     /// Applies replay definitions using the existing matching engine lifecycle.
     pub(crate) fn update_instrument(&mut self, instrument: &InstrumentAny) -> anyhow::Result<()> {
+        anyhow::ensure!(self.futures_replay.is_none()
+            && self.modules.iter().all(|module| module.mixed_order_instruments().is_none()),
+            "dedicated financial replay requires fixed native instrument definitions");
         anyhow::ensure!(instrument.instrument_class() != nautilus_model::enums::InstrumentClass::Bond,
             "bond instrument update requires dated settlement integration");
         let instrument_id = instrument.id();
@@ -894,6 +958,96 @@ impl SimulatedExchange {
         Ok(())
     }
 
+    // This path is intentionally not a generic margin calculation. MOEX
+    // initial and maintenance requirements are alternatives for the same
+    // position inventory; lock their maximum, not their sum.
+    pub(crate) fn apply_isolated_futures_wallet(&self, update: &IsolatedFuturesWalletUpdate)
+        -> anyhow::Result<()> {
+        anyhow::ensure!(!self.frozen_account && self.modules.len() == 1
+            && self.instruments.is_empty() && self.matching_engines.is_empty(),
+            "isolated futures wallet requires exclusive dedicated venue");
+        let exec_client = self.exec_client.as_ref().ok_or_else(|| anyhow::anyhow!("missing futures execution client"))?;
+        let currency = update.total.currency;
+        anyhow::ensure!(currency.code.as_str() == "RUB"
+            && update.before_total.currency == currency && update.initial.currency == currency
+            && update.maintenance.currency == currency && !update.total.is_negative()
+            && !update.initial.is_negative() && !update.maintenance.is_negative(),
+            "invalid isolated futures wallet values");
+        let foreign_balances = |foreign: &[Money], locks: &[Money]| -> anyhow::Result<Vec<AccountBalance>> {
+            let mut seen = std::collections::HashSet::new();
+            for lock in locks {
+                anyhow::ensure!(lock.currency != currency && !lock.is_negative()
+                    && seen.insert(lock.currency) && foreign.iter().any(|total| total.currency == lock.currency),
+                    "invalid foreign wallet lock inventory");
+            }
+            seen.clear();
+            foreign.iter().map(|total| {
+                anyhow::ensure!(total.currency != currency && !total.is_negative()
+                    && seen.insert(total.currency), "invalid foreign wallet inventory");
+                let locked = locks.iter().find(|lock| lock.currency == total.currency)
+                    .copied().unwrap_or_else(|| Money::zero(total.currency));
+                anyhow::ensure!(locked <= *total, "foreign wallet lock exceeds cash");
+                let free = total.checked_sub(locked)
+                    .ok_or_else(|| anyhow::anyhow!("foreign free balance overflow"))?;
+                Ok(AccountBalance::new_checked(*total, locked, free)?)
+            }).collect()
+        };
+        let before_foreign = foreign_balances(&update.before_foreign, &update.before_foreign_locked)?;
+        let after_foreign = foreign_balances(&update.foreign, &update.foreign_locked)?;
+        let verify = |total: Money, foreign: &[AccountBalance], expected: Option<(Money, Money)>| -> anyhow::Result<()> {
+            let cache = self.cache.borrow();
+            let isolated = if let Some((instrument, _)) = &self.futures_replay {
+                cache.is_isolated_futures_account(&update.account, *instrument)
+            } else if let Some(ids) = self.modules.first().and_then(SimulationModule::mixed_order_instruments) {
+                cache.is_isolated_mixed_account(&update.account, &ids)
+            } else {
+                cache.orders(None, None, None, Some(&update.account), None).is_empty()
+                    && cache.positions(None, None, None, Some(&update.account), None).is_empty()
+            };
+            anyhow::ensure!(isolated, "generic execution on isolated futures wallet");
+            let account = cache.account_for_venue(&self.id)
+                .ok_or_else(|| anyhow::anyhow!("missing futures wallet account"))?;
+            let AccountAny::Margin(margin) = &*account else { anyhow::bail!("expected margin account"); };
+            anyhow::ensure!(margin.id() == update.account && margin.margins.is_empty()
+                && margin.balances().len() == 1 + foreign.len()
+                && margin.account_margins.len() == usize::from(expected.is_some())
+                && margin.account_margin(&currency).map(|m| (m.initial, m.maintenance)) == expected,
+                "isolated futures collateral state mismatch");
+            let required = expected.map_or(Money::zero(currency), |(initial, maintenance)| initial.max(maintenance));
+            let balance = margin.balance(Some(currency)).ok_or_else(|| anyhow::anyhow!("missing RUB balance"))?;
+            anyhow::ensure!(balance.total == total && balance.locked == required.min(total)
+                && balance.free.checked_add(balance.locked) == Some(total),
+                "isolated futures wallet balance mismatch");
+            for expected in foreign {
+                let actual = margin.balance(Some(expected.total.currency))
+                    .ok_or_else(|| anyhow::anyhow!("missing foreign futures wallet"))?;
+                anyhow::ensure!(actual.total == expected.total && actual.free == expected.free
+                    && actual.locked == expected.locked, "foreign futures wallet drift");
+            }
+            Ok(())
+        };
+        anyhow::ensure!(update.before_foreign.len() == update.foreign.len()
+            && update.before_foreign.iter().zip(&update.foreign)
+                .all(|(before, after)| before.currency == after.currency && !after.is_negative()),
+            "foreign futures wallet currency inventory changed");
+        verify(update.before_total, &before_foreign, update.before_margin)?;
+        let locked = update.initial.max(update.maintenance).min(update.total);
+        let free = update.total.checked_sub(locked).ok_or_else(|| anyhow::anyhow!("futures free balance overflow"))?;
+        let balance = AccountBalance::new_checked(update.total, locked, free)?;
+        let next_margin = if update.initial.is_zero() && update.maintenance.is_zero() {
+            None
+        } else { Some((update.initial, update.maintenance)) };
+        let margins = next_margin.map(|(initial, maintenance)| MarginBalance::new(initial, maintenance, None))
+            .into_iter().collect();
+        let mut balances = vec![balance];
+        balances.extend(after_foreign.iter().cloned());
+        exec_client.generate_account_state(balances, margins, true,
+            self.clock.borrow().timestamp_ns(), None)?;
+        // generate_account_state dispatches through Portfolio; verify that the
+        // cache actually accepted it before acknowledging the financial journal.
+        verify(update.total, &after_foreign, next_margin)
+    }
+
     /// Returns whether there are pending commands at or before `ts_now`.
     #[must_use]
     pub fn has_pending_commands(&self, ts_now: UnixNanos) -> bool {
@@ -1009,6 +1163,10 @@ impl SimulatedExchange {
         if self.callback_error.is_some() {
             return;
         }
+        if self.futures_replay.is_some() {
+            self.callback_error = Some("generic trading commands are not supported by isolated futures replay".into());
+            return;
+        }
 
         if !self.use_message_queue {
             let _guard = DeferEventsGuard::new(Rc::clone(&self.deferring_events));
@@ -1069,6 +1227,48 @@ impl SimulatedExchange {
         }
     }
 
+    pub(crate) const fn has_futures_replay(&self) -> bool { self.futures_replay.is_some() }
+
+    pub(crate) fn futures_replay_module(&self)
+        -> Option<Rc<super::modules::dated_futures_clearing::DatedFuturesClearingModule>> {
+        self.futures_replay.as_ref().map(|(_, module)| Rc::clone(module))
+    }
+
+    pub(crate) fn register_futures_replay(&mut self, contract: nautilus_model::instruments::FuturesContract,
+        module: Rc<super::modules::dated_futures_clearing::DatedFuturesClearingModule>) -> anyhow::Result<()> {
+        let handle: Rc<dyn SimulationModule> = module.clone();
+        anyhow::ensure!(self.futures_replay.is_none() && self.bond_replay_routes.is_empty()
+            && self.instruments.is_empty() && self.matching_engines.is_empty()
+            && self.modules.len() == 1 && self.contains_module(&handle)
+            && self.account_type == AccountType::Margin && self.book_type == BookType::L3_MBO
+            && !self.frozen_account && contract.id.venue == self.id,
+            "futures replay requires exclusive L3 margin venue and its installed module");
+        module.validate_market_contract(&contract)?;
+        let id = contract.id;
+        let instrument = InstrumentAny::FuturesContract(contract);
+        {
+            let mut cache = self.cache.borrow_mut();
+            anyhow::ensure!(cache.instrument(&id).is_none_or(|current| current.same_definition(&instrument)),
+                "futures replay instrument conflicts with cache");
+            cache.add_instrument(instrument)?;
+        }
+        self.futures_replay = Some((id, module));
+        Ok(())
+    }
+
+    pub(crate) fn register_bond_replay_route(&mut self, instrument: InstrumentId,
+        module: Rc<super::modules::dated_bond_settlement::DynamicBondSettlementModule>) {
+        self.bond_replay_routes.insert(instrument, module);
+    }
+
+    pub(crate) fn automatic_bond_routes(&self)
+        -> Vec<Rc<super::modules::dated_bond_settlement::DynamicBondSettlementModule>> {
+        if self.frozen_account || self.exec_client.is_none() { return Vec::new(); }
+        let mut routes: Vec<_> = self.bond_replay_routes.iter().collect();
+        routes.sort_unstable_by_key(|(id, _)| **id);
+        routes.into_iter().map(|(_, module)| Rc::clone(module)).collect()
+    }
+
     /// Processes a single order book delta.
     ///
     /// # Errors
@@ -1076,6 +1276,13 @@ impl SimulatedExchange {
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_delta(&mut self, delta: OrderBookDelta) -> anyhow::Result<()> {
         self.pre_process_modules(&Data::BookDelta(delta))?;
+        if let Some((id, module)) = &self.futures_replay {
+            anyhow::ensure!(*id == delta.instrument_id, "unexpected instrument on isolated futures replay");
+            return module.apply_market_delta(&delta, self.clock.borrow().timestamp_ns());
+        }
+        if let Some(module) = self.bond_replay_routes.get(&delta.instrument_id) {
+            return module.apply_replay_delta(&delta);
+        }
         self.dispatch_market_data(delta.instrument_id, |matching_engine| {
             matching_engine.process_order_book_delta(&delta)?;
             Ok(())
@@ -1089,6 +1296,13 @@ impl SimulatedExchange {
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
         self.pre_process_modules(&Data::BookDeltas(Box::new(deltas.clone())))?;
+        if let Some((id, module)) = &self.futures_replay {
+            anyhow::ensure!(*id == deltas.instrument_id, "unexpected instrument on isolated futures replay");
+            return module.apply_market_deltas(deltas, self.clock.borrow().timestamp_ns());
+        }
+        if let Some(module) = self.bond_replay_routes.get(&deltas.instrument_id) {
+            return module.apply_replay_deltas(deltas);
+        }
         self.dispatch_market_data(deltas.instrument_id, |matching_engine| {
             matching_engine.process_order_book_deltas(deltas)?;
             Ok(())
@@ -1315,6 +1529,7 @@ impl SimulatedExchange {
         instrument_id: InstrumentId,
         process: impl FnOnce(&mut OrderMatchingEngine) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.futures_replay.is_none(), "dedicated futures replay accepts only L3 deltas");
         if !self.matching_engines.contains_key(&instrument_id) {
             let instrument = {
                 let cache = self.cache.as_ref().borrow();
@@ -1838,18 +2053,24 @@ impl SimulatedExchange {
         };
 
         for (module_index, result) in results {
-            if let SimulationModuleResult::Completed(adjustments) = result {
-                let outcomes = adjustments
+            let outcomes = match result {
+                SimulationModuleResult::NotReady => continue,
+                SimulationModuleResult::Completed(adjustments) => adjustments
                     .into_iter()
                     .map(|adjustment| match self.try_adjust_account(adjustment) {
                         Ok(()) => AccountAdjustmentOutcome::Applied,
                         Err(e) => AccountAdjustmentOutcome::Failed(e),
                     })
-                    .collect::<Vec<_>>();
-
-                if let Err(e) = self.modules[module_index].acknowledge(&outcomes) {
-                    return Err(self.store_module_error(module_index, "acknowledge", &e));
-                }
+                    .collect::<Vec<_>>(),
+                SimulationModuleResult::IsolatedFuturesWallet(update) => vec![
+                    match self.apply_isolated_futures_wallet(&update) {
+                        Ok(()) => AccountAdjustmentOutcome::Applied,
+                        Err(e) => AccountAdjustmentOutcome::Failed(AccountAdjustmentError::AccountStateGeneration(e.to_string())),
+                    }
+                ],
+            };
+            if let Err(e) = self.modules[module_index].acknowledge(&outcomes) {
+                return Err(self.store_module_error(module_index, "acknowledge", &e));
             }
         }
         Ok(())

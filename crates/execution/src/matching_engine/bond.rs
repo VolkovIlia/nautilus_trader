@@ -1,0 +1,1181 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+//! Bond execution preflight and atomic simulated L3 liquidity consumption.
+//! The caller must exclusively own the simulation book and financial ledger.
+//! No live venue book mutation or native order events are authorized.
+
+use anyhow::{Context, ensure};
+use nautilus_core::UnixNanos;
+use nautilus_model::{
+    data::{OrderBookDelta, order::BookOrder},
+    enums::{BookAction, BookType, OrderSide},
+    financial::{ExactMoney, FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt,
+        PublishedBondQuote, QuantityUnit, ReservedBondOrder, TermsBook},
+    identifiers::InstrumentId,
+    orderbook::OrderBook,
+    types::{Price, Quantity},
+};
+use rust_decimal::Decimal;
+
+/// A snapshot observation, not an accepted or executed order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BondFillPreview {
+    pub instrument: InstrumentId,
+    pub side: OrderSide,
+    pub clean_price: Price,
+    pub quantity: Quantity,
+    pub dirty_consideration: ExactMoney,
+    pub commission: ExactMoney,
+    pub observed_at: UnixNanos,
+    pub book_timestamp: UnixNanos,
+    pub book_sequence: u64,
+    pub book_update_count: u64,
+}
+
+/// Preview a marketable, fully fillable, single-price limit order using native
+/// OrderBook::simulate_fills. Multiple orders at one level may contribute;
+/// this public preview requires the entire remaining order at one price.
+///
+/// # Errors
+/// Rejects invalid identity, timestamps, book type, quote, lot, fee or collateral.
+/// A lack of sufficient single-price liquidity returns None. Never changes the
+/// book, the order, or the financial projection.
+pub fn preview_limit_execution(
+    depth: &OrderBook,
+    order: &ReservedBondOrder,
+    terms: &TermsBook,
+    quote: &PublishedBondQuote,
+    commission: ExactMoney,
+    now: UnixNanos,
+    max_age_ns: u64,
+) -> anyhow::Result<Option<BondFillPreview>> {
+    preview_limit_quantity(depth, order, terms, quote, commission, order.delta.abs(), now, max_age_ns)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn preview_limit_quantity(
+    depth: &OrderBook, order: &ReservedBondOrder, terms: &TermsBook,
+    quote: &PublishedBondQuote, commission: ExactMoney, qty: Decimal,
+    now: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<Option<BondFillPreview>> {
+    ensure!(qty > Decimal::ZERO && qty <= order.delta.abs(), "invalid bond execution quantity");
+    ensure!(depth.instrument_id == order.bond.id() && quote.instrument == depth.instrument_id
+        && order.limit.instrument == depth.instrument_id, "bond book identity mismatch");
+    ensure!(matches!(depth.book_type, BookType::L2_MBP | BookType::L3_MBO)
+        && depth.update_count > 0 && !depth.ts_last.is_zero(), "published bond depth required");
+    let age = now.as_u64().checked_sub(depth.ts_last.as_u64())
+        .context("bond depth is from the future")?;
+    ensure!(age <= max_age_ns, "stale bond book depth");
+    if let (Some(bid), Some(ask)) = (depth.best_bid_price(), depth.best_ask_price()) {
+        ensure!(bid < ask, "locked or crossed bond book");
+    }
+    ensure!(quote.trade_at == now && quote.available_at <= now && now >= order.limit.trade_at
+        && order.expires_at.is_none_or(|at| now < at)
+        && quote.trade_at < quote.settlement_at
+        && quote.settlement_at == order.limit.settlement_at && quote.terms_id == order.limit.terms_id,
+        "bond quote outside reserved order clocks or terms");
+    ensure!(commission.currency == order.fee_bound.currency
+        && commission.amount_nanos <= order.fee_bound.amount_nanos,
+        "bond commission exceeds reservation");
+    let side = if order.delta > Decimal::ZERO { OrderSide::Buy } else { OrderSide::Sell };
+    order.bond.order_economics(terms, &order.limit, side, qty, order.fee_bound)?;
+    let precision = order.bond.price_increment().precision;
+    let limit = Price::from_decimal_dp(order.limit.clean_percent, precision)?;
+    let quantity = Quantity::from_decimal_dp(qty, 0)?;
+    ensure!(limit.as_decimal() == order.limit.clean_percent && quantity.as_decimal() == qty,
+        "bond order precision mismatch");
+    let fills = depth.simulate_fills(&BookOrder::new(side, limit, quantity, 1));
+    let Some(&(price, _)) = fills.first() else { return Ok(None); };
+    if fills.iter().any(|(px, _)| *px != price) {
+        return Ok(None);
+    }
+    let total = fills.iter().try_fold(Decimal::ZERO, |sum, (_, size)| {
+        sum.checked_add(size.as_decimal()).context("bond preview quantity overflow")
+    })?;
+    if total != qty { return Ok(None); }
+    ensure!(quote.clean_percent == price.as_decimal(),
+        "published execution quote differs from native book price");
+    let dirty = order.bond.consideration(terms, quote, qty, QuantityUnit::Native)?.dirty()?;
+    let required = if side == OrderSide::Buy { dirty.amount_nanos } else { 0 }
+        .checked_add(commission.amount_nanos.max(0)).context("bond preview collateral overflow")?;
+    ensure!(dirty.currency == order.reserved_cash.currency && required <= order.reserved_cash.amount_nanos,
+        "bond preview exceeds reserved cash");
+    Ok(Some(BondFillPreview {
+        instrument: depth.instrument_id, side, clean_price: price, quantity,
+        dirty_consideration: dirty, commission, observed_at: now,
+        book_timestamp: depth.ts_last, book_sequence: depth.sequence,
+        book_update_count: depth.update_count,
+    }))
+}
+
+/// Commits one full or explicitly sized partial execution against an owned simulated L3
+/// book and its calculated financial projection. L2 replay cannot distinguish
+/// consumed individual orders from feed updates, so it is deliberately refused.
+/// The caller must maintain the simulation book's source-update ownership; do
+/// not use this with the authoritative historical feed or live order book.
+///
+/// # Errors
+/// Any invalid execution, stale evidence, insufficient liquidity, or financial
+/// admission error leaves both book and projection unchanged. Retrying an
+/// already executed order is rejected without consuming additional liquidity.
+pub fn execute_reserved_limit(
+    depth: &mut OrderBook,
+    projection: &mut FinancialProjection,
+    terms: &TermsBook,
+    event: FinancialEvent,
+    now: UnixNanos,
+    max_age_ns: u64,
+) -> anyhow::Result<Option<(BondFillPreview, FinancialReceipt)>> {
+    ensure!(event.scope.environment == "backtest" && depth.book_type == BookType::L3_MBO
+        && event.effective_at == now && event.available_at == now,
+        "bond execution requires an owned L3 simulation book on the current clock");
+    let (order_id, quote, commission, partial) = match &event.action {
+        FinancialAction::ExecuteReservedBondOrder { order_id, quote, commission, .. } =>
+            (order_id, quote, commission, None),
+        FinancialAction::PartiallyExecuteReservedBondOrder { order_id, quote, commission, quantity, .. } =>
+            (order_id, quote, commission, Some(*quantity)),
+        _ => anyhow::bail!("expected reserved bond execution event"),
+    };
+    let order = projection.reserved_bond_order(order_id).context("unknown reserved bond order")?;
+    ensure!(partial.is_none_or(|qty| qty < order.delta.abs()), "partial quantity must leave a remainder");
+    let Some(preview) = preview_limit_quantity(depth, order, terms, quote, *commission,
+        partial.unwrap_or(order.delta.abs()), now, max_age_ns)? else { return Ok(None); };
+
+    let staged = stage_fifo_consumption(depth, preview.side, preview.clean_price, preview.quantity)?;
+    // FinancialProjection::apply is transactional. Once it succeeds the only
+    // remaining operation is an infallible move of the staged book.
+    let revision = projection.revision();
+    let receipt = projection.apply(terms, event)?;
+    ensure!(receipt.revision > revision, "duplicate bond execution cannot consume liquidity");
+    *depth = staged;
+    Ok(Some((preview, receipt)))
+}
+
+// Shared by bond and futures execution. This never updates the original book
+// or source clock; the financial admission must succeed before the swap.
+fn stage_fifo_consumption(depth: &OrderBook, side: OrderSide, price: Price, quantity: Quantity)
+    -> anyhow::Result<OrderBook> {
+    // Stage the exact FIFO reductions using the same native price-level order
+    // iteration as simulate_fills. Never advance the source timestamp or
+    // sequence: a simulated consumption must not make stale market data fresh.
+    let mut remaining = quantity.as_decimal();
+    let mut changes = Vec::new();
+    for resting in depth.get_orders_at_level(price, side) {
+        if remaining.is_zero() { break; }
+        ensure!(resting.side == Some(side.opposite())
+            && resting.price == price && resting.size.is_positive()
+            && resting.size.as_decimal().fract().is_zero(),
+            "invalid L3 resting depth");
+        let taken = remaining.min(resting.size.as_decimal());
+        let left = resting.size.as_decimal().checked_sub(taken).context("L3 depth underflow")?;
+        let size = Quantity::from_decimal_dp(left, resting.size.precision)?;
+        ensure!(size.as_decimal() == left, "inexact remaining L3 depth");
+        changes.push(BookOrder { size, ..resting });
+        remaining = remaining.checked_sub(taken).context("L3 execution underflow")?;
+    }
+    ensure!(remaining.is_zero(), "L3 FIFO depth differs from preview");
+    let count = u64::try_from(changes.len()).context("L3 depth change count overflow")?;
+    depth.update_count.checked_add(count).context("L3 book update count overflow")?;
+    let mut staged = depth.clone();
+    for resting in changes {
+        if resting.size.is_zero() {
+            staged.delete(resting, 0, depth.sequence, depth.ts_last);
+        } else {
+            staged.update(resting, 0, depth.sequence, depth.ts_last);
+        }
+    }
+    Ok(staged)
+}
+
+/// Native futures match observation in quotation points, not monetary notional.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FuturesFillPreview {
+    pub instrument: InstrumentId,
+    pub price: Price,
+    pub quantity: Quantity,
+    pub side: OrderSide,
+    pub source_sequence: u64,
+}
+
+/// Full-fill, single-level futures execution. Stage both depth and the
+/// financial reservation owner; a failed collateral or evidence check cannot
+/// consume historical liquidity. No native OrderFilled is dispatched here.
+///
+/// # Errors
+/// Rejects stale depth, invalid price/quantity, non-isolated ledger, incorrect
+/// execution evidence and insufficient collateral.
+pub fn execute_reserved_futures_limit(
+    depth: &mut OrderBook,
+    reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+    projection: &mut FinancialProjection,
+    terms: &TermsBook,
+    order_id: &str,
+    event: FinancialEvent,
+    now: UnixNanos,
+    max_age_ns: u64,
+) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+    execute_futures_quantity(depth, reservations, projection, terms, order_id, event, now, max_age_ns, false)
+}
+
+/// Execute the best available single-level slice, retaining the remaining order.
+pub fn execute_reserved_futures_slice(
+    depth: &mut OrderBook,
+    reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+    projection: &mut FinancialProjection, terms: &TermsBook, order_id: &str,
+    event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+    execute_futures_quantity(depth, reservations, projection, terms, order_id, event, now, max_age_ns, true)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn execute_futures_quantity(
+    depth: &mut OrderBook,
+    reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+    projection: &mut FinancialProjection, terms: &TermsBook, order_id: &str,
+    event: FinancialEvent, now: UnixNanos, max_age_ns: u64, partial: bool,
+) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+    let order = reservations.order(order_id).context("unknown futures reservation")?;
+    let Some(preview) = preview_futures_quantity(depth, order, now, max_age_ns, partial)?
+        else { return Ok(None); };
+    let FinancialAction::Fill { price: event_price, .. } = &event.action
+        else { anyhow::bail!("expected futures fill evidence"); };
+    ensure!(*event_price == preview.price.as_decimal(), "futures fill evidence differs from executable price");
+    let staged = stage_fifo_consumption(depth, preview.side, preview.price, preview.quantity)?;
+    let FinancialAction::Fill { delta, .. } = &event.action else { unreachable!() };
+    ensure!(delta.abs() == preview.quantity.as_decimal(), "futures evidence quantity differs from preview");
+    let is_slice = preview.quantity.as_decimal() < order.quantity;
+    let receipt = if is_slice {
+        reservations.execute_partial(projection, terms, order_id, event, now)?
+    } else {
+        reservations.execute(projection, terms, order_id, event, now)?
+    };
+    *depth = staged;
+    Ok(Some((preview, receipt)))
+}
+
+/// Read-only native futures preflight, without soliciting fee evidence or consuming liquidity.
+/// # Errors
+/// Rejects invalid depth, order precision, clock or arithmetic.
+pub fn preview_reserved_futures_limit(
+    depth: &OrderBook, order: &nautilus_model::financial::FuturesOrderIntent,
+    now: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<Option<FuturesFillPreview>> {
+    preview_futures_quantity(depth, order, now, max_age_ns, false)
+}
+
+/// Best-level marketable slice, without requiring full order liquidity.
+pub fn preview_reserved_futures_slice(
+    depth: &OrderBook, order: &nautilus_model::financial::FuturesOrderIntent,
+    now: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<Option<FuturesFillPreview>> {
+    preview_futures_quantity(depth, order, now, max_age_ns, true)
+}
+
+fn preview_futures_quantity(
+    depth: &OrderBook, order: &nautilus_model::financial::FuturesOrderIntent,
+    now: UnixNanos, max_age_ns: u64, partial: bool,
+) -> anyhow::Result<Option<FuturesFillPreview>> {
+    use nautilus_model::financial::Side;
+    ensure!(depth.instrument_id == order.instrument && depth.book_type == BookType::L3_MBO
+        && depth.update_count > 0 && !depth.ts_last.is_zero() && now < order.expires_at,
+        "invalid futures executable depth or order clock");
+    let age = now.as_u64().checked_sub(depth.ts_last.as_u64()).context("future-dated depth")?;
+    ensure!(age <= max_age_ns, "stale futures depth");
+    if let (Some(bid), Some(ask)) = (depth.best_bid_price(), depth.best_ask_price()) {
+        ensure!(bid < ask, "locked or crossed futures book");
+    }
+    let side = match order.side { Side::Buy => OrderSide::Buy, Side::Sell => OrderSide::Sell };
+    let best = if side == OrderSide::Buy { depth.best_ask_price() } else { depth.best_bid_price() };
+    let Some(price) = best else { return Ok(None); };
+    if (side == OrderSide::Buy && price.as_decimal() > order.limit)
+        || (side == OrderSide::Sell && price.as_decimal() < order.limit) { return Ok(None); }
+    let quantity = Quantity::from_decimal_dp(order.quantity, 0)?;
+    ensure!(quantity.as_decimal() == order.quantity && quantity.is_positive(),
+        "futures matching requires whole native contracts");
+    let limit = Price::from_decimal_dp(order.limit, price.precision)?;
+    ensure!(limit.as_decimal() == order.limit, "inexact futures limit");
+    let fills = depth.simulate_fills(&BookOrder::new(side, limit, quantity, 1));
+    if fills.is_empty() || (!partial && fills.iter().any(|(px, _)| *px != price)) { return Ok(None); }
+    let total = fills.iter().take_while(|(px, _)| *px == price).try_fold(Decimal::ZERO, |sum, (_, size)|
+        sum.checked_add(size.as_decimal()).context("futures fill quantity overflow"))?;
+    if total.is_zero() || (!partial && total != order.quantity) { return Ok(None); }
+    ensure!(total <= order.quantity && total.fract().is_zero(), "invalid futures best-level slice");
+    let quantity = Quantity::from_decimal_dp(total, 0)?;
+    ensure!(quantity.as_decimal() == total, "inexact futures slice quantity");
+    Ok(Some(FuturesFillPreview { instrument: order.instrument, price, quantity,
+        side, source_sequence: depth.sequence }))
+}
+
+/// Preview a forced reduction of a retained futures cycle against the best
+/// executable level. A preview is not permission to liquidate: the financial
+/// owner must independently validate the cash maintenance breach.
+///
+/// # Errors
+/// Rejects invalid depth, chronology, position, or native quantity.
+pub fn preview_cash_futures_liquidation(
+    depth: &OrderBook, projection: &FinancialProjection, terms: &TermsBook,
+    position_id: &str, now: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<Option<FuturesFillPreview>> {
+    use nautilus_model::financial::PositionTreatment;
+    let position = projection.position(position_id).context("missing liquidation position")?;
+    ensure!(position.instrument() == depth.instrument_id
+        && matches!(position.treatment(), PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)
+            | PositionTreatment::Spot | PositionTreatment::PremiumOption | PositionTreatment::Bond),
+        "liquidation position differs from supported depth");
+    let remaining = if position.treatment() == PositionTreatment::Bond {
+        projection.untendered_bond_title(position_id)?
+    } else { position.quantity() };
+    if remaining.is_zero() { return Ok(None); }
+    ensure!(depth.book_type == BookType::L3_MBO
+        && depth.update_count > 0 && !depth.ts_last.is_zero(),
+        "published futures liquidation depth required");
+    let age = now.as_u64().checked_sub(depth.ts_last.as_u64()).context("future-dated depth")?;
+    ensure!(age <= max_age_ns, "stale futures liquidation depth");
+    if let (Some(bid), Some(ask)) = (depth.best_bid_price(), depth.best_ask_price()) {
+        ensure!(bid < ask, "locked or crossed futures book");
+    }
+    let side = if remaining.is_sign_negative() { OrderSide::Buy } else { OrderSide::Sell };
+    let best = if side == OrderSide::Buy { depth.best_ask_price() } else { depth.best_bid_price() };
+    let Some(price) = best else { return Ok(None); };
+    let dated = terms.resolve(depth.instrument_id, now, now)?;
+    let lot = dated.money.lot_size;
+    ensure!(lot > Decimal::ZERO && lot.fract().is_zero()
+        && remaining.abs().fract().is_zero(), "invalid whole-contract liquidation lot");
+    let remaining = if position.treatment() == PositionTreatment::Bond {
+        remaining.checked_sub(remaining.checked_rem(lot).context("free bond lot remainder")?)
+            .context("free bond lot rounding")?
+    } else {
+        ensure!(remaining.abs().checked_rem(lot).is_some_and(|r| r.is_zero()),
+            "invalid whole-contract liquidation lot");
+        remaining
+    };
+    if remaining.is_zero() { return Ok(None); }
+    let requested = Quantity::from_decimal_dp(remaining.abs(), 0)?;
+    ensure!(requested.as_decimal() == remaining.abs() && requested.is_positive(),
+        "inexact futures liquidation quantity");
+    let fills = depth.simulate_fills(&BookOrder::new(side, price, requested, 1));
+    let total = fills.iter().take_while(|(px, _)| *px == price)
+        .try_fold(Decimal::ZERO, |sum, (_, size)|
+            sum.checked_add(size.as_decimal()).context("liquidation depth overflow"))?;
+    ensure!(total <= remaining.abs() && total.fract().is_zero(),
+        "invalid futures liquidation depth quantity");
+    let remainder = total.checked_rem(lot).context("liquidation lot remainder")?;
+    let total = total.checked_sub(remainder).context("liquidation lot rounding")?;
+    if total.is_zero() { return Ok(None); }
+    let quantity = Quantity::from_decimal_dp(total, 0)?;
+    ensure!(quantity.as_decimal() == total, "inexact liquidation slice");
+    Ok(Some(FuturesFillPreview { instrument: depth.instrument_id, price, quantity,
+        side, source_sequence: depth.sequence }))
+}
+
+/// Execute one sourced forced reduction against actual L3 liquidity.
+/// The executable book changes only after the risk owner commits the fill.
+///
+/// # Errors
+/// Rejects evidence inconsistent with the preview or financial admission.
+pub fn execute_cash_futures_liquidation(
+    depth: &mut OrderBook,
+    reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+    projection: &mut FinancialProjection, terms: &TermsBook,
+    event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+    let FinancialAction::Fill { position_id, instrument, price, delta, .. } = &event.action
+        else { anyhow::bail!("expected liquidation fill evidence"); };
+    let Some(preview) = preview_cash_futures_liquidation(depth, projection, terms,
+        position_id, now, max_age_ns)? else { return Ok(None); };
+    let expected_delta = if preview.side == OrderSide::Buy { preview.quantity.as_decimal() }
+        else { -preview.quantity.as_decimal() };
+    ensure!(*instrument == preview.instrument && *price == preview.price.as_decimal()
+        && *delta == expected_delta, "liquidation evidence differs from executable slice");
+    let staged = stage_fifo_consumption(depth, preview.side, preview.price, preview.quantity)?;
+    let Some(receipt) = reservations.try_execute_cash_liquidation(projection, terms, event, now)?
+        else { return Ok(None); };
+    *depth = staged;
+    Ok(Some((preview, receipt)))
+}
+
+/// Versioned L3 replay state. The live orders are stored in FIFO order,
+/// not sorted by order ID. The durable owner must authenticate this snapshot
+/// together with its financial checkpoint before restoring it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BondDepthCheckpoint {
+    version: u32,
+    instrument: InstrumentId,
+    source: std::collections::BTreeMap<u64, BookOrder>,
+    debits: std::collections::BTreeMap<u64, Decimal>,
+    live: Vec<BookOrder>,
+    last_sequence: Option<u64>,
+    last_available: Option<UnixNanos>,
+    sequence: u64,
+    ts_last: UnixNanos,
+    update_count: u64,
+}
+
+/// Owns the executable L3 replay depth and retains source order sizes separately.
+/// Replaying an absolute size update must not restore simulated consumption.
+/// Strict single-record sequences are required; snapshots and ambiguous
+/// multi-record sequences are deliberately not admitted by this adapter.
+#[derive(Clone, Debug)]
+pub struct BondReplayDepth {
+    depth: OrderBook,
+    source: std::collections::BTreeMap<u64, BookOrder>,
+    debits: std::collections::BTreeMap<u64, Decimal>,
+    last_sequence: Option<u64>,
+    last_available: Option<UnixNanos>,
+}
+
+impl BondReplayDepth {
+    #[must_use]
+    pub fn new(instrument: InstrumentId) -> Self {
+        Self {
+            depth: OrderBook::new(instrument, BookType::L3_MBO),
+            source: std::collections::BTreeMap::new(),
+            debits: std::collections::BTreeMap::new(),
+            last_sequence: None,
+            last_available: None,
+        }
+    }
+
+    /// Returns executable depth, not the authoritative feed.
+    #[must_use]
+    pub const fn book(&self) -> &OrderBook { &self.depth }
+
+    /// Availability of the last retained source event, distinct from exchange time.
+    #[must_use]
+    pub const fn last_available(&self) -> Option<UnixNanos> { self.last_available }
+
+    /// Capture authoritative source sizes, recorded consumption and executable
+    /// FIFO order. Consumption since the last source update is represented by
+    /// the live sizes, including completely consumed (absent) orders.
+    #[must_use]
+    pub fn checkpoint(&self) -> BondDepthCheckpoint {
+        BondDepthCheckpoint {
+            version: 1, instrument: self.depth.instrument_id,
+            source: self.source.clone(), debits: self.debits.clone(),
+            live: self.depth.bids(None).chain(self.depth.asks(None))
+                .flat_map(|level| level.iter().copied()).collect(),
+            last_sequence: self.last_sequence, last_available: self.last_available,
+            sequence: self.depth.sequence, ts_last: self.depth.ts_last,
+            update_count: self.depth.update_count,
+        }
+    }
+
+    /// Rebuild executable depth without inventing liquidity or changing FIFO.
+    /// The caller must verify the snapshot's external commitment first.
+    ///
+    /// # Errors
+    /// Rejects inconsistent instrument, source clocks, order identities or sizes.
+    pub fn restore_checkpoint(checkpoint: BondDepthCheckpoint, instrument: InstrumentId,
+        at: UnixNanos) -> anyhow::Result<Self> {
+        ensure!(checkpoint.version == 1 && checkpoint.instrument == instrument
+            && checkpoint.source.len() <= 1_000_000
+            && checkpoint.live.len() <= checkpoint.source.len()
+            && checkpoint.debits.len() == checkpoint.source.len(),
+            "invalid replay depth checkpoint inventory");
+        match (checkpoint.last_sequence, checkpoint.last_available) {
+            (None, None) => ensure!(checkpoint.source.is_empty() && checkpoint.live.is_empty()
+                && checkpoint.sequence == 0 && checkpoint.ts_last.is_zero()
+                && checkpoint.update_count == 0, "nonempty uninitialized replay depth"),
+            (Some(sequence), Some(available)) => ensure!(sequence == checkpoint.sequence
+                && !checkpoint.ts_last.is_zero() && checkpoint.ts_last <= available
+                && available <= at, "invalid restored replay depth clock"),
+            _ => anyhow::bail!("incomplete replay depth clock"),
+        }
+        for (id, order) in &checkpoint.source {
+            ensure!(*id != 0 && *id == order.order_id && order.side.is_some()
+                && order.price.as_decimal() > Decimal::ZERO && order.size.is_positive()
+                && order.size.as_decimal().fract().is_zero()
+                && checkpoint.debits.get(id).is_some_and(|debit|
+                    *debit >= Decimal::ZERO && debit.fract().is_zero()),
+                "invalid restored source order or debit");
+        }
+        let mut depth = OrderBook::new(instrument, BookType::L3_MBO);
+        let mut seen = std::collections::HashSet::new();
+        for order in &checkpoint.live {
+            let source = checkpoint.source.get(&order.order_id).context("restored live order missing source")?;
+            let debit = checkpoint.debits[&order.order_id];
+            let maximum = (source.size.as_decimal() - debit).max(Decimal::ZERO);
+            ensure!(seen.insert(order.order_id) && order.side == source.side
+                && order.price == source.price && order.size.precision == source.size.precision
+                && order.size.is_positive() && order.size.as_decimal().fract().is_zero()
+                && order.size.as_decimal() <= maximum, "restored live order exceeds source liquidity");
+            depth.add(*order, 0, checkpoint.sequence, checkpoint.ts_last);
+        }
+        depth.sequence = checkpoint.sequence;
+        depth.ts_last = checkpoint.ts_last;
+        depth.update_count = checkpoint.update_count;
+        Ok(Self { depth, source: checkpoint.source, debits: checkpoint.debits,
+            last_sequence: checkpoint.last_sequence, last_available: checkpoint.last_available })
+    }
+
+    /// Applies a visible, ordered source delta without restoring consumed size.
+    /// An initial clear is allowed, but midstream resets require a new replay.
+    /// Unknown updates/deletes and side changes fail closed.
+    /// # Errors
+    /// Rejects inconsistent instrument, source clocks, sequence or order data.
+    pub fn apply_delta(&mut self, delta: &OrderBookDelta, now: UnixNanos) -> anyhow::Result<()> {
+        ensure!(delta.instrument_id == self.depth.instrument_id
+            && !delta.ts_event.is_zero() && delta.ts_event <= delta.ts_init && delta.ts_init <= now
+            && self.last_sequence.is_none_or(|seq| delta.sequence > seq)
+            && self.last_available.is_none_or(|at| delta.ts_init >= at)
+            && delta.ts_event >= self.depth.ts_last, "invalid bond replay identity or chronology");
+        self.depth.update_count.checked_add(2).context("bond replay update count overflow")?;
+        if delta.action == BookAction::Clear {
+            ensure!(self.last_sequence.is_none(), "midstream bond replay reset unsupported");
+            self.depth.clear(delta.sequence, delta.ts_event);
+            self.source.clear();
+            self.debits.clear();
+        } else {
+            let order = delta.order;
+            let side = order.side.context("bond replay requires explicit side")?;
+            ensure!(order.order_id != 0, "missing bond replay order ID");
+            let prior = self.source.get(&order.order_id).copied();
+            let remaining = prior.and_then(|old| {
+                self.depth.get_orders_at_level(old.price, side.opposite()).into_iter()
+                    .find(|resting| resting.order_id == old.order_id)
+            });
+            match delta.action {
+                BookAction::Add | BookAction::Update => {
+                    ensure!(order.price.as_decimal() > Decimal::ZERO
+                        && order.size.is_positive() && order.size.as_decimal().fract().is_zero(),
+                        "invalid bond replay price or size");
+                    ensure!((delta.action == BookAction::Add && prior.is_none())
+                        || (delta.action == BookAction::Update && prior.is_some_and(|old| old.side == order.side)),
+                        "duplicate add or unknown/changed-side bond update");
+                    let debit = self.debits.get(&order.order_id).copied().unwrap_or(Decimal::ZERO);
+                    let expected = prior.map_or(Decimal::ZERO, |old|
+                        (old.size.as_decimal() - debit).max(Decimal::ZERO));
+                    let live = remaining.map_or(Decimal::ZERO, |rest| rest.size.as_decimal());
+                    ensure!(live <= expected, "bond replay depth exceeds source order");
+                    let consumed = debit.checked_add(expected - live).context("bond replay debit overflow")?;
+                    let left = (order.size.as_decimal() - consumed).max(Decimal::ZERO);
+                    let size = Quantity::from_decimal_dp(left, order.size.precision)?;
+                    ensure!(size.as_decimal() == left, "inexact bond replay quantity");
+                    if let Some(old) = remaining {
+                        if size.is_zero() {
+                            self.depth.delete(old, 0, delta.sequence, delta.ts_event);
+                        } else {
+                            self.depth.update(BookOrder { size, ..order }, 0, delta.sequence, delta.ts_event);
+                        }
+                    } else if !size.is_zero() {
+                        self.depth.add(BookOrder { size, ..order }, 0, delta.sequence, delta.ts_event);
+                    }
+                    self.source.insert(order.order_id, order);
+                    self.debits.insert(order.order_id, consumed);
+                }
+                BookAction::Delete => {
+                    ensure!(prior.is_some_and(|old| old.side == order.side),
+                        "unknown or changed-side bond delete");
+                    if let Some(old) = remaining {
+                        self.depth.delete(old, 0, delta.sequence, delta.ts_event);
+                    }
+                    self.source.remove(&order.order_id);
+                    self.debits.remove(&order.order_id);
+                }
+                BookAction::Clear => unreachable!(),
+            }
+            // Even a fully consumed order may receive a source update. Retain
+            // source chronology without introducing executable liquidity.
+            self.depth.sequence = delta.sequence;
+            self.depth.ts_last = delta.ts_event;
+        }
+        self.last_sequence = Some(delta.sequence);
+        self.last_available = Some(delta.ts_init);
+        Ok(())
+    }
+
+    /// Executes against the retained executable book and financial ledger.
+    /// # Errors
+    /// Propagates checked matching and financial admission errors atomically.
+    pub fn execute(
+        &mut self, projection: &mut FinancialProjection, terms: &TermsBook,
+        event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(BondFillPreview, FinancialReceipt)>> {
+        execute_reserved_limit(&mut self.depth, projection, terms, event, now, max_age_ns)
+    }
+
+    /// Execute a futures reservation against the same source-debit-aware L3
+    /// owner. This initial replay owner supports positive quotation prices only.
+    /// # Errors
+    /// Propagates financial, source chronology and matching admission errors.
+    pub fn execute_futures(&mut self,
+        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        projection: &mut FinancialProjection, terms: &TermsBook, order_id: &str,
+        event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+        execute_reserved_futures_limit(&mut self.depth, reservations, projection, terms,
+            order_id, event, now, max_age_ns)
+    }
+
+    /// Inspect a marketable bond slice in clean-price quotation units.
+    /// No accrued interest, fee or settlement date is inferred.
+    ///
+    /// # Errors
+    /// Rejects inconsistent book, clock or native quantity.
+    pub fn preview_bond_slice(&self, order: &ReservedBondOrder,
+        now: UnixNanos, max_age_ns: u64) -> anyhow::Result<Option<FuturesFillPreview>> {
+        use nautilus_model::financial::{FuturesOrderIntent, Side, VariationFormula};
+        let limit = FuturesOrderIntent {
+            id: String::new(), position_id: order.position_id.clone(), instrument: order.limit.instrument,
+            terms_id: order.limit.terms_id.clone(), source_sha256: order.source_sha256.clone(),
+            formula: VariationFormula::PriceDifferenceCurrentPointValue,
+            side: if order.delta > Decimal::ZERO { Side::Buy } else { Side::Sell },
+            quantity: order.delta.abs(), limit: order.limit.clean_percent, fee_bound: order.fee_bound,
+            at: order.limit.trade_at, expires_at: order.expires_at.unwrap_or(order.limit.settlement_at),
+        };
+        let Some(mut preview) = preview_reserved_futures_slice(&self.depth, &limit, now, max_age_ns)?
+            else { return Ok(None); };
+        let lot = order.bond.lot_size();
+        let qty = preview.quantity.as_decimal();
+        let aligned = qty.checked_sub(qty.checked_rem(lot).context("invalid bond lot size")?)
+            .context("bond slice lot alignment overflow")?;
+        if aligned.is_zero() { return Ok(None); }
+        preview.quantity = Quantity::from_decimal_dp(aligned, 0)?;
+        Ok(Some(preview))
+    }
+
+    /// Inspect a marketable cash order slice without consuming liquidity.
+    ///
+    /// # Errors
+    /// Rejects invalid or stale executable depth.
+    pub fn preview_cash_slice(&self, order: &nautilus_model::financial::CashOrderIntent,
+        now: UnixNanos, max_age_ns: u64) -> anyhow::Result<Option<FuturesFillPreview>> {
+        use nautilus_model::financial::{FuturesOrderIntent, VariationFormula};
+        let limit = FuturesOrderIntent {
+            id: order.id.clone(), position_id: order.position_id.clone(), instrument: order.instrument,
+            terms_id: order.terms_id.clone(), source_sha256: order.source_sha256.clone(),
+            formula: VariationFormula::PriceDifferenceCurrentPointValue, side: order.side,
+            quantity: order.quantity, limit: order.limit, fee_bound: order.fee_bound,
+            at: order.at, expires_at: order.expires_at,
+        };
+        preview_reserved_futures_slice(&self.depth, &limit, now, max_age_ns)
+    }
+
+    /// Match a reserved stock or premium option against executable L3 depth.
+    ///
+    /// # Errors
+    /// Rejects incompatible evidence or shared collateral without consuming depth.
+    pub fn execute_cash_slice(&mut self,
+        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        projection: &mut FinancialProjection, terms: &TermsBook, order_id: &str,
+        event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+        let order = reservations.cash_order(order_id).context("unknown cash reservation")?;
+        let Some(preview) = self.preview_cash_slice(order, now, max_age_ns)?
+            else { return Ok(None); };
+        let (price, delta) = match &event.action {
+            FinancialAction::Fill { price, delta, .. } => (*price, *delta),
+            FinancialAction::DeferredOptionFill(fill) => (fill.price, fill.delta),
+            _ => anyhow::bail!("expected cash execution evidence"),
+        };
+        ensure!(price == preview.price.as_decimal() && delta.abs() == preview.quantity.as_decimal(),
+            "cash evidence differs from executable depth");
+        let partial = preview.quantity.as_decimal() < order.quantity;
+        let staged = stage_fifo_consumption(&self.depth, preview.side, preview.price, preview.quantity)?;
+        let receipt = reservations.execute_cash_order(projection, terms, order_id, event, now, partial)?;
+        self.depth = staged;
+        Ok(Some((preview, receipt)))
+    }
+
+    /// Execute a forced bond sale with published ACI and settlement evidence.
+    /// Consume executable depth only after the financial reservation succeeds.
+    ///
+    /// # Errors
+    /// Rejects inconsistent price, title, quantity or settlement evidence.
+    pub fn execute_bond_liquidation(&mut self,
+        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        projection: &mut FinancialProjection, terms: &TermsBook,
+        event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+        let FinancialAction::ReserveBondFill { position_id, quote, delta, .. } = &event.action
+            else { anyhow::bail!("expected forced bond sale evidence"); };
+        let Some(preview) = preview_cash_futures_liquidation(&self.depth, projection, terms,
+            position_id, now, max_age_ns)? else { return Ok(None); };
+        ensure!(preview.side == OrderSide::Sell && quote.instrument == preview.instrument
+            && quote.clean_percent == preview.price.as_decimal() && *delta == -preview.quantity.as_decimal(),
+            "forced bond sale differs from executable depth");
+        let staged = stage_fifo_consumption(&self.depth, preview.side, preview.price, preview.quantity)?;
+        let Some(receipt) = reservations.try_reserve_bond_liquidation(projection, terms, event, now)?
+            else { return Ok(None); };
+        self.depth = staged;
+        Ok(Some((preview, receipt)))
+    }
+
+    /// Execute a forced reduction through the source-debit-aware replay book.
+    ///
+    /// # Errors
+    /// Propagates depth, evidence and cash-risk admission errors.
+    pub fn execute_futures_liquidation(&mut self,
+        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        projection: &mut FinancialProjection, terms: &TermsBook,
+        event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+        execute_cash_futures_liquidation(&mut self.depth, reservations, projection, terms,
+            event, now, max_age_ns)
+    }
+
+    /// Commit foreign spot depth only after both the sale and the FX
+    /// conversion have passed the same atomic financial admission.
+    ///
+    /// # Errors
+    /// Rejects inconsistent market evidence or financial transitions.
+    pub fn execute_foreign_spot_fx_liquidation(&mut self,
+        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        projection: &mut FinancialProjection, terms: &TermsBook,
+        sale: FinancialEvent, conversion: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+        let FinancialAction::Fill { position_id, instrument, price, delta, .. } = &sale.action
+            else { anyhow::bail!("expected paired spot sale evidence"); };
+        let Some(preview) = preview_cash_futures_liquidation(&self.depth, projection, terms,
+            position_id, now, max_age_ns)? else { return Ok(None); };
+        ensure!(preview.side == OrderSide::Sell && *instrument == preview.instrument
+            && *price == preview.price.as_decimal() && *delta == -preview.quantity.as_decimal(),
+            "paired liquidation differs from executable slice");
+        let staged = stage_fifo_consumption(&self.depth, preview.side, preview.price, preview.quantity)?;
+        let Some(receipt) = reservations.try_execute_foreign_spot_fx_liquidation(
+            projection, terms, sale, conversion, now)? else { return Ok(None); };
+        self.depth = staged;
+        Ok(Some((preview, receipt)))
+    }
+
+    /// Execute an explicitly requested best-level futures slice atomically.
+    pub fn execute_futures_slice(&mut self,
+        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
+        projection: &mut FinancialProjection, terms: &TermsBook, order_id: &str,
+        event: FinancialEvent, now: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<Option<(FuturesFillPreview, FinancialReceipt)>> {
+        execute_reserved_futures_slice(&mut self.depth, reservations, projection, terms,
+            order_id, event, now, max_age_ns)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_model::{
+        financial::{CashAuthority, DatedTerms, FinancialScope, MarginRates, MoneyTerms, QuoteConvention},
+        identifiers::Symbol, instruments::Bond,
+    };
+
+    #[test]
+    fn everdeep_futures_matching_consumes_l3_only_after_financial_admission() {
+        use nautilus_model::financial::{FuturesOrderIntent, FuturesOrderReservations,
+            PositionTreatment, Side, VariationFormula};
+        let currency = "RUB".parse().unwrap();
+        let instrument: InstrumentId = "FUT.MOEX".parse().unwrap();
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let terms = TermsBook::new(vec![DatedTerms {
+            id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
+                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+            },
+        }]).unwrap();
+        let scope = FinancialScope { dataset: "fixture".into(), environment: "backtest".into(), account: "MOEX-001".into() };
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(1000)]).unwrap();
+        let mut reservations = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
+        let formula = VariationFormula::PriceDifferenceCurrentPointValue;
+        reservations.reserve(&projection, &terms, FuturesOrderIntent {
+            id: "order".into(), position_id: "position".into(), instrument, terms_id: "future".into(),
+            source_sha256: "a".repeat(64), formula, side: Side::Buy, quantity: Decimal::from(2),
+            limit: Decimal::from(101), fee_bound: money(5), at: 2_u64.into(), expires_at: 5_u64.into(),
+        }, 2_u64.into()).unwrap();
+        let mut depth = BondReplayDepth::new(instrument);
+        let price = Price::from("100");
+        let delta = |action, seq: u64, size: u64, at: u64| OrderBookDelta::new(
+            instrument, action, BookOrder::new(OrderSide::Sell, price, Quantity::from(size), 42),
+            0, seq, at.into(), at.into());
+        depth.apply_delta(&delta(BookAction::Add, 1, 1, 2), 2_u64.into()).unwrap();
+        let now = UnixNanos::from(3_u64);
+        let fill = |price: i64, fee: i128| FinancialEvent {
+            scope: scope.clone(), event_id: "fill".into(), source_sha256: "b".repeat(64),
+            effective_at: now, available_at: now, sequence: 1, expected_revision: 0,
+            action: FinancialAction::Fill {
+                position_id: "position".into(), instrument, terms_id: "future".into(),
+                treatment: PositionTreatment::Futures(formula), trade_id: "trade".into(),
+                delta: Decimal::from(2), price: Decimal::from(price), accrued_per_bond: None, commission: money(fee),
+            },
+        };
+        assert!(depth.execute_futures(&mut reservations, &mut projection, &terms, "order", fill(100, 5), now, 1)
+            .unwrap().is_none());
+        // A separate replay proves that two price levels can execute as
+        // individual slices without losing the remaining order or its fee cap.
+        let mut sliced_depth = depth.clone();
+        let mut sliced_projection = projection.clone();
+        let mut sliced_orders = reservations.clone();
+        sliced_depth.apply_delta(&OrderBookDelta::new(instrument, BookAction::Add,
+            BookOrder::new(OrderSide::Sell, Price::from("101"), Quantity::from(1), 43),
+            0, 2, now, now), now).unwrap();
+        let mut first = fill(100, 2);
+        if let FinancialAction::Fill { delta, .. } = &mut first.action { *delta = Decimal::ONE; }
+        let mut second = fill(101, 3);
+        second.event_id = "second-fill".into();
+        second.sequence = 2;
+        second.expected_revision = 1;
+        if let FinancialAction::Fill { delta, trade_id, .. } = &mut second.action {
+            *delta = Decimal::ONE;
+            *trade_id = "second-trade".into();
+        }
+        let (first_preview, _) = sliced_depth.execute_futures_slice(&mut sliced_orders,
+            &mut sliced_projection, &terms, "order", first, now, 1).unwrap().unwrap();
+        assert_eq!(first_preview.price, Price::from("100"));
+        assert_eq!(first_preview.quantity, Quantity::from(1));
+        assert_eq!(sliced_orders.order("order").unwrap().quantity, Decimal::ONE);
+        assert_eq!(sliced_depth.book().best_ask_price(), Some(Price::from("101")));
+        let (last_preview, _) = sliced_depth.execute_futures_slice(&mut sliced_orders,
+            &mut sliced_projection, &terms, "order", second, now, 1).unwrap().unwrap();
+        assert_eq!(last_preview.price, Price::from("101"));
+        assert!(sliced_orders.order("order").is_none());
+        assert_eq!(sliced_projection.balance(currency), Some(money(995).amount_nanos));
+        assert_eq!(sliced_projection.position("position").unwrap().quantity(), Decimal::from(2));
+        assert!(sliced_depth.book().best_ask_size().is_none());
+
+        depth.apply_delta(&delta(BookAction::Update, 2, 3, 3), now).unwrap();
+        assert!(depth.execute_futures(&mut reservations, &mut projection, &terms, "order", fill(101, 5), now, 0).is_err());
+        assert!(depth.execute_futures(&mut reservations, &mut projection, &terms, "order", fill(100, 6), now, 0).is_err());
+        assert_eq!(projection.revision(), 0);
+        assert!(reservations.order("order").is_some());
+        assert_eq!(depth.book().best_ask_size(), Some(Quantity::from(3)));
+        let (preview, receipt) = depth.execute_futures(&mut reservations, &mut projection, &terms,
+            "order", fill(100, 5), now, 0).unwrap().unwrap();
+        assert_eq!(preview.quantity, Quantity::from(2));
+        assert_eq!(receipt.revision, 1);
+        assert_eq!(projection.balance(currency), Some(money(995).amount_nanos));
+        assert!(reservations.order("order").is_none());
+        assert_eq!(depth.book().best_ask_size(), Some(Quantity::from(1)));
+        depth.apply_delta(&delta(BookAction::Update, 3, 3, 4), 4_u64.into()).unwrap();
+        assert_eq!(depth.book().best_ask_size(), Some(Quantity::from(1)));
+
+        // Independently sourced opening fill leaves an underfunded long.
+        // Forced reductions must use bids, never consume depth on rejection,
+        // and must retain the financial cycle after a partial close.
+        let mut distressed = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![money(90)]).unwrap();
+        distressed.apply(&terms, fill(100, 5)).unwrap();
+        let mut liquidation_orders = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
+        let mut liquidation_depth = BondReplayDepth::new(instrument);
+        let bid = |action, seq: u64, px: i64, id: u64, at: UnixNanos| OrderBookDelta::new(
+            instrument, action, BookOrder::new(OrderSide::Buy,
+                Price::from(px.to_string().as_str()), Quantity::from(1), id),
+            0, seq, at, at);
+        liquidation_depth.apply_delta(&bid(BookAction::Add, 1, 99, 51, now), now).unwrap();
+        liquidation_depth.apply_delta(&bid(BookAction::Add, 2, 98, 52, now), now).unwrap();
+        let forced = |px: i64, seq: u64| {
+            let mut event = fill(px, 1);
+            event.event_id = format!("forced-{seq}");
+            event.sequence = seq;
+            event.expected_revision = seq - 1;
+            if let FinancialAction::Fill { delta, trade_id, .. } = &mut event.action {
+                *delta = -Decimal::ONE;
+                *trade_id = format!("forced-trade-{seq}");
+            }
+            event
+        };
+        let preview = preview_cash_futures_liquidation(liquidation_depth.book(),
+            &distressed, &terms, "position", now, 0).unwrap().unwrap();
+        assert_eq!(preview.price, Price::from("99"));
+        assert_eq!(preview.quantity, Quantity::from(1));
+        assert_eq!(preview.side, OrderSide::Sell);
+        assert!(liquidation_depth.execute_futures_liquidation(&mut liquidation_orders,
+            &mut distressed, &terms, forced(98, 2), now, 0).is_err());
+        assert_eq!(distressed.revision(), 1);
+        assert_eq!(liquidation_depth.book().best_bid_size(), Some(Quantity::from(1)));
+        // A funded account cannot use the forced reduction bypass.
+        assert!(liquidation_depth.execute_futures_liquidation(&mut liquidation_orders,
+            &mut projection, &terms, forced(99, 2), now, 0).is_err());
+        assert_eq!(projection.revision(), 1);
+        assert_eq!(liquidation_depth.book().best_bid_price(), Some(Price::from("99")));
+        liquidation_depth.execute_futures_liquidation(&mut liquidation_orders,
+            &mut distressed, &terms, forced(99, 2), now, 0).unwrap().unwrap();
+        assert_eq!(distressed.position("position").unwrap().quantity(), Decimal::ONE);
+        assert_eq!(liquidation_depth.book().best_bid_price(), Some(Price::from("98")));
+        liquidation_depth.execute_futures_liquidation(&mut liquidation_orders,
+            &mut distressed, &terms, forced(98, 3), now, 0).unwrap().unwrap();
+        assert_eq!(distressed.position("position").unwrap().quantity(), Decimal::ZERO);
+        assert!(liquidation_depth.book().best_bid_price().is_none());
+        let later = UnixNanos::from(4_u64);
+        liquidation_depth.apply_delta(&bid(BookAction::Update, 3, 99, 51, later), later).unwrap();
+        assert!(liquidation_depth.book().best_bid_price().is_none());
+    }
+
+    #[test]
+    fn everdeep_bond_replay_depth_does_not_restore_consumed_orders() {
+        let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
+        let mut replay = BondReplayDepth::new(instrument);
+        let price = Price::from("98.00");
+        let delta = |action, sequence: u64, size: u64, at: u64| {
+            OrderBookDelta::new(instrument, action,
+                BookOrder::new(OrderSide::Sell, price, Quantity::from(size), 42),
+                0, sequence, at.into(), at.into())
+        };
+        let add = delta(BookAction::Add, 1, 5, 1);
+        replay.apply_delta(&add, 1_u64.into()).unwrap();
+        // Simulate the same book reduction performed by execute_reserved_limit.
+        replay.depth.update(BookOrder::new(OrderSide::Sell, price, Quantity::from(2), 42),
+            0, 1, 1_u64.into());
+        // Restore before the next feed update: the three consumed units
+        // have not yet been folded into the recorded debit.
+        let checkpoint = replay.checkpoint();
+        replay = BondReplayDepth::restore_checkpoint(checkpoint, instrument, 1_u64.into()).unwrap();
+        assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(2)));
+        let update = delta(BookAction::Update, 2, 5, 2);
+        replay.apply_delta(&update, 2_u64.into()).unwrap();
+        assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(2)));
+        assert!(replay.apply_delta(&update, 2_u64.into()).is_err());
+        assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(2)));
+        let shrink = delta(BookAction::Update, 3, 1, 3);
+        assert!(replay.apply_delta(&shrink, 2_u64.into()).is_err());
+        replay.apply_delta(&shrink, 3_u64.into()).unwrap();
+        assert!(replay.book().best_ask_size().is_none());
+        replay.apply_delta(&delta(BookAction::Update, 4, 5, 4), 4_u64.into()).unwrap();
+        assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(2)));
+        assert!(replay.apply_delta(&delta(BookAction::Add, 5, 5, 5), 5_u64.into()).is_err());
+        assert!(replay.apply_delta(&OrderBookDelta::clear(instrument, 5, 5_u64.into(), 5_u64.into()),
+            5_u64.into()).is_err());
+        replay.apply_delta(&delta(BookAction::Delete, 5, 5, 5), 5_u64.into()).unwrap();
+        assert!(replay.book().best_ask_size().is_none());
+        replay.apply_delta(&delta(BookAction::Add, 6, 5, 6), 6_u64.into()).unwrap();
+        assert_eq!(replay.book().best_ask_size(), Some(Quantity::from(5)));
+    }
+
+    #[test]
+    fn replay_depth_checkpoint_preserves_fifo_and_rejects_invented_liquidity() {
+        let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
+        let mut replay = BondReplayDepth::new(instrument);
+        let at = UnixNanos::from(1_u64);
+        let price = Price::from("98.00");
+        for (sequence, id) in [(1_u64, 42_u64), (2, 7)] {
+            replay.apply_delta(&OrderBookDelta::new(instrument, BookAction::Add,
+                BookOrder::new(OrderSide::Sell, price, Quantity::from(5), id),
+                0, sequence, at, at), at).unwrap();
+        }
+        let checkpoint = replay.checkpoint();
+        let mut invalid = checkpoint.clone();
+        invalid.live[0].size = Quantity::from(6);
+        assert!(BondReplayDepth::restore_checkpoint(invalid, instrument, at).is_err());
+        let restored = BondReplayDepth::restore_checkpoint(checkpoint, instrument, at).unwrap();
+        let ids: Vec<_> = restored.book().get_orders_at_level(price, OrderSide::Buy)
+            .iter().map(|order| order.order_id).collect();
+        assert_eq!(ids, vec![42, 7]);
+        assert_eq!(restored.book().update_count, replay.book().update_count);
+        assert_eq!(restored.book().sequence, replay.book().sequence);
+    }
+
+    #[test]
+    fn everdeep_bond_matching_preview_uses_native_depth_without_consuming_it() {
+        let currency = "RUB".parse().unwrap();
+        let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
+        let terms = TermsBook::new(vec![DatedTerms {
+            id: "bond".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms {
+                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                },
+            },
+        }]).unwrap();
+        let bond = Bond::new(instrument, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
+            1_u64.into(), 1_u64.into(), 2, &terms).unwrap();
+        let fee = ExactMoney { currency, amount_nanos: 1_000_000_000 };
+        let limit = PublishedBondQuote {
+            instrument, terms_id: "bond".into(), trade_at: 2_u64.into(),
+            settlement_at: 6_u64.into(), available_at: 2_u64.into(),
+            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let scope = FinancialScope { dataset: "fixture".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![ExactMoney { currency, amount_nanos: 2_000_000_000_000 }]).unwrap();
+        projection.apply(&terms, FinancialEvent {
+            scope: scope.clone(), event_id: "order".into(), source_sha256: "c".repeat(64),
+            effective_at: 2_u64.into(), available_at: 2_u64.into(), sequence: 1,
+            expected_revision: 0, action: FinancialAction::ReserveBondOrder {
+                order_id: "o".into(), position_id: "p".into(), bond: bond.clone(), limit: limit.clone(),
+                delta: Decimal::from(2), fee_bound: fee, expires_at: Some(5_u64.into()),
+            },
+        }).unwrap();
+        let order = projection.reserved_bond_order("o").unwrap();
+        let mut depth = OrderBook::new(instrument, BookType::L3_MBO);
+        depth.add(BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(3), 1),
+            0, 1, 3_u64.into());
+        depth.add(BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 2),
+            0, 2, 3_u64.into());
+        let quote = PublishedBondQuote { trade_at: 3_u64.into(), available_at: 3_u64.into(),
+            clean_percent: Decimal::from(98), ..limit };
+        let now = UnixNanos::from(3_u64);
+        assert!(preview_limit_execution(&depth, order, &terms, &quote, fee, now, 0).unwrap().is_none());
+        depth.add(BookOrder::new(OrderSide::Sell, Price::from("99.00"), Quantity::from(1), 3),
+            0, 3, now);
+        assert!(preview_limit_execution(&depth, order, &terms, &quote, fee, now, 0).unwrap().is_none());
+        depth.add(BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(3), 4),
+            0, 4, now);
+        // In L3, best_ask_size is the first resting order, not the level total.
+        let level = Price::from("98.00");
+        // BookOrder equality only compares IDs, so snapshot all economic fields.
+        let snapshot = |book: &OrderBook| {
+            book.get_orders_at_level(level, OrderSide::Buy).into_iter()
+                .map(|o| (o.order_id, o.side, o.price, o.size)).collect::<Vec<_>>()
+        };
+        let before = snapshot(&depth);
+        assert_eq!(before, vec![
+            (2, Some(OrderSide::Sell), level, Quantity::from(1)),
+            (4, Some(OrderSide::Sell), level, Quantity::from(3)),
+        ]);
+        let preview = preview_limit_execution(&depth, order, &terms, &quote, fee, now, 0)
+            .unwrap().unwrap();
+        assert_eq!(preview.clean_price, Price::from("98.00"));
+        assert_eq!(preview.quantity, Quantity::from(2));
+        assert_eq!(preview.dirty_consideration.amount_nanos, 1_592_680_000_000);
+        assert_eq!(preview.book_sequence, 4);
+        assert_eq!(depth.best_ask_size(), Some(Quantity::from(1)));
+        assert_eq!(depth.get_quantity_at_level(level, OrderSide::Buy, 0), Quantity::from(4));
+        assert_eq!(snapshot(&depth), before);
+        assert_eq!(projection.revision(), 1);
+        assert_eq!(projection.reserved_bond_order_cash(currency).unwrap(), 1_609_680_000_000);
+        let incorrect = PublishedBondQuote { clean_percent: Decimal::from(99), ..quote.clone() };
+        assert!(preview_limit_execution(&depth, order, &terms, &incorrect, fee, now, 0).is_err());
+        let later = PublishedBondQuote { trade_at: 4_u64.into(), available_at: 4_u64.into(), ..quote.clone() };
+        assert!(preview_limit_execution(&depth, order, &terms, &later, fee, 4_u64.into(), 0).is_err());
+        let expired = PublishedBondQuote { trade_at: 5_u64.into(), available_at: 5_u64.into(), ..quote.clone() };
+        assert!(preview_limit_execution(&depth, order, &terms, &expired, fee, 5_u64.into(), 2).is_err());
+        let execution = FinancialEvent {
+            scope: FinancialScope { dataset: "fixture".into(), environment: "backtest".into(),
+                account: "MOEX-001".into() },
+            event_id: "execute".into(), source_sha256: "d".repeat(64),
+            effective_at: now, available_at: now, sequence: 2, expected_revision: 1,
+            action: FinancialAction::ExecuteReservedBondOrder {
+                order_id: "o".into(), trade_id: "trade".into(), quote, commission: fee,
+            },
+        };
+        // A separate three-unit order leaves enough quantity and depth for an
+        // identical partial event to pass the preview a second time. The
+        // idempotent receipt must not cause another liquidity debit.
+        let mut partial_projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![ExactMoney { currency, amount_nanos: 3_000_000_000_000 }]).unwrap();
+        let original = projection.committed_events()[0].0.clone();
+        let mut three = original;
+        if let FinancialAction::ReserveBondOrder { delta, .. } = &mut three.action {
+            *delta = Decimal::from(3);
+        } else { panic!("expected reservation"); }
+        partial_projection.apply(&terms, three).unwrap();
+        let mut partial_depth = depth.clone();
+        let mut partial = execution.clone();
+        if let FinancialAction::ExecuteReservedBondOrder { order_id, trade_id, quote, commission } = partial.action {
+            partial.action = FinancialAction::PartiallyExecuteReservedBondOrder {
+                order_id, trade_id, quote, commission, quantity: Decimal::ONE,
+            };
+        } else { panic!("expected execution"); }
+        let (partial_preview, _) = execute_reserved_limit(&mut partial_depth, &mut partial_projection,
+            &terms, partial.clone(), now, 0).unwrap().unwrap();
+        assert_eq!(partial_preview.quantity, Quantity::from(1));
+        assert_eq!(partial_projection.reserved_bond_order("o").unwrap().delta, Decimal::from(2));
+        let remaining = snapshot(&partial_depth);
+        let count = partial_depth.update_count;
+        assert!(execute_reserved_limit(&mut partial_depth, &mut partial_projection, &terms,
+            partial, now, 0).is_err());
+        assert_eq!(partial_projection.revision(), 2);
+        assert_eq!(snapshot(&partial_depth), remaining);
+        assert_eq!(partial_depth.update_count, count);
+
+        let stale = FinancialEvent { expected_revision: 0, ..execution.clone() };
+        assert!(execute_reserved_limit(&mut depth, &mut projection, &terms, stale, now, 0).is_err());
+        assert_eq!(projection.revision(), 1);
+        assert_eq!(depth.best_ask_size(), Some(Quantity::from(1)));
+        assert_eq!(depth.get_quantity_at_level(level, OrderSide::Buy, 0), Quantity::from(4));
+        assert_eq!(snapshot(&depth), before);
+        assert_eq!(depth.update_count, 4);
+        let (_, receipt) = execute_reserved_limit(&mut depth, &mut projection, &terms,
+            execution.clone(), now, 0).unwrap().unwrap();
+        assert_eq!(receipt.revision, 2);
+        assert!(projection.reserved_bond_order("o").is_none());
+        assert_eq!(projection.reserved_bond_cash(currency).unwrap(), 1_593_680_000_000);
+        assert_eq!(projection.balance(currency), Some(2_000_000_000_000));
+        assert_eq!(depth.best_ask_size(), Some(Quantity::from(2)));
+        assert_eq!(depth.get_quantity_at_level(level, OrderSide::Buy, 0), Quantity::from(2));
+        assert_eq!(depth.get_quantity_at_level(Price::from("99.00"), OrderSide::Buy, 0), Quantity::from(1));
+        let rest = depth.get_orders_at_level(Price::from("98.00"), OrderSide::Buy);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].order_id, 4);
+        assert_eq!(rest[0].size, Quantity::from(2));
+        assert_eq!(depth.ts_last, now);
+        assert_eq!(depth.sequence, 4);
+        assert!(execute_reserved_limit(&mut depth, &mut projection, &terms,
+            execution, now, 0).is_err());
+        assert_eq!(depth.best_ask_size(), Some(Quantity::from(2)));
+        assert_eq!(depth.get_quantity_at_level(level, OrderSide::Buy, 0), Quantity::from(2));
+        assert_eq!(depth.get_quantity_at_level(Price::from("99.00"), OrderSide::Buy, 0), Quantity::from(1));
+        projection.advance_bond_deadline(&terms, 6_u64.into()).unwrap();
+        assert_eq!(projection.balance(currency), Some(406_320_000_000));
+        assert_eq!(projection.position("p").unwrap().quantity(), Decimal::from(2));
+
+        // Round trip: sell settled title against bid-side depth, not the asks.
+        // An oversized sell must fail without reserving or consuming anything.
+        let now = UnixNanos::from(7_u64);
+        let settlement = UnixNanos::from(9_u64);
+        let sell_limit = PublishedBondQuote {
+            instrument, terms_id: "bond".into(), trade_at: now,
+            settlement_at: settlement, available_at: now,
+            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(96),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let reserve = |delta| FinancialEvent {
+            scope: scope.clone(), event_id: "sell-order".into(),
+            source_sha256: "e".repeat(64), effective_at: now, available_at: now,
+            sequence: 4, expected_revision: 3,
+            action: FinancialAction::ReserveBondOrder {
+                order_id: "sell".into(), position_id: "p".into(), bond: bond.clone(),
+                limit: sell_limit.clone(), delta, fee_bound: fee, expires_at: None,
+            },
+        };
+        assert!(projection.apply(&terms, reserve(Decimal::from(-3))).is_err());
+        assert_eq!(projection.revision(), 3);
+        assert!(projection.reserved_bond_order("sell").is_none());
+        projection.apply(&terms, reserve(Decimal::from(-1))).unwrap();
+        let mut sell_depth = OrderBook::new(instrument, BookType::L3_MBO);
+        sell_depth.add(BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(3), 10),
+            0, 1, now);
+        sell_depth.add(BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 11),
+            0, 2, now);
+        let sale = FinancialEvent {
+            scope, event_id: "sell-execution".into(), source_sha256: "f".repeat(64),
+            effective_at: now, available_at: now, sequence: 5, expected_revision: 4,
+            action: FinancialAction::ExecuteReservedBondOrder {
+                order_id: "sell".into(), trade_id: "sell-trade".into(),
+                quote: PublishedBondQuote { clean_percent: Decimal::from(97), ..sell_limit },
+                commission: fee,
+            },
+        };
+        let (preview, receipt) = execute_reserved_limit(&mut sell_depth, &mut projection,
+            &terms, sale, now, 0).unwrap().unwrap();
+        assert_eq!(receipt.revision, 5);
+        assert_eq!(preview.side, OrderSide::Sell);
+        assert_eq!(preview.dirty_consideration.amount_nanos, 788_340_000_000);
+        assert_eq!(sell_depth.best_bid_size(), Some(Quantity::from(2)));
+        assert_eq!(sell_depth.best_ask_size(), Some(Quantity::from(1)));
+        assert_eq!(projection.position("p").unwrap().quantity(), Decimal::from(2));
+        assert_eq!(projection.balance(currency), Some(406_320_000_000));
+        projection.advance_bond_deadline(&terms, settlement).unwrap();
+        assert_eq!(projection.position("p").unwrap().quantity(), Decimal::ONE);
+        assert_eq!(projection.balance(currency), Some(1_193_660_000_000));
+    }
+}

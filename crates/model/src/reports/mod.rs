@@ -25,7 +25,10 @@ pub mod order;
 pub mod position;
 
 // Re-exports
-pub use fill::FillReport;
+pub use fill::{
+    ExecutionFeeChange, ExecutionFeeCorrectionDraft, ExecutionFeeCorrectionFact, ExecutionFillFact, FillCommission,
+    FillReport, deferred_execution_fee_key,
+};
 pub use mass_status::ExecutionMassStatus;
 use nautilus_core::UnixNanos;
 pub use order::OrderStatusReport;

@@ -18,7 +18,7 @@
 //! This is not the live execution engine or a durable broker journal. The caller
 //! must authenticate source evidence before admission and persist events itself.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, ensure};
 use nautilus_core::UnixNanos;
@@ -82,12 +82,89 @@ pub enum FinancialAction {
         terms_id: String,
         paid: ExactMoney,
     },
+    /// Reduce bond nominal at the effective date while retaining a cash receivable.
+    DeferredPrincipal {
+        position_id: String,
+        instrument: InstrumentId,
+        previous_terms_id: String,
+        terms_id: String,
+        amount: ExactMoney,
+        payment_at: UnixNanos,
+    },
+    /// Whole-cycle noncash equity exchange with an independently identified successor.
+    SecurityExchange {
+        source_position_id: String,
+        target_position_id: String,
+        source: InstrumentId,
+        target: InstrumentId,
+        source_terms_id: String,
+        target_terms_id: String,
+        source_quantity: Decimal,
+        target_quantity: Decimal,
+        numerator: u64,
+        denominator: u64,
+        /// Actual same-boundary cash and the explicitly assigned historical basis.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compensation: Option<(ExactMoney, ExactMoney)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compensation_payment_at: Option<UnixNanos>,
+    },
+    /// Settle the exact retained corporate receivable once, without another gain.
+    PayCorporateCompensation { exchange_event_id: String, paid: ExactMoney },
+    /// Explicit installment, impairment or extension of a due receivable.
+    ResolveCorporateCompensation {
+        exchange_event_id: String,
+        paid: ExactMoney,
+        written_off: ExactMoney,
+        next_payment_at: Option<UnixNanos>,
+    },
+    /// Irrevocable acceptance of an issuer offer, locking settled title until payment.
+    ReserveBondBuyback {
+        position_id: String,
+        instrument: InstrumentId,
+        terms_id: String,
+        offer_id: String,
+        quantity: Decimal,
+        settlement_at: UnixNanos,
+    },
+    /// Confirmed issuer buyback of selected settled securities, not a market fill.
+    BondBuyback {
+        position_id: String,
+        instrument: InstrumentId,
+        terms_id: String,
+        offer_id: String,
+        quantity: Decimal,
+        paid: ExactMoney,
+        commission: ExactMoney,
+    },
+    /// Contract-wide stock split or reverse split; no trade or cash movement.
+    StockSplit {
+        instrument: InstrumentId,
+        previous_terms_id: String,
+        terms_id: String,
+        numerator: u64,
+        denominator: u64,
+        /// Confirmed compensation, keyed by retained position cycle.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        cash_in_lieu: BTreeMap<String, ExactMoney>,
+        /// When present, cash is receivable until this separate settlement boundary.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compensation_payment_at: Option<UnixNanos>,
+    },
     DetachRight(Entitlement),
     PayRight(ClaimPayment),
     SettleDerivative(super::TerminalSettlement),
     DeferredOptionFill(DeferredOptionFill),
     PayPremium { claim_id: String, instrument: InstrumentId },
     CorrectFee(FeeCorrection),
+    /// Executed FX conversion between a foreign wallet and RUB.
+    /// Positive foreign quantity buys currency; negative quantity sells it.
+    /// The rate is RUB per foreign unit and the actual fee is in RUB.
+    FxConversion {
+        foreign: ExactMoney,
+        rub_per_unit: Decimal,
+        commission: ExactMoney,
+    },
     /// A sourced external cash transfer or tax debit; not a trade or coupon event.
     ExternalCash {
         money: ExactMoney,
@@ -115,6 +192,36 @@ pub enum FinancialAction {
         delta: Decimal,
         commission: ExactMoney,
     },
+    /// Reserve collateral for a single full-fill limit order. No execution is implied.
+    ReserveBondOrder {
+        order_id: String,
+        position_id: String,
+        bond: crate::instruments::Bond,
+        limit: super::PublishedBondQuote,
+        delta: Decimal,
+        fee_bound: ExactMoney,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<UnixNanos>,
+    },
+    /// Release an unfilled order's reservation; an executed trade cannot be canceled here.
+    CancelBondOrder { order_id: String },
+    /// Atomically exchange an order reservation for a confirmed deferred execution.
+    ExecuteReservedBondOrder {
+        order_id: String,
+        trade_id: String,
+        quote: super::PublishedBondQuote,
+        commission: ExactMoney,
+    },
+    /// Execute a strict subset of the remaining order, retaining the rest.
+    PartiallyExecuteReservedBondOrder {
+        order_id: String,
+        trade_id: String,
+        quote: super::PublishedBondQuote,
+        quantity: Decimal,
+        commission: ExactMoney,
+    },
+    /// Clock-driven expiry at the exact published order deadline.
+    ExpireBondOrder { order_id: String },
 }
 
 /// A correction of retained actual trade cost, not a new order or fill.
@@ -220,11 +327,29 @@ struct PositionRecord {
 /// Immutable pending execution; cash and title are reserved but not posted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingBondFill {
+    /// Originating reservation, if this execution was routed through an order.
+    pub order_id: Option<String>,
+    pub source_sha256: String,
     pub position_id: String,
     pub trade_id: String,
     pub quote: super::PublishedBondQuote,
     pub delta: Decimal,
     pub commission: ExactMoney,
+    pub reserved_cash: ExactMoney,
+}
+
+/// Retained full-fill limit order collateral, separate from unsettled executions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReservedBondOrder {
+    /// Financial admission sequence used for deterministic price-time priority.
+    pub reservation_sequence: u64,
+    pub source_sha256: String,
+    pub position_id: String,
+    pub bond: crate::instruments::Bond,
+    pub limit: super::PublishedBondQuote,
+    pub delta: Decimal,
+    pub fee_bound: ExactMoney,
+    pub expires_at: Option<UnixNanos>,
     pub reserved_cash: ExactMoney,
 }
 
@@ -242,8 +367,16 @@ pub struct FinancialProjection {
     positions: HashMap<String, PositionRecord>,
     trades: HashMap<(InstrumentId, String), TradeFee>,
     pending_bonds: HashMap<(InstrumentId, String), PendingBondFill>,
+    bond_orders: HashMap<String, ReservedBondOrder>,
+    bond_order_ids: HashSet<String>,
+    buybacks: HashMap<String, (InstrumentId, String, Decimal, UnixNanos)>,
     claims: HashMap<String, FinancialClaim>,
     premiums: HashMap<String, DeferredPremium>,
+    corporate_receivables: BTreeMap<String, (ExactMoney, UnixNanos)>,
+    corporate_losses: HashMap<Currency, i128>,
+    // Net actual cash exchange legs, including delivery and FX fees.
+    // These are not position PnL and are valued at the observation FX rate.
+    fx_cash_flows: HashMap<Currency, i128>,
     rights: HashSet<(InstrumentId, RightKind, UnixNanos, UnixNanos)>,
     receipts: HashMap<String, (FinancialEvent, FinancialReceipt)>,
 }
@@ -332,7 +465,7 @@ impl FinancialProjection {
                 "duplicate opening cash currency");
         }
         Ok(Self { scope, authority, revision: 0, last_sequence: None, last_effective: None,
-            balances, opening_cash, positions: HashMap::new(), trades: HashMap::new(), pending_bonds: HashMap::new(), claims: HashMap::new(), premiums: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
+            balances, opening_cash, positions: HashMap::new(), trades: HashMap::new(), pending_bonds: HashMap::new(), bond_orders: HashMap::new(), bond_order_ids: HashSet::new(), buybacks: HashMap::new(), claims: HashMap::new(), premiums: HashMap::new(), corporate_receivables: BTreeMap::new(), corporate_losses: HashMap::new(), fx_cash_flows: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
     }
 
     // Serialize admitted events in receipt order, rather than arbitrary map order.
@@ -343,8 +476,137 @@ impl FinancialProjection {
         (self.scope.clone(), self.authority, self.opening_cash.clone(), events)
     }
 
+    /// Returns committed events and receipts in revision order. Staged and
+    /// rejected events are never visible. Intended for bounded replay/export,
+    /// not a hot-path cursor (sorts the retained receipt inventory).
+    #[must_use]
+    pub fn committed_events(&self) -> Vec<(&FinancialEvent, &FinancialReceipt)> {
+        let mut events: Vec<_> = self.receipts.values().map(|(event, receipt)| (event, receipt)).collect();
+        events.sort_unstable_by_key(|(_, receipt)| receipt.revision);
+        events
+    }
+
+    #[must_use]
+    pub const fn scope(&self) -> &FinancialScope { &self.scope }
+
+    #[must_use]
+    pub const fn cash_authority(&self) -> CashAuthority { self.authority }
+
+    #[must_use]
+    pub const fn last_effective(&self) -> Option<UnixNanos> { self.last_effective }
+
+    /// Retained financial positions, including closed cycles.
+    pub fn positions(&self) -> impl Iterator<Item = (&str, &FinancialPosition)> {
+        self.positions.iter().map(|(id, record)| (id.as_str(), &record.state))
+    }
+
+    /// Retained detached claims, including paid rights.
+    pub fn claims(&self) -> impl Iterator<Item = (&str, &FinancialClaim)> {
+        self.claims.iter().map(|(id, claim)| (id.as_str(), claim))
+    }
+
+    /// Confirmed executions not yet settled.
+    pub fn pending_bond_fills(&self) -> impl Iterator<Item = &PendingBondFill> {
+        self.pending_bonds.values()
+    }
+
+    /// Isolated single-currency futures book, without other outstanding claims
+    /// or collateral. Used by explicit futures clearing schedules.
+    #[must_use]
+    pub fn is_isolated_futures_book(&self, currency: Currency) -> bool {
+        self.balances.len() == 1 && self.balances.contains_key(&currency)
+            && self.premiums.is_empty() && self.claims.is_empty() && self.corporate_receivables.is_empty() && self.corporate_losses.is_empty()
+            && self.pending_bonds.is_empty() && self.bond_orders.is_empty()
+            && self.positions.values().all(|p| p.state.currency() == currency
+                && matches!(p.state.treatment(), PositionTreatment::Futures(_)))
+    }
+
+    /// Futures and nonnegative RUB security inventory originating exclusively
+    /// from derivative delivery. Delivered securities are not cash collateral.
+    #[must_use]
+    pub fn is_futures_delivery_book(&self, currency: Currency) -> bool {
+        self.balances.contains_key(&currency)
+            && self.opening_cash.iter().all(|cash| cash.currency == currency || cash.amount_nanos == 0)
+            && self.balances.iter().all(|(code, amount)| *code == currency || *amount >= 0)
+            && self.premiums.values().all(|p| p.amount.currency == currency
+                && p.reserved_cash.currency == currency
+                && if p.settled { p.reserved_cash.amount_nanos == 0 }
+                    else { p.reserved_cash.amount_nanos == p.amount.amount_nanos.saturating_neg().max(0) })
+            && self.claims.is_empty() && self.corporate_receivables.is_empty() && self.corporate_losses.is_empty()
+            && self.pending_bonds.is_empty() && self.bond_orders.is_empty()
+            && self.positions.values().all(|p| p.state.currency() == currency
+                && (matches!(p.state.treatment(), PositionTreatment::Futures(_)
+                    | PositionTreatment::PremiumOption | PositionTreatment::MarginedOption(_))
+                    || (p.state.treatment() == PositionTreatment::Spot
+                        && p.state.financial_origin().is_some()
+                        && p.state.quantity() >= Decimal::ZERO)))
+    }
+
+    /// RUB derivatives and bonds, plus fully paid long-only spot securities
+    /// in declared settlement currencies and nonnegative foreign cash.
+    /// Foreign cash may cover derivative margin only through the risk owner.
+    #[must_use]
+    pub fn is_mixed_cash_book(&self, currency: Currency) -> bool {
+        self.balances.contains_key(&currency)
+            && self.opening_cash.iter().all(|cash| cash.currency == currency || cash.amount_nanos == 0)
+            && self.balances.iter().all(|(code, amount)| *code == currency || *amount >= 0)
+            && self.premiums.values().all(|p| p.amount.currency == currency
+                && p.reserved_cash.currency == currency
+                && if p.settled { p.reserved_cash.amount_nanos == 0 }
+                    else { p.reserved_cash.amount_nanos == p.amount.amount_nanos.saturating_neg().max(0) })
+            && self.corporate_receivables.values().all(|(money, _)| money.amount_nanos > 0
+                && self.balances.contains_key(&money.currency))
+            && self.claims.values().all(|c| (c.currency() == currency
+                || (c.kind() == RightKind::Dividend && c.quantity() >= Decimal::ZERO
+                    && self.balances.contains_key(&c.currency())))
+                && c.funding().iter().all(|money| money.amount_nanos == 0))
+            && self.pending_bonds.values().all(|p| p.reserved_cash.currency == currency)
+            && self.bond_orders.values().all(|p| p.reserved_cash.currency == currency)
+            && self.positions.values().all(|p| match p.state.treatment() {
+                    PositionTreatment::Futures(_) | PositionTreatment::PremiumOption
+                    | PositionTreatment::MarginedOption(_) => p.state.currency() == currency,
+                    PositionTreatment::Spot => self.balances.contains_key(&p.state.currency())
+                        && p.state.quantity() >= Decimal::ZERO,
+                    PositionTreatment::Bond => p.state.currency() == currency
+                        && p.state.quantity() >= Decimal::ZERO,
+                    #[allow(unreachable_patterns)]
+                    _ => false,
+                })
+    }
+
+    /// Refuses mixed financial books: bond snapshots cannot silently omit
+    /// another currency, derivative premium or non-bond position.
+    #[must_use]
+    pub fn is_single_currency_bond_book(&self, currency: Currency) -> bool {
+        self.balances.len() == 1 && self.balances.contains_key(&currency)
+            && self.premiums.is_empty() && self.corporate_receivables.is_empty() && self.corporate_losses.is_empty()
+            && self.positions.values().all(|p| p.state.currency() == currency
+                && p.state.treatment() == PositionTreatment::Bond)
+            && self.claims.values().all(|c| c.currency() == currency && c.kind() == RightKind::Coupon)
+            && self.pending_bonds.values().all(|p| p.reserved_cash.currency == currency)
+            && self.bond_orders.values().all(|p| p.reserved_cash.currency == currency)
+    }
+
     #[must_use]
     pub const fn revision(&self) -> u64 { self.revision }
+
+    #[must_use]
+    pub const fn last_sequence(&self) -> Option<u64> { self.last_sequence }
+
+    /// Cumulative signed cash exchange legs outside the security position basis.
+    /// Their observation-currency sum includes exchange fees and FX gains/losses.
+    pub fn fx_cash_flows(&self) -> impl Iterator<Item = ExactMoney> + '_ {
+        self.fx_cash_flows.iter().map(|(currency, amount_nanos)| ExactMoney {
+            currency: *currency, amount_nanos: *amount_nanos,
+        })
+    }
+
+    /// Retained exact cash balances, including explicitly initialized zero wallets.
+    pub fn cash_balances(&self) -> impl Iterator<Item = ExactMoney> + '_ {
+        self.balances.iter().map(|(currency, amount_nanos)| ExactMoney {
+            currency: *currency, amount_nanos: *amount_nanos,
+        })
+    }
 
     #[must_use]
     pub fn balance(&self, currency: Currency) -> Option<i128> {
@@ -361,15 +623,150 @@ impl FinancialProjection {
         self.claims.get(id)
     }
 
+    /// Outstanding premium claims, independent of whether the option is open.
+    pub fn pending_premiums(&self) -> impl Iterator<Item = (&str, &DeferredPremium)> {
+        self.premiums.iter().filter(|(_, p)| !p.settled).map(|(id, p)| (id.as_str(), p))
+    }
+
+    /// Cash committed to unpaid premium payables; receivables never offset it.
+    pub fn reserved_premium_cash(&self, currency: Currency) -> anyhow::Result<i128> {
+        self.pending_premiums().filter(|(_, p)| p.reserved_cash.currency == currency)
+            .try_fold(0_i128, |total, (_, p)| total.checked_add(p.reserved_cash.amount_nanos)
+                .context("premium reserve overflow"))
+    }
+
+    #[must_use]
+    pub fn next_premium_deadline(&self) -> Option<UnixNanos> {
+        self.pending_premiums().map(|(_, p)| p.payment_at).min()
+    }
+
     #[must_use]
     pub fn premium(&self, id: &str) -> Option<&DeferredPremium> {
         self.premiums.get(id)
+    }
+
+    /// Outstanding exact corporate compensation, not cash or margin funding.
+    pub fn corporate_receivables(&self) -> impl Iterator<Item = (&str, ExactMoney, UnixNanos)> {
+        self.corporate_receivables.iter().map(|(id, (money, at))| (id.as_str(), *money, *at))
+    }
+
+    /// Cumulative independently evidenced corporate write-offs, in native currency.
+    pub fn corporate_losses(&self) -> impl Iterator<Item = ExactMoney> + '_ {
+        self.corporate_losses.iter().map(|(currency, amount_nanos)| ExactMoney {
+            currency: *currency, amount_nanos: *amount_nanos,
+        })
+    }
+
+    #[must_use]
+    pub fn next_corporate_deadline(&self) -> Option<UnixNanos> {
+        self.corporate_receivables.values().map(|(_, at)| *at).min()
     }
 
     /// Read an unsettled bond execution, if retained.
     #[must_use]
     pub fn pending_bond(&self, instrument: InstrumentId, trade_id: &str) -> Option<&PendingBondFill> {
         self.pending_bonds.get(&(instrument, trade_id.to_owned()))
+    }
+
+    /// Returns an outstanding bond order reservation.
+    #[must_use]
+    pub fn reserved_bond_order(&self, order_id: &str) -> Option<&ReservedBondOrder> {
+        self.bond_orders.get(order_id)
+    }
+
+    /// Iterate only active reservations; consumers must impose deterministic priority.
+    pub fn reserved_bond_orders(&self) -> impl Iterator<Item = (&str, &ReservedBondOrder)> {
+        self.bond_orders.iter().map(|(id, order)| (id.as_str(), order))
+    }
+
+    /// Quantity committed to an irrevocable issuer offer (not cash collateral).
+    #[must_use]
+    pub fn reserved_buyback_title(&self, position_id: &str) -> Decimal {
+        self.buybacks.get(position_id).map_or(Decimal::ZERO, |entry| entry.2)
+    }
+
+    /// Settled title available after irrevocable issuer acceptance, before
+    /// subtracting ordinary order and pending trade reservations.
+    pub fn untendered_bond_title(&self, position_id: &str) -> anyhow::Result<Decimal> {
+        let quantity = self.position(position_id).map_or(Decimal::ZERO, FinancialPosition::quantity);
+        let free = quantity_add(quantity, -self.reserved_buyback_title(position_id))?;
+        ensure!(free >= Decimal::ZERO, "issuer reservation exceeds settled title");
+        Ok(free)
+    }
+
+    /// Latest permitted settlement for new transactions on tendered title.
+    #[must_use]
+    pub fn buyback_settlement_at(&self, position_id: &str) -> Option<UnixNanos> {
+        self.buybacks.get(position_id).map(|entry| entry.3)
+    }
+
+    /// Total collateral for unfilled bond orders in one currency.
+    ///
+    /// # Errors
+    /// Rejects aggregate overflow.
+    pub fn reserved_bond_order_cash(&self, currency: Currency) -> anyhow::Result<i128> {
+        self.bond_orders.values().filter(|p| p.reserved_cash.currency == currency)
+            .try_fold(0_i128, |total, p| total.checked_add(p.reserved_cash.amount_nanos)
+                .context("bond order reserve overflow"))
+    }
+
+    /// Earliest retained expiry or settlement boundary. An external event
+    /// scheduler must query again after every admitted command or deadline.
+    #[must_use]
+    pub fn next_bond_deadline(&self) -> Option<UnixNanos> {
+        self.bond_orders.values().filter_map(|order| order.expires_at)
+            .chain(self.pending_bonds.values().map(|fill| fill.quote.settlement_at))
+            .min()
+    }
+
+    /// Processes every retained expiry and settlement due at the earliest exact
+    /// timestamp as one replayable batch. Expiries precede settlements; each
+    /// group is ordered by its immutable identity, not hash iteration order.
+    /// No new execution, quote, fee, calendar or broker evidence is inferred.
+    ///
+    /// # Errors
+    /// Rejects skipped/early deadlines, invalid economics, oversized batches,
+    /// or any failed transition, leaving all reservations and balances intact.
+    pub fn advance_bond_deadline(
+        &mut self, book: &TermsBook, at: UnixNanos,
+    ) -> anyhow::Result<Vec<FinancialReceipt>> {
+        ensure!(self.authority == CashAuthority::Calculated,
+            "automatic bond deadlines require calculated cash authority");
+        ensure!(self.next_bond_deadline() == Some(at), "not the earliest bond deadline");
+        let mut due: Vec<(u8, String, String, FinancialAction)> = Vec::new();
+        for (id, order) in &self.bond_orders {
+            if order.expires_at == Some(at) {
+                due.push((0, id.clone(), order.source_sha256.clone(),
+                    FinancialAction::ExpireBondOrder { order_id: id.clone() }));
+            }
+        }
+        for ((instrument, trade_id), fill) in &self.pending_bonds {
+            if fill.quote.settlement_at == at {
+                let identity = serde_json::to_string(&(instrument, trade_id))?;
+                due.push((1, identity, fill.source_sha256.clone(), FinancialAction::SettledBondFill {
+                    position_id: fill.position_id.clone(), trade_id: trade_id.clone(),
+                    quote: fill.quote.clone(), delta: fill.delta, commission: fill.commission,
+                }));
+            }
+        }
+        ensure!(!due.is_empty() && due.len() <= 4096, "invalid bond deadline batch size");
+        due.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut sequence = self.last_sequence.unwrap_or(0);
+        let mut revision = self.revision;
+        let mut events = Vec::with_capacity(due.len());
+        for (kind, identity, source_sha256, action) in due {
+            let key = serde_json::to_vec(&(at, kind, identity))?;
+            let event_id = format!("bond-clock:{}", blake3::hash(&key).to_hex());
+            ensure!(!self.receipts.contains_key(&event_id), "bond clock event identity collision");
+            sequence = sequence.checked_add(1).context("bond clock sequence overflow")?;
+            events.push(FinancialEvent {
+                scope: self.scope.clone(), event_id, source_sha256,
+                effective_at: at, available_at: at, sequence,
+                expected_revision: revision, action,
+            });
+            revision = revision.checked_add(1).context("bond clock revision overflow")?;
+        }
+        self.apply_batch(book, events)
     }
 
     /// Cash reserved by unsettled bonds, excluding other collateral mechanisms.
@@ -407,16 +804,86 @@ impl FinancialProjection {
             "out-of-order financial event");
         ensure!(self.pending_bonds.values().all(|p| event.effective_at <= p.quote.settlement_at),
             "missed bond settlement deadline");
+        ensure!(self.bond_orders.values().all(|order| order.expires_at.is_none_or(|at| event.effective_at <= at)),
+            "missed bond order expiration; cancel at deadline before advancing");
+        ensure!(self.next_corporate_deadline().is_none_or(|due| event.effective_at <= due),
+            "missed corporate compensation payment deadline");
+        ensure!(self.buybacks.values().all(|entry| event.effective_at <= entry.3),
+            "missed issuer buyback settlement deadline");
         let revision = self.revision.checked_add(1).context("projection revision overflow")?;
         let mut replacements = Vec::new();
         let mut trade = None;
         let mut reported = None;
         let mut claim = None;
         let mut premium = None;
+        let mut corporate_add = None;
+        let mut corporate_remove = None;
+        let mut corporate_loss = None;
+        let mut fx_changes = Vec::new();
         let mut right = None;
         let mut pending_add = None;
         let mut pending_remove = None;
-        let changes = match &event.action {
+        let mut order_add = None;
+        let mut order_remove = None;
+        let mut buyback_add = None;
+        let mut buyback_remove = None;
+        // Normalize execution of a reserved order into the existing confirmed-fill
+        // path. The original event (including order identity) is retained for replay.
+        let execution = match &event.action {
+            FinancialAction::ExecuteReservedBondOrder { order_id, trade_id, quote, commission } =>
+                Some((order_id, trade_id, quote, commission, None)),
+            FinancialAction::PartiallyExecuteReservedBondOrder { order_id, trade_id, quote, quantity, commission } =>
+                Some((order_id, trade_id, quote, commission, Some(*quantity))),
+            _ => None,
+        };
+        let execution_order_id = execution.map(|(id, _, _, _, _)| id.clone());
+        let normalized = if let Some((order_id, trade_id, quote, commission, partial)) = execution {
+            let order = self.bond_orders.get(order_id).context("unknown open bond order")?;
+            ensure!(quote.instrument == order.limit.instrument
+                && quote.trade_at >= order.limit.trade_at
+                && quote.settlement_at == order.limit.settlement_at
+                && quote.terms_id == order.limit.terms_id
+                && commission.currency == order.fee_bound.currency
+                && commission.amount_nanos <= order.fee_bound.amount_nanos,
+                "bond execution differs from order settlement or fee bound");
+            ensure!(order.expires_at.is_none_or(|at| quote.trade_at < at),
+                "bond execution at or after order expiration");
+            let buy = order.delta > Decimal::ZERO;
+            ensure!(if buy { quote.clean_percent <= order.limit.clean_percent }
+                else { quote.clean_percent >= order.limit.clean_percent },
+                "bond execution violates clean limit");
+            let quantity = partial.unwrap_or(order.delta.abs());
+            ensure!(quantity > Decimal::ZERO && partial.is_none_or(|qty| qty < order.delta.abs()),
+                "partial bond quantity must be strictly smaller than remaining quantity");
+            let side = if buy { crate::enums::OrderSide::Buy } else { crate::enums::OrderSide::Sell };
+            order.bond.order_economics(book, quote, side, quantity,
+                ExactMoney { currency: commission.currency, amount_nanos: commission.amount_nanos.max(0) })?;
+            let value = order.bond.consideration(book, quote, quantity,
+                super::QuantityUnit::Native)?.dirty()?;
+            let required = (if buy { value.amount_nanos } else { 0 })
+                .checked_add(commission.amount_nanos.max(0)).context("bond order cost overflow")?;
+            ensure!(required <= order.reserved_cash.amount_nanos,
+                "bond execution exceeds reserved cash");
+            let delta = if buy { quantity } else { -quantity };
+            if partial.is_some() {
+                let mut remainder = order.clone();
+                remainder.delta = quantity_add(order.delta, -delta)?;
+                remainder.fee_bound.amount_nanos = order.fee_bound.amount_nanos
+                    .checked_sub(commission.amount_nanos.max(0)).context("remaining bond fee overflow")?;
+                remainder.reserved_cash = order.bond.order_economics(book, &order.limit, side,
+                    remainder.delta.abs(), remainder.fee_bound)?.cash_required;
+                ensure!(required.checked_add(remainder.reserved_cash.amount_nanos)
+                    .context("combined partial bond reserve overflow")? <= order.reserved_cash.amount_nanos,
+                    "partial execution and remainder exceed reserved collateral");
+                order_add = Some((order_id.clone(), remainder));
+            }
+            order_remove = Some(order_id.clone());
+            Some(FinancialAction::ReserveBondFill {
+                position_id: order.position_id.clone(), trade_id: trade_id.clone(),
+                quote: quote.clone(), delta, commission: *commission,
+            })
+        } else { None };
+        let changes = match normalized.as_ref().unwrap_or(&event.action) {
             FinancialAction::Fill { position_id, instrument, terms_id, treatment, trade_id,
                 delta, price, accrued_per_bond, commission } => {
                 ensure!(valid_identity(position_id) && valid_identity(trade_id), "invalid fill identity");
@@ -435,6 +902,60 @@ impl FinancialProjection {
                     closing: None, remaining: position_id.clone(), whole: delta.abs() }));
                 effects(effect)
             }
+            FinancialAction::ReserveBondOrder { order_id, position_id, bond, limit, delta, fee_bound, expires_at } => {
+                ensure!(self.authority == CashAuthority::Calculated
+                    && valid_identity(order_id) && valid_identity(position_id)
+                    && !self.bond_order_ids.contains(order_id)
+                    && event.effective_at == limit.trade_at && event.available_at == event.effective_at
+                    && limit.trade_at < limit.settlement_at && !delta.is_zero(),
+                    "invalid bond order identity or chronology");
+                ensure!(expires_at.is_none_or(|at| limit.trade_at < at && at <= limit.settlement_at),
+                    "invalid bond order expiration");
+                ensure!(!self.bond_orders.values().any(|p| p.position_id == *position_id)
+                    && !self.pending_bonds.values().any(|p| p.position_id == *position_id),
+                    "bond position already reserved");
+                let side = if *delta > Decimal::ZERO { crate::enums::OrderSide::Buy }
+                    else { crate::enums::OrderSide::Sell };
+                let economics = bond.order_economics(book, limit, side, delta.abs(), *fee_bound)?;
+                let terms = bond_fill_terms(book, limit, limit.trade_at, *fee_bound)?;
+                let empty = FinancialPosition::empty(bond.id(), PositionTreatment::Bond, terms.money.currency);
+                let prior = self.positions.get(position_id).map_or(&empty, |r| &r.state);
+                ensure!(prior.instrument() == bond.id() && prior.treatment() == PositionTreatment::Bond
+                    && prior.currency() == terms.money.currency
+                    && self.untendered_bond_title(position_id)? >= economics.title_required
+                    && self.buyback_settlement_at(position_id).is_none_or(|at| limit.settlement_at < at),
+                    "unavailable settled title for bond order");
+                if let Some(record) = self.positions.get(position_id) {
+                    ensure!(record.terms_id == terms.id, "unprocessed bond terms transition");
+                }
+                prior.prepare_fill(terms.money, order_id, limit.settlement_at, *delta,
+                    limit.clean_percent, Some(limit.accrued_per_bond), *fee_bound)?;
+                order_add = Some((order_id.clone(), ReservedBondOrder {
+                    reservation_sequence: event.sequence,
+                    source_sha256: event.source_sha256.clone(),
+                    position_id: position_id.clone(), bond: bond.clone(), limit: limit.clone(),
+                    delta: *delta, fee_bound: *fee_bound, expires_at: *expires_at,
+                    reserved_cash: economics.cash_required,
+                }));
+                Vec::new()
+            }
+            FinancialAction::CancelBondOrder { order_id } => {
+                ensure!(self.bond_orders.contains_key(order_id), "unknown open bond order");
+                order_remove = Some(order_id.clone());
+                Vec::new()
+            }
+            FinancialAction::ExpireBondOrder { order_id } => {
+                let order = self.bond_orders.get(order_id).context("unknown open bond order")?;
+                ensure!(order.expires_at == Some(event.effective_at)
+                    && event.available_at == event.effective_at
+                    && order.source_sha256 == event.source_sha256,
+                    "invalid bond expiry clock or source");
+                order_remove = Some(order_id.clone());
+                Vec::new()
+            }
+            FinancialAction::ExecuteReservedBondOrder { .. } | FinancialAction::PartiallyExecuteReservedBondOrder { .. } => {
+                anyhow::bail!("reserved bond execution was not normalized");
+            }
             FinancialAction::ReserveBondFill { position_id, trade_id, quote, delta, commission } => {
                 ensure!(self.authority == CashAuthority::Calculated,
                     "bond reserves require calculated cash authority");
@@ -445,8 +966,11 @@ impl FinancialProjection {
                 let key = (quote.instrument, trade_id.clone());
                 ensure!(!self.trades.contains_key(&key) && !self.pending_bonds.contains_key(&key),
                     "bond trade already retained");
-                ensure!(!self.pending_bonds.values().any(|p| p.position_id == *position_id),
-                    "only one unsettled execution per bond position cycle is supported");
+                ensure!(self.pending_bonds.values().filter(|p| p.position_id == *position_id).all(|p|
+                    execution_order_id.is_some() && p.order_id == execution_order_id
+                        && p.quote.settlement_at == quote.settlement_at
+                        && p.delta.is_sign_negative() == delta.is_sign_negative()),
+                    "unsettled bond executions must belong to the same reserved order");
                 let terms = bond_fill_terms(book, quote, quote.trade_at, *commission)?;
                 let consideration = quote.consideration(book, *delta, super::QuantityUnit::Native)?.dirty()?;
                 let empty = FinancialPosition::empty(quote.instrument, PositionTreatment::Bond, terms.money.currency);
@@ -455,6 +979,17 @@ impl FinancialProjection {
                     && prior.currency() == terms.money.currency && prior.quantity() >= Decimal::ZERO
                     && quantity_add(prior.quantity(), *delta)? >= Decimal::ZERO,
                     "unavailable settled title or mismatched bond position");
+                // Include every unsettled sale and the unexecuted remainder when
+                // testing title. Never let a pending buy finance a sale.
+                let pending_sales = self.pending_bonds.values()
+                    .filter(|p| p.position_id == *position_id && p.delta < Decimal::ZERO)
+                    .try_fold(Decimal::ZERO, |sum, p| quantity_add(sum, p.delta))?;
+                let remaining_sale = order_add.as_ref().map_or(Decimal::ZERO, |(_, order)|
+                    order.delta.min(Decimal::ZERO));
+                let required_title = quantity_add(quantity_add(pending_sales, (*delta).min(Decimal::ZERO))?, remaining_sale)?;
+                ensure!(quantity_add(self.untendered_bond_title(position_id)?, required_title)? >= Decimal::ZERO
+                    && self.buyback_settlement_at(position_id).is_none_or(|at| quote.settlement_at < at),
+                    "aggregate bond sales exceed untendered settled title or cross issuer settlement");
                 // Validate the intended position transition without advancing the real ledger.
                 // A prior position must already use the selected terms; corporate actions
                 // crossing an outstanding execution are deliberately unsupported.
@@ -467,6 +1002,8 @@ impl FinancialProjection {
                 let reserve = consideration.amount_nanos.max(0)
                     .checked_add(commission.amount_nanos.max(0)).context("bond reserve overflow")?;
                 pending_add = Some((key, PendingBondFill {
+                    order_id: execution_order_id.clone(),
+                    source_sha256: event.source_sha256.clone(),
                     position_id: position_id.clone(), trade_id: trade_id.clone(), quote: quote.clone(),
                     delta: *delta, commission: *commission,
                     reserved_cash: ExactMoney { currency: consideration.currency, amount_nanos: reserve },
@@ -498,8 +1035,12 @@ impl FinancialProjection {
                     && prior.quantity() >= Decimal::ZERO
                     && quantity_add(prior.quantity(), *delta)? >= Decimal::ZERO,
                     "short or mismatched bond settlement position");
+                ensure!(self.buyback_settlement_at(position_id).is_none_or(|at| quote.settlement_at < at),
+                    "market settlement must precede issuer settlement");
                 let (state, effect) = prior.prepare_fill(terms.money, trade_id, event.effective_at,
                     *delta, quote.clean_percent, Some(quote.accrued_per_bond), *commission)?;
+                ensure!(state.quantity() >= self.reserved_buyback_title(position_id),
+                    "market settlement consumes accepted issuer title");
                 ensure!(effect.consideration == (ExactMoney { currency: consideration.currency,
                     amount_nanos: consideration.amount_nanos.checked_neg().context("bond cash overflow")? }),
                     "bond consideration and position cash disagree");
@@ -554,7 +1095,118 @@ impl FinancialProjection {
                 replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
                 effects(effect)
             }
-            FinancialAction::Principal { position_id, instrument, previous_terms_id, terms_id, paid } => {
+            FinancialAction::SecurityExchange { source_position_id, target_position_id, source,
+                target, source_terms_id, target_terms_id, source_quantity, target_quantity,
+                numerator, denominator, compensation, compensation_payment_at } => {
+                ensure!(self.authority == CashAuthority::Calculated && source != target
+                    && valid_identity(target_position_id) && !self.positions.contains_key(target_position_id)
+                    && !self.bond_orders.values().any(|o| o.limit.instrument == *source || o.limit.instrument == *target)
+                    && !self.pending_bonds.values().any(|f| f.quote.instrument == *source || f.quote.instrument == *target),
+                    "security exchange requires a fresh successor cycle and unencumbered title");
+                let prior = self.positions.get(source_position_id).context("missing exchange source position")?;
+                let old = book.resolve(*source, event.effective_at, event.available_at)?;
+                let new = book.resolve(*target, event.effective_at, event.available_at)?;
+                ensure!(prior.state.instrument() == *source && &prior.terms_id == source_terms_id
+                    && &old.id == source_terms_id && &new.id == target_terms_id
+                    && prior.state.quantity() == *source_quantity,
+                    "security exchange terms or position mismatch");
+                let (retired, received) = prior.state.prepare_security_exchange_with_cash(old.money, new.money,
+                    *target, &event.event_id, event.effective_at, *numerator, *denominator, *compensation)?;
+                ensure!(received.quantity() == *target_quantity, "security exchange successor quantity mismatch");
+                replacements.push((source_position_id.clone(), PositionRecord {
+                    state: retired, terms_id: source_terms_id.clone() }));
+                replacements.push((target_position_id.clone(), PositionRecord {
+                    state: received, terms_id: target_terms_id.clone() }));
+                if let Some(due) = compensation_payment_at {
+                    let (paid, _) = compensation.context("deferred exchange requires cash compensation")?;
+                    ensure!(*due > event.effective_at && self.balances.contains_key(&paid.currency),
+                        "invalid corporate compensation payment clock or wallet");
+                    corporate_add = Some((event.event_id.clone(), (paid, *due)));
+                    Vec::new()
+                } else {
+                    compensation.map_or_else(Vec::new, |(paid, _)| vec![paid])
+                }
+            }
+            FinancialAction::PayCorporateCompensation { exchange_event_id, paid } => {
+                let (amount, due) = self.corporate_receivables.get(exchange_event_id)
+                    .context("missing or already settled corporate compensation")?;
+                ensure!(self.authority == CashAuthority::Calculated && paid == amount
+                    && event.effective_at == *due && event.available_at == *due,
+                    "corporate compensation differs from retained entitlement or payment clock");
+                corporate_remove = Some(exchange_event_id.clone());
+                vec![*paid]
+            }
+            FinancialAction::ResolveCorporateCompensation { exchange_event_id, paid, written_off, next_payment_at } => {
+                let (amount, due) = self.corporate_receivables.get(exchange_event_id)
+                    .context("missing or already settled corporate compensation")?;
+                ensure!(self.authority == CashAuthority::Calculated && event.effective_at == *due
+                    && event.available_at == *due && paid.currency == amount.currency
+                    && written_off.currency == amount.currency && paid.amount_nanos >= 0
+                    && written_off.amount_nanos >= 0, "invalid corporate resolution clock or currency");
+                let reduction = paid.checked_add(*written_off)?;
+                ensure!(reduction.amount_nanos <= amount.amount_nanos, "corporate resolution exceeds outstanding amount");
+                let remaining = amount.checked_sub(reduction)?;
+                ensure!(if remaining.amount_nanos == 0 { next_payment_at.is_none() }
+                    else { next_payment_at.is_some_and(|next| next > *due) },
+                    "remaining corporate debt requires a strictly later payment boundary");
+                corporate_remove = Some(exchange_event_id.clone());
+                if let Some(next) = next_payment_at {
+                    corporate_add = Some((exchange_event_id.clone(), (remaining, *next)));
+                }
+                if written_off.amount_nanos > 0 {
+                    let loss = self.corporate_losses.get(&amount.currency).copied().unwrap_or(0)
+                        .checked_add(written_off.amount_nanos).context("corporate loss overflow")?;
+                    corporate_loss = Some((amount.currency, loss));
+                }
+                if paid.amount_nanos == 0 { Vec::new() } else { vec![*paid] }
+            }
+            FinancialAction::ReserveBondBuyback { position_id, instrument, terms_id, offer_id, quantity, settlement_at } => {
+                ensure!(self.authority == CashAuthority::Calculated && valid_identity(offer_id)
+                    && event.effective_at == event.available_at && event.effective_at < *settlement_at
+                    && !self.buybacks.contains_key(position_id)
+                    && !self.bond_orders.values().any(|o| o.position_id == *position_id)
+                    && !self.pending_bonds.values().any(|f| f.position_id == *position_id),
+                    "issuer acceptance requires unencumbered settled title");
+                let prior = self.positions.get(position_id).context("missing accepted bond title")?;
+                let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
+                ensure!(prior.state.instrument() == *instrument && prior.state.treatment() == PositionTreatment::Bond
+                    && &prior.terms_id == terms_id && &terms.id == terms_id
+                    && *quantity > Decimal::ZERO && *quantity <= prior.state.quantity()
+                    && quantity.checked_rem(terms.money.quantity_increment).is_some_and(|q| q.is_zero()),
+                    "invalid issuer acceptance title or terms");
+                ensure!(!self.receipts.values().any(|(prior, _)| matches!(&prior.action,
+                    FinancialAction::BondBuyback { instrument: i, offer_id: o, position_id: p, .. }
+                    if i == instrument && o == offer_id && p == position_id)), "issuer offer already settled");
+                buyback_add = Some((position_id.clone(), (*instrument, offer_id.clone(), *quantity, *settlement_at)));
+                Vec::new()
+            }
+            FinancialAction::BondBuyback { position_id, instrument, terms_id, offer_id, quantity, paid, commission } => {
+                ensure!(self.buybacks.get(position_id).is_some_and(|entry|
+                    entry.0 == *instrument && entry.1 == *offer_id && entry.2 == *quantity
+                        && entry.3 == event.effective_at), "buyback settlement must match retained acceptance");
+                buyback_remove = Some(position_id.clone());
+                ensure!(self.authority == CashAuthority::Calculated && valid_identity(offer_id)
+                    && !self.bond_orders.values().any(|order| order.limit.instrument == *instrument)
+                    && !self.pending_bonds.values().any(|fill| fill.quote.instrument == *instrument),
+                    "buyback requires settled title and no outstanding instrument orders");
+                ensure!(!self.receipts.values().any(|(prior, _)| matches!(&prior.action,
+                    FinancialAction::BondBuyback { instrument: previous_instrument, offer_id: previous_offer,
+                        position_id: previous_position, .. }
+                    if previous_instrument == instrument && previous_offer == offer_id && previous_position == position_id)),
+                    "buyback offer already settled for position");
+                let prior = self.positions.get(position_id).context("missing buyback position")?;
+                let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
+                ensure!(prior.state.instrument() == *instrument && &prior.terms_id == terms_id
+                    && &terms.id == terms_id, "buyback position terms mismatch");
+                let (state, effect) = prior.state.prepare_bond_buyback(terms.money, event.effective_at,
+                    *quantity, *paid, *commission)?;
+                replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                effects(effect)
+            }
+            FinancialAction::Principal { position_id, instrument, previous_terms_id, terms_id, paid }
+            | FinancialAction::DeferredPrincipal { position_id, instrument, previous_terms_id, terms_id, amount: paid, .. } => {
+                ensure!(!self.bond_orders.values().any(|p| p.bond.id() == *instrument),
+                    "cancel outstanding bond orders before principal transition");
                 let prior = self.positions.get(position_id).context("unknown principal position")?;
                 ensure!(prior.state.instrument() == *instrument && &prior.terms_id == previous_terms_id,
                     "principal predecessor mismatch");
@@ -566,10 +1218,67 @@ impl FinancialProjection {
                     "invalid prior terms evidence");
                 let (state, effect) = prior.state.prepare_principal(old.money, terms.money,
                     event.effective_at, *paid)?;
-                replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
-                effects(effect)
+                if let FinancialAction::DeferredPrincipal { payment_at, .. } = &event.action {
+                    ensure!(self.authority == CashAuthority::Calculated && *payment_at > event.effective_at
+                        && prior.state.quantity() > Decimal::ZERO && paid.amount_nanos > 0
+                        && self.balances.contains_key(&paid.currency)
+                        && !self.pending_bonds.values().any(|fill| fill.quote.instrument == *instrument)
+                        && terms.supersedes.as_ref() == Some(previous_terms_id)
+                        && terms.effective_from == event.effective_at,
+                        "invalid deferred principal title, amount, terms or payment clock");
+                    corporate_add = Some((event.event_id.clone(), (*paid, *payment_at)));
+                    replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                    Vec::new()
+                } else {
+                    replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                    effects(effect)
+                }
+            }
+            FinancialAction::StockSplit { instrument, previous_terms_id, terms_id, numerator, denominator,
+                cash_in_lieu, compensation_payment_at } => {
+                ensure!(self.authority == CashAuthority::Calculated && *numerator > 0
+                    && *denominator > 0 && numerator != denominator, "invalid stock split ratio or authority");
+                let old = book.get(previous_terms_id).context("missing stock split predecessor terms")?;
+                let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
+                ensure!(old.instrument == *instrument && old.available_at <= event.available_at
+                    && terms.id == *terms_id && terms.source_sha256 == event.source_sha256
+                    && terms.supersedes.as_ref() == Some(previous_terms_id)
+                    && old.effective_from < terms.effective_from && terms.effective_from == event.effective_at
+                    && old.money.currency == terms.money.currency
+                    && matches!(old.money.quotation, QuoteConvention::CurrencyPerUnit)
+                    && matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit),
+                    "stock split requires explicit successor equity terms at the effective boundary");
+                let mut positions: Vec<_> = self.positions.iter()
+                    .filter(|(_, record)| record.state.instrument() == *instrument && !record.state.quantity().is_zero())
+                    .collect();
+                positions.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                let mut remaining = cash_in_lieu.clone();
+                let mut payments = Vec::new();
+                for (id, prior) in positions {
+                    ensure!(&prior.terms_id == previous_terms_id, "stock split position predecessor mismatch");
+                    let (state, payment) = prior.state.prepare_stock_split_with_cash(
+                        old.money, terms.money, event.effective_at, *numerator, *denominator,
+                        remaining.remove(id))?;
+                    if let Some(payment) = payment { payments.push(payment); }
+                    replacements.push((id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                }
+                ensure!(remaining.is_empty(), "stock split compensation refers to unknown or flat title");
+                if let Some(due) = compensation_payment_at {
+                    let amount = payments.iter().try_fold(ExactMoney {
+                        currency: terms.money.currency, amount_nanos: 0,
+                    }, |sum, money| sum.checked_add(*money))?;
+                    ensure!(*due > event.effective_at && amount.amount_nanos > 0
+                        && self.balances.contains_key(&amount.currency),
+                        "invalid deferred split compensation amount, clock or wallet");
+                    corporate_add = Some((event.event_id.clone(), (amount, *due)));
+                    Vec::new()
+                } else {
+                    payments
+                }
             }
             FinancialAction::DetachRight(e) => {
+                ensure!(!self.bond_orders.values().any(|p| p.bond.id() == e.instrument),
+                    "cancel outstanding bond orders before coupon transition");
                 ensure!(!self.pending_bonds.values().any(|p| p.quote.instrument == e.instrument),
                     "coupon/title cutoff with pending bond settlement requires explicit lifecycle support");
                 ensure!(!self.claims.contains_key(&e.claim_id) && !self.premiums.contains_key(&e.claim_id), "claim already detached");
@@ -724,12 +1433,35 @@ impl FinancialProjection {
                             cash.push(consideration);
                         }
                         super::DeliveryTarget::Currency { currency } => {
-                            cash.extend(super::terminal::currency_delivery(delivery, *currency,
-                                terms.money.currency, quantity)?);
+                            let legs = super::terminal::currency_delivery(delivery, *currency,
+                                terms.money.currency, quantity)?;
+                            cash.extend(legs);
+                            fx_changes.extend(legs);
                         }
                     }
                 }
                 cash
+            }
+            FinancialAction::FxConversion { foreign, rub_per_unit, commission } => {
+                ensure!(self.authority == CashAuthority::Calculated
+                    && foreign.currency.code.as_str() != "RUB"
+                    && commission.currency.code.as_str() == "RUB"
+                    && foreign.amount_nanos != 0 && commission.amount_nanos >= 0
+                    && event.effective_at == event.available_at,
+                    "invalid calculated FX conversion");
+                let rub = foreign.convert_at_rate(commission.currency, *rub_per_unit)?;
+                let cash_change = rub.amount_nanos.checked_neg().context("FX cash overflow")?
+                    .checked_sub(commission.amount_nanos).context("FX commission overflow")?;
+                let foreign_after = self.balance(foreign.currency).context("missing declared foreign wallet")?
+                    .checked_add(foreign.amount_nanos).context("FX foreign balance overflow")?;
+                let rub_after = self.balance(commission.currency).context("missing RUB wallet")?
+                    .checked_add(cash_change).context("FX RUB balance overflow")?;
+                ensure!(foreign_after >= 0 && (if foreign.amount_nanos > 0 {
+                    rub_after >= 0 && cash_change < 0
+                } else { cash_change > 0 }), "unfunded or uneconomic FX conversion");
+                let legs = [*foreign, ExactMoney { currency: commission.currency, amount_nanos: cash_change }];
+                fx_changes.extend(legs);
+                legs.to_vec()
             }
             FinancialAction::ExternalCash { money, reason } => {
                 ensure!(*reason != CashReason::Tax || money.amount_nanos <= 0, "tax debit must not be positive");
@@ -747,12 +1479,35 @@ impl FinancialProjection {
         } else {
             HashMap::new()
         };
+        let fx_staged = if self.authority == CashAuthority::Calculated {
+            let mut next = HashMap::new();
+            for money in fx_changes {
+                let prior = next.get(&money.currency).copied()
+                    .or_else(|| self.fx_cash_flows.get(&money.currency).copied()).unwrap_or(0_i128);
+                next.insert(money.currency, prior.checked_add(money.amount_nanos)
+                    .context("cumulative FX cash flow overflow")?);
+            }
+            next
+        } else { HashMap::new() };
+        // Normal settled bond trading can use the untendered quantity only.
+        // All other corporate changes remain fenced during irrevocable acceptance.
+        for (id, entry) in &self.buybacks {
+            if buyback_remove.as_ref() == Some(id) { continue; }
+            if let Some((_, record)) = replacements.iter().find(|(p, _)| p == id) {
+                ensure!(matches!(&event.action, FinancialAction::SettledBondFill { position_id, .. }
+                    if position_id == id) && record.state.quantity() >= entry.2,
+                    "financial transition conflicts with accepted issuer offer");
+            }
+        }
         // Pending executions fence every other writer of their position and trade.
         // Release only the exact reservation being settled by this event.
+        let settling_order_id = pending_remove.as_ref().and_then(|key| self.pending_bonds.get(key))
+            .and_then(|pending| pending.order_id.as_ref());
         let retained = self.pending_bonds.iter().filter(|(key, _)| pending_remove.as_ref() != Some(*key));
         let mut reserves: HashMap<Currency, i128> = HashMap::new();
         for (key, pending) in retained.chain(pending_add.iter().map(|(key, pending)| (key, pending))) {
-            ensure!(!replacements.iter().any(|(id, _)| *id == pending.position_id)
+            ensure!((!replacements.iter().any(|(id, _)| *id == pending.position_id)
+                || settling_order_id.is_some() && pending.order_id.as_ref() == settling_order_id)
                 && trade.as_ref().is_none_or(|(id, _)| id != key),
                 "financial transition conflicts with unsettled bond execution");
             let total = reserves.entry(pending.reserved_cash.currency).or_default();
@@ -763,25 +1518,68 @@ impl FinancialProjection {
             let pending = self.pending_bonds.get(key).context("missing pending bond execution")?;
             reserves.entry(pending.reserved_cash.currency).or_default();
         }
-        // Do not count collateral already promised to a deferred option premium
-        // as free cash for a bond. Existing premium-only behavior is unchanged.
-        for (id, value) in &self.premiums {
-            if premium.as_ref().is_some_and(|(changed, _)| changed == id) { continue; }
-            if let Some(total) = reserves.get_mut(&value.reserved_cash.currency) {
+        let orders = self.bond_orders.iter().filter(|(id, _)| order_remove.as_ref() != Some(*id));
+        for (order_id, order) in orders.chain(order_add.iter().map(|(id, order)| (id, order))) {
+            ensure!((!replacements.iter().any(|(id, _)| id == &order.position_id)
+                    || settling_order_id == Some(order_id))
+                && pending_add.as_ref().is_none_or(|(_, fill)| fill.position_id != order.position_id
+                    || fill.order_id.as_ref() == Some(order_id)),
+                "financial transition conflicts with reserved bond order");
+            let total = reserves.entry(order.reserved_cash.currency).or_default();
+            *total = total.checked_add(order.reserved_cash.amount_nanos)
+                .context("combined bond order collateral overflow")?;
+        }
+        // Calculated cash backs every outstanding full-cash premium, even
+        // when there are no bond orders or unsettled bond trades in this currency.
+        // Broker-reported cash remains an observation, not locally funded cash.
+        if self.authority == CashAuthority::Calculated {
+            let retained = self.premiums.iter().filter(|(id, _)| {
+                premium.as_ref().is_none_or(|(changed, _)| changed != *id)
+            }).map(|(_, value)| value);
+            for value in retained.chain(premium.iter().map(|(_, value)| value)) {
+                if value.reserved_cash.amount_nanos == 0 {
+                    continue;
+                }
+                let total = reserves.entry(value.reserved_cash.currency).or_default();
                 *total = total.checked_add(value.reserved_cash.amount_nanos)
                     .context("combined collateral overflow")?;
             }
         }
-        if let Some((_, value)) = &premium {
-            if let Some(total) = reserves.get_mut(&value.reserved_cash.currency) {
-                *total = total.checked_add(value.reserved_cash.amount_nanos)
-                    .context("combined collateral overflow")?;
-            }
-        }
+        // A sourced obligation or strict risk reduction must not disappear
+        // merely because an earlier clearing impaired collateral. A positive
+        // cash transfer and order release may restore coverage incrementally.
+        // None of these exceptions authorizes a new exposure or a withdrawal.
+        let mandatory_or_recovery = match &event.action {
+            FinancialAction::Clearing { .. } | FinancialAction::PayPremium { .. }
+            | FinancialAction::StockSplit { .. } | FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. } => true,
+            FinancialAction::Principal { paid, .. } => paid.amount_nanos >= 0,
+            FinancialAction::DeferredPrincipal { .. } => true,
+            FinancialAction::ReserveBondBuyback { .. } | FinancialAction::BondBuyback { .. }
+            | FinancialAction::SecurityExchange { .. } | FinancialAction::PayCorporateCompensation { .. }
+            | FinancialAction::ResolveCorporateCompensation { .. } => true,
+            FinancialAction::DetachRight(_) | FinancialAction::PayRight(_) =>
+                claim.as_ref().is_some_and(|(_, right)| right.quantity() >= Decimal::ZERO
+                    && right.funding().iter().all(|money| money.amount_nanos == 0))
+                    && changes.iter().all(|money| money.amount_nanos >= 0),
+            FinancialAction::SettleDerivative(instruction) => instruction.delivery.is_none(),
+            FinancialAction::FxConversion { foreign, .. } => foreign.amount_nanos < 0,
+            FinancialAction::ExternalCash { money, .. } => money.amount_nanos > 0,
+            FinancialAction::Fill { position_id, treatment, delta, .. }
+                if matches!(treatment, PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_)
+                    | PositionTreatment::Spot | PositionTreatment::PremiumOption) =>
+                self.positions.get(position_id).is_some_and(|prior| {
+                    let quantity = prior.state.quantity();
+                    !quantity.is_zero() && !delta.is_zero()
+                        && quantity.is_sign_negative() != delta.is_sign_negative()
+                        && delta.abs() <= quantity.abs()
+                }),
+            _ => false,
+        };
         for (currency, reserved) in reserves {
             let remaining = staged.get(&currency).or_else(|| self.balances.get(&currency))
-                .context("opening cash unavailable for bond reserve")?;
-            ensure!(*remaining >= reserved, "insufficient cash after bond reserves");
+                .context("opening cash unavailable for financial reserve")?;
+            ensure!(mandatory_or_recovery || *remaining >= reserved,
+                "insufficient cash after financial reserves");
         }
         if let Some(key) = &pending_remove {
             let pending = self.pending_bonds.get(key).context("missing pending bond execution")?;
@@ -814,6 +1612,19 @@ impl FinancialProjection {
         if let Some((key, pending)) = pending_add {
             self.pending_bonds.insert(key, pending);
         }
+        if let Some(id) = order_remove {
+            self.bond_orders.remove(&id);
+        }
+        if let Some((id, order)) = order_add {
+            self.bond_order_ids.insert(id.clone());
+            self.bond_orders.insert(id, order);
+        }
+        if let Some(id) = buyback_remove { self.buybacks.remove(&id); }
+        if let Some((id, entry)) = buyback_add { self.buybacks.insert(id, entry); }
+        if let Some(id) = corporate_remove { self.corporate_receivables.remove(&id); }
+        if let Some((id, value)) = corporate_add { self.corporate_receivables.insert(id, value); }
+        if let Some((currency, loss)) = corporate_loss { self.corporate_losses.insert(currency, loss); }
+        self.fx_cash_flows.extend(fx_staged);
         self.balances.extend(staged);
         if let Some(money) = reported {
             self.balances.insert(money.currency, money.amount_nanos);
@@ -855,6 +1666,314 @@ mod tests {
                 terms_id: "t".into(), treatment: PositionTreatment::Spot, trade_id: "trade".into(),
                 delta: Decimal::ONE, price: Decimal::from(100), accrued_per_bond: None,
                 commission: money(fee_currency, 7) } }
+    }
+
+    #[test]
+    fn everdeep_bond_clock_expires_orders_and_settles_confirmed_fills_atomically() {
+        use crate::{identifiers::Symbol, instruments::Bond};
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "bond".into(), instrument: id(), effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency: rub(), lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE, price_increment: Decimal::new(1, 2),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: rub(), nominal_fx: None,
+                }, margin: MarginRates::default() },
+        }]).unwrap();
+        let bond = Bond::new(id(), Symbol::from("TEST"), 1_u64.into(),
+            100_u64.into(), 2_u64.into(), 2_u64.into(), 2, &book).unwrap();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 2_000_000_000_000)]).unwrap();
+        let quote = super::super::PublishedBondQuote {
+            instrument: id(), terms_id: "bond".into(), trade_at: 2_u64.into(),
+            settlement_at: 5_u64.into(), available_at: 2_u64.into(),
+            accrual_source_sha256: "c".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let fee = money(rub(), 1_000_000_000);
+        let first = FinancialEvent { action: FinancialAction::ReserveBondOrder {
+            order_id: "order".into(), position_id: "order-position".into(),
+            bond, limit: quote.clone(), delta: Decimal::ONE, fee_bound: fee,
+            expires_at: Some(5_u64.into()),
+        }, ..event(rub()) };
+        p.apply(&book, first.clone()).unwrap();
+        p.apply(&book, FinancialEvent { event_id: "execution".into(), sequence: 2,
+            expected_revision: 1, action: FinancialAction::ReserveBondFill {
+                position_id: "fill-position".into(), trade_id: "trade".into(),
+                quote, delta: Decimal::ONE, commission: fee,
+            }, ..first }).unwrap();
+        assert_eq!(p.next_bond_deadline(), Some(5_u64.into()));
+        assert!(p.advance_bond_deadline(&book, 4_u64.into()).is_err());
+        assert!(p.advance_bond_deadline(&book, 6_u64.into()).is_err());
+        assert_eq!(p.revision(), 2);
+        // Missing terms at settlement must roll back the preceding expiry too.
+        let missing = TermsBook::new(vec![]).unwrap();
+        assert!(p.advance_bond_deadline(&missing, 5_u64.into()).is_err());
+        assert!(p.reserved_bond_order("order").is_some());
+        assert_eq!(p.revision(), 2);
+        let receipts = p.advance_bond_deadline(&book, 5_u64.into()).unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert!(receipts[0].calculated_effects.is_empty());
+        assert!(p.reserved_bond_order("order").is_none());
+        assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 0);
+        assert_eq!(p.balance(rub()), Some(1_194_660_000_000));
+        assert_eq!(p.position("fill-position").unwrap().quantity(), Decimal::ONE);
+        assert_eq!(p.next_bond_deadline(), None);
+        let archive = super::super::capture_financial_archive(&p, &book).unwrap();
+        let (restored, _) = super::super::restore_financial_archive(
+            &archive.bytes, &archive.blake3, &scope(), CashAuthority::Calculated, p.revision(),
+        ).unwrap();
+        assert_eq!(restored.balance(rub()), p.balance(rub()));
+        assert_eq!(restored.next_bond_deadline(), None);
+    }
+
+    #[test]
+    fn everdeep_bond_order_reservation_cancel_and_execute_atomically() {
+        use crate::identifiers::Symbol;
+        use crate::instruments::Bond;
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "bond".into(), instrument: id(), effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency: rub(), lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE, price_increment: Decimal::new(1, 2),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: rub(), nominal_fx: None,
+                }, margin: MarginRates::default() },
+        }]).unwrap();
+        let bond = Bond::new(id(), Symbol::from("TEST"), 1_u64.into(),
+            100_u64.into(), 2_u64.into(), 2_u64.into(), 2, &book).unwrap();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 2_000_000_000_000)]).unwrap();
+        let limit = super::super::PublishedBondQuote {
+            instrument: id(), terms_id: "bond".into(), trade_at: 2_u64.into(),
+            settlement_at: 5_u64.into(), available_at: 2_u64.into(),
+            accrual_source_sha256: "c".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let placement = FinancialEvent {
+            action: FinancialAction::ReserveBondOrder {
+                order_id: "order-1".into(), position_id: "bond-position".into(),
+                bond: bond.clone(), limit: limit.clone(), delta: Decimal::from(2),
+                fee_bound: money(rub(), 2_000_000_000), expires_at: None,
+            }, ..event(rub())
+        };
+        let receipt = p.apply(&book, placement.clone()).unwrap();
+        assert!(!receipt.cash_applied);
+        assert_eq!(p.apply(&book, placement.clone()).unwrap(), receipt);
+        assert_eq!(p.balance(rub()), Some(2_000_000_000_000));
+        assert_eq!(p.reserved_bond_order_cash(rub()).unwrap(), 1_610_680_000_000);
+        assert!(p.position("bond-position").is_none());
+        let next = FinancialEvent { event_id: "second".into(), sequence: 2,
+            expected_revision: 1, ..placement.clone() };
+        let overspend = FinancialEvent { action: FinancialAction::ExternalCash {
+            money: money(rub(), -400_000_000_000), reason: CashReason::Transfer,
+        }, ..next.clone() };
+        assert!(p.apply(&book, overspend).is_err());
+        let duplicate = FinancialEvent { action: FinancialAction::ReserveBondOrder {
+            order_id: "order-2".into(), position_id: "other-position".into(),
+            bond: bond.clone(), limit: limit.clone(), delta: Decimal::ONE,
+            fee_bound: money(rub(), 2_000_000_000), expires_at: None,
+        }, ..next.clone() };
+        assert!(p.apply(&book, duplicate).is_err());
+        let cancel = FinancialEvent { action: FinancialAction::CancelBondOrder {
+            order_id: "order-1".into(),
+        }, ..next.clone() };
+        p.apply(&book, cancel.clone()).unwrap();
+        assert_eq!(p.reserved_bond_order_cash(rub()).unwrap(), 0);
+        let reused = FinancialEvent { event_id: "reuse".into(), sequence: 3,
+            expected_revision: 2, ..placement.clone() };
+        assert!(p.apply(&book, reused).is_err());
+        let replacement = FinancialEvent {
+            action: FinancialAction::ReserveBondOrder {
+                order_id: "order-3".into(), position_id: "bond-position".into(),
+                bond, limit: limit.clone(), delta: Decimal::from(2),
+                fee_bound: money(rub(), 2_000_000_000), expires_at: None,
+            }, event_id: "replacement".into(), sequence: 3, expected_revision: 2,
+            ..placement.clone()
+        };
+        p.apply(&book, replacement).unwrap();
+        let quote = super::super::PublishedBondQuote {
+            trade_at: 3_u64.into(), available_at: 3_u64.into(),
+            clean_percent: Decimal::from(98), ..limit
+        };
+        let execution = FinancialEvent {
+            action: FinancialAction::ExecuteReservedBondOrder {
+                order_id: "order-3".into(), trade_id: "trade-3".into(),
+                quote: quote.clone(), commission: money(rub(), 1_000_000_000),
+            }, effective_at: 3_u64.into(), available_at: 3_u64.into(),
+            event_id: "execution".into(), sequence: 4, expected_revision: 3,
+            ..placement.clone()
+        };
+        let excessive = FinancialEvent { action: FinancialAction::ExecuteReservedBondOrder {
+            order_id: "order-3".into(), trade_id: "trade-3".into(),
+            quote: super::super::PublishedBondQuote {
+                clean_percent: Decimal::from(100), ..quote.clone()
+            }, commission: money(rub(), 1_000_000_000),
+        }, ..execution.clone() };
+        assert!(p.apply(&book, excessive).is_err());
+        assert_eq!(p.reserved_bond_order_cash(rub()).unwrap(), 1_610_680_000_000);
+        p.apply(&book, execution.clone()).unwrap();
+        assert!(p.reserved_bond_order("order-3").is_none());
+        assert_eq!(p.reserved_bond_order_cash(rub()).unwrap(), 0);
+        assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 1_593_680_000_000);
+        assert_eq!(p.balance(rub()), Some(2_000_000_000_000));
+        assert!(p.apply(&book, FinancialEvent {
+            action: FinancialAction::CancelBondOrder { order_id: "order-3".into() },
+            event_id: "late-cancel".into(), sequence: 5, expected_revision: 4,
+            ..execution.clone()
+        }).is_err());
+        let settlement = FinancialEvent {
+            action: FinancialAction::SettledBondFill {
+                position_id: "bond-position".into(), trade_id: "trade-3".into(),
+                quote, delta: Decimal::from(2), commission: money(rub(), 1_000_000_000),
+            }, event_id: "settle".into(), sequence: 5, expected_revision: 4,
+            effective_at: 5_u64.into(), available_at: 5_u64.into(), ..execution
+        };
+        p.apply(&book, settlement).unwrap();
+        assert_eq!(p.balance(rub()), Some(406_320_000_000));
+        assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 0);
+        assert_eq!(p.position("bond-position").unwrap().quantity(), Decimal::from(2));
+    }
+
+    #[test]
+    fn everdeep_partial_bond_execution_preserves_residual_collateral_and_settles() {
+        use crate::identifiers::Symbol;
+        use crate::instruments::Bond;
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "bond".into(), instrument: id(), effective_from: 1_u64.into(),
+            effective_to: None, available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency: rub(), lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE, price_increment: Decimal::new(1, 2),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800), nominal_currency: rub(), nominal_fx: None,
+                }, margin: MarginRates::default() },
+        }]).unwrap();
+        let bond = Bond::new(id(), Symbol::from("TEST"), 1_u64.into(),
+            100_u64.into(), 2_u64.into(), 2_u64.into(), 2, &book).unwrap();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 2_000_000_000_000)]).unwrap();
+        let limit = super::super::PublishedBondQuote {
+            instrument: id(), terms_id: "bond".into(), trade_at: 2_u64.into(),
+            settlement_at: 5_u64.into(), available_at: 2_u64.into(),
+            accrual_source_sha256: "c".repeat(64), clean_percent: Decimal::from(99),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let placement = FinancialEvent {
+            action: FinancialAction::ReserveBondOrder {
+                order_id: "order-1".into(), position_id: "bond-position".into(),
+                bond: bond.clone(), limit: limit.clone(), delta: Decimal::from(2),
+                fee_bound: money(rub(), 2_000_000_000), expires_at: None,
+            }, ..event(rub())
+        };
+        p.apply(&book, placement.clone()).unwrap();
+        let quote = super::super::PublishedBondQuote {
+            trade_at: 3_u64.into(), available_at: 3_u64.into(),
+            clean_percent: Decimal::from(98), ..limit
+        };
+        let partial = FinancialEvent {
+            action: FinancialAction::PartiallyExecuteReservedBondOrder {
+                order_id: "order-1".into(), trade_id: "trade-a".into(),
+                quote: quote.clone(), quantity: Decimal::ONE,
+                commission: money(rub(), 1_000_000_000),
+            }, effective_at: 3_u64.into(), available_at: 3_u64.into(),
+            event_id: "partial".into(), sequence: 2, expected_revision: 1,
+            ..placement
+        };
+        let oversized = FinancialEvent {
+            action: FinancialAction::PartiallyExecuteReservedBondOrder {
+                order_id: "order-1".into(), trade_id: "trade-a".into(),
+                quote: quote.clone(), quantity: Decimal::from(2),
+                commission: money(rub(), 1_000_000_000),
+            }, ..partial.clone()
+        };
+        assert!(p.apply(&book, oversized).is_err());
+        assert_eq!(p.revision(), 1);
+        let receipt = p.apply(&book, partial.clone()).unwrap();
+        assert_eq!(p.apply(&book, partial.clone()).unwrap(), receipt);
+        assert_eq!(p.reserved_bond_order("order-1").unwrap().delta, Decimal::ONE);
+        assert_eq!(p.reserved_bond_order_cash(rub()).unwrap(), 805_340_000_000);
+        assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 797_340_000_000);
+        assert_eq!(p.balance(rub()), Some(2_000_000_000_000));
+
+        let mut canceled = p.clone();
+        let cancel = FinancialEvent {
+            action: FinancialAction::CancelBondOrder { order_id: "order-1".into() },
+            event_id: "cancel-remainder".into(), sequence: 3, expected_revision: 2,
+            ..partial.clone()
+        };
+        canceled.apply(&book, cancel).unwrap();
+        assert_eq!(canceled.reserved_bond_order_cash(rub()).unwrap(), 0);
+        assert_eq!(canceled.reserved_bond_cash(rub()).unwrap(), 797_340_000_000);
+        canceled.advance_bond_deadline(&book, 5_u64.into()).unwrap();
+        assert_eq!(canceled.balance(rub()), Some(1_202_660_000_000));
+        assert_eq!(canceled.position("bond-position").unwrap().quantity(), Decimal::ONE);
+
+        let complete = FinancialEvent {
+            action: FinancialAction::ExecuteReservedBondOrder {
+                order_id: "order-1".into(), trade_id: "trade-b".into(),
+                quote, commission: money(rub(), 1_000_000_000),
+            }, event_id: "complete".into(), sequence: 3, expected_revision: 2,
+            ..partial
+        };
+        p.apply(&book, complete).unwrap();
+        assert!(p.reserved_bond_order("order-1").is_none());
+        assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 1_594_680_000_000);
+        assert_eq!(p.pending_bond_fills().count(), 2);
+        p.advance_bond_deadline(&book, 5_u64.into()).unwrap();
+        assert_eq!(p.balance(rub()), Some(405_320_000_000));
+        assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 0);
+        assert_eq!(p.position("bond-position").unwrap().quantity(), Decimal::from(2));
+
+        // Sell the settled title in two separate executions. No unsettled
+        // proceeds fund the order and cancellation cannot release filled title.
+        let sell_quote = super::super::PublishedBondQuote {
+            instrument: id(), terms_id: "bond".into(), trade_at: 6_u64.into(),
+            settlement_at: 9_u64.into(), available_at: 6_u64.into(),
+            accrual_source_sha256: "c".repeat(64), clean_percent: Decimal::from(97),
+            accrued_per_bond: Decimal::new(1234, 2),
+        };
+        let sell = FinancialEvent {
+            scope: scope(), event_id: "sell".into(), source_sha256: "b".repeat(64),
+            effective_at: 6_u64.into(), available_at: 6_u64.into(),
+            sequence: 6, expected_revision: 5,
+            action: FinancialAction::ReserveBondOrder {
+                order_id: "sell-order".into(), position_id: "bond-position".into(),
+                bond, limit: sell_quote.clone(), delta: Decimal::from(-2),
+                fee_bound: money(rub(), 2_000_000_000), expires_at: Some(8_u64.into()),
+            },
+        };
+        p.apply(&book, sell.clone()).unwrap();
+        let sale = FinancialEvent {
+            event_id: "sell-partial".into(), sequence: 7, expected_revision: 6,
+            action: FinancialAction::PartiallyExecuteReservedBondOrder {
+                order_id: "sell-order".into(), trade_id: "sale-a".into(),
+                quote: sell_quote.clone(), quantity: Decimal::ONE, commission: money(rub(), 1_000_000_000),
+            }, ..sell.clone()
+        };
+        p.apply(&book, sale.clone()).unwrap();
+        assert_eq!(p.reserved_bond_order("sell-order").unwrap().delta, -Decimal::ONE);
+        assert_eq!(p.balance(rub()), Some(405_320_000_000));
+        assert_eq!(p.position("bond-position").unwrap().quantity(), Decimal::from(2));
+        let mut expired = p.clone();
+        expired.advance_bond_deadline(&book, 8_u64.into()).unwrap();
+        assert!(expired.reserved_bond_order("sell-order").is_none());
+        expired.advance_bond_deadline(&book, 9_u64.into()).unwrap();
+        assert_eq!(expired.position("bond-position").unwrap().quantity(), Decimal::ONE);
+        assert_eq!(expired.balance(rub()), Some(1_192_660_000_000));
+        let final_sale = FinancialEvent {
+            event_id: "sell-complete".into(), sequence: 8, expected_revision: 7,
+            action: FinancialAction::ExecuteReservedBondOrder {
+                order_id: "sell-order".into(), trade_id: "sale-b".into(),
+                quote: sell_quote, commission: money(rub(), 1_000_000_000),
+            }, ..sale
+        };
+        p.apply(&book, final_sale).unwrap();
+        p.advance_bond_deadline(&book, 9_u64.into()).unwrap();
+        assert_eq!(p.position("bond-position").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(p.balance(rub()), Some(1_980_000_000_000));
     }
 
     #[test]
@@ -1153,6 +2272,74 @@ mod tests {
         assert_eq!(restored.premium("premium"), p.premium("premium"));
         assert_eq!(restored.apply(&terms, pay).unwrap(), receipt);
         assert_eq!(restored.balance(rub()), p.balance(rub()));
+    }
+
+    #[test]
+    fn premium_cash_cannot_be_double_spent_by_other_instruments() {
+        let stock: InstrumentId = "STOCK.MOEX".parse().unwrap();
+        let option_terms = book().get("t").unwrap().clone();
+        let mut stock_terms = option_terms.clone();
+        stock_terms.id = "stock".into();
+        stock_terms.instrument = stock;
+        let book = TermsBook::new(vec![option_terms, stock_terms]).unwrap();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 15_000_000_000)]).unwrap();
+        let base = event(rub());
+        let fill = FinancialEvent { action: FinancialAction::DeferredOptionFill(DeferredOptionFill {
+            claim_id: "premium".into(), position_id: "option".into(), instrument: id(),
+            terms_id: "t".into(), trade_id: "option-open".into(), delta: Decimal::from(2),
+            price: Decimal::from(5), commission: money(rub(), 0),
+            payment_at: 10_u64.into(), funding: PremiumFunding::FullCash,
+        }), ..base.clone() };
+        p.apply(&book, fill.clone()).unwrap();
+        let purchase = FinancialEvent { event_id: "stock-buy".into(), sequence: 2,
+            expected_revision: 1, action: FinancialAction::Fill {
+                position_id: "stock-position".into(), instrument: stock, terms_id: "stock".into(),
+                treatment: PositionTreatment::Spot, trade_id: "stock-trade".into(),
+                delta: Decimal::ONE, price: Decimal::from(6), accrued_per_bond: None,
+                commission: money(rub(), 0),
+            }, ..base.clone() };
+        assert!(p.apply(&book, purchase.clone()).is_err());
+        assert_eq!(p.revision(), 1);
+        assert!(p.position("stock-position").is_none());
+        assert_eq!(p.balance(rub()), Some(15_000_000_000));
+        let mut affordable = purchase;
+        if let FinancialAction::Fill { price, .. } = &mut affordable.action {
+            *price = Decimal::from(5);
+        }
+        p.apply(&book, affordable).unwrap();
+        assert_eq!(p.balance(rub()), Some(10_000_000_000));
+        let pay = FinancialEvent { event_id: "pay".into(), sequence: 3, expected_revision: 2,
+            effective_at: 10_u64.into(), available_at: 10_u64.into(),
+            action: FinancialAction::PayPremium { claim_id: "premium".into(), instrument: id() },
+            ..base };
+        p.apply(&book, pay).unwrap();
+        assert_eq!(p.balance(rub()), Some(0));
+        assert_eq!(p.reserved_premium_cash(rub()).unwrap(), 0);
+    }
+
+    #[test]
+    fn full_cash_premium_admission_includes_actual_fee_but_credit_is_explicit() {
+        let book = book();
+        let mut p = FinancialProjection::new(scope(), CashAuthority::Calculated,
+            vec![money(rub(), 10_000_000_000)]).unwrap();
+        let mut fill = FinancialEvent { action: FinancialAction::DeferredOptionFill(DeferredOptionFill {
+            claim_id: "premium".into(), position_id: "option".into(), instrument: id(),
+            terms_id: "t".into(), trade_id: "option-open".into(), delta: Decimal::from(2),
+            price: Decimal::from(5), commission: money(rub(), 1),
+            payment_at: 10_u64.into(), funding: PremiumFunding::FullCash,
+        }), ..event(rub()) };
+        assert!(p.apply(&book, fill.clone()).is_err());
+        assert_eq!(p.revision(), 0);
+        assert!(p.premium("premium").is_none());
+        assert!(p.position("option").is_none());
+        assert_eq!(p.balance(rub()), Some(10_000_000_000));
+        if let FinancialAction::DeferredOptionFill(value) = &mut fill.action {
+            value.funding = PremiumFunding::ExplicitCredit;
+        }
+        p.apply(&book, fill).unwrap();
+        assert_eq!(p.reserved_premium_cash(rub()).unwrap(), 0);
+        assert_eq!(p.balance(rub()), Some(9_999_999_999));
     }
 
     #[test]
