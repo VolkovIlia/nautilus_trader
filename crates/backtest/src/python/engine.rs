@@ -113,6 +113,17 @@ impl PyBacktestEngine {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyBacktestEngine {
+    /// Resume the latest complete scripted checkpoint for a bounded number
+    /// of boundaries and return the committed head and exact report as JSON.
+    #[staticmethod]
+    #[pyo3(name = "resume_historical_mixed_checkpoint_json")]
+    fn py_resume_historical_mixed_checkpoint_json(config_json: &str,
+        directory: &str, minimum_generation: u64, max_steps: usize) -> PyResult<String> {
+        BacktestEngine::resume_historical_mixed_checkpoint_json(config_json,
+            std::path::Path::new(directory), minimum_generation, max_steps)
+            .map_err(to_pyvalue_err)
+    }
+
     /// Installs a fresh historical mixed replay with durable financial checkpoints.
     #[pyo3(name = "add_checkpointed_historical_mixed_replay_json")]
     fn py_add_checkpointed_historical_mixed_replay_json(&mut self, config_json: &str,
