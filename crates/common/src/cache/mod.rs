@@ -2863,6 +2863,31 @@ impl Cache {
         Ok(())
     }
 
+    /// Save a versioned execution observation checkpoint through the existing
+    /// general cache backing. This is best-effort persistence, not a commit
+    /// barrier for execution or financial state.
+    ///
+    /// # Errors
+    /// Returns serialization or cache validation errors.
+    pub fn save_execution_fact_checkpoint(
+        &mut self,
+        rows: &[(ClientId, nautilus_model::reports::ExecutionFillFact)],
+    ) -> anyhow::Result<()> {
+        self.add("execution.fact_index.v1", Bytes::from(serde_json::to_vec(rows)?))
+    }
+
+    /// Decode the execution observation checkpoint, if present.
+    ///
+    /// # Errors
+    /// Returns an error for invalid serialized data.
+    pub fn load_execution_fact_checkpoint(
+        &self,
+    ) -> anyhow::Result<Option<Vec<(ClientId, nautilus_model::reports::ExecutionFillFact)>>> {
+        self.get("execution.fact_index.v1")?
+            .map(|bytes| serde_json::from_slice(bytes).map_err(Into::into))
+            .transpose()
+    }
+
     /// Adds an `OrderBook` to the cache.
     ///
     /// Persistence failures are logged without failing the operation.
