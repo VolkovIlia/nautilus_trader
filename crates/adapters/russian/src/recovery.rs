@@ -13,7 +13,7 @@ use nautilus_model::{
     identifiers::{AccountId,ClientId,InstrumentId,TradeId,TraderId},
     orders::{Order,OrderAny},
     reports::{ExecutionFillFact, FillCommission, FillReport, OrderStatusReport},
-    types::AccountBalance,
+    types::{AccountBalance,Money,Quantity},
 };
 use crate::{order_journal::OrderJournal,reports::{order_report,fill_reports}};
 
@@ -97,7 +97,10 @@ pub(crate) fn native_recovery_inventory(
                 "native order {} has no retained broker intent", order.client_order_id());
         }
     }
-    verify_applied(journal, account_id, trader, &snapshots)?;
+    journal.verify_private_inventory()?;
+    for (id,order) in &snapshots {
+        verify_order_applied_with_cache(journal,cache,account_id,trader,*id,order)?;
+    }
     Ok(NativeRecoveryInventory { cash, account_event_id, positions })
 }
 
@@ -178,7 +181,7 @@ pub(crate) fn verify_native_active_recovery(
         ensure!(cache.client_id(&order_id)==Some(&client_id),"foreign native order recovery source");
         let order=cache.try_order_owned(&order_id)?;
         if obs.status.is_terminal(){
-            verify_order_applied(journal,account_id,trader,id,&order)?;
+            verify_order_applied_with_cache(journal,cache,account_id,trader,id,&order)?;
         }else{
             let report=order_report(account_id,intent,obs)?;
             let instrument=verified.iter().find(|v|v.manifest.mapping.instrument==intent.instrument()
@@ -219,7 +222,7 @@ pub(crate) fn verify_native_cash_cut(
     Ok(())
 }
 
-fn match_fill(actual:&OrderFilled,expected:&FillReport)->anyhow::Result<()>{
+fn match_fill_identity(actual:&OrderFilled,expected:&FillReport)->anyhow::Result<()>{
     ensure!(actual.account_id==expected.account_id
         &&actual.instrument_id==expected.instrument_id
         &&Some(actual.client_order_id)==expected.client_order_id
@@ -228,10 +231,58 @@ fn match_fill(actual:&OrderFilled,expected:&FillReport)->anyhow::Result<()>{
         &&actual.order_side==expected.order_side
         &&actual.last_qty==expected.last_qty
         &&actual.last_px==expected.last_px
-        &&actual.commission==Some(expected.commission)
         &&actual.ts_event==expected.ts_event,
-        "native execution differs from retained actual trade or commission");
+        "native execution differs from retained actual trade");
     Ok(())
+}
+
+fn match_fill(actual:&OrderFilled,expected:&FillReport)->anyhow::Result<()>{
+    match_fill_identity(actual,expected)?;
+    ensure!(actual.commission==Some(expected.commission),
+        "native execution commission differs from retained actual cost");
+    Ok(())
+}
+
+// The original order event is immutable: a later settlement may place its
+// final commission in causally linked position fragments instead.
+fn verify_deferred_position_fragments<'a>(
+    actual:&OrderFilled,expected:&FillReport,
+    fragments:impl IntoIterator<Item=&'a OrderFilled>,
+)->anyhow::Result<()>{
+    match_fill_identity(actual,expected)?;
+    ensure!(actual.commission.is_none(),"deferred proof requires an originally unknown fee");
+    let mut seen=HashSet::new();
+    let mut quantity=Quantity::zero(expected.last_qty.precision);
+    let mut fee=Money::zero(expected.commission.currency);
+    for fragment in fragments{
+        ensure!((fragment.event_id==actual.event_id||fragment.causation_id==Some(actual.event_id))
+            &&seen.insert(fragment.event_id)
+            &&fragment.trader_id==actual.trader_id&&fragment.strategy_id==actual.strategy_id
+            &&fragment.account_id==actual.account_id&&fragment.instrument_id==actual.instrument_id
+            &&fragment.client_order_id==actual.client_order_id&&fragment.venue_order_id==actual.venue_order_id
+            &&fragment.trade_id==actual.trade_id&&fragment.order_side==actual.order_side
+            &&fragment.last_px==actual.last_px&&fragment.ts_event==actual.ts_event,
+            "deferred position fragment identity or causation mismatch");
+        quantity=quantity.checked_add(fragment.last_qty).context("deferred quantity overflow")?;
+        let amount=fragment.commission.context("deferred position fee is still unknown")?;
+        fee=fee.checked_add(amount).context("deferred fee currency mismatch or overflow")?;
+    }
+    ensure!(!seen.is_empty()&&quantity==expected.last_qty&&fee==expected.commission,
+        "deferred position quantity or commission differs from broker");
+    Ok(())
+}
+
+fn match_fill_with_cache(cache:&Cache,actual:&OrderFilled,expected:&FillReport)->anyhow::Result<()>{
+    if actual.commission.is_some(){return match_fill(actual,expected);}
+    let account=cache.account(&actual.account_id).context("deferred recovery account missing")?;
+    ensure!(matches!(&*account,AccountAny::Cash(_))&&!account.calculated_account_state(),
+        "deferred recovery requires reported-only native cash account");
+    let positions=cache.positions(None,Some(&actual.instrument_id),None,Some(&actual.account_id),None);
+    let mut fragments=Vec::new();
+    for position in &positions{
+        fragments.extend(position.fill_fragments(actual.client_order_id,actual.trade_id));
+    }
+    verify_deferred_position_fragments(actual,expected,fragments)
 }
 
 // The snapshots are copied on the core thread, before entering an async
@@ -323,6 +374,13 @@ fn verify_active_fill(actual:&OrderFilled,expected:&ExecutionFillFact)->anyhow::
 /// when the complete reported state is already present in the native cache.
 pub(crate) fn verify_report_prefix(order:&OrderAny,trader:TraderId,
     report:&OrderStatusReport,fills:&[FillReport])->anyhow::Result<bool>{
+    verify_report_prefix_with(order,trader,report,fills,match_fill)
+}
+
+fn verify_report_prefix_with(
+    order:&OrderAny,trader:TraderId,report:&OrderStatusReport,fills:&[FillReport],
+    verify:impl Fn(&OrderFilled,&FillReport)->anyhow::Result<()>,
+)->anyhow::Result<bool>{
     verify_order_report_identity(order,trader,report)?;
     let mut by_id:HashMap<TradeId,&FillReport>=fills.iter().map(|f|(f.trade_id,f)).collect();
     ensure!(by_id.len()==fills.len(),"duplicate expected trade");
@@ -331,7 +389,7 @@ pub(crate) fn verify_report_prefix(order:&OrderAny,trader:TraderId,
         match event{
             OrderEventAny::Filled(actual)=>{
                 let expected=by_id.remove(&actual.trade_id).context("unexpected or duplicate native trade")?;
-                match_fill(actual,expected)?;
+                verify(actual,expected)?;
                 applied=applied.checked_add(actual.last_qty.as_decimal()).context("native fill quantity overflow")?;
             }
             OrderEventAny::FillVoided(_)=>anyhow::bail!("native fill correction requires explicit recovery"),
@@ -365,12 +423,30 @@ pub(crate) fn verify_order_applied(journal:&OrderJournal,account:AccountId,trade
     Ok(())
 }
 
+// Only cache-aware recovery can accept settled deferred commission evidence.
+// Order-only admission remains strict until it carries a financial proof.
+fn verify_order_applied_with_cache(journal:&OrderJournal,cache:&Cache,account:AccountId,
+    trader:TraderId,id:UUID4,order:&OrderAny)->anyhow::Result<()>{
+    let intent=journal.order(id).context("native snapshot lacks retained intent")?;
+    let obs=journal.latest(id).context("unknown submission outcome")?;
+    ensure!(obs.status.is_terminal(),"active retained order requires active recovery");
+    let report=order_report(account,intent,obs)?;
+    let expected=if obs.lots_executed==0{Vec::new()}else{
+        let matched=journal.matched_costs(id).context("actual costs not retained")?;
+        fill_reports(account,intent,obs,matched)?
+    };
+    ensure!(verify_report_prefix_with(order,trader,&report,&expected,
+        |actual,expected|match_fill_with_cache(cache,actual,expected))?,
+        "confirmed broker state has not been applied to native order and position");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
     use nautilus_model::{enums::{LiquiditySide,OrderSide,OrderType},
         identifiers::{ClientOrderId,InstrumentId,StrategyId,VenueOrderId},
-        types::{Currency,Money,Price,Quantity}};
+        types::{Currency,Price}};
     #[test]
     fn cash_refresh_never_mixes_authority_or_reapplies_unchanged_cash(){
         let rub:Currency="RUB".parse().unwrap();
@@ -462,6 +538,36 @@ mod tests{
         assert!(verify_active_fill(&event,&fact).is_ok());
         event.last_qty=Quantity::from("11");
         assert!(verify_active_fill(&event,&fact).is_err());
+    }
+
+    #[test]
+    fn deferred_recovery_requires_causal_position_and_exact_final_fee(){
+        let account=AccountId::from("TBANK_SANDBOX-1");
+        let instrument=InstrumentId::from("TEST.MOEX");
+        let venue=VenueOrderId::from("venue");
+        let client=ClientOrderId::from("client");
+        let trade=TradeId::from("trade");
+        let currency:Currency="RUB".parse().unwrap();
+        let qty=Quantity::from("10");
+        let px=Price::from("100.25");
+        let fee=Money::from_decimal_exact("0.12".parse().unwrap(),currency).unwrap();
+        let report=FillReport::new(account,instrument,venue,trade,OrderSide::Buy,qty,px,fee,
+            LiquiditySide::NoLiquiditySide,Some(client),None,12_u64.into(),13_u64.into(),None);
+        let source=OrderFilled::new(TraderId::from("TRADER-001"),StrategyId::from("TEST-001"),
+            instrument,client,venue,account,trade,OrderSide::Buy,OrderType::Limit,qty,px,currency,
+            LiquiditySide::NoLiquiditySide,UUID4::new(),12_u64.into(),14_u64.into(),true,None,None,None);
+        assert!(match_fill(&source,&report).is_err());
+        assert!(verify_deferred_position_fragments(&source,&report,[&source]).is_err());
+        let mut settled=source.clone();
+        settled.commission=Some(fee);
+        assert!(verify_deferred_position_fragments(&source,&report,[&settled]).is_ok());
+        assert!(verify_deferred_position_fragments(&source,&report,[&settled,&settled]).is_err());
+        settled.event_id=UUID4::new();
+        assert!(verify_deferred_position_fragments(&source,&report,[&settled]).is_err());
+        settled.causation_id=Some(source.event_id);
+        assert!(verify_deferred_position_fragments(&source,&report,[&settled]).is_ok());
+        settled.commission=Some(Money::zero(currency));
+        assert!(verify_deferred_position_fragments(&source,&report,[&settled]).is_err());
     }
 
     #[test]
