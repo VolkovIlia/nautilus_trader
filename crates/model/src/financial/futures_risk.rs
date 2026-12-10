@@ -49,6 +49,7 @@ pub struct FuturesOrderIntent {
 }
 
 /// Stock (long-only), premium-option or margined-option limit order in native units.
+/// Stock principal and fees are reserved in its settlement currency; derivatives remain RUB.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CashOrderIntent {
@@ -73,7 +74,7 @@ pub struct FuturesCollateral {
     pub cash: ExactMoney,
     pub position_initial: ExactMoney,
     pub position_maintenance: ExactMoney,
-    /// Discounted foreign wallet value, not spendable RUB.
+    /// Discounted unreserved foreign wallet value, not spendable RUB.
     pub fx_margin_credit: ExactMoney,
     /// Part of gross order reserves eligible for the same collateral credit.
     pub eligible_order_margin: ExactMoney,
@@ -240,12 +241,16 @@ impl FuturesOrderReservations {
         Ok(())
     }
 
-    fn fx_credit(&self, projection: &FinancialProjection, at: UnixNanos) -> anyhow::Result<ExactMoney> {
+    fn fx_credit(&self, projection: &FinancialProjection, at: UnixNanos,
+        foreign_reserves: &BTreeMap<String, ExactMoney>) -> anyhow::Result<ExactMoney> {
         let mut total = 0_i128;
         for mark in self.fx_margin_marks.values() {
             if at < mark.available_at || at >= mark.valid_until { continue; }
-            let balance = projection.balance(mark.currency).context("missing FX collateral wallet")?;
-            ensure!(balance >= 0, "negative foreign collateral wallet");
+            let reserved = foreign_reserves.get(mark.currency.code.as_str())
+                .map_or(0, |money| money.amount_nanos);
+            let balance = projection.balance(mark.currency).context("missing FX collateral wallet")?
+                .checked_sub(reserved).context("FX cash reserve overflow")?;
+            ensure!(balance >= 0, "negative free foreign collateral wallet");
             let units = Decimal::try_from_i128_with_scale(balance, 9)?;
             let precision = u32::from(self.currency.precision).min(9);
             let rounded = super::arithmetic::scaled_floor_nonnegative(
@@ -307,13 +312,25 @@ impl FuturesOrderReservations {
             eligible_order_margin = eligible_order_margin.checked_add(reserve.checked_sub(order.fee_bound)?)?;
         }
         let mut cash_order_reserve = zero;
+        let mut foreign_reserves = BTreeMap::<String, ExactMoney>::new();
         for order in self.cash_open.values() {
             let reserve = self.cash_order_margin(projection, book, order, at)?;
+            if reserve.currency != self.currency {
+                let total = foreign_reserves.entry(reserve.currency.code.to_string())
+                    .or_insert(ExactMoney { currency: reserve.currency, amount_nanos: 0 });
+                *total = total.checked_add(reserve)?;
+                continue;
+            }
             cash_order_reserve = cash_order_reserve.checked_add(reserve)?;
             if matches!(order.treatment, PositionTreatment::MarginedOption(_))
                 || order.treatment == PositionTreatment::PremiumOption && order.side == Side::Sell {
                 eligible_order_margin = eligible_order_margin.checked_add(reserve.checked_sub(order.fee_bound)?)?;
             }
+        }
+        // A wallet cannot simultaneously fund a cash order and provide derivative collateral.
+        for reserve in foreign_reserves.values() {
+            ensure!(projection.balance(reserve.currency).is_some_and(|balance|
+                balance >= reserve.amount_nanos), "insufficient foreign cash order collateral");
         }
         let premium_reserve = ExactMoney { currency: self.currency,
             amount_nanos: projection.reserved_premium_cash(self.currency)? };
@@ -324,7 +341,7 @@ impl FuturesOrderReservations {
         let cash = ExactMoney { currency: self.currency, amount_nanos:
             projection.balance(self.currency).context("missing futures cash")? };
         let mut collateral = FuturesCollateral { cash, position_initial: initial, position_maintenance: maintenance,
-            fx_margin_credit: self.fx_credit(projection, at)?, eligible_order_margin,
+            fx_margin_credit: self.fx_credit(projection, at, &foreign_reserves)?, eligible_order_margin,
             order_reserve, cash_order_reserve, premium_reserve, bond_order_reserve, bond_settlement_reserve, required: zero };
         let (initial_lock, maintenance_lock) = collateral.native_cash_locks()?;
         collateral.required = if initial_lock.amount_nanos >= maintenance_lock.amount_nanos {
@@ -465,7 +482,8 @@ impl FuturesOrderReservations {
         let terms = book.resolve(order.instrument, at, at)?;
         let money = terms.money;
         ensure!(terms.id == order.terms_id && terms.source_sha256 == order.source_sha256
-            && money.currency == self.currency
+            && (money.currency == self.currency || (order.treatment == PositionTreatment::Spot
+                && projection.balance(money.currency).is_some()))
             && match order.treatment {
                 PositionTreatment::Spot => matches!(money.quotation, QuoteConvention::CurrencyPerUnit),
                 PositionTreatment::PremiumOption => matches!(money.quotation, QuoteConvention::CurrencyPerUnit | QuoteConvention::Points { .. }),
@@ -473,12 +491,13 @@ impl FuturesOrderReservations {
                 _ => false,
             }
             && order.quantity > Decimal::ZERO && order.limit > Decimal::ZERO
-            && order.fee_bound.currency == self.currency && order.fee_bound.amount_nanos >= 0
+            && order.fee_bound.currency == money.currency && order.fee_bound.amount_nanos >= 0
             && order.quantity.checked_rem(money.lot_size).is_some_and(|r| r.is_zero()),
             "invalid dated cash order economics");
         let value = money.consideration(order.limit, order.quantity, QuantityUnit::Native)?;
         let title = if let Some(position) = projection.position(&order.position_id) {
             ensure!(position.instrument() == order.instrument && position.treatment() == order.treatment
+                && position.currency() == money.currency
                 && !position.quantity().is_zero(), "invalid retained cash position cycle");
             position.quantity()
         } else { Decimal::ZERO };
@@ -569,7 +588,7 @@ impl FuturesOrderReservations {
             && (if partial { qty < order.quantity } else { qty == order.quantity })
             && delta == signed(order.side, qty) && price > Decimal::ZERO
             && (if order.side == Side::Buy { price <= order.limit } else { price >= order.limit })
-            && commission.currency == self.currency && commission.amount_nanos >= 0
+            && commission.currency == order.fee_bound.currency && commission.amount_nanos >= 0
             && commission.amount_nanos <= order.fee_bound.amount_nanos,
             "cash execution differs from reservation");
         let mut staged_projection = projection.clone();
@@ -878,6 +897,62 @@ impl FuturesOrderReservations {
 mod tests {
     use super::*;
     use crate::financial::{DatedTerms, MarginRates, MoneyTerms};
+
+    #[test]
+    fn mixed_foreign_cash_orders_exclude_locked_wallet_from_fx_credit() {
+        let rub: Currency = "RUB".parse().unwrap();
+        let usd: Currency = "USD".parse().unwrap();
+        let money = |currency, v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let instrument = "USDSTOCK.MOEX".parse().unwrap();
+        let scope = FinancialScope { dataset: "foreign-orders".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "stock".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency: usd, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates::default() },
+        }]).unwrap();
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![money(rub, 1000), money(usd, 0)]).unwrap();
+        let mut orders = FuturesOrderReservations::new_mixed_cash(scope.clone(), rub).unwrap();
+        let event = |seq: u64, at: u64, action| FinancialEvent {
+            scope: scope.clone(), event_id: format!("event-{seq}"), source_sha256: "b".repeat(64),
+            effective_at: at.into(), available_at: at.into(), sequence: seq, expected_revision: seq - 1, action,
+        };
+        let conversion = |v| FinancialAction::FxConversion {
+            foreign: money(usd, v), rub_per_unit: Decimal::from(90), commission: money(rub, 0),
+        };
+        orders.apply_mixed_event(&mut projection, &book, event(1, 2, conversion(10)), 2_u64.into()).unwrap();
+        orders.set_fx_margin_mark(&projection, FxMarginMark { currency: usd,
+            source_sha256: "c".repeat(64), observed_at: 2_u64.into(), available_at: 2_u64.into(),
+            valid_until: 20_u64.into(), rub_per_unit: Decimal::from(100),
+            accepted_fraction: Decimal::new(5, 1) }, 2_u64.into()).unwrap();
+        let intent = |id: &str, position_id: &str, quantity: i64, at: u64| CashOrderIntent {
+            id: id.into(), position_id: position_id.into(), instrument, terms_id: "stock".into(),
+            source_sha256: "a".repeat(64), treatment: PositionTreatment::Spot, side: Side::Buy,
+            quantity: Decimal::from(quantity), limit: Decimal::from(4), fee_bound: money(usd, 1),
+            at: at.into(), expires_at: 10_u64.into(),
+        };
+        let before = orders.reserve_cash(&projection, &book, intent("buy", "stock", 2, 3), 3_u64.into()).unwrap();
+        assert_eq!(before.fx_margin_credit, money(rub, 50));
+        assert_eq!(before.cash_order_reserve, money(rub, 0));
+        assert!(orders.reserve_cash(&projection, &book, intent("extra", "another", 1, 3), 3_u64.into()).is_err());
+        assert!(orders.apply_mixed_event(&mut projection, &book, event(2, 4, conversion(-2)), 4_u64.into()).is_err());
+        assert_eq!(projection.revision(), 1);
+        let fill = |seq, at, price, fee| event(seq, at, FinancialAction::Fill {
+            position_id: "stock".into(), instrument, terms_id: "stock".into(), treatment: PositionTreatment::Spot,
+            trade_id: format!("trade-{seq}"), delta: Decimal::ONE, price: Decimal::from(price),
+            accrued_per_bond: None, commission: money(usd, fee),
+        });
+        orders.execute_cash_order(&mut projection, &book, "buy", fill(2, 4, 3_i64, 0), 4_u64.into(), true).unwrap();
+        assert_eq!(projection.balance(usd), Some(money(usd, 7).amount_nanos));
+        assert_eq!(orders.collateral(&projection, &book, 4_u64.into()).unwrap().fx_margin_credit, money(rub, 100));
+        orders.execute_cash_order(&mut projection, &book, "buy", fill(3, 5, 4_i64, 1), 5_u64.into(), false).unwrap();
+        assert_eq!(projection.balance(usd), Some(money(usd, 2).amount_nanos));
+        assert_eq!(orders.collateral(&projection, &book, 5_u64.into()).unwrap().fx_margin_credit, money(rub, 100));
+        assert!(orders.cash_order("buy").is_none());
+    }
 
     #[test]
     fn mixed_short_premium_option_requires_margin_before_receiving_premium() {
