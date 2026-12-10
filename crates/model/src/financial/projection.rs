@@ -94,6 +94,9 @@ pub enum FinancialAction {
         target_quantity: Decimal,
         numerator: u64,
         denominator: u64,
+        /// Actual same-boundary cash and the explicitly assigned historical basis.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compensation: Option<(ExactMoney, ExactMoney)>,
     },
     /// Irrevocable acceptance of an issuer offer, locking settled title until payment.
     ReserveBondBuyback {
@@ -1033,7 +1036,7 @@ impl FinancialProjection {
             }
             FinancialAction::SecurityExchange { source_position_id, target_position_id, source,
                 target, source_terms_id, target_terms_id, source_quantity, target_quantity,
-                numerator, denominator } => {
+                numerator, denominator, compensation } => {
                 ensure!(self.authority == CashAuthority::Calculated && source != target
                     && valid_identity(target_position_id) && !self.positions.contains_key(target_position_id)
                     && !self.bond_orders.values().any(|o| o.limit.instrument == *source || o.limit.instrument == *target)
@@ -1046,14 +1049,14 @@ impl FinancialProjection {
                     && &old.id == source_terms_id && &new.id == target_terms_id
                     && prior.state.quantity() == *source_quantity,
                     "security exchange terms or position mismatch");
-                let (retired, received) = prior.state.prepare_security_exchange(old.money, new.money,
-                    *target, &event.event_id, event.effective_at, *numerator, *denominator)?;
+                let (retired, received) = prior.state.prepare_security_exchange_with_cash(old.money, new.money,
+                    *target, &event.event_id, event.effective_at, *numerator, *denominator, *compensation)?;
                 ensure!(received.quantity() == *target_quantity, "security exchange successor quantity mismatch");
                 replacements.push((source_position_id.clone(), PositionRecord {
                     state: retired, terms_id: source_terms_id.clone() }));
                 replacements.push((target_position_id.clone(), PositionRecord {
                     state: received, terms_id: target_terms_id.clone() }));
-                Vec::new()
+                compensation.map_or_else(Vec::new, |(paid, _)| vec![paid])
             }
             FinancialAction::ReserveBondBuyback { position_id, instrument, terms_id, offer_id, quantity, settlement_at } => {
                 ensure!(self.authority == CashAuthority::Calculated && valid_identity(offer_id)
