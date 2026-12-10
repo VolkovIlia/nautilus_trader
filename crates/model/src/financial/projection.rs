@@ -82,6 +82,16 @@ pub enum FinancialAction {
         terms_id: String,
         paid: ExactMoney,
     },
+    /// Confirmed issuer buyback of selected settled securities, not a market fill.
+    BondBuyback {
+        position_id: String,
+        instrument: InstrumentId,
+        terms_id: String,
+        offer_id: String,
+        quantity: Decimal,
+        paid: ExactMoney,
+        commission: ExactMoney,
+    },
     /// Contract-wide stock split or reverse split; no trade or cash movement.
     StockSplit {
         instrument: InstrumentId,
@@ -967,6 +977,25 @@ impl FinancialProjection {
                 replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
                 effects(effect)
             }
+            FinancialAction::BondBuyback { position_id, instrument, terms_id, offer_id, quantity, paid, commission } => {
+                ensure!(self.authority == CashAuthority::Calculated && valid_identity(offer_id)
+                    && !self.bond_orders.values().any(|order| order.limit.instrument == *instrument)
+                    && !self.pending_bonds.values().any(|fill| fill.quote.instrument == *instrument),
+                    "buyback requires settled title and no outstanding instrument orders");
+                ensure!(!self.receipts.values().any(|(prior, _)| matches!(&prior.action,
+                    FinancialAction::BondBuyback { instrument: previous_instrument, offer_id: previous_offer,
+                        position_id: previous_position, .. }
+                    if previous_instrument == instrument && previous_offer == offer_id && previous_position == position_id)),
+                    "buyback offer already settled for position");
+                let prior = self.positions.get(position_id).context("missing buyback position")?;
+                let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
+                ensure!(prior.state.instrument() == *instrument && &prior.terms_id == terms_id
+                    && &terms.id == terms_id, "buyback position terms mismatch");
+                let (state, effect) = prior.state.prepare_bond_buyback(terms.money, event.effective_at,
+                    *quantity, *paid, *commission)?;
+                replacements.push((position_id.clone(), PositionRecord { state, terms_id: terms_id.clone() }));
+                effects(effect)
+            }
             FinancialAction::Principal { position_id, instrument, previous_terms_id, terms_id, paid } => {
                 ensure!(!self.bond_orders.values().any(|p| p.bond.id() == *instrument),
                     "cancel outstanding bond orders before principal transition");
@@ -1267,6 +1296,7 @@ impl FinancialProjection {
             FinancialAction::Clearing { .. } | FinancialAction::PayPremium { .. }
             | FinancialAction::StockSplit { .. } | FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. } => true,
             FinancialAction::Principal { paid, .. } => paid.amount_nanos >= 0,
+            FinancialAction::BondBuyback { .. } => true,
             FinancialAction::DetachRight(_) | FinancialAction::PayRight(_) =>
                 claim.as_ref().is_some_and(|(_, right)| right.quantity() >= Decimal::ZERO
                     && right.funding().iter().all(|money| money.amount_nanos == 0))
