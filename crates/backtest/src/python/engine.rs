@@ -109,6 +109,26 @@ impl PyBacktestEngine {
     }
 }
 
+#[cfg(unix)]
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyBacktestEngine {
+    /// Installs a fresh historical mixed replay with durable financial checkpoints.
+    #[pyo3(name = "add_checkpointed_historical_mixed_replay_json")]
+    fn py_add_checkpointed_historical_mixed_replay_json(&mut self, config_json: &str,
+        directory: &str) -> PyResult<()> {
+        use crate::modules::dated_mixed::HistoricalMixedReplayConfig;
+        if config_json.len() > 128 * 1024 * 1024 {
+            return Err(pyo3::exceptions::PyValueError::new_err("mixed configuration size limit exceeded"));
+        }
+        let config: HistoricalMixedReplayConfig = serde_json::from_str(config_json)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        self.0.add_checkpointed_historical_mixed_replay(
+            config.into_config().map_err(to_pyvalue_err)?, std::path::PathBuf::from(directory))
+            .map_err(to_pyvalue_err)
+    }
+}
+
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyBacktestEngine {
@@ -302,6 +322,27 @@ impl PyBacktestEngine {
     #[pyo3(name = "add_historical_mixed_replay_json")]
     fn py_add_historical_mixed_replay_json(&mut self, config_json: &str) -> PyResult<()> {
         self.0.add_historical_mixed_replay_json(config_json).map_err(to_pyvalue_err)
+    }
+
+    /// Advances an isolated scripted mixed checkpoint by one exact boundary.
+    /// The bytes and digest are returned together; retain the digest independently.
+    #[staticmethod]
+    #[pyo3(name = "advance_historical_mixed_checkpoint")]
+    fn py_advance_historical_mixed_checkpoint<'py>(
+        py: Python<'py>, config_json: &str, checkpoint: &Bound<'py, pyo3::types::PyBytes>,
+        digest: &str, revision: u64, at: u64, next_at: u64,
+    ) -> PyResult<(Bound<'py, pyo3::types::PyBytes>, String)> {
+        use crate::modules::dated_mixed::HistoricalMixedReplayConfig;
+        use pyo3::types::PyBytesMethods;
+        if config_json.len() > 128 * 1024 * 1024 {
+            return Err(pyo3::exceptions::PyValueError::new_err("mixed configuration size limit exceeded"));
+        }
+        let config: HistoricalMixedReplayConfig = serde_json::from_str(config_json)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        let (bytes, digest) = BacktestEngine::advance_historical_mixed_checkpoint(
+            config.into_config().map_err(to_pyvalue_err)?, checkpoint.as_bytes(),
+            digest, revision, at.into(), next_at.into()).map_err(to_pyvalue_err)?;
+        Ok((pyo3::types::PyBytes::new(py, &bytes), digest))
     }
 
     /// Adds a native mixed strategy venue using data-only historical policies.
