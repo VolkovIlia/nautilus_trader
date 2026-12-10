@@ -49,6 +49,9 @@ pub struct MixedAccountSnapshot {
     pub collateral: FuturesCollateral,
     /// Exact foreign cash translated to reporting currency, never collateral.
     pub foreign_cash_value_nanos: i128,
+    /// Observation-FX value of cumulative currency exchange cash legs,
+    /// including conversion fees and currency delivery, outside position PnL.
+    pub fx_cash_pnl_nanos: i128,
     pub foreign_cash: Vec<ExactMoney>,
     /// Exact cash reserved by active foreign spot orders, in native currencies.
     pub foreign_cash_reserves: Vec<ExactMoney>,
@@ -167,7 +170,7 @@ pub fn value_account(
         .into_values().filter(|reserve| reserve.amount_nanos != 0).collect();
     let mut out = MixedAccountSnapshot {
         account, currency, revision: projection.revision(), at, collateral,
-        foreign_cash_value_nanos, foreign_cash, foreign_cash_reserves,
+        foreign_cash_value_nanos, foreign_cash, foreign_cash_reserves, fx_cash_pnl_nanos: 0,
         spot_value_nanos: 0, settled_bond_value_nanos: 0, pending_bond_value_nanos: 0,
         pending_bond_cash_nanos: 0, premium_option_value_nanos: 0, premium_cash_due_nanos: 0,
         detached_rights_value_nanos: 0, corporate_receivables_nanos: 0, corporate_losses_nanos: 0, unsettled_variation_nanos: 0,
@@ -256,6 +259,11 @@ pub fn value_account(
         add(&mut out.corporate_losses_nanos, translate(loss)?)?;
     }
     out.realized_nanos = sub(out.realized_nanos, out.corporate_losses_nanos)?;
+    let mut fx_flows: Vec<_> = projection.fx_cash_flows().collect();
+    fx_flows.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
+    for money in fx_flows {
+        add(&mut out.fx_cash_pnl_nanos, translate(money)?)?;
+    }
     ensure!(fx.keys().all(|key| used_fx.contains(*key)), "unused mixed FX mark");
     let mut premiums: Vec<_> = projection.pending_premiums().collect();
     premiums.sort_unstable_by_key(|(id, _)| *id);
