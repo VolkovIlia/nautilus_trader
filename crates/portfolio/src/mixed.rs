@@ -31,7 +31,8 @@ use rust_decimal::Decimal;
 use crate::{bond::BondMark, futures::FuturesMark};
 
 /// A mark carries the actual quotation convention; bond ACI is mandatory.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MixedMark {
     Bond(BondMark),
     Other(FuturesMark),

@@ -30,11 +30,13 @@ use nautilus_model::{
 };
 use nautilus_portfolio::{Portfolio, mixed::{MixedAccountSnapshot, MixedMark, value_account}};
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use super::{AccountAdjustmentOutcome, ExchangeContext, IsolatedFuturesWalletUpdate,
     SimulationModule, SimulationModuleResult};
 
 /// All actions are explicit, not inferred from prices or generic fills.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MixedReplayAction {
     Financial(FinancialEvent),
     Reserve(FuturesOrderIntent),
@@ -51,7 +53,8 @@ impl MixedReplayAction {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MixedSample {
     pub at: UnixNanos,
     pub marks: Vec<MixedMark>,
@@ -67,6 +70,46 @@ pub struct MixedReplayConfig {
     pub clearing: Vec<FuturesClearingSession>,
     pub samples: Vec<MixedSample>,
     pub max_mark_age_ns: u64,
+}
+
+/// Versioned historical input for Rust/Python clients. All nested events
+/// use the native financial wire types; integer nanounits must remain exact
+/// JSON integers, and opening capital is a decimal integer string.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalMixedReplayConfig {
+    pub schema: String,
+    pub venue: Venue,
+    pub dataset: String,
+    pub opening_cash_nanos: String,
+    pub terms: Vec<DatedTerms>,
+    #[serde(default)]
+    pub actions: Vec<MixedReplayAction>,
+    #[serde(default)]
+    pub clearing: Vec<FuturesClearingSession>,
+    pub samples: Vec<MixedSample>,
+    pub max_mark_age_ns: u64,
+}
+
+impl HistoricalMixedReplayConfig {
+    /// Decode the versioned RUB configuration without changing engine state.
+    ///
+    /// # Errors
+    /// Rejects unsupported versions or invalid opening capital strings.
+    pub fn into_config(self) -> anyhow::Result<MixedReplayConfig> {
+        ensure!(self.schema == "nautilus-historical-mixed-replay/v1",
+            "unsupported historical mixed replay schema");
+        let amount_nanos = self.opening_cash_nanos.parse::<i128>()
+            .context("invalid mixed opening_cash_nanos integer string")?;
+        ensure!(amount_nanos > 0 && amount_nanos.to_string() == self.opening_cash_nanos,
+            "opening_cash_nanos must be a canonical positive integer string");
+        Ok(MixedReplayConfig {
+            venue: self.venue, dataset: self.dataset,
+            opening: ExactMoney { currency: "RUB".parse()?, amount_nanos },
+            terms: self.terms, actions: self.actions, clearing: self.clearing,
+            samples: self.samples, max_mark_age_ns: self.max_mark_age_ns,
+        })
+    }
 }
 
 /// Exact dedicated history; native generic position statistics are not used.
@@ -157,8 +200,13 @@ impl DatedMixedModule {
         ensure!(config.opening.currency.code.as_str() == "RUB" && config.opening.amount_nanos > 0,
             "mixed replay requires positive RUB opening capital");
         native(config.opening)?;
-        ensure!(config.actions.len() <= 100_000 && config.samples.len() <= 10_000,
+        ensure!(config.actions.len() <= 100_000 && config.samples.len() <= 10_000
+            && config.terms.len() <= 100_000 && config.clearing.len() <= 10_000
+            && config.samples.iter().all(|sample| sample.marks.len() <= 4096),
             "mixed replay capacity exceeded");
+        ensure!(config.terms.iter().all(|terms| terms.instrument.venue == config.venue
+            && terms.money.currency == config.opening.currency),
+            "mixed replay terms must belong to the configured RUB venue");
         config.actions.sort_by_key(MixedReplayAction::at);
         config.samples.sort_by_key(|sample| sample.at);
         ensure!(config.samples.windows(2).all(|pair| pair[0].at < pair[1].at),
@@ -172,10 +220,15 @@ impl DatedMixedModule {
             if let MixedReplayAction::Reserve(order) = action {
                 deadlines.insert(order.expires_at);
             }
-            if let MixedReplayAction::Financial(event) = action {
-                ensure!(event.scope == scope, "mixed event scope mismatch");
+            if let MixedReplayAction::Financial(event) | MixedReplayAction::Execute { event, .. } = action {
+                ensure!(event.scope == scope && event.effective_at == event.available_at,
+                    "mixed event scope or availability mismatch");
                 ensure!(!matches!(&event.action, FinancialAction::ExternalCash {
                     reason: CashReason::Transfer, .. }), "mixed replay returns require no external transfers");
+            }
+            if let MixedReplayAction::Reserve(order) = action {
+                ensure!(order.instrument.venue == config.venue && order.at < order.expires_at,
+                    "invalid mixed order venue or expiry");
             }
         }
         deadlines.extend(config.clearing.iter().map(|session| session.at));
@@ -206,7 +259,9 @@ impl DatedMixedModule {
     }
     fn next_boundary(&self, ledger: &Ledger) -> Option<UnixNanos> {
         self.actions.get(ledger.next_action).map(MixedReplayAction::at).into_iter()
-            .chain(ledger.clearing.next_deadline()).chain(ledger.orders.next_expiry()).min()
+            .chain(ledger.clearing.next_deadline()).chain(ledger.orders.next_expiry())
+            .chain(ledger.projection.next_bond_deadline())
+            .chain(ledger.projection.next_premium_deadline()).min()
     }
     fn stage(&self, ledger: &Ledger, at: UnixNanos) -> anyhow::Result<Ledger> {
         let mut next = ledger.clone();
@@ -252,6 +307,13 @@ impl SimulationModule for DatedMixedModule {
     }
 
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> { self.deadlines.clone() }
+
+    fn next_dynamic_deadline(&self) -> Option<UnixNanos> {
+        let state = self.state.borrow();
+        state.committed.projection.next_bond_deadline().into_iter()
+            .chain(state.committed.projection.next_premium_deadline())
+            .min()
+    }
 
     fn prepare_portfolio(&self, _: &Portfolio, start: UnixNanos, end: UnixNanos, streaming: bool) -> anyhow::Result<()> {
         ensure!(!streaming && !self.state.borrow().opened

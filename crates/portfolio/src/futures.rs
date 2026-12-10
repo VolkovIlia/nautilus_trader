@@ -32,7 +32,8 @@ use serde::{Deserialize, Serialize};
 
 /// Independently sourced mark and dated monetary terms. Observation and
 /// availability clocks are distinct; a mark cannot look into the future.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FuturesMark {
     pub instrument: InstrumentId,
     pub terms_id: String,

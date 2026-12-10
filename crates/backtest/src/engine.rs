@@ -445,6 +445,17 @@ impl BacktestEngine {
         self.add_venue(config)
     }
 
+    /// Decode a versioned historical mixed configuration before registering a venue.
+    ///
+    /// # Errors
+    /// Rejects oversized or malformed JSON, unsupported versions and invalid replay configuration.
+    pub fn add_historical_mixed_replay_json(&mut self, config_json: &str) -> anyhow::Result<()> {
+        use crate::modules::dated_mixed::HistoricalMixedReplayConfig;
+        anyhow::ensure!(config_json.len() <= 128 * 1024 * 1024, "historical mixed configuration size limit exceeded");
+        let wire: HistoricalMixedReplayConfig = serde_json::from_str(config_json)?;
+        self.add_historical_mixed_replay(wire.into_config()?)
+    }
+
     /// Dedicated exact mixed reports. Generic native position-based
     /// statistics do not describe the separate financial ledger.
     #[must_use]
@@ -5252,6 +5263,66 @@ mod tests {
             assert_eq!(snapshot.exposures[0].settled_quantity, Decimal::ONE);
             engine.reset().unwrap();
             assert_eq!(module.projection().revision(), 0);
+        }
+    }
+
+    #[test]
+    fn moex_mixed_json_replay_samples_and_resets_without_market_data() {
+        use crate::modules::dated_mixed::{HistoricalMixedReplayConfig, MixedReplayAction, MixedSample};
+        use nautilus_model::financial::{DatedTerms, ExactMoney, FinancialAction, FinancialEvent,
+            FinancialScope, MarginRates, MoneyTerms, PositionTreatment, QuoteConvention, VariationFormula};
+        use nautilus_portfolio::{futures::FuturesMark, mixed::MixedMark};
+        use rust_decimal::Decimal;
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let currency: Currency = "RUB".parse().unwrap();
+        let venue = Venue::from("MOEX");
+        let instrument = InstrumentId::from("STOCK.MOEX");
+        let day = 86_400_000_000_000_u64;
+        let start = UnixNanos::from(day);
+        let trade = UnixNanos::from(day + 1);
+        let end = UnixNanos::from(day * 2);
+        let scope = FinancialScope { dataset: "mixed-json".into(), environment: "backtest".into(),
+            account: "MOEX-001".into() };
+        let wire = HistoricalMixedReplayConfig {
+            schema: "nautilus-historical-mixed-replay/v1".into(), venue, dataset: scope.dataset.clone(),
+            opening_cash_nanos: "1000000000000".into(),
+            terms: vec![DatedTerms {
+                id: "stock".into(), instrument, effective_from: start, effective_to: None,
+                available_at: start, source_sha256: "a".repeat(64), supersedes: None,
+                money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                    price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                    margin: MarginRates::default() },
+            }],
+            actions: vec![MixedReplayAction::Financial(FinancialEvent {
+                scope, event_id: "stock-fill".into(), source_sha256: "b".repeat(64),
+                effective_at: trade, available_at: trade, sequence: 1, expected_revision: 0,
+                action: FinancialAction::Fill { position_id: "stock".into(), instrument,
+                    terms_id: "stock".into(), treatment: PositionTreatment::Spot, trade_id: "trade".into(),
+                    delta: Decimal::ONE, price: Decimal::from(100), accrued_per_bond: None,
+                    commission: ExactMoney { currency, amount_nanos: 0 } },
+            })],
+            clearing: Vec::new(), samples: vec![MixedSample { at: end, marks: vec![
+                MixedMark::Other(FuturesMark { instrument, terms_id: "stock".into(),
+                    source_sha256: "c".repeat(64), observed_at: end, available_at: end,
+                    price: Decimal::from(120), formula: VariationFormula::PriceDifferenceCurrentPointValue }),
+            ] }], max_mark_age_ns: 0,
+        };
+        let mut invalid = wire.clone();
+        invalid.schema = "unsupported".into();
+        assert!(engine.add_historical_mixed_replay_json(&serde_json::to_string(&invalid).unwrap()).is_err());
+        let json = serde_json::to_string(&wire).unwrap();
+        engine.add_historical_mixed_replay_json(&json).unwrap();
+        for _ in 0..2 {
+            engine.run(Some(start), Some(end), None, false).unwrap();
+            let report: serde_json::Value = serde_json::from_str(&engine.mixed_run_reports_json().unwrap()).unwrap();
+            let r = &report["accounts"][0];
+            assert_eq!(r["complete"], true);
+            assert_eq!(r["revision"], "1");
+            assert_eq!(r["samples"][1]["cash_nanos"], "900000000000");
+            assert_eq!(r["samples"][1]["equity_nanos"], "1020000000000");
+            assert_eq!(r["performance"]["pnl_nanos"], "20000000000");
+            engine.reset().unwrap();
+            assert!(engine.mixed_run_reports()[0].samples.is_empty());
         }
     }
 

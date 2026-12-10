@@ -297,6 +297,13 @@ impl PyBacktestEngine {
         Ok(())
     }
 
+    /// Adds a dedicated mixed historical replay from versioned JSON.
+    /// No generic native orders or positions are generated on the venue.
+    #[pyo3(name = "add_historical_mixed_replay_json")]
+    fn py_add_historical_mixed_replay_json(&mut self, config_json: &str) -> PyResult<()> {
+        self.0.add_historical_mixed_replay_json(config_json).map_err(to_pyvalue_err)
+    }
+
     /// Adds an isolated historical futures replay from a versioned JSON
     /// configuration containing sourced terms, fills and clearing sessions.
     /// No ordinary strategy orders are routed to this venue.

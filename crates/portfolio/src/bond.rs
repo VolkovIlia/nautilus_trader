@@ -28,7 +28,8 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 /// Point-in-time valuation evidence. No market price or ACI is synthesized.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BondMark {
     pub bond: Bond,
     pub quote: PublishedBondQuote,
