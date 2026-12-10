@@ -218,6 +218,64 @@ impl SandboxOrderClient {
         Ok((balance,at))
     }
 
+    /// Verify the broker-side inventory of a retained account with active
+    /// spot orders, including independent blocked balances. This does not
+    /// establish native account ownership or permission to place orders.
+    pub(crate) async fn verify_active_recovery_inventory(
+        &self,verified:&[crate::provider::VerifiedInstrument],sessions:(UUID4,UUID4),
+        max_age_ns:u64,
+    )->anyhow::Result<()>{
+        use nautilus_model::enums::OrderSide;
+        ensure!(self.account_access().await?.full_access,"sandbox full access required");
+        let mut active=std::collections::HashSet::new();
+        let mut reserved=std::collections::HashMap::<_,i64>::new();
+        let mut has_buy=false;
+        for id in self.journal.requests(){
+            let order=self.journal.order(id).context("missing retained recovery order")?;
+            let obs=self.journal.latest(id).context("missing retained recovery observation")?;
+            if obs.status.is_terminal(){continue;}
+            let instrument=verified.iter().find(|v|v.manifest.mapping.instrument==order.instrument()
+                &&v.manifest.mapping.uid==order.uid()).context("unverified active instrument")?;
+            ensure!(matches!(instrument.manifest.family,
+                crate::provider::InstrumentFamily::Share|crate::provider::InstrumentFamily::Fund),
+                "active non-spot recovery unsupported");
+            ensure!(active.insert(id.to_string()),"duplicate active recovery request");
+            let remaining=obs.lots_requested.checked_sub(obs.lots_executed)
+                .context("active recovery quantity overflow")?;
+            ensure!(remaining>0,"active recovery has no remaining quantity");
+            let units=order.native_units(remaining)?;
+            if order.side()==OrderSide::Sell{
+                let value=reserved.entry(order.instrument()).or_default();
+                *value=value.checked_add(units).context("reserved security quantity overflow")?;
+            }else{
+                ensure!(order.side()==OrderSide::Buy,"unsupported recovery side");
+                has_buy=true;
+            }
+        }
+        ensure!(!active.is_empty(),"active recovery requires retained active orders");
+        ensure!(self.active_requests().await?==active,"active broker recovery inventory differs");
+        self.verify_no_stops().await?;
+        let before=self.account_observation(verified).await?;
+        let left=self.withdrawal_observation().await?;
+        let after=self.account_observation(verified).await?;
+        let right=self.withdrawal_observation().await?;
+        ensure!(self.active_requests().await?==active,"active broker inventory changed during recovery");
+        self.verify_no_stops().await?;
+        crate::accounts::verify_recovery_wallet_components(&before,&left,&after,&right,now(),max_age_ns)?;
+        self.journal.verify_private_recovery_inventory()?;
+        self.journal.verify_financial_recovery_inventory(sessions.0,sessions.1,&after)?;
+        for holding in &after.holdings{
+            ensure!(holding.unblocked>=0&&holding.quantity>=0,
+                "short spot holding in recovery inventory");
+            let expected=reserved.remove(&holding.instrument).unwrap_or(0);
+            ensure!(holding.blocked==expected,"blocked security units differ from retained sell orders");
+        }
+        ensure!(reserved.is_empty(),"retained sell order has no matching blocked holding");
+        ensure!(has_buy||after.blocked_money.iter().all(|m|m.amount_nanos==0),
+            "blocked cash without a retained active buy order");
+        Ok(())
+    }
+
     /// Bounded cash-equity sandbox submission with explicit native command,
     /// refreshed instrument metadata and broker own-funds/position limits.
     /// Only one unresolved order at a time is admitted. This is an opt-in
