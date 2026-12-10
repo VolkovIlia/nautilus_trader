@@ -548,6 +548,46 @@ impl BacktestEngine {
         module.advance_core_checkpoint(bytes, digest, revision, at, next_at)
     }
 
+    /// Resume a durable historical mixed core and return the last committed
+    /// head and accumulated report. This does not resume a native strategy.
+    ///
+    /// # Errors
+    /// Rejects invalid configuration, stale generations and failed replay steps.
+    #[cfg(unix)]
+    pub fn resume_historical_mixed_checkpoint(
+        config: crate::modules::dated_mixed::MixedReplayConfig,
+        directory: &std::path::Path, minimum_generation: u64, max_steps: usize,
+    ) -> anyhow::Result<(crate::modules::dated_mixed::MixedCoreHead,
+        crate::modules::dated_mixed::MixedRunReport)> {
+        let module = crate::modules::dated_mixed::DatedMixedModule::new(config)?;
+        module.resume_latest_core(directory, minimum_generation, max_steps)
+    }
+
+    /// JSON interface to bounded historical recovery, using the existing exact
+    /// report schema and decimal-string checkpoint counters.
+    #[cfg(unix)]
+    pub fn resume_historical_mixed_checkpoint_json(config_json: &str,
+        directory: &std::path::Path, minimum_generation: u64, max_steps: usize)
+        -> anyhow::Result<String> {
+        use crate::modules::dated_mixed::HistoricalMixedReplayConfig;
+        anyhow::ensure!(config_json.len() <= 128 * 1024 * 1024,
+            "historical mixed configuration size limit exceeded");
+        let wire: HistoricalMixedReplayConfig = serde_json::from_str(config_json)?;
+        let (head, report) = Self::resume_historical_mixed_checkpoint(
+            wire.into_config()?, directory, minimum_generation, max_steps)?;
+        Ok(serde_json::to_string(&serde_json::json!({
+            "schema": "nautilus-mixed-recovery/v1",
+            "head": {
+                "generation": head.generation.to_string(),
+                "revision": head.revision.to_string(),
+                "at_ns": head.at.as_u64().to_string(),
+                "digest": head.digest,
+                "config_digest": head.config_digest,
+            },
+            "report": crate::result::mixed_reports_json(&[report])?,
+        }))?)
+    }
+
     /// Configure an explicit mixed strategy callback lane. Generic Strategy
     /// submit_order routing remains disabled until order mirrors are installed.
     ///
