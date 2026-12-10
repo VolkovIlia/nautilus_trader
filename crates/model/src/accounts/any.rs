@@ -99,6 +99,40 @@ impl AccountAny {
         Account::apply(self, event)
     }
 
+    /// Prepare an account copy with an idempotent fee-only posting and an
+    /// accompanying calculated account state. No trade notional is replayed.
+    ///
+    /// # Errors
+    /// Rejects unsupported account types, invalid fees or conflicting postings.
+    pub fn settle_deferred_commission(
+        &mut self,
+        execution_key: &str,
+        fee: Money,
+        ts_init: nautilus_core::UnixNanos,
+    ) -> anyhow::Result<Option<AccountState>> {
+        let mut next = self.clone();
+        let (base, margins) = match &mut next {
+            Self::Cash(account) => (&mut account.base, Vec::new()),
+            Self::Margin(account) => {
+                let mut margins: Vec<_> = account.margins.values().copied().collect();
+                margins.extend(account.account_margins.values().copied());
+                (&mut account.base, margins)
+            }
+            _ => anyhow::bail!("unsupported deferred commission account type"),
+        };
+        if !base.post_deferred_commission(execution_key, fee)? {
+            return Ok(None);
+        }
+        let state = AccountState::new(
+            base.id, base.account_type, base.balances.values().copied().collect(),
+            margins, false, nautilus_core::UUID4::new(), ts_init, ts_init,
+            base.base_currency,
+        );
+        next.apply(state.clone())?;
+        *self = next;
+        Ok(Some(state))
+    }
+
     /// Sets whether account state should be recalculated from order fills.
     pub fn set_calculate_account_state(&mut self, calculate_account_state: bool) {
         match self {
