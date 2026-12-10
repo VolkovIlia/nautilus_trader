@@ -2200,30 +2200,6 @@ impl DatabaseQueries {
         Ok((general, positions))
     }
 
-    // Restore account receipts, position replay state and general metadata from
-    // a single MVCC snapshot, never from independently acquired connections.
-    pub(super) async fn load_financial_recovery(
-        pool: &PgPool,
-        trader_id: TraderId,
-    ) -> anyhow::Result<(Vec<GeneralRow>, Vec<Position>, Vec<AccountAny>)> {
-        let mut transaction = pool
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .await?;
-        let general = Self::load_cache_general(&mut *transaction, trader_id).await?;
-        let oms_prefix = position_oms_key_prefix(trader_id);
-        for row in &general {
-            if let Some(position_id) = row.id.strip_prefix(&oms_prefix) {
-                serde_json::from_slice::<OmsType>(&row.value).with_context(|| {
-                    format!("invalid OMS metadata for trader {trader_id}, position {position_id}")
-                })?;
-            }
-        }
-        let positions = Self::load_positions_on(&mut transaction, &trader_id).await?;
-        let accounts = Self::load_accounts_on(&mut transaction, &trader_id).await?;
-        transaction.commit().await?;
-        Ok((general, positions, accounts))
-    }
-
     // Full execution state must be replayed from the same MVCC snapshot as
     // account receipts, position histories and general metadata.
     pub(super) async fn load_financial_recovery_with_orders(
