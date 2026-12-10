@@ -10,7 +10,7 @@ use nautilus_model::{
     accounts::{Account,AccountAny},
     enums::AccountType,
     events::{AccountState,OrderEventAny,OrderFilled},
-    identifiers::{AccountId,ClientId,InstrumentId,TradeId,TraderId},
+    identifiers::{AccountId,ClientId,ClientOrderId,InstrumentId,TradeId,TraderId},
     orders::{Order,OrderAny},
     reports::{ExecutionFillFact, FillCommission, FillReport, OrderStatusReport},
     types::{AccountBalance,Money,Quantity},
@@ -285,6 +285,72 @@ fn match_fill_with_cache(cache:&Cache,actual:&OrderFilled,expected:&FillReport)-
     verify_deferred_position_fragments(actual,expected,fragments)
 }
 
+/// Owned causal fragments captured on the core thread. Workers must never
+/// borrow CacheView, nor assume a commission-free source order is unsettled.
+#[derive(Debug,Default)]
+pub(crate) struct RecoveryFeeEvidence {
+    fragments:HashMap<(ClientOrderId,TradeId),Vec<OrderFilled>>,
+}
+
+impl RecoveryFeeEvidence {
+    pub(crate) fn capture(cache:&Cache,account:AccountId,snapshots:&[(UUID4,OrderAny)])
+        ->anyhow::Result<Self>{
+        let mut result=Self::default();
+        for (_,order) in snapshots{
+            ensure!(order.account_id()==Some(account),"foreign order in recovery evidence");
+            for event in order.events(){
+                let OrderEventAny::Filled(fill)=event else{continue;};
+                if fill.commission.is_some(){continue;}
+                let native=cache.account(&account).context("deferred recovery account missing")?;
+                ensure!(matches!(&*native,AccountAny::Cash(_))&&!native.calculated_account_state(),
+                    "deferred recovery requires reported-only native cash account");
+                ensure!(fill.account_id==account&&fill.client_order_id==order.client_order_id()
+                    &&fill.instrument_id==order.instrument_id(),
+                    "foreign fill in recovery evidence");
+                let mut fragments=Vec::new();
+                for position in cache.positions(None,Some(&fill.instrument_id),None,Some(&account),None){
+                    fragments.extend(position.fill_fragments(fill.client_order_id,fill.trade_id)
+                        .into_iter().cloned());
+                }
+                ensure!(result.fragments.insert((fill.client_order_id,fill.trade_id),fragments).is_none(),
+                    "duplicate original deferred execution");
+            }
+        }
+        Ok(result)
+    }
+
+    fn verify_fill(&self,actual:&OrderFilled,expected:&FillReport)->anyhow::Result<()>{
+        if actual.commission.is_some(){return match_fill(actual,expected);}
+        let fragments=self.fragments.get(&(actual.client_order_id,actual.trade_id))
+            .context("missing captured deferred position evidence")?;
+        verify_deferred_position_fragments(actual,expected,fragments.iter())
+    }
+
+    pub(crate) fn verify_report_prefix(&self,order:&OrderAny,trader:TraderId,
+        report:&OrderStatusReport,fills:&[FillReport])->anyhow::Result<bool>{
+        verify_report_prefix_with(order,trader,report,fills,
+            |actual,expected|self.verify_fill(actual,expected))
+    }
+
+    pub(crate) fn verify_order_applied(&self,journal:&OrderJournal,account:AccountId,
+        trader:TraderId,id:UUID4,order:&OrderAny)->anyhow::Result<()>{
+        verify_order_applied_with(journal,account,trader,id,order,
+            |actual,expected|self.verify_fill(actual,expected))
+    }
+
+    pub(crate) fn verify_applied(&self,journal:&OrderJournal,account:AccountId,trader:TraderId,
+        snapshots:&[(UUID4,OrderAny)])->anyhow::Result<()>{
+        ensure!(journal.requests().len()==snapshots.len(),"retained order inventory changed");
+        journal.verify_private_inventory()?;
+        let mut seen=HashSet::with_capacity(snapshots.len());
+        for (id,order) in snapshots{
+            ensure!(seen.insert(*id),"duplicate native order snapshot");
+            self.verify_order_applied(journal,account,trader,*id,order)?;
+        }
+        Ok(())
+    }
+}
+
 // The snapshots are copied on the core thread, before entering an async
 // worker. The journal is checked again under exclusive ownership before RPC.
 pub(crate) fn verify_applied(journal:&OrderJournal,account:AccountId,trader:TraderId,
@@ -427,6 +493,13 @@ pub(crate) fn verify_order_applied(journal:&OrderJournal,account:AccountId,trade
 // Order-only admission remains strict until it carries a financial proof.
 fn verify_order_applied_with_cache(journal:&OrderJournal,cache:&Cache,account:AccountId,
     trader:TraderId,id:UUID4,order:&OrderAny)->anyhow::Result<()>{
+    verify_order_applied_with(journal,account,trader,id,order,
+        |actual,expected|match_fill_with_cache(cache,actual,expected))
+}
+
+fn verify_order_applied_with(journal:&OrderJournal,account:AccountId,
+    trader:TraderId,id:UUID4,order:&OrderAny,
+    verify:impl Fn(&OrderFilled,&FillReport)->anyhow::Result<()>)->anyhow::Result<()>{
     let intent=journal.order(id).context("native snapshot lacks retained intent")?;
     let obs=journal.latest(id).context("unknown submission outcome")?;
     ensure!(obs.status.is_terminal(),"active retained order requires active recovery");
@@ -435,8 +508,7 @@ fn verify_order_applied_with_cache(journal:&OrderJournal,cache:&Cache,account:Ac
         let matched=journal.matched_costs(id).context("actual costs not retained")?;
         fill_reports(account,intent,obs,matched)?
     };
-    ensure!(verify_report_prefix_with(order,trader,&report,&expected,
-        |actual,expected|match_fill_with_cache(cache,actual,expected))?,
+    ensure!(verify_report_prefix_with(order,trader,&report,&expected,verify)?,
         "confirmed broker state has not been applied to native order and position");
     Ok(())
 }
