@@ -136,7 +136,7 @@ mod tests {
             100_u64.into(), 2_u64.into(), 3_u64.into(), 2, &book).unwrap();
         let value = InstrumentAny::Bond(bond.clone());
         let batch = InstrumentAny::encode_batch(&value.metadata(), &[value.clone()]).unwrap();
-        let restored = super::super::decode_instrument_any_batch(batch.schema().metadata(), &batch).unwrap();
+        let restored = super::super::decode_instrument_any_batch(&value.metadata(), &batch).unwrap();
         assert!(value.same_definition(&restored[0]));
         let InstrumentAny::Bond(restored) = &restored[0] else { panic!("bond missing"); };
         restored.validate_definition(&book).unwrap();

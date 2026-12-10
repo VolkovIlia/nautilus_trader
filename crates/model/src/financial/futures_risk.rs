@@ -48,7 +48,7 @@ pub struct FuturesOrderIntent {
     pub expires_at: UnixNanos,
 }
 
-/// Long-only stock or premium-option limit order in native units.
+/// Stock (long-only), premium-option or margined-option limit order in native units.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CashOrderIntent {
@@ -316,15 +316,19 @@ impl FuturesOrderReservations {
     fn cash_order_margin(&self, projection: &FinancialProjection, book: &TermsBook,
         order: &CashOrderIntent, at: UnixNanos) -> anyhow::Result<ExactMoney> {
         ensure!(self.mixed_cash && order.at <= at && at < order.expires_at
-            && matches!(order.treatment, PositionTreatment::Spot | PositionTreatment::PremiumOption),
+            && matches!(order.treatment, PositionTreatment::Spot | PositionTreatment::PremiumOption
+                | PositionTreatment::MarginedOption(_)),
             "invalid cash order treatment or clock");
         let terms = book.resolve(order.instrument, at, at)?;
         let money = terms.money;
         ensure!(terms.id == order.terms_id && terms.source_sha256 == order.source_sha256
             && money.currency == self.currency
-            && (matches!(money.quotation, QuoteConvention::CurrencyPerUnit)
-                || order.treatment == PositionTreatment::PremiumOption
-                    && matches!(money.quotation, QuoteConvention::Points { .. }))
+            && match order.treatment {
+                PositionTreatment::Spot => matches!(money.quotation, QuoteConvention::CurrencyPerUnit),
+                PositionTreatment::PremiumOption => matches!(money.quotation, QuoteConvention::CurrencyPerUnit | QuoteConvention::Points { .. }),
+                PositionTreatment::MarginedOption(_) => matches!(money.quotation, QuoteConvention::Points { .. }),
+                _ => false,
+            }
             && order.quantity > Decimal::ZERO && order.limit > Decimal::ZERO
             && order.fee_bound.currency == self.currency && order.fee_bound.amount_nanos >= 0
             && order.quantity.checked_rem(money.lot_size).is_some_and(|r| r.is_zero()),
@@ -332,17 +336,39 @@ impl FuturesOrderReservations {
         let value = money.consideration(order.limit, order.quantity, QuantityUnit::Native)?;
         let title = if let Some(position) = projection.position(&order.position_id) {
             ensure!(position.instrument() == order.instrument && position.treatment() == order.treatment
-                && position.quantity() > Decimal::ZERO, "invalid retained cash position");
+                && !position.quantity().is_zero(), "invalid retained cash position cycle");
             position.quantity()
         } else { Decimal::ZERO };
-        ensure!(order.side == Side::Buy || title >= order.quantity, "insufficient settled long title");
+        let final_qty = title.checked_add(signed(order.side, order.quantity)).context("option order quantity overflow")?;
+        ensure!(title.is_zero() || final_qty.is_zero() || title.is_sign_negative() == final_qty.is_sign_negative(),
+            "cash order position flip requires explicit split");
+        ensure!(order.treatment != PositionTreatment::Spot || final_qty >= Decimal::ZERO,
+            "insufficient settled long title");
         ensure!(!projection.reserved_bond_orders().any(|(_, o)| o.position_id == order.position_id)
             && !projection.pending_bond_fills().any(|o| o.position_id == order.position_id),
             "cash order conflicts with reserved bond position");
-        if order.side == Side::Buy { value.checked_add(order.fee_bound) } else { Ok(order.fee_bound) }
+        // No prospective premium receipts, margin releases or trading gains
+        // fund an order. Reserve only the new short exposure for a premium
+        // option, and gross directional margin for a margined option.
+        let margin_quantity = match order.treatment {
+            PositionTreatment::PremiumOption if order.side == Side::Sell && title <= Decimal::ZERO => order.quantity,
+            PositionTreatment::MarginedOption(_) => order.quantity,
+            _ => Decimal::ZERO,
+        };
+        let mut reserve = order.fee_bound;
+        if !margin_quantity.is_zero() {
+            let initial = money.margin(order.side, MarginKind::Initial, margin_quantity, QuantityUnit::Native)?;
+            let maintenance = money.margin(order.side, MarginKind::Maintenance, margin_quantity, QuantityUnit::Native)?;
+            reserve = reserve.checked_add(ExactMoney { currency: self.currency,
+                amount_nanos: initial.amount_nanos.max(maintenance.amount_nanos) })?;
+        }
+        if order.side == Side::Buy && !matches!(order.treatment, PositionTreatment::MarginedOption(_)) {
+            reserve = reserve.checked_add(value)?;
+        }
+        Ok(reserve)
     }
 
-    /// Reserve purchase cash and fees or settled sale title.
+    /// Reserve purchase cash, fees, settled sale title or derivative margin.
     ///
     /// # Errors
     /// Rejects inconsistent order identity, title, terms, clock or shared collateral.
@@ -585,6 +611,57 @@ impl FuturesOrderReservations {
 mod tests {
     use super::*;
     use crate::financial::{DatedTerms, MarginRates, MoneyTerms};
+
+    #[test]
+    fn mixed_short_premium_option_requires_margin_before_receiving_premium() {
+        let currency: Currency = "RUB".parse().unwrap();
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let instrument = "OPT.MOEX".parse().unwrap();
+        let scope = FinancialScope { dataset: "mixed-option".into(), environment: "backtest".into(), account: "MOEX-001".into() };
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "option".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
+            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates { initial_sell: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(80)),
+                    initial_buy: None, maintenance_buy: None } },
+        }]).unwrap();
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(210)]).unwrap();
+        let mut orders = FuturesOrderReservations::new_mixed_cash(scope.clone(), currency).unwrap();
+        let intent = |id: &str, side, quantity: i64, at: u64| CashOrderIntent {
+            id: id.into(), position_id: "short".into(), instrument, terms_id: "option".into(),
+            source_sha256: "a".repeat(64), treatment: PositionTreatment::PremiumOption, side,
+            quantity: Decimal::from(quantity), limit: Decimal::from(20), fee_bound: money(2),
+            at: at.into(), expires_at: 10_u64.into(),
+        };
+        assert!(orders.reserve_cash(&projection, &book, intent("too-large", Side::Sell, 3, 2), 2_u64.into()).is_err());
+        let before = orders.reserve_cash(&projection, &book, intent("sell", Side::Sell, 2, 2), 2_u64.into()).unwrap();
+        assert_eq!(before.cash_order_reserve, money(202));
+        assert_eq!(before.available().unwrap(), money(8));
+        let fill = |seq: u64, at: u64, delta: i64| FinancialEvent {
+            scope: scope.clone(), event_id: format!("fill-{seq}"), source_sha256: "b".repeat(64),
+            effective_at: at.into(), available_at: at.into(), sequence: seq, expected_revision: seq - 1,
+            action: FinancialAction::Fill { position_id: "short".into(), instrument, terms_id: "option".into(),
+                treatment: PositionTreatment::PremiumOption, trade_id: format!("trade-{seq}"),
+                delta: Decimal::from(delta), price: Decimal::from(20), accrued_per_bond: None, commission: money(1) },
+        };
+        orders.execute_cash_order(&mut projection, &book, "sell", fill(1, 3, -1), 3_u64.into(), true).unwrap();
+        let partial = orders.collateral(&projection, &book, 3_u64.into()).unwrap();
+        assert_eq!(partial.cash, money(229));
+        assert_eq!(partial.position_initial, money(100));
+        assert_eq!(partial.cash_order_reserve, money(101));
+        orders.execute_cash_order(&mut projection, &book, "sell", fill(2, 4, -1), 4_u64.into(), false).unwrap();
+        assert_eq!(projection.position("short").unwrap().quantity(), Decimal::from(-2));
+        let full = orders.collateral(&projection, &book, 4_u64.into()).unwrap();
+        assert_eq!(full.cash, money(248));
+        assert_eq!(full.position_initial, money(200));
+        assert!(orders.reserve_cash(&projection, &book, intent("flip", Side::Buy, 3, 5), 5_u64.into()).is_err());
+        let close = orders.reserve_cash(&projection, &book, intent("close", Side::Buy, 2, 5), 5_u64.into()).unwrap();
+        assert_eq!(close.cash_order_reserve, money(42));
+        orders.execute_cash_order(&mut projection, &book, "close", fill(3, 6, 2), 6_u64.into(), false).unwrap();
+        assert_eq!(projection.position("short").unwrap().quantity(), Decimal::ZERO);
+        assert_eq!(orders.collateral(&projection, &book, 6_u64.into()).unwrap().available().unwrap(), money(207));
+    }
 
     #[test]
     fn everdeep_futures_reservation_is_atomic_and_releases_on_fill_or_cancel() {
