@@ -62,6 +62,9 @@ pub(crate) fn mixed_reports_json(
             "foreign_cash": s.foreign_cash.iter().map(|cash| json!({
                 "currency": cash.currency.code.as_str(), "amount_nanos": cash.amount_nanos.to_string(),
             })).collect::<Vec<_>>(),
+            "foreign_cash_reserves": s.foreign_cash_reserves.iter().map(|reserve| json!({
+                "currency": reserve.currency.code.as_str(), "amount_nanos": reserve.amount_nanos.to_string(),
+            })).collect::<Vec<_>>(),
             "equity_nanos": s.equity_nanos.to_string(),
             "required_collateral_nanos": s.collateral.required.amount_nanos.to_string(),
             "initial_margin_nanos": s.collateral.position_initial.amount_nanos.to_string(),
