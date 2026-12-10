@@ -1210,14 +1210,13 @@ impl ExecutionEngine {
         self.handle_event(&OrderEventAny::Filled(fill));
     }
 
-    // Reconcile deferred fees in a single open or closed cycle.
-    // Archived cycles and split executions require coordinated settlement.
+    // Reconcile deferred fees across retained execution fragments and cycles.
     fn finalize_observed_position_fee(
         &self,
         client_id: ClientId,
         report: &FillReport,
     ) -> anyhow::Result<()> {
-        let (mut position, fill) = {
+        let (mut position, order_id) = {
             let cache = self.cache.borrow();
             let Some(order_id) = report.client_order_id
                 .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
@@ -1237,22 +1236,46 @@ impl ExecutionEngine {
                 return Ok(());
             }
             let fragments = position.fill_fragments(order_id, report.trade_id);
-            let [fill] = fragments.as_slice() else { return Ok(()); };
-            if fill.commission.is_some() || fill.last_qty != report.last_qty
-                || fill.last_px != report.last_px || fill.order_side != report.order_side
-                || fill.ts_event != report.ts_event
-                || !position.events.iter().any(|event| event.event_id == fill.event_id)
+            if fragments.is_empty() || fragments.len() > 2
+                || fragments.iter().all(|fill| fill.commission.is_some())
+                || fragments.iter().any(|fill| {
+                    fill.account_id != report.account_id
+                        || fill.instrument_id != report.instrument_id
+                        || fill.venue_order_id != report.venue_order_id
+                        || fill.last_px != report.last_px
+                        || fill.order_side != report.order_side
+                        || fill.ts_event != report.ts_event
+                })
             {
                 return Ok(());
             }
-            (position.cloned(), (**fill).clone())
+            let total = fragments.iter().try_fold(
+                Quantity::zero(report.last_qty.precision),
+                |total, fill| total.checked_add(fill.last_qty),
+            );
+            if total != Some(report.last_qty) {
+                return Ok(());
+            }
+            if !self.config.carry_replay_events_on_reopen
+                && (fragments.len() != 1
+                    || !position.events.iter().any(|event| event.event_id == fragments[0].event_id))
+            {
+                return Ok(());
+            }
+            (position.cloned(), order_id)
         };
 
         let prior_cycles = position.finalize_execution_commission(
-            fill.client_order_id, fill.trade_id, report.commission,
+            order_id, report.trade_id, report.commission,
         )?;
-        anyhow::ensure!(prior_cycles.is_none(), "archived cycles require coordinated fee settlement");
+        anyhow::ensure!(
+            prior_cycles.is_none() || self.config.carry_replay_events_on_reopen,
+            "archived cycles require retained replay history",
+        );
         self.cache.borrow_mut().update_position(&position)?;
+        if prior_cycles.is_some() {
+            self.cache.borrow_mut().settle_position_snapshots(&position, prior_cycles);
+        }
         if self.config.snapshot_positions {
             self.create_position_state_snapshot(&position, false);
         }
