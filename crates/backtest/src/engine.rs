@@ -5388,7 +5388,7 @@ mod tests {
             if default {
                 assert!(format!("{:#}", result.unwrap_err()).contains("futures cash default"));
                 let outcome = module.cash_default().expect("retain actual default journal");
-                assert_eq!(outcome.at, 4_u64.into());
+                assert_eq!(outcome.at, UnixNanos::from(4_u64));
                 assert_eq!(outcome.acknowledged_revision, 1);
                 assert_eq!(outcome.projection.revision(), 2);
                 assert_eq!(outcome.collateral.cash, money(-100));
@@ -5401,7 +5401,7 @@ mod tests {
                 assert_eq!(reports.len(), 1);
                 let report = &reports[0];
                 assert!(report.cash_default && report.failed);
-                assert_eq!(report.at, 4_u64.into());
+                assert_eq!(report.at, UnixNanos::from(4_u64));
                 assert_eq!(report.cash_debt_nanos, money(100).amount_nanos);
                 assert_eq!(report.acknowledged_revision, 1);
                 assert_eq!(report.revision, 2);
@@ -5440,7 +5440,7 @@ mod tests {
             let calls = module.margin_calls();
             assert_eq!(calls.len(), 1);
             let call = &calls[0];
-            assert_eq!(call.at, 4_u64.into());
+            assert_eq!(call.at, UnixNanos::from(4_u64));
             assert_eq!(call.status, FuturesCashMarginStatus::MaintenanceDeficit);
             assert_eq!(call.collateral_before_cancel.cash, money(100));
             assert_eq!(call.collateral_before_cancel.order_reserve, money(150));
