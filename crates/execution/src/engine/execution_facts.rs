@@ -94,22 +94,68 @@ impl ExecutionFactIndex {
                 }
             }
         }
+        let mut native = HashMap::new();
+        for fact in status.execution_facts() {
+            fact.validate()?;
+            ensure!(fact.account_id == status.account_id,
+                "native broker execution outside account scope");
+            let key = (fact.account_id, fact.instrument_id, fact.trade_id);
+            ensure!(native.insert(key, fact).is_none(),
+                "duplicate native broker execution {}", fact.trade_id);
+            if let Some((source, retained)) = self.facts.get(&key) {
+                ensure!(*source == client_id && same_execution(retained, fact),
+                    "native broker execution {} conflicts with retained identity", fact.trade_id);
+                if let FillCommission::Final(fee) = retained.commission {
+                    if let FillCommission::Final(observed_fee) = fact.commission {
+                        ensure!(fee == observed_fee,
+                            "native broker execution {} conflicts with retained final commission", fact.trade_id);
+                    }
+                }
+                if let (FillCommission::Provisional(a) | FillCommission::Final(a),
+                        FillCommission::Provisional(b) | FillCommission::Final(b)) =
+                    (retained.commission, fact.commission)
+                {
+                    ensure!(a.currency == b.currency,
+                        "native broker execution {} has conflicting commission currency", fact.trade_id);
+                }
+            }
+            if let Some(fill) = observed.get(&key) {
+                ensure!(fact.venue_order_id == fill.venue_order_id
+                    && fact.order_side == fill.order_side
+                    && fact.last_qty == fill.last_qty
+                    && fact.last_px == fill.last_px
+                    && fact.ts_event == fill.ts_event
+                    && fact.client_order_id.zip(fill.client_order_id).is_none_or(|(a, b)| a == b)
+                    && fact.venue_position_id.zip(fill.venue_position_id).is_none_or(|(a, b)| a == b),
+                    "native and legacy broker reports disagree for execution {}", fact.trade_id);
+                match fact.commission {
+                    FillCommission::Final(fee) => ensure!(fee == fill.commission,
+                        "native and legacy final commissions disagree for execution {}", fact.trade_id),
+                    FillCommission::Provisional(fee) => ensure!(fee.currency == fill.commission.currency,
+                        "native and legacy commission currencies disagree for execution {}", fact.trade_id),
+                    FillCommission::Unknown => {}
+                }
+            }
+        }
         for (key, (source, fact)) in &self.facts {
             if *source != client_id {
                 continue;
             }
             ensure!(fact.account_id == status.account_id,
                 "retained execution {} outside broker account scope", fact.trade_id);
-            // Legacy fill reports only represent final commissions. Missing
-            // nonfinal executions require separate journal evidence, not an
-            // invented zero fee. Historical facts outside the covered window
-            // also cannot be proven absent by this report.
-            if matches!(fact.commission, FillCommission::Final(_))
-                && fact.ts_event <= status.ts_init
+            // A nonfinal execution must have quantity evidence, while a final
+            // execution must retain final fee authority. Never invent a zero fee.
+            if fact.ts_event <= status.ts_init
                 && status.lookback_start().is_none_or(|start| fact.ts_event >= start)
             {
-                ensure!(observed.contains_key(key),
-                    "final retained execution {} missing from covered broker report", fact.trade_id);
+                let matching_native = native.get(key).is_some_and(|broker| {
+                    match fact.commission {
+                        FillCommission::Final(fee) => broker.commission == FillCommission::Final(fee),
+                        _ => true,
+                    }
+                });
+                ensure!(observed.contains_key(key) || matching_native,
+                    "retained execution {} missing required evidence in covered broker report", fact.trade_id);
             }
         }
         Ok(())
@@ -298,15 +344,33 @@ mod tests {
     }
 
     #[test]
-    fn broker_recovery_does_not_require_legacy_report_for_unknown_fee() {
+    fn broker_recovery_requires_native_or_legacy_evidence_for_unknown_fee() {
         let mut index = ExecutionFactIndex::default();
         let b = batch();
         index.admit(&b).unwrap();
         let fact = &b.facts[0];
-        let status = ExecutionMassStatus::new(
+        let mut status = ExecutionMassStatus::new(
             b.client_id, fact.account_id, fact.instrument_id.venue, 20_u64.into(), None,
         );
+        assert!(index.verify_mass_status(b.client_id, &status).is_err());
+        status.set_execution_facts(vec![fact.clone()]);
         assert!(index.verify_mass_status(b.client_id, &status).is_ok());
+        let mut conflicting = fact.clone();
+        conflicting.last_qty = Quantity::from("11");
+        status.set_execution_facts(vec![conflicting]);
+        assert!(index.verify_mass_status(b.client_id, &status).is_err());
+    }
+
+    #[test]
+    fn native_recovery_cannot_downgrade_final_commission() {
+        let (index, mut status, _) = final_fact_and_status();
+        let mut fact = index.checkpoint().remove(0).1;
+        let final_fact = fact.clone();
+        fact.commission = FillCommission::Unknown;
+        status.set_execution_facts(vec![fact]);
+        assert!(index.verify_mass_status(status.client_id, &status).is_err());
+        status.set_execution_facts(vec![final_fact]);
+        assert!(index.verify_mass_status(status.client_id, &status).is_ok());
     }
 
     #[test]
