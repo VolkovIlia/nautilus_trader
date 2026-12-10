@@ -594,6 +594,7 @@ pub async fn generate_mass_status<C: ExecutionClient + ?Sized>(
         None,
     );
 
+    mass_status.set_report_window(start, true);
     mass_status.add_order_reports(order_reports);
     mass_status.add_fill_reports(fill_reports);
     mass_status.add_position_reports(position_reports);
