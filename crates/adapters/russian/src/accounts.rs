@@ -320,6 +320,37 @@ impl WithdrawalObservation {
     }
 }
 
+// Verify the independent available/blocked components without deriving a
+// tradable balance from a withdrawal limit or admitting any new orders.
+pub(crate) fn verify_recovery_wallet_components(
+    before:&AccountObservation,left:&WithdrawalObservation,
+    after:&AccountObservation,right:&WithdrawalObservation,as_of:UnixNanos,max_age_ns:u64,
+)->anyhow::Result<()>{
+    before.verify_convergence(after,as_of,max_age_ns,max_age_ns)?;
+    left.window.validate(as_of,max_age_ns,max_age_ns)?;
+    right.window.validate(as_of,max_age_ns,max_age_ns)?;
+    ensure!(before.portfolio_window.received_at<=left.window.started_at
+        &&left.window.received_at<=after.positions_window.started_at
+        &&after.portfolio_window.received_at<=right.window.started_at,
+        "recovery wallet observations out of order");
+    ensure!(after.money.len()==1&&after.money[0].currency.code.as_str()=="RUB"
+        &&after.money[0].amount_nanos>=0,"one explicit nonnegative RUB recovery wallet required");
+    ensure!(left.money==after.money&&right.money==after.money,
+        "Positions and WithdrawLimits recovery money disagree");
+    let currency=after.money[0].currency;
+    let blocked=|rows:&[ExactMoney]|->anyhow::Result<i128>{
+        ensure!(rows.len()<=1&&rows.iter().all(|m|m.currency==currency&&m.amount_nanos>=0),
+            "invalid recovery blocked wallet");
+        Ok(rows.first().map_or(0,|m|m.amount_nanos))
+    };
+    let expected=blocked(&after.blocked_money)?;
+    ensure!(blocked(&left.blocked)?==expected&&blocked(&right.blocked)?==expected,
+        "Positions and WithdrawLimits blocked money disagree");
+    ensure!(blocked(&left.guarantee)?==0&&blocked(&right.guarantee)?==0,
+        "futures guarantee encumbrance unsupported in spot recovery");
+    Ok(())
+}
+
 /// Narrow bootstrap policy: one explicit RUB wallet, no security positions,
 /// no blocks, matching independent withdrawal balances and repeated reads.
 /// Caller separately verifies complete ordinary/stop inventory and scope.
@@ -420,6 +451,24 @@ mod tests {
         assert!(empty_cash_balance(&before,&left,&after,&blocked,8_u64.into(),10).is_err());
         let absent=WithdrawalObservation::decode(json!({}),window(7,8)).unwrap();
         assert!(empty_cash_balance(&before,&left,&after,&absent,8_u64.into(),10).is_err());
+    }
+
+    #[test]
+    fn recovery_wallet_components_preserve_blocks_without_admission(){
+        let p=json!({"accountId":"a","money":[{"currency":"rub","units":"100"}],
+            "blocked":[{"currency":"rub","units":"25"}]});
+        let f=json!({"accountId":"a"});
+        let before=decode("a",p.clone(),f.clone(),&[],(window(1,2),window(2,3))).unwrap();
+        let after=decode("a",p,f,&[],(window(5,6),window(6,7))).unwrap();
+        let w=json!({"money":[{"currency":"rub","units":"100"}],
+            "blocked":[{"currency":"rub","units":"25"}]});
+        let left=WithdrawalObservation::decode(w.clone(),window(3,4)).unwrap();
+        let right=WithdrawalObservation::decode(w,window(7,8)).unwrap();
+        assert!(verify_recovery_wallet_components(&before,&left,&after,&right,8_u64.into(),10).is_ok());
+        assert!(unencumbered_cash_balance(&before,&left,&after,&right,8_u64.into(),10).is_err());
+        let mismatch=WithdrawalObservation::decode(json!({"money":[{"currency":"rub","units":"100"}],
+            "blocked":[{"currency":"rub","units":"24"}]}),window(7,8)).unwrap();
+        assert!(verify_recovery_wallet_components(&before,&left,&after,&mismatch,8_u64.into(),10).is_err());
     }
 
     #[test]
