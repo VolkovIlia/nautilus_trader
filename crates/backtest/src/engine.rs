@@ -323,6 +323,7 @@ pub struct BacktestEngine {
     iteration: usize,
     force_stop: bool,
     panicked: bool,
+    mixed_recovery_failed: bool,
     last_ns: UnixNanos,
     last_module_ns: Option<UnixNanos>,
     dynamic_module_timers: AHashMap<Venue, UnixNanos>,
@@ -402,6 +403,7 @@ impl BacktestEngine {
             iteration: 0,
             force_stop: false,
             panicked: false,
+            mixed_recovery_failed: false,
             last_ns: UnixNanos::default(),
             last_module_ns: None,
             dynamic_module_timers: AHashMap::new(),
@@ -645,6 +647,68 @@ impl BacktestEngine {
         let ids = runtime.module.attach_runtime_cache(self.kernel.cache.clone(), definitions)?;
         self.kernel.portfolio.borrow().register_dated_mixed_observations(runtime.module.account_id(), &ids)?;
         Ok(())
+    }
+
+    /// Restore a native mixed runtime and finish its remaining scheduled replay.
+    /// This initial recovery lane is intentionally restricted to a single
+    /// dedicated venue, no external replay rows and no actor/strategy memory.
+    /// The historical native order mirrors remain observable but are never
+    /// resubmitted to a generic matching engine.
+    ///
+    /// # Errors
+    /// Rejects nonfresh engines, unsupported runtime owners or invalid recovery.
+    /// If owner initialization has begun and recovery fails, reset is required.
+    pub fn run_recovered_mixed_runtime(&mut self, runtime: &MixedRuntimeCommands,
+        bytes: &[u8], digest: &str, revision: u64, at: UnixNanos, end: UnixNanos,
+        run_config_id: Option<String>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.run_id.is_none() && !self.mixed_recovery_failed
+            && self.venues.len() == 1 && self.data_len == 0 && at < end
+            && !self.kernel.is_event_store_replay_configured(),
+            "mixed runtime recovery requires a fresh dedicated scheduled engine");
+        {
+            let trader = self.kernel.trader.borrow();
+            anyhow::ensure!(trader.actor_ids().into_iter().next().is_none()
+                && trader.strategy_ids().into_iter().next().is_none()
+                && trader.exec_algorithm_ids().into_iter().next().is_none(),
+                "strategy/actor recovery requires an explicit state protocol");
+        }
+        let exchange = runtime.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        let handle: Rc<dyn crate::modules::SimulationModule> = runtime.module.clone();
+        anyhow::ensure!(self.venues.values().any(|venue| Rc::ptr_eq(venue, &exchange))
+            && exchange.borrow().contains_module(&handle),
+            "mixed runtime does not belong to this engine");
+        let update = runtime.module.runtime_recovery_wallet(bytes, digest, revision, at)?;
+        self.with_queued_callbacks(|engine| {
+            let result = (|| -> anyhow::Result<()> {
+                let clocks = engine.collect_all_clocks();
+                Self::set_all_clocks_time(&clocks, at);
+                // Account and kernel owners must exist before reconciliation;
+                // schedule registration must wait for the restored cursors.
+                engine.initialize_run_owners(at, run_config_id, &clocks)?;
+                anyhow::ensure!(!engine.kernel.is_event_store_replay(),
+                    "event-store recovery is not supported by mixed runtime");
+                {
+                    let venue = exchange.try_borrow_mut()?;
+                    venue.set_clock_time(at);
+                    venue.apply_isolated_futures_wallet(&update)?;
+                }
+                runtime.module.install_runtime_checkpoint(bytes, digest, revision, at)?;
+                {
+                    let portfolio = engine.kernel.portfolio.borrow().clone_shallow();
+                    let venue = exchange.try_borrow()?;
+                    venue.prepare_module_portfolios(&portfolio, at, end, false)?;
+                    venue.open_module_portfolios(&portfolio, at)?;
+                }
+                engine.set_scheduled_module_timers(at)?;
+                engine.start_trader()?;
+                engine.run_batch(Some(at), Some(end), None, false)
+            })();
+            if result.is_err() {
+                engine.mixed_recovery_failed = true;
+                engine.abort_run();
+            }
+            result
+        })
     }
 
     /// Register standard Strategy submit/cancel dispatch for all instruments
@@ -1474,6 +1538,8 @@ impl BacktestEngine {
         run_config_id: Option<String>,
         streaming: bool,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.mixed_recovery_failed,
+            "failed mixed runtime recovery requires engine reset");
         if let Some(error) = actor::callback_failure() {
             self.abort_run();
             return Err(error.into());
@@ -1627,7 +1693,11 @@ impl BacktestEngine {
     ) -> anyhow::Result<()> {
         self.set_instrument_expiration_timers()?;
         self.set_scheduled_module_timers(start_ns)?;
+        self.initialize_run_owners(start_ns, run_config_id, clocks)
+    }
 
+    fn initialize_run_owners(&mut self, start_ns: UnixNanos,
+        run_config_id: Option<String>, clocks: &ClockSnapshot) -> anyhow::Result<()> {
         {
             let cache = self.kernel.cache.borrow();
             let instruments = cache
@@ -2212,6 +2282,7 @@ impl BacktestEngine {
         self.kernel.portfolio.borrow_mut().reset();
 
         // Clear run state
+        self.mixed_recovery_failed = false;
         self.run_config_id = None;
         self.run_id = None;
         self.run_started = None;
