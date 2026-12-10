@@ -5276,7 +5276,8 @@ impl Cache {
             anyhow::ensure!(seen.insert(position.id), "duplicate position in fee settlement");
             let current = self.positions.get(&position.id)
                 .ok_or_else(|| anyhow::anyhow!("position {} missing", position.id))?
-                .borrow();
+                .try_borrow_mut()
+                .map_err(|_| anyhow::anyhow!("position {} is already borrowed", position.id))?;
             anyhow::ensure!(
                 current.instrument_id == position.instrument_id
                     && current.account_id == position.account_id
@@ -5330,8 +5331,11 @@ impl Cache {
         positions: &[&Position],
     ) -> anyhow::Result<()> {
         let account_id = account.id();
-        anyhow::ensure!(self.accounts.contains_key(&account_id),
-            "missing fee settlement account");
+        let account_cell = self.accounts.get(&account_id)
+            .ok_or_else(|| anyhow::anyhow!("missing fee settlement account"))?
+            .clone();
+        let mut account_guard = account_cell.try_borrow_mut()
+            .map_err(|_| anyhow::anyhow!("fee settlement account {account_id} is already borrowed"))?;
         anyhow::ensure!(!positions.is_empty()
             && positions.iter().all(|position| position.account_id == account_id),
             "fee settlement position belongs to another account");
@@ -5347,7 +5351,8 @@ impl Cache {
             database.commit_fee_settlement(&account, positions, &previous_positions)?;
         }
         self.apply_fee_settlement_positions(positions);
-        self.cache_account_owned(account);
+        *account_guard = account;
+        self.index.add_venue_account(account_id);
         Ok(())
     }
 
