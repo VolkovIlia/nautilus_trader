@@ -753,6 +753,12 @@ struct MixedCoreCheckpoint {
     clearing: nautilus_model::financial::ClearingCheckpoint,
     depth: BTreeMap<InstrumentId, nautilus_execution::matching_engine::bond::BondDepthCheckpoint>,
     next_action: usize,
+    split_clocks: BTreeMap<InstrumentId, UnixNanos>,
+    auto_match: BTreeMap<InstrumentId, MixedAutoMatchPolicy>,
+    bond_evidence: BTreeMap<InstrumentId, MixedBondSettlementEvidence>,
+    expired: BTreeSet<InstrumentId>,
+    margin_policy: Option<MixedMarginPolicy>,
+    fx_margin_clock: Option<UnixNanos>,
 }
 
 #[derive(Debug)]
@@ -1339,11 +1345,17 @@ impl DatedMixedModule {
         let (financial, financial_digest) = ledger.orders.capture_recovery_package(
             &ledger.projection, &self.book, at)?;
         let checkpoint = MixedCoreCheckpoint {
-            version: 1, at, config_digest: self.core_config_digest()?,
+            version: 2, at, config_digest: self.core_config_digest()?,
             financial, financial_digest, revision: ledger.projection.revision(),
             clearing: ledger.clearing.checkpoint(&ledger.projection, &self.book, at)?,
             depth: ledger.depth.iter().map(|(id, depth)| (*id, depth.checkpoint())).collect(),
             next_action: ledger.next_action,
+            split_clocks: ledger.split_clocks.clone(),
+            auto_match: ledger.auto_match.clone(),
+            bond_evidence: ledger.bond_evidence.clone(),
+            expired: ledger.expired.clone(),
+            margin_policy: ledger.margin_policy.clone(),
+            fx_margin_clock: ledger.fx_margin_clock,
         };
         let bytes = serde_json::to_vec(&checkpoint)?;
         ensure!(bytes.len() <= 768 * 1024 * 1024, "mixed core checkpoint too large");
@@ -1362,12 +1374,39 @@ impl DatedMixedModule {
             && blake3::hash(bytes).to_hex().as_str() == expected_digest,
             "mixed core checkpoint size or digest mismatch");
         let checkpoint: MixedCoreCheckpoint = serde_json::from_slice(bytes)?;
-        ensure!(checkpoint.version == 1 && checkpoint.at == at
+        ensure!(checkpoint.version == 2 && checkpoint.at == at
             && checkpoint.revision == expected_revision
             && checkpoint.config_digest == self.core_config_digest()?
             && checkpoint.next_action == self.actions.partition_point(|action| action.at() <= at)
             && checkpoint.depth.keys().copied().eq(self.market_instruments.iter().copied()),
             "mixed core checkpoint configuration or cursor mismatch");
+        // Validate policies against the processed configuration prefix.
+        // Bond evidence may have been retired by a corporate action.
+        let mut policies = BTreeMap::new();
+        let mut evidence = BTreeMap::new();
+        let mut margin = None;
+        for action in &self.actions[..checkpoint.next_action] {
+            match action {
+                MixedReplayAction::EnableAutoMatch(policy) => {
+                    policies.insert(policy.instrument, policy.clone());
+                }
+                MixedReplayAction::BondSettlementEvidence(publication) => {
+                    evidence.insert(publication.instrument, publication.clone());
+                }
+                MixedReplayAction::EnableMarginControl(policy) => margin = Some(policy.clone()),
+                _ => {}
+            }
+        }
+        ensure!(serde_json::to_vec(&checkpoint.auto_match)? == serde_json::to_vec(&policies)?
+            && serde_json::to_vec(&checkpoint.margin_policy)? == serde_json::to_vec(&margin)?
+            && checkpoint.split_clocks.values().all(|clock| !clock.is_zero() && *clock <= at)
+            && checkpoint.fx_margin_clock.is_none_or(|clock| !clock.is_zero() && clock <= at),
+            "mixed core execution metadata mismatch");
+        for (id, publication) in &checkpoint.bond_evidence {
+            let expected = evidence.get(id).context("unknown restored bond evidence")?;
+            ensure!(serde_json::to_vec(publication)? == serde_json::to_vec(expected)?,
+                "restored bond evidence differs from configuration");
+        }
         let (projection, book, orders) = FuturesOrderReservations::restore_recovery_package(
             &checkpoint.financial, &checkpoint.financial_digest,
             self.initial.projection.scope(), expected_revision, at)?;
@@ -4920,6 +4959,12 @@ mod tests {
         assert!(module.verify_core_checkpoint(&bytes, &digest, 1, 4_u64.into()).is_err());
         assert!(module.verify_core_checkpoint(&bytes[..bytes.len() - 1], &digest, 1, at).is_err());
         let mut malformed: MixedCoreCheckpoint = serde_json::from_slice(&bytes).unwrap();
+        assert!(malformed.auto_match.contains_key(&instrument));
+        let mut missing_policy: MixedCoreCheckpoint = serde_json::from_slice(&bytes).unwrap();
+        missing_policy.auto_match.clear();
+        let missing_policy = serde_json::to_vec(&missing_policy).unwrap();
+        let policy_digest = blake3::hash(&missing_policy).to_hex().to_string();
+        assert!(module.verify_core_checkpoint(&missing_policy, &policy_digest, 1, at).is_err());
         malformed.next_action = 0;
         let malformed = serde_json::to_vec(&malformed).unwrap();
         let malformed_digest = blake3::hash(&malformed).to_hex().to_string();
