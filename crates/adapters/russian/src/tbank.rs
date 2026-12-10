@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::{BarMapping, common::{ordered, segment, transport}};
 
 /// Explicit environment; no automatic fallback from sandbox to production.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Environment {
     Sandbox,
     Production,
@@ -419,7 +419,8 @@ pub fn dated_history_windows(mapping: BarMapping, book: &nautilus_model::financi
 
 /// Original official trading schedule publication. This is a prospective
 /// observation, not proof of historical sessions or instrument availability.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TradingScheduleEvidence {
     pub environment: Environment,
     pub exchange: String,
@@ -467,6 +468,77 @@ pub struct ScheduleTimes {
 }
 
 impl TradingScheduleEvidence {
+    /// Persist a prospective publication with its request and receipt identity.
+    /// The returned digest must be retained independently; this does not prove
+    /// that scheduled sessions actually occurred.
+    #[cfg(unix)]
+    pub fn persist(&self, directory: &std::path::Path) -> anyhow::Result<String> {
+        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt,
+            sync::atomic::{AtomicU64, Ordering}};
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        self.days()?;
+        let bytes = serde_json::to_vec(self)?;
+        ensure!(bytes.len() <= 40 * 1024 * 1024, "schedule archive exceeds budget");
+        let digest = evidence_digest(&bytes);
+        let dir = fs::File::open(directory)?;
+        ensure!(dir.metadata()?.is_dir(), "schedule archive destination is not a directory");
+        let target = directory.join(format!("{digest}.tbschedule"));
+        let (temporary, mut file) = (0..128).find_map(|_| {
+            let path = directory.join(format!(".tbschedule-{}-{}.tmp", std::process::id(),
+                NONCE.fetch_add(1, Ordering::Relaxed)));
+            match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                Ok(file) => Some(Ok((path, file))),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(error) => Some(Err(error)),
+            }
+        }).context("schedule archive temporary filename exhausted")??;
+        let result = (|| -> anyhow::Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            match fs::hard_link(&temporary, &target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let retained = Self::load(directory, &digest, self.environment, &self.exchange)?;
+                    ensure!(serde_json::to_vec(&retained)? == bytes, "existing schedule archive differs");
+                    fs::File::open(&target)?.sync_all()?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            dir.sync_all()?;
+            Ok(())
+        })();
+        let cleanup = fs::remove_file(&temporary);
+        result?;
+        cleanup?;
+        dir.sync_all()?;
+        Ok(digest)
+    }
+
+    /// Read a retained publication and verify its full envelope commitment.
+    #[cfg(unix)]
+    pub fn load(directory: &std::path::Path, digest: &str, environment: Environment,
+        exchange: &str) -> anyhow::Result<Self> {
+        use std::{fs, io::Read};
+        const LIMIT: u64 = 40 * 1024 * 1024;
+        segment(exchange)?;
+        ensure!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit()
+            || (b'a'..=b'f').contains(&b)), "invalid schedule archive digest");
+        let path = directory.join(format!("{digest}.tbschedule"));
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(meta.file_type().is_file() && meta.len() <= LIMIT, "invalid schedule archive file");
+        let mut bytes = Vec::new();
+        fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        ensure!(u64::try_from(bytes.len())? <= LIMIT && evidence_digest(&bytes) == digest,
+            "schedule archive digest mismatch");
+        let evidence: Self = serde_json::from_slice(&bytes)?;
+        ensure!(evidence.environment == environment && evidence.exchange == exchange,
+            "schedule archive scope mismatch");
+        evidence.days()?;
+        Ok(evidence)
+    }
+
+
     /// Decode the selected exchange without inventing absent interval types.
     /// Original bytes retain legacy start/end fields even if intervals are absent.
     pub fn days(&self) -> anyhow::Result<Vec<ScheduleDay>> {
@@ -848,6 +920,19 @@ mod tests {
         let days = evidence.days().unwrap();
         assert_eq!(days.len(), 1);
         assert_eq!(days[0].intervals[0].kind, "provider-type");
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let hash = evidence.persist(dir.path()).unwrap();
+            assert_eq!(evidence.persist(dir.path()).unwrap(), hash);
+            let restored = TradingScheduleEvidence::load(dir.path(), &hash, Environment::Sandbox, "MOEX").unwrap();
+            assert_eq!(restored.bytes, evidence.bytes);
+            assert_eq!(restored.received_at, evidence.received_at);
+            assert!(TradingScheduleEvidence::load(dir.path(), &hash, Environment::Production, "MOEX").is_err());
+            std::fs::write(dir.path().join(format!("{hash}.tbschedule")), b"broken").unwrap();
+            assert!(TradingScheduleEvidence::load(dir.path(), &hash, Environment::Sandbox, "MOEX").is_err());
+            assert!(evidence.persist(dir.path()).is_err());
+        }
         evidence.exchange = "SPB".into();
         assert!(evidence.days().is_err());
         evidence.exchange = "MOEX".into();
