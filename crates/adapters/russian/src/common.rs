@@ -81,10 +81,25 @@ impl RequestPacer {
     }
 }
 
+/// Honor provider Retry-After without retrying earlier than requested.
+/// A delay beyond the bounded automatic retry horizon stops the current
+/// operation, while still deferring other requests for up to one hour.
+pub(crate) fn retry_delay(headers: &std::collections::HashMap<String, String>,
+    now: Timestamp, retries: u32) -> (std::time::Duration, bool) {
+    use std::time::Duration;
+    let fallback = Duration::from_secs(1_u64 << (retries.min(3) + 1));
+    let server = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, value)| nautilus_network::http::parse_retry_after(value.trim(), now))
+        .unwrap_or(Duration::ZERO);
+    let delay = fallback.max(server);
+    (delay.min(Duration::from_secs(3600)), delay <= Duration::from_secs(60))
+}
+
 pub(crate) fn transport(timeout_secs: u64) -> anyhow::Result<HttpClient> {
     ensure!((1..=120).contains(&timeout_secs), "timeout outside 1..=120 seconds");
     Ok(HttpClient::builder()
         .headers(create_standard_nautilus_headers().into_iter().collect())
+        .header_keys(vec!["retry-after".to_owned()])
         .timeout_secs(timeout_secs)
         .redirect_policy(HttpRedirectPolicy::Reject)
         .redact_url(true)
@@ -103,4 +118,22 @@ pub(crate) fn ordered(bars: &[Bar]) -> anyhow::Result<()> {
     ensure!(bars.windows(2).all(|pair| pair[0].ts_event < pair[1].ts_event),
         "duplicate or out-of-order bars");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::HashMap, time::Duration};
+
+    #[test]
+    fn retry_after_respects_server_delay_and_bounded_retry_horizon() {
+        let now: Timestamp = "2025-02-03T07:00:00Z".parse().unwrap();
+        let headers = |value: &str| HashMap::from([("Retry-After".into(), value.into())]);
+        assert_eq!(retry_delay(&HashMap::new(), now, 0), (Duration::from_secs(2), true));
+        assert_eq!(retry_delay(&headers("1"), now, 1), (Duration::from_secs(4), true));
+        assert_eq!(retry_delay(&headers("30"), now, 0), (Duration::from_secs(30), true));
+        assert_eq!(retry_delay(&headers("120"), now, 0), (Duration::from_secs(120), false));
+        assert_eq!(retry_delay(&headers("999999"), now, 0), (Duration::from_secs(3600), false));
+        assert_eq!(retry_delay(&headers("invalid"), now, 2), (Duration::from_secs(8), true));
+    }
 }
