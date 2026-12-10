@@ -429,6 +429,97 @@ impl FuturesOrderReservations {
         Ok((projection, book, owner))
     }
 
+    /// Publish an immutable, content-addressed recovery package in an existing
+    /// trusted local directory. Unix only: publication uses a same-directory
+    /// hard link, followed by directory fsync. No existing package is replaced.
+    ///
+    /// The caller must commit the returned digest, revision and clock in its
+    /// trusted checkpoint store AFTER success. Unreferenced packages are safe
+    /// to garbage collect only when no reader or writer can still use them.
+    /// A failed call may leave an unreferenced package, never a partial package
+    /// at its final name. This is not a multi-writer latest-pointer protocol.
+    ///
+    /// # Errors
+    /// Rejects inconsistent state, filesystem failures or mismatched existing data.
+    #[cfg(unix)]
+    pub fn persist_recovery_package(&self, directory: &std::path::Path,
+        projection: &FinancialProjection, book: &TermsBook, at: UnixNanos)
+        -> anyhow::Result<String> {
+        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt,
+            sync::atomic::{AtomicU64, Ordering}};
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+
+        let (bytes, digest) = self.capture_recovery_package(projection, book, at)?;
+        let dir = fs::File::open(directory)?;
+        ensure!(dir.metadata()?.is_dir(), "recovery destination is not a directory");
+        let target = directory.join(format!("{digest}.recovery"));
+        // Exclusive creation avoids following an existing temporary symlink.
+        let (temporary, mut file) = (0..128).find_map(|_| {
+            let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+            let path = directory.join(format!(".recovery-{}-{nonce}.tmp", std::process::id()));
+            match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                Ok(file) => Some(Ok((path, file))),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(err) => Some(Err(err)),
+            }
+        }).context("temporary recovery filename exhausted")??;
+
+        let published = (|| -> anyhow::Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            match fs::hard_link(&temporary, &target) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let existing = Self::read_recovery_bytes(directory, &digest)?;
+                    ensure!(existing == bytes, "existing recovery package differs");
+                    fs::File::open(&target)?.sync_all()?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+            dir.sync_all()?;
+            Ok(())
+        })();
+        let cleanup = fs::remove_file(&temporary);
+        published?;
+        cleanup?;
+        dir.sync_all()?;
+        Ok(digest)
+    }
+
+    #[cfg(unix)]
+    fn read_recovery_bytes(directory: &std::path::Path, digest: &str) -> anyhow::Result<Vec<u8>> {
+        use std::io::Read;
+        ensure!(digest.len() == 64 && digest.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid recovery digest");
+        let path = directory.join(format!("{digest}.recovery"));
+        ensure!(std::fs::symlink_metadata(&path)?.file_type().is_file(),
+            "recovery package must be a regular file");
+        let file = std::fs::File::open(path)?;
+        ensure!(file.metadata()?.len() <= u64::try_from(MAX_RECOVERY_BYTES)?,
+            "recovery file too large");
+        let mut bytes = Vec::new();
+        file.take(u64::try_from(MAX_RECOVERY_BYTES)? + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= MAX_RECOVERY_BYTES
+            && blake3::hash(&bytes).to_hex().as_str() == digest,
+            "recovery file size or digest mismatch");
+        Ok(bytes)
+    }
+
+    /// Restore only the package named by an independently trusted digest.
+    /// Never scan the directory to guess the latest financial state.
+    ///
+    /// # Errors
+    /// Rejects missing, corrupt, stale or incompatible packages.
+    #[cfg(unix)]
+    pub fn load_recovery_package(directory: &std::path::Path, expected_digest: &str,
+        expected_scope: &FinancialScope, expected_revision: u64, at: UnixNanos)
+        -> anyhow::Result<(FinancialProjection, TermsBook, Self)> {
+        let bytes = Self::read_recovery_bytes(directory, expected_digest)?;
+        Self::restore_recovery_package(&bytes, expected_digest, expected_scope, expected_revision, at)
+    }
+
     pub(super) fn check(&self, projection: &FinancialProjection, at: UnixNanos) -> anyhow::Result<()> {
         ensure!(projection.scope() == &self.scope
             && projection.cash_authority() == CashAuthority::Calculated
@@ -1537,6 +1628,30 @@ mod tests {
             &trailing, &trailing_digest, &scope, 1, at).is_err());
         assert!(FuturesOrderReservations::restore_recovery_package(
             &package[..package.len() - 1], &commitment, &scope, 1, at).is_err());
+        #[cfg(unix)]
+        {
+            let directory = tempfile::tempdir().unwrap();
+            let persisted = recovered_orders.persist_recovery_package(
+                directory.path(), &recovered_wallet, &recovered_book, at).unwrap();
+            assert_eq!(persisted, commitment);
+            assert_eq!(recovered_orders.persist_recovery_package(
+                directory.path(), &recovered_wallet, &recovered_book, at).unwrap(), persisted);
+            let (disk_wallet, disk_book, disk_orders) = FuturesOrderReservations::load_recovery_package(
+                directory.path(), &persisted, &scope, 1, at).unwrap();
+            assert_eq!(disk_orders.collateral(&disk_wallet, &disk_book, at).unwrap(), snapshot);
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+            assert!(FuturesOrderReservations::load_recovery_package(
+                directory.path(), "../invalid", &scope, 1, at).is_err());
+            assert!(FuturesOrderReservations::load_recovery_package(
+                directory.path(), &persisted, &scope, 0, at).is_err());
+            let target = directory.path().join(format!("{persisted}.recovery"));
+            std::fs::write(&target, b"corrupt").unwrap();
+            assert!(FuturesOrderReservations::load_recovery_package(
+                directory.path(), &persisted, &scope, 1, at).is_err());
+            assert!(recovered_orders.persist_recovery_package(
+                directory.path(), &recovered_wallet, &recovered_book, at).is_err());
+            assert_eq!(std::fs::read(target).unwrap(), b"corrupt");
+        }
         partial = recovered_orders;
         wallet = recovered_wallet;
         assert_eq!(snapshot.order_reserve, money(183));
