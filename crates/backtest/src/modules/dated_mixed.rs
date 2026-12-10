@@ -1581,16 +1581,53 @@ impl DatedMixedModule {
     /// Rejects corrupted packages and inconsistent order mirrors.
     pub fn verify_runtime_checkpoint(&self, bytes: &[u8], digest: &str,
         revision: u64, at: UnixNanos) -> anyhow::Result<()> {
+        self.decode_runtime_checkpoint(bytes, digest, revision, at).map(|_| ())
+    }
+
+    fn decode_runtime_checkpoint(&self, bytes: &[u8], digest: &str,
+        revision: u64, at: UnixNanos)
+        -> anyhow::Result<(MixedRuntimeCheckpoint, Ledger, Vec<MixedAccountSnapshot>, usize, usize)> {
         ensure!(bytes.len() <= 1024 * 1024 * 1024
             && blake3::hash(bytes).to_hex().as_str() == digest,
             "mixed runtime checkpoint digest or size mismatch");
         let package: MixedRuntimeCheckpoint = serde_json::from_slice(bytes)?;
         ensure!(package.version == 1 && package.revision == revision && package.at == at,
             "mixed runtime checkpoint metadata mismatch");
-        let (ledger, _, _, published) = self.decode_core_checkpoint(
+        let (ledger, samples, next_sample, published) = self.decode_core_checkpoint(
             &package.core, &package.core_digest, revision, at)?;
         ensure!(published == ledger.notifications.len(), "unpublished recovered notifications");
-        self.validate_runtime_mirrors(&ledger, &package.orders)
+        self.validate_runtime_mirrors(&ledger, &package.orders)?;
+        Ok((package, ledger, samples, next_sample, published))
+    }
+
+    /// Build the native wallet adjustment required to install an authenticated
+    /// runtime checkpoint on a fresh module. This is a read-only preflight:
+    /// no cache, financial owner or native account is mutated.
+    ///
+    /// # Errors
+    /// Rejects invalid packages, nonfresh modules and negative recovered cash.
+    pub fn runtime_recovery_wallet(&self, bytes: &[u8], digest: &str,
+        revision: u64, at: UnixNanos) -> anyhow::Result<IsolatedFuturesWalletUpdate> {
+        let state = self.state.try_borrow()?;
+        ensure!(!state.opened && !state.failed && state.pending.is_none()
+            && state.committed.projection.revision() == 0,
+            "mixed runtime recovery requires a fresh module");
+        let (_, ledger, _, _, _) = self.decode_runtime_checkpoint(bytes, digest, revision, at)?;
+        let total = self.cash(&ledger)?;
+        ensure!(total.amount_nanos >= 0, "negative recovered mixed native wallet");
+        let (initial, maintenance) = ledger.native_margin.unwrap_or((
+            Money::zero(self.opening.currency), Money::zero(self.opening.currency)));
+        Ok(IsolatedFuturesWalletUpdate {
+            account: self.account,
+            before_total: native(self.cash(&state.committed)?)?,
+            before_foreign: self.foreign_wallets(&state.committed.projection)?,
+            before_margin: state.committed.native_margin,
+            before_foreign_locked: state.committed.native_foreign_locked.clone(),
+            total: native(total)?,
+            foreign: self.foreign_wallets(&ledger.projection)?,
+            foreign_locked: ledger.native_foreign_locked.clone(),
+            initial, maintenance,
+        })
     }
 
     /// Continue a historical, scripted replay from an authenticated core
