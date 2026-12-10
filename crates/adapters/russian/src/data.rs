@@ -38,6 +38,19 @@ pub struct MoexDataConfig {
     pub max_pages: usize,
 }
 
+/// Opt-in point-in-time historical specifications for ISS. Volume semantics
+/// must be explicitly supplied for every configured bar type.
+#[derive(Clone, Debug)]
+pub struct MoexDatedDataConfig {
+    pub base: MoexDataConfig,
+    pub terms: std::sync::Arc<nautilus_model::financial::TermsBook>,
+    pub volume_units: HashMap<BarType, crate::moex::IssVolumeUnit>,
+}
+
+impl ClientConfig for MoexDatedDataConfig {
+    fn as_any(&self) -> &dyn Any { self }
+}
+
 /// Historical T-Bank source for explicit provider instrument IDs.
 #[derive(Clone, Debug)]
 pub struct TBankDataConfig {
@@ -102,6 +115,7 @@ pub struct RussianHistoryDataClient {
     connected: bool,
     streams: Subscriptions,
     historical_terms: Option<std::sync::Arc<nautilus_model::financial::TermsBook>>,
+    iss_volume_units: HashMap<BarType, crate::moex::IssVolumeUnit>,
 }
 
 impl RussianHistoryDataClient {
@@ -125,7 +139,7 @@ impl RussianHistoryDataClient {
         }
         ensure!(!index.is_empty(), "at least one explicit mapping is required");
         let sender = try_get_data_event_sender().context("data event sender is not initialized")?;
-        Ok(Self { id, provider, selections: index, sender, tasks: TaskGroup::new(), connected: false, streams: Subscriptions::default(), historical_terms: None })
+        Ok(Self { id, provider, selections: index, sender, tasks: TaskGroup::new(), connected: false, streams: Subscriptions::default(), historical_terms: None, iss_volume_units: HashMap::new() })
     }
     fn market_mapping(&self, instrument: InstrumentId) -> anyhow::Result<MarketMapping> {
         let mut selected = None;
@@ -219,6 +233,13 @@ impl DataClient for RussianHistoryDataClient {
                 crate::tbank::validate_history_range(*mapping, from, to, TBANK_REQUEST_BUDGET)?;
             }
         }
+        let iss_volume_unit = self.iss_volume_units.get(&bar_type).copied();
+        if let (Provider::Moex(_, pages), Selection::Moex(mapping, _), Some(book)) =
+            (&self.provider, &selection, &historical_terms) {
+            let unit = iss_volume_unit.context("missing explicit ISS volume semantics")?;
+            let windows = crate::moex::dated_history_windows(*mapping, book, from, to, unit)?;
+            ensure!(windows.len() <= *pages / 2, "dated ISS page budget exhausted");
+        }
         let client_id = request.client_id.unwrap_or(self.id);
         let provider = self.provider.clone();
         let sender = self.sender.clone();
@@ -229,8 +250,15 @@ impl DataClient for RussianHistoryDataClient {
                 () = cancel.cancelled() => return,
                 result = async {
                     match (provider, selection) {
-                        (Provider::Moex(client, pages), Selection::Moex(mapping, security)) =>
-                            client.bars(&security, mapping, from, to, pages).await,
+                        (Provider::Moex(client, pages), Selection::Moex(mapping, security)) => {
+                            if let Some(book) = historical_terms {
+                                let unit = iss_volume_unit.context("missing explicit ISS volume semantics")?;
+                                let history = client.dated_history(&security, mapping, &book, from, to, unit, pages).await?;
+                                Ok(history.into_iter().flat_map(|(_, segment)| segment.bars).collect())
+                            } else {
+                                client.bars(&security, mapping, from, to, pages).await
+                            }
+                        },
                         (Provider::TBank(client), Selection::TBank(mapping, uid)) => {
                             if let Some(book) = historical_terms {
                                 let history = client.dated_history(&uid, mapping, &book, from, to, TBANK_REQUEST_BUDGET).await?;
@@ -453,11 +481,23 @@ impl DataClientFactory for MoexDataClientFactory {
 
     fn create(&self, name: &str, config: &dyn ClientConfig, _cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>) -> anyhow::Result<Box<dyn DataClient>> {
-        let config = config.as_any().downcast_ref::<MoexDataConfig>().context("expected MoexDataConfig")?;
+        let (config, terms, units) = if let Some(dated) = config.as_any().downcast_ref::<MoexDatedDataConfig>() {
+            ensure!(dated.volume_units.len() == dated.base.instruments.len()
+                && dated.base.instruments.iter().all(|(mapping, _)|
+                    dated.volume_units.contains_key(&mapping.bar_type)),
+                "dated ISS requires exactly one volume convention per bar type");
+            (&dated.base, Some(dated.terms.clone()), dated.volume_units.clone())
+        } else {
+            (config.as_any().downcast_ref::<MoexDataConfig>().context("expected MoexDataConfig")?,
+                None, HashMap::new())
+        };
         ensure!((1..=1000).contains(&config.max_pages), "invalid ISS page budget");
         let provider = Provider::Moex(MoexIssClient::new(config.timeout_secs)?, config.max_pages);
         let selections = config.instruments.iter().map(|(m, s)| Selection::Moex(*m, s.clone())).collect();
-        Ok(Box::new(RussianHistoryDataClient::new(ClientId::from(name), provider, selections)?))
+        let mut client = RussianHistoryDataClient::new(ClientId::from(name), provider, selections)?;
+        client.historical_terms = terms;
+        client.iss_volume_units = units;
+        Ok(Box::new(client))
     }
 }
 
