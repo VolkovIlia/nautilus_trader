@@ -1383,6 +1383,11 @@ impl DatedMixedModule {
     /// Rejects invalid commitments, configuration, clocks or owner states.
     pub fn verify_core_checkpoint(&self, bytes: &[u8], expected_digest: &str,
         expected_revision: u64, at: UnixNanos) -> anyhow::Result<()> {
+        self.decode_core_checkpoint(bytes, expected_digest, expected_revision, at).map(|_| ())
+    }
+
+    fn decode_core_checkpoint(&self, bytes: &[u8], expected_digest: &str,
+        expected_revision: u64, at: UnixNanos) -> anyhow::Result<(Ledger, Vec<MixedAccountSnapshot>, usize, usize)> {
         ensure!(bytes.len() <= 768 * 1024 * 1024
             && blake3::hash(bytes).to_hex().as_str() == expected_digest,
             "mixed core checkpoint size or digest mismatch");
@@ -1447,11 +1452,28 @@ impl DatedMixedModule {
             "mixed core checkpoint terms mismatch");
         let mut clearing = self.initial.clearing.clone();
         clearing.restore_checkpoint(&checkpoint.clearing, &projection, &book, at)?;
-        for (instrument, depth) in checkpoint.depth {
-            BondReplayDepth::restore_checkpoint(depth, instrument, at)?;
-        }
-        orders.collateral(&projection, &book, at)?;
-        Ok(())
+        let depth = checkpoint.depth.into_iter().map(|(instrument, snapshot)| {
+            Ok((instrument, BondReplayDepth::restore_checkpoint(snapshot, instrument, at)?))
+        }).collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+        let collateral = orders.collateral(&projection, &book, at)?;
+        let (initial, maintenance) = collateral.native_cash_locks()?;
+        let initial = native(initial)?;
+        let maintenance = native(maintenance)?;
+        let native_margin = (!(initial.is_zero() && maintenance.is_zero())).then_some((initial, maintenance));
+        let native_foreign_locked = orders.foreign_cash_reserves(&projection, &book, at)?
+            .into_values().filter(|lock| lock.amount_nanos != 0).map(native)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let ledger = Ledger {
+            projection, orders, clearing, depth, native_margin, native_foreign_locked,
+            next_action: checkpoint.next_action, split_clocks: checkpoint.split_clocks,
+            auto_match: checkpoint.auto_match, bond_evidence: checkpoint.bond_evidence,
+            runtime_orders: checkpoint.runtime_orders, notifications: checkpoint.notifications,
+            expired: checkpoint.expired, margin_policy: checkpoint.margin_policy,
+            margin_calls: checkpoint.margin_calls, fx_margin_clock: checkpoint.fx_margin_clock,
+        };
+        ensure!(self.next_boundary(&ledger).is_none_or(|next| next > at),
+            "restored mixed core has an overdue boundary");
+        Ok((ledger, checkpoint.samples, checkpoint.next_sample, checkpoint.published))
     }
 
     /// Opening native wallet balances.
@@ -5010,6 +5032,13 @@ mod tests {
         let malformed_digest = blake3::hash(&malformed).to_hex().to_string();
         assert!(module.verify_core_checkpoint(&malformed, &malformed_digest, 1, at).is_err());
         assert_eq!(module.state.borrow().committed.projection.revision(), 1);
+        let (recovered, recovered_samples, next_sample, published) =
+            module.decode_core_checkpoint(&bytes, &digest, 1, at).unwrap();
+        assert_eq!(recovered_samples.len(), 1);
+        assert_eq!((next_sample, published), (0, 0));
+        assert_eq!(recovered.orders.cash_order("order"), partial.orders.cash_order("order"));
+        let resumed = module.stage(&recovered, 4_u64.into()).unwrap();
+        let resumed = module.stage(&resumed, 5_u64.into()).unwrap();
         let outside_limit = module.stage(&partial, 4_u64.into()).unwrap();
         assert_eq!(outside_limit.projection.revision(), 1);
         let filled = module.stage(&outside_limit, 5_u64.into()).unwrap();
@@ -5019,6 +5048,9 @@ mod tests {
         assert_eq!(filled.projection.position("long").unwrap().quantity(), Decimal::from(2));
         let replayed = module.stage(&outside_limit, 5_u64.into()).unwrap();
         assert_eq!(replayed.projection.committed_events(), filled.projection.committed_events());
+        assert_eq!(resumed.projection.committed_events(), filled.projection.committed_events());
+        assert_eq!(resumed.projection.balance(currency), filled.projection.balance(currency));
+        assert_eq!(resumed.orders.cash_order("order"), filled.orders.cash_order("order"));
     }
 
     #[test]
