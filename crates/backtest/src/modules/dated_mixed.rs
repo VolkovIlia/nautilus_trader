@@ -1531,6 +1531,10 @@ impl DatedMixedModule {
         Ok((ledger, checkpoint.samples, checkpoint.next_sample, checkpoint.published))
     }
 
+    pub(crate) fn checkpoint_revision(&self) -> anyhow::Result<u64> {
+        Ok(self.state.try_borrow()?.committed.projection.revision())
+    }
+
     /// Capture the core and its native order mirrors as one digest-bound
     /// package. Only fully published boundaries may be exported. Strategy
     /// memory and native account restoration remain separate responsibilities.
