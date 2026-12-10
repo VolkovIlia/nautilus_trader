@@ -225,6 +225,9 @@ pub struct TBankClient {
     environment: Environment,
     token: SecretString,
     timeout_secs: u64,
+    market_pacer: crate::common::RequestPacer,
+    reference_pacer: crate::common::RequestPacer,
+    execution_pacer: crate::common::RequestPacer,
 }
 
 #[derive(Deserialize)]
@@ -566,12 +569,33 @@ impl TradingScheduleEvidence {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestClass { Market, Reference, Execution }
+
+// Fail closed: only explicitly known read-only methods may be retried.
+// REST uses POST for both reads and mutations.
+fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
+    match (service, method) {
+        ("MarketDataService", "GetCandles" | "GetOrderBook" | "GetLastPrices" | "GetTradingStatus") =>
+            (RequestClass::Market, true),
+        ("InstrumentsService", "TradingSchedules" | "Shares" | "Bonds" | "Etfs" | "Futures"
+            | "Currencies" | "ShareBy" | "BondBy" | "EtfBy" | "FutureBy" | "CurrencyBy") =>
+            (RequestClass::Reference, true),
+        ("MarketDataService", _) => (RequestClass::Market, false),
+        ("InstrumentsService", _) => (RequestClass::Reference, false),
+        _ => (RequestClass::Execution, false),
+    }
+}
+
 impl TBankClient {
     /// Creates a direct client. Token is never part of the URL or Debug output.
     pub fn new(environment: Environment, token: SecretString, timeout_secs: u64) -> anyhow::Result<Self> {
         let raw = token.expose_secret();
         ensure!(!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_graphic()), "invalid API token");
-        Ok(Self { http: transport(timeout_secs)?, environment, token, timeout_secs })
+        Ok(Self { http: transport(timeout_secs)?, environment, token, timeout_secs,
+            market_pacer: crate::common::RequestPacer::new(std::time::Duration::from_millis(250)),
+            reference_pacer: crate::common::RequestPacer::new(std::time::Duration::from_millis(500)),
+            execution_pacer: crate::common::RequestPacer::new(std::time::Duration::from_millis(250)) })
     }
 
     /// Opens a fixed-depth acknowledged exchange book session on the same environment.
@@ -767,8 +791,30 @@ impl TBankClient {
             ("content-type".to_owned(), "application/json".to_owned()),
         ]);
         // Do not propagate provider bodies or potentially sensitive transport errors.
-        let response = self.http.post(url, None, Some(headers), Some(serde_json::to_vec(&body)?), None, None)
-            .await.map_err(|_| anyhow::anyhow!("T-Bank transport failure"))?;
+        let (class, retryable) = request_policy(service, method);
+        let pacer = match class {
+            RequestClass::Market => &self.market_pacer,
+            RequestClass::Reference => &self.reference_pacer,
+            RequestClass::Execution => &self.execution_pacer,
+        };
+        let encoded = serde_json::to_vec(&body)?;
+        let mut retries = 0_u32;
+        let response = loop {
+            pacer.wait().await;
+            let response = self.http.post(url.clone(), None, Some(headers.clone()), Some(encoded.clone()), None, None)
+                .await.map_err(|_| anyhow::anyhow!("T-Bank transport failure"))?;
+            if matches!(response.status.as_u16(), 429 | 503) {
+                // Apply shared backpressure even for a non-retryable command.
+                // Never resubmit a mutation on ambiguous provider outcomes.
+                let delay = std::time::Duration::from_secs(1_u64 << (retries + 1));
+                pacer.defer(delay).await;
+                if retryable && retries < 3 {
+                    retries += 1;
+                    continue;
+                }
+            }
+            break response;
+        };
         ensure!(response.status.is_success(), "T-Bank HTTP {}", response.status.as_u16());
         ensure!(response.body.len() <= 32 * 1024 * 1024, "T-Bank response exceeds byte budget");
         Ok(response.body.to_vec())
@@ -938,6 +984,17 @@ mod tests {
         evidence.exchange = "MOEX".into();
         evidence.bytes.push(b' ');
         assert!(evidence.days().is_err());
+    }
+
+    #[test]
+    fn retries_are_explicitly_read_only() {
+        assert_eq!(request_policy("MarketDataService", "GetCandles"), (RequestClass::Market, true));
+        assert_eq!(request_policy("InstrumentsService", "TradingSchedules"), (RequestClass::Reference, true));
+        for method in ["PostOrder", "CancelOrder", "ReplaceOrder", "PostSandboxOrder", "SandboxPayIn"] {
+            assert_eq!(request_policy("SandboxService", method), (RequestClass::Execution, false));
+            assert_eq!(request_policy("OrdersService", method), (RequestClass::Execution, false));
+        }
+        assert_eq!(request_policy("MarketDataService", "UnknownMethod"), (RequestClass::Market, false));
     }
 
     #[test]
