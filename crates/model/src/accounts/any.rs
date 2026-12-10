@@ -359,6 +359,34 @@ mod tests {
     }
 
     #[rstest]
+    fn test_deferred_fee_receipt_survives_account_event_pruning(
+        cash_account_state: AccountState,
+    ) {
+        let currency = cash_account_state.balances[0].currency;
+        let mut account = AccountAny::try_from_state(cash_account_state).unwrap();
+        account.set_calculate_account_state(true);
+        let fee = Money::new(1.25, currency);
+        account.settle_deferred_commission("trade-pruned", fee, UnixNanos::from(1))
+            .unwrap().unwrap();
+        let mut latest = account.last_event().unwrap();
+        latest.info = None;
+        latest.event_id = UUID4::new();
+        latest.ts_event = UnixNanos::from(2);
+        latest.ts_init = latest.ts_event;
+        account.apply(latest.clone()).unwrap();
+        Account::purge_account_events(&mut account, UnixNanos::from(3), 0);
+        assert_eq!(account.events().len(), 2);
+        let mut restored = AccountAny::from_events(&account.events()).unwrap();
+        assert_eq!(restored.last_event().unwrap().event_id, latest.event_id);
+        assert_eq!(restored.deferred_commission_posting("trade-pruned"), Some(fee));
+        assert_eq!(restored.balances(), account.balances());
+        restored.set_calculate_account_state(true);
+        assert!(restored.settle_deferred_commission(
+            "trade-pruned", fee, UnixNanos::from(4),
+        ).unwrap().is_none());
+    }
+
+    #[rstest]
     fn test_from_events_single_cash_event(cash_account_state: AccountState) {
         let result = AccountAny::from_events(&[cash_account_state]);
         assert!(result.is_ok());
