@@ -1333,9 +1333,11 @@ impl DatedMixedModule {
             // A real broker may choose a different order.
             let mut candidates: Vec<_> = ledger.projection.positions()
                 .filter(|(_, position)| !position.quantity().is_zero()
-                    && position.currency() == self.opening.currency)
+                    && (position.currency() == self.opening.currency
+                        || position.treatment() == PositionTreatment::Spot))
                 .filter_map(|(id, position)| {
                     let priority = match position.treatment() {
+                        PositionTreatment::Spot if position.currency() != self.opening.currency => 3,
                         PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_) => 0,
                         PositionTreatment::PremiumOption if position.quantity() < Decimal::ZERO => 1,
                         PositionTreatment::Spot | PositionTreatment::PremiumOption => 2,
