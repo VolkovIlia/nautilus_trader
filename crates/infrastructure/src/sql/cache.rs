@@ -158,6 +158,24 @@ mod tests {
         assert_eq!(config.database, Some("nautilus".to_string()));
     }
 
+    #[test]
+    fn test_fee_settlement_lost_success_ack_fences_writer() {
+        let mut buffer = WriteBuffer::default();
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        drop(receiver);
+        acknowledge_fee_settlement(&mut buffer, reply, Ok(()));
+        assert!(buffer.first_write_failure.as_deref().unwrap().contains("acknowledgement receiver dropped"));
+    }
+
+    #[tokio::test]
+    async fn test_fee_settlement_delivered_success_ack_keeps_writer_healthy() {
+        let mut buffer = WriteBuffer::default();
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        acknowledge_fee_settlement(&mut buffer, reply, Ok(()));
+        receiver.await.unwrap().unwrap();
+        assert!(buffer.first_write_failure.is_none());
+    }
+
     #[tokio::test]
     async fn test_fee_settlement_rejects_after_failed_predecessor() {
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -899,6 +917,23 @@ async fn check_account_ownership(pool: &PgPool) -> Result<(), sqlx::Error> {
     ))
 }
 
+// A committed settlement whose receiver disappeared may not have been
+// published to the in-memory cache. Fence subsequent settlements until recovery.
+fn acknowledge_fee_settlement(
+    buffer: &mut WriteBuffer,
+    reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    result: anyhow::Result<()>,
+) {
+    if let Err(error) = &result {
+        buffer.first_write_failure.get_or_insert_with(|| format!("{error:#}"));
+    }
+    if matches!(reply.send(result), Err(Ok(()))) {
+        let message = "fee settlement committed but acknowledgement receiver dropped; reload canonical state";
+        buffer.first_write_failure.get_or_insert_with(|| message.to_owned());
+        log::error!("{message}");
+    }
+}
+
 async fn handle_query(
     maybe_msg: Option<WriteCommand>,
     buffer: &mut WriteBuffer,
@@ -941,10 +976,7 @@ async fn handle_query(
                     pool, trader_id, account, positions, previous_positions,
                 ).await
             };
-            if let Err(error) = &result {
-                buffer.first_write_failure.get_or_insert_with(|| format!("{error:#}"));
-            }
-            let _ = reply.send(result);
+            acknowledge_fee_settlement(buffer, reply, result);
             return ControlFlow::Continue(());
         }
         WriteCommand::Flush(reply) => {
