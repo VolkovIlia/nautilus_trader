@@ -1580,7 +1580,9 @@ impl ExecutionEngine {
                 && first.last_qty.checked_add(second.last_qty) == Some(report.last_qty),
             "invalid hedging execution fragments",
         );
-        if first.commission.is_some() && second.commission.is_some() {
+        if first.commission.is_some() && second.commission.is_some()
+            && !Self::needs_deferred_cash_posting(&cache, report)
+        {
             return Ok(Vec::new());
         }
         let mut source = source;
@@ -1654,7 +1656,8 @@ impl ExecutionEngine {
             }
             let fragments = position.fill_fragments(order_id, report.trade_id);
             if fragments.is_empty() || fragments.len() > 2
-                || fragments.iter().all(|fill| fill.commission.is_some())
+                || (fragments.iter().all(|fill| fill.commission.is_some())
+                    && !Self::needs_deferred_cash_posting(&cache, report))
                 || fragments.iter().any(|fill| {
                     fill.account_id != report.account_id
                         || fill.instrument_id != report.instrument_id
@@ -1692,6 +1695,19 @@ impl ExecutionEngine {
         self.commit_observed_fee_settlement(client_id, report, &[&position])?;
         self.publish_observed_fee_position(&position, prior_cycles, report);
         Ok(())
+    }
+
+    // A fully commissioned position is not necessarily a fully settled
+    // execution. Retry only when the calculated account lacks matching
+    // posting evidence; the commit path independently checks the original
+    // commission-free order event and rejects conflicting receipt amounts.
+    fn needs_deferred_cash_posting(cache: &Cache, report: &FillReport) -> bool {
+        cache.account(&report.account_id).is_some_and(|account| {
+            account.calculated_account_state()
+                && account.deferred_commission_posting(
+                    &Self::deferred_fee_key(report.instrument_id, report.trade_id),
+                ) != Some(report.commission)
+        })
     }
 
     // Prepare the cash posting before changing any positions. Keep broker
