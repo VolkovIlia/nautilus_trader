@@ -201,6 +201,34 @@ impl ExecutionFactIndex {
             .map(|(_, retained)| retained)
     }
 
+    /// Legacy reports may confirm a retained final fact, but cannot create or
+    /// upgrade one. Observation timestamps may differ; execution identity and
+    /// final financial authority must agree exactly.
+    pub(super) fn verified_final_report(
+        &self,
+        client_id: ClientId,
+        order_id: ClientOrderId,
+        report: &FillReport,
+    ) -> anyhow::Result<ExecutionFillFact> {
+        let (source, fact) = self.facts.get(&(report.account_id, report.instrument_id, report.trade_id))
+            .ok_or_else(|| anyhow::anyhow!("missing independently admitted execution fact"))?;
+        ensure!(*source == client_id
+            && fact.client_order_id.is_none_or(|id| id == order_id)
+            && report.client_order_id.is_none_or(|id| id == order_id)
+            && fact.venue_order_id == report.venue_order_id
+            && fact.order_side == report.order_side
+            && fact.last_qty == report.last_qty
+            && fact.last_px == report.last_px
+            && fact.liquidity_side == report.liquidity_side
+            && fact.venue_position_id == report.venue_position_id
+            && fact.ts_event == report.ts_event
+            && report.ts_event <= report.ts_init,
+            "legacy fill report conflicts with retained execution identity");
+        ensure!(fact.commission == FillCommission::Final(report.commission),
+            "legacy fill report lacks matching final commission authority");
+        Ok(fact.clone())
+    }
+
     /// Deterministic recovery order, distinct from storage key order.
     pub(super) fn recovery_rows(&self) -> Vec<(ClientId, ExecutionFillFact)> {
         let mut rows = self.checkpoint();

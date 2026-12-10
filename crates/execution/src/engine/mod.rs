@@ -1845,7 +1845,8 @@ impl ExecutionEngine {
             })
         };
         if ready {
-            self.reconcile_fill_report(&report);
+            // The canonical fact already passed durable admission.
+            self.reconcile_verified_fill_report(&report);
         } else if let Err(error) = self.finalize_observed_position_fee(client_id, &report) {
             log::warn!("Deferred execution fee reconciliation: {error:#}");
         }
@@ -2770,6 +2771,16 @@ impl ExecutionEngine {
     /// Replayed fills update their orders only when a cached synthetic correction already covers
     /// them. Standalone reports check all strategies for the instrument and account.
     pub fn reconcile_fill_report(&mut self, report: &FillReport) {
+        if let Err(error) = self.verify_fact_backed_reports(None, std::slice::from_ref(report)) {
+            log::warn!("Legacy fill report rejected for {}: {error:#}", report.trade_id);
+            return;
+        }
+        self.reconcile_verified_fill_report(report);
+    }
+
+    // Only the fact-application path or the legacy-report preflight may
+    // enter this implementation.
+    fn reconcile_verified_fill_report(&mut self, report: &FillReport) {
         msgbus::publish_any(
             MessagingSwitchboard::reconciliation_raw_fill_report_topic(),
             report,
@@ -2855,6 +2866,96 @@ impl ExecutionEngine {
         }
     }
 
+    // Resolve ownership without using an untrusted report to claim a new
+    // order. Detect either alias pointing to a fact-gated client even when
+    // the report supplies a conflicting account or instrument.
+    fn fact_gated_report_owner(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        client_order_id: Option<ClientOrderId>,
+        venue_order_id: VenueOrderId,
+    ) -> anyhow::Result<Option<(ClientId, ClientOrderId)>> {
+        let cache = self.cache.borrow();
+        let mapped = cache.client_order_id(&venue_order_id).copied();
+        let gated_scope = self.clients.values().any(|client|
+            client.requires_durable_execution_facts() && client.account_id == account_id
+                && client.handles_order_venue(instrument_id.venue));
+        let gated_owner = [client_order_id, mapped].into_iter().flatten().any(|order_id|
+            cache.client_id(&order_id).and_then(|id| self.clients.get(id))
+                .is_some_and(|client| client.requires_durable_execution_facts()));
+        if !gated_scope && !gated_owner {
+            return Ok(None);
+        }
+        anyhow::ensure!(client_order_id.is_none() || mapped.is_none() || client_order_id == mapped,
+            "conflicting fact-gated order aliases");
+        let order_id = client_order_id.or(mapped)
+            .ok_or_else(|| anyhow::anyhow!("fact-gated report requires a retained native order"))?;
+        let order = cache.order(&order_id)
+            .ok_or_else(|| anyhow::anyhow!("fact-gated report cannot bootstrap an external order"))?;
+        let client_id = cache.client_id(&order_id).copied()
+            .ok_or_else(|| anyhow::anyhow!("fact-gated report requires retained client ownership"))?;
+        let client = self.clients.get(&client_id)
+            .ok_or_else(|| anyhow::anyhow!("fact-gated report source is not registered"))?;
+        anyhow::ensure!(client.requires_durable_execution_facts()
+            && client.account_id == account_id && client.handles_order_venue(instrument_id.venue)
+            && order.account_id() == Some(account_id) && order.instrument_id() == instrument_id
+            && order.venue_order_id().is_none_or(|id| id == venue_order_id),
+            "fact-gated report conflicts with native order ownership");
+        Ok(Some((client_id, order_id)))
+    }
+
+    // Validate the entire protected bundle before any acceptance, fill, or
+    // terminal status mutation. Even restored facts must pass the durable
+    // barrier again; legacy v1 checkpoints alone are not acknowledgements.
+    fn verify_fact_backed_reports(
+        &mut self,
+        order_report: Option<&OrderStatusReport>,
+        fills: &[FillReport],
+    ) -> anyhow::Result<()> {
+        if fills.is_empty() {
+            return Ok(());
+        }
+        let bundle_owner = order_report.map(|report| self.fact_gated_report_owner(
+            report.account_id, report.instrument_id, report.client_order_id, report.venue_order_id,
+        )).transpose()?.flatten();
+        let mut source = None;
+        let mut facts = Vec::new();
+        for fill in fills {
+            let owner = self.fact_gated_report_owner(
+                fill.account_id, fill.instrument_id, fill.client_order_id, fill.venue_order_id,
+            )?;
+            if order_report.is_some() {
+                anyhow::ensure!(bundle_owner == owner,
+                    "legacy bundle crosses fact-gated order ownership");
+            }
+            let Some((client_id, order_id)) = owner else { continue; };
+            if let Some(report) = order_report {
+                anyhow::ensure!(fill.account_id == report.account_id
+                    && fill.instrument_id == report.instrument_id
+                    && fill.venue_order_id == report.venue_order_id
+                    && Some(fill.order_side) == report.order_side,
+                    "legacy bundle fill conflicts with order report identity");
+            }
+            {
+                let cache = self.cache.borrow();
+                let order = cache.order(&order_id)
+                    .ok_or_else(|| anyhow::anyhow!("missing fact-gated order"))?;
+                anyhow::ensure!(order.order_side() == fill.order_side,
+                    "legacy fill conflicts with native order side");
+            }
+            anyhow::ensure!(source.is_none_or(|id| id == client_id),
+                "legacy fill bundle contains multiple execution sources");
+            source = Some(client_id);
+            facts.push(self.execution_facts.verified_final_report(client_id, order_id, fill)?);
+        }
+        if let Some(client_id) = source {
+            let batch = nautilus_common::messages::execution::ExecutionFactBatch { client_id, facts };
+            self.admit_execution_facts(&batch)?;
+        }
+        Ok(())
+    }
+
     fn raised_order_for_reconciliation_overfill(
         &mut self,
         order: &OrderAny,
@@ -2937,6 +3038,10 @@ impl ExecutionEngine {
         fills: &[FillReport],
         is_snapshot: bool,
     ) {
+        if let Err(error) = self.verify_fact_backed_reports(Some(report), fills) {
+            log::warn!("Legacy order/fill bundle rejected for {}: {error:#}", report.venue_order_id);
+            return;
+        }
         msgbus::publish_any(
             MessagingSwitchboard::reconciliation_raw_order_status_report_topic(),
             report,
@@ -7873,6 +7978,64 @@ mod tests {
 
     // Engine holding one accepted BUY 100 limit order O-NACK (venue V-NACK), with a recorder of
     // every event republished on the fill-declined topics
+    #[rstest]
+    fn fact_gated_legacy_reports_cannot_bypass_admission() {
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-NACK");
+        let venue_order_id = VenueOrderId::from("V-NACK");
+        engine.register_client(Box::new(stubs::StubExecutionClient::new(
+            client_id, account_id, instrument.id().venue, OmsType::Netting, None,
+        ).with_durable_execution_facts())).unwrap();
+        engine.cache.borrow_mut().claim_order_clients(&[(order_id, client_id)]).unwrap();
+        let at = engine.cache.borrow().order(&order_id).unwrap().ts_last();
+        let fact = ExecutionFillFact {
+            account_id, instrument_id: instrument.id(), venue_order_id,
+            trade_id: TradeId::from("T-GATED-A"), order_side: OrderSide::Buy,
+            last_qty: Quantity::from(40), last_px: Price::from("1.00000"),
+            commission: FillCommission::Final(Money::new(1.0, instrument.quote_currency())),
+            liquidity_side: LiquiditySide::Taker, client_order_id: Some(order_id),
+            venue_position_id: None, ts_event: at, ts_init: at,
+        };
+        let report = fact.clone().into_final_report().unwrap();
+        let status = {
+            let cache = engine.cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            OrderStatusReport::new(account_id, instrument.id(), Some(order_id), venue_order_id,
+                Some(order.order_side()), order.order_type(), order.time_in_force(),
+                OrderStatus::PartiallyFilled, order.quantity(), Quantity::from(40),
+                at, at, at, None).with_price(Price::from("1.00000"))
+        };
+        engine.reconcile_fill_report(&report);
+        engine.reconcile_order_with_fills(&status, std::slice::from_ref(&report));
+        assert!(engine.cache.borrow().order(&order_id).unwrap().filled_qty().is_zero());
+        let mut pending = fact.clone();
+        pending.commission = FillCommission::Unknown;
+        engine.admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            client_id, facts: vec![pending],
+        }).unwrap();
+        engine.reconcile_fill_report(&report);
+        assert!(engine.cache.borrow().order(&order_id).unwrap().filled_qty().is_zero());
+
+        engine.admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            client_id, facts: vec![fact],
+        }).unwrap();
+        let mut changed = report.clone();
+        changed.commission = Money::new(2.0, instrument.quote_currency());
+        engine.reconcile_fill_report(&changed);
+        let mut missing = report.clone();
+        missing.trade_id = TradeId::from("T-GATED-B");
+        engine.reconcile_order_with_fills(&status, &[report.clone(), missing]);
+        engine.reconcile_order_with_fills(&status, &[report.clone(), report.clone()]);
+        assert!(engine.cache.borrow().order(&order_id).unwrap().filled_qty().is_zero());
+        engine.reconcile_order_with_fills(&status, std::slice::from_ref(&report));
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().filled_qty(), Quantity::from(40));
+        engine.reconcile_fill_report(&report);
+        assert_eq!(engine.cache.borrow().order(&order_id).unwrap().filled_qty(), Quantity::from(40));
+    }
+
     #[rstest]
     fn retained_lifecycle_recovers_submitted_order_once_and_rejects_missing_trade() {
         use nautilus_model::reports::{ExecutionFillFact, FillCommission};

@@ -175,6 +175,15 @@ pub trait ExecutionClient {
         false
     }
 
+    /// Whether legacy fill reports must be backed by an independently admitted
+    /// execution fact with a final commission before they can change state.
+    ///
+    /// Clients opting into this contract must publish their facts before fill
+    /// reports. This does not change legacy behavior for other venues.
+    fn requires_durable_execution_facts(&self) -> bool {
+        false
+    }
+
     /// Returns whether this client can execute orders for the given instrument venue.
     ///
     /// Single-venue clients should use the default behavior. Routing execution providers can

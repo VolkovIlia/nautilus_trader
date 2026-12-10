@@ -153,6 +153,7 @@ impl ExecutionClient for TBankReconciliationClient{
     }
     fn retain_unresolved_submissions(&self)->bool{true}
     fn requires_authoritative_fills(&self)->bool{true}
+    fn requires_durable_execution_facts(&self)->bool{true}
     fn provides_bulk_position_coverage(&self,_:InstrumentId)->bool{false}
     fn generate_account_state(&self,_:Vec<AccountBalance>,_:Vec<MarginBalance>,_:bool,
         _:UnixNanos,_:Option<Params>)->anyhow::Result<()>{blocked()}

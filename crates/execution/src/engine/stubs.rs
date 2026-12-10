@@ -70,6 +70,7 @@ pub struct StubExecutionClient {
     handles_all_order_venues: bool,
     settles_contract_expirations: bool,
     allows_reconciliation_overfill: bool,
+    requires_durable_execution_facts: bool,
     submit_order_error: Option<String>,
     submit_order_list_error: Option<String>,
 }
@@ -106,6 +107,7 @@ impl StubExecutionClient {
             handles_all_order_venues: false,
             settles_contract_expirations: false,
             allows_reconciliation_overfill: false,
+            requires_durable_execution_facts: false,
             submit_order_error: None,
             submit_order_list_error: None,
         }
@@ -155,6 +157,13 @@ impl StubExecutionClient {
     #[must_use]
     pub fn with_allows_reconciliation_overfill(mut self) -> Self {
         self.allows_reconciliation_overfill = true;
+        self
+    }
+
+    /// Configures this stub as an execution-fact-gated client.
+    #[must_use]
+    pub fn with_durable_execution_facts(mut self) -> Self {
+        self.requires_durable_execution_facts = true;
         self
     }
 
@@ -262,6 +271,14 @@ impl ExecutionClient for StubExecutionClient {
 
     fn allows_reconciliation_overfill(&self, _order: &OrderAny, _report: &FillReport) -> bool {
         self.allows_reconciliation_overfill
+    }
+
+    fn requires_authoritative_fills(&self) -> bool {
+        self.requires_durable_execution_facts
+    }
+
+    fn requires_durable_execution_facts(&self) -> bool {
+        self.requires_durable_execution_facts
     }
 
     fn oms_type(&self) -> OmsType {
