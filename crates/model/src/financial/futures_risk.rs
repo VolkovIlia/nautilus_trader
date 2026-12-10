@@ -414,14 +414,10 @@ impl FuturesOrderReservations {
             FinancialAction::ExternalCash { money, .. } => money.amount_nanos > 0,
             _ => false,
         };
-        // A gross dividend receipt or cash-neutral entitlement is not new
-        // trading exposure. Allow it during an initial-margin shortfall only
-        // if the transition does not debit any wallet or increase requirements.
+        // Nondebit corporate rights are not new trading exposure.
         let dividend_claim = match &event.action {
-            FinancialAction::DetachRight(right) if right.kind == super::RightKind::Dividend =>
-                Some(right.claim_id.clone()),
-            FinancialAction::PayRight(payment) if payment.kind == super::RightKind::Dividend =>
-                Some(payment.claim_id.clone()),
+            FinancialAction::DetachRight(right) => Some(right.claim_id.clone()),
+            FinancialAction::PayRight(payment) => Some(payment.claim_id.clone()),
             _ => None,
         };
         let mut staged = projection.clone();
