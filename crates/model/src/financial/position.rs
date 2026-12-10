@@ -654,6 +654,43 @@ mod tests {
     }
 
     #[test]
+    fn staged_principal_redemption_conserves_basis_for_long_and_short_positions() {
+        let bond = |nominal| terms(QuoteConvention::CleanPercent {
+            nominal: d(nominal), nominal_currency: rub(), nominal_fx: None,
+        });
+        let initial = bond("1000");
+        for sign in [1_i128, -1_i128] {
+            let empty = FinancialPosition::empty(instrument(), PositionTreatment::Bond, rub());
+            let quantity = if sign > 0 { d("2") } else { d("-2") };
+            let (mut position, opening) = empty.prepare_fill(initial, "open", at(1),
+                quantity, d("90"), Some(Decimal::ZERO), cash(rub(), 0)).unwrap();
+            let original = position.original_basis();
+            let mut net_cash = opening.consideration.amount_nanos;
+            let mut prior = initial;
+            for (clock, nominal, paid) in [
+                (2_u64, "667", 666_000_000_000_i128),
+                (3, "113", 1_108_000_000_000),
+                (4, "0", 200_000_000_000),
+            ] {
+                let next_terms = bond(nominal);
+                let (next, effect) = position.prepare_principal(prior, next_terms, at(clock),
+                    cash(rub(), sign * paid)).unwrap();
+                net_cash += effect.consideration.amount_nanos;
+                assert_eq!(next.realized(rub()) - next.clean_basis(), net_cash);
+                assert_eq!(next.original_basis(), original);
+                assert_eq!(next.accrued_basis(), 0);
+                assert_eq!(next.quantity(), if nominal == "0" { Decimal::ZERO } else { quantity });
+                position = next;
+                prior = next_terms;
+            }
+            assert_eq!(position.clean_basis(), 0);
+            assert_eq!(position.realized(rub()), sign * 174_000_000_000);
+            assert!(position.prepare_principal(bond("113"), prior, at(5),
+                cash(rub(), 0)).is_err());
+        }
+    }
+
+    #[test]
     fn principal_returns_basis_proportionally_without_repricing_original() {
         let old = terms(QuoteConvention::CleanPercent { nominal: d("1000"),
             nominal_currency: rub(), nominal_fx: None });
