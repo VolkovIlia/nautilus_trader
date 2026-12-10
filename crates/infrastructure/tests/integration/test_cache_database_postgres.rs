@@ -4433,6 +4433,23 @@ mod serial_tests {
                 &database.pool, trader, &draft, UnixNanos::from(5),
             ).await.unwrap();
             assert_eq!(rehearsed.balances[0].total, Money::from("92 USD"));
+            let fact_prefix = format!("cache-database:trader:{}:{trader}:general:execution.fee_correction.fact.v1:",
+                trader.as_str().len());
+            let logical = nautilus_common::cache::execution_fact_storage_key_for(
+                account_id, draft.instrument_id, trade_id,
+            );
+            let correction_key = format!("{fact_prefix}{logical}");
+            let original_key = format!("cache-database:trader:{}:{trader}:general:{logical}", trader.as_str().len());
+            let original_bytes: Vec<u8> = sqlx::query_scalar("SELECT value FROM general WHERE id = $1")
+                .bind(&original_key).fetch_one(&database.pool).await.unwrap();
+            let original: (ClientId, nautilus_model::reports::ExecutionFillFact) =
+                serde_json::from_slice(&original_bytes).unwrap();
+            assert_eq!(original.1.commission, nautilus_model::reports::FillCommission::Final(fee));
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM general WHERE starts_with(id, $1)")
+                .bind(&fact_prefix).fetch_one(&database.pool).await.unwrap();
+            assert_eq!(count, 0);
+            assert!(DatabaseQueries::add(&database.pool, correction_key.clone(), vec![1]).await.is_err());
+            assert!(DatabaseQueries::delete(&database.pool, &correction_key).await.is_err());
             assert_eq!(DatabaseQueries::load_account_events(&database.pool, &account_id, &trader)
                 .await.unwrap().len(), expected_events);
             for (id, original) in &recovered.cache.positions {
@@ -4443,12 +4460,15 @@ mod serial_tests {
             // receipt and first corrected position have been written.
             sqlx::raw_sql(r#"
                 CREATE TABLE fee_correction_rehearsal_before AS SELECT id, replay_state FROM "position";
-                CREATE FUNCTION fee_correction_rehearsal_fail() RETURNS trigger LANGUAGE plpgsql AS $
+                CREATE FUNCTION fee_correction_rehearsal_fail() RETURNS trigger LANGUAGE plpgsql AS $fee_correction$
                 BEGIN
                     IF NEW.id = 'P-PG-FEE-B' THEN
                         IF NOT EXISTS (
                             SELECT 1 FROM account_event
                             WHERE info->'execution.fee_correction.v1' IS NOT NULL
+                        ) OR NOT EXISTS (
+                            SELECT 1 FROM general
+                            WHERE strpos(id, ':general:execution.fee_correction.fact.v1:') > 0
                         ) OR NOT EXISTS (
                             SELECT 1 FROM "position" p
                             JOIN fee_correction_rehearsal_before b USING (id)
@@ -4460,7 +4480,7 @@ mod serial_tests {
                         RAISE EXCEPTION 'injected correction rehearsal failure';
                     END IF;
                     RETURN NEW;
-                END $;
+                END $fee_correction$;
                 CREATE TRIGGER fee_correction_rehearsal_failure BEFORE UPDATE ON "position"
                     FOR EACH ROW EXECUTE FUNCTION fee_correction_rehearsal_fail();
             "#).execute(&database.pool).await.unwrap();
@@ -4474,6 +4494,12 @@ mod serial_tests {
             "#).execute(&database.pool).await.unwrap();
             let error = result.unwrap_err();
             assert!(format!("{error:#}").contains("injected correction rehearsal failure"), "{error:#}");
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM general WHERE starts_with(id, $1)")
+                .bind(&fact_prefix).fetch_one(&database.pool).await.unwrap();
+            assert_eq!(count, 0);
+            let durable_original: Vec<u8> = sqlx::query_scalar("SELECT value FROM general WHERE id = $1")
+                .bind(&original_key).fetch_one(&database.pool).await.unwrap();
+            assert_eq!(durable_original, original_bytes);
             let retained = DatabaseQueries::revalidate_staged_fee_correction(
                 &database.pool, trader, &draft,
             ).await.unwrap();

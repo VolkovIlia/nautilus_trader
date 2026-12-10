@@ -41,7 +41,7 @@ use nautilus_model::{
     },
     orders::{Order, OrderAny},
     position::{Position, PositionReplayEvent},
-    reports::{ExecutionFeeCorrectionDraft, ExecutionFillFact, FillCommission, deferred_execution_fee_key},
+    reports::{ExecutionFeeCorrectionDraft, ExecutionFeeCorrectionFact, ExecutionFillFact, FillCommission, deferred_execution_fee_key},
     types::{Currency, Money},
 };
 #[cfg(feature = "defi")]
@@ -83,6 +83,13 @@ pub(super) const CACHE_DATABASE_KEY_PREFIX: &str = "cache-database:";
 const TRADER_KEY_PREFIX: &str = "trader:";
 const GENERAL_KEY_PREFIX: &str = "general:";
 const FEE_CORRECTION_STAGE_PREFIX: &str = "execution.fee_correction.stage.v1:";
+const FEE_CORRECTION_FACT_PREFIX: &str = "execution.fee_correction.fact.v1:";
+
+fn reserved_fee_correction_key(key: &str) -> bool {
+    [FEE_CORRECTION_STAGE_PREFIX, FEE_CORRECTION_FACT_PREFIX].iter()
+        .any(|prefix| key.starts_with(*prefix)
+            || scoped_general_key(key).is_some_and(|logical| logical.starts_with(*prefix)))
+}
 
 macro_rules! select_instruments {
     () => {
@@ -199,9 +206,8 @@ impl DatabaseQueries {
     ///
     /// Returns an error if the INSERT or UPDATE operation fails.
     pub async fn add(pool: &PgPool, key: String, value: Vec<u8>) -> anyhow::Result<()> {
-        anyhow::ensure!(!key.starts_with(FEE_CORRECTION_STAGE_PREFIX)
-            && !scoped_general_key(&key).is_some_and(|logical| logical.starts_with(FEE_CORRECTION_STAGE_PREFIX)),
-            "fee correction stages require the dedicated transactional path");
+        anyhow::ensure!(!reserved_fee_correction_key(&key),
+            "fee correction records require the dedicated transactional path");
         if let Some(logical_key) = scoped_general_key(&key)
             && logical_key.starts_with("execution.fact_index.v2:")
         {
@@ -317,9 +323,8 @@ impl DatabaseQueries {
         anyhow::ensure!(!key.starts_with("execution.fact_index.v2:")
             && !scoped_general_key(key).is_some_and(|logical| logical.starts_with("execution.fact_index.v2:")),
             "retained execution facts cannot be deleted individually");
-        anyhow::ensure!(!key.starts_with(FEE_CORRECTION_STAGE_PREFIX)
-            && !scoped_general_key(key).is_some_and(|logical| logical.starts_with(FEE_CORRECTION_STAGE_PREFIX)),
-            "fee correction stages cannot be deleted individually");
+        anyhow::ensure!(!reserved_fee_correction_key(key),
+            "fee correction records cannot be deleted individually");
         Self::delete_general(pool, key).await
     }
 
@@ -2350,6 +2355,13 @@ impl DatabaseQueries {
         let positions = Self::load_positions_on(&mut transaction, &trader_id).await?;
         let accounts = Self::load_accounts_on(&mut transaction, &trader_id).await?;
         let orders = Self::load_orders_on(&mut transaction, &trader_id).await?;
+        let correction_prefix = format!("{}{FEE_CORRECTION_FACT_PREFIX}", trader_general_key_prefix(trader_id));
+        anyhow::ensure!(!general.iter().any(|row| row.id.starts_with(&correction_prefix)
+            || row.id.starts_with(FEE_CORRECTION_FACT_PREFIX))
+            && !accounts.iter().any(|account| account.events_ref().iter().any(|event|
+                event.info.as_ref().is_some_and(|info| info.contains_key(
+                    nautilus_model::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY)))),
+            "committed fee correction recovery is not activated; explicit reconciliation required");
         let order_position =
             Self::load_index_order_position_on(&mut transaction, &trader_id).await?;
         let order_client =
@@ -3018,6 +3030,13 @@ impl DatabaseQueries {
             trader_general_key_prefix(trader_id), account.len(), instrument.len(), order.len())
     }
 
+    // Unique per original execution, independent of evidence digest/order.
+    // The immutable raw fact remains at its existing storage key.
+    fn fee_correction_fact_key(trader_id: TraderId, fact: &ExecutionFillFact) -> String {
+        format!("{}{FEE_CORRECTION_FACT_PREFIX}{}", trader_general_key_prefix(trader_id),
+            execution_fact_storage_key_for(fact.account_id, fact.instrument_id, fact.trade_id))
+    }
+
     /// Atomically retain the original native executions, facts, account
     /// predecessor and corrected replay projections for an entire order.
     /// No authoritative account, order or position is updated by staging.
@@ -3132,6 +3151,18 @@ impl DatabaseQueries {
             && plan.previous_event_id == stage.account_predecessor.event_id,
             "fee correction receipt differs from staged evidence");
 
+        let correction_facts = ExecutionFeeCorrectionFact::prepare_batch(
+            draft, &stage.original_facts, receipt.event_id, ts_init,
+        )?;
+        // Never replace an existing correction or rewrite original facts.
+        // Overlapping evidence on the same trade requires explicit reconciliation.
+        for record in &correction_facts {
+            let key = Self::fee_correction_fact_key(trader_id, &record.original);
+            let inserted = sqlx::query("INSERT INTO general (id, value) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING")
+                .bind(&key).bind(serde_json::to_vec(record)?)
+                .execute(&mut **transaction).await?;
+            anyhow::ensure!(inserted.rows_affected() == 1, "execution already has a fee correction record");
+        }
         Self::insert_account_event(transaction, receipt.clone(), &trader_id, true).await?;
         for position in &stage.corrected_positions {
             Self::insert_position_snapshot(transaction, position.clone()).await?;
@@ -3163,6 +3194,25 @@ impl DatabaseQueries {
                 .fetch_one(&mut **transaction).await?;
             anyhow::ensure!(replay.is_some() && replay == position.replay_state,
                 "fee correction position readback mismatch");
+        }
+        for expected in &correction_facts {
+            let original_key = format!("{}{}", trader_general_key_prefix(trader_id),
+                execution_fact_storage_key_for(expected.original.account_id,
+                    expected.original.instrument_id, expected.original.trade_id));
+            let original_bytes: Vec<u8> = sqlx::query_scalar("SELECT value FROM general WHERE id = $1")
+                .bind(original_key).fetch_one(&mut **transaction).await?;
+            let (source, original): (ClientId, ExecutionFillFact) = serde_json::from_slice(&original_bytes)?;
+            let key = Self::fee_correction_fact_key(trader_id, &original);
+            let bytes: Vec<u8> = sqlx::query_scalar("SELECT value FROM general WHERE id = $1")
+                .bind(key).fetch_one(&mut **transaction).await?;
+            let stored: ExecutionFeeCorrectionFact = serde_json::from_slice(&bytes)?;
+            anyhow::ensure!(serde_json::to_value(&stored)? == serde_json::to_value(expected)?
+                && stored.account_event_id == receipt.event_id,
+                "fee correction fact readback differs from staged record");
+            let projection = stored.financial_projection(source, &original)?;
+            anyhow::ensure!(projection.same_execution(&original)
+                && projection.commission == FillCommission::Final(expected.corrected_fee),
+                "fee correction projection readback mismatch");
         }
         Ok(receipt)
     }
