@@ -408,6 +408,12 @@ impl FuturesOrderReservations {
                     "mixed principal requires settled title and canceled instrument orders");
                 true
             }
+            FinancialAction::SecurityExchange { source, target, .. } => {
+                ensure!(!self.open.values().any(|o| o.instrument == *source || o.instrument == *target)
+                    && !self.cash_open.values().any(|o| o.instrument == *source || o.instrument == *target),
+                    "cancel source and successor orders before security exchange");
+                true
+            }
             FinancialAction::StockSplit { instrument, .. } => {
                 ensure!(!self.open.values().any(|order| order.instrument == *instrument)
                     && !self.cash_open.values().any(|order| order.instrument == *instrument),
