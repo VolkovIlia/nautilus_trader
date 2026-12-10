@@ -1183,7 +1183,11 @@ impl ExecutionEngine {
                 return;
             }
             if let Some(position) = cache.position(&position_id) {
-                if !position.is_open() || position.account_id != fact.account_id
+                let retained_netting = self.config.carry_replay_events_on_reopen
+                    && cache.oms_type(&position_id) == Some(OmsType::Netting)
+                    && cache.resolve_oms_type(order.strategy_id(), Some(client_id)) == OmsType::Netting;
+                if (!position.is_open() && (!retained_netting || order.is_reduce_only()))
+                    || position.account_id != fact.account_id
                     || position.instrument_id != fact.instrument_id
                     || (position.is_opposite_side(fact.order_side)
                         && fact.last_qty > position.quantity
@@ -1192,7 +1196,9 @@ impl ExecutionEngine {
                             || cache.oms_type(&position_id) != Some(OmsType::Netting)
                             || cache.resolve_oms_type(order.strategy_id(), Some(client_id)) != OmsType::Netting))
                     || (order.is_reduce_only() && !position.is_opposite_side(fact.order_side))
-                    || position.replay_closed_cycles().map_or(true, |cycles| !cycles.is_empty())
+                    || (!retained_netting
+                        && position.replay_closed_cycles().map_or(true, |cycles| !cycles.is_empty()))
+                    || position.has_replay_trade_id(fact.trade_id)
                 {
                     return;
                 }
