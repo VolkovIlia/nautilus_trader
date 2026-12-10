@@ -1415,15 +1415,15 @@ impl ExecutionEngine {
                 return;
             }
             let Some(instrument) = cache.instrument(&fact.instrument_id) else { return; };
-            if !matches!(instrument, InstrumentAny::Equity(_))
+            if !matches!(&*instrument, InstrumentAny::Equity(_))
                 || !cache.account(&fact.account_id).is_some_and(|account| {
                     matches!(&*account, nautilus_model::accounts::AccountAny::Cash(_) | nautilus_model::accounts::AccountAny::Margin(_))
-                        && !account.calculated_account_state()
+                        && (!account.calculated_account_state() || !cache.has_backing())
                 })
             {
-                // Broker-reported balances remain authoritative. Calculated
-                // accounts require an idempotent fee-only cash posting before
-                // accepting nonfinal fees into native positions.
+                // Calculated accounts can settle deferred fees in memory.
+                // Persistent accounts remain fenced until the account/position
+                // write protocol guarantees recovery of fee posting evidence.
                 return;
             }
             let oms_type = cache.resolve_oms_type(order.strategy_id(), Some(client_id));
