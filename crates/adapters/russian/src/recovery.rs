@@ -638,6 +638,19 @@ mod tests{
         assert!(verify_deferred_position_fragments(&source,&report,[&settled]).is_err());
         settled.causation_id=Some(source.event_id);
         assert!(verify_deferred_position_fragments(&source,&report,[&settled]).is_ok());
+
+        let mut captured=RecoveryFeeEvidence::default();
+        assert!(captured.verify_fill(&source,&report).is_err());
+        captured.fragments.insert((source.client_order_id,source.trade_id),vec![settled.clone()]);
+        assert!(captured.verify_fill(&source,&report).is_ok());
+        let mut changed=report.clone();
+        changed.commission=Money::zero(currency);
+        assert!(captured.verify_fill(&source,&changed).is_err());
+        let mut duplicate=settled.clone();
+        duplicate.commission=None;
+        captured.fragments.insert((source.client_order_id,source.trade_id),vec![duplicate]);
+        assert!(captured.verify_fill(&source,&report).is_err());
+
         settled.commission=Some(Money::zero(currency));
         assert!(verify_deferred_position_fragments(&source,&report,[&settled]).is_err());
     }
