@@ -22,6 +22,20 @@
 
 pub mod config;
 mod execution_facts;
+
+/// Native evidence of execution application, independent of database durability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionFactApplicationState {
+    /// No matching native order execution has been verified.
+    Pending,
+    /// Order execution exists, but position evidence is incomplete or inconsistent.
+    Applied,
+    /// Position quantity is evidenced, but final fee settlement is not.
+    FeePending,
+    /// Matching position fragments contain the authoritative final commission.
+    Settled,
+}
+
 pub mod position;
 pub mod settlement;
 pub mod stubs;
@@ -1144,6 +1158,83 @@ impl ExecutionEngine {
             }) {
                 self.apply_retained_execution_fact(client_id, &fact);
             }
+        }
+    }
+
+    /// Inspect native execution evidence instead of inferring successful
+    /// application from observation admission or a cache write.
+    /// The returned state concerns in-memory evidence, not durable settlement.
+    #[must_use]
+    pub fn execution_fact_application_state(
+        &self,
+        client_id: ClientId,
+        fact: &nautilus_model::reports::ExecutionFillFact,
+    ) -> ExecutionFactApplicationState {
+        use ExecutionFactApplicationState::{Pending, Applied, FeePending, Settled};
+        use nautilus_model::reports::FillCommission;
+        let cache = self.cache.borrow();
+        let Some(order_id) = fact.client_order_id
+            .or_else(|| cache.client_order_id(&fact.venue_order_id).copied())
+        else { return Pending; };
+        let Some(order) = cache.order(&order_id) else { return Pending; };
+        if cache.client_id(&order_id) != Some(&client_id)
+            || order.account_id() != Some(fact.account_id)
+            || order.instrument_id() != fact.instrument_id
+            || order.venue_order_id() != Some(fact.venue_order_id)
+            || order.order_side() != fact.order_side
+        {
+            return Pending;
+        }
+        let Some(source) = order.events().into_iter().find_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.trade_id == fact.trade_id => Some(fill.clone()),
+            _ => None,
+        }) else { return Pending; };
+        if source.last_qty != fact.last_qty || source.last_px != fact.last_px
+            || source.ts_event != fact.ts_event
+        {
+            return Pending;
+        }
+        let mut quantity = Quantity::zero(fact.last_qty.precision);
+        let mut commission: Option<Money> = None;
+        let mut missing_fee = false;
+        let mut seen = std::collections::HashSet::new();
+        for position in cache.positions(
+            None, Some(&fact.instrument_id), None, Some(&fact.account_id), None,
+        ) {
+            for fragment in position.fill_fragments(order_id, fact.trade_id) {
+                if fragment.event_id != source.event_id
+                    && fragment.causation_id != Some(source.event_id)
+                {
+                    continue;
+                }
+                if !seen.insert(fragment.event_id)
+                    || fragment.last_px != fact.last_px
+                    || fragment.order_side != fact.order_side
+                    || fragment.ts_event != fact.ts_event
+                    || fragment.account_id != fact.account_id
+                    || fragment.instrument_id != fact.instrument_id
+                    || fragment.venue_order_id != fact.venue_order_id
+                {
+                    return Applied;
+                }
+                let Some(total) = quantity.checked_add(fragment.last_qty) else { return Applied; };
+                quantity = total;
+                match (commission, fragment.commission) {
+                    (_, None) => missing_fee = true,
+                    (None, Some(fee)) => commission = Some(fee),
+                    (Some(total), Some(fee)) => {
+                        let Some(sum) = total.checked_add(fee) else { return Applied; };
+                        commission = Some(sum);
+                    }
+                }
+            }
+        }
+        if quantity != fact.last_qty {
+            return Applied;
+        }
+        match fact.commission {
+            FillCommission::Final(fee) if !missing_fee && commission == Some(fee) => Settled,
+            _ => FeePending,
         }
     }
 
