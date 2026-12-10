@@ -22,7 +22,7 @@ use rust_decimal::Decimal;
 
 use crate::{identifiers::InstrumentId, types::Currency};
 
-use super::{accrual::{DayCount, count_days}, arithmetic::{allocate, scaled}};
+use super::{accrual::{DayCount, count_days}, arithmetic::{allocate, rescale, scaled}};
 
 /// Exact settlement money in integer nanounits, independent of currency display precision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -36,8 +36,8 @@ impl ExactMoney {
     /// Rejects overflow or a result requiring rounding to nanounits.
     pub fn convert_at_rate(self, quote: Currency, rate: Decimal) -> anyhow::Result<Self> {
         ensure!(quote != self.currency && rate > Decimal::ZERO, "invalid explicit FX conversion");
-        let units = Decimal::try_from_i128_with_scale(self.amount_nanos, 9)?;
-        Ok(Self { currency: quote, amount_nanos: scaled(&[units, rate], &[], 9)? })
+        // The amount is already in nanounits: keep its full i128 range.
+        Ok(Self { currency: quote, amount_nanos: rescale(self.amount_nanos, &[rate], &[])? })
     }
 
     /// Allocates an existing basis using ties-to-even; the last close consumes the residual.
@@ -595,6 +595,23 @@ mod tests {
             available_at: 20_u64.into(), ..amortized
         }]).unwrap();
         assert!(quote.dirty_unit_price(&late, 2).is_err());
+    }
+
+    #[test]
+    fn exact_fx_preserves_full_width_money_and_rejects_fractional_nanos() {
+        let usd: Currency = "USD".parse().unwrap();
+        for amount in [i128::MIN, i128::MAX, 0, -2, 2] {
+            let money = ExactMoney { currency: rub(), amount_nanos: amount };
+            assert_eq!(money.convert_at_rate(usd, Decimal::ONE).unwrap(),
+                ExactMoney { currency: usd, amount_nanos: amount });
+        }
+        let money = ExactMoney { currency: rub(), amount_nanos: i128::MIN };
+        assert_eq!(money.convert_at_rate(usd, d("0.5")).unwrap().amount_nanos, i128::MIN / 2);
+        assert!(money.convert_at_rate(usd, d("2")).is_err());
+        assert!(money.convert_at_rate(rub(), Decimal::ONE).is_err());
+        let odd = ExactMoney { currency: rub(), amount_nanos: 3 };
+        assert!(odd.convert_at_rate(usd, d("0.5")).is_err());
+        assert!(odd.convert_at_rate(usd, Decimal::ZERO).is_err());
     }
 
     #[test]
