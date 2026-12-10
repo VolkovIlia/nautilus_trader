@@ -390,6 +390,15 @@ impl FuturesOrderReservations {
                     "option conflicts with active futures order");
                 false
             }
+            FinancialAction::BondBuyback { instrument, paid, commission, .. } => {
+                ensure!(paid.currency == self.currency && commission.currency == self.currency
+                    && paid.amount_nanos > 0 && commission.amount_nanos >= 0
+                    && commission.amount_nanos <= paid.amount_nanos
+                    && !self.open.values().any(|order| order.instrument == *instrument)
+                    && !self.cash_open.values().any(|order| order.instrument == *instrument),
+                    "mixed buyback requires nonnegative cash and canceled instrument orders");
+                true
+            }
             FinancialAction::Principal { instrument, paid, .. } => {
                 ensure!(paid.currency == self.currency && paid.amount_nanos >= 0
                     && !self.open.values().any(|order| order.instrument == *instrument)
