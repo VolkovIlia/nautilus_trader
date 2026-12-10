@@ -83,6 +83,8 @@ pub const EXECUTION_FACT_TOPIC: &str = "events.execution.fill_facts";
 pub enum ExecutionReport {
     Order(Box<OrderStatusReport>),
     Fill(Box<FillReport>),
+    /// Observations only; never inferred or authoritative legacy fills.
+    Facts(Box<ExecutionFactBatch>),
     OrderWithFills(Box<OrderStatusReport>, Vec<FillReport>),
     Position(Box<PositionStatusReport>),
     MassStatus(Box<ExecutionMassStatus>),
@@ -93,6 +95,7 @@ impl Display for ExecutionReport {
         match self {
             Self::Order(report) => write!(f, "{report}"),
             Self::Fill(report) => write!(f, "{report}"),
+            Self::Facts(batch) => write!(f, "ExecutionFacts(client={}, count={})", batch.client_id, batch.facts.len()),
             Self::OrderWithFills(report, fills) => {
                 write!(f, "OrderWithFills(order={report}, fills=[")?;
 
