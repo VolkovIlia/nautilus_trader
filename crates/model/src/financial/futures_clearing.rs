@@ -64,6 +64,18 @@ pub struct FuturesClearingResult {
     pub maintenance_deficit: ExactMoney,
 }
 
+/// Cursor commitment for an authenticated simulation checkpoint.
+/// Empty clearing sessions advance the cursor without journal events.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClearingCheckpoint {
+    version: u32,
+    schedule_digest: String,
+    financial_digest: String,
+    at: UnixNanos,
+    applied: usize,
+}
+
 /// Single-owner schedule cursor. Advance is atomic with the financial projection.
 /// Restore by replaying the same schedule and event history, not by guessing a
 /// cursor from a broker balance. Only isolated, calculated futures books are
@@ -116,6 +128,53 @@ impl FuturesClearingSchedule {
 
     #[must_use]
     pub const fn applied_count(&self) -> usize { self.next }
+
+    fn schedule_digest(&self) -> anyhow::Result<String> {
+        let bytes = serde_json::to_vec(&(&self.scope, self.currency, &self.sessions))?;
+        Ok(blake3::hash(&bytes).to_hex().to_string())
+    }
+
+    /// Capture the cursor after all clearing sessions due at the observation
+    /// boundary have been processed. The checkpoint must be authenticated
+    /// by the simulation owner together with the other recovery components.
+    ///
+    /// # Errors
+    /// Rejects inconsistent clocks, scope, authority or serialization failures.
+    pub fn checkpoint(&self, projection: &FinancialProjection, book: &TermsBook,
+        at: UnixNanos) -> anyhow::Result<ClearingCheckpoint> {
+        ensure!(!at.is_zero() && projection.scope() == &self.scope
+            && projection.cash_authority() == CashAuthority::Calculated
+            && projection.last_effective().is_none_or(|last| last <= at)
+            && self.next == self.sessions.partition_point(|session| session.at <= at),
+            "clearing checkpoint requires a completed observation boundary");
+        let financial = super::capture_financial_archive(projection, book)?;
+        Ok(ClearingCheckpoint { version: 1, schedule_digest: self.schedule_digest()?,
+            financial_digest: financial.blake3, at, applied: self.next })
+    }
+
+    /// Restore the cursor of the same configured schedule against the exact
+    /// reconstructed financial journal. No variation margin is posted again.
+    /// Empty sessions are retained through the authenticated cursor, rather
+    /// than inferred from the presence of financial events.
+    ///
+    /// # Errors
+    /// Rejects changed schedules, financial histories, clocks or invalid cursors.
+    pub fn restore_checkpoint(&mut self, checkpoint: &ClearingCheckpoint,
+        projection: &FinancialProjection, book: &TermsBook, at: UnixNanos) -> anyhow::Result<()> {
+        ensure!(checkpoint.version == 1 && checkpoint.at == at
+            && !at.is_zero() && projection.scope() == &self.scope
+            && projection.cash_authority() == CashAuthority::Calculated
+            && projection.last_effective().is_none_or(|last| last <= at)
+            && checkpoint.schedule_digest == self.schedule_digest()?
+            && checkpoint.applied == self.sessions.partition_point(|session| session.at <= at)
+            && self.next <= checkpoint.applied,
+            "clearing checkpoint schedule, cursor or clock mismatch");
+        let financial = super::capture_financial_archive(projection, book)?;
+        ensure!(checkpoint.financial_digest == financial.blake3,
+            "clearing checkpoint financial history mismatch");
+        self.next = checkpoint.applied;
+        Ok(())
+    }
 
     /// Apply every open position's clearing at the exact declared boundary.
     /// Missing marks, terms, directional margin or arithmetic reject the entire
@@ -264,6 +323,36 @@ mod tests {
             marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
                 source_sha256: "a".repeat(64), available_at: at.into(), price: Decimal::from(price),
                 formula: VariationFormula::PriceDifferenceCurrentPointValue }] }
+    }
+
+    #[test]
+    fn clearing_checkpoint_preserves_empty_sessions_and_prevents_reposting() {
+        let (scope, instrument, book) = fixture();
+        let currency = money(0).currency;
+        let sessions = vec![session(instrument, 2, 100), session(instrument, 4, 110),
+            session(instrument, 6, 120)];
+        let mut projection = FinancialProjection::new(scope.clone(), CashAuthority::Calculated,
+            vec![money(1000)]).unwrap();
+        let mut schedule = FuturesClearingSchedule::new(scope.clone(), currency, sessions.clone()).unwrap();
+        assert!(schedule.checkpoint(&projection, &book, 2_u64.into()).is_err());
+        assert!(schedule.advance(&mut projection, &book, 2_u64.into()).unwrap().receipts.is_empty());
+        assert_eq!(projection.revision(), 0);
+        projection.apply(&book, fill(&scope, instrument, 1, 3, "long", 1, 100)).unwrap();
+        schedule.advance(&mut projection, &book, 4_u64.into()).unwrap();
+        let checkpoint = schedule.checkpoint(&projection, &book, 4_u64.into()).unwrap();
+        let mut restored = FuturesClearingSchedule::new(scope.clone(), currency, sessions.clone()).unwrap();
+        restored.restore_checkpoint(&checkpoint, &projection, &book, 4_u64.into()).unwrap();
+        assert_eq!(restored.applied_count(), 2);
+        assert_eq!(restored.next_deadline(), Some(6_u64.into()));
+        assert!(restored.advance(&mut projection, &book, 4_u64.into()).is_err());
+        let mut altered = FuturesClearingSchedule::new(scope.clone(), currency,
+            vec![session(instrument, 2, 101), sessions[1].clone(), sessions[2].clone()]).unwrap();
+        assert!(altered.restore_checkpoint(&checkpoint, &projection, &book, 4_u64.into()).is_err());
+        assert_eq!(altered.applied_count(), 0);
+        let before = projection.revision();
+        assert_eq!(restored.advance(&mut projection, &book, 6_u64.into()).unwrap().variation, money(100));
+        assert_eq!(projection.revision(), before + 1);
+        assert_eq!(projection.balance(currency), Some(money(1200).amount_nanos));
     }
 
     #[test]
