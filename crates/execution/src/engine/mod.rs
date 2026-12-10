@@ -1599,11 +1599,8 @@ impl ExecutionEngine {
         client_id: ClientId,
         report: &FillReport,
     ) -> anyhow::Result<()> {
-        // Do not mark a position fee as finalized on a calculated account
-        // while the corresponding cash posting is not implemented.
         if !self.cache.borrow().account(&report.account_id).is_some_and(|account| {
             matches!(&*account, nautilus_model::accounts::AccountAny::Cash(_) | nautilus_model::accounts::AccountAny::Margin(_))
-                && !account.calculated_account_state()
         }) {
             return Ok(());
         }
@@ -1611,7 +1608,7 @@ impl ExecutionEngine {
         if !hedging.is_empty() {
             {
                 let positions: Vec<_> = hedging.iter().map(|(position, _)| position).collect();
-                self.cache.borrow_mut().update_positions_for_fee_settlement(&positions)?;
+                self.commit_observed_fee_settlement(client_id, report, &positions)?;
             }
             for (position, prior) in hedging {
                 self.publish_observed_fee_position(&position, prior, report);
@@ -1683,17 +1680,59 @@ impl ExecutionEngine {
             prior_cycles.is_none() || self.config.carry_replay_events_on_reopen,
             "archived cycles require retained replay history",
         );
-        self.persist_observed_fee_position(&position, prior_cycles, report)
+        self.commit_observed_fee_settlement(client_id, report, &[&position])?;
+        self.publish_observed_fee_position(&position, prior_cycles, report);
+        Ok(())
     }
 
-    fn persist_observed_fee_position(
+    // Prepare the cash posting before changing any positions. Keep broker
+    // balances authoritative for accounts whose state is externally reported.
+    fn commit_observed_fee_settlement(
         &self,
-        position: &Position,
-        prior_cycles: Option<Money>,
+        client_id: ClientId,
         report: &FillReport,
+        positions: &[&Position],
     ) -> anyhow::Result<()> {
-        self.cache.borrow_mut().update_position(position)?;
-        self.publish_observed_fee_position(position, prior_cycles, report);
+        let mut account = {
+            let cache = self.cache.borrow();
+            let account = cache.account(&report.account_id)
+                .ok_or_else(|| anyhow::anyhow!("missing fee settlement account"))?;
+            if !account.calculated_account_state() {
+                drop(account);
+                drop(cache);
+                return self.cache.borrow_mut().update_positions_for_fee_settlement(positions);
+            }
+            let order_id = report.client_order_id
+                .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
+                .ok_or_else(|| anyhow::anyhow!("missing fee settlement order identity"))?;
+            let order = cache.order(&order_id)
+                .ok_or_else(|| anyhow::anyhow!("missing fee settlement order"))?;
+            anyhow::ensure!(cache.client_id(&order_id) == Some(&client_id)
+                && order.account_id() == Some(report.account_id)
+                && order.instrument_id() == report.instrument_id
+                && order.venue_order_id() == Some(report.venue_order_id)
+                && order.order_side() == report.order_side,
+                "fee settlement order ownership mismatch");
+            anyhow::ensure!(order.events().iter().any(|event| {
+                matches!(event, OrderEventAny::Filled(fill)
+                    if fill.trade_id == report.trade_id
+                        && fill.commission.is_none()
+                        && fill.last_qty == report.last_qty
+                        && fill.last_px == report.last_px
+                        && fill.ts_event == report.ts_event)
+            }), "fee-only posting requires original execution without commission");
+            account.cloned()
+        };
+        let instrument = report.instrument_id.to_string();
+        let trade = report.trade_id.to_string();
+        let key = format!("execution.fee.v1:{}:{instrument}{}:{trade}",
+            instrument.len(), trade.len());
+        let ts_init = self.clock.borrow().timestamp_ns();
+        let state = account.settle_deferred_commission(&key, report.commission, ts_init)?;
+        self.cache.borrow_mut().update_account_and_positions_for_fee_settlement(account, positions)?;
+        if let Some(state) = state {
+            msgbus::publish_account_state(format!("events.account.{}", state.account_id).into(), &state);
+        }
         Ok(())
     }
 
