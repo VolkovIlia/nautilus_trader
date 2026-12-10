@@ -455,6 +455,14 @@ impl BacktestEngine {
         reports
     }
 
+    /// Serialize exact mixed samples and completed economic performance.
+    ///
+    /// # Errors
+    /// Propagates invalid performance input and serialization errors.
+    pub fn mixed_run_reports_json(&self) -> anyhow::Result<String> {
+        Ok(serde_json::to_string(&crate::result::mixed_reports_json(&self.mixed_run_reports())?)?)
+    }
+
     /// Parse the versioned historical replay configuration from JSON.
     ///
     /// # Errors

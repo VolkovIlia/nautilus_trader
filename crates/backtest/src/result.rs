@@ -31,6 +31,65 @@ use nautilus_model::{
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+/// Dedicated mixed report wire format. Exact integer values are decimal
+/// strings; approximate ratios are finite numbers or null.
+pub(crate) fn mixed_reports_json(
+    reports: &[crate::modules::dated_mixed::MixedRunReport],
+) -> anyhow::Result<Value> {
+    let accounts = reports.iter().map(|report| -> anyhow::Result<Value> {
+        let metrics = report.performance()?.map(|p| json!({
+            "observations": p.observations,
+            "duration_ns": p.duration_ns.to_string(),
+            "uniform_period_ns": p.uniform_period_ns.map(|v| v.to_string()),
+            "opening_equity_nanos": p.opening_equity_nanos.to_string(),
+            "closing_equity_nanos": p.closing_equity_nanos.to_string(),
+            "pnl_nanos": p.pnl_nanos.to_string(),
+            "total_return": p.total_return,
+            "max_drawdown": p.max_drawdown,
+            "max_drawdown_nanos": p.max_drawdown_nanos.to_string(),
+            "drawdown_peak_at_ns": p.drawdown_peak_at.as_u64().to_string(),
+            "drawdown_trough_at_ns": p.drawdown_trough_at.as_u64().to_string(),
+            "cagr": p.cagr, "annualized_volatility": p.annualized_volatility,
+            "sharpe": p.sharpe, "sortino": p.sortino, "calmar": p.calmar,
+        }));
+        let samples = report.samples.iter().map(|s| json!({
+            "at_ns": s.at.as_u64().to_string(), "revision": s.revision.to_string(),
+            "currency": s.currency.code.as_str(),
+            "cash_nanos": s.collateral.cash.amount_nanos.to_string(),
+            "equity_nanos": s.equity_nanos.to_string(),
+            "required_collateral_nanos": s.collateral.required.amount_nanos.to_string(),
+            "initial_margin_nanos": s.collateral.position_initial.amount_nanos.to_string(),
+            "maintenance_margin_nanos": s.collateral.position_maintenance.amount_nanos.to_string(),
+            "futures_order_reserve_nanos": s.collateral.order_reserve.amount_nanos.to_string(),
+            "premium_reserve_nanos": s.collateral.premium_reserve.amount_nanos.to_string(),
+            "bond_order_reserve_nanos": s.collateral.bond_order_reserve.amount_nanos.to_string(),
+            "bond_settlement_reserve_nanos": s.collateral.bond_settlement_reserve.amount_nanos.to_string(),
+            "spot_value_nanos": s.spot_value_nanos.to_string(),
+            "settled_bond_value_nanos": s.settled_bond_value_nanos.to_string(),
+            "pending_bond_value_nanos": s.pending_bond_value_nanos.to_string(),
+            "pending_bond_cash_nanos": s.pending_bond_cash_nanos.to_string(),
+            "premium_option_value_nanos": s.premium_option_value_nanos.to_string(),
+            "premium_cash_due_nanos": s.premium_cash_due_nanos.to_string(),
+            "detached_rights_value_nanos": s.detached_rights_value_nanos.to_string(),
+            "unsettled_variation_nanos": s.unsettled_variation_nanos.to_string(),
+            "realized_nanos": s.realized_nanos.to_string(), "unrealized_nanos": s.unrealized_nanos.to_string(),
+        })).collect::<Vec<_>>();
+        Ok(json!({
+            "account": report.account.to_string(), "revision": report.revision.to_string(),
+            "complete": report.complete, "failed": report.failed,
+            "cash_default_nanos": report.cash_default_nanos.map(|v| v.to_string()),
+            "samples": samples, "performance": metrics,
+        }))
+    }).collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(json!({
+        "schema": "nautilus.mixed_run_report.v1",
+        "annualization": "calendar_365.25_days",
+        "risk_free_rate": 0.0, "sortino_target_return": 0.0,
+        "return_units": "fraction", "drawdown_units": "positive_fraction",
+        "accounts": accounts,
+    }))
+}
+
 /// Versioned, precision-preserving wire projection of the native futures reports.
 /// All monetary nanos, decimal quantities, timestamps and revisions are strings
 /// so JSON consumers using binary64 cannot silently round large exact values.

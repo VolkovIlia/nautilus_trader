@@ -80,6 +80,30 @@ pub struct MixedRunReport {
     pub complete: bool,
 }
 
+impl MixedRunReport {
+    /// Completed, flow-free performance. Partial/default reports keep their
+    /// observations but do not claim a successful full-run statistic.
+    ///
+    /// # Errors
+    /// Rejects inconsistent sample scope, revisions or equity observations.
+    pub fn performance(&self) -> anyhow::Result<Option<nautilus_portfolio::mixed_performance::MixedPerformance>> {
+        use nautilus_portfolio::mixed_performance::{EquityObservation, analyze};
+        if !self.complete || self.failed || self.cash_default_nanos.is_some() {
+            return Ok(None);
+        }
+        let first = self.samples.first().context("missing mixed opening sample")?;
+        ensure!(first.revision == 0
+            && self.samples.last().is_some_and(|sample| sample.revision == self.revision)
+            && self.samples.iter().all(|sample| sample.account == self.account && sample.currency == first.currency)
+            && self.samples.windows(2).all(|pair| pair[0].revision <= pair[1].revision),
+            "mixed performance sample scope or revision mismatch");
+        let observations: Vec<_> = self.samples.iter().map(|sample| EquityObservation {
+            at: sample.at, equity_nanos: sample.equity_nanos,
+        }).collect();
+        analyze(&observations).map(Some)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Ledger {
     projection: FinancialProjection,
