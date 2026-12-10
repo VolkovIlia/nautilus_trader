@@ -113,6 +113,34 @@ impl ClientConfig for TBankDataConfig {
     }
 }
 
+/// Cache policy for historical bar requests. Offline also disables live
+/// market subscriptions and snapshots on this data client.
+#[derive(Clone, Debug)]
+pub struct HistoricalCachePolicy {
+    pub cache: crate::history_cache::HistoryCache,
+    pub offline: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MoexCachedDataConfig {
+    pub base: MoexCalendarDataConfig,
+    pub history: HistoricalCachePolicy,
+}
+
+#[derive(Clone, Debug)]
+pub struct TBankCachedDataConfig {
+    pub base: TBankCalendarDataConfig,
+    pub history: HistoricalCachePolicy,
+}
+
+impl ClientConfig for MoexCachedDataConfig {
+    fn as_any(&self) -> &dyn Any { self }
+}
+
+impl ClientConfig for TBankCachedDataConfig {
+    fn as_any(&self) -> &dyn Any { self }
+}
+
 #[derive(Clone, Debug)]
 enum Provider {
     Moex(MoexIssClient, usize),
@@ -146,6 +174,7 @@ pub struct RussianHistoryDataClient {
     historical_terms: Option<std::sync::Arc<nautilus_model::financial::TermsBook>>,
     iss_volume_units: HashMap<BarType, crate::moex::IssVolumeUnit>,
     calendars: HashMap<BarType, CalendarPolicy>,
+    history_cache: Option<HistoricalCachePolicy>,
 }
 
 impl RussianHistoryDataClient {
@@ -169,7 +198,7 @@ impl RussianHistoryDataClient {
         }
         ensure!(!index.is_empty(), "at least one explicit mapping is required");
         let sender = try_get_data_event_sender().context("data event sender is not initialized")?;
-        Ok(Self { id, provider, selections: index, sender, tasks: TaskGroup::new(), connected: false, streams: Subscriptions::default(), historical_terms: None, iss_volume_units: HashMap::new(), calendars: HashMap::new() })
+        Ok(Self { id, provider, selections: index, sender, tasks: TaskGroup::new(), connected: false, streams: Subscriptions::default(), historical_terms: None, iss_volume_units: HashMap::new(), calendars: HashMap::new(), history_cache: None })
     }
     fn install_calendars(&mut self, calendars: HashMap<BarType, CalendarPolicy>) -> anyhow::Result<()> {
         for (bar_type, policy) in &calendars {
@@ -185,6 +214,8 @@ impl RussianHistoryDataClient {
     }
 
     fn market_mapping(&self, instrument: InstrumentId) -> anyhow::Result<MarketMapping> {
+        ensure!(!self.history_cache.as_ref().is_some_and(|policy| policy.offline),
+            "offline history client does not support live market requests");
         let mut selected = None;
         for selection in self.selections.values() {
             if let Selection::TBank(mapping, uid) = selection {
@@ -269,6 +300,8 @@ impl DataClient for RussianHistoryDataClient {
         // fixed configured mapping must remain valid throughout the window.
         const TBANK_REQUEST_BUDGET: usize = 64;
         let historical_terms = self.historical_terms.clone();
+        #[cfg(unix)]
+        let history_cache = self.history_cache.clone();
         if let Selection::TBank(mapping, _) = &selection {
             if let Some(book) = &historical_terms {
                 crate::tbank::dated_history_windows(*mapping, book, from, to, TBANK_REQUEST_BUDGET)?;
@@ -308,10 +341,18 @@ impl DataClient for RussianHistoryDataClient {
                 biased;
                 () = cancel.cancelled() => return,
                 result = async {
-                    let bars: Vec<nautilus_model::data::Bar> = match (provider, selection) {
+                    let bars: Vec<nautilus_model::data::Bar> = async {
+                    match (provider, selection) {
                         (Provider::Moex(client, pages), Selection::Moex(mapping, security)) => {
                             if let Some(book) = historical_terms {
                                 let unit = iss_volume_unit.context("missing explicit ISS volume semantics")?;
+                                #[cfg(unix)]
+                                if let Some(policy) = &history_cache {
+                                    let history = client.cached_dated_history(&policy.cache, &security, mapping,
+                                        &book, from, to, unit, pages, policy.offline).await?;
+                                    return Ok::<Vec<nautilus_model::data::Bar>, anyhow::Error>(
+                                        history.into_iter().flat_map(|(_, segment)| segment.bars).collect());
+                                }
                                 let history = client.dated_history(&security, mapping, &book, from, to, unit, pages).await?;
                                 Ok(history.into_iter().flat_map(|(_, segment)| segment.bars).collect())
                             } else {
@@ -320,6 +361,13 @@ impl DataClient for RussianHistoryDataClient {
                         },
                         (Provider::TBank(client), Selection::TBank(mapping, uid)) => {
                             if let Some(book) = historical_terms {
+                                #[cfg(unix)]
+                                if let Some(policy) = &history_cache {
+                                    let history = client.cached_dated_history(&policy.cache, &uid, mapping,
+                                        &book, from, to, TBANK_REQUEST_BUDGET, policy.offline).await?;
+                                    return Ok::<Vec<nautilus_model::data::Bar>, anyhow::Error>(
+                                        history.into_iter().flat_map(|(_, segment)| segment.bars).collect());
+                                }
                                 let history = client.dated_history(&uid, mapping, &book, from, to, TBANK_REQUEST_BUDGET).await?;
                                 Ok(history.into_iter().flat_map(|(_, segment)| segment.bars).collect())
                             } else {
@@ -327,7 +375,8 @@ impl DataClient for RussianHistoryDataClient {
                             }
                         },
                         _ => anyhow::bail!("provider/selection mismatch"),
-                    }?;
+                    }
+                    }.await?;
                     if let Some(policy) = calendar {
                         let report = policy.calendar.assess(mapping,
                             calendar_board.as_deref().context("missing calendar board")?,
@@ -556,6 +605,12 @@ impl DataClientFactory for MoexDataClientFactory {
 
     fn create(&self, name: &str, config: &dyn ClientConfig, _cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>) -> anyhow::Result<Box<dyn DataClient>> {
+        let (config, history_cache): (&dyn ClientConfig, _) =
+            if let Some(value) = config.as_any().downcast_ref::<MoexCachedDataConfig>() {
+                (&value.base, Some(value.history.clone()))
+            } else { (config, None) };
+        #[cfg(not(unix))]
+        ensure!(history_cache.is_none(), "historical disk cache requires Unix");
         let (config, calendars): (&dyn ClientConfig, _) =
             if let Some(value) = config.as_any().downcast_ref::<MoexCalendarDataConfig>() {
                 (&value.base, value.calendars.clone())
@@ -577,6 +632,7 @@ impl DataClientFactory for MoexDataClientFactory {
         client.historical_terms = terms;
         client.iss_volume_units = units;
         client.install_calendars(calendars)?;
+        client.history_cache = history_cache;
         Ok(Box::new(client))
     }
 }
@@ -591,6 +647,12 @@ impl DataClientFactory for TBankDataClientFactory {
 
     fn create(&self, name: &str, config: &dyn ClientConfig, _cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>) -> anyhow::Result<Box<dyn DataClient>> {
+        let (config, history_cache): (&dyn ClientConfig, _) =
+            if let Some(value) = config.as_any().downcast_ref::<TBankCachedDataConfig>() {
+                (&value.base, Some(value.history.clone()))
+            } else { (config, None) };
+        #[cfg(not(unix))]
+        ensure!(history_cache.is_none(), "historical disk cache requires Unix");
         let (config, calendars): (&dyn ClientConfig, _) =
             if let Some(value) = config.as_any().downcast_ref::<TBankCalendarDataConfig>() {
                 (&value.base, value.calendars.clone())
@@ -605,6 +667,7 @@ impl DataClientFactory for TBankDataClientFactory {
         let mut client = RussianHistoryDataClient::new(ClientId::from(name), provider, selections)?;
         client.historical_terms = terms;
         client.install_calendars(calendars)?;
+        client.history_cache = history_cache;
         Ok(Box::new(client))
     }
 }
