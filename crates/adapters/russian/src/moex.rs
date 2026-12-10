@@ -290,6 +290,45 @@ impl MoexIssClient {
         Ok(history)
     }
 
+    /// Resolve dated terms before reading any cache entries. Every segment
+    /// is revalidated against the currently supplied historical terms.
+    #[cfg(unix)]
+    pub async fn cached_dated_history(&self, cache: &crate::history_cache::HistoryCache,
+        security: &Security, mapping: BarMapping, book: &nautilus_model::financial::TermsBook,
+        from: Timestamp, to: Timestamp, unit: IssVolumeUnit, max_pages: usize, offline: bool)
+        -> anyhow::Result<Vec<(DatedIssWindow, IssHistory)>> {
+        security.validate()?;
+        let windows = dated_history_windows(mapping, book, from, to, unit)?;
+        ensure!((1..=1000).contains(&max_pages) && windows.len() <= max_pages,
+            "invalid cached dated ISS page budget");
+        let mut remaining = max_pages;
+        let mut total = 0_usize;
+        let mut count = 0_usize;
+        let mut previous = None;
+        let mut result = Vec::with_capacity(windows.len());
+        for window in windows {
+            let history = self.cached_history(cache, security, window.mapping,
+                window.from, window.to, remaining, offline).await?;
+            remaining = remaining.checked_sub(history.pages.len()).context("ISS page budget exhausted")?;
+            for page in &history.pages {
+                total = total.checked_add(page.bytes.len()).context("ISS evidence size overflow")?;
+            }
+            ensure!(total <= MAX_HISTORY_BYTES, "cached dated ISS evidence budget exceeded");
+            count = count.checked_add(history.bars.len()).context("ISS bar count overflow")?;
+            ensure!(count <= 1_000_000, "cached dated ISS bar budget exceeded");
+            for bar in &history.bars {
+                ensure!(previous.is_none_or(|at| at < bar.ts_event), "cached dated ISS bars overlap");
+                for price in [bar.open, bar.high, bar.low, bar.close] {
+                    ensure!(price.as_decimal().checked_rem(window.price_increment) == Some(Decimal::ZERO),
+                        "cached ISS price is off published tick grid");
+                }
+                previous = Some(bar.ts_event);
+            }
+            result.push((window, history));
+        }
+        Ok(result)
+    }
+
     /// Retrieve original pages and normalized history together, all or error.
     /// Byte and page budgets are explicit upper bounds for retained evidence.
     pub async fn history(&self,security:&Security,mapping:BarMapping,from:Timestamp,to:Timestamp,
