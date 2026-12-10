@@ -309,6 +309,7 @@ pub(crate) fn capture_retained_orders(
     journal:&OrderJournal,cache:&Cache,account:AccountId,trader:TraderId,
     client:ClientId,new_order:Option<ClientOrderId>,
 )->anyhow::Result<Vec<(UUID4,OrderAny)>>{
+    journal.require_consistent_executions()?;
     let requests=journal.requests();
     let mut ids=HashSet::with_capacity(requests.len());
     let mut snapshots=Vec::with_capacity(requests.len());

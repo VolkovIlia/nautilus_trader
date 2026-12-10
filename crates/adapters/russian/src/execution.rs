@@ -53,6 +53,7 @@ impl SandboxOrderClient {
         projection:&mut nautilus_model::financial::FinancialProjection,
         book:&nautilus_model::financial::TermsBook,context:&crate::financial_bridge::SpotReplayContext)
         ->anyhow::Result<Vec<nautilus_model::financial::FinancialReceipt>>{
+        self.journal.require_consistent_executions()?;
         let order=self.journal.order(request_id).context("unknown retained order")?;
         let costs=self.journal.matched_costs(request_id).context("matched costs unavailable")?;
         crate::financial_bridge::replay_spot_order(projection,book,order,costs,context)
@@ -314,6 +315,7 @@ impl SandboxOrderClient {
         max_age_ns:u64)->anyhow::Result<PreparedOrder>{
         use crate::provider::InstrumentFamily;
         use nautilus_model::financial::QuoteConvention;
+        self.journal.require_consistent_executions()?;
         ensure!(self.journal.request_for_client(command.client_order_id).is_none(),
             "existing submission must be recovered");
         ensure!(self.journal.requests().iter().all(|id|self.journal.latest(*id).is_some_and(|o|

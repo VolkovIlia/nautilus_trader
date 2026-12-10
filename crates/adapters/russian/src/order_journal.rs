@@ -31,8 +31,20 @@ enum Record {
     PrivateState(PrivateOrderState),
     PrivateFinancial(FinancialObservation),
     Costs { request_id:UUID4, matched:MatchedCosts },
+    // Additive v2 record: old readers fail closed on this unknown variant.
+    ExecutionConflict(ExecutionConflictEvidence),
     Cancel { request_id: UUID4, target: UUID4, at: UnixNanos },
     CancelAck { request_id: UUID4, at: UnixNanos },
+}
+
+/// First independently retained contradiction of the original execution
+/// history. The candidate is evidence for manual reconciliation, not a
+/// correction instruction or authorization to mutate accounting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ExecutionConflictEvidence {
+    Observation(BrokerOrderObservation),
+    Costs { request_id: UUID4, matched: MatchedCosts },
 }
 
 #[derive(Debug)]
@@ -64,6 +76,7 @@ pub struct OrderJournal {
     account: String,
     bytes: u64,
     poisoned: bool,
+    execution_conflict: Option<ExecutionConflictEvidence>,
     entries: HashMap<UUID4, Entry>,
     clients: HashMap<ClientOrderId, UUID4>,
     aliases: HashMap<String, UUID4>,
@@ -81,7 +94,9 @@ pub struct OrderJournal {
 impl std::fmt::Debug for OrderJournal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OrderJournal").field("intents", &self.entries.len())
-            .field("poisoned", &self.poisoned).finish_non_exhaustive()
+            .field("poisoned", &self.poisoned)
+            .field("execution_conflict", &self.execution_conflict.is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -99,6 +114,7 @@ fn open_options() -> OpenOptions {
 impl OrderJournal {
     fn empty(file: File, account: &str) -> Self {
         Self { file, account: account.to_owned(), bytes: 0, poisoned: false,
+            execution_conflict: None,
             entries: HashMap::new(), clients: HashMap::new(), aliases: HashMap::new(),
             cancellations: HashMap::new(), cancelled_targets: HashSet::new(),
             private_sessions:HashMap::new(),private_trades:HashMap::new(),private_states:HashMap::new(),private_request_aliases:HashMap::new(),financial_latest:HashMap::new(),financial_initial:HashSet::new(),financial_inventory:HashMap::new() }
@@ -163,6 +179,22 @@ impl OrderJournal {
     #[must_use]
     pub fn account(&self) -> &str { &self.account }
 
+    /// The original contradictory candidate survives journal replay. Reading
+    /// it never adopts the candidate as a broker correction.
+    #[must_use]
+    pub fn execution_conflict(&self) -> Option<&ExecutionConflictEvidence> {
+        self.execution_conflict.as_ref()
+    }
+
+    /// Reject new economic admissions while contradictory execution evidence
+    /// is unresolved. There is deliberately no in-place clear operation.
+    pub(crate) fn require_consistent_executions(&self) -> anyhow::Result<()> {
+        ensure!(!self.poisoned, "journal requires manual recovery");
+        ensure!(self.execution_conflict.is_none(),
+            "retained execution conflict requires explicit reconciliation");
+        Ok(())
+    }
+
     #[must_use]
     pub fn order(&self, id: UUID4) -> Option<&PreparedOrder> { self.entries.get(&id).map(|e| &e.order) }
 
@@ -185,6 +217,7 @@ impl OrderJournal {
     /// order. Sparse unary observations are merged by the durable journal;
     /// missing trade detail is an error, not an invented fill.
     pub fn complete_execution_prefix(&self, id: UUID4) -> anyhow::Result<Vec<BrokerFillStage>> {
+        self.require_consistent_executions()?;
         let entry = self.entries.get(&id).context("unknown execution prefix request")?;
         let observation = entry.latest.as_ref().context("missing execution prefix observation")?;
         let stages = self.stages(id).context("missing execution stage inventory")?;
@@ -201,11 +234,60 @@ impl OrderJournal {
     /// Persist matched costs before dispatch; identical re-observations are
     /// idempotent. A change requires an explicit fee-correction path.
     pub(crate) fn retain_costs(&mut self,request_id:UUID4,matched:MatchedCosts)->anyhow::Result<()>{
+        self.require_consistent_executions()?;
         if let Some(prior)=self.entries.get(&request_id).and_then(|entry|entry.costs.as_ref()){
-            ensure!(prior==&matched,"retained cost evidence changed; correction required");
-            return Ok(());
+            if prior == &matched {
+                return Ok(());
+            }
+            return self.quarantine_execution_conflict(
+                ExecutionConflictEvidence::Costs { request_id, matched },
+            );
         }
         self.commit(Record::Costs { request_id, matched })
+    }
+
+    // Only a valid, chronological observation of the same original broker
+    // order can establish a correction candidate. A stale response or a
+    // foreign alias is rejected normally, not classified as a correction.
+    fn contradicts_execution(&self, obs: &BrokerOrderObservation) -> anyhow::Result<bool> {
+        let entry = self.entries.get(&obs.request_id).context("unknown order observation")?;
+        obs.validate_retained(&entry.order)?;
+        let Some(prior) = &entry.latest else { return Ok(false); };
+        if obs.venue_order_id != prior.venue_order_id || obs.observed_at < prior.observed_at {
+            return Ok(false);
+        }
+        Ok(obs.lots_executed < prior.lots_executed
+            || (prior.status.is_terminal()
+                && (obs.status != prior.status || obs.lots_executed != prior.lots_executed))
+            || (entry.costs.is_some() && obs.actual_commission != prior.actual_commission)
+            || obs.stages.iter().any(|stage| entry.stages.get(&stage.trade_id)
+                .is_some_and(|previous| previous != stage)))
+    }
+
+    fn validate_execution_conflict(&self, evidence: &ExecutionConflictEvidence) -> anyhow::Result<()> {
+        self.require_consistent_executions()?;
+        match evidence {
+            ExecutionConflictEvidence::Observation(obs) => {
+                ensure!(self.contradicts_execution(obs)?,
+                    "quarantined observation does not contradict retained executions");
+            }
+            ExecutionConflictEvidence::Costs { request_id, matched } => {
+                let prior = self.matched_costs(*request_id).context("missing original cost evidence")?;
+                ensure!(prior != matched && !matched.operation_id.is_empty() && !matched.costs.is_empty(),
+                    "invalid quarantined cost contradiction");
+            }
+        }
+        Ok(())
+    }
+
+    fn quarantine_execution_conflict(&mut self, evidence: ExecutionConflictEvidence) -> anyhow::Result<()> {
+        // If even recording the contradiction fails (including capacity
+        // exhaustion), fence this owner rather than continuing admission.
+        if let Err(error) = self.commit(Record::ExecutionConflict(evidence)) {
+            self.poisoned = true;
+            return Err(error).context("unable to retain execution conflict; manual recovery required");
+        }
+        anyhow::bail!("retained execution conflict requires explicit reconciliation")
     }
 
     /// Immutable original request IDs, in deterministic order.
@@ -269,6 +351,7 @@ impl OrderJournal {
     /// Require first data from both current sessions, not merely ACKs. This
     /// does not prove that all wallet and holding updates are reflected in REST.
     pub(crate) fn verify_financial_membership(&self,positions:UUID4,portfolio:UUID4)->anyhow::Result<()>{
+        self.require_consistent_executions()?;
         ensure!(positions!=portfolio&&self.financial_initial.contains(&positions)
             &&self.financial_latest.get(&portfolio).is_some_and(|o|
                 matches!(&o.payload,FinancialPayload::Portfolio{..})),
@@ -311,6 +394,7 @@ impl OrderJournal {
     }
 
     fn verify_private_inventory_inner(&self,allow_partial:bool)->anyhow::Result<()>{
+        self.require_consistent_executions()?;
         ensure!(self.private_states.keys().all(|venue|self.aliases.contains_key(venue)),
             "unresolved private order inventory");
         ensure!(self.private_trades.values().all(|trade|self.aliases.contains_key(&trade.venue_order_id)),
@@ -367,6 +451,7 @@ impl OrderJournal {
         match record {
             Record::Header { .. } => anyhow::bail!("unexpected second journal header"),
             Record::Submit(order) => {
+                self.require_consistent_executions()?;
                 order.validate()?;
                 ensure!(order.account() == self.account, "order account mismatch");
                 ensure!(!self.entries.contains_key(&order.request_id()) &&
@@ -375,6 +460,7 @@ impl OrderJournal {
                 ensure!(!self.clients.contains_key(&order.client_order_id()), "client order already has an intent");
             }
             Record::Observe(obs) => {
+                self.require_consistent_executions()?;
                 let entry = self.entries.get(&obs.request_id).context("unknown order observation")?;
                 obs.validate_retained(&entry.order)?;
                 if entry.costs.is_some(){
@@ -408,7 +494,11 @@ impl OrderJournal {
                 }
                 ensure!(total <= obs.lots_executed, "retained stage total exceeds cumulative lots");
             }
+            Record::ExecutionConflict(evidence) => {
+                self.validate_execution_conflict(evidence)?;
+            }
             Record::Costs { request_id, matched }=>{
+                self.require_consistent_executions()?;
                 let entry=self.entries.get(request_id).context("unknown cost request")?;
                 let obs=entry.latest.as_ref().context("missing cost observation")?;
                 ensure!(obs.status.is_terminal()&&obs.lots_executed>0&&!matched.operation_id.is_empty(),
@@ -545,6 +635,9 @@ impl OrderJournal {
             Record::Costs { request_id, matched }=>{
                 self.entries.get_mut(&request_id).expect("validated costs").costs=Some(matched);
             }
+            Record::ExecutionConflict(evidence) => {
+                self.execution_conflict = Some(evidence);
+            }
             Record::PrivateFinancial(observation)=>{
                 if matches!(&observation.payload,FinancialPayload::Initial{..}){
                     self.financial_initial.insert(observation.session);
@@ -623,6 +716,10 @@ impl OrderJournal {
     /// # Errors
     /// Rejects inconsistent observations and storage failures.
     pub fn observe(&mut self, observation: BrokerOrderObservation) -> anyhow::Result<()> {
+        self.require_consistent_executions()?;
+        if self.contradicts_execution(&observation)? {
+            return self.quarantine_execution_conflict(ExecutionConflictEvidence::Observation(observation));
+        }
         self.commit(Record::Observe(observation))
     }
 
@@ -724,12 +821,70 @@ mod tests {
         drop(journal);
         let mut journal=OrderJournal::reopen(&path,order.account()).unwrap();
         journal.retain_costs(order.request_id(),matched.clone()).unwrap();
-        let mut changed=matched;
+        let mut changed=matched.clone();
         changed.costs[0].commission=money(8);
+        let evidence = ExecutionConflictEvidence::Costs {
+            request_id: order.request_id(), matched: changed.clone(),
+        };
         assert!(journal.retain_costs(order.request_id(),changed).is_err());
+        assert_eq!(journal.execution_conflict(), Some(&evidence));
+        assert_eq!(journal.matched_costs(order.request_id()), Some(&matched));
+        assert_eq!(journal.latest(order.request_id()), Some(&obs));
+        drop(journal);
+
+        let mut journal=OrderJournal::reopen(&path,order.account()).unwrap();
+        assert_eq!(journal.execution_conflict(), Some(&evidence));
+        assert_eq!(journal.matched_costs(order.request_id()), Some(&matched));
+        assert_eq!(journal.latest(order.request_id()), Some(&obs));
+        assert!(journal.complete_execution_prefix(order.request_id()).is_err());
+        assert!(journal.verify_private_inventory().is_err());
+        assert!(journal.admit_submit(order.clone()).unwrap_err().to_string()
+            .contains("retained execution conflict"));
         let changed=BrokerOrderObservation{actual_commission:Some(money(8)),
             observed_at:14_u64.into(),..obs};
         assert!(journal.observe(changed).is_err());
+    }
+
+    #[test]
+    fn contradictory_execution_observation_is_quarantined_across_restart() {
+        use crate::orders::BrokerOrderStatus;
+        use nautilus_model::financial::ExactMoney;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("execution-conflict.jsonl");
+        let order = prepared();
+        let id = order.request_id();
+        let mut journal = OrderJournal::create(&path, order.account()).unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        let price = ExactMoney { currency: "RUB".parse().unwrap(), amount_nanos: 100_250_000_000 };
+        let stage = BrokerFillStage { trade_id: "trade".into(), lots: 1, price,
+            execution_at: 12_u64.into() };
+        let prior = BrokerOrderObservation { request_id: id, venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Partial, lots_requested: 2, lots_executed: 1,
+            actual_commission: None, stages: vec![stage], observed_at: 15_u64.into(),
+            order_date: Some(11_u64.into()) };
+        journal.observe(prior.clone()).unwrap();
+        let regressed = BrokerOrderObservation { status: BrokerOrderStatus::New,
+            lots_executed: 0, stages: vec![], observed_at: 14_u64.into(), ..prior.clone() };
+        assert!(journal.observe(regressed.clone()).is_err());
+        assert!(journal.execution_conflict().is_none());
+
+        // The same decrease in a newer, correctly scoped broker observation
+        // is contradictory economic evidence, not an authorized fill void.
+        let candidate = BrokerOrderObservation { observed_at: 16_u64.into(), ..regressed };
+        assert!(journal.observe(candidate.clone()).is_err());
+        let evidence = ExecutionConflictEvidence::Observation(candidate);
+        assert_eq!(journal.execution_conflict(), Some(&evidence));
+        assert_eq!(journal.latest(id), Some(&prior));
+        drop(journal);
+        let mut journal = OrderJournal::reopen(&path, order.account()).unwrap();
+        assert_eq!(journal.execution_conflict(), Some(&evidence));
+        assert_eq!(journal.latest(id), Some(&prior));
+        assert!(journal.require_consistent_executions().is_err());
+        assert!(journal.complete_execution_prefix(id).is_err());
+        assert!(journal.observe(prior).is_err());
+        // Cancellation remains a separate, risk-reducing request. Quarantine
+        // cannot itself fabricate the terminal status or acknowledge it.
+        journal.admit_cancel(UUID4::new(), id, 17_u64.into()).unwrap();
     }
 
     #[test]
