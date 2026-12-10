@@ -768,6 +768,18 @@ struct MixedCoreCheckpoint {
     next_sample: usize,
 }
 
+/// Digest-bound native order mirror and core recovery envelope.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MixedRuntimeCheckpoint {
+    version: u32,
+    core: Vec<u8>,
+    core_digest: String,
+    revision: u64,
+    at: UnixNanos,
+    orders: Vec<nautilus_common::cache::MixedOrderMirrorCheckpoint>,
+}
+
 /// Local pointer to a complete scripted simulation checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1516,6 +1528,69 @@ impl DatedMixedModule {
         ensure!(self.next_boundary(&ledger).is_none_or(|next| next > at),
             "restored mixed core has an overdue boundary");
         Ok((ledger, checkpoint.samples, checkpoint.next_sample, checkpoint.published))
+    }
+
+    /// Capture the core and its native order mirrors as one digest-bound
+    /// package. Only fully published boundaries may be exported. Strategy
+    /// memory and native account restoration remain separate responsibilities.
+    ///
+    /// # Errors
+    /// Rejects incomplete boundaries, missing cache or unpublished events.
+    pub fn capture_runtime_checkpoint(&self, at: UnixNanos) -> anyhow::Result<(Vec<u8>, String)> {
+        let (core, core_digest) = self.capture_core_checkpoint(at)?;
+        let state = self.state.borrow();
+        ensure!(self.published.get() == state.committed.notifications.len(),
+            "mixed runtime has unpublished notifications");
+        let mirror = self.runtime_cache.borrow();
+        let (cache, ids) = mirror.as_ref().context("missing mixed runtime cache")?;
+        let orders = cache.try_borrow()?.capture_mixed_order_mirrors(self.account, ids)?;
+        self.validate_runtime_mirrors(&state.committed, &orders)?;
+        let package = MixedRuntimeCheckpoint { version: 1, core, core_digest,
+            revision: state.committed.projection.revision(), at, orders };
+        let bytes = serde_json::to_vec(&package)?;
+        ensure!(bytes.len() <= 1024 * 1024 * 1024, "mixed runtime checkpoint too large");
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        Ok((bytes, digest))
+    }
+
+    fn validate_runtime_mirrors(&self, ledger: &Ledger,
+        mirrors: &[nautilus_common::cache::MixedOrderMirrorCheckpoint]) -> anyhow::Result<()> {
+        use nautilus_model::orders::OrderAny;
+        let mut active = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for mirror in mirrors {
+            let order = OrderAny::from_events(mirror.events.clone())?;
+            let id = order.client_order_id().to_string();
+            ensure!(seen.insert(id.clone()) && order.account_id() == Some(self.account)
+                && self.market_instruments.contains(&order.instrument_id()),
+                "mixed runtime mirror identity mismatch");
+            if !order.is_closed() {
+                let intent = ledger.runtime_orders.get(&id).context("missing active runtime reservation")?;
+                ensure!(intent.instrument == order.instrument_id(), "mixed runtime instrument mismatch");
+                active.insert(id);
+            }
+        }
+        ensure!(active.iter().eq(ledger.runtime_orders.keys()),
+            "mixed runtime active mirror set differs from reservations");
+        Ok(())
+    }
+
+    /// Verify a native runtime package without mutating either owner.
+    ///
+    /// # Errors
+    /// Rejects corrupted packages and inconsistent order mirrors.
+    pub fn verify_runtime_checkpoint(&self, bytes: &[u8], digest: &str,
+        revision: u64, at: UnixNanos) -> anyhow::Result<()> {
+        ensure!(bytes.len() <= 1024 * 1024 * 1024
+            && blake3::hash(bytes).to_hex().as_str() == digest,
+            "mixed runtime checkpoint digest or size mismatch");
+        let package: MixedRuntimeCheckpoint = serde_json::from_slice(bytes)?;
+        ensure!(package.version == 1 && package.revision == revision && package.at == at,
+            "mixed runtime checkpoint metadata mismatch");
+        let (ledger, _, _, published) = self.decode_core_checkpoint(
+            &package.core, &package.core_digest, revision, at)?;
+        ensure!(published == ledger.notifications.len(), "unpublished recovered notifications");
+        self.validate_runtime_mirrors(&ledger, &package.orders)
     }
 
     /// Continue a historical, scripted replay from an authenticated core
