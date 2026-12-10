@@ -101,6 +101,72 @@ pub(crate) fn native_recovery_inventory(
     Ok(NativeRecoveryInventory { cash, account_event_id, positions })
 }
 
+/// Verify active orders and aggregate native exposure against an independently
+/// checked broker cut. This does not infer a free/total cash balance from
+/// broker withdrawal limits or authorize new orders.
+pub(crate) fn verify_native_active_recovery(
+    owner:&crate::execution::SandboxOrderClient,
+    cache:&Cache,
+    account_id:AccountId,
+    trader:TraderId,
+    client_id:ClientId,
+    verified:&[crate::provider::VerifiedInstrument],
+    broker:&crate::accounts::AccountObservation,
+)->anyhow::Result<()>{
+    let journal=owner.journal();
+    ensure!(broker.account==journal.account(),"active recovery broker account mismatch");
+    let account=cache.account(&account_id).context("native recovery account unavailable")?;
+    ensure!(matches!(&*account,AccountAny::Cash(_))&&!account.calculated_account_state(),
+        "active recovery requires reported-only native cash account");
+    let balances=account.balances();
+    ensure!(balances.len()==1,"one native recovery wallet required");
+    let cash=balances.values().next().context("missing native recovery wallet")?;
+    ensure!(cash.currency.code.as_str()=="RUB"&&account.base_currency()==Some(cash.currency),
+        "native recovery currency mismatch");
+    let blocked=broker.blocked_money.iter().try_fold(0_i128,|sum,m|{
+        ensure!(m.currency==cash.currency&&m.amount_nanos>=0,"invalid broker monetary reservation");
+        sum.checked_add(m.amount_nanos).context("broker monetary reservation overflow")
+    })?;
+    let blocked=rust_decimal::Decimal::try_from_i128_with_scale(blocked,9)?;
+    ensure!(cash.locked.as_decimal()==blocked,"native and broker cash reservations disagree");
+
+    let mut retained=HashSet::new();
+    for id in journal.requests(){
+        let intent=journal.order(id).context("missing retained recovery intent")?;
+        let obs=journal.latest(id).context("missing retained recovery observation")?;
+        let order_id=intent.client_order_id();
+        ensure!(retained.insert(order_id),"duplicate retained order identity");
+        ensure!(cache.client_id(&order_id)==Some(&client_id),"foreign native order recovery source");
+        let order=cache.try_order_owned(&order_id)?;
+        if obs.status.is_terminal(){
+            verify_order_applied(journal,account_id,trader,id,&order)?;
+        }else{
+            let report=order_report(account_id,intent,obs)?;
+            let instrument=verified.iter().find(|v|v.manifest.mapping.instrument==intent.instrument()
+                &&v.manifest.mapping.uid==intent.uid()).context("unverified active native instrument")?;
+            let facts=owner.retained_execution_facts(id,instrument)?;
+            ensure!(verify_active_fact_prefix(&order,trader,&report,&facts)?,
+                "active broker order {} is not fully reflected in native cache",order_id);
+        }
+    }
+    for order in cache.orders(None,None,None,Some(&account_id),None){
+        ensure!(retained.contains(&order.client_order_id())
+            ||(order.is_closed()&&order.venue_order_id().is_none()&&order.filled_qty().is_zero()),
+            "native recovery order {} lacks retained broker intent",order.client_order_id());
+    }
+    let mut positions=HashMap::new();
+    for position in cache.positions(None,None,None,Some(&account_id),None){
+        ensure!(position.trader_id==trader&&position.account_id==account_id,
+            "foreign position in active recovery");
+        if !position.signed_qty.is_zero(){
+            ensure!(positions.insert(position.instrument_id,position.signed_qty).is_none(),
+                "split native position ownership in active recovery");
+        }
+    }
+    broker.verify_positions(&positions)?;
+    Ok(())
+}
+
 /// Compare the two native cuts around the independent broker observations.
 /// A changed native account or exposure invalidates the recovered cut even
 /// when its current cash happens to equal the broker balance.
@@ -183,7 +249,7 @@ pub(crate) fn verify_active_fact_prefix(
         match event{
             OrderEventAny::Filled(actual)=>{
                 let expected=by_id.remove(&actual.trade_id).context("unexpected or duplicate native active trade")?;
-                verify_active_fill(&actual,expected)?;
+                verify_active_fill(actual,expected)?;
                 applied=applied.checked_add(actual.last_qty.as_decimal()).context("native fill quantity overflow")?;
             }
             OrderEventAny::FillVoided(_)=>anyhow::bail!("native fill correction requires explicit recovery"),
