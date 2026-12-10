@@ -340,6 +340,9 @@ pub struct BacktestEngine {
     force_stop: bool,
     panicked: bool,
     mixed_recovery_failed: bool,
+    mixed_strategy_runtime: Option<MixedRuntimeCommands>,
+    mixed_checkpoint_at: Option<UnixNanos>,
+    mixed_captured_checkpoint: Option<(Vec<u8>, String)>,
     last_ns: UnixNanos,
     last_module_ns: Option<UnixNanos>,
     dynamic_module_timers: AHashMap<Venue, UnixNanos>,
@@ -420,6 +423,9 @@ impl BacktestEngine {
             force_stop: false,
             panicked: false,
             mixed_recovery_failed: false,
+            mixed_strategy_runtime: None,
+            mixed_checkpoint_at: None,
+            mixed_captured_checkpoint: None,
             last_ns: UnixNanos::default(),
             last_module_ns: None,
             dynamic_module_timers: AHashMap::new(),
@@ -858,7 +864,9 @@ impl BacktestEngine {
     /// Rejects invalid configuration, conflicting routes or unsupported definitions.
     pub fn add_mixed_strategy_replay(&mut self, config: crate::modules::dated_mixed::MixedStrategyReplayConfig,
         definitions: Vec<InstrumentAny>) -> anyhow::Result<()> {
-        self.install_mixed_strategy_replay(config, definitions).map(|_| ())
+        let runtime = self.install_mixed_strategy_replay(config, definitions)?;
+        self.mixed_strategy_runtime = Some(runtime);
+        Ok(())
     }
 
     fn install_mixed_strategy_replay(&mut self, config: crate::modules::dated_mixed::MixedStrategyReplayConfig,
@@ -915,11 +923,29 @@ impl BacktestEngine {
         let config: crate::modules::dated_mixed::MixedStrategyReplayConfig = serde_json::from_str(config_json)?;
         let result = (|| {
             let runtime = self.install_mixed_strategy_replay(config, definitions)?;
+            self.mixed_strategy_runtime = Some(runtime.clone());
             self.run_recovered_mixed_runtime_inner(&runtime, &package.runtime, &package.runtime_digest,
                 revision, at, end, None, Some(package.strategies))
         })();
         if result.is_err() { self.mixed_recovery_failed = true; }
         result
+    }
+
+    /// Request an in-memory strategy checkpoint at an exact scheduled replay
+    /// boundary. Capture occurs after settlement, samples and notification delivery.
+    /// A timestamp that is never reached produces no checkpoint.
+    pub fn request_mixed_strategy_checkpoint(&mut self, at: UnixNanos) -> anyhow::Result<()> {
+        anyhow::ensure!(self.run_id.is_none() && self.mixed_strategy_runtime.is_some()
+            && self.venues.len() == 1 && self.data_len == 0 && !at.is_zero()
+            && self.mixed_checkpoint_at.is_none() && self.mixed_captured_checkpoint.is_none(),
+            "mixed checkpoint requires a fresh configured scheduled engine");
+        self.mixed_checkpoint_at = Some(at);
+        Ok(())
+    }
+
+    /// Take the last explicitly requested checkpoint, if the boundary was reached.
+    pub fn take_mixed_strategy_checkpoint(&mut self) -> Option<(Vec<u8>, String)> {
+        self.mixed_captured_checkpoint.take()
     }
 
     /// Parse the versioned data-only mixed strategy configuration.
@@ -2400,6 +2426,8 @@ impl BacktestEngine {
 
         // Clear run state
         self.mixed_recovery_failed = false;
+        self.mixed_checkpoint_at = None;
+        self.mixed_captured_checkpoint = None;
         self.run_config_id = None;
         self.run_id = None;
         self.run_started = None;
@@ -3182,6 +3210,14 @@ impl BacktestEngine {
                 exchange.borrow().sample_module_portfolios(&portfolio, ts_now)?;
             }
             self.refresh_dynamic_module_timers(ts_now, false)?;
+            if self.mixed_checkpoint_at == Some(ts_now) {
+                let runtime = self.mixed_strategy_runtime.as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing configured mixed strategy runtime"))?;
+                let revision = runtime.module.checkpoint_revision()?;
+                let captured = self.capture_mixed_strategy_checkpoint(runtime, revision)?;
+                self.mixed_captured_checkpoint = Some(captured);
+                self.mixed_checkpoint_at = None;
+            }
         }
         Ok(())
     }
