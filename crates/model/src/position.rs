@@ -1767,6 +1767,149 @@ impl Position {
         Ok(prior_pnl)
     }
 
+    /// Prepare a correction of a previously final execution fee without
+    /// modifying the supplied positions. The caller must independently verify
+    /// broker authority and persist the original snapshots, correction evidence
+    /// and replacements together before publishing any resulting state.
+    ///
+    /// All native fragments of the original order execution are required:
+    /// one unsplit fill, two fragments in one NETTING position, or two HEDGING
+    /// positions. The old and new fees use the same native split arithmetic.
+    ///
+    /// # Errors
+    /// Rejects missing or duplicate fragments, changed fill identities, stale
+    /// final fees, unsupported base-currency effects, corrected quantities,
+    /// price restatements, and noncanonical position projections.
+    pub fn prepare_execution_fee_correction(
+        source: &OrderFilled,
+        previous: Money,
+        corrected: Money,
+        positions: &[&Self],
+    ) -> anyhow::Result<Vec<PositionFeeCorrectionReplacement>> {
+        amount(previous)?;
+        amount(corrected)?;
+        anyhow::ensure!(previous.currency == corrected.currency && previous != corrected,
+            "fee correction changes currency or has no effect");
+        anyhow::ensure!(source.commission.is_none() || source.commission == Some(previous),
+            "fee correction conflicts with original order commission");
+        anyhow::ensure!(!positions.is_empty() && positions.len() <= 2,
+            "invalid fee correction position inventory");
+        anyhow::ensure!(source.last_qty.non_zero() && source.causation_id.is_none(),
+            "fee correction requires an original unfragmented order execution");
+
+        // Locate original causal fragments before changing any derived state.
+        // An existing replay price restatement or void requires a different
+        // correction protocol; treating it as an ordinary fee would be unsafe.
+        let mut fragments = Vec::with_capacity(2);
+        let mut seen_positions = AHashSet::new();
+        let mut seen_events = AHashSet::new();
+        for (owner, position) in positions.iter().enumerate() {
+            anyhow::ensure!(seen_positions.insert(position.id)
+                && position.trader_id == source.trader_id
+                && position.strategy_id == source.strategy_id
+                && position.instrument_id == source.instrument_id
+                && position.account_id == source.account_id,
+                "fee correction position ownership mismatch");
+            anyhow::ensure!(!position.is_currency_pair || position.base_currency != Some(previous.currency),
+                "base-currency fee correction requires quantity reconciliation");
+            anyhow::ensure!(!position.fill_voids.iter().any(|voided|
+                voided.event.client_order_id == source.client_order_id
+                    && voided.event.trade_id == source.trade_id),
+                "voided execution requires explicit quantity reconciliation");
+            let restatements = Self::price_restatement_indexes(&position.replay_events);
+            let start = fragments.len();
+            for (index, event) in position.replay_events.iter().enumerate() {
+                let PositionReplayEvent::Filled(fill) = event else { continue; };
+                if fill.client_order_id != source.client_order_id || fill.trade_id != source.trade_id {
+                    continue;
+                }
+                anyhow::ensure!(!restatements.contains(&index)
+                    && fill.position_id == Some(position.id)
+                    && seen_events.insert(fill.event_id)
+                    && fragments.len() < 2,
+                    "ambiguous or restated fee correction fragment");
+                fragments.push((owner, index, fill));
+            }
+            anyhow::ensure!(fragments.len() > start, "unrelated fee correction position");
+            // Do not repair unrelated financial corruption as a side effect
+            // of applying a new fee correction.
+            position.validate_fee_replacement(position)?;
+        }
+        let mut old_source = source.clone();
+        old_source.commission = Some(previous);
+        let mut new_source = source.clone();
+        new_source.commission = Some(corrected);
+
+        let allocations = match fragments.as_slice() {
+            [(owner, index, fill)] => {
+                anyhow::ensure!(serde_json::to_value(fill)? == serde_json::to_value(&old_source)?,
+                    "fee correction fragment disagrees with original execution or final fee");
+                vec![(*owner, *index, corrected)]
+            }
+            [first, second] => {
+                let (closing, opening) = if first.2.event_id == source.event_id {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                anyhow::ensure!(closing.2.event_id == source.event_id
+                    && opening.2.causation_id == Some(source.event_id)
+                    && (closing.0 != opening.0 || closing.1 < opening.1),
+                    "fee correction flip lacks causal fragment ordering");
+                let (old_closing, old_opening) = old_source.split_for_position_flip(
+                    closing.2.last_qty, opening.2.position_id, opening.2.event_id,
+                )?;
+                anyhow::ensure!(serde_json::to_value(closing.2)? == serde_json::to_value(&old_closing)?
+                    && serde_json::to_value(opening.2)? == serde_json::to_value(&old_opening)?,
+                    "fee correction flip disagrees with original execution or allocated fees");
+                let (new_closing, new_opening) = new_source.split_for_position_flip(
+                    closing.2.last_qty, opening.2.position_id, opening.2.event_id,
+                )?;
+                vec![
+                    (closing.0, closing.1, new_closing.commission
+                        .ok_or_else(|| anyhow::anyhow!("missing closing fee allocation"))?),
+                    (opening.0, opening.1, new_opening.commission
+                        .ok_or_else(|| anyhow::anyhow!("missing opening fee allocation"))?),
+                ]
+            }
+            _ => anyhow::bail!("missing or ambiguous fee correction execution fragments"),
+        };
+
+        // This is a staged projection, not an ordinary fee replacement.
+        // Retain full predecessors separately for the append-only audit receipt.
+        let mut replacements: Vec<_> = positions.iter().map(|position| (**position).clone()).collect();
+        for (owner, index, fee) in allocations {
+            let PositionReplayEvent::Filled(fill) = &mut replacements[owner].replay_events[index] else {
+                anyhow::bail!("fee correction fragment is not a retained fill");
+            };
+            fill.commission = Some(fee);
+        }
+        positions.iter().zip(replacements).map(|(previous, mut replacement)| {
+            let prior_cycles_pnl = replacement.rebuild_from_replay(|_| {})?;
+            replacement.check_accounting()?;
+            anyhow::ensure!(replacement.id == previous.id
+                && replacement.account_id == previous.account_id
+                && replacement.quantity == previous.quantity
+                && replacement.signed_qty == previous.signed_qty
+                && replacement.side == previous.side
+                && replacement.ts_opened == previous.ts_opened
+                && replacement.ts_closed == previous.ts_closed
+                && replacement.ts_last == previous.ts_last
+                && replacement.avg_px_open == previous.avg_px_open
+                && replacement.avg_px_close == previous.avg_px_close
+                && replacement.cost_open == previous.cost_open
+                && replacement.cost_close == previous.cost_close
+                && replacement.events.iter().map(|fill| fill.event_id)
+                    .eq(previous.events.iter().map(|fill| fill.event_id)),
+                "fee correction changes execution exposure or lifecycle");
+            Ok(PositionFeeCorrectionReplacement {
+                previous: (**previous).clone(),
+                replacement,
+                prior_cycles_pnl,
+            })
+        }).collect()
+    }
+
     /// Validate a proposed fee-only position replacement against its predecessor.
     ///
     /// The original execution history is immutable except for resolving an
@@ -2668,6 +2811,17 @@ impl Display for Position {
             self.side, quantity_str, self.instrument_id, self.id
         )
     }
+}
+
+/// Prepared native position transition for an explicitly verified fee
+/// correction. This is not permission to change a live position. Both full
+/// states must be retained in the eventual atomic audit transaction.
+#[derive(Clone, Debug)]
+pub struct PositionFeeCorrectionReplacement {
+    pub previous: Position,
+    pub replacement: Position,
+    /// Corrected total realized PnL of cycles archived before the current one.
+    pub prior_cycles_pnl: Option<Money>,
 }
 
 #[expect(clippy::large_enum_variant)]
@@ -8395,6 +8549,95 @@ mod tests {
         assert_eq!(restored.realized_pnl, expected.realized_pnl);
         assert_eq!(restored.commissions, expected.commissions);
         assert_eq!(restored.quantity, quantity);
+    }
+
+    #[rstest]
+    fn test_explicit_fee_correction_preserves_original_and_flip_allocations(audusd_sim: CurrencyPair) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+        let first_id = PositionId::from("P-CORRECTION-A");
+        let second_id = PositionId::from("P-CORRECTION-B");
+        let opening = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .position_id(first_id)
+            .client_order_id(ClientOrderId::from("O-CORRECTION-OPEN"))
+            .trade_id(TradeId::from("T-CORRECTION-OPEN"))
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from(4))
+            .last_px(Price::from("1.00000"))
+            .currency(Currency::USD())
+            .commission(Money::zero(Currency::USD()))
+            .build();
+        let mut source = opening.clone();
+        source.event_id = uuid4();
+        source.client_order_id = ClientOrderId::from("O-CORRECTION-FLIP");
+        source.trade_id = TradeId::from("T-CORRECTION-FLIP");
+        source.order_side = OrderSide::Sell;
+        source.last_qty = Quantity::from(10);
+        let previous = Money::from("5 USD");
+        let corrected = Money::from("8 USD");
+        source.commission = Some(previous);
+        let (closing, reopening) = source.split_for_position_flip(
+            opening.last_qty, Some(second_id), uuid4(),
+        ).unwrap();
+        let mut first = Position::new(&instrument, opening.clone());
+        first.try_apply(&closing).unwrap();
+        let second = Position::new(&instrument, reopening.clone());
+        let before = serde_json::to_value((&first, &second)).unwrap();
+        let prepared = Position::prepare_execution_fee_correction(
+            &source, previous, corrected, &[&second, &first],
+        ).unwrap();
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(serde_json::to_value((&first, &second)).unwrap(), before);
+        let mut corrected_source = source.clone();
+        corrected_source.commission = Some(corrected);
+        let (expected_closing, expected_opening) = corrected_source.split_for_position_flip(
+            opening.last_qty, Some(second_id), reopening.event_id,
+        ).unwrap();
+        let actual_second = &prepared[0].replacement;
+        let actual_first = &prepared[1].replacement;
+        assert_eq!(actual_first.fill_fragments(source.client_order_id, source.trade_id)[0].commission,
+            expected_closing.commission);
+        assert_eq!(actual_second.fill_fragments(source.client_order_id, source.trade_id)[0].commission,
+            expected_opening.commission);
+        assert_eq!(actual_first.quantity, first.quantity);
+        assert_eq!(actual_second.quantity, second.quantity);
+        assert!(first.validate_fee_replacement(actual_first).is_err());
+        assert!(Position::prepare_execution_fee_correction(
+            &source, previous, corrected, &[&first],
+        ).is_err());
+        assert!(Position::prepare_execution_fee_correction(
+            &source, previous, corrected, &[&first, &first],
+        ).is_err());
+        assert!(Position::prepare_execution_fee_correction(
+            &source, previous, corrected, &[actual_first, actual_second],
+        ).is_err());
+
+        // The identical native split can reside in one NETTING replay log.
+        let mut net = Position::new(&instrument, opening.clone());
+        net.try_apply(&closing).unwrap();
+        let mut reopening = reopening;
+        reopening.position_id = Some(first_id);
+        net.try_apply(&reopening).unwrap();
+        let net_before = serde_json::to_value(&net).unwrap();
+        let net_plan = Position::prepare_execution_fee_correction(
+            &source, previous, corrected, &[&net],
+        ).unwrap();
+        assert_eq!(net_plan.len(), 1);
+        assert_eq!(net_plan[0].replacement.quantity, net.quantity);
+        assert!(net_plan[0].prior_cycles_pnl.is_some());
+        assert_eq!(serde_json::to_value(&net).unwrap(), net_before);
+
+        // A single, unsplit execution is corrected without a new fill.
+        let single = Position::new(&instrument, source.clone());
+        let single_plan = Position::prepare_execution_fee_correction(
+            &source, previous, corrected, &[&single],
+        ).unwrap();
+        assert_eq!(single_plan[0].replacement.events.len(), 1);
+        assert_eq!(single_plan[0].replacement.events[0].commission, Some(corrected));
+        assert_eq!(single.events[0].commission, Some(previous));
+        assert!(Position::prepare_execution_fee_correction(
+            &source, previous, Money::from("8 AUD"), &[&single],
+        ).is_err());
     }
 
     #[rstest]

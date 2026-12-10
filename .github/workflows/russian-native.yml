@@ -55,6 +55,7 @@ jobs:
         run: |
           cargo test --locked -p nautilus-model --lib financial
           cargo test --locked -p nautilus-model --lib test_fee_replacement_requires_canonical_replay
+          cargo test --locked -p nautilus-model --lib test_explicit_fee_correction_preserves_original_and_flip_allocations
           cargo test --locked -p nautilus-model --lib test_deferred_fee_event_rejects_unrelated_monetary_changes
       - name: Bond metadata and cache checks
         run: |
