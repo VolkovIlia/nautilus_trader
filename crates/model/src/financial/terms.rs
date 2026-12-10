@@ -350,7 +350,7 @@ impl TermsBook {
     }
 
     // Deterministic ordering for replay archives; no hash-map iteration leaks into the wire.
-    pub(super) fn ordered_versions(&self) -> Vec<DatedTerms> {
+    pub fn ordered_versions(&self) -> Vec<DatedTerms> {
         let mut versions: Vec<_> = self.versions.values().cloned().collect();
         versions.sort_unstable_by(|left, right| left.id.cmp(&right.id));
         versions
