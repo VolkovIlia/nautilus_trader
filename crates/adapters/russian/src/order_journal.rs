@@ -290,6 +290,16 @@ impl OrderJournal {
     /// Reject unresolved external private orders and trades before new admission.
     /// Observation alone never authorizes automatic adoption of an external order.
     pub(crate) fn verify_private_inventory(&self)->anyhow::Result<()>{
+        self.verify_private_inventory_inner(false)
+    }
+
+    /// Check refreshed retained orders, including active partial executions.
+    /// This does not grant order admission or settle unknown commissions.
+    pub(crate) fn verify_private_recovery_inventory(&self)->anyhow::Result<()>{
+        self.verify_private_inventory_inner(true)
+    }
+
+    fn verify_private_inventory_inner(&self,allow_partial:bool)->anyhow::Result<()>{
         ensure!(self.private_states.keys().all(|venue|self.aliases.contains_key(venue)),
             "unresolved private order inventory");
         ensure!(self.private_trades.values().all(|trade|self.aliases.contains_key(&trade.venue_order_id)),
@@ -302,6 +312,22 @@ impl OrderJournal {
                     "private terminal status conflicts with recovered order");
             }
             let trades=self.private_trades_for(*id)?;
+            if allow_partial && !obs.status.is_terminal() {
+                let stages=self.complete_execution_prefix(*id)?;
+                if !trades.is_empty(){
+                    ensure!(trades.len()==stages.len(),"incomplete private partial execution coverage");
+                    let mut by_id:HashMap<_,_>=stages.iter().map(|stage|(&stage.trade_id,stage)).collect();
+                    for trade in &trades{
+                        let stage=by_id.remove(&trade.trade_id).context("unmatched private partial trade")?;
+                        ensure!(trade.quantity==entry.order.native_units(stage.lots)?
+                            &&trade.quote_nanos==stage.price.amount_nanos
+                            &&trade.execution_at==stage.execution_at,
+                            "private partial trade differs from retained execution stage");
+                    }
+                    ensure!(by_id.is_empty(),"unary partial trade missing from private inventory");
+                }
+                continue;
+            }
             if !trades.is_empty(){
                 let costs=entry.costs.as_ref().context("private trades lack matched costs")?;
                 ensure!(trades.len()==costs.costs.len(),"incomplete retained private trade coverage");
