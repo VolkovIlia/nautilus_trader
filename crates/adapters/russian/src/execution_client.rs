@@ -465,7 +465,7 @@ impl ExecutionClient for TBankReconciliationClient{
             "account query scope mismatch");
         ensure!(self.tasks.is_empty()&&self.private_health.is_healthy(),"account refresh unavailable");
         let sessions=self.financial_sessions.context("financial sessions unavailable")?;
-        let (native,positions,orders)={
+        let (native,positions,orders,evidence)={
             let owner=self.inner.try_lock().context("another reconciliation in progress")?;
             let cache=mode.cache.try_borrow()?;
             let native=cache.account(&self.account).context("native account not initialized")?.cloned();
@@ -482,9 +482,10 @@ impl ExecutionClient for TBankReconciliationClient{
                 let intent=owner.journal().order(id).context("missing retained intent")?;
                 orders.push((id,cache.try_order_owned(&intent.client_order_id())?));
             }
-            crate::recovery::verify_applied(owner.journal(),self.account,mode.trader,&orders)?;
+            let evidence=crate::recovery::RecoveryFeeEvidence::capture(&cache,self.account,&orders)?;
+            evidence.verify_applied(owner.journal(),self.account,mode.trader,&orders)?;
             owner.journal().verify_financial_membership(sessions.0,sessions.1)?;
-            (native,positions,orders)
+            (native,positions,orders,evidence)
         };
         let inner=Arc::clone(&self.inner);
         let health=self.private_health.clone();
@@ -501,7 +502,7 @@ impl ExecutionClient for TBankReconciliationClient{
                 result=async{
                     let owner=inner.lock().await;
                     ensure!(health.is_healthy(),"private stream generation unavailable");
-                    crate::recovery::verify_applied(owner.journal(),account,trader,&orders)?;
+                    evidence.verify_applied(owner.journal(),account,trader,&orders)?;
                     let (balance,at)=owner.refresh_cash(&instruments,sessions,&positions,max_age).await?;
                     ensure!(health.is_healthy(),"private stream generation changed during refresh");
                     if let Some(event)=crate::recovery::cash_refresh_event(&native,balance,at)?{
