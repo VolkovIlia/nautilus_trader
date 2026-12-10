@@ -1967,9 +1967,10 @@ mod model_tests {
 
         Python::attach(|py| {
             let config_json = serde_json::to_string(&config).unwrap();
-            let definitions = vec![equity.into_py_any(py).unwrap(), bond.into_py_any(py).unwrap(),
-                contract.into_py_any(py).unwrap(), option_contract.into_py_any(py).unwrap()];
+            let definitions = vec![equity.clone().into_py_any(py).unwrap(), bond.clone().into_py_any(py).unwrap(),
+                contract.clone().into_py_any(py).unwrap(), option_contract.clone().into_py_any(py).unwrap()];
             engine.py_add_mixed_strategy_replay_json(py, &config_json, definitions).unwrap();
+            engine.py_request_mixed_strategy_checkpoint(4).unwrap();
             let globals = PyDict::new(py);
             globals.set_item("Strategy", py.get_type::<PyStrategy>()).unwrap();
             globals.set_item("instruments", instruments.to_vec()).unwrap();
@@ -1982,9 +1983,19 @@ mod model_tests {
             py.run(c_str!(r#"
 class MixedStrategy(Strategy):
     def on_start(self):
-        self.fills = []
-        self.accepted = []
-        self.clock.set_time_alert_ns("submit", 3)
+        if not getattr(self, "restored", False):
+            self.fills = []
+            self.accepted = []
+            self.clock.set_time_alert_ns("submit", 3)
+
+    def on_save(self):
+        import json
+        return {"history": json.dumps([self.accepted, self.fills]).encode()}
+
+    def on_load(self, state):
+        import json
+        self.accepted, self.fills = json.loads(state["history"])
+        self.restored = True
 
     def on_time_event(self, event):
         for instrument, position, price in zip(instruments, positions, prices):
@@ -2020,7 +2031,29 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
             assert_eq!(final_sample["settled_bond_value_nanos"], "105000000000");
             assert_eq!(final_sample["premium_option_value_nanos"], "25000000000");
             assert_eq!(report["performance"]["pnl_nanos"], "121000000000");
+            let (checkpoint, digest) = engine.py_take_mixed_strategy_checkpoint(py).unwrap();
+            let envelope: serde_json::Value = serde_json::from_slice(
+                pyo3::types::PyBytesMethods::as_bytes(&checkpoint)).unwrap();
+            let revision = envelope["revision"].as_u64().unwrap();
+            assert_eq!(envelope["at"], 4);
+            assert!(engine.py_take_mixed_strategy_checkpoint(py).is_none());
             engine.py_dispose();
+            let mut recovered = super::PyBacktestEngine(
+                BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
+            py.run(c_str!("recovered_strategy = MixedStrategy(type('Cfg', (), {'strategy_id': 'PY-MIX-001'})())"),
+                Some(&globals), None).unwrap();
+            let recovered_strategy = globals.get_item("recovered_strategy").unwrap().unwrap();
+            recovered.py_add_strategy(&recovered_strategy).unwrap();
+            let definitions = vec![equity.into_py_any(py).unwrap(), bond.into_py_any(py).unwrap(),
+                contract.into_py_any(py).unwrap(), option_contract.into_py_any(py).unwrap()];
+            recovered.py_run_recovered_mixed_strategy_json(py, &config_json, definitions,
+                &checkpoint, &digest, revision, 4, 10).unwrap();
+            let recovered_wire: serde_json::Value = serde_json::from_str(
+                &recovered.py_mixed_run_reports_json().unwrap()).unwrap();
+            assert_eq!(recovered_wire, wire);
+            assert_eq!(recovered_strategy.getattr("accepted").unwrap().extract::<Vec<String>>().unwrap(), accepted);
+            assert_eq!(recovered_strategy.getattr("fills").unwrap().extract::<Vec<String>>().unwrap(), fills);
+            recovered.py_dispose();
         });
     }
 
