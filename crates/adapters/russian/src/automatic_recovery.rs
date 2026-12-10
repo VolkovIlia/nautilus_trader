@@ -34,6 +34,7 @@ pub(crate) struct AutoRecovery{
     pub owner:Arc<Mutex<SandboxOrderClient>>,
     pub cache:CacheView,
     pub account:AccountId,
+    pub client_id:nautilus_model::identifiers::ClientId,
     pub trader:TraderId,
     pub health:PrivateHealth,
     pub sessions:(UUID4,UUID4),
@@ -101,6 +102,7 @@ impl AutoRecovery{
         let health=self.health.clone();
         let instruments=self.instruments.clone();
         let account=self.account;
+        let client_id=self.client_id;
         let trader=self.trader;
         let sessions=self.sessions;
         let max_age=self.max_age;
@@ -123,7 +125,16 @@ impl AutoRecovery{
                         let report=crate::reports::order_report(account,order,&obs)?;
                         let verified=instruments.iter().find(|v|v.manifest.mapping.instrument==order.instrument())
                             .context("missing verified execution instrument")?;
+                        if obs.lots_executed>0 && !obs.status.is_terminal(){
+                            ensure!(health.is_healthy(),"private generation changed during partial recovery");
+                            crate::execution_client::publish_execution_facts(&owner,*id,verified,client_id,&sender)?;
+                            return Ok::<(),anyhow::Error>(());
+                        }
                         let fills=owner.fills_for_observation(account,*id,&obs,verified,pages).await?;
+                        if obs.lots_executed>0{
+                            ensure!(health.is_healthy(),"private generation changed during execution recovery");
+                            crate::execution_client::publish_execution_facts(&owner,*id,verified,client_id,&sender)?;
+                        }
                         let complete=recovery::verify_report_prefix(cached,trader,&report,&fills)?;
                         ensure!(health.is_healthy(),"private generation changed during order recovery");
                         if !complete{
