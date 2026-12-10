@@ -339,8 +339,13 @@ pub(crate) fn verify_report_prefix(order:&OrderAny,trader:TraderId,
         }
     }
     ensure!(applied==order.filled_qty().as_decimal(),"native fill event total differs from order");
+    // Native OrderRejected does not carry a venue order ID. Do not invent
+    // an acceptance solely to satisfy the broker's rejected-order alias.
+    let venue_matches=order.venue_order_id()==Some(report.venue_order_id)
+        ||(report.order_status==nautilus_model::enums::OrderStatus::Rejected
+            &&report.filled_qty.is_zero()&&fills.is_empty()&&order.venue_order_id().is_none());
     let complete=by_id.is_empty()&&order.filled_qty()==report.filled_qty
-        &&order.status()==report.order_status&&order.venue_order_id()==Some(report.venue_order_id);
+        &&order.status()==report.order_status&&venue_matches;
     ensure!(!order.is_closed()||complete,"closed native order conflicts with broker state");
     Ok(complete)
 }
