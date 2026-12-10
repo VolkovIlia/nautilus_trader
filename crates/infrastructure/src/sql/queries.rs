@@ -2566,7 +2566,8 @@ impl DatabaseQueries {
         // an ordinary queued write must never introduce or change a receipt.
         let has_fee_metadata = account_event.info.as_ref().is_some_and(|info|
             info.contains_key("execution.deferred_fee.v1")
-                || info.contains_key("execution.deferred_fee.previous_event"));
+                || info.contains_key("execution.deferred_fee.previous_event")
+                || info.contains_key(nautilus_model::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY));
         if !append_only && has_fee_metadata {
             let existing = sqlx::query_as::<_, AccountEventRow>(
                 r#"SELECT * FROM "account_event" WHERE id = $1
@@ -2599,6 +2600,7 @@ impl DatabaseQueries {
               AND "account_event".account_id = $3
               AND NOT $12
               AND ("account_event".info->'execution.deferred_fee.v1') IS NULL
+              AND ("account_event".info->'execution.fee_correction.v1') IS NULL
         "#)
             .bind(account_event.event_id.to_string())
             .bind(account_event.account_type.to_string())

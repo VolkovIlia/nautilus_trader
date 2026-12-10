@@ -4411,6 +4411,21 @@ mod serial_tests {
         let positions: Vec<_> = recovered.cache.positions.values()
             .map(|p| PositionSnapshot::from_replay_state(p, None)).collect();
         if calculated {
+            // A prepared correction event cannot enter durable history via
+            // an ordinary queued account update. Activation is still fenced.
+            let draft = nautilus_model::reports::ExecutionFeeCorrectionDraft {
+                client_id: ClientId::from("PG-FEE-CLIENT"), account_id,
+                instrument_id: InstrumentAny::CurrencyPair(audusd_sim()).id(), client_order_id,
+                evidence_sha256: "c".repeat(64), verified_at: UnixNanos::from(5),
+                changes: vec![nautilus_model::reports::ExecutionFeeChange {
+                    trade_id, previous: fee, corrected: Money::from("8 USD"),
+                }],
+            };
+            let correction = account.prepare_execution_fee_correction_event(&draft, UnixNanos::from(5)).unwrap();
+            let error = DatabaseQueries::add_account(&database.pool, true, correction, &trader)
+                .await.unwrap_err();
+            assert!(format!("{error:#}").contains("fee receipt requires atomic settlement"), "{error:#}");
+
             // The identical publication may be queued again, but an ordinary
             // writer cannot overwrite even one byte of a committed receipt.
             DatabaseQueries::add_account(&database.pool, true, events[1].clone(), &trader)

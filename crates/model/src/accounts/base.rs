@@ -374,6 +374,13 @@ impl BaseAccount {
         let purge_cutoff = ts_now.checked_sub(lookback_ns);
 
         let mut retained_events = Vec::new();
+        // Explicit corrections are validated against the original account
+        // history, not just their resulting snapshot. Until a verifiable
+        // history checkpoint exists, preserve the prefix through the last
+        // correction, including ordinary predecessor events.
+        let correction_prefix = self.events.iter().rposition(|event|
+            event.info.as_ref().is_some_and(|info|
+                info.contains_key(crate::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY)));
 
         for (index, event) in self.events.iter().enumerate() {
             // Fee receipts are accounting evidence, not disposable telemetry.
@@ -382,6 +389,7 @@ impl BaseAccount {
             let fee_receipt = event.info.as_ref().is_some_and(|info|
                 info.contains_key("execution.deferred_fee.v1"));
             if fee_receipt || index + 1 == self.events.len()
+                || correction_prefix.is_some_and(|last| index <= last)
                 || purge_cutoff.is_none_or(|cutoff| event.ts_event > cutoff)
             {
                 retained_events.push(event.clone());
