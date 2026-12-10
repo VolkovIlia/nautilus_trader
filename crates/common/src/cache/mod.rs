@@ -689,10 +689,8 @@ impl Cache {
     async fn cache_all_inner(&mut self, reload_general: bool) -> anyhow::Result<()> {
         let (general, mut cache_map, order_indexes) = match &self.database {
             Some(db) => {
-                let (general, cache_map) = db.load_for_recovery(false).await?;
-                let order_indexes = db.load_order_indexes().await?;
-
-                (general, cache_map, Some(order_indexes))
+                let recovery = db.load_full_recovery().await?;
+                (recovery.general, recovery.cache, Some(recovery.order_indexes))
             }
             None => (AHashMap::new(), CacheMap::default(), None),
         };
