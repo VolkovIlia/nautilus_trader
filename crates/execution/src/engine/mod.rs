@@ -1232,12 +1232,91 @@ impl ExecutionEngine {
         self.handle_event(&OrderEventAny::Filled(fill));
     }
 
+    // Prepare both HEDGING fragments before updating either position. Reuse
+    // native fill splitting so commission rounding matches normal execution.
+    fn prepare_hedging_deferred_fee(
+        &self,
+        client_id: ClientId,
+        report: &FillReport,
+    ) -> anyhow::Result<Vec<(Position, Option<Money>)>> {
+        let cache = self.cache.borrow();
+        let Some(order_id) = report.client_order_id
+            .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
+        else { return Ok(Vec::new()); };
+        let Some(order) = cache.order(&order_id) else { return Ok(Vec::new()); };
+        if cache.client_id(&order_id) != Some(&client_id)
+            || cache.resolve_oms_type(order.strategy_id(), Some(client_id)) != OmsType::Hedging
+            || order.account_id() != Some(report.account_id)
+            || order.instrument_id() != report.instrument_id
+            || order.venue_order_id() != Some(report.venue_order_id)
+            || order.order_side() != report.order_side
+        {
+            return Ok(Vec::new());
+        }
+        let Some(source) = order.events().into_iter().find_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.trade_id == report.trade_id => Some(fill.clone()),
+            _ => None,
+        }) else { return Ok(Vec::new()); };
+        if source.last_qty != report.last_qty || source.last_px != report.last_px
+            || source.ts_event != report.ts_event || source.commission.is_some()
+        {
+            return Ok(Vec::new());
+        }
+        let Some(ids) = cache.hedging_flip_position_ids(order_id)? else { return Ok(Vec::new()); };
+        let Some(closing) = cache.position(&ids[0]) else { return Ok(Vec::new()); };
+        let Some(opening) = cache.position(&ids[1]) else { return Ok(Vec::new()); };
+        let closing_fragments = closing.fill_fragments(order_id, report.trade_id);
+        let opening_fragments = opening.fill_fragments(order_id, report.trade_id);
+        let ([first], [second]) = (closing_fragments.as_slice(), opening_fragments.as_slice())
+        else { return Ok(Vec::new()); };
+        anyhow::ensure!(
+            closing.id != opening.id && first.event_id == source.event_id
+                && second.causation_id == Some(source.event_id)
+                && [*first, *second].iter().all(|fill| {
+                    fill.account_id == report.account_id
+                        && fill.instrument_id == report.instrument_id
+                        && fill.venue_order_id == report.venue_order_id
+                        && fill.order_side == report.order_side
+                        && fill.last_px == report.last_px && fill.ts_event == report.ts_event
+                })
+                && first.last_qty.checked_add(second.last_qty) == Some(report.last_qty),
+            "invalid hedging execution fragments",
+        );
+        if first.commission.is_some() && second.commission.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut source = source;
+        source.commission = Some(report.commission);
+        let (first_fee, second_fee) = source.split_for_position_flip(
+            first.last_qty, Some(opening.id), second.event_id,
+        )?;
+        let mut results = Vec::with_capacity(2);
+        for (mut position, fee) in [
+            (closing.cloned(), first_fee.commission),
+            (opening.cloned(), second_fee.commission),
+        ] {
+            let fee = fee.ok_or_else(|| anyhow::anyhow!("missing allocated commission"))?;
+            let prior = position.finalize_execution_commission(order_id, report.trade_id, fee)?;
+            anyhow::ensure!(prior.is_none() || self.config.carry_replay_events_on_reopen,
+                "archived cycles require retained replay history");
+            results.push((position, prior));
+        }
+        Ok(results)
+    }
+
     // Reconcile deferred fees across retained execution fragments and cycles.
     fn finalize_observed_position_fee(
         &self,
         client_id: ClientId,
         report: &FillReport,
     ) -> anyhow::Result<()> {
+        let hedging = self.prepare_hedging_deferred_fee(client_id, report)?;
+        if !hedging.is_empty() {
+            for (position, prior) in hedging {
+                self.persist_observed_fee_position(&position, prior, report)?;
+            }
+            return Ok(());
+        }
         let (mut position, order_id) = {
             let cache = self.cache.borrow();
             let Some(order_id) = report.client_order_id
@@ -1294,12 +1373,21 @@ impl ExecutionEngine {
             prior_cycles.is_none() || self.config.carry_replay_events_on_reopen,
             "archived cycles require retained replay history",
         );
-        self.cache.borrow_mut().update_position(&position)?;
+        self.persist_observed_fee_position(&position, prior_cycles, report)
+    }
+
+    fn persist_observed_fee_position(
+        &self,
+        position: &Position,
+        prior_cycles: Option<Money>,
+        report: &FillReport,
+    ) -> anyhow::Result<()> {
+        self.cache.borrow_mut().update_position(position)?;
         if prior_cycles.is_some() {
-            self.cache.borrow_mut().settle_position_snapshots(&position, prior_cycles);
+            self.cache.borrow_mut().settle_position_snapshots(position, prior_cycles);
         }
         if self.config.snapshot_positions {
-            self.create_position_state_snapshot(&position, false);
+            self.create_position_state_snapshot(position, false);
         }
         let ts_init = self.clock.borrow().timestamp_ns();
         let event = nautilus_model::events::PositionAdjusted::new(
