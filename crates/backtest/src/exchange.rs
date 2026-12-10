@@ -353,6 +353,10 @@ impl SimulatedExchange {
         self.latency_model = Some(latency_model);
     }
 
+    pub(crate) fn mixed_run_reports(&self) -> Vec<super::modules::dated_mixed::MixedRunReport> {
+        self.modules.iter().filter_map(|module| module.mixed_run_report()).collect()
+    }
+
     pub(crate) fn futures_run_reports(&self, at: UnixNanos)
         -> anyhow::Result<Vec<super::modules::dated_futures_clearing::FuturesRunReport>> {
         let mut reports = Vec::new();

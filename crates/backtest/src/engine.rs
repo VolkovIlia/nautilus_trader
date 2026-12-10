@@ -422,6 +422,39 @@ impl BacktestEngine {
         self.add_venue(config)
     }
 
+    /// Configure an exclusive RUB wallet for confirmed mixed financial replay.
+    ///
+    /// # Errors
+    /// Rejects invalid configuration, a previously started run or duplicate venue.
+    pub fn add_historical_mixed_replay(
+        &mut self, config: crate::modules::dated_mixed::MixedReplayConfig,
+    ) -> anyhow::Result<()> {
+        use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+        use crate::modules::{SimulationModuleHandle, dated_mixed::DatedMixedModule};
+        anyhow::ensure!(self.run_id.is_none(), "configure mixed replay before running");
+        let venue = config.venue;
+        let module = DatedMixedModule::new(config)?;
+        let balances = module.starting_balances()?;
+        let config = SimulatedVenueConfig::builder().venue(venue)
+            .oms_type(nautilus_model::enums::OmsType::Netting)
+            .account_type(nautilus_model::enums::AccountType::Margin)
+            .book_type(BookType::L1_MBP)
+            .starting_balances(balances)
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .modules(vec![SimulationModuleHandle::new(module)]).build()?;
+        self.add_venue(config)
+    }
+
+    /// Dedicated exact mixed reports. Generic native position-based
+    /// statistics do not describe the separate financial ledger.
+    #[must_use]
+    pub fn mixed_run_reports(&self) -> Vec<crate::modules::dated_mixed::MixedRunReport> {
+        let mut reports: Vec<_> = self.venues.values()
+            .flat_map(|exchange| exchange.borrow().mixed_run_reports()).collect();
+        reports.sort_by_key(|report| report.account.to_string());
+        reports
+    }
+
     /// Parse the versioned historical replay configuration from JSON.
     ///
     /// # Errors

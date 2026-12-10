@@ -1,0 +1,331 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+
+//! Dedicated historical mixed financial ledger driven by the engine clock.
+//! The existing absolute margin-wallet acknowledgement protocol is reused;
+//! no generic native orders or positions are fabricated.
+
+use std::{cell::RefCell, collections::BTreeSet};
+use anyhow::{Context, ensure};
+use nautilus_core::UnixNanos;
+use nautilus_model::{
+    accounts::{Account, AccountAny}, data::Data,
+    financial::{CashAuthority, CashReason, DatedTerms, ExactMoney, FinancialAction,
+        FinancialEvent, FinancialProjection, FinancialScope, FuturesClearingSchedule,
+        FuturesClearingSession, FuturesOrderIntent, FuturesOrderReservations, TermsBook},
+    identifiers::{AccountId, Venue}, types::{Currency, Money},
+};
+use nautilus_portfolio::{Portfolio, mixed::{MixedAccountSnapshot, MixedMark, value_account}};
+use rust_decimal::Decimal;
+use super::{AccountAdjustmentOutcome, ExchangeContext, IsolatedFuturesWalletUpdate,
+    SimulationModule, SimulationModuleResult};
+
+/// All actions are explicit, not inferred from prices or generic fills.
+#[derive(Clone, Debug)]
+pub enum MixedReplayAction {
+    Financial(FinancialEvent),
+    Reserve(FuturesOrderIntent),
+    Execute { order_id: String, event: FinancialEvent, partial: bool },
+    Cancel { order_id: String, at: UnixNanos },
+}
+impl MixedReplayAction {
+    fn at(&self) -> UnixNanos {
+        match self {
+            Self::Financial(e) | Self::Execute { event: e, .. } => e.effective_at,
+            Self::Reserve(o) => o.at,
+            Self::Cancel { at, .. } => *at,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MixedSample {
+    pub at: UnixNanos,
+    pub marks: Vec<MixedMark>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MixedReplayConfig {
+    pub venue: Venue,
+    pub dataset: String,
+    pub opening: ExactMoney,
+    pub terms: Vec<DatedTerms>,
+    pub actions: Vec<MixedReplayAction>,
+    pub clearing: Vec<FuturesClearingSession>,
+    pub samples: Vec<MixedSample>,
+    pub max_mark_age_ns: u64,
+}
+
+/// Exact dedicated history; native generic position statistics are not used.
+#[derive(Clone, Debug)]
+pub struct MixedRunReport {
+    pub account: AccountId,
+    pub revision: u64,
+    pub samples: Vec<MixedAccountSnapshot>,
+    pub failed: bool,
+    pub cash_default_nanos: Option<i128>,
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Ledger {
+    projection: FinancialProjection,
+    orders: FuturesOrderReservations,
+    clearing: FuturesClearingSchedule,
+    next_action: usize,
+    native_margin: Option<(Money, Money)>,
+}
+#[derive(Debug)]
+struct State {
+    committed: Ledger,
+    pending: Option<Ledger>,
+    samples: Vec<MixedAccountSnapshot>,
+    failed: bool,
+    cash_default_nanos: Option<i128>,
+    next_sample: usize,
+    opened: bool,
+}
+
+#[derive(Debug)]
+pub struct DatedMixedModule {
+    venue: Venue,
+    account: AccountId,
+    opening: ExactMoney,
+    book: TermsBook,
+    actions: Vec<MixedReplayAction>,
+    samples: Vec<MixedSample>,
+    max_mark_age_ns: u64,
+    deadlines: Vec<UnixNanos>,
+    initial: Ledger,
+    state: RefCell<State>,
+}
+fn native(value: ExactMoney) -> anyhow::Result<Money> {
+    let decimal = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
+    let money = Money::from_decimal_exact(decimal, value.currency)?;
+    ensure!(money.as_decimal() == decimal, "inexact mixed wallet amount");
+    Ok(money)
+}
+impl State {
+    fn new(initial: Ledger) -> Self {
+        Self { committed: initial, pending: None, samples: Vec::new(), failed: false,
+            cash_default_nanos: None, next_sample: 0, opened: false }
+    }
+}
+impl DatedMixedModule {
+    /// Build a bounded replay, preserving input order at equal timestamps.
+    ///
+    /// # Errors
+    /// Rejects invalid clocks, currency, scope, opening funds or terms.
+    pub fn new(mut config: MixedReplayConfig) -> anyhow::Result<Self> {
+        ensure!(config.opening.currency.code.as_str() == "RUB" && config.opening.amount_nanos > 0,
+            "mixed replay requires positive RUB opening capital");
+        native(config.opening)?;
+        ensure!(config.actions.len() <= 100_000 && config.samples.len() <= 10_000,
+            "mixed replay capacity exceeded");
+        config.actions.sort_by_key(MixedReplayAction::at);
+        config.samples.sort_by_key(|sample| sample.at);
+        ensure!(config.samples.windows(2).all(|pair| pair[0].at < pair[1].at),
+            "duplicate mixed sample clock");
+        let account = AccountId::from(format!("{}-001", config.venue).as_str());
+        let scope = FinancialScope { dataset: config.dataset, environment: "backtest".into(),
+            account: account.to_string() };
+        let mut deadlines = BTreeSet::new();
+        for action in &config.actions {
+            deadlines.insert(action.at());
+            if let MixedReplayAction::Reserve(order) = action {
+                deadlines.insert(order.expires_at);
+            }
+            if let MixedReplayAction::Financial(event) = action {
+                ensure!(event.scope == scope, "mixed event scope mismatch");
+                ensure!(!matches!(&event.action, FinancialAction::ExternalCash {
+                    reason: CashReason::Transfer, .. }), "mixed replay returns require no external transfers");
+            }
+        }
+        deadlines.extend(config.clearing.iter().map(|session| session.at));
+        deadlines.extend(config.samples.iter().map(|sample| sample.at));
+        ensure!(deadlines.len() <= 10_000 && deadlines.iter().all(|at| !at.is_zero()),
+            "invalid mixed deadline inventory");
+        let book = TermsBook::new(config.terms)?;
+        let initial = Ledger {
+            projection: FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![config.opening])?,
+            orders: FuturesOrderReservations::new_mixed_cash(scope.clone(), config.opening.currency)?,
+            clearing: FuturesClearingSchedule::new(scope, config.opening.currency, config.clearing)?,
+            next_action: 0, native_margin: None,
+        };
+        Ok(Self { venue: config.venue, account, opening: config.opening, book,
+            actions: config.actions, samples: config.samples, max_mark_age_ns: config.max_mark_age_ns,
+            deadlines: deadlines.into_iter().collect(), state: RefCell::new(State::new(initial.clone())), initial })
+    }
+
+    /// Opening native wallet balances.
+    ///
+    /// # Errors
+    /// Rejects amounts outside native money precision.
+    pub fn starting_balances(&self) -> anyhow::Result<Vec<Money>> { Ok(vec![native(self.opening)?]) }
+
+    fn cash(&self, ledger: &Ledger) -> anyhow::Result<ExactMoney> {
+        Ok(ExactMoney { currency: self.opening.currency,
+            amount_nanos: ledger.projection.balance(self.opening.currency).context("missing mixed wallet")? })
+    }
+    fn next_boundary(&self, ledger: &Ledger) -> Option<UnixNanos> {
+        self.actions.get(ledger.next_action).map(MixedReplayAction::at).into_iter()
+            .chain(ledger.clearing.next_deadline()).chain(ledger.orders.next_expiry()).min()
+    }
+    fn stage(&self, ledger: &Ledger, at: UnixNanos) -> anyhow::Result<Ledger> {
+        let mut next = ledger.clone();
+        next.orders.expire(at)?;
+        while let Some(action) = self.actions.get(next.next_action).filter(|action| action.at() == at) {
+            match action {
+                MixedReplayAction::Financial(event) => {
+                    let before = next.projection.revision();
+                    let receipt = next.orders.apply_mixed_event(&mut next.projection, &self.book, event.clone(), at)?;
+                    ensure!(receipt.revision > before, "duplicate scheduled financial event");
+                }
+                MixedReplayAction::Reserve(order) => {
+                    next.orders.reserve(&next.projection, &self.book, order.clone(), at)?;
+                }
+                MixedReplayAction::Execute { order_id, event, partial } => {
+                    if *partial {
+                        next.orders.execute_partial(&mut next.projection, &self.book, order_id, event.clone(), at)?;
+                    } else {
+                        next.orders.execute(&mut next.projection, &self.book, order_id, event.clone(), at)?;
+                    }
+                }
+                MixedReplayAction::Cancel { order_id, .. } => { next.orders.cancel(order_id, at)?; }
+            }
+            next.next_action += 1;
+        }
+        if next.clearing.next_deadline() == Some(at) {
+            next.clearing.advance_with_reservations(&mut next.projection, &next.orders, &self.book, at)?;
+        }
+        ensure!(next.projection.next_bond_deadline().is_none_or(|due| at < due)
+            && next.projection.next_premium_deadline().is_none_or(|due| at < due),
+            "missing explicit due bond or premium settlement");
+        Ok(next)
+    }
+}
+impl SimulationModule for DatedMixedModule {
+    fn mixed_run_report(&self) -> Option<MixedRunReport> {
+        let state = self.state.borrow();
+        Some(MixedRunReport { account: self.account, revision: state.committed.projection.revision(),
+            samples: state.samples.clone(), failed: state.failed, cash_default_nanos: state.cash_default_nanos,
+            complete: state.opened && !state.failed && state.pending.is_none()
+                && state.next_sample == self.samples.len()
+                && self.next_boundary(&state.committed).is_none() })
+    }
+
+    fn scheduled_deadlines(&self) -> Vec<UnixNanos> { self.deadlines.clone() }
+
+    fn prepare_portfolio(&self, _: &Portfolio, start: UnixNanos, end: UnixNanos, streaming: bool) -> anyhow::Result<()> {
+        ensure!(!streaming && !self.state.borrow().opened
+            && self.deadlines.iter().all(|at| start < *at && *at <= end)
+            && self.samples.last().is_some_and(|sample| sample.at == end),
+            "mixed replay requires opening, explicit final marks and bounded nonstreaming schedule");
+        Ok(())
+    }
+
+    fn open_portfolio(&self, _: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        let mut state = self.state.borrow_mut();
+        ensure!(!state.opened && state.committed.projection.revision() == 0, "invalid mixed opening");
+        let sample = value_account(&state.committed.projection, &state.committed.orders,
+            &self.book, self.account, self.opening.currency, &[], at, self.max_mark_age_ns)?;
+        state.samples.push(sample);
+        state.opened = true;
+        Ok(())
+    }
+
+    fn sample_portfolio(&self, _: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        let mut state = self.state.borrow_mut();
+        ensure!(state.opened && !state.failed && state.pending.is_none(), "mixed sample before acknowledgement");
+        let Some(sample) = self.samples.get(state.next_sample) else { return Ok(()); };
+        ensure!(at <= sample.at, "missed mixed sample deadline");
+        if at != sample.at { return Ok(()); }
+        let value = value_account(&state.committed.projection, &state.committed.orders,
+            &self.book, self.account, self.opening.currency, &sample.marks, at, self.max_mark_age_ns)?;
+        state.samples.push(value);
+        state.next_sample += 1;
+        Ok(())
+    }
+
+    fn pre_process(&self, _: &Data) -> anyhow::Result<()> { Ok(()) }
+
+    fn process(&self, at: UnixNanos, ctx: &ExchangeContext) -> anyhow::Result<SimulationModuleResult> {
+        let mut state = self.state.borrow_mut();
+        ensure!(!state.failed && state.pending.is_none() && ctx.venue == self.venue
+            && ctx.instruments.is_empty() && ctx.matching_engines.is_empty()
+            && ctx.cache.orders(None, None, None, Some(&self.account), None).is_empty()
+            && ctx.cache.positions(None, None, None, Some(&self.account), None).is_empty(),
+            "mixed replay requires exclusive native account ownership");
+        let account = ctx.cache.account_for_venue(&self.venue).context("missing mixed native wallet")?;
+        let AccountAny::Margin(margin) = &*account else { anyhow::bail!("mixed replay requires margin account"); };
+        let currency: Currency = self.opening.currency;
+        let before = native(self.cash(&state.committed)?)?;
+        let balance = margin.balance(Some(currency)).context("missing native RUB balance")?;
+        let expected = state.committed.native_margin;
+        let lock = expected.map_or(Money::zero(currency), |(i, m)| i.max(m)).min(before);
+        ensure!(margin.id() == self.account && margin.margins.is_empty() && margin.balances().len() == 1
+            && margin.account_margins.len() == usize::from(expected.is_some())
+            && margin.account_margin(&currency).map(|m| (m.initial, m.maintenance)) == expected
+            && balance.total == before && balance.locked == lock
+            && balance.free.checked_add(balance.locked) == Some(before), "mixed wallet drift");
+        let due = self.next_boundary(&state.committed);
+        ensure!(due.is_none_or(|due| at <= due), "missed mixed replay deadline");
+        if due != Some(at) { return Ok(SimulationModuleResult::NotReady); }
+        let mut next = self.stage(&state.committed, at)?;
+        let cash = self.cash(&next)?;
+        if cash.amount_nanos < 0 {
+            state.failed = true;
+            state.cash_default_nanos = Some(cash.amount_nanos);
+            anyhow::bail!("mixed cash default; native wallet unchanged");
+        }
+        let collateral = next.orders.collateral(&next.projection, &self.book, at)?;
+        let reserves = collateral.cash_reserves()?;
+        let initial = native(collateral.position_initial.checked_add(reserves)?)?;
+        let maintenance = native(collateral.position_maintenance.checked_add(reserves)?)?;
+        next.native_margin = (!(initial.is_zero() && maintenance.is_zero())).then_some((initial, maintenance));
+        let update = IsolatedFuturesWalletUpdate { account: self.account, before_total: before,
+            before_foreign: Vec::new(), foreign: Vec::new(), before_margin: expected,
+            total: native(cash)?, initial, maintenance };
+        state.pending = Some(next);
+        Ok(SimulationModuleResult::IsolatedFuturesWallet(update))
+    }
+
+    fn acknowledge(&self, outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
+        let mut state = self.state.borrow_mut();
+        let pending = state.pending.take();
+        if state.failed || outcomes != [AccountAdjustmentOutcome::Applied] || pending.is_none() {
+            state.failed = true;
+            anyhow::bail!("mixed wallet acknowledgement failed; reset required");
+        }
+        state.committed = pending.context("missing pending mixed ledger")?;
+        Ok(())
+    }
+
+    fn log_diagnostics(&self) -> anyhow::Result<()> {
+        let state = self.state.borrow();
+        ensure!(!state.failed && state.pending.is_none() && state.opened
+            && state.next_sample == self.samples.len() && self.next_boundary(&state.committed).is_none()
+            && state.committed.projection.next_bond_deadline().is_none()
+            && state.committed.projection.next_premium_deadline().is_none(),
+            "incomplete mixed replay");
+        Ok(())
+    }
+
+    fn reset(&self) -> anyhow::Result<()> {
+        *self.state.borrow_mut() = State::new(self.initial.clone());
+        Ok(())
+    }
+}

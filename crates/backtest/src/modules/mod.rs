@@ -21,6 +21,7 @@ pub mod cfd_swap;
 pub mod dated_bond_settlement;
 pub mod dated_cash;
 pub mod dated_futures_clearing;
+pub mod dated_mixed;
 pub mod futures_order_notifications;
 pub mod dated_dividend;
 pub mod fx_rollover;
@@ -154,6 +155,8 @@ impl Debug for SimulationModuleHandle {
 }
 
 impl SimulationModule for SimulationModuleHandle {
+    fn mixed_run_report(&self) -> Option<dated_mixed::MixedRunReport> { self.0.mixed_run_report() }
+
     fn futures_run_report(&self, at: UnixNanos) -> anyhow::Result<Option<dated_futures_clearing::FuturesRunReport>> {
         self.0.futures_run_report(at)
     }
@@ -306,6 +309,9 @@ pub enum AccountAdjustmentOutcome {
 /// Modules use interior mutability (`Cell`/`RefCell`) for state since they
 /// are stored inside `SimulatedExchange` and invoked through shared references.
 pub trait SimulationModule {
+    /// Optional dedicated mixed financial replay report.
+    fn mixed_run_report(&self) -> Option<dated_mixed::MixedRunReport> { None }
+
     /// Optional exact financial report for dated futures modules.
     ///
     /// # Errors
