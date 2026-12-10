@@ -627,6 +627,21 @@ impl FinancialProjection {
         self.buybacks.get(position_id).map_or(Decimal::ZERO, |entry| entry.2)
     }
 
+    /// Settled title available after irrevocable issuer acceptance, before
+    /// subtracting ordinary order and pending trade reservations.
+    pub fn untendered_bond_title(&self, position_id: &str) -> anyhow::Result<Decimal> {
+        let quantity = self.position(position_id).map_or(Decimal::ZERO, FinancialPosition::quantity);
+        let free = quantity_add(quantity, -self.reserved_buyback_title(position_id))?;
+        ensure!(free >= Decimal::ZERO, "issuer reservation exceeds settled title");
+        Ok(free)
+    }
+
+    /// Latest permitted settlement for new transactions on tendered title.
+    #[must_use]
+    pub fn buyback_settlement_at(&self, position_id: &str) -> Option<UnixNanos> {
+        self.buybacks.get(position_id).map(|entry| entry.3)
+    }
+
     /// Total collateral for unfilled bond orders in one currency.
     ///
     /// # Errors
@@ -843,7 +858,8 @@ impl FinancialProjection {
                 let prior = self.positions.get(position_id).map_or(&empty, |r| &r.state);
                 ensure!(prior.instrument() == bond.id() && prior.treatment() == PositionTreatment::Bond
                     && prior.currency() == terms.money.currency
-                    && prior.quantity() >= economics.title_required,
+                    && self.untendered_bond_title(position_id)? >= economics.title_required
+                    && self.buyback_settlement_at(position_id).is_none_or(|at| limit.settlement_at < at),
                     "unavailable settled title for bond order");
                 if let Some(record) = self.positions.get(position_id) {
                     ensure!(record.terms_id == terms.id, "unprocessed bond terms transition");
@@ -907,8 +923,9 @@ impl FinancialProjection {
                 let remaining_sale = order_add.as_ref().map_or(Decimal::ZERO, |(_, order)|
                     order.delta.min(Decimal::ZERO));
                 let required_title = quantity_add(quantity_add(pending_sales, (*delta).min(Decimal::ZERO))?, remaining_sale)?;
-                ensure!(quantity_add(prior.quantity(), required_title)? >= Decimal::ZERO,
-                    "aggregate bond sales exceed settled title");
+                ensure!(quantity_add(self.untendered_bond_title(position_id)?, required_title)? >= Decimal::ZERO
+                    && self.buyback_settlement_at(position_id).is_none_or(|at| quote.settlement_at < at),
+                    "aggregate bond sales exceed untendered settled title or cross issuer settlement");
                 // Validate the intended position transition without advancing the real ledger.
                 // A prior position must already use the selected terms; corporate actions
                 // crossing an outstanding execution are deliberately unsupported.
@@ -954,8 +971,12 @@ impl FinancialProjection {
                     && prior.quantity() >= Decimal::ZERO
                     && quantity_add(prior.quantity(), *delta)? >= Decimal::ZERO,
                     "short or mismatched bond settlement position");
+                ensure!(self.buyback_settlement_at(position_id).is_none_or(|at| quote.settlement_at < at),
+                    "market settlement must precede issuer settlement");
                 let (state, effect) = prior.prepare_fill(terms.money, trade_id, event.effective_at,
                     *delta, quote.clean_percent, Some(quote.accrued_per_bond), *commission)?;
+                ensure!(state.quantity() >= self.reserved_buyback_title(position_id),
+                    "market settlement consumes accepted issuer title");
                 ensure!(effect.consideration == (ExactMoney { currency: consideration.currency,
                     amount_nanos: consideration.amount_nanos.checked_neg().context("bond cash overflow")? }),
                     "bond consideration and position cash disagree");
@@ -1323,14 +1344,15 @@ impl FinancialProjection {
         } else {
             HashMap::new()
         };
-        // A tendered cycle remains fenced until its exact settlement. This
-        // conservative first implementation does not trade even its free residual.
-        for (id, _) in &self.buybacks {
+        // Normal settled bond trading can use the untendered quantity only.
+        // All other corporate changes remain fenced during irrevocable acceptance.
+        for (id, entry) in &self.buybacks {
             if buyback_remove.as_ref() == Some(id) { continue; }
-            ensure!(!replacements.iter().any(|(p, _)| p == id)
-                && !order_add.as_ref().is_some_and(|(_, o)| &o.position_id == id)
-                && !pending_add.as_ref().is_some_and(|(_, f)| &f.position_id == id),
-                "financial transition conflicts with accepted issuer offer");
+            if let Some((_, record)) = replacements.iter().find(|(p, _)| p == id) {
+                ensure!(matches!(&event.action, FinancialAction::SettledBondFill { position_id, .. }
+                    if position_id == id) && record.state.quantity() >= entry.2,
+                    "financial transition conflicts with accepted issuer offer");
+            }
         }
         // Pending executions fence every other writer of their position and trade.
         // Release only the exact reservation being settled by this event.
