@@ -307,9 +307,17 @@ impl SandboxOrderClient {
     pub(crate) async fn fills_for_observation(&mut self,account:nautilus_model::identifiers::AccountId,
         request_id:UUID4,obs:&BrokerOrderObservation,verified:&crate::provider::VerifiedInstrument,
         max_pages:usize)->anyhow::Result<Vec<nautilus_model::reports::FillReport>>{
-        if obs.lots_executed==0 {return Ok(Vec::new());}
         let order=self.journal.order(request_id).context("unknown original request")?;
+        ensure!(obs.request_id==request_id,"execution observation request mismatch");
+        let latest=self.journal.latest(request_id).context("missing retained observation")?;
+        ensure!(latest==obs,"execution reports require the latest retained observation");
         let stages=self.journal.complete_execution_prefix(request_id)?;
+        if obs.lots_executed==0 {return Ok(Vec::new());}
+        // Native FillReport has no provisional-fee authority marker. Do not
+        // publish a synthetic zero fee for a real trade or infer a missing
+        // fill from an order status. Research replay handles provisional fees.
+        ensure!(obs.status.is_terminal(),
+            "confirmed partial execution retained; native fill dispatch awaits authoritative final fees");
         // Final fees are immutable once retained. Reuse durable authority
         // on restart instead of making successful reconciliation depend on
         // the broker's historical operations endpoint remaining available.
