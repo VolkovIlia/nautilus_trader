@@ -744,6 +744,7 @@ impl FuturesOrderReservations {
         if cash_asset {
             ensure!(*price > Decimal::ZERO, "nonpositive cash asset liquidation price");
         }
+        let settlement_currency = commission.currency;
         let mut staged = projection.clone();
         let receipt = staged.apply(book, event)?;
         ensure!(receipt.revision > projection.revision(), "duplicate liquidation");
@@ -758,7 +759,7 @@ impl FuturesOrderReservations {
             // an eligible FX haircut mark they cannot repair RUB maintenance.
             // A negative RUB balance requires actual conversion, not credit.
             if foreign_spot {
-                let currency = commission.currency;
+                let currency = settlement_currency;
                 let prior_foreign = projection.balance(currency).context("missing foreign liquidation wallet")?;
                 let next_foreign = staged.balance(currency).context("missing staged foreign liquidation wallet")?;
                 if next_foreign <= prior_foreign || after.cash != before.cash
