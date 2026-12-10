@@ -72,6 +72,7 @@ fn digest(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
 #[derive(Clone, Debug)]
 pub struct MoexIssClient {
     http: HttpClient,
+    pacer: crate::common::RequestPacer,
 }
 
 #[derive(Deserialize)]
@@ -205,7 +206,7 @@ pub fn dated_history_windows(mapping: BarMapping, book: &nautilus_model::financi
 impl MoexIssClient {
     /// Constructs a disconnected client with no credentials and no implicit proxy.
     pub fn new(timeout_secs: u64) -> anyhow::Result<Self> {
-        Ok(Self { http: transport(timeout_secs)? })
+        Ok(Self { http: transport(timeout_secs)?, pacer: crate::common::RequestPacer::new(std::time::Duration::from_millis(250)) })
     }
 
     /// Retrieves board-specific intraday history with bounded, atomic pagination.
@@ -281,7 +282,17 @@ impl MoexIssClient {
                 .append_pair("from",&first).append_pair("till",&last)
                 .append_pair("interval",&minutes.to_string())
                 .append_pair("start",&offset.to_string());
-            let response = self.http.get(url.to_string(), None, None, None, None).await?;
+            let mut retries = 0_u32;
+            let response = loop {
+                self.pacer.wait().await;
+                let response = self.http.get(url.to_string(), None, None, None, None).await?;
+                if matches!(response.status.as_u16(), 429 | 503) && retries < 3 {
+                    retries += 1;
+                    self.pacer.defer(std::time::Duration::from_secs(1_u64 << retries)).await;
+                    continue;
+                }
+                break response;
+            };
             ensure!(response.status.is_success(), "ISS HTTP {}", response.status.as_u16());
             ensure!(response.body.len()<=MAX_PAGE_BYTES,"ISS page exceeds evidence budget");
             bytes=bytes.checked_add(response.body.len()).context("ISS evidence size overflow")?;
