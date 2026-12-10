@@ -40,7 +40,8 @@ pub enum MixedMark {
 }
 
 /// Values are signed nanounits. Cash locks are not equity expenses.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MixedAccountSnapshot {
     pub account: AccountId,
     pub currency: Currency,
