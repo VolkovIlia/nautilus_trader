@@ -753,6 +753,73 @@ impl FuturesOrderReservations {
         Ok(Some(receipt))
     }
 
+    /// Atomically sell settled foreign spot title and convert part of the net
+    /// proceeds into RUB. Neither journal event commits unless actual cash
+    /// and maintenance coverage improve. The caller owns both liquidity bounds.
+    ///
+    /// # Errors
+    /// Rejects inconsistent clocks, currencies, title or execution evidence.
+    pub fn try_execute_foreign_spot_fx_liquidation(&mut self, projection: &mut FinancialProjection,
+        book: &TermsBook, sale: FinancialEvent, conversion: FinancialEvent, now: UnixNanos)
+        -> anyhow::Result<Option<FinancialReceipt>> {
+        ensure!(self.mixed_cash, "paired liquidation requires mixed cash accounting");
+        self.check(projection, now)?;
+        ensure!(self.open.is_empty() && self.cash_open.is_empty()
+            && projection.reserved_bond_orders().next().is_none(), "cancel open orders before paired liquidation");
+        let before = self.collateral(projection, book, now)?;
+        ensure!(matches!(before.cash_status(), FuturesCashMarginStatus::MaintenanceDeficit
+            | FuturesCashMarginStatus::NegativeCash), "no paired liquidation maintenance breach");
+        let FinancialAction::Fill { position_id, instrument, terms_id, treatment, delta,
+            price, accrued_per_bond, commission, .. } = &sale.action
+            else { anyhow::bail!("expected paired spot sale"); };
+        let FinancialAction::FxConversion { foreign, rub_per_unit, commission: fx_fee } = &conversion.action
+            else { anyhow::bail!("expected paired FX conversion"); };
+        let position = projection.position(position_id).context("missing paired liquidation position")?;
+        let terms = book.resolve(*instrument, now, now)?;
+        let currency = position.currency();
+        ensure!(sale.effective_at == now && sale.available_at == now
+            && conversion.effective_at == now && conversion.available_at == now
+            && sale.sequence.checked_add(1) == Some(conversion.sequence)
+            && sale.expected_revision.checked_add(1) == Some(conversion.expected_revision)
+            && position.instrument() == *instrument && position.treatment() == PositionTreatment::Spot
+            && *treatment == PositionTreatment::Spot && currency != self.currency
+            && terms.id == *terms_id && terms.money.currency == currency
+            && matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
+            && *delta < Decimal::ZERO && delta.abs() <= position.quantity()
+            && delta.abs().checked_rem(terms.money.lot_size).is_some_and(|r| r.is_zero())
+            && *price > Decimal::ZERO && accrued_per_bond.is_none()
+            && commission.currency == currency && commission.amount_nanos >= 0
+            && foreign.currency == currency && foreign.amount_nanos < 0
+            && fx_fee.currency == self.currency && fx_fee.amount_nanos >= 0,
+            "invalid paired liquidation evidence");
+        let net = terms.money.consideration(*price, delta.abs(), QuantityUnit::Native)?
+            .checked_sub(*commission)?;
+        let quantity = foreign.amount_nanos.checked_neg().context("paired FX quantity overflow")?;
+        let gross_rub = foreign.convert_at_rate(self.currency, *rub_per_unit)?.amount_nanos
+            .checked_neg().context("paired FX proceeds overflow")?;
+        if net.amount_nanos <= 0 || quantity > net.amount_nanos || gross_rub <= fx_fee.amount_nanos {
+            return Ok(None);
+        }
+        let prior_foreign = projection.balance(currency).context("missing paired foreign wallet")?;
+        let mut staged = projection.clone();
+        let sold = staged.apply(book, sale)?;
+        ensure!(sold.revision > projection.revision(), "duplicate paired spot sale");
+        let receipt = staged.apply(book, conversion)?;
+        ensure!(receipt.revision > sold.revision, "duplicate paired FX sale");
+        let after = self.collateral(&staged, book, now)?;
+        let prior_gap = before.cash.checked_sub(before.maintenance_required()?)?.amount_nanos;
+        let next_gap = after.cash.checked_sub(after.maintenance_required()?)?.amount_nanos;
+        if after.cash.amount_nanos <= before.cash.amount_nanos || next_gap <= prior_gap
+            || staged.balance(currency).is_none_or(|balance| balance < prior_foreign)
+            || after.position_initial.amount_nanos > before.position_initial.amount_nanos
+            || after.position_maintenance.amount_nanos > before.position_maintenance.amount_nanos {
+            return Ok(None);
+        }
+        *projection = staged;
+        self.last_at = Some(now);
+        Ok(Some(receipt))
+    }
+
     /// Convert owned foreign cash into RUB during a maintenance breach.
     /// The caller supplies an executable bid and a bounded quantity. A sale
     /// must improve actual cash and maintenance coverage after losing the
