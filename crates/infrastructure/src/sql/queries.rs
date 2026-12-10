@@ -2417,7 +2417,10 @@ impl DatabaseQueries {
         trader_id: &TraderId,
         account_event: AccountState,
         positions: Vec<PositionSnapshot>,
+        previous_positions: Vec<PositionSnapshot>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(positions.len() == previous_positions.len(),
+            "missing fee settlement predecessor snapshots");
         anyhow::ensure!(!account_event.is_reported && account_event.info.as_ref()
             .is_some_and(|info| info.contains_key("execution.deferred_fee.v1")),
             "missing calculated fee receipt");
@@ -2482,20 +2485,24 @@ impl DatabaseQueries {
             anyhow::bail!("fee receipt already committed; reload canonical account before retry");
         }
         let mut seen = std::collections::HashSet::new();
-        for position in &positions {
+        for (position, previous) in positions.iter().zip(&previous_positions) {
+            anyhow::ensure!(previous.position_id == position.position_id
+                && previous.account_id == position.account_id
+                && previous.trader_id == position.trader_id,
+                "fee settlement predecessor identity mismatch");
             anyhow::ensure!(seen.insert(position.position_id),
                 "duplicate position in persisted fee settlement");
             anyhow::ensure!(position.replay_state.is_some(),
                 "fee settlement requires complete serialized position replay state");
-            let current: Option<(String, String, String, String, String, String)> = sqlx::query_as(
-                r#"SELECT account_id, instrument_id, strategy_id, quantity, ts_last, signed_qty::text
+            let current: Option<(String, String, String, String, String, String, Option<serde_json::Value>)> = sqlx::query_as(
+                r#"SELECT account_id, instrument_id, strategy_id, quantity, ts_last, signed_qty::text, replay_state
                     FROM "position" WHERE id = $1 AND trader_id = $2 FOR UPDATE"#,
             )
             .bind(position.position_id.to_string())
             .bind(trader_id.to_string())
             .fetch_optional(&mut *transaction)
             .await?;
-            let Some((owner, instrument, strategy, quantity, ts_last, signed_qty)) = current else {
+            let Some((owner, instrument, strategy, quantity, ts_last, signed_qty, replay_state)) = current else {
                 anyhow::bail!("missing persisted fee settlement position");
             };
             anyhow::ensure!(owner == account_event.account_id.to_string()
@@ -2506,6 +2513,9 @@ impl DatabaseQueries {
                 && ts_last == position.ts_last.to_string()
                 && signed_qty.parse::<rust_decimal::Decimal>()? == position.signed_qty,
                 "stale fee settlement position exposure or event timestamp");
+            anyhow::ensure!(previous.replay_state.is_some()
+                && replay_state == previous.replay_state,
+                "stale or missing persisted predecessor replay state; reload canonical position");
         }
         Self::insert_account_event(&mut transaction, account_event, trader_id).await?;
         for position in positions {
