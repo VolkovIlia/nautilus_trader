@@ -1157,7 +1157,7 @@ impl ExecutionEngine {
                 || order.order_side() != fact.order_side
                 || order.is_reduce_only()
                 || order.trade_ids().iter().any(|id| **id == fact.trade_id)
-                || fact.last_qty >= order.leaves_qty()
+                || fact.last_qty > order.leaves_qty()
             {
                 return;
             }
@@ -1167,15 +1167,33 @@ impl ExecutionEngine {
             {
                 return;
             }
-            // Restrict to an already indexed open position. Avoid introducing
-            // an unpriced fee into a close, reversal, or an earlier cycle.
-            let Some(position_id) = cache.position_id(&order_id).copied() else { return; };
-            let Some(position) = cache.position(&position_id) else { return; };
-            if !position.is_open() || position.account_id != fact.account_id
-                || position.instrument_id != fact.instrument_id
-                || position.entry != fact.order_side
-                || position.replay_closed_cycles().map_or(true, |cycles| !cycles.is_empty())
-                || fact.venue_position_id.is_some_and(|id| id != position_id)
+            // Resolve a new native NETTING position using the same identity as
+            // the execution engine. Do not guess external or hedging routing.
+            let indexed = cache.position_id(&order_id).copied();
+            let position_id = match indexed {
+                Some(id) => id,
+                None if !order.strategy_id().is_external()
+                    && cache.resolve_oms_type(order.strategy_id(), Some(client_id)) == OmsType::Netting
+                    && order.exec_spawn_id().is_none() =>
+                {
+                    netting_position_id(fact.instrument_id, order.strategy_id())
+                }
+                None => return,
+            };
+            if fact.venue_position_id.is_some_and(|id| id != position_id) {
+                return;
+            }
+            if let Some(position) = cache.position(&position_id) {
+                if !position.is_open() || position.account_id != fact.account_id
+                    || position.instrument_id != fact.instrument_id
+                    || position.entry != fact.order_side
+                    || position.replay_closed_cycles().map_or(true, |cycles| !cycles.is_empty())
+                {
+                    return;
+                }
+            } else if indexed.is_some()
+                || cache.resolve_oms_type(order.strategy_id(), Some(client_id)) != OmsType::Netting
+                || order.strategy_id().is_external()
             {
                 return;
             }
@@ -1225,7 +1243,7 @@ impl ExecutionEngine {
             {
                 return Ok(());
             }
-            (position.cloned(), (*fill).clone())
+            (position.cloned(), (**fill).clone())
         };
 
         let prior_cycles = position.finalize_execution_commission(
