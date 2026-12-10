@@ -281,6 +281,28 @@ impl FuturesOrderReservations {
             .checked_add(order.fee_bound)
     }
 
+    /// Exact foreign cash locks by currency, excluding derivative collateral.
+    /// Uses the same dated economics as order admission and collateral.
+    ///
+    /// # Errors
+    /// Rejects invalid terms, clocks or unfunded foreign reservations.
+    pub fn foreign_cash_reserves(&self, projection: &FinancialProjection, book: &TermsBook,
+        at: UnixNanos) -> anyhow::Result<BTreeMap<String, ExactMoney>> {
+        self.check(projection, at)?;
+        let mut reserves = BTreeMap::<String, ExactMoney>::new();
+        for order in self.cash_open.values().filter(|order| order.fee_bound.currency != self.currency) {
+            let reserve = self.cash_order_margin(projection, book, order, at)?;
+            let total = reserves.entry(reserve.currency.code.to_string())
+                .or_insert(ExactMoney { currency: reserve.currency, amount_nanos: 0 });
+            *total = total.checked_add(reserve)?;
+        }
+        for reserve in reserves.values() {
+            ensure!(projection.balance(reserve.currency).is_some_and(|balance|
+                balance >= reserve.amount_nanos), "insufficient foreign cash order collateral");
+        }
+        Ok(reserves)
+    }
+
     /// Recompute gross collateral at the current clock; stale orders must
     /// be canceled or explicitly expired before another order can be admitted.
     pub fn collateral(&self, projection: &FinancialProjection, book: &TermsBook, at: UnixNanos)
@@ -312,25 +334,14 @@ impl FuturesOrderReservations {
             eligible_order_margin = eligible_order_margin.checked_add(reserve.checked_sub(order.fee_bound)?)?;
         }
         let mut cash_order_reserve = zero;
-        let mut foreign_reserves = BTreeMap::<String, ExactMoney>::new();
-        for order in self.cash_open.values() {
+        let foreign_reserves = self.foreign_cash_reserves(projection, book, at)?;
+        for order in self.cash_open.values().filter(|order| order.fee_bound.currency == self.currency) {
             let reserve = self.cash_order_margin(projection, book, order, at)?;
-            if reserve.currency != self.currency {
-                let total = foreign_reserves.entry(reserve.currency.code.to_string())
-                    .or_insert(ExactMoney { currency: reserve.currency, amount_nanos: 0 });
-                *total = total.checked_add(reserve)?;
-                continue;
-            }
             cash_order_reserve = cash_order_reserve.checked_add(reserve)?;
             if matches!(order.treatment, PositionTreatment::MarginedOption(_))
                 || order.treatment == PositionTreatment::PremiumOption && order.side == Side::Sell {
                 eligible_order_margin = eligible_order_margin.checked_add(reserve.checked_sub(order.fee_bound)?)?;
             }
-        }
-        // A wallet cannot simultaneously fund a cash order and provide derivative collateral.
-        for reserve in foreign_reserves.values() {
-            ensure!(projection.balance(reserve.currency).is_some_and(|balance|
-                balance >= reserve.amount_nanos), "insufficient foreign cash order collateral");
         }
         let premium_reserve = ExactMoney { currency: self.currency,
             amount_nanos: projection.reserved_premium_cash(self.currency)? };
