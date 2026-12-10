@@ -2287,6 +2287,83 @@ mod tests {
     }
 
     #[test]
+    fn mixed_stock_split_preserves_basis_cancels_orders_and_resets_depth() {
+        use nautilus_portfolio::futures::FuturesMark;
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let stock = InstrumentId::from("STOCK.MOEX");
+        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let term = |id: &str, from: u64, previous: Option<&str>, source: &str| DatedTerms {
+            id: id.into(), instrument: stock, effective_from: from.into(), effective_to: None,
+            available_at: from.into(), source_sha256: source.repeat(64), supersedes: previous.map(str::to_owned),
+            money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates::default() } };
+        let order = |id: &str, side, at: u64, limit: i64| CashOrderIntent {
+            id: id.into(), position_id: "long".into(), instrument: stock,
+            terms_id: "before".into(), source_sha256: "a".repeat(64), treatment: PositionTreatment::Spot,
+            side, quantity: Decimal::from(2), limit: Decimal::from(limit), fee_bound: money(0),
+            at: at.into(), expires_at: 9_u64.into() };
+        let split = |previous: &str, terms: &str, numerator, denominator, at: u64, source: &str|
+            MixedReplayAction::StockSplit(MixedStockSplit {
+                instrument: stock, previous_terms_id: previous.into(), terms_id: terms.into(),
+                numerator, denominator, at: at.into(), available_at: at.into(), source_sha256: source.repeat(64),
+            });
+        let config = |denominator| MixedReplayConfig {
+            venue, dataset: "mixed-split".into(), opening: money(1000), clearing: vec![],
+            terms: vec![term("before", 1, None, "a"), term("split", 5, Some("before"), "b"),
+                term("reverse", 7, Some("split"), "c")],
+            samples: vec![], max_mark_age_ns: 0,
+            actions: vec![
+                MixedReplayAction::EnableAutoMatch(MixedAutoMatchPolicy { instrument: stock,
+                    at: 2_u64.into(), fee_per_unit: money(0), source_sha256: "d".repeat(64), max_age_ns: 100 }),
+                MixedReplayAction::ReserveCash(order("buy", Side::Buy, 2, 100)),
+                MixedReplayAction::MarketDelta(OrderBookDelta::new(stock, BookAction::Add,
+                    BookOrder::new(OrderSide::Sell, Price::from("100"), Quantity::from(3), 1),
+                    0, 1, 3_u64.into(), 3_u64.into())),
+                MixedReplayAction::ReserveCash(order("sell", Side::Sell, 4, 120)),
+                split("before", "split", 2, 1, 5, "b"),
+                split("split", "reverse", 1, denominator, 7, "c"),
+            ],
+        };
+        let module = DatedMixedModule::new(config(2)).unwrap();
+        let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
+        let bought = module.stage(&reserved, 3_u64.into()).unwrap();
+        let pending = module.stage(&bought, 4_u64.into()).unwrap();
+        assert!(pending.orders.cash_order("sell").is_some());
+        assert_eq!(pending.depth[&stock].book().best_ask_price(), Some(Price::from("100")));
+        let after = module.stage(&pending, 5_u64.into()).unwrap();
+        let position = after.projection.position("long").unwrap();
+        assert_eq!(position.quantity(), Decimal::from(4));
+        assert_eq!(position.clean_basis(), money(200).amount_nanos);
+        assert_eq!(position.original_basis(), money(200).amount_nanos);
+        assert_eq!(position.realized(currency), 0);
+        assert_eq!(after.projection.balance(currency), Some(money(800).amount_nanos));
+        assert!(after.orders.cash_order("sell").is_none());
+        assert!(after.depth[&stock].book().best_ask_price().is_none());
+        let mark = MixedMark::Other(FuturesMark { instrument: stock, terms_id: "split".into(),
+            source_sha256: "e".repeat(64), observed_at: 5_u64.into(), available_at: 5_u64.into(),
+            price: Decimal::from(50), formula: VariationFormula::PriceDifferenceCurrentPointValue });
+        let value = value_account(&after.projection, &after.orders, &module.book,
+            module.account, currency, &[mark], 5_u64.into(), 0).unwrap();
+        assert_eq!(value.equity_nanos, money(1000).amount_nanos);
+        let reversed = module.stage(&after, 7_u64.into()).unwrap();
+        assert_eq!(reversed.projection.position("long").unwrap().quantity(), Decimal::from(2));
+        assert_eq!(reversed.projection.position("long").unwrap().clean_basis(), money(200).amount_nanos);
+        assert_eq!(reversed.projection.balance(currency), Some(money(800).amount_nanos));
+        let replayed = module.stage(&after, 7_u64.into()).unwrap();
+        assert_eq!(reversed.projection.committed_events(), replayed.projection.committed_events());
+        let invalid = DatedMixedModule::new(config(3)).unwrap();
+        let reserved = invalid.stage(&invalid.initial, 2_u64.into()).unwrap();
+        let bought = invalid.stage(&reserved, 3_u64.into()).unwrap();
+        let pending = invalid.stage(&bought, 4_u64.into()).unwrap();
+        let after = invalid.stage(&pending, 5_u64.into()).unwrap();
+        assert!(invalid.stage(&after, 7_u64.into()).is_err());
+        assert_eq!(after.projection.position("long").unwrap().quantity(), Decimal::from(4));
+        assert_eq!(after.projection.balance(currency), Some(money(800).amount_nanos));
+    }
+
+    #[test]
     fn mixed_stock_and_deferred_option_orders_share_cash_and_consume_depth() {
         use nautilus_model::financial::{DeferredOptionFill, PremiumFunding};
         let venue = Venue::from("MOEX");
