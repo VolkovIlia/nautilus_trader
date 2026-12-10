@@ -381,6 +381,35 @@ impl FinancialPosition {
         Ok(next)
     }
 
+    /// Apply a published stock split or reverse split without trading or
+    /// repricing the retained aggregate cost basis. Fractional residuals
+    /// requiring cash-in-lieu are deliberately not inferred.
+    ///
+    /// # Errors
+    /// Rejects non-spot title, incompatible terms and off-grid quantities.
+    pub fn prepare_stock_split(&self, old: MoneyTerms, new: MoneyTerms, at: UnixNanos,
+        numerator: u64, denominator: u64) -> anyhow::Result<Self> {
+        ensure!(self.treatment == PositionTreatment::Spot && self.quantity > Decimal::ZERO
+            && numerator > 0 && denominator > 0 && numerator != denominator,
+            "stock split requires positive long spot title and nonunit ratio");
+        self.admit(old, at)?;
+        new.validate()?;
+        ensure!(new.currency == self.currency
+            && matches!(old.quotation, QuoteConvention::CurrencyPerUnit)
+            && matches!(new.quotation, QuoteConvention::CurrencyPerUnit),
+            "unsupported stock split terms");
+        let scale = new.quantity_increment.scale();
+        let mantissa = scaled(&[self.quantity, Decimal::from(numerator)],
+            &[Decimal::from(denominator)], scale)?;
+        let quantity = Decimal::try_from_i128_with_scale(mantissa, scale)?;
+        ensure!(quantity > Decimal::ZERO, "stock split produced empty title");
+        scaled(&[quantity], &[new.quantity_increment], 0)?;
+        let mut next = self.clone();
+        next.quantity = quantity;
+        next.last_at = at;
+        Ok(next)
+    }
+
     /// Prepares sourced partial principal repayment or redemption.
     /// The payment is actual signed cash, not an inferred amount from nominal.
     ///
