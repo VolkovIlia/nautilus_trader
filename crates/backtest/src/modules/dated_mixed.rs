@@ -1827,9 +1827,12 @@ impl DatedMixedModule {
                 })?;
             if pending >= deficit { break; }
             if ledger.projection.pending_bond_fills().any(|fill| fill.position_id == id)
-                || !ledger.projection.reserved_buyback_title(&id).is_zero() { continue; }
+                || ledger.projection.untendered_bond_title(&id)?.is_zero() { continue; }
             let Some(policy) = ledger.auto_match.get(&instrument) else { continue; };
             let Some(evidence) = ledger.bond_evidence.get(&instrument).filter(|e| e.trade_at == at) else { continue; };
+            if ledger.projection.buyback_settlement_at(&id).is_some_and(|due| evidence.settlement_at >= due) {
+                continue;
+            }
             if self.samples.last().is_some_and(|sample| evidence.settlement_at > sample.at) { continue; }
             let Some(depth) = ledger.depth.get_mut(&instrument) else { continue; };
             if depth.book().update_count == 0 || depth.book().ts_last.is_zero()
