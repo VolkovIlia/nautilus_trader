@@ -2,7 +2,7 @@
 //! The callback reads CacheView only on the core thread. Owned workers receive
 //! cloned snapshots and perform read-only broker queries, never resubmission.
 
-use std::{cell::RefCell,collections::HashMap,rc::Rc,
+use std::{cell::{Cell,RefCell},collections::HashMap,rc::Rc,
     sync::{Arc,Mutex as StdMutex,atomic::{AtomicBool,Ordering}},time::Duration};
 use anyhow::{Context,ensure};
 use nautilus_common::{cache::CacheView,clock::Clock,live::sender::EventSender,
@@ -27,6 +27,23 @@ fn acquire(busy:&Arc<AtomicBool>)->Option<Busy>{
     busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).ok()
         .map(|_|Busy(busy.clone()))
 }
+// Advance at selection time, not on successful RPC completion: a permanently
+// unresolved order must not starve other retained orders or their final fees.
+// The journal supplies deterministic request ordering and MAX_ORDERS bounds work.
+fn next_recovery_target(len:usize,cursor:&Cell<usize>,mut needs_recovery:impl FnMut(usize)->bool)
+    ->Option<usize>{
+    if len==0{cursor.set(0);return None;}
+    let start=cursor.get()%len;
+    for offset in 0..len{
+        let index=(start+offset)%len;
+        if needs_recovery(index){
+            cursor.set((index+1)%len);
+            return Some(index);
+        }
+    }
+    None
+}
+
 #[derive(Clone)]
 struct CashCut{requests:Vec<UUID4>,balance:AccountBalance}
 
@@ -49,11 +66,12 @@ impl AutoRecovery{
     pub(crate) fn install(self,clock:&Rc<RefCell<dyn Clock>>,name:&str)->anyhow::Result<()>{
         let busy=Arc::new(AtomicBool::new(false));
         let cash=Arc::new(StdMutex::new(None::<CashCut>));
+        let cursor=Cell::new(0_usize);
         let cancel=self.spawner.cancellation_token();
         let callback:Rc<dyn Fn(TimeEvent)>=Rc::new(move |_|{
             if cancel.is_cancelled()||!self.health.is_healthy(){return;}
             let Some(lease)=acquire(&busy) else{return;};
-            if let Err(error)=self.tick(lease,&cash){
+            if let Err(error)=self.tick(lease,&cash,&cursor){
                 log::debug!("T-Bank automatic recovery deferred: {error:#}");
             }
         });
@@ -61,7 +79,7 @@ impl AutoRecovery{
             Some(TimeEventCallback::from(callback)),Some(false),Some(false))
     }
 
-    fn tick(&self,lease:Busy,cash:&Arc<StdMutex<Option<CashCut>>>)->anyhow::Result<()>{
+    fn tick(&self,lease:Busy,cash:&Arc<StdMutex<Option<CashCut>>>,cursor:&Cell<usize>)->anyhow::Result<()>{
         let owner=self.owner.try_lock().context("sandbox command lane busy")?;
         let requests=owner.journal().requests();
         if requests.is_empty(){return Ok(());}
@@ -84,8 +102,10 @@ impl AutoRecovery{
             let evidence=recovery::RecoveryFeeEvidence::capture(&cache,self.account,&snapshots)?;
             (native,positions,snapshots,evidence)
         };
-        let target=snapshots.iter().position(|(id,order)|
-            evidence.verify_order_applied(owner.journal(),self.account,self.trader,*id,order).is_err());
+        let target=next_recovery_target(snapshots.len(),cursor,|index|{
+            let (id,order)=&snapshots[index];
+            evidence.verify_order_applied(owner.journal(),self.account,self.trader,*id,order).is_err()
+        });
         if target.is_none(){
             evidence.verify_applied(owner.journal(),self.account,self.trader,&snapshots)?;
             let synced=cash.lock().map_err(|_|anyhow::anyhow!("cash cut lock poisoned"))?;
@@ -122,6 +142,11 @@ impl AutoRecovery{
                         let verified=instruments.iter().find(|v|v.manifest.mapping.instrument==order.instrument())
                             .context("missing verified execution instrument")?;
                         if !obs.status.is_terminal(){
+                            let stages=owner.journal().complete_execution_prefix(*id)?;
+                            let private=owner.journal().private_trades_for(*id)?;
+                            if !private.is_empty(){
+                                crate::reports::verify_private_spot(order,&stages,&private,verified)?;
+                            }
                             let facts=owner.retained_execution_facts(*id,verified)?;
                             let complete=recovery::verify_active_fact_prefix(cached,trader,&report,&facts)?;
                             ensure!(health.is_healthy(),"private generation changed during partial recovery");
@@ -176,6 +201,22 @@ impl AutoRecovery{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn recovery_rotation_does_not_starve_later_unsettled_orders(){
+        let cursor=Cell::new(0);
+        // Index 0 stays unresolved (including a failed RPC); index 1 is already
+        // verified; index 2 must still be selected to reconcile its final fees.
+        assert_eq!(next_recovery_target(3,&cursor,|i|i!=1),Some(0));
+        assert_eq!(next_recovery_target(3,&cursor,|i|i!=1),Some(2));
+        assert_eq!(next_recovery_target(3,&cursor,|i|i!=1),Some(0));
+        assert_eq!(next_recovery_target(3,&cursor,|_|false),None);
+        assert_eq!(next_recovery_target(3,&cursor,|i|i==2),Some(2));
+        cursor.set(127);
+        assert_eq!(next_recovery_target(2,&cursor,|_|true),Some(1));
+        assert_eq!(next_recovery_target(0,&cursor,|_|true),None);
+        assert_eq!(cursor.get(),0);
+    }
+
     #[test]
     fn automatic_worker_lease_is_exclusive_and_released(){
         let busy=Arc::new(AtomicBool::new(false));
