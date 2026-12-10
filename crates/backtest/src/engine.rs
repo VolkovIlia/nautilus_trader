@@ -5469,7 +5469,10 @@ mod tests {
     }
 
     #[rstest]
-    fn moex_cash_schedule_historical_futures_json_configuration() {
+    #[case(false, false)]
+    #[case(true, false)]
+    #[case(true, true)]
+    fn moex_cash_schedule_historical_futures_json_configuration(#[case] terminal: bool, #[case] short: bool) {
         use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig, ScheduledFuturesFill, ScheduledFuturesExpiry};
         use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
             FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula};
@@ -5495,14 +5498,17 @@ mod tests {
             position_id: "long".into(), instrument, terms_id: "future".into(), formula,
             delta: Decimal::from(delta), price: Decimal::from(price), commission: money(2),
         };
+        let direction = if short { -1 } else { 1 };
+        let mut fills = vec![fill("open", 2, direction, 100)];
+        if !terminal { fills.push(fill("close", 5, -direction, 120)); }
         let config = HistoricalFuturesReplayConfig {
             schema: "nautilus-historical-futures-replay/v1".into(), venue,
             dataset: "json-fixture".into(), opening_cash_nanos: money(1000).amount_nanos.to_string(),
-            terms: vec![terms], fills: vec![fill("open", 2, 1, 100)],
-            expiry_settlements: vec![ScheduledFuturesExpiry { id: "final".into(), instrument,
+            terms: vec![terms], fills,
+            expiry_settlements: if terminal { vec![ScheduledFuturesExpiry { id: "final".into(), instrument,
                 terms_id: "future".into(), source_sha256: "a".repeat(64), at: 5_u64.into(),
                 available_at: 5_u64.into(), price: Decimal::from(120), formula,
-                fee_per_contract: Decimal::from(2) }],
+                fee_per_contract: Decimal::from(2) }] } else { vec![] },
             sessions: vec![FuturesClearingSession { id: "day".into(), at: 3_u64.into(),
                 marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
                     source_sha256: "a".repeat(64), available_at: 3_u64.into(), price: Decimal::from(110), formula }] }],
@@ -5513,6 +5519,14 @@ mod tests {
         let mut bad = config.clone();
         bad.schema = "unsupported".into();
         assert!(engine.add_historical_futures_replay_json(&serde_json::to_string(&bad).unwrap()).is_err());
+        if terminal {
+            let mut bad = config.clone();
+            bad.fills.push(fill("late", 5, -direction, 120));
+            assert!(engine.add_historical_futures_replay(bad).is_err());
+            let mut bad = config.clone();
+            bad.expiry_settlements[0].available_at = 6_u64.into();
+            assert!(engine.add_historical_futures_replay(bad).is_err());
+        }
         let mut bad = config;
         bad.opening_cash_nanos = "-1".into();
         assert!(engine.add_historical_futures_replay(bad).is_err());
@@ -5526,8 +5540,11 @@ mod tests {
             let report = &wire["accounts"][0];
             assert_eq!(report["account"], "MOEX-001");
             assert_eq!(report["revision"], "3");
-            assert_eq!(report["collateral"]["cash_nanos"], "1196000000000");
-            assert_eq!(report["valuation"]["equity_nanos"], "1196000000000");
+            let expected = if short { "796000000000" } else { "1196000000000" };
+            assert_eq!(report["collateral"]["cash_nanos"], expected);
+            assert_eq!(report["valuation"]["equity_nanos"], expected);
+            assert_eq!(report["collateral"]["position_initial_nanos"], "0");
+            assert_eq!(report["collateral"]["position_maintenance_nanos"], "0");
             assert_eq!(report["residual"].as_array().unwrap().len(), 0);
             engine.reset().unwrap();
         }
