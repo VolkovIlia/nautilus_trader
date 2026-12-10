@@ -20240,8 +20240,8 @@ fn mixed_order_observation_batch_validates_all_instruments_before_mutation(audus
     }]).unwrap();
     let bond = Bond::new(bond_id, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
         2_u64.into(), 2_u64.into(), 2, &book).unwrap();
-    cache.add_bond_definition(bond, &book).unwrap();
-    cache.add_instrument(InstrumentAny::CurrencyPair(audusd_sim)).unwrap();
+    cache.add_bond_definition(bond.clone(), &book).unwrap();
+    cache.add_instrument(InstrumentAny::CurrencyPair(audusd_sim.clone())).unwrap();
     let make = |instrument, id: &str| OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(instrument).client_order_id(ClientOrderId::from(id))
         .side(OrderSide::Buy).price(Price::from("1")).quantity(Quantity::from(2)).build();
@@ -20267,4 +20267,18 @@ fn mixed_order_observation_batch_validates_all_instruments_before_mutation(audus
     assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
     assert!(cache.is_isolated_mixed_account(&account, &ids));
     assert!(!cache.is_isolated_mixed_account(&account, &[stock]));
+    let checkpoints = cache.capture_mixed_order_mirrors(account, &ids).unwrap();
+    assert_eq!(checkpoints.len(), 2);
+    let mut restored = Cache::new(None, None);
+    restored.add_bond_definition(bond, &book).unwrap();
+    restored.add_instrument(InstrumentAny::CurrencyPair(audusd_sim)).unwrap();
+    let duplicate = vec![checkpoints[0].clone(), checkpoints[0].clone()];
+    assert!(restored.restore_mixed_order_mirrors(account, &ids, &duplicate).is_err());
+    assert!(restored.orders(None, None, None, Some(&account), None).is_empty());
+    restored.restore_mixed_order_mirrors(account, &ids, &checkpoints).unwrap();
+    assert_eq!(restored.order(&a.client_order_id()).unwrap().status(), OrderStatus::Accepted);
+    assert_eq!(restored.order(&b.client_order_id()).unwrap().status(), OrderStatus::Accepted);
+    assert_eq!(serde_json::to_vec(&restored.capture_mixed_order_mirrors(account, &ids).unwrap()).unwrap(),
+        serde_json::to_vec(&checkpoints).unwrap());
+    assert!(restored.restore_mixed_order_mirrors(account, &ids, &checkpoints).is_err());
 }
