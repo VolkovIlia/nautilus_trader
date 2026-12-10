@@ -95,6 +95,15 @@ pub enum FinancialAction {
         numerator: u64,
         denominator: u64,
     },
+    /// Irrevocable acceptance of an issuer offer, locking settled title until payment.
+    ReserveBondBuyback {
+        position_id: String,
+        instrument: InstrumentId,
+        terms_id: String,
+        offer_id: String,
+        quantity: Decimal,
+        settlement_at: UnixNanos,
+    },
     /// Confirmed issuer buyback of selected settled securities, not a market fill.
     BondBuyback {
         position_id: String,
@@ -334,6 +343,7 @@ pub struct FinancialProjection {
     pending_bonds: HashMap<(InstrumentId, String), PendingBondFill>,
     bond_orders: HashMap<String, ReservedBondOrder>,
     bond_order_ids: HashSet<String>,
+    buybacks: HashMap<String, (InstrumentId, String, Decimal, UnixNanos)>,
     claims: HashMap<String, FinancialClaim>,
     premiums: HashMap<String, DeferredPremium>,
     rights: HashSet<(InstrumentId, RightKind, UnixNanos, UnixNanos)>,
@@ -424,7 +434,7 @@ impl FinancialProjection {
                 "duplicate opening cash currency");
         }
         Ok(Self { scope, authority, revision: 0, last_sequence: None, last_effective: None,
-            balances, opening_cash, positions: HashMap::new(), trades: HashMap::new(), pending_bonds: HashMap::new(), bond_orders: HashMap::new(), bond_order_ids: HashSet::new(), claims: HashMap::new(), premiums: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
+            balances, opening_cash, positions: HashMap::new(), trades: HashMap::new(), pending_bonds: HashMap::new(), bond_orders: HashMap::new(), bond_order_ids: HashSet::new(), buybacks: HashMap::new(), claims: HashMap::new(), premiums: HashMap::new(), rights: HashSet::new(), receipts: HashMap::new() })
     }
 
     // Serialize admitted events in receipt order, rather than arbitrary map order.
@@ -611,6 +621,12 @@ impl FinancialProjection {
         self.bond_orders.iter().map(|(id, order)| (id.as_str(), order))
     }
 
+    /// Quantity committed to an irrevocable issuer offer (not cash collateral).
+    #[must_use]
+    pub fn reserved_buyback_title(&self, position_id: &str) -> Decimal {
+        self.buybacks.get(position_id).map_or(Decimal::ZERO, |entry| entry.2)
+    }
+
     /// Total collateral for unfilled bond orders in one currency.
     ///
     /// # Errors
@@ -717,6 +733,8 @@ impl FinancialProjection {
             "missed bond settlement deadline");
         ensure!(self.bond_orders.values().all(|order| order.expires_at.is_none_or(|at| event.effective_at <= at)),
             "missed bond order expiration; cancel at deadline before advancing");
+        ensure!(self.buybacks.values().all(|entry| event.effective_at <= entry.3),
+            "missed issuer buyback settlement deadline");
         let revision = self.revision.checked_add(1).context("projection revision overflow")?;
         let mut replacements = Vec::new();
         let mut trade = None;
@@ -728,6 +746,8 @@ impl FinancialProjection {
         let mut pending_remove = None;
         let mut order_add = None;
         let mut order_remove = None;
+        let mut buyback_add = None;
+        let mut buyback_remove = None;
         // Normalize execution of a reserved order into the existing confirmed-fill
         // path. The original event (including order identity) is retained for replay.
         let execution = match &event.action {
@@ -1014,7 +1034,31 @@ impl FinancialProjection {
                     state: received, terms_id: target_terms_id.clone() }));
                 Vec::new()
             }
+            FinancialAction::ReserveBondBuyback { position_id, instrument, terms_id, offer_id, quantity, settlement_at } => {
+                ensure!(self.authority == CashAuthority::Calculated && valid_identity(offer_id)
+                    && event.effective_at == event.available_at && event.effective_at < *settlement_at
+                    && !self.buybacks.contains_key(position_id)
+                    && !self.bond_orders.values().any(|o| o.position_id == *position_id)
+                    && !self.pending_bonds.values().any(|f| f.position_id == *position_id),
+                    "issuer acceptance requires unencumbered settled title");
+                let prior = self.positions.get(position_id).context("missing accepted bond title")?;
+                let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
+                ensure!(prior.state.instrument() == *instrument && prior.state.treatment() == PositionTreatment::Bond
+                    && &prior.terms_id == terms_id && &terms.id == terms_id
+                    && *quantity > Decimal::ZERO && *quantity <= prior.state.quantity()
+                    && quantity.checked_rem(terms.money.quantity_increment).is_some_and(|q| q.is_zero()),
+                    "invalid issuer acceptance title or terms");
+                ensure!(!self.receipts.values().any(|(prior, _)| matches!(&prior.action,
+                    FinancialAction::BondBuyback { instrument: i, offer_id: o, position_id: p, .. }
+                    if i == instrument && o == offer_id && p == position_id)), "issuer offer already settled");
+                buyback_add = Some((position_id.clone(), (*instrument, offer_id.clone(), *quantity, *settlement_at)));
+                Vec::new()
+            }
             FinancialAction::BondBuyback { position_id, instrument, terms_id, offer_id, quantity, paid, commission } => {
+                ensure!(self.buybacks.get(position_id).is_some_and(|entry|
+                    entry.0 == *instrument && entry.1 == *offer_id && entry.2 == *quantity
+                        && entry.3 == event.effective_at), "buyback settlement must match retained acceptance");
+                buyback_remove = Some(position_id.clone());
                 ensure!(self.authority == CashAuthority::Calculated && valid_identity(offer_id)
                     && !self.bond_orders.values().any(|order| order.limit.instrument == *instrument)
                     && !self.pending_bonds.values().any(|fill| fill.quote.instrument == *instrument),
@@ -1279,6 +1323,15 @@ impl FinancialProjection {
         } else {
             HashMap::new()
         };
+        // A tendered cycle remains fenced until its exact settlement. This
+        // conservative first implementation does not trade even its free residual.
+        for (id, _) in &self.buybacks {
+            if buyback_remove.as_ref() == Some(id) { continue; }
+            ensure!(!replacements.iter().any(|(p, _)| p == id)
+                && !order_add.as_ref().is_some_and(|(_, o)| &o.position_id == id)
+                && !pending_add.as_ref().is_some_and(|(_, f)| &f.position_id == id),
+                "financial transition conflicts with accepted issuer offer");
+        }
         // Pending executions fence every other writer of their position and trade.
         // Release only the exact reservation being settled by this event.
         let settling_order_id = pending_remove.as_ref().and_then(|key| self.pending_bonds.get(key))
@@ -1333,7 +1386,8 @@ impl FinancialProjection {
             FinancialAction::Clearing { .. } | FinancialAction::PayPremium { .. }
             | FinancialAction::StockSplit { .. } | FinancialAction::CancelBondOrder { .. } | FinancialAction::ExpireBondOrder { .. } => true,
             FinancialAction::Principal { paid, .. } => paid.amount_nanos >= 0,
-            FinancialAction::BondBuyback { .. } | FinancialAction::SecurityExchange { .. } => true,
+            FinancialAction::ReserveBondBuyback { .. } | FinancialAction::BondBuyback { .. }
+            | FinancialAction::SecurityExchange { .. } => true,
             FinancialAction::DetachRight(_) | FinancialAction::PayRight(_) =>
                 claim.as_ref().is_some_and(|(_, right)| right.quantity() >= Decimal::ZERO
                     && right.funding().iter().all(|money| money.amount_nanos == 0))
@@ -1396,6 +1450,8 @@ impl FinancialProjection {
             self.bond_order_ids.insert(id.clone());
             self.bond_orders.insert(id, order);
         }
+        if let Some(id) = buyback_remove { self.buybacks.remove(&id); }
+        if let Some((id, entry)) = buyback_add { self.buybacks.insert(id, entry); }
         self.balances.extend(staged);
         if let Some(money) = reported {
             self.balances.insert(money.currency, money.amount_nanos);
