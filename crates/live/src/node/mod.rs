@@ -86,7 +86,7 @@
 
 use std::{
     any::Any,
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fmt::Debug,
     future::Future,
     pin::Pin,
@@ -932,6 +932,10 @@ impl LiveNode {
     /// is latched before a mass status request or when reconciliation ends.
     async fn perform_startup_reconciliation(&mut self) -> anyhow::Result<()> {
         if !self.config.exec_engine.reconciliation {
+            anyhow::ensure!(
+                self.kernel.exec_engine.borrow().retained_execution_fact_sources().is_empty(),
+                "startup reconciliation is required for retained execution facts",
+            );
             log::info!("Startup reconciliation disabled");
             self.kernel
                 .portfolio
@@ -954,6 +958,7 @@ impl LiveNode {
         let timeout = self.config.timeout_reconciliation;
         let start = dst::time::Instant::now();
         let client_ids = self.kernel.exec_engine.borrow().client_ids();
+        let mut complete_sources = HashSet::new();
         for client_id in client_ids {
             Self::check_startup_callbacks()?;
 
@@ -993,6 +998,15 @@ impl LiveNode {
 
             match mass_status_result {
                 Ok(Some(mass_status)) => {
+                    let validation = self.kernel.exec_engine.borrow()
+                        .validate_execution_fact_mass_status(client_id, &mass_status);
+                    if validation.is_ok() {
+                        complete_sources.insert(client_id);
+                    } else if self.kernel.exec_engine.borrow()
+                        .retained_execution_fact_sources().contains(&client_id)
+                    {
+                        validation?;
+                    }
                     self.reconcile_startup_mass_status(client_id, &mass_status)?;
                 }
                 Ok(None) => {
@@ -1012,6 +1026,12 @@ impl LiveNode {
         // portfolio initialization and before strategies can submit orders.
         if self.config.exec_engine.load_cache {
             Self::check_startup_callbacks()?;
+            let sources = self.kernel.exec_engine.borrow().retained_execution_fact_sources();
+            anyhow::ensure!(
+                sources.is_subset(&complete_sources),
+                "missing complete broker startup reconciliation for retained execution sources: {:?}",
+                sources.difference(&complete_sources).collect::<Vec<_>>(),
+            );
             self.kernel.exec_engine.borrow_mut().retry_recovered_execution_facts();
             while drain_callback_batch()? {}
             Self::check_startup_callbacks()?;
@@ -1023,6 +1043,11 @@ impl LiveNode {
             Self::check_startup_callbacks()?;
             self.kernel.exec_engine.borrow().verify_recovered_execution_facts()
                 .context("Recovered execution evidence changed during financial repair")?;
+            let sources = self.kernel.exec_engine.borrow().retained_execution_fact_sources();
+            anyhow::ensure!(
+                sources.is_subset(&complete_sources),
+                "execution fact sources changed without complete startup reconciliation",
+            );
         }
 
         self.kernel.portfolio.borrow_mut().initialize_orders();
