@@ -350,6 +350,23 @@ startup deadline. LiveNode stopped before order admission. The run verified
 factory registration and the private handshake. Sandbox order placement,
 fills, and restart reconciliation still require external acceptance.
 
+### Restoring an existing sandbox inventory
+
+`SandboxOrderClient::reconcile_spot_history` reads executed operations from
+account opening, checks trade totals and commission debits against broker order
+state, and compares the reconstructed RUB cash and holdings with broker
+inventory reads. Supply verified instruments for closed holdings as well as open
+positions. `ReconciledSpotHistory::native_positions` builds standard
+account-scoped positions with deterministic event IDs from the confirmed trades.
+The native position builder accepts single-stage RUB equity executions without
+ambiguous commission allocation. The resulting objects are staged in memory.
+
+An authenticated Rust smoke run populated a temporary LiveNode with the
+reconstructed balance and positions of an existing sandbox account. The node
+passed the startup inventory comparison. The private position stream then
+acknowledged its subscription without sending the requested initial snapshot,
+so execution startup stopped before the node could admit orders.
+
 ## External acceptance
 
 The direct MOEX scenarios below require the exchange-assigned UAT profile.

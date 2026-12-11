@@ -64,6 +64,45 @@ pub(crate) async fn terminal_costs(client:&TBankClient,order:&PreparedOrder,
     anyhow::bail!("operation coverage exceeds explicit page budget")
 }
 
+/// Read every executed operation from account opening through the requested cut.
+pub(crate) async fn account_operations(
+    client: &TBankClient,
+    account: &str,
+    from: nautilus_core::UnixNanos,
+    to: nautilus_core::UnixNanos,
+    max_pages: usize,
+) -> anyhow::Result<Vec<Value>> {
+    ensure!((1..=100).contains(&max_pages), "invalid operation page budget");
+    ensure!(from < to, "invalid operations interval");
+    let mut body = json!({
+        "accountId": account,
+        "from": from.to_datetime_utc().to_string(),
+        "to": to.to_datetime_utc().to_string(),
+        "limit": PAGE_SIZE,
+        "state": "OPERATION_STATE_EXECUTED",
+        "withoutCommissions": false,
+        "withoutTrades": false,
+    });
+    let mut cursors = HashSet::new();
+    let mut operations = Vec::new();
+    for _ in 0..max_pages {
+        let page: Page = serde_json::from_value(
+            client.post("SandboxService", "GetSandboxOperationsByCursor", body.clone()).await?,
+        )?;
+        ensure!(page.items.len() <= PAGE_SIZE as usize, "oversized operation page");
+        operations.extend(page.items);
+        if !page.has_next {
+            return Ok(operations);
+        }
+        ensure!(
+            !page.next_cursor.is_empty() && cursors.insert(page.next_cursor.clone()),
+            "missing or repeated operations cursor"
+        );
+        body["cursor"] = json!(page.next_cursor);
+    }
+    anyhow::bail!("operation coverage exceeds explicit page budget")
+}
+
 /// Query active orders and verify the broker's complete active inventory
 /// against retained original request IDs, before a bulk report is returned.
 pub(crate) async fn active_requests(client:&TBankClient,account:&str)

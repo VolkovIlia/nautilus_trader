@@ -57,6 +57,7 @@ pub struct ReportedCurrency {
 pub struct AccountAccess {
     pub account: String,
     pub full_access: bool,
+    pub opened_at: Option<UnixNanos>,
     pub window: ObservationWindow,
 }
 
@@ -93,7 +94,12 @@ struct Accounts {
 }
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
-struct WireAccount { id: String, status: String, access_level: String }
+struct WireAccount {
+    id: String,
+    status: String,
+    access_level: String,
+    opened_date: Option<jiff::Timestamp>,
+}
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
 struct PositionRow {
@@ -162,7 +168,10 @@ fn access(account: &str, value: Value, window: ObservationWindow) -> anyhow::Res
                 "ACCOUNT_ACCESS_LEVEL_READ_ONLY" => false,
                 _ => anyhow::bail!("account access unavailable"),
             };
-            result = Some(AccountAccess { account: account.to_owned(), full_access, window });
+            let opened_at = row.opened_date
+                .map(nautilus_core::datetime::try_datetime_to_unix_nanos)
+                .transpose()?;
+            result = Some(AccountAccess { account: account.to_owned(), full_access, opened_at, window });
         }
     }
     result.context("configured sandbox account absent")

@@ -266,6 +266,50 @@ impl SandboxOrderClient {
         self.client.sandbox_observation(self.journal.account(), verified).await
     }
 
+    /// Read and reconcile exact sandbox spot executions from the broker's
+    /// account opening time, bracketed by two independent inventory reads.
+    ///
+    /// # Errors
+    /// Fails for incomplete history, unsupported activity, unstable inventory,
+    /// or an exact cash, position or commission mismatch.
+    pub async fn reconcile_spot_history(
+        &self,
+        verified: &[crate::provider::VerifiedInstrument],
+        max_pages: usize,
+        max_age_ns: u64,
+    ) -> anyhow::Result<crate::history_recovery::ReconciledSpotHistory> {
+        let access = self.account_access().await?;
+        let opened_at = access.opened_at.context("sandbox account opening time missing")?;
+        let before = self.account_observation(verified).await?;
+        let cut = now();
+        let operations = crate::reconciliation::account_operations(
+            &self.client, self.journal.account(), opened_at, cut, max_pages,
+        ).await?;
+        let after = self.account_observation(verified).await?;
+        before.verify_convergence(&after, now(), max_age_ns, max_age_ns)?;
+        let mut history = crate::history_recovery::replay(
+            self.journal.account(), opened_at, cut, operations, &after, verified,
+        )?;
+        let by_id: std::collections::HashMap<_, _> = verified.iter()
+            .map(|instrument| (instrument.manifest.mapping.instrument, instrument))
+            .collect();
+        let mut requests = std::collections::HashSet::new();
+        for execution in &history.executions {
+            let raw = self.client.post("SandboxService", "GetSandboxOrderState", serde_json::json!({
+                "accountId": self.journal.account(),
+                "orderId": execution.operation_id,
+                "orderIdType": "ORDER_ID_TYPE_EXCHANGE",
+            })).await?;
+            let instrument = by_id.get(&execution.instrument_id).context("history instrument missing")?;
+            let order = crate::history_recovery::verify_order(execution, instrument, raw)?;
+            ensure!(requests.insert(order.request_id.clone()), "duplicate historical order request");
+            history.orders.insert(execution.operation_id.clone(), order);
+        }
+        let final_inventory = self.account_observation(verified).await?;
+        before.verify_convergence(&final_inventory, now(), max_age_ns, max_age_ns)?;
+        Ok(history)
+    }
+
     pub(crate) async fn withdrawal_observation(&self)->anyhow::Result<crate::accounts::WithdrawalObservation>{
         self.client.sandbox_withdrawal(self.journal.account()).await
     }
