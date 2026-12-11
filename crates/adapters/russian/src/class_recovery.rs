@@ -6,21 +6,22 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::{AccountType, OrderSide},
     events::AccountState,
     financial::TermsBook,
     identifiers::{AccountId, InstrumentId},
-    reports::{ExecutionFillFact, FillCommission, OrderStatusReport},
+    reports::{ExecutionFillFact, FillCommission, OrderStatusReport, mass_status::OptionDelivery},
     types::{AccountBalance, Currency, Money},
 };
 use rust_decimal::Decimal;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
-    accounts::AccountObservation,
+    accounts::{AccountObservation, FuturesMarginObservation},
     execution::SandboxOrderClient,
+    lifecycle::{self, ACCOUNT_EVIDENCE},
     provider::{InstrumentFamily, VerifiedInstrument},
     reports::{self, SandboxExecution},
     tbank::TBankClient,
@@ -32,10 +33,28 @@ pub(crate) struct ClassCut {
     pub units: Decimal,
     pub balances: Vec<AccountBalance>,
     pub at: UnixNanos,
+    pub delivery: Option<OptionDelivery>,
+    evidence: BTreeMap<String, Value>,
+    futures_margin: Option<FuturesMarginObservation>,
 }
 
 impl ClassCut {
     pub(crate) fn account_state(&self, account: AccountId, scope: &ClassScope) -> AccountState {
+        let mut info = Vec::new();
+        if !self.evidence.is_empty() {
+            info.push((ACCOUNT_EVIDENCE.to_owned(), json!(self.evidence)));
+        }
+        if let Some(margin) = &self.futures_margin {
+            info.push((
+                "tbank.futures_margin.v1".to_owned(),
+                json!({
+                    "account_indicative_nanos": margin.account_indicative.map(|value| value.to_string()),
+                    "account_scheduled_nanos": margin.account_scheduled.map(|value| value.to_string()),
+                    "position_indicative_nanos": margin.position_indicative.map(|value| value.to_string()),
+                    "position_scheduled_nanos": margin.position_scheduled.map(|value| value.to_string()),
+                }),
+            ));
+        }
         AccountState::new(
             account,
             scope.account_type(),
@@ -47,6 +66,27 @@ impl ClassCut {
             self.at,
             scope.base_currency(),
         )
+        .with_info((!info.is_empty()).then(|| Params::new(info.into_iter().collect())))
+    }
+
+    pub(crate) fn verify_evidence(&self, retained: &AccountState) -> anyhow::Result<()> {
+        let Some(prior) = retained
+            .info
+            .as_ref()
+            .and_then(|info| info.get(ACCOUNT_EVIDENCE))
+        else {
+            return Ok(());
+        };
+        let prior = prior
+            .as_object()
+            .context("invalid retained T-Bank lifecycle evidence")?;
+        ensure!(
+            prior
+                .iter()
+                .all(|(id, evidence)| self.evidence.get(id) == Some(evidence)),
+            "retained T-Bank lifecycle operation changed or disappeared"
+        );
+        Ok(())
     }
 }
 
@@ -104,11 +144,12 @@ impl ClassScope {
         let mut orders = Vec::new();
         let mut executions = Vec::new();
         let mut operations = BTreeMap::new();
+        let operations_at = clock();
         for row in crate::reconciliation::account_operations(
             client,
             owner.journal().account(),
             opened_at,
-            clock(),
+            operations_at,
             self.max_pages,
         )
         .await?
@@ -175,18 +216,80 @@ impl ClassScope {
             )?;
             executions.push(settlement);
         }
-        let deposit_cash = deposits(&operations, &matched_ids, baseline_at)?;
+        let mut posted_cash = 0_i128;
+        let mut deposit_cash = Decimal::ZERO;
+        let mut evidence = BTreeMap::new();
+        let mut delivery = None;
+        for (id, row) in &operations {
+            if matched_ids.contains(id) {
+                continue;
+            }
+            if row["type"] == "OPERATION_TYPE_INPUT" {
+                let amount = crate::live_instruments::money(&row["payment"], Currency::RUB())?;
+                ensure!(
+                    row["state"] == "OPERATION_STATE_EXECUTED"
+                        && lifecycle::timestamp(&row["date"])? <= baseline_at
+                        && amount > Decimal::ZERO,
+                    "invalid opening deposit"
+                );
+                deposit_cash = deposit_cash
+                    .checked_add(amount)
+                    .context("class deposit overflow")?;
+            } else {
+                let posting = lifecycle::posting(
+                    &self.verified,
+                    row,
+                    owner.journal().account(),
+                    baseline_at,
+                    operations_at,
+                )?;
+                posted_cash = posted_cash
+                    .checked_add(posting.amount_nanos)
+                    .context("lifecycle cash overflow")?;
+                if let Some(expiration) = posting.delivery {
+                    ensure!(
+                        delivery.replace(expiration).is_none(),
+                        "multiple option expiration postings"
+                    );
+                }
+                evidence.insert(format!("operation:{id}"), posting.evidence);
+            }
+        }
         ensure!(
-            initial_cash == deposit_cash,
+            deposit_cash.scale() == 9 && initial_cash == deposit_cash.mantissa(),
             "opening class cash differs from confirmed deposits"
         );
+        for execution in &executions {
+            if let Some(interest) = execution.accrued_interest {
+                evidence.insert(
+                    format!("trade:{}", execution.fill.trade_id),
+                    json!({
+                        "accrued_interest_nanos": interest.amount_nanos.to_string(),
+                        "dirty_payment_nanos": execution.reported_payment.amount_nanos.to_string(),
+                    }),
+                );
+            }
+        }
         let after = owner.account_observation(verified).await?;
         before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
         ensure!(
             owner.active_requests().await?.is_empty(),
             "broker order inventory changed during reconciliation"
         );
-        let (cash, units) = exact_ledger(initial_cash, &mut executions)?;
+        let (mut cash, mut units) = exact_ledger(initial_cash, &mut executions)?;
+        if let Some(expiration) = &delivery {
+            ensure!(
+                units == expiration.signed_qty
+                    && executions
+                        .last()
+                        .is_some_and(|last| last.fill.ts_event <= expiration.close.ts_event),
+                "option expiration differs from the retained trade inventory"
+            );
+            units = Decimal::ZERO;
+        }
+        cash = cash
+            .checked_add(posted_cash)
+            .context("lifecycle balance overflow")?;
         let locked = if self.verified.manifest.family == InstrumentFamily::Future {
             owner
                 .withdrawal_observation()
@@ -209,6 +312,9 @@ impl ClassScope {
             units,
             balances,
             at: after.portfolio_window.received_at,
+            delivery,
+            evidence,
+            futures_margin: after.futures_margin,
         })
     }
 
@@ -263,37 +369,6 @@ impl ClassScope {
         }
         Ok(balances)
     }
-}
-
-fn deposits(
-    operations: &BTreeMap<String, Value>,
-    matched: &HashSet<String>,
-    baseline_at: UnixNanos,
-) -> anyhow::Result<i128> {
-    let mut total = Decimal::ZERO;
-    for (id, operation) in operations {
-        if matched.contains(id) {
-            continue;
-        }
-        let time: jiff::Timestamp = serde_json::from_value(operation["date"].clone())?;
-        ensure!(
-            operation["type"] == "OPERATION_TYPE_INPUT"
-                && operation["state"] == "OPERATION_STATE_EXECUTED"
-                && nautilus_core::datetime::try_datetime_to_unix_nanos(time)? <= baseline_at,
-            "unexplained account operation {}",
-            operation["type"]
-        );
-        let amount = crate::live_instruments::money(&operation["payment"], Currency::RUB())?;
-        ensure!(amount > Decimal::ZERO, "deposit must be positive");
-        total = total
-            .checked_add(amount)
-            .context("class deposit overflow")?;
-    }
-    ensure!(
-        total.scale() == 9,
-        "opening deposit requires exact nanounits"
-    );
-    Ok(total.mantissa())
 }
 
 fn exact_ledger(
@@ -370,4 +445,56 @@ fn balance(currency: Currency, amount: i128, locked: i128) -> anyhow::Result<Acc
 
 pub(crate) fn clock() -> UnixNanos {
     get_atomic_clock_realtime().get_time_ns()
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn preserves_retained_lifecycle_history() {
+        let credit =
+            json!({"amount_nanos": "1000000000", "type": "OPERATION_TYPE_ACCRUING_VARMARGIN"});
+        let mut cut = ClassCut {
+            orders: vec![],
+            facts: vec![],
+            units: Decimal::ONE,
+            balances: vec![],
+            at: 2_u64.into(),
+            delivery: None,
+            evidence: BTreeMap::from([("operation:credit".to_owned(), credit.clone())]),
+            futures_margin: None,
+        };
+        let retained = AccountState::new(
+            AccountId::from("TBANK_SANDBOX-test"),
+            AccountType::Margin,
+            vec![],
+            vec![],
+            true,
+            UUID4::new(),
+            1_u64.into(),
+            1_u64.into(),
+            Some(Currency::RUB()),
+        )
+        .with_info(Some(Params::new(
+            [(
+                ACCOUNT_EVIDENCE.to_owned(),
+                json!({"operation:credit": credit}),
+            )]
+            .into(),
+        )));
+
+        assert!(cut.verify_evidence(&retained).is_ok());
+        cut.evidence.insert(
+            "operation:later".to_owned(),
+            json!({"amount_nanos": "-500000000"}),
+        );
+        assert!(cut.verify_evidence(&retained).is_ok());
+        cut.evidence.get_mut("operation:credit").unwrap()["amount_nanos"] = json!("500000000");
+        assert!(cut.verify_evidence(&retained).is_err());
+        cut.evidence.remove("operation:credit");
+        assert!(cut.verify_evidence(&retained).is_err());
+    }
 }

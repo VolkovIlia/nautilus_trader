@@ -110,6 +110,9 @@ pub struct SandboxExecution {
     pub reported_payment: ExactMoney,
     /// Signed principal movement attributable to the execution, when it is a cash trade.
     pub cash_principal: Option<ExactMoney>,
+    /// Accrued interest included in the dirty payment of a bond execution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accrued_interest: Option<ExactMoney>,
 }
 
 /// Match a complete, single-lot execution using an independently queried order,
@@ -219,15 +222,19 @@ pub fn sandbox_execution(
     };
     let amount = terms.money.consideration(native_price, Decimal::from(units), QuantityUnit::Native)?;
     let mut gross = amount.amount_nanos;
-    if verified.manifest.family == InstrumentFamily::Bond {
+    let accrued_interest = if verified.manifest.family == InstrumentFamily::Bond {
         let accrued = op.accrued_int.context("bond has no reported accrued interest")?.exact()?;
-        ensure!(accrued.currency == payment.currency, "bond accrued interest currency mismatch");
+        ensure!(accrued.currency == payment.currency && accrued.amount_nanos >= 0,
+            "invalid reported bond accrued interest");
         ensure!(
             Decimal::try_from_i128_with_scale(amount.amount_nanos, 9)? == wire_price,
             "bond clean consideration disagrees with broker trade",
         );
         gross = gross.checked_add(accrued.amount_nanos).context("dirty bond total overflow")?;
-    }
+        Some(accrued)
+    } else {
+        None
+    };
     let expected = if side == OrderSide::Buy { gross.checked_neg().context("payment overflow")? } else { gross };
     ensure!(payment.amount_nanos == expected, "sandbox payment disagrees with verified instrument terms");
     if !observation.stages.is_empty() {
@@ -251,6 +258,7 @@ pub fn sandbox_execution(
         ),
         reported_payment: payment,
         cash_principal: (verified.manifest.family != InstrumentFamily::Future).then_some(payment),
+        accrued_interest,
     })
 }
 

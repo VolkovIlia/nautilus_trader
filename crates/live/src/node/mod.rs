@@ -1062,6 +1062,13 @@ impl LiveNode {
                         while drain_callback_batch()? {}
                         Self::check_startup_callbacks()?;
                     }
+                    for delivery in &recovery.option_deliveries {
+                        self.kernel.exec_engine.borrow()
+                            .recover_reported_option_delivery(client_id, client.account_id(), delivery)
+                            .with_context(|| format!("Failed to recover option delivery from {client_id}"))?;
+                        while drain_callback_batch()? {}
+                        Self::check_startup_callbacks()?;
+                    }
                     log::info!("Recovered {count} retained journal executions for {client_id}");
 
                     let remaining = timeout.checked_sub(start.elapsed())

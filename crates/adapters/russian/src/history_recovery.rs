@@ -643,6 +643,7 @@ mod tests {
             blocked_money: vec![],
             currency_rows: vec![],
             reported_portfolio_value: None,
+            futures_margin: None,
         };
         let mut operations = vec![
             json!({

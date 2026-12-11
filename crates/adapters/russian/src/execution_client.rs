@@ -1010,7 +1010,7 @@ impl ExecutionClient for TBankReconciliationClient {
             }
         }
         facts.sort_by_cached_key(|fact|(fact.ts_event,fact.instrument_id.to_string(),fact.trade_id.to_string()));
-        Ok(Some(RetainedExecutionRecovery{orders:Some(orders),facts}))
+        Ok(Some(RetainedExecutionRecovery{orders:Some(orders),facts,option_deliveries:Vec::new()}))
     }
     fn order_clock_lag_tolerance_ns(&self) -> u64 {
         crate::orders::MAX_BROKER_CLOCK_LAG_NS
@@ -1221,7 +1221,7 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory{
             .any(|instrument| !matches!(instrument.manifest.family, InstrumentFamily::Share | InstrumentFamily::Fund))
         {
             return Ok(Box::new(crate::class_execution::ClassExecutionClient::new(
-                ClientId::from(name), trader, cache, config,
+                ClientId::from(name), trader, cache, clock, config,
             )?));
         }
         let client=TBankReconciliationClient::new(ClientId::from(name),&config.reconciliation)?

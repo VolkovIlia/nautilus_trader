@@ -149,7 +149,7 @@ mod tests{
         let mut rest=AccountObservation{account:"a".into(),positions_window:window,portfolio_window:window,
             holdings:vec![Holding{instrument:"TEST.MOEX".parse().unwrap(),uid:"uid".into(),position_uid:"pos".into(),
                 terms_id:"t".into(),unblocked:7,blocked:3,quantity:10}],money:vec![cash],
-            blocked_money:vec![blocked],currency_rows:vec![],reported_portfolio_value:None};
+            blocked_money:vec![blocked],currency_rows:vec![],reported_portfolio_value:None,futures_margin:None};
         let mut portfolio=FinancialPayload::Portfolio{rows:vec![StreamPortfolioRow{instrument:"uid".into(),
             position:"pos".into(),instrument_type:"share".into(),quantity_nanos:10_000_000_000,
             blocked:false,blocked_lots_nanos:Some(3_000_000_000)}],total:None,virtual_count:0};
@@ -177,7 +177,7 @@ mod tests{
         let rest=AccountObservation{account:"a".into(),positions_window:window,portfolio_window:window,
             holdings:vec![Holding{instrument:"TEST.MOEX".parse().unwrap(),uid:"uid".into(),position_uid:"pos".into(),
                 terms_id:"t".into(),unblocked:10,blocked:0,quantity:10}],money:vec![cash],
-            blocked_money:vec![],currency_rows:vec![],reported_portfolio_value:None};
+            blocked_money:vec![],currency_rows:vec![],reported_portfolio_value:None,futures_margin:None};
         let portfolio=FinancialPayload::Portfolio{rows:vec![StreamPortfolioRow{instrument:"uid".into(),
             position:"pos".into(),instrument_type:"share".into(),quantity_nanos:10_000_000_000,
             blocked:false,blocked_lots_nanos:None}],total:None,virtual_count:0};

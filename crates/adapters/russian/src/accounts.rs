@@ -72,6 +72,15 @@ pub struct AccountObservation {
     pub blocked_money: Vec<ExactMoney>,
     pub currency_rows: Vec<ReportedCurrency>,
     pub reported_portfolio_value: Option<ExactMoney>,
+    pub(crate) futures_margin: Option<FuturesMarginObservation>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FuturesMarginObservation {
+    pub account_indicative: Option<i128>,
+    pub account_scheduled: Option<i128>,
+    pub position_indicative: Option<i128>,
+    pub position_scheduled: Option<i128>,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +141,8 @@ struct PortfolioRow {
     quantity: Quotation,
     #[serde(default)] blocked:bool,
     blocked_lots:Option<Quotation>,
+    var_margin: Option<WireMoney>,
+    var_margin_settled: Option<WireMoney>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
@@ -140,6 +151,8 @@ struct Portfolio {
     #[serde(default)] positions: Vec<PortfolioRow>,
     #[serde(default)] virtual_positions: Vec<Value>,
     total_amount_portfolio: Option<WireMoney>,
+    total_var_margin: Option<WireMoney>,
+    total_var_margin_settled: Option<WireMoney>,
 }
 
 fn now() -> UnixNanos { get_atomic_clock_realtime().get_time_ns() }
@@ -255,6 +268,23 @@ fn decode(account: &str, positions: Value, portfolio: Value, verified: &[Verifie
     let mut portfolio_positions = HashSet::new();
     let mut currency_rows = Vec::new();
     let mut rub_reservation_matched = false;
+    let margin_amount = |value: Option<WireMoney>| -> anyhow::Result<Option<i128>> {
+        value.map(|row| {
+            let amount = row.exact()?;
+            ensure!(amount.currency == Currency::RUB(), "non-RUB futures margin observation");
+            Ok(amount.amount_nanos)
+        }).transpose()
+    };
+    let mut futures_margin = if matches!(verified, [item] if item.manifest.family == InstrumentFamily::Future) {
+        Some(FuturesMarginObservation {
+            account_indicative: margin_amount(f.total_var_margin)?,
+            account_scheduled: margin_amount(f.total_var_margin_settled)?,
+            position_indicative: None,
+            position_scheduled: None,
+        })
+    } else {
+        None
+    };
     for row in f.positions {
         ensure!(!row.instrument_uid.is_empty() && !row.position_uid.is_empty() &&
             portfolio_uids.insert(row.instrument_uid.clone()) &&
@@ -299,6 +329,10 @@ fn decode(account: &str, positions: Value, portfolio: Value, verified: &[Verifie
             verify_portfolio_blocked_units(row.blocked, row.blocked_lots.as_ref(), h.blocked)?;
             ensure!(row.position_uid == h.position_uid && quantity == Decimal::from(h.quantity) &&
                 row.instrument_type == family_name(item.manifest.family), "portfolio inventory disagrees with Positions");
+            if let Some(margin) = &mut futures_margin {
+                margin.position_indicative = margin_amount(row.var_margin)?;
+                margin.position_scheduled = margin_amount(row.var_margin_settled)?;
+            }
         }
     }
     for h in &holdings {
@@ -308,7 +342,8 @@ fn decode(account: &str, positions: Value, portfolio: Value, verified: &[Verifie
     currency_rows.sort_unstable_by(|a,b| a.uid.cmp(&b.uid));
     Ok(AccountObservation { account: account.into(), positions_window: windows.0, portfolio_window: windows.1,
         holdings, money, blocked_money,
-        currency_rows, reported_portfolio_value: f.total_amount_portfolio.map(WireMoney::exact).transpose()? })
+        currency_rows, reported_portfolio_value: f.total_amount_portfolio.map(WireMoney::exact).transpose()?,
+        futures_margin })
 }
 
 impl AccountObservation {
@@ -591,16 +626,26 @@ mod tests {
             "blocked": [{"currency": "rub", "units": "39910", "nano": 160000000}],
             "futures": [{"instrumentUid": "uid", "positionUid": "pos", "balance": "1"}]
         });
-        let portfolio = json!({"accountId": "a", "positions": [
+        let portfolio = json!({"accountId": "a",
+            "totalVarMargin": {"currency": "rub", "units": "73", "nano": 500000000},
+            "totalVarMarginSettled": {"currency": "rub", "units": "-14", "nano": -300000000},
+            "positions": [
             {"instrumentUid": "rub", "positionUid": "rub-pos", "instrumentType": "currency",
              "ticker": "RUB000UTSTOM", "quantity": {"units": "299889", "nano": 200000000},
              "blockedLots": {"units": "39910", "nano": 160000000}},
             {"instrumentUid": "uid", "positionUid": "pos", "instrumentType": "futures",
-             "quantity": {"units": "1"}}
+             "quantity": {"units": "1"},
+             "varMargin": {"currency": "rub", "units": "73", "nano": 500000000},
+             "varMarginSettled": {"currency": "rub", "units": "-14", "nano": -300000000}}
         ]});
         let inventory = decode("a", positions.clone(), portfolio, &[verified], (window(1, 2), window(2, 3))).unwrap();
         assert_eq!(inventory.money[0].amount_nanos, 299_889_200_000_000);
         assert_eq!(inventory.holdings[0].quantity, 1);
+        let margin = inventory.futures_margin.as_ref().unwrap();
+        assert_eq!(margin.account_indicative, Some(73_500_000_000));
+        assert_eq!(margin.position_indicative, Some(73_500_000_000));
+        assert_eq!(margin.account_scheduled, Some(-14_300_000_000));
+        assert_eq!(margin.position_scheduled, Some(-14_300_000_000));
         let mut withdraw = json!({"money": positions["money"], "blocked": positions["blocked"],
             "blockedGuarantee": positions["blocked"]});
         let independent = WithdrawalObservation::decode(withdraw.clone(), window(3, 4)).unwrap();

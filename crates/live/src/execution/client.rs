@@ -555,6 +555,10 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().reported_bond_order_economics(command)
     }
 
+    fn reported_option_instrument(&self) -> Option<InstrumentId> {
+        self.client.borrow().reported_option_instrument()
+    }
+
     async fn generate_startup_cash_state(&self) -> anyhow::Result<Option<nautilus_model::events::AccountState>> {
         let _guard = self.reserve_report_task().await?;
         self.client.borrow().generate_startup_cash_state().await

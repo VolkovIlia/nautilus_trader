@@ -69,6 +69,7 @@ pub struct StubExecutionClient {
     registered_external_order_ids: Rc<RefCell<Vec<ClientOrderId>>>,
     handles_all_order_venues: bool,
     settles_contract_expirations: bool,
+    reported_option_instrument: Option<InstrumentId>,
     allows_reconciliation_overfill: bool,
     requires_durable_execution_facts: bool,
     submit_order_error: Option<String>,
@@ -106,6 +107,7 @@ impl StubExecutionClient {
             registered_external_order_ids: Rc::new(RefCell::new(Vec::new())),
             handles_all_order_venues: false,
             settles_contract_expirations: false,
+            reported_option_instrument: None,
             allows_reconciliation_overfill: false,
             requires_durable_execution_facts: false,
             submit_order_error: None,
@@ -117,6 +119,13 @@ impl StubExecutionClient {
     #[must_use]
     pub fn with_handles_all_order_venues(mut self) -> Self {
         self.handles_all_order_venues = true;
+        self
+    }
+
+    /// Registers the cash-settled option supported by this stub.
+    #[must_use]
+    pub fn with_reported_option(mut self, instrument: InstrumentId) -> Self {
+        self.reported_option_instrument = Some(instrument);
         self
     }
 
@@ -267,6 +276,10 @@ impl ExecutionClient for StubExecutionClient {
 
     fn settles_contract_expirations(&self) -> bool {
         self.settles_contract_expirations
+    }
+
+    fn reported_option_instrument(&self) -> Option<InstrumentId> {
+        self.reported_option_instrument
     }
 
     fn allows_reconciliation_overfill(&self, _order: &OrderAny, _report: &FillReport) -> bool {

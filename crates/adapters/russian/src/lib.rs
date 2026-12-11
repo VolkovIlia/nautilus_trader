@@ -35,6 +35,7 @@ mod class_execution;
 mod class_recovery;
 mod common;
 mod live_instruments;
+mod lifecycle;
 mod subscriptions;
 
 pub use common::BarMapping;

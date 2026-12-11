@@ -1,8 +1,10 @@
 //! LiveNode execution for one explicitly verified non-equity sandbox instrument.
 
 use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -13,26 +15,29 @@ use async_trait::async_trait;
 use nautilus_common::{
     cache::CacheView,
     clients::{ExecutionClient, ExecutionStartupAccount, RetainedExecutionRecovery},
+    clock::Clock,
     live::{runner::try_get_exec_event_sender, sender::EventSender},
     messages::{
         ExecutionEvent,
         execution::{CancelOrder, ExecutionFactBatch, ExecutionReport, QueryOrder, SubmitOrder},
     },
+    timer::TimeEventCallback,
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
-use nautilus_live::task::TaskGroup;
+use nautilus_live::task::{TaskGroup, TaskSpawner};
 use nautilus_model::{
     accounts::{Account, AccountAny, CashAccount, MarginAccount},
     enums::{AccountType, OmsType, OrderSide, PositionSide},
     events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted},
     identifiers::{AccountId, ClientId, InstrumentId, TraderId, Venue},
     orders::Order,
+    position::PositionReplayEvent,
     reports::{ExecutionMassStatus, PositionStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Quantity},
 };
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
 use crate::{
     class_recovery::{ClassCut, ClassScope, clock},
@@ -40,7 +45,7 @@ use crate::{
     execution_client::TBankSandboxExecutionConfig,
     live_instruments,
     orders::{OrderInstruction, PreparedOrder},
-    provider::InstrumentFamily,
+    provider::{InstrumentFamily, VerifiedInstrument},
     reports,
     tbank::{Environment, TBankClient, integer},
 };
@@ -51,6 +56,7 @@ pub(crate) struct ClassExecutionClient {
     account: AccountId,
     trader: TraderId,
     cache: CacheView,
+    node_clock: Rc<RefCell<dyn Clock>>,
     client: TBankClient,
     owner: Arc<Mutex<SandboxOrderClient>>,
     scope: ClassScope,
@@ -58,6 +64,7 @@ pub(crate) struct ClassExecutionClient {
     tasks: TaskGroup,
     connected: bool,
     ready: Arc<AtomicBool>,
+    bond_reference: Arc<RwLock<VerifiedInstrument>>,
 }
 
 impl ClassExecutionClient {
@@ -65,6 +72,7 @@ impl ClassExecutionClient {
         id: ClientId,
         trader: TraderId,
         cache: CacheView,
+        node_clock: Rc<RefCell<dyn Clock>>,
         config: &TBankSandboxExecutionConfig,
     ) -> anyhow::Result<Self> {
         let rc = &config.reconciliation;
@@ -90,6 +98,7 @@ impl ClassExecutionClient {
             account,
             trader,
             cache,
+            node_clock,
             client,
             owner: Arc::new(Mutex::new(owner)),
             scope: ClassScope {
@@ -103,34 +112,19 @@ impl ClassExecutionClient {
             tasks: TaskGroup::new(),
             connected: false,
             ready: Arc::new(AtomicBool::new(false)),
+            bond_reference: Arc::new(RwLock::new(verified.clone())),
         })
     }
 
     fn native_cut(&self, cut: &ClassCut, require_cash: bool) -> anyhow::Result<()> {
-        let cache = self.cache.try_borrow()?;
-        let native = cache
-            .account(&self.account)
-            .context("missing scoped native account")?;
-        ensure!(
-            native.account_type() == self.scope.account_type()
-                && !Account::calculated_account_state(&*native)
-                && native.base_currency() == self.scope.base_currency(),
-            "scoped native account configuration mismatch"
-        );
-        let positions = cache.positions(None, None, None, Some(&self.account), None);
-        ensure!(
-            positions
-                .iter()
-                .all(|position| position.trader_id == self.trader
-                    && position.instrument_id == self.scope.instrument()),
-            "unscoped native position"
-        );
-        let units: Decimal = positions.iter().map(|position| position.signed_qty).sum();
-        ensure!(
-            units == cut.units,
-            "native class position differs from broker operations: native={units}, broker={}",
-            cut.units
-        );
+        let native = native_inventory(
+            &self.cache,
+            &self.scope,
+            self.account,
+            self.trader,
+            cut,
+            false,
+        )?;
         if require_cash {
             let balances = native.balances();
             ensure!(
@@ -142,38 +136,267 @@ impl ClassExecutionClient {
                 "native class wallets differ from broker"
             );
         }
-        for fact in &cut.facts {
-            let id = fact
-                .client_order_id
-                .context("missing scoped execution client ID")?;
-            let order = cache.try_order_owned(&id)?;
-            let expected = fact.commission;
-            let fills: Vec<_> = order
-                .events()
-                .iter()
-                .filter_map(|event| match event {
-                    OrderEventAny::Filled(fill) if fill.trade_id == fact.trade_id => Some(fill),
-                    _ => None,
-                })
-                .collect();
-            ensure!(
-                fills.len() == 1
-                    && fills[0].last_px == fact.last_px
-                    && fills[0].last_qty == fact.last_qty
-                    && fills[0]
-                        .commission
-                        .map(nautilus_model::reports::FillCommission::Final)
-                        == Some(expected),
-                "native class execution or commission differs for {id}"
-            );
-        }
         Ok(())
     }
 
+    fn timer_name(&self) -> String {
+        format!("tbank-lifecycle-{}", self.id)
+    }
+
+    fn install_lifecycle_poll(&self) -> anyhow::Result<()> {
+        if !matches!(
+            self.scope.verified.manifest.family,
+            InstrumentFamily::Bond | InstrumentFamily::Future | InstrumentFamily::Option
+        ) {
+            return Ok(());
+        }
+        let poll = LifecyclePoll {
+            cache: self.cache.clone(),
+            owner: Arc::clone(&self.owner),
+            client: self.client.clone(),
+            scope: self.scope.clone(),
+            account: self.account,
+            client_id: self.id,
+            trader: self.trader,
+            ready: Arc::clone(&self.ready),
+            bond_reference: Arc::clone(&self.bond_reference),
+            spawner: self.tasks.spawner()?,
+            sender: try_get_exec_event_sender().context("missing execution sender")?,
+            next: Cell::new(0),
+            pending: RefCell::new(None),
+        };
+        let callback = Rc::new(move |_| {
+            if let Err(error) = poll.tick() {
+                log::debug!("T-Bank lifecycle refresh deferred: {error:#}");
+            }
+        });
+        self.node_clock.try_borrow_mut()?.set_timer(
+            &self.timer_name(),
+            Duration::from_secs(5),
+            None,
+            None,
+            Some(TimeEventCallback::from(callback as Rc<dyn Fn(_)>)),
+            Some(false),
+            Some(false),
+        )
+    }
+
     async fn cut(&self) -> anyhow::Result<ClassCut> {
-        self.scope
+        let cut = self
+            .scope
             .reconcile(&self.client, &mut *self.owner.lock().await, self.account)
-            .await
+            .await?;
+        if let Some(retained) = self.get_account().and_then(|account| account.last_event()) {
+            cut.verify_evidence(&retained)?;
+        }
+        Ok(cut)
+    }
+}
+
+fn native_inventory(
+    cache: &CacheView,
+    scope: &ClassScope,
+    account: AccountId,
+    trader: TraderId,
+    cut: &ClassCut,
+    allow_pending_delivery: bool,
+) -> anyhow::Result<AccountAny> {
+    let cache = cache.try_borrow()?;
+    let native = cache
+        .account(&account)
+        .context("missing scoped native account")?;
+    ensure!(
+        native.account_type() == scope.account_type()
+            && !Account::calculated_account_state(&*native)
+            && native.base_currency() == scope.base_currency(),
+        "scoped native account configuration mismatch"
+    );
+    if let Some(retained) = native.last_event() {
+        cut.verify_evidence(&retained)?;
+    }
+    let positions = cache.positions(None, None, None, Some(&account), None);
+    ensure!(
+        positions
+            .iter()
+            .all(|position| position.trader_id == trader
+                && position.instrument_id == scope.instrument()),
+        "unscoped native position"
+    );
+    let units: Decimal = positions.iter().map(|position| position.signed_qty).sum();
+    if let Some(delivery) = &cut.delivery {
+        let closed = positions.iter().any(|position| {
+            matches!(position.replay_events.last(),
+                Some(PositionReplayEvent::InstrumentClosed(close))
+                    if close.ts_event == delivery.close.ts_event
+                        && close.close_price == delivery.close.close_price)
+        });
+        if units == cut.units {
+            ensure!(closed, "native option settlement is missing");
+        } else {
+            ensure!(
+                allow_pending_delivery && !closed && units == delivery.signed_qty,
+                "native option exposure differs from broker settlement"
+            );
+        }
+    } else {
+        ensure!(
+            units == cut.units,
+            "native class position differs from broker operations: native={units}, broker={}",
+            cut.units
+        );
+    }
+    for fact in &cut.facts {
+        let id = fact
+            .client_order_id
+            .context("missing scoped execution client ID")?;
+        let order = cache.try_order_owned(&id)?;
+        let events = order.events();
+        let mut fills = events.iter().filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.trade_id == fact.trade_id => Some(fill),
+            _ => None,
+        });
+        ensure!(
+            fills.next().is_some_and(|fill| {
+                fill.last_px == fact.last_px
+                    && fill.last_qty == fact.last_qty
+                    && fill.ts_event == fact.ts_event
+                    && fill.account_id == account
+                    && fill
+                        .commission
+                        .map(nautilus_model::reports::FillCommission::Final)
+                        == Some(fact.commission)
+            }) && fills.next().is_none(),
+            "native class execution or commission differs for {id}"
+        );
+    }
+    Ok(native.cloned())
+}
+
+type PendingLifecycleCut = oneshot::Receiver<anyhow::Result<ClassCut>>;
+
+struct LifecyclePoll {
+    cache: CacheView,
+    owner: Arc<Mutex<SandboxOrderClient>>,
+    client: TBankClient,
+    scope: ClassScope,
+    trader: TraderId,
+    account: AccountId,
+    client_id: ClientId,
+    ready: Arc<AtomicBool>,
+    bond_reference: Arc<RwLock<VerifiedInstrument>>,
+    spawner: TaskSpawner,
+    sender: EventSender<ExecutionEvent>,
+    next: Cell<u64>,
+    pending: RefCell<Option<PendingLifecycleCut>>,
+}
+
+impl LifecyclePoll {
+    fn tick(&self) -> anyhow::Result<()> {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        if !self.ready.load(Ordering::Acquire) || self.spawner.cancellation_token().is_cancelled() {
+            return Ok(());
+        }
+        let mut pending = self.pending.borrow_mut();
+        if let Some(receiver) = pending.as_mut() {
+            match receiver.try_recv() {
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Closed) => *pending = None,
+                Ok(result) => {
+                    *pending = None;
+                    return self.publish(&result?);
+                }
+            }
+        }
+        let now = clock().as_u64();
+        if now < self.next.get() {
+            return Ok(());
+        }
+        self.next.set(now.saturating_add(30_000_000_000));
+        let (send_cut, receive_cut) = oneshot::channel();
+        let client = self.client.clone();
+        let mut scope = self.scope.clone();
+        let account = self.account;
+        let owner = Arc::clone(&self.owner);
+        let bond_reference = Arc::clone(&self.bond_reference);
+        self.spawner
+            .spawn_named("tbank-lifecycle-refresh", async move {
+                let result = async {
+                    let mut owner = owner.try_lock().context("sandbox order lane busy")?;
+                    if scope.verified.manifest.family == InstrumentFamily::Bond {
+                        scope.verified = client
+                            .verify_instrument(&scope.verified.manifest, &scope.book)
+                            .await?;
+                        *bond_reference
+                            .write()
+                            .map_err(|_| anyhow::anyhow!("bond reference lock poisoned"))? =
+                            scope.verified.clone();
+                    }
+                    scope.reconcile(&client, &mut owner, account).await
+                }
+                .await;
+                let _ = send_cut.send(result);
+            })?;
+        *pending = Some(receive_cut);
+        Ok(())
+    }
+
+    fn publish(&self, cut: &ClassCut) -> anyhow::Result<()> {
+        let now = clock().as_u64();
+        ensure!(
+            now.saturating_sub(cut.at.as_u64()) <= self.scope.max_age_ns,
+            "stale lifecycle cut"
+        );
+        let native = native_inventory(
+            &self.cache,
+            &self.scope,
+            self.account,
+            self.trader,
+            cut,
+            true,
+        )?;
+        let last = native
+            .last_event()
+            .context("missing native account state")?;
+        if last.ts_event >= cut.at {
+            return Ok(());
+        }
+        if let Some(delivery) = &cut.delivery {
+            let unsettled = self
+                .cache
+                .try_borrow()?
+                .positions_open(
+                    None,
+                    Some(&self.scope.instrument()),
+                    None,
+                    Some(&self.account),
+                    None,
+                )
+                .iter()
+                .any(|position| position.signed_qty > Decimal::ZERO);
+            if unsettled {
+                // Cash is published on a later pass only after the position close is in the cache.
+                let mut status = ExecutionMassStatus::new(
+                    self.client_id,
+                    self.account,
+                    self.scope.instrument().venue,
+                    cut.at,
+                    None,
+                );
+                status.set_option_deliveries(vec![delivery.clone()]);
+                send(
+                    &self.sender,
+                    ExecutionEvent::Report(ExecutionReport::MassStatus(Box::new(status))),
+                )?;
+                self.next.set(0);
+                return Ok(());
+            }
+        }
+        let state = cut.account_state(self.account, &self.scope);
+        if last.balances != state.balances || last.info != state.info {
+            send(&self.sender, ExecutionEvent::Account(state))?;
+        }
+        Ok(())
     }
 }
 
@@ -258,6 +481,9 @@ impl ExecutionClient for ClassExecutionClient {
     fn stop(&mut self) -> anyhow::Result<()> {
         self.connected = false;
         self.ready.store(false, Ordering::Release);
+        self.node_clock
+            .try_borrow_mut()?
+            .cancel_timer(&self.timer_name());
         self.tasks.abort();
         Ok(())
     }
@@ -273,6 +499,11 @@ impl ExecutionClient for ClassExecutionClient {
             .client
             .verify_instrument(&self.scope.verified.manifest, &self.scope.book)
             .await?;
+        *self
+            .bond_reference
+            .write()
+            .map_err(|_| anyhow::anyhow!("bond reference lock poisoned"))? =
+            self.scope.verified.clone();
         let margin_ratio = if self.scope.verified.manifest.family == InstrumentFamily::Future {
             let (buy, sell) = futures_margin(&self.client, &self.scope).await?;
             let mapping = &self.scope.verified.manifest.mapping;
@@ -357,12 +588,18 @@ impl ExecutionClient for ClassExecutionClient {
                 "retained native instrument missing"
             );
         }
+        drop(cache);
+        drop(owner);
+        self.install_lifecycle_poll()?;
         self.connected = true;
         Ok(())
     }
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.connected = false;
         self.ready.store(false, Ordering::Release);
+        self.node_clock
+            .try_borrow_mut()?
+            .cancel_timer(&self.timer_name());
         self.tasks.begin_shutdown();
         self.tasks
             .finish_shutdown(Duration::from_secs(1), Duration::from_secs(2))
@@ -374,6 +611,10 @@ impl ExecutionClient for ClassExecutionClient {
     }
     fn reported_bond_instrument(&self) -> Option<InstrumentId> {
         (self.scope.verified.manifest.family == InstrumentFamily::Bond)
+            .then_some(self.scope.instrument())
+    }
+    fn reported_option_instrument(&self) -> Option<InstrumentId> {
+        (self.scope.verified.manifest.family == InstrumentFamily::Option)
             .then_some(self.scope.instrument())
     }
     fn reported_bond_order_economics(
@@ -389,7 +630,10 @@ impl ExecutionClient for ClassExecutionClient {
             "reported bond order out of adapter scope"
         );
         let at = clock();
-        let verified = &self.scope.verified;
+        let verified = self
+            .bond_reference
+            .read()
+            .map_err(|_| anyhow::anyhow!("bond reference lock poisoned"))?;
         ensure!(
             at >= verified.observed_at
                 && at.as_u64() - verified.observed_at.as_u64() <= self.scope.max_age_ns,
@@ -397,7 +641,7 @@ impl ExecutionClient for ClassExecutionClient {
         );
         let terms = self.scope.book.resolve(command.instrument_id, at, at)?;
         bond_economics(
-            verified,
+            &verified,
             terms,
             command.order_init.order_side,
             command.order_init.quantity.as_decimal(),
@@ -415,6 +659,7 @@ impl ExecutionClient for ClassExecutionClient {
         Ok(Some(RetainedExecutionRecovery {
             orders: Some(cut.orders),
             facts: cut.facts,
+            option_deliveries: cut.delivery.into_iter().collect(),
         }))
     }
     async fn generate_startup_cash_state(&self) -> anyhow::Result<Option<AccountState>> {
@@ -484,6 +729,9 @@ impl ExecutionClient for ClassExecutionClient {
             "native class order differs from command"
         );
         let native_cash = account.balances();
+        let native_state = account
+            .last_event()
+            .context("missing native account state")?;
         let positions = cache.positions(None, None, None, Some(&self.account), None);
         ensure!(
             positions
@@ -506,6 +754,7 @@ impl ExecutionClient for ClassExecutionClient {
             let mut owner = owner.lock().await;
             let prepared = async {
                 let cut = scope.reconcile(&client, &mut owner, account).await?;
+                cut.verify_evidence(&native_state)?;
                 ensure!(
                     cut.units == native_units
                         && cut.balances.len() == native_cash.len()

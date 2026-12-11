@@ -65,7 +65,8 @@ use nautilus_model::{
     data::{InstrumentClose, QuoteTick},
     enums::{
         AccountType, AssetClass, ContingencyType, InstrumentCloseType, LiquiditySide, OmsType,
-        OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce, TriggerType,
+        OptionPremiumStyle, OrderSide, OrderStatus, OrderType, PositionSide, SettlementType,
+        TimeInForce, TriggerType,
     },
     events::{
         AccountState, OrderCancelRejected, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled,
@@ -83,8 +84,8 @@ use nautilus_model::{
         StrategyId, Symbol, TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{
-        CryptoOption, CurrencyPair, FuturesContract, Instrument, InstrumentAny,
-        stubs::{audusd_sim, binary_option, crypto_option_btc_deribit, gbpusd_sim},
+        CryptoOption, CurrencyPair, FuturesContract, Instrument, InstrumentAny, OptionContract,
+        stubs::{audusd_sim, binary_option, crypto_option_btc_deribit, gbpusd_sim, option_contract_appl},
     },
     orders::{
         FILL_REPORT_ORDER_TAG, Order, OrderAny, OrderList,
@@ -735,6 +736,61 @@ fn test_option_delivery_settles_only_matching_account(
     assert!(position.is_settled());
     assert!(cache.is_position_closed(&position_id));
     assert!(cache.is_position_open(&other_position_id));
+}
+
+#[rstest]
+fn test_reported_premium_option_delivery_is_idempotent(mut option_contract_appl: OptionContract) {
+    let (engine, _) = binary_settlement_engine(false);
+    option_contract_appl.premium_style = Some(OptionPremiumStyle::Upfront);
+    option_contract_appl.settlement_type = Some(SettlementType::Cash);
+    let expiration = option_contract_appl.expiration_ns;
+    let instrument = InstrumentAny::OptionContract(option_contract_appl);
+    let instrument_id = instrument.id();
+    let account = AccountId::from("OPTION-001");
+    let client = ClientId::from("OPTION");
+    let position_id = PositionId::from("POSITION-OPTION-001");
+    let currency = Currency::USD();
+    let fill = build_order_filled(
+        TraderId::test_default(), StrategyId::from("S-001"), instrument_id,
+        ClientOrderId::from("O-001"), VenueOrderId::from("V-001"), account,
+        TradeId::from("T-001"), OrderSide::Buy, OrderType::Limit, Quantity::from(1),
+        Price::from("0.30"), currency, LiquiditySide::Taker, Some(position_id),
+        Some(Money::from_decimal(dec!(0.01), currency).unwrap()),
+    );
+    let cache = engine.borrow().cache().clone();
+    let opening_cash = AccountState::new(
+        account, AccountType::Cash, vec![], vec![], true, UUID4::new(),
+        UnixNanos::default(), UnixNanos::default(), Some(currency),
+    );
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument.clone()).unwrap();
+        cache.add_account(CashAccount::new(opening_cash, false, false).into()).unwrap();
+        cache.add_position_without_order(&Position::new(&instrument, fill.clone()), OmsType::Netting).unwrap();
+    }
+    engine.borrow_mut().register_client(Box::new(StubExecutionClient::new(
+        client, account, instrument_id.venue, OmsType::Netting, None,
+    ).with_reported_option(instrument_id))).unwrap();
+    let close = InstrumentClose::new(
+        instrument_id, Price::from("1.20"), InstrumentCloseType::ContractExpired, expiration, expiration,
+    );
+    let mut delivery = OptionDelivery { close, signed_qty: Decimal::TWO };
+    let (events, handler) = capture_position_events();
+
+    assert!(engine.borrow().recover_reported_option_delivery(client, account, &delivery).is_err());
+    assert!(cache.borrow().is_position_open(&position_id));
+    delivery.signed_qty = Decimal::ONE;
+    engine.borrow().recover_reported_option_delivery(client, account, &delivery).unwrap();
+    engine.borrow().recover_reported_option_delivery(client, account, &delivery).unwrap();
+    delivery.close.close_price = Price::from("1.21");
+    assert!(engine.borrow().recover_reported_option_delivery(client, account, &delivery).is_err());
+    msgbus::unsubscribe_position_events("events.position.*".into(), &handler);
+
+    assert_eq!(events.borrow().len(), 1);
+    let position = cache.borrow().position_owned(&position_id).unwrap();
+    assert!(position.is_settled());
+    assert_eq!(position.events, vec![fill]);
+    assert_eq!(position.realized_pnl.unwrap().as_decimal(), dec!(0.89));
 }
 
 #[rstest]

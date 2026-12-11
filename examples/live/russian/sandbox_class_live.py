@@ -19,10 +19,11 @@
 import argparse
 import asyncio
 import json
+import re
 import threading
 import time
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from pathlib import Path
 
@@ -110,27 +111,56 @@ def initialize(api, out, kind, ticker):
     snapshot(api, out, account, "opening")
 
 
+def bond_reference(api, out, label):
+    instrument = load(out, "instrument")["uid"]
+    now = datetime.now(UTC)
+    for method, name, past_days, future_days in (
+        ("GetAccruedInterests", "accrued-interest", 7, 3),
+        ("GetBondCoupons", "coupon-calendar", 30, 180),
+    ):
+        response = api.read(
+            "InstrumentsService",
+            method,
+            {
+                "instrumentId": instrument,
+                "from": (now - timedelta(days=past_days)).isoformat(),
+                "to": (now + timedelta(days=future_days)).isoformat(),
+            },
+        )
+        save(out, f"{label}-{name}", response)
+
+
 class ClassCycle(Strategy):
-    def configure(self, account, instrument, lot, phase, handle, observed_order):
+    def configure(
+        self, account, instrument, lot, phase, handle, observed_order, wait_secs
+    ):
         self.account = account
         self.instrument = instrument
         self.lot = lot
         self.phase = phase
         self.handle = handle
         self.observed_order = observed_order
+        self.wait_secs = wait_secs
         self.intent = None
         self.fill = None
         self.result = None
 
     def on_start(self):
-        if self.phase == "restart" or self.observed_order is not None:
+        if self.phase in {"restart", "reconcile"} or self.observed_order is not None:
             if self.observed_order is not None:
                 order = self.cache.order(self.observed_order)
                 events = order.events() if callable(order.events) else order.events
                 (self.fill,) = [
                     event for event in events if isinstance(event, OrderFilled)
                 ]
-            self.finish()
+            if self.wait_secs:
+                self.clock.set_timer(
+                    "collect-lifecycle",
+                    timedelta(seconds=self.wait_secs),
+                    callback=self.on_lifecycle_timer,
+                )
+            else:
+                self.finish()
         else:
             self.opening_event = self.cache.account(self.account).last_event.event_id
             self.subscribe_quotes(self.instrument, client_id=DATA)
@@ -141,8 +171,11 @@ class ClassCycle(Strategy):
             )
 
     def on_stop(self):
-        if self.phase != "restart" and self.observed_order is None:
+        if self.phase not in {"restart", "reconcile"} and self.observed_order is None:
             self.unsubscribe_quotes(self.instrument, client_id=DATA)
+
+    def on_lifecycle_timer(self, _):
+        self.finish()
 
     def quantity(self):
         return sum(
@@ -231,6 +264,11 @@ class ClassCycle(Strategy):
                 currency.code: str(balance.total.as_decimal())
                 for currency, balance in account.balances().items()
             },
+            "blocked": {
+                currency.code: str(balance.locked.as_decimal())
+                for currency, balance in account.balances().items()
+                if balance.locked.as_decimal()
+            },
             "fill": None
             if self.fill is None
             else {
@@ -241,10 +279,16 @@ class ClassCycle(Strategy):
                 "fee": str(self.fill.commission.as_decimal()),
             },
         }
+        info = account.last_event.info or {}
+        self.result.update(
+            (key, info[key])
+            for key in ("tbank.lifecycle.v1", "tbank.futures_margin.v1")
+            if key in info
+        )
         self.handle.stop()
 
 
-def run_live(out, token, postgres, phase, observe):
+def run_live(out, token, postgres, phase, observe, wait_secs=0):
     manifest = load(out, "manifest")
     mapping = manifest["mapping"]
     terms = json.dumps(load(out, "terms"))
@@ -287,10 +331,15 @@ def run_live(out, token, postgres, phase, observe):
     retained = [
         order for order in intents if states[order["request_id"]]["lots_executed"] == 1
     ]
-    expected = {"buy": [], "sell": ["BUY"], "restart": ["BUY", "SELL"]}[phase]
-    if observe and phase != "restart":
-        expected.append(phase.upper())
-    if [order["side"] for order in retained] != expected:
+    actual = [order["side"] for order in retained]
+    if phase == "reconcile":
+        permitted = (["BUY"], ["BUY", "SELL"])
+    else:
+        expected = {"buy": [], "sell": ["BUY"], "restart": ["BUY", "SELL"]}[phase]
+        if observe:
+            expected.append(phase.upper())
+        permitted = (expected,)
+    if actual not in permitted:
         raise RuntimeError("existing journal requires investigation before this phase")
     bars = RussianBarMapping(
         BarType.from_str(f"{mapping['instrument']}-1-MINUTE-LAST-EXTERNAL"),
@@ -320,9 +369,10 @@ def run_live(out, token, postgres, phase, observe):
         phase,
         node.handle(),
         ClientOrderId(retained[-1]["client_order_id"]) if observe else None,
+        wait_secs,
     )
     node.add_strategy(strategy)
-    timer = threading.Timer(150, node.handle().stop)
+    timer = threading.Timer(wait_secs + 150, node.handle().stop)
     timer.daemon = True
     timer.start()
     try:
@@ -333,12 +383,13 @@ def run_live(out, token, postgres, phase, observe):
     return strategy.result
 
 
-def audit(out, phase, native):
+def audit(out, phase, native, label=None):
+    label = label or phase
     manifest = load(out, "manifest")
     kind = load(out, "scenario")["kind"]
     mapping = manifest["mapping"]
-    positions = load(out, f"{phase}-positions")
-    if native is None or load(out, f"{phase}-orders").get("orders"):
+    positions = load(out, f"{label}-positions")
+    if native is None or load(out, f"{label}-orders").get("orders"):
         raise RuntimeError("missing terminal native state or active broker orders")
     broker_money = {
         item["currency"].upper(): exact(item)
@@ -350,8 +401,20 @@ def audit(out, phase, native):
         for currency, amount in native["money"].items()
         if Decimal(amount)
     }
-    if phase != "buy" and any(exact(item) for item in positions.get("blocked", [])):
+    if phase in {"sell", "restart"} and any(
+        exact(item) for item in positions.get("blocked", [])
+    ):
         raise RuntimeError("closing snapshot retains broker cash encumbrance")
+    if "blocked" in native:
+        broker_blocked = {
+            item["currency"].upper(): exact(item)
+            for item in positions.get("blocked", [])
+            if exact(item)
+        }
+        if broker_blocked != {
+            currency: Decimal(amount) for currency, amount in native["blocked"].items()
+        }:
+            raise RuntimeError("broker and native cash blocks differ")
     broker_rows = (
         positions.get("securities", [])
         + positions.get("futures", [])
@@ -362,24 +425,70 @@ def audit(out, phase, native):
     if kind in {"currency", "metal"}:
         asset = load(out, "instrument")["nominal"]["currency"].upper()
         broker_units = broker_money.get(asset, Decimal(0))
-    expected_units = Decimal(mapping["lot_size"]) if phase == "buy" else Decimal(0)
+    if phase == "reconcile":
+        permitted_units = {Decimal(0), Decimal(mapping["lot_size"])}
+    else:
+        permitted_units = {
+            Decimal(mapping["lot_size"]) if phase == "buy" else Decimal(0)
+        }
     if (
         broker_money != native_money
         or broker_units != Decimal(native["position"])
-        or broker_units != expected_units
+        or broker_units not in permitted_units
     ):
         raise RuntimeError(f"broker and native cash or positions differ at {phase}")
-    if phase == "restart":
+    if "tbank.futures_margin.v1" in native and not broker_units:
+        # A flat scoped account has no changing mark on an open contract.
+        portfolio = load(out, f"{label}-portfolio")
+        for broker_field, native_field in (
+            ("totalVarMargin", "account_indicative_nanos"),
+            ("totalVarMarginSettled", "account_scheduled_nanos"),
+        ):
+            quotation = portfolio.get(broker_field)
+            margin = native["tbank.futures_margin.v1"][native_field]
+            if (None if quotation is None else exact(quotation).scaleb(9)) != (
+                None if margin is None else Decimal(margin)
+            ):
+                raise RuntimeError("native variation margin differs from broker")
+    if phase in {"restart", "reconcile"}:
         if native["fill"] is not None:
             raise RuntimeError("unexpected new fill during restart")
-        fills = [load(out, f"{leg}-native")["fill"] for leg in ("buy", "sell")]
+        fills = [load(out, "buy-native")["fill"]]
+        if phase == "restart" or (out / "sell-native.json").exists():
+            fills.append(load(out, "sell-native")["fill"])
     else:
         fills = [native["fill"]]
     if any(fill is None for fill in fills):
         raise RuntimeError("missing native fill event")
     if len({fill["trade"] for fill in fills}) != len(fills):
         raise RuntimeError("duplicate trade across native orders")
-    operations = load(out, f"{phase}-operations")
+    operations = load(out, f"{label}-operations")
+    if operations.get("hasNext"):
+        raise RuntimeError("recorded operations are incomplete")
+    by_id = {op["id"]: op for op in operations["items"]}
+    by_trade = {
+        trade["num"]: row
+        for row in operations["items"]
+        for trade in row.get("tradesInfo", {}).get("trades", [])
+    }
+    for key, evidence in native.get("tbank.lifecycle.v1", {}).items():
+        source, identity = key.split(":", 1)
+        if source == "trade":
+            row = by_trade[identity]
+            if exact(row["accruedInt"]).scaleb(9) != Decimal(
+                evidence["accrued_interest_nanos"]
+            ) or exact(row["payment"]).scaleb(9) != Decimal(
+                evidence["dirty_payment_nanos"]
+            ):
+                raise RuntimeError(
+                    "recorded bond acquisition or sale differs from broker"
+                )
+        else:
+            row = by_id[identity]
+            if row["type"] != evidence["type"] or exact(row["payment"]).scaleb(
+                9
+            ) != Decimal(evidence["amount_nanos"]):
+                raise RuntimeError("recorded lifecycle posting differs from broker")
     for fill in fills:
         (trade,) = [op for op in operations["items"] if op["id"] == fill["venue_order"]]
         (execution,) = trade["tradesInfo"]["trades"]
@@ -406,7 +515,9 @@ def audit(out, phase, native):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("init", "buy", "sell", "restart", "replay"))
+    parser.add_argument(
+        "phase", choices=("init", "buy", "sell", "restart", "reconcile", "replay")
+    )
     parser.add_argument("output", type=Path)
     parser.add_argument(
         "--kind", choices=("bond", "currency", "metal", "future", "option")
@@ -415,8 +526,29 @@ def main():
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--postgres", type=Path)
     parser.add_argument("--observe", action="store_true")
+    parser.add_argument("--label")
+    parser.add_argument("--wait-secs", type=int, default=0)
     args = parser.parse_args()
+    if args.label is not None and (
+        args.phase not in {"reconcile", "replay"}
+        or not re.fullmatch(r"reconcile-[a-zA-Z0-9-]+", args.label)
+    ):
+        parser.error(
+            "--label requires reconcile or replay and a name such as reconcile-followup"
+        )
+    if args.observe and args.phase not in {"buy", "sell"}:
+        parser.error("--observe requires buy or sell")
+    if args.wait_secs < 0 or (args.wait_secs and args.phase != "reconcile"):
+        parser.error("--wait-secs requires reconcile and a nonnegative duration")
     if args.phase == "replay":
+        if args.label is not None:
+            audit(
+                args.output,
+                "reconcile",
+                load(args.output, f"{args.label}-native"),
+                args.label,
+            )
+            return
         for phase in ("buy", "sell", "restart"):
             audit(args.output, phase, load(args.output, f"{phase}-native"))
         return
@@ -430,11 +562,15 @@ def main():
         json.loads(args.postgres.read_bytes()),
         args.phase,
         args.observe,
+        args.wait_secs,
     )
     account = load(args.output, "account")["accountId"]
-    save(args.output, f"{args.phase}-native", observed)
-    snapshot(api, args.output, account, args.phase)
-    audit(args.output, args.phase, observed)
+    label = args.label or args.phase
+    save(args.output, f"{label}-native", observed)
+    snapshot(api, args.output, account, label)
+    audit(args.output, args.phase, observed, label)
+    if args.phase == "reconcile" and load(args.output, "scenario")["kind"] == "bond":
+        bond_reference(api, args.output, label)
 
 
 if __name__ == "__main__":

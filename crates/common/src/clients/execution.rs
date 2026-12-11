@@ -57,6 +57,8 @@ pub struct ExecutionStartupAccount {
 pub struct RetainedExecutionRecovery {
     pub orders: Option<Vec<OrderStatusReport>>,
     pub facts: Vec<ExecutionFillFact>,
+    /// Account-scoped option payouts confirmed by the same broker cut.
+    pub option_deliveries: Vec<nautilus_model::reports::mass_status::OptionDelivery>,
 }
 
 /// Default maximum absolute position difference tolerated during reconciliation.
@@ -525,6 +527,7 @@ pub trait ExecutionClient {
         Ok(self.generate_retained_execution_facts().await?.map(|facts| RetainedExecutionRecovery {
             orders: None,
             facts,
+            option_deliveries: Vec::new(),
         }))
     }
 
@@ -540,6 +543,11 @@ pub trait ExecutionClient {
 
     /// Identifies a bond whose dated order economics and financial state are supplied by the broker client.
     fn reported_bond_instrument(&self) -> Option<InstrumentId> {
+        None
+    }
+
+    /// Identifies a cash-settled option settled by this client's broker account.
+    fn reported_option_instrument(&self) -> Option<InstrumentId> {
         None
     }
 

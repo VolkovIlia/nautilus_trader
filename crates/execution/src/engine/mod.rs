@@ -7095,6 +7095,16 @@ impl ExecutionEngine {
             .iter()
             .filter(|delivery| delivery.close.instrument_id.venue == status.venue)
         {
+            if self.clients.get(&status.client_id).is_some_and(|adapter| {
+                adapter.client.reported_option_instrument() == Some(delivery.close.instrument_id)
+            }) {
+                if let Err(error) = self.recover_reported_option_delivery(
+                    status.client_id, status.account_id, delivery,
+                ) {
+                    log::warn!("Broker option settlement refused: {error:#}");
+                }
+                continue;
+            }
             let settled = settlement::settle_option_delivery(
                 &mut self.cache.borrow_mut(),
                 status.account_id,
@@ -7102,6 +7112,67 @@ impl ExecutionEngine {
             );
             self.publish_settled_positions(&delivery.close, settled);
         }
+    }
+
+    /// Recover a registered broker's exact cash-settled option payout after retained fills.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unowned payout, inconsistent native exposure, a
+    /// conflicting replay, or a failed position settlement.
+    pub fn recover_reported_option_delivery(
+        &self,
+        client_id: ClientId,
+        account_id: AccountId,
+        delivery: &nautilus_model::reports::mass_status::OptionDelivery,
+    ) -> anyhow::Result<()> {
+        use nautilus_model::enums::{InstrumentCloseType, OptionPremiumStyle, SettlementType};
+
+        let close = delivery.close;
+        anyhow::ensure!(
+            self.clients.get(&client_id).is_some_and(|adapter| {
+                adapter.client.account_id() == account_id
+                    && adapter.client.reported_option_instrument() == Some(close.instrument_id)
+            }),
+            "unregistered broker option settlement scope"
+        );
+        anyhow::ensure!(
+            close.close_type == InstrumentCloseType::ContractExpired
+                && close.close_price.as_decimal() >= Decimal::ZERO
+                && close.ts_event <= close.ts_init
+                && delivery.signed_qty > Decimal::ZERO,
+            "invalid broker option delivery"
+        );
+        let settled = {
+            let mut cache = self.cache.borrow_mut();
+            anyhow::ensure!(
+                matches!(cache.instrument(&close.instrument_id), Some(InstrumentAny::OptionContract(option))
+                    if option.settlement_type == Some(SettlementType::Cash)
+                        && option.premium_style == Some(OptionPremiumStyle::Upfront))
+                    && cache.account(&account_id).is_some_and(|account| !account.calculated_account_state()),
+                "broker delivery requires a cash-settled premium option and broker-owned cash"
+            );
+            let open = cache.positions_open_refs(None, Some(&close.instrument_id), None, Some(&account_id), None);
+            if open.is_empty() {
+                let closed = cache.positions_closed_refs(None, Some(&close.instrument_id), None, Some(&account_id), None);
+                anyhow::ensure!(closed.iter().any(|position| {
+                    matches!(position.replay_events.last(), Some(PositionReplayEvent::InstrumentClosed(prior))
+                        if prior.ts_event == close.ts_event && prior.close_price == close.close_price)
+                }), "missing or conflicting retained option settlement");
+                return Ok(());
+            }
+            let [position] = open.as_slice() else {
+                anyhow::bail!("broker delivery requires one netted option position");
+            };
+            anyhow::ensure!(position.signed_qty == delivery.signed_qty && position.ts_last <= close.ts_event,
+                "broker option delivery does not match the retained position");
+            let (id, qty) = (position.id, position.quantity);
+            drop(open);
+            let position = cache.update_position_from_instrument_close(id, close)?;
+            vec![(position, qty)]
+        };
+        self.publish_settled_positions(&close, settled);
+        Ok(())
     }
 
     fn publish_settled_positions(

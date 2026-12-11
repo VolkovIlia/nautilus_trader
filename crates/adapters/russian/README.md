@@ -497,9 +497,48 @@ or option expires. The `sell` phase starts
 a new node and verifies the open lot before closing it. The `restart` phase
 reopens the flat account and compares actual fills and fees without submitting
 orders. With `--observe`, a buy or sell phase can recover a previously filled
-leg without submitting another request. The scoped ledger rejects unexplained
-postings, including clearing transfers, coupons and exercises outside the
-verified round-trip scope.
+leg without submitting another request.
+
+The class client checks executed broker operations against positions, cash and
+the durable order journal. It preserves the exact accrued interest and dirty
+payment for each bond fill. It credits an executed coupon and applies executed
+variation margin credits and debits to reported cash. Portfolio indicative
+and scheduled variation margin are exposed separately in account-state
+metadata. They do not change the cash balance or replace a clearing price.
+
+An identified cash-settled premium option expiration must include the complete
+closed quantity and an exact RUB payment. The client matches them to retained
+trades and independent broker inventory. The execution engine closes the native
+position without synthesizing an order fill. It restores the same close and
+cash on the next launch. Unknown postings, custody changes, corrections to
+retained postings, and physical deliveries require explicit reconciliation.
+
+Use the read-only `reconcile` phase after a retained buy, or after a complete
+buy and sell. It compares current custody, cash and broker operations after
+the new process has loaded the original database and journal.
+
+```bash
+python/.venv/bin/python examples/live/russian/sandbox_class_live.py \
+  reconcile /tmp/tbank-live-bond --label reconcile-followup \
+  --token-file /path/to/sandbox-token --postgres /path/to/postgres.json
+python/.venv/bin/python examples/live/russian/sandbox_class_live.py \
+  replay /tmp/tbank-live-bond --label reconcile-followup
+```
+
+Set `--wait-secs` when collecting a reconciliation snapshot to keep the node
+running without sending orders. The bond check also captures the dated accrued
+interest and coupon calendar.
+
+T-Bank Sandbox does not issue coupon payments. Calendar and accrued-interest
+reference data remain available through `GetBondCoupons` and
+`GetAccruedInterests`. The positive and negative variation-margin postings and
+cash option expirations also have deterministic tests. A venue test of those
+postings requires an actual broker operation with the corresponding type.
+An active position, an indicative figure or a contract date alone is
+insufficient evidence that the broker settled it.
+
+[T-Bank Sandbox](https://developer.tbank.ru/invest/intro/developer/sandbox) ·
+[Broker operation types](https://developer.tbank.ru/invest/api/operations-service-get-operations-by-cursor)
 
 The direct MOEX scenarios below require the exchange-assigned UAT profile.
 The profile owner should supply the approved network path, FAST templates and
