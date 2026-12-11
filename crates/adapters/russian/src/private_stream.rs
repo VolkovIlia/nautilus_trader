@@ -139,6 +139,38 @@ pub struct PrivateTrade {
     pub execution_at:UnixNanos,
 }
 
+impl PrivateTrade {
+    pub(crate) fn matches_execution(&self, other: &Self) -> bool {
+        self.trade_id == other.trade_id
+            && self.quantity == other.quantity
+            && self.quote_nanos == other.quote_nanos
+            && execution_time_matches(self.execution_at, other.execution_at)
+    }
+}
+
+pub(crate) fn execution_time_matches(left: UnixNanos, right: UnixNanos) -> bool {
+    const NANOS_PER_MICROSECOND: u64 = 1_000;
+    let left = left.as_u64();
+    let right = right.as_u64();
+    if left == right {
+        return true;
+    }
+
+    // The sandbox serializes a trade at nanosecond precision in one stream
+    // and at microsecond precision in another. Preserve both raw observations.
+    let (coarse, fine) = if left.is_multiple_of(NANOS_PER_MICROSECOND) {
+        (left, right)
+    } else if right.is_multiple_of(NANOS_PER_MICROSECOND) {
+        (right, left)
+    } else {
+        return false;
+    };
+    let floor = fine - fine % NANOS_PER_MICROSECOND;
+    coarse == floor
+        || (fine % NANOS_PER_MICROSECOND >= NANOS_PER_MICROSECOND / 2
+            && floor.checked_add(NANOS_PER_MICROSECOND) == Some(coarse))
+}
+
 /// One account-bound private trade observation. It is not a complete order snapshot.
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub struct PrivateTradeBatch {

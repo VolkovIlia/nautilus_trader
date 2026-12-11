@@ -475,7 +475,8 @@ pub fn verify_private_spot(order:&PreparedOrder, stages:&[BrokerFillStage],
         let stage=by_id.remove(trade.trade_id.as_str()).context("private trade missing from unary stages")?;
         ensure!(trade.quantity==order.native_units(stage.lots)?
             &&trade.quote_nanos==stage.price.amount_nanos
-            &&trade.execution_at==stage.execution_at,"private and unary execution facts disagree");
+            &&crate::private_stream::execution_time_matches(trade.execution_at,stage.execution_at),
+            "private and unary execution facts disagree");
     }
     ensure!(by_id.is_empty(),"unary execution missing from private facts");
     Ok(())

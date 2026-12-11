@@ -15,7 +15,7 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::identifiers::ClientOrderId;
 use serde::{Deserialize, Serialize};
 
-use crate::{financial_stream::{FinancialObservation,FinancialPayload},reports::MatchedCosts,private_stream::{PrivateTrade,PrivateTradeBatch,PrivateOrderState}, common::segment, orders::{BrokerOrderObservation, PreparedOrder, BrokerFillStage}};
+use crate::{financial_stream::{FinancialObservation,FinancialPayload},reports::MatchedCosts,private_stream::{PrivateTrade,PrivateTradeBatch,PrivateOrderState,execution_time_matches}, common::segment, orders::{BrokerOrderObservation, PreparedOrder, BrokerFillStage}};
 
 const VERSION: u32 = 2;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -433,7 +433,7 @@ impl OrderJournal {
     // Only contradictions within a verified retained order are quarantined.
     // Unknown aliases, stale packets, and unrelated identities do not gain
     // authority by being recorded as a correction candidate.
-    fn contradicts_private_trades(&self, batch: &PrivateTradeBatch) -> anyhow::Result<bool> {
+    fn contradicts_private_trades(&self, batch: &PrivateTradeBatch, exact_time: bool) -> anyhow::Result<bool> {
         batch.validate()?;
         ensure!(batch.account == self.account, "private trade journal scope mismatch");
         if !self.private_observation_is_new(batch.session, &batch.stream_id, batch.ordinal, batch.received_at) {
@@ -449,13 +449,17 @@ impl OrderJournal {
         }
         for trade in &batch.trades {
             if let Some(old) = self.private_trades.get(&(batch.instrument_uid.clone(), trade.trade_id.clone()))
-                && old.venue_order_id == batch.venue_order_id && old.side == batch.side && old.fact != *trade
+                && old.venue_order_id == batch.venue_order_id && old.side == batch.side
+                && (!old.fact.matches_execution(trade)
+                    || (exact_time && old.fact.execution_at != trade.execution_at))
             {
                 return Ok(true);
             }
             if let Some(stage) = entry.stages.get(&trade.trade_id)
                 && (trade.quantity != entry.order.native_units(stage.lots)?
-                    || trade.quote_nanos != stage.price.amount_nanos || trade.execution_at != stage.execution_at)
+                    || trade.quote_nanos != stage.price.amount_nanos
+                    || !execution_time_matches(trade.execution_at, stage.execution_at)
+                    || (exact_time && trade.execution_at != stage.execution_at))
             {
                 return Ok(true);
             }
@@ -473,13 +477,12 @@ impl OrderJournal {
         let [cost] = costs.costs.as_slice() else { return false; };
 
         if entry.order.instruction() != OrderInstruction::Market
-            || entry.order.lots() != 1
             || state.request_id.as_deref() != Some(request.as_str())
             || state.account != self.account
             || state.matches_order(&entry.order).is_err()
             || state.validate().is_err()
             || latest.status != BrokerOrderStatus::Filled
-            || latest.lots_executed != 1 || cost.stage.lots != 1
+            || latest.lots_executed != entry.order.lots() || cost.stage.lots != entry.order.lots()
         {
             return false;
         }
@@ -505,17 +508,17 @@ impl OrderJournal {
         use crate::orders::{BrokerOrderStatus, OrderInstruction};
 
         let [cost] = matched.costs.as_slice() else { return false; };
+        let lots = entry.order.lots();
         entry.order.instruction() == OrderInstruction::Market
-            && entry.order.lots() == 1
             && observation.status == BrokerOrderStatus::Filled
-            && observation.lots_executed == 1 && cost.stage.lots == 1
+            && observation.lots_executed == lots && cost.stage.lots == lots
             && observation.stages.iter().all(|stage| stage == &cost.stage)
             && cost.stage.trade_id == observation.venue_order_id
             && matched.operation_id == observation.venue_order_id
             && trade.trade_id != cost.stage.trade_id
-            && entry.order.native_units(1).is_ok_and(|units| trade.quantity == units)
+            && entry.order.native_units(lots).is_ok_and(|units| trade.quantity == units)
             && trade.quote_nanos == cost.stage.price.amount_nanos
-            && trade.execution_at.as_u64() / 1_000 == cost.stage.execution_at.as_u64() / 1_000
+            && execution_time_matches(trade.execution_at, cost.stage.execution_at)
     }
 
     pub(crate) fn delayed_market_acknowledgement_review(&self)
@@ -551,7 +554,7 @@ impl OrderJournal {
             .then_some(observation.order_date).flatten()
     }
 
-    fn contradicts_private_state(&self, state: &PrivateOrderState) -> anyhow::Result<bool> {
+    fn contradicts_private_state(&self, state: &PrivateOrderState, exact_time: bool) -> anyhow::Result<bool> {
         state.validate()?;
         ensure!(state.account == self.account, "private state account mismatch");
         if !self.private_observation_is_new(state.session, &state.stream_id, state.ordinal, state.received_at) {
@@ -584,13 +587,17 @@ impl OrderJournal {
         }
         for trade in &state.trades {
             if let Some(old) = self.private_trades.get(&(state.instrument_uid.clone(), trade.trade_id.clone()))
-                && old.venue_order_id == state.venue_order_id && old.side == state.side && old.fact != *trade
+                && old.venue_order_id == state.venue_order_id && old.side == state.side
+                && (!old.fact.matches_execution(trade)
+                    || (exact_time && old.fact.execution_at != trade.execution_at))
             {
                 return Ok(true);
             }
             if let Some(stage) = entry.stages.get(&trade.trade_id)
                 && (trade.quantity != entry.order.native_units(stage.lots)?
-                    || trade.quote_nanos != stage.price.amount_nanos || trade.execution_at != stage.execution_at)
+                    || trade.quote_nanos != stage.price.amount_nanos
+                    || !execution_time_matches(trade.execution_at, stage.execution_at)
+                    || (exact_time && trade.execution_at != stage.execution_at))
             {
                 return Ok(true);
             }
@@ -611,10 +618,11 @@ impl OrderJournal {
                     "invalid quarantined cost contradiction");
             }
             ExecutionConflictEvidence::PrivateTrades(batch) => {
-                ensure!(self.contradicts_private_trades(batch)?, "invalid quarantined private trade contradiction");
+                // Preserve conflicts retained under the original exact-clock comparison.
+                ensure!(self.contradicts_private_trades(batch, true)?, "invalid quarantined private trade contradiction");
             }
             ExecutionConflictEvidence::PrivateState(state) => {
-                ensure!(self.contradicts_private_state(state)?, "invalid quarantined private state contradiction");
+                ensure!(self.contradicts_private_state(state, true)?, "invalid quarantined private state contradiction");
             }
         }
         Ok(())
@@ -674,7 +682,7 @@ impl OrderJournal {
     /// Unknown venue order aliases remain unresolved evidence.
     pub fn observe_private(&mut self,batch:PrivateTradeBatch)->anyhow::Result<()>{
         self.require_consistent_executions()?;
-        if self.contradicts_private_trades(&batch)? {
+        if self.contradicts_private_trades(&batch, false)? {
             return self.quarantine_execution_conflict(ExecutionConflictEvidence::PrivateTrades(batch));
         }
         self.commit(Record::PrivateTrades(batch))
@@ -683,7 +691,7 @@ impl OrderJournal {
     /// Retain private cumulative state without granting an alias or trading readiness.
     pub fn observe_private_state(&mut self,state:PrivateOrderState)->anyhow::Result<()>{
         self.require_consistent_executions()?;
-        if !self.is_confirmed_market_stream_observation(&state) && self.contradicts_private_state(&state)? {
+        if !self.is_confirmed_market_stream_observation(&state) && self.contradicts_private_state(&state, false)? {
             return self.quarantine_execution_conflict(ExecutionConflictEvidence::PrivateState(state));
         }
         self.commit(Record::PrivateState(state))
@@ -785,7 +793,7 @@ impl OrderJournal {
                         let stage=by_id.remove(&trade.trade_id).context("unmatched private partial trade")?;
                         ensure!(trade.quantity==entry.order.native_units(stage.lots)?
                             &&trade.quote_nanos==stage.price.amount_nanos
-                            &&trade.execution_at==stage.execution_at,
+                            &&execution_time_matches(trade.execution_at,stage.execution_at),
                             "private partial trade differs from retained execution stage");
                     }
                     ensure!(by_id.is_empty(),"unary partial trade missing from private inventory");
@@ -804,7 +812,8 @@ impl OrderJournal {
                 for trade in &trades{
                     let stage=by_id.remove(&trade.trade_id).context("unmatched private trade")?;
                     ensure!(trade.quantity==entry.order.native_units(stage.lots)?
-                        &&trade.quote_nanos==stage.price.amount_nanos&&trade.execution_at==stage.execution_at,
+                        &&trade.quote_nanos==stage.price.amount_nanos
+                        &&execution_time_matches(trade.execution_at,stage.execution_at),
                         "private trade differs from retained actual cost stage");
                 }
             }
@@ -1036,7 +1045,7 @@ impl OrderJournal {
                 }
                 for fact in &state.trades{
                     if let Some(old)=self.private_trades.get(&(state.instrument_uid.clone(),fact.trade_id.clone())){
-                        ensure!(old.venue_order_id==state.venue_order_id&&old.side==state.side&&old.fact==*fact,
+                        ensure!(old.venue_order_id==state.venue_order_id&&old.side==state.side&&old.fact.matches_execution(fact),
                             "private order state trade conflict");
                     }
                 }
@@ -1061,7 +1070,7 @@ impl OrderJournal {
                     let key=(batch.instrument_uid.clone(),fact.trade_id.clone());
                     if let Some(old)=self.private_trades.get(&key){
                         ensure!(old.venue_order_id==batch.venue_order_id&&old.side==batch.side
-                            &&old.fact==*fact,"conflicting genuine trade identity");
+                            &&old.fact.matches_execution(fact),"conflicting genuine trade identity");
                     }
                 }
             }
@@ -1639,6 +1648,58 @@ mod tests {
         assert_eq!(journal.execution_conflict(), Some(&evidence));
         assert_eq!(journal.execution_conflict_review().unwrap(), Some(before));
         assert!(journal.require_consistent_executions().is_err());
+    }
+
+    #[test]
+    fn sandbox_private_clocks_preserve_one_trade_across_restart() {
+        use crate::orders::BrokerOrderStatus;
+        use nautilus_model::enums::OrderSide;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private-clocks.jsonl");
+        let order = prepared();
+        let request = order.request_id();
+        let mut journal = OrderJournal::create(&path, order.account()).unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        journal.observe(BrokerOrderObservation {
+            request_id: request, venue_order_id: "venue".into(), status: BrokerOrderStatus::Partial,
+            lots_requested: 2, lots_executed: 1, actual_commission: None, stages: vec![],
+            observed_at: 20_u64.into(), order_date: Some(11_u64.into()),
+        }).unwrap();
+        let fine = PrivateTrade {
+            trade_id: "trade-1".into(), quantity: 10, quote_nanos: 100_250_000_000,
+            execution_at: 99_517_u64.into(),
+        };
+        let mut batch = PrivateTradeBatch {
+            session: UUID4::new(), ordinal: 1, stream_id: "trades".into(),
+            account: order.account().into(), venue_order_id: "venue".into(),
+            instrument_uid: order.uid().into(), side: OrderSide::Buy,
+            created_at: 100_000_u64.into(), received_at: 110_000_u64.into(),
+            trades: vec![fine.clone()],
+        };
+        journal.observe_private(batch.clone()).unwrap();
+        batch.ordinal = 2;
+        batch.trades[0].execution_at = 100_000_u64.into();
+
+        let legacy_path = dir.path().join("legacy-conflict.jsonl");
+        std::fs::copy(&path, &legacy_path).unwrap();
+        let mut legacy = OrderJournal::reopen(&legacy_path, order.account()).unwrap();
+        let evidence = ExecutionConflictEvidence::PrivateTrades(batch.clone());
+        legacy.commit(Record::ExecutionConflict(evidence.clone())).unwrap();
+        drop(legacy);
+        let legacy = OrderJournal::reopen(&legacy_path, order.account()).unwrap();
+        assert_eq!(legacy.execution_conflict(), Some(&evidence));
+
+        journal.observe_private(batch.clone()).unwrap();
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen(&path, order.account()).unwrap();
+        assert_eq!(journal.private_trades_for(request).unwrap(), vec![fine]);
+        assert!(journal.execution_conflict().is_none());
+        batch.ordinal = 3;
+        batch.trades[0].quote_nanos += 1;
+        assert!(journal.observe_private(batch).is_err());
+        assert!(journal.execution_conflict().is_some());
     }
 
     #[test]
