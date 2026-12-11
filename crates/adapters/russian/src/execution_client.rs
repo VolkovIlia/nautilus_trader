@@ -190,9 +190,24 @@ impl TBankReconciliationClient {
             .journal()
             .production_instrument()
             .map(|instrument| HashSet::from([instrument]));
-        Ok(Self{id,account,inner:Arc::new(Mutex::new(inner)),tasks:TaskGroup::new(),private_tasks:TaskGroup::new(),private_health:Default::default(),financial_source:None,opening_account:None,instruments:config.instruments.clone(),
-            max_pages:config.max_operation_pages,connected:false,sandbox:None,production_order_scope,recovery_timer:None,
-            startup_verified:Default::default(),recovery_cash_cut:Default::default()})
+        Ok(Self {
+            id,
+            account,
+            inner: Arc::new(Mutex::new(inner)),
+            tasks: TaskGroup::new(),
+            private_tasks: TaskGroup::new(),
+            private_health: crate::private_supervisor::PrivateHealth::default(),
+            financial_source: None,
+            opening_account: None,
+            instruments: config.instruments.clone(),
+            max_pages: config.max_operation_pages,
+            connected: false,
+            sandbox: None,
+            production_order_scope,
+            recovery_timer: None,
+            startup_verified: Arc::default(),
+            recovery_cash_cut: Arc::default(),
+        })
     }
     fn with_sandbox(mut self,config:&TBankSandboxExecutionConfig,trader:TraderId,cache:CacheView,clock:Rc<RefCell<dyn Clock>>)
         ->anyhow::Result<Self>{
@@ -237,8 +252,7 @@ impl TBankReconciliationClient {
                         && native.price_precision() == definition.price_precision()
                         && native.size_precision() == definition.size_precision()
                         && native.lot_size() == definition.lot_size(),
-                    "cached production spot instrument {} conflicts with the broker definition",
-                    id
+                    "cached production spot instrument {id} conflicts with the broker definition"
                 );
             } else {
                 sender
@@ -1572,11 +1586,11 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
         Ok(Box::new(client.with_sandbox(&terms, trader, cache, clock)?))
     }
 
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "TBANK_PRODUCTION_EXECUTION"
     }
 
-    fn config_type(&self) -> &str {
+    fn config_type(&self) -> &'static str {
         "TBankProductionExecutionConfig"
     }
 

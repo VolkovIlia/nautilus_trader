@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Run or recover one explicitly configured production spot order through LiveNode.
+//! Run or recover one explicitly configured production spot order through `LiveNode`.
 
 use std::{env, fs, path::PathBuf};
 

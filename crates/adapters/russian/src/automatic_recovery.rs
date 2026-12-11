@@ -369,7 +369,7 @@ impl AutoRecovery {
                         ensure!(health.is_healthy(), "private generation changed during cash refresh");
 
                         if let Some(event) = recovery::reported_cash_event(
-                            &native, balance.clone(), at, verify_history,
+                            &native, balance, at, verify_history,
                         )? {
                             sender.send(ExecutionEvent::Account(event))
                                 .map_err(|_|anyhow::anyhow!("account state receiver closed"))?;
