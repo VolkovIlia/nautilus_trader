@@ -16,18 +16,23 @@
 
 """Reusable long-only Nautilus strategy for a weekly MOEX sandbox run."""
 
-from datetime import UTC, datetime, time
-from decimal import ROUND_FLOOR, Decimal
+from datetime import UTC
+from datetime import datetime
+from datetime import time
+from decimal import ROUND_FLOOR
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from nautilus_trader.config import StrategyConfig
-from nautilus_trader.indicators import (
-    DonchianChannel,
-    ExponentialMovingAverage,
-    RelativeStrengthIndex,
-)
-from nautilus_trader.model import Currency, OrderSide, Quantity, TimeInForce
+from nautilus_trader.indicators import DonchianChannel
+from nautilus_trader.indicators import ExponentialMovingAverage
+from nautilus_trader.indicators import RelativeStrengthIndex
+from nautilus_trader.model import Currency
+from nautilus_trader.model import OrderSide
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import TimeInForce
 from nautilus_trader.trading import Strategy
+
 
 MOSCOW = ZoneInfo("Europe/Moscow")
 RUB = Currency.from_str("RUB")
@@ -52,6 +57,7 @@ class WeeklyCashConfig(StrategyConfig):
         warmup=(),
     ):
         super().__init__()
+
         if not 0 < allocation <= Decimal("0.90") or not 1 <= fast < slow:
             raise ValueError("invalid signal periods or cash allocation")
         self.instrument_id = instrument_id
@@ -92,14 +98,13 @@ class WeeklyCash(Strategy):
     def on_start(self):
         for bar in self.config.warmup:
             self.update_indicators(bar)
+
         if not self.config.live:
             self.subscribe_bars(self.config.bar_type, client_id=self.config.data_client)
 
     def on_stop(self):
         if not self.config.live:
-            self.unsubscribe_bars(
-                self.config.bar_type, client_id=self.config.data_client
-            )
+            self.unsubscribe_bars(self.config.bar_type, client_id=self.config.data_client)
 
     def update_indicators(self, bar):
         self.fast.handle_bar(bar)
@@ -110,6 +115,7 @@ class WeeklyCash(Strategy):
 
     def signals(self, bar, prior_upper):
         close = float(bar.close.as_decimal())
+
         match self.config.signal:
             case "passive":
                 return True, False
@@ -131,9 +137,7 @@ class WeeklyCash(Strategy):
         marked = cash if equity is None else equity.as_decimal()
         self.equity_peak = max(self.equity_peak, marked)
         if self.equity_peak > 0:
-            self.drawdown = max(
-                self.drawdown, (self.equity_peak - marked) / self.equity_peak
-            )
+            self.drawdown = max(self.drawdown, (self.equity_peak - marked) / self.equity_peak)
         return marked
 
     def on_bar(self, bar):
@@ -159,6 +163,7 @@ class WeeklyCash(Strategy):
         self.update_indicators(bar)
         if bar.ts_event < self.config.first_trade or not prior_initialized:
             return
+
         if (
             self.config.live
             and not 0 <= self.clock.timestamp_ns() - bar.ts_event <= 120_000_000_000
@@ -167,6 +172,7 @@ class WeeklyCash(Strategy):
         instrument_id = self.config.instrument_id
         open_orders = self.cache.orders_open(instrument_id=instrument_id)
         inflight_orders = self.cache.orders_inflight(instrument_id=instrument_id)
+
         if self.config.live and any(
             not order.is_closed
             for order in self.cache.orders(
@@ -175,6 +181,7 @@ class WeeklyCash(Strategy):
             )
         ):
             return
+
         if open_orders or inflight_orders:
             return
         account = self.portfolio.account(**self.account_scope)
@@ -183,6 +190,7 @@ class WeeklyCash(Strategy):
             return
         cash = balance.as_decimal()
         equity = self.measure_equity(cash)
+
         if self.entry_equity_limit is None:
             initial_cash = account.starting_balances().get(RUB)
             self.entry_equity_limit = (
@@ -192,9 +200,7 @@ class WeeklyCash(Strategy):
             instrument_id=instrument_id, strategy_id=self.strategy_id
         )
         owned = sum((position.signed_qty for position in positions), Decimal(0))
-        date = datetime.fromtimestamp(bar.ts_event // 1_000_000_000, tz=UTC).astimezone(
-            MOSCOW
-        )
+        date = datetime.fromtimestamp(bar.ts_event // 1_000_000_000, tz=UTC).astimezone(MOSCOW)
         weekday = date.weekday()
         in_session = weekday < 5 and time(10) <= date.time() <= time(18)
         if not in_session:

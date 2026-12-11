@@ -139,6 +139,7 @@ impl ReconciledSpotHistory {
             .iter()
             .map(|posting| (posting.operation_id.as_str(), posting))
             .collect();
+
         for posting in &next.bond_coupons {
             if let Some(prior) = baseline_coupons.remove(posting.operation_id.as_str()) {
                 ensure!(prior == posting, "confirmed opening coupon changed");
@@ -156,6 +157,7 @@ impl ReconciledSpotHistory {
             baseline_coupons.is_empty(),
             "broker history omitted a confirmed coupon"
         );
+
         for execution in &next.executions {
             if let Some(prior) = baseline.remove(execution.operation_id.as_str()) {
                 ensure!(
@@ -173,6 +175,7 @@ impl ReconciledSpotHistory {
                 .context("missing retained historical order")?;
             let mut fees = Decimal::ZERO;
             let mut has_unallocated_fee = false;
+
             for trade in &execution.trades {
                 let fact = retained
                     .remove(&trade.id)
@@ -181,11 +184,13 @@ impl ReconciledSpotHistory {
                     .price_nanos
                     .checked_mul(i128::from(trade.units))
                     .context("retained trade notional overflow")?;
+
                 if execution.bond_cash.is_none() {
                     cash = match execution.side {
                         OrderSide::Buy => cash.checked_sub(notional),
                         OrderSide::Sell => cash.checked_add(notional),
-                    }.context("retained cash overflow")?;
+                    }
+                    .context("retained cash overflow")?;
                 }
                 let price = Decimal::try_from_i128_with_scale(trade.price_nanos, 9)?;
                 ensure!(
@@ -208,6 +213,7 @@ impl ReconciledSpotHistory {
                         ),
                     "retained execution disagrees with broker history"
                 );
+
                 match fact.commission {
                     FillCommission::Final(fee) => {
                         ensure!(
@@ -227,12 +233,14 @@ impl ReconciledSpotHistory {
                     _ => anyhow::bail!("retained execution has no confirmed final fee"),
                 }
             }
+
             if let Some(bond) = execution.bond_cash {
                 let dirty = bond.dirty()?;
                 cash = match execution.side {
                     OrderSide::Buy => cash.checked_sub(dirty),
                     OrderSide::Sell => cash.checked_add(dirty),
-                }.context("retained bond cash overflow")?;
+                }
+                .context("retained bond cash overflow")?;
             }
             let reported = Decimal::try_from_i128_with_scale(execution.commission_nanos, 9)?;
             ensure!(
@@ -283,6 +291,7 @@ impl ReconciledSpotHistory {
         );
         let strategy_id = StrategyId::from("EXTERNAL");
         let mut ordered = Vec::new();
+
         for execution in &self.executions {
             let order = self
                 .orders
@@ -309,6 +318,7 @@ impl ReconciledSpotHistory {
             (trade.at, execution.instrument_id, trade.id)
         });
         let mut positions = HashMap::<InstrumentId, Position>::new();
+
         for (trade, execution, order, fee_nanos) in ordered {
             let id = execution.instrument_id;
             let instrument = instruments
@@ -317,8 +327,10 @@ impl ReconciledSpotHistory {
             let currency = instrument.quote_currency();
             ensure!(
                 instrument.id() == id
-                    && (matches!(instrument, InstrumentAny::Equity(_)) && execution.bond_cash.is_none()
-                        || matches!(instrument, InstrumentAny::Bond(_)) && execution.bond_cash.is_some())
+                    && (matches!(instrument, InstrumentAny::Equity(_))
+                        && execution.bond_cash.is_none()
+                        || matches!(instrument, InstrumentAny::Bond(_))
+                            && execution.bond_cash.is_some())
                     && currency.code.as_str() == "RUB",
                 "invalid native historical equity definition"
             );
@@ -366,6 +378,7 @@ impl ReconciledSpotHistory {
                 Some(fee),
                 None,
             );
+
             if let Some(position) = positions.get_mut(&id) {
                 ensure!(
                     execution.side == OrderSide::Buy || position.signed_qty >= units,
@@ -512,6 +525,7 @@ pub(crate) fn verify_order(
     let placed_at = try_datetime_to_unix_nanos(order.order_date)?;
     let mut executed_units = 0_i64;
     let mut notional = 0_i128;
+
     for trade in &execution.trades {
         ensure!(
             trade.at >= placed_at
@@ -549,6 +563,7 @@ pub(crate) fn verify_order(
             && order.executed_commission.rub_nanos(true)? == execution.commission_nanos,
         "historical operation disagrees with broker order totals"
     );
+
     if production {
         let stages = order
             .stages
@@ -558,6 +573,7 @@ pub(crate) fn verify_order(
             "historical order stages are incomplete"
         );
         let mut matched = HashSet::new();
+
         for stage in stages {
             let trade = execution
                 .trades
@@ -685,6 +701,7 @@ fn replay_spot_history(
     let mut bond_coupons = Vec::new();
     let mut cash_nanos = 0_i128;
     let mut positions = HashMap::<_, Decimal>::new();
+
     for raw in operations {
         let operation: Operation = serde_json::from_value(raw)?;
         let at = try_datetime_to_unix_nanos(operation.date)?;
@@ -714,15 +731,23 @@ fn replay_spot_history(
                 continue;
             }
             "OPERATION_TYPE_COUPON" if production => {
-                let bond = instruments.get(operation.instrument_uid.as_deref().unwrap_or_default())
+                let bond = instruments
+                    .get(operation.instrument_uid.as_deref().unwrap_or_default())
                     .context("coupon refers to an unverified bond")?;
-                ensure!(bond.manifest.family == InstrumentFamily::Bond && payment > 0
-                    && operation.position_uid.as_deref().is_none_or(|uid|
-                        uid == bond.manifest.position_uid || uid.is_empty()),
-                    "invalid broker coupon payment");
+                ensure!(
+                    bond.manifest.family == InstrumentFamily::Bond
+                        && payment > 0
+                        && operation
+                            .position_uid
+                            .as_deref()
+                            .is_none_or(|uid| uid == bond.manifest.position_uid || uid.is_empty()),
+                    "invalid broker coupon payment"
+                );
                 bond_coupons.push(BondCouponPosting {
-                    operation_id: operation.id, instrument_id: bond.manifest.mapping.instrument,
-                    at, amount_nanos: payment,
+                    operation_id: operation.id,
+                    instrument_id: bond.manifest.mapping.instrument,
+                    at,
+                    amount_nanos: payment,
                 });
                 continue;
             }
@@ -746,12 +771,16 @@ fn replay_spot_history(
             .context("unverified historical trade instrument")?;
         let bond_nominal = if production && verified.manifest.family == InstrumentFamily::Bond {
             Some(verified.production_bond_nominal()?)
-        } else { None };
+        } else {
+            None
+        };
         ensure!(
             matches!(
                 verified.manifest.family,
                 InstrumentFamily::Share | InstrumentFamily::Fund
-            ) || bond_nominal.is_some(), "unsupported historical cash instrument");
+            ) || bond_nominal.is_some(),
+            "unsupported historical cash instrument"
+        );
         ensure!(
             operation.position_uid.as_deref() == Some(verified.manifest.position_uid.as_str()),
             "historical spot identity mismatch"
@@ -759,6 +788,7 @@ fn replay_spot_history(
         let mut trades = Vec::new();
         let mut units = 0_i64;
         let mut gross = 0_i128;
+
         for row in operation
             .trades_info
             .context("operation trades missing")?
@@ -788,7 +818,9 @@ fn replay_spot_history(
                 units: qty,
                 price_nanos: if let Some(nominal) = bond_nominal {
                     clean_bond_quote(price, nominal)?
-                } else { price },
+                } else {
+                    price
+                },
             });
         }
         let done = integer(
@@ -813,11 +845,18 @@ fn replay_spot_history(
         let bond_cash = if bond_nominal.is_some() {
             Some(BondTradeCash {
                 clean_nanos: gross,
-                accrued_nanos: operation.accrued_int.context("historical bond accrued interest is missing")?
+                accrued_nanos: operation
+                    .accrued_int
+                    .context("historical bond accrued interest is missing")?
                     .rub_nanos(false)?,
             })
-        } else { None };
-        let consideration = match bond_cash { Some(cash) => cash.dirty()?, None => gross };
+        } else {
+            None
+        };
+        let consideration = match bond_cash {
+            Some(cash) => cash.dirty()?,
+            None => gross,
+        };
         ensure!(
             units > 0
                 && units == done
@@ -849,6 +888,7 @@ fn replay_spot_history(
             bond_cash,
         });
     }
+
     for execution in &executions {
         let payment = fees.remove(&execution.operation_id).unwrap_or_default();
         ensure!(
@@ -883,7 +923,7 @@ mod tests {
 
     use super::*;
 
-    #[test]
+    #[rstest::rstest]
     fn production_bond_replays_dirty_settlement_and_executed_coupon_separately() {
         use nautilus_model::{
             financial::ExactMoney,
@@ -1016,7 +1056,7 @@ mod tests {
         provider::InstrumentManifest,
     };
 
-    #[test]
+    #[rstest::rstest]
     fn active_production_partial_fill_reconciles_posted_cash_without_inventing_trade_fees() {
         use nautilus_model::reports::{ExecutionFillFact, FillCommission};
 

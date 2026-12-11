@@ -142,6 +142,7 @@ mod audit {
             "invalid audit window or empty manifest"
         );
         let mut results = BTreeMap::new();
+
         for (&id, sample) in &manifest.samples {
             let tbank_mapping = bar_mapping(
                 id,
@@ -221,8 +222,10 @@ mod audit {
         let from = manifest.start.parse()?;
         let to = manifest.end.parse()?;
         let mut verified = 0;
+
         for (&id, result) in &results {
             let sample = &manifest.samples[&id];
+
             if let Ok(expected) = &result.tbank_history {
                 let mapping = bar_mapping(
                     id,
@@ -244,6 +247,7 @@ mod audit {
                 );
                 verified += 1;
             }
+
             if let Ok(expected) = &result.iss_history {
                 let mapping =
                     bar_mapping(id, sample.iss.price_precision, sample.iss.volume_multiplier)?;

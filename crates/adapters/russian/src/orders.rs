@@ -9,9 +9,10 @@ use std::collections::HashSet;
 
 use anyhow::{Context, ensure};
 use jiff::Timestamp;
+use nautilus_common::messages::execution::SubmitOrder;
 use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
-    enums::{OrderSide,OrderType,TimeInForce},
+    enums::{OrderSide, OrderType, TimeInForce},
     financial::{DatedTerms, ExactMoney, QuoteConvention},
     identifiers::{ClientOrderId, InstrumentId},
     types::Currency,
@@ -20,10 +21,11 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use nautilus_common::messages::execution::SubmitOrder;
-
-use crate::{common::segment, provider::{InstrumentFamily, VerifiedInstrument},
-    tbank::{Quotation, integer}};
+use crate::{
+    common::segment,
+    provider::{InstrumentFamily, VerifiedInstrument},
+    tbank::{Quotation, integer},
+};
 
 /// Explicit broker order policy; no implicit GTC-to-DAY translation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,11 +37,17 @@ pub enum OrderInstruction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PriceUnit { Points, Currency }
+pub enum PriceUnit {
+    Points,
+    Currency,
+}
 
 impl PriceUnit {
     pub(crate) const fn wire(self) -> &'static str {
-        match self { Self::Points => "PRICE_TYPE_POINT", Self::Currency => "PRICE_TYPE_CURRENCY" }
+        match self {
+            Self::Points => "PRICE_TYPE_POINT",
+            Self::Currency => "PRICE_TYPE_CURRENCY",
+        }
     }
 }
 
@@ -71,16 +79,29 @@ fn pow(n: u32) -> anyhow::Result<i128> {
 }
 
 fn gcd(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 { (a, b) = (b, a % b); }
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
     a
 }
 
 // Exact division at a declared decimal scale. Cancel factors before multiplying.
 fn ratio(value: Decimal, divisor: Decimal, scale: u32) -> anyhow::Result<i128> {
     ensure!(divisor > Decimal::ZERO, "nonpositive divisor");
-    if value.is_zero() { return Ok(0); }
-    let mut numerator = [value.mantissa().unsigned_abs(), pow(divisor.scale())?.unsigned_abs(), pow(scale)?.unsigned_abs()];
-    let mut denominator = [divisor.mantissa().unsigned_abs(), pow(value.scale())?.unsigned_abs()];
+
+    if value.is_zero() {
+        return Ok(0);
+    }
+    let mut numerator = [
+        value.mantissa().unsigned_abs(),
+        pow(divisor.scale())?.unsigned_abs(),
+        pow(scale)?.unsigned_abs(),
+    ];
+    let mut denominator = [
+        divisor.mantissa().unsigned_abs(),
+        pow(value.scale())?.unsigned_abs(),
+    ];
+
     for n in &mut numerator {
         for d in &mut denominator {
             let factor = gcd(*n, *d);
@@ -89,9 +110,15 @@ fn ratio(value: Decimal, divisor: Decimal, scale: u32) -> anyhow::Result<i128> {
         }
     }
     ensure!(denominator == [1, 1], "value is not exactly representable");
-    let absolute = numerator.into_iter().try_fold(1_u128, |a, b| a.checked_mul(b).context("integer overflow"))?;
+    let absolute = numerator
+        .into_iter()
+        .try_fold(1_u128, |a, b| a.checked_mul(b).context("integer overflow"))?;
     let result = i128::try_from(absolute)?;
-    Ok(if value.is_sign_negative() { -result } else { result })
+    Ok(if value.is_sign_negative() {
+        -result
+    } else {
+        result
+    })
 }
 
 fn wire_price(nanos: i128) -> anyhow::Result<Value> {
@@ -122,100 +149,192 @@ impl PreparedOrder {
         max_metadata_age_ns: u64,
     ) -> anyhow::Result<Self> {
         segment(account)?;
-        ensure!(terms.id == verified.terms_id && terms.instrument == verified.manifest.mapping.instrument &&
-            terms.available_at <= at && terms.effective_from <= at &&
-            terms.effective_to.is_none_or(|end| at < end), "current terms mismatch");
-        ensure!(max_metadata_age_ns > 0 && verified.observed_at <= at &&
-            at.as_u64() - verified.observed_at.as_u64() <= max_metadata_age_ns, "stale broker metadata");
-        ensure!(verified.api_trade_available && match side {
-            OrderSide::Buy => verified.buy_available,
-            OrderSide::Sell => verified.sell_available,
-        }, "broker metadata does not admit direction");
+        ensure!(
+            terms.id == verified.terms_id
+                && terms.instrument == verified.manifest.mapping.instrument
+                && terms.available_at <= at
+                && terms.effective_from <= at
+                && terms.effective_to.is_none_or(|end| at < end),
+            "current terms mismatch"
+        );
+        ensure!(
+            max_metadata_age_ns > 0
+                && verified.observed_at <= at
+                && at.as_u64() - verified.observed_at.as_u64() <= max_metadata_age_ns,
+            "stale broker metadata"
+        );
+        ensure!(
+            verified.api_trade_available
+                && match side {
+                    OrderSide::Buy => verified.buy_available,
+                    OrderSide::Sell => verified.sell_available,
+                },
+            "broker metadata does not admit direction"
+        );
         terms.money.validate()?;
         let family = verified.manifest.family;
-        ensure!(Decimal::from(verified.manifest.mapping.lot_size) == terms.money.lot_size &&
-            verified.min_price_increment == terms.money.price_increment, "instrument economics changed");
+        ensure!(
+            Decimal::from(verified.manifest.mapping.lot_size) == terms.money.lot_size
+                && verified.min_price_increment == terms.money.price_increment,
+            "instrument economics changed"
+        );
         ensure!(quantity > Decimal::ZERO, "order quantity must be positive");
         ratio(quantity, terms.money.quantity_increment, 0)?;
         let lots = i64::try_from(ratio(quantity, terms.money.lot_size, 0)?)?;
         ensure!(lots > 0, "order requires positive integral lots");
         let (unit, divisor) = match (family, terms.money.quotation) {
-            (InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Option,
-                QuoteConvention::CurrencyPerUnit) =>
-                (PriceUnit::Currency, Decimal::ONE),
-            (InstrumentFamily::Currency, QuoteConvention::CurrencyPerQuoteNominal { quote_nominal }) =>
-                (PriceUnit::Currency, quote_nominal),
-            (InstrumentFamily::Bond, QuoteConvention::CleanPercent { nominal, .. }) if nominal > Decimal::ZERO =>
-                (PriceUnit::Points, Decimal::ONE),
-            (InstrumentFamily::Future, QuoteConvention::Points { .. }) =>
-                (PriceUnit::Points, Decimal::ONE),
+            (
+                InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Option,
+                QuoteConvention::CurrencyPerUnit,
+            ) => (PriceUnit::Currency, Decimal::ONE),
+            (
+                InstrumentFamily::Currency,
+                QuoteConvention::CurrencyPerQuoteNominal { quote_nominal },
+            ) => (PriceUnit::Currency, quote_nominal),
+            (InstrumentFamily::Bond, QuoteConvention::CleanPercent { nominal, .. })
+                if nominal > Decimal::ZERO =>
+            {
+                (PriceUnit::Points, Decimal::ONE)
+            }
+            (InstrumentFamily::Future, QuoteConvention::Points { .. }) => {
+                (PriceUnit::Points, Decimal::ONE)
+            }
             _ => anyhow::bail!("unsupported order quotation convention"),
         };
         let nanos = match (instruction, price) {
             (OrderInstruction::Market, None) => {
-                ensure!(matches!(family, InstrumentFamily::Share | InstrumentFamily::Fund),
-                    "market order family not admitted");
+                ensure!(
+                    matches!(family, InstrumentFamily::Share | InstrumentFamily::Fund),
+                    "market order family not admitted"
+                );
                 None
             }
-            (OrderInstruction::Market, Some(_)) | (_, None) => anyhow::bail!("order price/instruction mismatch"),
+            (OrderInstruction::Market, Some(_)) | (_, None) => {
+                anyhow::bail!("order price/instruction mismatch")
+            }
             (kind, Some(price)) => {
-                ensure!(kind != OrderInstruction::LimitFok || family != InstrumentFamily::Future,
-                    "FOK not admitted for futures");
-                ensure!(price > Decimal::ZERO || family == InstrumentFamily::Future,
-                    "nonpositive security price");
+                ensure!(
+                    kind != OrderInstruction::LimitFok || family != InstrumentFamily::Future,
+                    "FOK not admitted for futures"
+                );
+                ensure!(
+                    price > Decimal::ZERO || family == InstrumentFamily::Future,
+                    "nonpositive security price"
+                );
                 ratio(price, terms.money.price_increment, 0)?;
                 let nanos = ratio(price, divisor, 9)?;
                 wire_price(nanos)?;
                 Some(nanos)
             }
         };
-        let result = Self { account: account.to_owned(), request_id, client_order_id,
-            instrument: terms.instrument, uid: verified.manifest.mapping.uid.clone(), terms_id: terms.id.clone(),
-            side, instruction, lots, lot_size: verified.manifest.mapping.lot_size, price_unit: unit,
-            native_price: price, price_precision: verified.manifest.mapping.price_precision,
+        let result = Self {
+            account: account.to_owned(),
+            request_id,
+            client_order_id,
+            instrument: terms.instrument,
+            uid: verified.manifest.mapping.uid.clone(),
+            terms_id: terms.id.clone(),
+            side,
+            instruction,
+            lots,
+            lot_size: verified.manifest.mapping.lot_size,
+            price_unit: unit,
+            native_price: price,
+            price_precision: verified.manifest.mapping.price_precision,
             size_precision: verified.manifest.mapping.size_precision,
-            price_nanos: nanos, prepared_at: at, production_bond_nominal: None };
+            price_nanos: nanos,
+            prepared_at: at,
+            production_bond_nominal: None,
+        };
         result.validate()?;
         Ok(result)
     }
 
     /// Translate a standard Nautilus command without weakening unsupported semantics.
     /// No broker call or account/risk authorization is performed.
-    pub fn from_command(account:&str,command:&SubmitOrder,verified:&VerifiedInstrument,
-        terms:&DatedTerms,at:UnixNanos,max_age_ns:u64)->anyhow::Result<Self>{
-        let init=&command.order_init;
-        ensure!(command.instrument_id==init.instrument_id&&command.client_order_id==init.client_order_id
-            &&command.trader_id==init.trader_id&&command.strategy_id==init.strategy_id
-            &&command.instrument_id==terms.instrument,"command/order identity mismatch");
-        ensure!(command.ts_init<=at&&command.params.is_none()&&command.exec_algorithm_id.is_none()
-            &&command.position_id.is_none()&&!init.reconciliation&&!init.post_only&&!init.reduce_only
-            &&!init.quote_quantity&&init.activation_price.is_none()&&init.trigger_price.is_none()
-            &&init.trigger_type.is_none()&&init.limit_offset.is_none()&&init.trailing_offset.is_none()
-            &&init.trailing_offset_type.is_none()&&init.expire_time.is_none()&&init.display_qty.is_none()
-            &&init.emulation_trigger.is_none()&&init.trigger_instrument_id.is_none()
-            &&init.contingency_type.is_none()&&init.order_list_id.is_none()
-            &&init.linked_order_ids.as_ref().is_none_or(Vec::is_empty)&&init.parent_order_id.is_none()
-            &&init.exec_algorithm_id.is_none()&&init.exec_algorithm_params.is_none()
-            &&init.exec_spawn_id.is_none(),"unsupported native order instructions");
-        let instruction=match (init.order_type,init.time_in_force){
-            (OrderType::Market,TimeInForce::Day)=>OrderInstruction::Market,
-            (OrderType::Limit,TimeInForce::Day)=>OrderInstruction::LimitDay,
-            (OrderType::Limit,TimeInForce::Ioc)=>OrderInstruction::LimitIoc,
-            (OrderType::Limit,TimeInForce::Fok)=>OrderInstruction::LimitFok,
-            _=>anyhow::bail!("unsupported native order type/time in force"),
+    pub fn from_command(
+        account: &str,
+        command: &SubmitOrder,
+        verified: &VerifiedInstrument,
+        terms: &DatedTerms,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Self> {
+        let init = &command.order_init;
+        ensure!(
+            command.instrument_id == init.instrument_id
+                && command.client_order_id == init.client_order_id
+                && command.trader_id == init.trader_id
+                && command.strategy_id == init.strategy_id
+                && command.instrument_id == terms.instrument,
+            "command/order identity mismatch"
+        );
+        ensure!(
+            command.ts_init <= at
+                && command.params.is_none()
+                && command.exec_algorithm_id.is_none()
+                && command.position_id.is_none()
+                && !init.reconciliation
+                && !init.post_only
+                && !init.reduce_only
+                && !init.quote_quantity
+                && init.activation_price.is_none()
+                && init.trigger_price.is_none()
+                && init.trigger_type.is_none()
+                && init.limit_offset.is_none()
+                && init.trailing_offset.is_none()
+                && init.trailing_offset_type.is_none()
+                && init.expire_time.is_none()
+                && init.display_qty.is_none()
+                && init.emulation_trigger.is_none()
+                && init.trigger_instrument_id.is_none()
+                && init.contingency_type.is_none()
+                && init.order_list_id.is_none()
+                && init.linked_order_ids.as_ref().is_none_or(Vec::is_empty)
+                && init.parent_order_id.is_none()
+                && init.exec_algorithm_id.is_none()
+                && init.exec_algorithm_params.is_none()
+                && init.exec_spawn_id.is_none(),
+            "unsupported native order instructions"
+        );
+        let instruction = match (init.order_type, init.time_in_force) {
+            (OrderType::Market, TimeInForce::Day) => OrderInstruction::Market,
+            (OrderType::Limit, TimeInForce::Day) => OrderInstruction::LimitDay,
+            (OrderType::Limit, TimeInForce::Ioc) => OrderInstruction::LimitIoc,
+            (OrderType::Limit, TimeInForce::Fok) => OrderInstruction::LimitFok,
+            _ => anyhow::bail!("unsupported native order type/time in force"),
         };
-        Self::prepare(account,command.command_id,command.client_order_id,verified,terms,init.order_side,
-            instruction,init.quantity.as_decimal(),init.price.map(|p|p.as_decimal()),at,max_age_ns)
+        Self::prepare(
+            account,
+            command.command_id,
+            command.client_order_id,
+            verified,
+            terms,
+            init.order_side,
+            instruction,
+            init.quantity.as_decimal(),
+            init.price.map(|p| p.as_decimal()),
+            at,
+            max_age_ns,
+        )
     }
 
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         segment(&self.account)?;
         segment(&self.uid)?;
-        ensure!(!self.terms_id.is_empty() && self.lots > 0 && self.lot_size > 0,
-            "invalid retained order");
-        ensure!((self.instruction == OrderInstruction::Market) == self.price_nanos.is_none(),
-            "retained instruction/price mismatch");
-        if let Some(nanos) = self.price_nanos { wire_price(nanos)?; }
+        ensure!(
+            !self.terms_id.is_empty() && self.lots > 0 && self.lot_size > 0,
+            "invalid retained order"
+        );
+        ensure!(
+            (self.instruction == OrderInstruction::Market) == self.price_nanos.is_none(),
+            "retained instruction/price mismatch"
+        );
+
+        if let Some(nanos) = self.price_nanos {
+            wire_price(nanos)?;
+        }
+
         if let Some(nominal) = self.production_bond_nominal {
             ensure!(
                 nominal > Decimal::ZERO
@@ -280,23 +399,60 @@ impl PreparedOrder {
                     .is_ok_and(|quote| quote == quote_nanos)
     }
 
-    #[must_use]pub fn account(&self) -> &str { &self.account }
-    #[must_use]pub const fn request_id(&self) -> UUID4 { self.request_id }
-    #[must_use]pub const fn client_order_id(&self) -> ClientOrderId { self.client_order_id }
-    #[must_use]pub const fn instrument(&self) -> InstrumentId { self.instrument }
-    #[must_use]pub const fn prepared_at(&self) -> UnixNanos { self.prepared_at }
-    #[must_use]pub const fn lots(&self) -> i64 { self.lots }
-    #[must_use]pub const fn price_unit(&self) -> PriceUnit { self.price_unit }
-    #[must_use]pub(crate) fn terms_id(&self) -> &str { &self.terms_id }
-    pub(crate) fn uid(&self) -> &str { &self.uid }
-    pub(crate) const fn side(&self) -> OrderSide { self.side }
-    pub(crate) const fn instruction(&self) -> OrderInstruction { self.instruction }
-    pub(crate) const fn native_price(&self) -> Option<Decimal> { self.native_price }
-    pub(crate) const fn price_precision(&self) -> u8 { self.price_precision }
-    pub(crate) const fn size_precision(&self) -> u8 { self.size_precision }
+    #[must_use]
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+    #[must_use]
+    pub const fn request_id(&self) -> UUID4 {
+        self.request_id
+    }
+    #[must_use]
+    pub const fn client_order_id(&self) -> ClientOrderId {
+        self.client_order_id
+    }
+    #[must_use]
+    pub const fn instrument(&self) -> InstrumentId {
+        self.instrument
+    }
+    #[must_use]
+    pub const fn prepared_at(&self) -> UnixNanos {
+        self.prepared_at
+    }
+    #[must_use]
+    pub const fn lots(&self) -> i64 {
+        self.lots
+    }
+    #[must_use]
+    pub const fn price_unit(&self) -> PriceUnit {
+        self.price_unit
+    }
+    #[must_use]
+    pub(crate) fn terms_id(&self) -> &str {
+        &self.terms_id
+    }
+    pub(crate) fn uid(&self) -> &str {
+        &self.uid
+    }
+    pub(crate) const fn side(&self) -> OrderSide {
+        self.side
+    }
+    pub(crate) const fn instruction(&self) -> OrderInstruction {
+        self.instruction
+    }
+    pub(crate) const fn native_price(&self) -> Option<Decimal> {
+        self.native_price
+    }
+    pub(crate) const fn price_precision(&self) -> u8 {
+        self.price_precision
+    }
+    pub(crate) const fn size_precision(&self) -> u8 {
+        self.size_precision
+    }
     pub(crate) fn native_units(&self, lots: i64) -> anyhow::Result<i64> {
         ensure!(lots >= 0, "negative lots");
-        lots.checked_mul(i64::from(self.lot_size)).context("native quantity overflow")
+        lots.checked_mul(i64::from(self.lot_size))
+            .context("native quantity overflow")
     }
 
     /// Remaining limit notional in settlement-currency nanounits for a
@@ -309,22 +465,41 @@ impl PreparedOrder {
     ) -> anyhow::Result<i128> {
         self.validate()?;
         observation.validate_retained(self)?;
-        ensure!(matches!(verified.manifest.family, InstrumentFamily::Share | InstrumentFamily::Fund)
-                || verified.manifest.family == InstrumentFamily::Bond && self.production_bond_nominal.is_some(),
-            "unsupported active buy instrument");
+        ensure!(
+            matches!(
+                verified.manifest.family,
+                InstrumentFamily::Share | InstrumentFamily::Fund
+            ) || verified.manifest.family == InstrumentFamily::Bond
+                && self.production_bond_nominal.is_some(),
+            "unsupported active buy instrument"
+        );
         ensure!(
             verified.manifest.mapping.instrument == self.instrument
-            && verified.manifest.mapping.uid == self.uid
-            && verified.manifest.mapping.lot_size == self.lot_size
-            && verified.terms_id == self.terms_id,
-            "active spot buy reservation instrument identity mismatch");
-        ensure!(self.side == OrderSide::Buy && !observation.status.is_terminal()
-            && (self.price_unit == PriceUnit::Currency || self.production_bond_nominal.is_some()),
-            "remaining notional requires an active spot buy");
-        let price = self.price_nanos.context("market buy reservation has no bounded limit price")?;
-        ensure!(price > 0 && self.native_price.is_some_and(|p| ratio(p, Decimal::ONE, 9).ok() == Some(price)),
-            "invalid retained spot buy limit price");
-        let remaining = observation.lots_requested.checked_sub(observation.lots_executed)
+                && verified.manifest.mapping.uid == self.uid
+                && verified.manifest.mapping.lot_size == self.lot_size
+                && verified.terms_id == self.terms_id,
+            "active spot buy reservation instrument identity mismatch"
+        );
+        ensure!(
+            self.side == OrderSide::Buy
+                && !observation.status.is_terminal()
+                && (self.price_unit == PriceUnit::Currency
+                    || self.production_bond_nominal.is_some()),
+            "remaining notional requires an active spot buy"
+        );
+        let price = self
+            .price_nanos
+            .context("market buy reservation has no bounded limit price")?;
+        ensure!(
+            price > 0
+                && self
+                    .native_price
+                    .is_some_and(|p| ratio(p, Decimal::ONE, 9).ok() == Some(price)),
+            "invalid retained spot buy limit price"
+        );
+        let remaining = observation
+            .lots_requested
+            .checked_sub(observation.lots_executed)
             .context("remaining buy lots overflow")?;
         ensure!(remaining > 0, "active buy has no remaining lots");
         let limit = if let Some(nominal) = self.production_bond_nominal {
@@ -346,7 +521,8 @@ impl PreparedOrder {
         } else {
             price
         };
-        limit.checked_mul(i128::from(self.native_units(remaining)?))
+        limit
+            .checked_mul(i128::from(self.native_units(remaining)?))
             .context("remaining buy notional overflow")
     }
 
@@ -363,6 +539,7 @@ impl PreparedOrder {
             "orderType": if self.instruction == OrderInstruction::Market { "ORDER_TYPE_MARKET" } else { "ORDER_TYPE_LIMIT" },
             "confirmMarginTrade": false,
         });
+
         if let Some(nanos) = self.price_nanos {
             body["price"] = wire_price(nanos)?;
             body["priceType"] = json!(self.price_unit.wire());
@@ -395,8 +572,12 @@ impl PreparedOrder {
                 && self.prepared_at >= original.prepared_at,
             "replacement changes the retained order scope"
         );
-        let old = original.native_price.context("original limit price missing")?;
-        let new = self.native_price.context("replacement limit price missing")?;
+        let old = original
+            .native_price
+            .context("original limit price missing")?;
+        let new = self
+            .native_price
+            .context("replacement limit price missing")?;
         ensure!(
             (self.side == OrderSide::Buy && new < old)
                 || (self.side == OrderSide::Sell && new > old),
@@ -423,11 +604,15 @@ impl PreparedOrder {
 
     pub(crate) fn verify_replacement_price(&self, raw: &Value) -> anyhow::Result<()> {
         let price: WireMoney = serde_json::from_value(
-            raw.get("initialSecurityPrice").context("broker replacement price missing")?.clone(),
+            raw.get("initialSecurityPrice")
+                .context("broker replacement price missing")?
+                .clone(),
         )?;
         let price = price.exact()?;
-        ensure!(price.currency.code.as_str() == "RUB" && Some(price.amount_nanos) == self.price_nanos,
-            "broker replacement price differs from durable intent");
+        ensure!(
+            price.currency.code.as_str() == "RUB" && Some(price.amount_nanos) == self.price_nanos,
+            "broker replacement price differs from durable intent"
+        );
         Ok(())
     }
 
@@ -450,11 +635,16 @@ impl PreparedOrder {
 /// Broker-observed status, not a synthetic fill or cancellation event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum BrokerOrderStatus {
-    #[serde(rename = "EXECUTION_REPORT_STATUS_NEW")] New,
-    #[serde(rename = "EXECUTION_REPORT_STATUS_PARTIALLYFILL")] Partial,
-    #[serde(rename = "EXECUTION_REPORT_STATUS_FILL")] Filled,
-    #[serde(rename = "EXECUTION_REPORT_STATUS_CANCELLED")] Cancelled,
-    #[serde(rename = "EXECUTION_REPORT_STATUS_REJECTED")] Rejected,
+    #[serde(rename = "EXECUTION_REPORT_STATUS_NEW")]
+    New,
+    #[serde(rename = "EXECUTION_REPORT_STATUS_PARTIALLYFILL")]
+    Partial,
+    #[serde(rename = "EXECUTION_REPORT_STATUS_FILL")]
+    Filled,
+    #[serde(rename = "EXECUTION_REPORT_STATUS_CANCELLED")]
+    Cancelled,
+    #[serde(rename = "EXECUTION_REPORT_STATUS_REJECTED")]
+    Rejected,
 }
 
 impl BrokerOrderStatus {
@@ -472,7 +662,11 @@ pub(crate) fn broker_timestamp_since_intent(timestamp: UnixNanos, earliest: Unix
         && timestamp.as_u64().saturating_add(MAX_BROKER_CLOCK_LAG_NS) >= earliest.as_u64()
 }
 
-pub(crate) fn broker_timestamp_in_window(timestamp: UnixNanos, earliest: UnixNanos, received: UnixNanos) -> bool {
+pub(crate) fn broker_timestamp_in_window(
+    timestamp: UnixNanos,
+    earliest: UnixNanos,
+    received: UnixNanos,
+) -> bool {
     timestamp <= received && broker_timestamp_since_intent(timestamp, earliest)
 }
 
@@ -516,12 +710,15 @@ pub struct BrokerOrderObservation {
 #[derive(Deserialize)]
 struct WireMoney {
     currency: String,
-    #[serde(flatten)] value: Quotation,
+    #[serde(flatten)]
+    value: Quotation,
 }
 impl WireMoney {
     fn exact(&self) -> anyhow::Result<ExactMoney> {
-        Ok(ExactMoney { currency: self.currency.to_ascii_uppercase().parse::<Currency>()?,
-            amount_nanos: ratio(self.value.decimal()?, Decimal::ONE, 9)? })
+        Ok(ExactMoney {
+            currency: self.currency.to_ascii_uppercase().parse::<Currency>()?,
+            amount_nanos: ratio(self.value.decimal()?, Decimal::ONE, 9)?,
+        })
     }
 }
 #[derive(Deserialize)]
@@ -545,7 +742,8 @@ struct WireObservation {
     order_type: String,
     executed_commission: Option<WireMoney>,
     order_date: Option<Timestamp>,
-    #[serde(default)] stages: Vec<WireStage>,
+    #[serde(default)]
+    stages: Vec<WireStage>,
 }
 
 impl BrokerOrderObservation {
@@ -559,76 +757,172 @@ impl BrokerOrderObservation {
         observed_at: UnixNanos,
     ) -> anyhow::Result<Self> {
         let wire: WireObservation = serde_json::from_value(value)?;
-        ensure!(wire.order_request_id == order.request_id.to_string() && wire.instrument_uid == order.uid,
-            "broker observation identity mismatch");
-        ensure!(!wire.order_id.is_empty() && wire.order_id.len() <= 128 && wire.order_id.trim() == wire.order_id,
-            "missing or malformed venue order id");
-        ensure!(wire.direction == match order.side { OrderSide::Buy => "ORDER_DIRECTION_BUY", OrderSide::Sell => "ORDER_DIRECTION_SELL" } &&
-            wire.order_type == if order.instruction == OrderInstruction::Market { "ORDER_TYPE_MARKET" } else { "ORDER_TYPE_LIMIT" },
-            "broker direction or order type mismatch");
+        ensure!(
+            wire.order_request_id == order.request_id.to_string()
+                && wire.instrument_uid == order.uid,
+            "broker observation identity mismatch"
+        );
+        ensure!(
+            !wire.order_id.is_empty()
+                && wire.order_id.len() <= 128
+                && wire.order_id.trim() == wire.order_id,
+            "missing or malformed venue order id"
+        );
+        ensure!(
+            wire.direction
+                == match order.side {
+                    OrderSide::Buy => "ORDER_DIRECTION_BUY",
+                    OrderSide::Sell => "ORDER_DIRECTION_SELL",
+                }
+                && wire.order_type
+                    == if order.instruction == OrderInstruction::Market {
+                        "ORDER_TYPE_MARKET"
+                    } else {
+                        "ORDER_TYPE_LIMIT"
+                    },
+            "broker direction or order type mismatch"
+        );
         let requested = integer(&wire.lots_requested)?;
         let executed = integer(&wire.lots_executed)?;
-        ensure!(requested == order.lots && (0..=requested).contains(&executed),
-            "broker lot totals mismatch");
-        ensure!(match wire.execution_report_status {
-            BrokerOrderStatus::New | BrokerOrderStatus::Rejected => executed == 0,
-            BrokerOrderStatus::Partial => executed > 0 && executed < requested,
-            BrokerOrderStatus::Filled => executed == requested,
-            BrokerOrderStatus::Cancelled => executed < requested,
-        }, "broker status inconsistent with quantity");
-        ensure!(observed_at >= order.prepared_at, "observation predates preparation");
-        let order_date = wire.order_date.map(try_datetime_to_unix_nanos).transpose()?;
-        ensure!(order_date.is_none_or(|at| broker_timestamp_in_window(at, order.prepared_at, observed_at)),
-            "invalid broker order date");
+        ensure!(
+            requested == order.lots && (0..=requested).contains(&executed),
+            "broker lot totals mismatch"
+        );
+        ensure!(
+            match wire.execution_report_status {
+                BrokerOrderStatus::New | BrokerOrderStatus::Rejected => executed == 0,
+                BrokerOrderStatus::Partial => executed > 0 && executed < requested,
+                BrokerOrderStatus::Filled => executed == requested,
+                BrokerOrderStatus::Cancelled => executed < requested,
+            },
+            "broker status inconsistent with quantity"
+        );
+        ensure!(
+            observed_at >= order.prepared_at,
+            "observation predates preparation"
+        );
+        let order_date = wire
+            .order_date
+            .map(try_datetime_to_unix_nanos)
+            .transpose()?;
+        ensure!(
+            order_date.is_none_or(|at| broker_timestamp_in_window(
+                at,
+                order.prepared_at,
+                observed_at
+            )),
+            "invalid broker order date"
+        );
         let mut seen = HashSet::new();
         let mut stages = Vec::new();
         let mut stage_lots = 0_i64;
+
         for stage in wire.stages {
-            ensure!(!stage.trade_id.is_empty() && seen.insert(stage.trade_id.clone()), "duplicate or missing trade id");
+            ensure!(
+                !stage.trade_id.is_empty() && seen.insert(stage.trade_id.clone()),
+                "duplicate or missing trade id"
+            );
             let lots = integer(&stage.quantity)?;
             ensure!(lots > 0, "nonpositive stage quantity");
-            stage_lots = stage_lots.checked_add(lots).context("stage quantity overflow")?;
+            stage_lots = stage_lots
+                .checked_add(lots)
+                .context("stage quantity overflow")?;
             let execution_at = try_datetime_to_unix_nanos(stage.execution_time)?;
-            ensure!(broker_timestamp_in_window(execution_at, order.prepared_at, observed_at), "invalid execution timestamp");
+            ensure!(
+                broker_timestamp_in_window(execution_at, order.prepared_at, observed_at),
+                "invalid execution timestamp"
+            );
             let price = if let Some(nominal) = order.production_bond_nominal
                 && stage.price.currency.eq_ignore_ascii_case("pt.")
             {
-                let clean = stage.price.value.decimal()?.checked_mul(nominal)
+                let clean = stage
+                    .price
+                    .value
+                    .decimal()?
+                    .checked_mul(nominal)
                     .and_then(|amount| amount.checked_div(Decimal::from(100)))
                     .context("bond point execution conversion failed")?;
-                ExactMoney { currency: Currency::RUB(), amount_nanos: ratio(clean, Decimal::ONE, 9)? }
+                ExactMoney {
+                    currency: Currency::RUB(),
+                    amount_nanos: ratio(clean, Decimal::ONE, 9)?,
+                }
             } else {
                 stage.price.exact()?
             };
-            stages.push(BrokerFillStage { trade_id: stage.trade_id, lots, price, execution_at });
+            stages.push(BrokerFillStage {
+                trade_id: stage.trade_id,
+                lots,
+                price,
+                execution_at,
+            });
         }
-        ensure!(stage_lots <= executed, "stage quantity exceeds observed executions");
-        Ok(Self { request_id: order.request_id, venue_order_id: wire.order_id,
-            status: wire.execution_report_status, lots_requested: requested, lots_executed: executed,
-            actual_commission: wire.executed_commission.as_ref().map(WireMoney::exact).transpose()?,
-            stages, observed_at, order_date })
+        ensure!(
+            stage_lots <= executed,
+            "stage quantity exceeds observed executions"
+        );
+        Ok(Self {
+            request_id: order.request_id,
+            venue_order_id: wire.order_id,
+            status: wire.execution_report_status,
+            lots_requested: requested,
+            lots_executed: executed,
+            actual_commission: wire
+                .executed_commission
+                .as_ref()
+                .map(WireMoney::exact)
+                .transpose()?,
+            stages,
+            observed_at,
+            order_date,
+        })
     }
 
     pub(crate) fn validate_retained(&self, order: &PreparedOrder) -> anyhow::Result<()> {
-        ensure!(self.request_id == order.request_id && self.lots_requested == order.lots &&
-            !self.venue_order_id.is_empty() && self.venue_order_id.len() <= 128 &&
-            self.observed_at >= order.prepared_at && (0..=self.lots_requested).contains(&self.lots_executed),
-            "invalid retained observation");
-        ensure!(match self.status {
-            BrokerOrderStatus::New | BrokerOrderStatus::Rejected => self.lots_executed == 0,
-            BrokerOrderStatus::Partial => self.lots_executed > 0 && self.lots_executed < self.lots_requested,
-            BrokerOrderStatus::Filled => self.lots_executed == self.lots_requested,
-            BrokerOrderStatus::Cancelled => self.lots_executed < self.lots_requested,
-        }, "invalid retained status");
-        ensure!(self.order_date.is_none_or(|at| broker_timestamp_in_window(at, order.prepared_at, self.observed_at)),
-            "invalid retained order date");
+        ensure!(
+            self.request_id == order.request_id
+                && self.lots_requested == order.lots
+                && !self.venue_order_id.is_empty()
+                && self.venue_order_id.len() <= 128
+                && self.observed_at >= order.prepared_at
+                && (0..=self.lots_requested).contains(&self.lots_executed),
+            "invalid retained observation"
+        );
+        ensure!(
+            match self.status {
+                BrokerOrderStatus::New | BrokerOrderStatus::Rejected => self.lots_executed == 0,
+                BrokerOrderStatus::Partial =>
+                    self.lots_executed > 0 && self.lots_executed < self.lots_requested,
+                BrokerOrderStatus::Filled => self.lots_executed == self.lots_requested,
+                BrokerOrderStatus::Cancelled => self.lots_executed < self.lots_requested,
+            },
+            "invalid retained status"
+        );
+        ensure!(
+            self.order_date.is_none_or(|at| broker_timestamp_in_window(
+                at,
+                order.prepared_at,
+                self.observed_at
+            )),
+            "invalid retained order date"
+        );
         let mut ids = HashSet::new();
         let mut total = 0_i64;
+
         for stage in &self.stages {
-            ensure!(!stage.trade_id.is_empty() && ids.insert(&stage.trade_id) && stage.lots > 0 &&
-                broker_timestamp_in_window(stage.execution_at, order.prepared_at, self.observed_at),
-                "invalid retained execution stage");
-            total = total.checked_add(stage.lots).context("stage lot overflow")?;
+            ensure!(
+                !stage.trade_id.is_empty()
+                    && ids.insert(&stage.trade_id)
+                    && stage.lots > 0
+                    && broker_timestamp_in_window(
+                        stage.execution_at,
+                        order.prepared_at,
+                        self.observed_at
+                    ),
+                "invalid retained execution stage"
+            );
+            total = total
+                .checked_add(stage.lots)
+                .context("stage lot overflow")?;
         }
         ensure!(total <= self.lots_executed, "invalid retained stage total");
         Ok(())
@@ -637,7 +931,10 @@ impl BrokerOrderObservation {
     /// True only if the response contains all executed lots as distinct actual stages.
     #[must_use]
     pub fn stages_complete(&self) -> bool {
-        self.stages.iter().try_fold(0_i64, |a, s| a.checked_add(s.lots)) == Some(self.lots_executed)
+        self.stages
+            .iter()
+            .try_fold(0_i64, |a, s| a.checked_add(s.lots))
+            == Some(self.lots_executed)
     }
 
     /// Validate a later cumulative observation without re-emitting fills.
@@ -645,13 +942,26 @@ impl BrokerOrderObservation {
     /// # Errors
     /// Rejects regressions, alias drift, changed retained stage or terminal status.
     pub fn follows(&self, prior: &Self) -> anyhow::Result<()> {
-        ensure!(self.request_id == prior.request_id && self.venue_order_id == prior.venue_order_id &&
-            self.lots_requested == prior.lots_requested && self.lots_executed >= prior.lots_executed &&
-            self.observed_at >= prior.observed_at, "cumulative observation regressed");
-        ensure!(!prior.status.is_terminal() || (self.status == prior.status && self.lots_executed == prior.lots_executed),
-            "terminal broker status changed");
-        ensure!(prior.order_date.is_none() || self.order_date.is_none() || self.order_date == prior.order_date,
-            "broker order date changed");
+        ensure!(
+            self.request_id == prior.request_id
+                && self.venue_order_id == prior.venue_order_id
+                && self.lots_requested == prior.lots_requested
+                && self.lots_executed >= prior.lots_executed
+                && self.observed_at >= prior.observed_at,
+            "cumulative observation regressed"
+        );
+        ensure!(
+            !prior.status.is_terminal()
+                || (self.status == prior.status && self.lots_executed == prior.lots_executed),
+            "terminal broker status changed"
+        );
+        ensure!(
+            prior.order_date.is_none()
+                || self.order_date.is_none()
+                || self.order_date == prior.order_date,
+            "broker order date changed"
+        );
+
         for old in &prior.stages {
             if let Some(new) = self.stages.iter().find(|s| s.trade_id == old.trade_id) {
                 ensure!(new == old, "retained trade stage changed");
@@ -663,7 +973,7 @@ impl BrokerOrderObservation {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    #[test]
+    #[rstest::rstest]
     fn production_operation_time_can_truncate_an_order_stage_to_milliseconds() {
         let coarse = 1_000_000_u64.into();
         let fine = 1_999_999_u64.into();
@@ -680,56 +990,142 @@ pub(crate) mod tests {
     #[rstest::rstest]
     fn broker_clock_window_has_a_bounded_lag_and_never_admits_future_events() {
         let local = nautilus_core::UnixNanos::from(20_000_000_000_u64);
-        assert!(super::broker_timestamp_in_window(16_000_000_000_u64.into(), local, local));
-        assert!(!super::broker_timestamp_in_window(9_000_000_000_u64.into(), local, local));
-        assert!(!super::broker_timestamp_in_window(20_000_000_001_u64.into(), local, local));
+        assert!(super::broker_timestamp_in_window(
+            16_000_000_000_u64.into(),
+            local,
+            local
+        ));
+        assert!(!super::broker_timestamp_in_window(
+            9_000_000_000_u64.into(),
+            local,
+            local
+        ));
+        assert!(!super::broker_timestamp_in_window(
+            20_000_000_001_u64.into(),
+            local,
+            local
+        ));
     }
 
-    use super::*;
-    use crate::market::MarketMapping;
-    use crate::provider::InstrumentManifest;
     use nautilus_model::financial::{MarginRates, MoneyTerms};
+
+    use super::*;
+    use crate::{market::MarketMapping, provider::InstrumentManifest};
 
     pub(crate) fn fixture() -> (VerifiedInstrument, DatedTerms) {
         let instrument = "TEST.MOEX".parse().unwrap();
-        let verified = VerifiedInstrument { manifest: InstrumentManifest {
-            mapping: MarketMapping { instrument, uid: "uid".into(), price_precision: 2, size_precision: 0, lot_size: 10 },
-            family: InstrumentFamily::Share, position_uid: "pos".into(), ticker: "TEST".into(),
-            class_code: "TQBR".into(), exchange: "MOEX".into(), isin: None,
-            expected_expiry: None, expected_activation: None, expected_underlying_units: None },
-            terms_id: "terms".into(), min_price_increment: Decimal::new(1,2), observed_at: 10_u64.into(),
-            api_trade_available: true, buy_available: true, sell_available: true, source: json!({}) };
-        let terms = DatedTerms { id: "terms".into(), instrument, effective_from: 1_u64.into(),
-            effective_to: None, available_at: 2_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
-            money: MoneyTerms { currency: "RUB".parse().unwrap(), lot_size: Decimal::from(10),
-                quantity_increment: Decimal::ONE, price_increment: Decimal::new(1,2),
-                quotation: QuoteConvention::CurrencyPerUnit, margin: MarginRates::default() } };
+        let verified = VerifiedInstrument {
+            manifest: InstrumentManifest {
+                mapping: MarketMapping {
+                    instrument,
+                    uid: "uid".into(),
+                    price_precision: 2,
+                    size_precision: 0,
+                    lot_size: 10,
+                },
+                family: InstrumentFamily::Share,
+                position_uid: "pos".into(),
+                ticker: "TEST".into(),
+                class_code: "TQBR".into(),
+                exchange: "MOEX".into(),
+                isin: None,
+                expected_expiry: None,
+                expected_activation: None,
+                expected_underlying_units: None,
+            },
+            terms_id: "terms".into(),
+            min_price_increment: Decimal::new(1, 2),
+            observed_at: 10_u64.into(),
+            api_trade_available: true,
+            buy_available: true,
+            sell_available: true,
+            source: json!({}),
+        };
+        let terms = DatedTerms {
+            id: "terms".into(),
+            instrument,
+            effective_from: 1_u64.into(),
+            effective_to: None,
+            available_at: 2_u64.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
+            money: MoneyTerms {
+                currency: "RUB".parse().unwrap(),
+                lot_size: Decimal::from(10),
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2),
+                quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates::default(),
+            },
+        };
         (verified, terms)
     }
     pub(crate) fn prepared() -> PreparedOrder {
-        let (v,t) = fixture();
-        PreparedOrder::prepare("account", UUID4::new(), ClientOrderId::from("client"), &v,&t,
-            OrderSide::Buy, OrderInstruction::LimitDay, Decimal::from(20), Some(Decimal::new(10025,2)),
-            11_u64.into(), 5).unwrap()
+        let (v, t) = fixture();
+        PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("client"),
+            &v,
+            &t,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::new(10025, 2)),
+            11_u64.into(),
+            5,
+        )
+        .unwrap()
     }
-    #[test]
+    #[rstest::rstest]
     fn exact_order_price_and_lots_no_margin_consent() {
         let order = prepared();
         let body = order.request_body().unwrap();
         assert_eq!(body["quantity"], json!("2"));
-        assert_eq!(body["price"], json!({"units":"100","nano":250000000}));
+        assert_eq!(body["price"], json!({"units":"100","nano":250_000_000}));
         assert_eq!(body["confirmMarginTrade"], json!(false));
-        let (v,t) = fixture();
-        assert!(PreparedOrder::prepare("account", UUID4::new(), ClientOrderId::from("other"), &v,&t,
-            OrderSide::Buy, OrderInstruction::LimitDay, Decimal::from(11), Some(Decimal::ONE),
-            11_u64.into(),5).is_err());
-        assert!(ratio(Decimal::ONE, Decimal::from(3),9).is_err());
+        let (v, t) = fixture();
+        assert!(
+            PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("other"),
+                &v,
+                &t,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                Decimal::from(11),
+                Some(Decimal::ONE),
+                11_u64.into(),
+                5
+            )
+            .is_err()
+        );
+        assert!(ratio(Decimal::ONE, Decimal::from(3), 9).is_err());
     }
 
     #[rstest::rstest]
-    #[case(InstrumentFamily::Fund, 10250, "PRICE_TYPE_CURRENCY", "102", 500_000_000)]
-    #[case(InstrumentFamily::Option, 10250, "PRICE_TYPE_CURRENCY", "102", 500_000_000)]
-    #[case(InstrumentFamily::Currency, 10250, "PRICE_TYPE_CURRENCY", "1", 25_000_000)]
+    #[case(
+        InstrumentFamily::Fund,
+        10250,
+        "PRICE_TYPE_CURRENCY",
+        "102",
+        500_000_000
+    )]
+    #[case(
+        InstrumentFamily::Option,
+        10250,
+        "PRICE_TYPE_CURRENCY",
+        "102",
+        500_000_000
+    )]
+    #[case(
+        InstrumentFamily::Currency,
+        10250,
+        "PRICE_TYPE_CURRENCY",
+        "1",
+        25_000_000
+    )]
     #[case(InstrumentFamily::Bond, 10250, "PRICE_TYPE_POINT", "102", 500_000_000)]
     #[case(InstrumentFamily::Future, -10250, "PRICE_TYPE_POINT", "-102", -500_000_000)]
     fn limit_request_preserves_family_price_units(
@@ -757,10 +1153,19 @@ pub(crate) mod tests {
             InstrumentFamily::Share => unreachable!(),
         };
         let order = PreparedOrder::prepare(
-            "account", UUID4::new(), ClientOrderId::from("client"), &verified, &terms,
-            OrderSide::Buy, OrderInstruction::LimitDay, Decimal::from(20),
-            Some(Decimal::new(native_price_cents, 2)), 11_u64.into(), 5,
-        ).unwrap();
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("client"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::new(native_price_cents, 2)),
+            11_u64.into(),
+            5,
+        )
+        .unwrap();
         let body = order.request_body().unwrap();
         assert_eq!(body["quantity"], json!("2"));
         assert_eq!(body["priceType"], json!(price_type));
@@ -768,34 +1173,37 @@ pub(crate) mod tests {
         assert_eq!(body["confirmMarginTrade"], json!(false));
     }
 
-    #[test]
+    #[rstest::rstest]
     fn remaining_buy_notional_uses_security_units_and_exact_limit_price() {
         let order = prepared();
         let (mut verified, _) = fixture();
         let value = json!({"orderId":"venue","orderRequestId":order.request_id.to_string(),
             "instrumentUid":"uid","executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
             "lotsRequested":"2","lotsExecuted":"1","direction":"ORDER_DIRECTION_BUY","orderType":"ORDER_TYPE_LIMIT"});
-        let mut obs = BrokerOrderObservation::decode(&order,value,12_u64.into()).unwrap();
-        assert_eq!(order.remaining_spot_buy_notional(&obs,&verified).unwrap(),1_002_500_000_000);
-        verified.manifest.mapping.lot_size=1;
-        assert!(order.remaining_spot_buy_notional(&obs,&verified).is_err());
-        verified.manifest.mapping.lot_size=10;
-        obs.status=BrokerOrderStatus::Cancelled;
-        assert!(order.remaining_spot_buy_notional(&obs,&verified).is_err());
+        let mut obs = BrokerOrderObservation::decode(&order, value, 12_u64.into()).unwrap();
+        assert_eq!(
+            order.remaining_spot_buy_notional(&obs, &verified).unwrap(),
+            1_002_500_000_000
+        );
+        verified.manifest.mapping.lot_size = 1;
+        assert!(order.remaining_spot_buy_notional(&obs, &verified).is_err());
+        verified.manifest.mapping.lot_size = 10;
+        obs.status = BrokerOrderStatus::Cancelled;
+        assert!(order.remaining_spot_buy_notional(&obs, &verified).is_err());
     }
 
-    #[test]
+    #[rstest::rstest]
     fn aggregate_response_never_becomes_synthetic_fills() {
         let order = prepared();
         let value = json!({"orderId":"venue","orderRequestId":order.request_id.to_string(),
             "instrumentUid":"uid","executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
             "lotsRequested":"2","lotsExecuted":"1","direction":"ORDER_DIRECTION_BUY","orderType":"ORDER_TYPE_LIMIT",
             "initialCommission":{"currency":"rub","units":"3"}});
-        let obs = BrokerOrderObservation::decode(&order,value.clone(),12_u64.into()).unwrap();
+        let obs = BrokerOrderObservation::decode(&order, value.clone(), 12_u64.into()).unwrap();
         assert!(!obs.stages_complete());
         assert!(obs.actual_commission.is_none());
         let mut wrong = value;
         wrong["lotsExecuted"] = json!("3");
-        assert!(BrokerOrderObservation::decode(&order,wrong,12_u64.into()).is_err());
+        assert!(BrokerOrderObservation::decode(&order, wrong, 12_u64.into()).is_err());
     }
 }

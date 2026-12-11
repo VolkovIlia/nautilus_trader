@@ -933,7 +933,11 @@ impl LiveNode {
     async fn perform_startup_reconciliation(&mut self) -> anyhow::Result<()> {
         if !self.config.exec_engine.reconciliation {
             anyhow::ensure!(
-                self.kernel.exec_engine.borrow().retained_execution_fact_sources().is_empty(),
+                self.kernel
+                    .exec_engine
+                    .borrow()
+                    .retained_execution_fact_sources()
+                    .is_empty(),
                 "startup reconciliation is required for retained execution facts",
             );
             log::info!("Startup reconciliation disabled");
@@ -959,6 +963,7 @@ impl LiveNode {
         let start = dst::time::Instant::now();
         let client_ids = self.kernel.exec_engine.borrow().client_ids();
         let mut complete_sources = HashSet::new();
+
         for client_id in client_ids {
             Self::check_startup_callbacks()?;
 
@@ -989,14 +994,20 @@ impl LiveNode {
 
             if let Some(opening) = client.startup_account() {
                 let account_id = client.account_id();
-                anyhow::ensure!(opening.account.id() == account_id, "opening account scope mismatch");
+                anyhow::ensure!(
+                    opening.account.id() == account_id,
+                    "opening account scope mismatch"
+                );
                 let cache = self.kernel.cache();
                 let mut cache = cache.try_borrow_mut()?;
                 anyhow::ensure!(
                     cache.account(&account_id).is_none()
-                        && cache.positions(None, None, None, Some(&account_id), None).is_empty(),
+                        && cache
+                            .positions(None, None, None, Some(&account_id), None)
+                            .is_empty(),
                     "opening state requires an uninitialized native account"
                 );
+
                 for position in &opening.positions {
                     anyhow::ensure!(
                         position.account_id == account_id
@@ -1005,12 +1016,15 @@ impl LiveNode {
                         "opening position scope or identity conflict"
                     );
                 }
+
                 for instrument in opening.instruments {
                     use nautilus_model::instruments::Instrument;
+
                     if cache.instrument(&instrument.id()).is_none() {
                         cache.add_instrument(instrument)?;
                     }
                 }
+
                 for position in &opening.positions {
                     cache.add_position_without_order(position, client.oms_type())?;
                 }
@@ -1020,22 +1034,36 @@ impl LiveNode {
             if let Some(instrument) = bond_client.reported_bond_instrument() {
                 let mut risk = self.kernel.risk_engine.borrow_mut();
                 if !risk.has_bond_submit_route(instrument) {
-                    risk.register_bond_submit_route(instrument, std::rc::Rc::new(move |risk, cmd| {
-                        let economics = bond_client.reported_bond_order_economics(cmd)?;
-                        risk.submit_reported_bond(cmd, bond_client.client_id(), bond_client.account_id(), economics)
-                    }))?;
+                    risk.register_bond_submit_route(
+                        instrument,
+                        std::rc::Rc::new(move |risk, cmd| {
+                            let economics = bond_client.reported_bond_order_economics(cmd)?;
+                            risk.submit_reported_bond(
+                                cmd,
+                                bond_client.client_id(),
+                                bond_client.account_id(),
+                                economics,
+                            )
+                        }),
+                    )?;
                 }
             }
 
             // A refreshed retained-order journal is useful evidence, but
             // cannot replace complete broker account reconciliation.
             let remaining = if self.config.exec_engine.load_cache {
-                let recovery = dst::time::timeout(remaining, client.generate_retained_execution_recovery())
-                    .await
-                    .map_err(|_| anyhow::anyhow!(
+                let recovery = dst::time::timeout(
+                    remaining,
+                    client.generate_retained_execution_recovery(),
+                )
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
                         "Startup reconciliation timeout while refreshing journal from {client_id}"
-                    ))?
-                    .with_context(|| format!("Failed to refresh retained journal from {client_id}"))?;
+                    )
+                })?
+                .with_context(|| format!("Failed to refresh retained journal from {client_id}"))?;
+
                 if let Some(recovery) = recovery {
                     let count = recovery.facts.len();
                     // Recover the missing acceptance before applying real
@@ -1043,51 +1071,90 @@ impl LiveNode {
                     // external order or infer a fill.
                     while drain_callback_batch()? {}
                     Self::check_startup_callbacks()?;
+
                     if let Some(orders) = &recovery.orders {
-                        self.kernel.exec_engine.borrow_mut()
+                        self.kernel
+                            .exec_engine
+                            .borrow_mut()
                             .recover_retained_order_acceptance(client_id, orders, &recovery.facts)
-                            .with_context(|| format!("Failed to recover retained order acceptance from {client_id}"))?;
+                            .with_context(|| {
+                                format!(
+                                    "Failed to recover retained order acceptance from {client_id}"
+                                )
+                            })?;
+
                         while drain_callback_batch()? {}
                         Self::check_startup_callbacks()?;
                     }
-                    self.kernel.exec_engine.borrow_mut()
+                    self.kernel
+                        .exec_engine
+                        .borrow_mut()
                         .recover_retained_execution_source(client_id, recovery.facts)
-                        .with_context(|| format!("Failed to recover retained executions from {client_id}"))?;
+                        .with_context(|| {
+                            format!("Failed to recover retained executions from {client_id}")
+                        })?;
+
                     while drain_callback_batch()? {}
                     Self::check_startup_callbacks()?;
+
                     if let Some(orders) = &recovery.orders {
-                        self.kernel.exec_engine.borrow_mut()
+                        self.kernel
+                            .exec_engine
+                            .borrow_mut()
                             .recover_retained_order_terminal(client_id, orders)
-                            .with_context(|| format!("Failed to finalize retained order lifecycle from {client_id}"))?;
+                            .with_context(|| {
+                                format!(
+                                    "Failed to finalize retained order lifecycle from {client_id}"
+                                )
+                            })?;
+
                         while drain_callback_batch()? {}
                         Self::check_startup_callbacks()?;
                     }
+
                     for delivery in &recovery.option_deliveries {
-                        self.kernel.exec_engine.borrow()
-                            .recover_reported_option_delivery(client_id, client.account_id(), delivery)
-                            .with_context(|| format!("Failed to recover option delivery from {client_id}"))?;
+                        self.kernel
+                            .exec_engine
+                            .borrow()
+                            .recover_reported_option_delivery(
+                                client_id,
+                                client.account_id(),
+                                delivery,
+                            )
+                            .with_context(|| {
+                                format!("Failed to recover option delivery from {client_id}")
+                            })?;
+
                         while drain_callback_batch()? {}
                         Self::check_startup_callbacks()?;
                     }
                     log::info!("Recovered {count} retained journal executions for {client_id}");
 
-                    let remaining = timeout.checked_sub(start.elapsed())
+                    let remaining = timeout
+                        .checked_sub(start.elapsed())
                         .filter(|duration| !duration.is_zero())
                         .ok_or_else(|| anyhow::anyhow!("Startup reconciliation timeout reached"))?;
                     let cash = dst::time::timeout(remaining, client.generate_startup_cash_state())
                         .await
-                        .with_context(|| format!("Startup cash reconciliation timed out for {client_id}"))?
-                        .with_context(|| format!("Failed to reconcile opening cash for {client_id}"))?;
+                        .with_context(|| {
+                            format!("Startup cash reconciliation timed out for {client_id}")
+                        })?
+                        .with_context(|| {
+                            format!("Failed to reconcile opening cash for {client_id}")
+                        })?;
+
                     if let Some(state) = cash {
                         anyhow::ensure!(
                             state.account_id == client.account_id() && state.is_reported,
                             "startup cash update is outside the broker account scope"
                         );
                         self.kernel.portfolio.borrow_mut().update_account(&state);
+
                         while drain_callback_batch()? {}
                         Self::check_startup_callbacks()?;
                     }
-                    let remaining = timeout.checked_sub(start.elapsed())
+                    let remaining = timeout
+                        .checked_sub(start.elapsed())
                         .filter(|duration| !duration.is_zero())
                         .ok_or_else(|| anyhow::anyhow!("Startup reconciliation timeout reached"))?;
                     let verified = dst::time::timeout(
@@ -1099,13 +1166,15 @@ impl LiveNode {
                         "Startup reconciliation timeout while checking financial state from {client_id}"
                     ))?
                     .with_context(|| format!("Failed to verify retained financial state from {client_id}"))?;
+
                     if verified {
                         log::info!("Verified scoped native financial inventory for {client_id}");
                     }
                     // Scoped financial verification does not establish full
                     // account history or remove the mass-status requirement.
                 }
-                timeout.checked_sub(start.elapsed())
+                timeout
+                    .checked_sub(start.elapsed())
                     .filter(|duration| !duration.is_zero())
                     .ok_or_else(|| anyhow::anyhow!("Startup reconciliation timeout reached"))?
             } else {
@@ -1124,12 +1193,19 @@ impl LiveNode {
 
             match mass_status_result {
                 Ok(Some(mass_status)) => {
-                    let validation = self.kernel.exec_engine.borrow()
+                    let validation = self
+                        .kernel
+                        .exec_engine
+                        .borrow()
                         .validate_execution_fact_mass_status(client_id, &mass_status);
                     if validation.is_ok() {
                         complete_sources.insert(client_id);
-                    } else if self.kernel.exec_engine.borrow()
-                        .retained_execution_fact_sources().contains(&client_id)
+                    } else if self
+                        .kernel
+                        .exec_engine
+                        .borrow()
+                        .retained_execution_fact_sources()
+                        .contains(&client_id)
                     {
                         validation?;
                     }
@@ -1152,24 +1228,50 @@ impl LiveNode {
         // portfolio initialization and before strategies can submit orders.
         if self.config.exec_engine.load_cache {
             Self::check_startup_callbacks()?;
-            let sources = self.kernel.exec_engine.borrow().retained_execution_fact_sources();
+            let sources = self
+                .kernel
+                .exec_engine
+                .borrow()
+                .retained_execution_fact_sources();
             anyhow::ensure!(
                 sources.is_subset(&complete_sources),
                 "missing complete broker startup reconciliation for retained execution sources: {:?}",
                 sources.difference(&complete_sources).collect::<Vec<_>>(),
             );
-            self.kernel.exec_engine.borrow_mut().retry_recovered_execution_facts();
+            self.kernel
+                .exec_engine
+                .borrow_mut()
+                .retry_recovered_execution_facts();
+
             while drain_callback_batch()? {}
             Self::check_startup_callbacks()?;
-            self.kernel.exec_engine.borrow().verify_recovered_execution_facts()
-                .context("Recovered execution evidence is inconsistent; refusing trading startup")?;
-            self.kernel.exec_engine.borrow().repair_recovered_financial_projections()
-                .context("Failed to repair recovered financial projections; refusing trading startup")?;
+            self.kernel
+                .exec_engine
+                .borrow()
+                .verify_recovered_execution_facts()
+                .context(
+                    "Recovered execution evidence is inconsistent; refusing trading startup",
+                )?;
+            self.kernel
+                .exec_engine
+                .borrow()
+                .repair_recovered_financial_projections()
+                .context(
+                    "Failed to repair recovered financial projections; refusing trading startup",
+                )?;
+
             while drain_callback_batch()? {}
             Self::check_startup_callbacks()?;
-            self.kernel.exec_engine.borrow().verify_recovered_execution_facts()
+            self.kernel
+                .exec_engine
+                .borrow()
+                .verify_recovered_execution_facts()
                 .context("Recovered execution evidence changed during financial repair")?;
-            let sources = self.kernel.exec_engine.borrow().retained_execution_fact_sources();
+            let sources = self
+                .kernel
+                .exec_engine
+                .borrow()
+                .retained_execution_fact_sources();
             anyhow::ensure!(
                 sources.is_subset(&complete_sources),
                 "execution fact sources changed without complete startup reconciliation",
@@ -2374,7 +2476,10 @@ impl LiveNode {
     async fn connect_exec_clients(&mut self, deadline: dst::time::Instant) -> anyhow::Result<()> {
         // The cache factory has already been installed. Never connect a live
         // fact-gated client with only a volatile or queued-only backing.
-        self.kernel.exec_engine().borrow().validate_live_execution_fact_backing()?;
+        self.kernel
+            .exec_engine()
+            .borrow()
+            .validate_live_execution_fact_backing()?;
         let connect = live_timeout_at(deadline, self.kernel.connect_exec_clients());
 
         let result = match self.runner.as_mut() {

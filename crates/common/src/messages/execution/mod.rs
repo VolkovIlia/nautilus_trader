@@ -16,8 +16,8 @@
 //! Execution specific messages such as order commands.
 
 pub mod bond;
-pub mod futures;
 pub mod cancel;
+pub mod futures;
 pub mod modify;
 pub mod query;
 pub mod report;
@@ -63,13 +63,18 @@ impl ExecutionFactBatch {
     /// # Errors
     /// Rejects invalid facts and duplicate trade identities.
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.facts.is_empty() && self.facts.len() <= 4096,
-            "invalid execution fact batch size");
+        anyhow::ensure!(
+            !self.facts.is_empty() && self.facts.len() <= 4096,
+            "invalid execution fact batch size"
+        );
         let mut seen = std::collections::HashSet::new();
+
         for fact in &self.facts {
             fact.validate()?;
-            anyhow::ensure!(seen.insert((fact.account_id, fact.instrument_id, fact.trade_id)),
-                "duplicate execution fact identity");
+            anyhow::ensure!(
+                seen.insert((fact.account_id, fact.instrument_id, fact.trade_id)),
+                "duplicate execution fact identity"
+            );
         }
         Ok(())
     }
@@ -95,7 +100,12 @@ impl Display for ExecutionReport {
         match self {
             Self::Order(report) => write!(f, "{report}"),
             Self::Fill(report) => write!(f, "{report}"),
-            Self::Facts(batch) => write!(f, "ExecutionFacts(client={}, count={})", batch.client_id, batch.facts.len()),
+            Self::Facts(batch) => write!(
+                f,
+                "ExecutionFacts(client={}, count={})",
+                batch.client_id,
+                batch.facts.len()
+            ),
             Self::OrderWithFills(report, fills) => {
                 write!(f, "OrderWithFills(order={report}, fills=[")?;
 

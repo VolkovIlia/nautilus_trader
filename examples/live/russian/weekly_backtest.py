@@ -18,39 +18,41 @@
 
 import argparse
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
-from statistics import mean, median
+from statistics import mean
+from statistics import median
+
+from weekly_catalog import bar_type
+from weekly_strategy import MOSCOW
+from weekly_strategy import RUB
+from weekly_strategy import WeeklyCash
+from weekly_strategy import WeeklyCashConfig
 
 from nautilus_trader.analysis.tearsheet import create_tearsheet
 from nautilus_trader.backtest import BacktestNode
 from nautilus_trader.common import LogLevel
-from nautilus_trader.config import (
-    BacktestDataConfig,
-    BacktestEngineConfig,
-    BacktestRunConfig,
-    BacktestVenueConfig,
-    DataCatalogConfig,
-    LoggerConfig,
-)
-from nautilus_trader.execution import (
-    DefaultFillModel,
-    MakerTakerFeeModel,
-    StaticLatencyModel,
-)
-from nautilus_trader.model import (
-    AccountType,
-    BookType,
-    InstrumentId,
-    NautilusDataType,
-    OmsType,
-    Venue,
-)
-from weekly_catalog import bar_type
-from weekly_strategy import MOSCOW, RUB, WeeklyCash, WeeklyCashConfig
+from nautilus_trader.config import BacktestDataConfig
+from nautilus_trader.config import BacktestEngineConfig
+from nautilus_trader.config import BacktestRunConfig
+from nautilus_trader.config import BacktestVenueConfig
+from nautilus_trader.config import DataCatalogConfig
+from nautilus_trader.config import LoggerConfig
+from nautilus_trader.execution import DefaultFillModel
+from nautilus_trader.execution import MakerTakerFeeModel
+from nautilus_trader.execution import StaticLatencyModel
+from nautilus_trader.model import AccountType
+from nautilus_trader.model import BookType
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import NautilusDataType
+from nautilus_trader.model import OmsType
+from nautilus_trader.model import Venue
+
 
 STARTING_CASH = Decimal(300000)
+
 SIGNALS = (
     ("passive", 8, 24),
     ("trend", 8, 32),
@@ -85,6 +87,7 @@ def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None):
     start, end = window
     symbol = InstrumentId.from_str(instrument)
     instrument_bars = bar_type(symbol)
+
     venue = BacktestVenueConfig(
         name="MOEX",
         oms_type=OmsType.NETTING,
@@ -99,6 +102,7 @@ def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None):
         fill_model=DefaultFillModel(prob_slippage=1.0, random_seed=42),
         latency_model=StaticLatencyModel(base_latency_nanos=1_000_000_000),
     )
+
     data = BacktestDataConfig(
         data_type=NautilusDataType.Bar,
         catalog=DataCatalogConfig(path=str(catalog), read_only=True),
@@ -107,6 +111,7 @@ def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None):
         start_time=ns(instant(start) - timedelta(days=14)),
         end_time=ns(instant(end, 19)),
     )
+
     run = BacktestRunConfig(
         venues=[venue],
         data=[data],
@@ -114,6 +119,7 @@ def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None):
         dispose_on_completion=False,
         engine=BacktestEngineConfig(logging=LoggerConfig(stdout_level=LogLevel.ERROR)),
     )
+
     strategy = WeeklyCash(
         WeeklyCashConfig(
             instrument_id=symbol,
@@ -125,36 +131,35 @@ def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None):
             final_exit=ns(instant(end, 16)),
         )
     )
+
     node = BacktestNode(configs=[run])
     try:
         node.build()
         node.add_strategy(run.id, strategy)
         (result,) = node.run()
+
         if strategy.failure:
-            raise RuntimeError(
-                f"{instrument} strategy callback failed"
-            ) from strategy.failure
+            raise RuntimeError(f"{instrument} strategy callback failed") from strategy.failure
         cache = node.get_engine_cache(run.id)
         portfolio = node.get_engine_portfolio(run.id)
         account = portfolio.account(Venue("MOEX"))
         actual = account.balance_total(RUB).as_decimal()
+
         if (
             cache.positions_open(instrument_id=symbol)
             or cache.orders_open(instrument_id=symbol)
             or strategy.denied_orders
             or not result.iterations
         ):
-            raise RuntimeError(
-                f"{instrument} has an incomplete or rejected cycle on {end}"
-            )
+            raise RuntimeError(f"{instrument} has an incomplete or rejected cycle on {end}")
+
         if path is not None:
             node.generate_fills_report(run.id).to_csv(path / f"{start}-fills.csv")
             node.generate_account_report(run.id, Venue("MOEX")).to_csv(
                 path / f"{start}-account.csv"
             )
-            node.generate_positions_report(run.id).to_csv(
-                path / f"{start}-positions.csv"
-            )
+            node.generate_positions_report(run.id).to_csv(path / f"{start}-positions.csv")
+
             if result.total_positions:
                 create_tearsheet(
                     result,
@@ -163,6 +168,7 @@ def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None):
                     currency=RUB,
                     node=node,
                 )
+
         return {
             "window": list(window),
             "instrument": instrument,
@@ -193,6 +199,7 @@ def research(data, reports, instruments):
     reports.mkdir(mode=0o700, exist_ok=True)
     catalog = data / "catalog"
     rankings = []
+
     for instrument in instruments:
         for signal, fast, slow in SIGNALS:
             try:
@@ -204,6 +211,7 @@ def research(data, reports, instruments):
                 print("excluded", instrument, signal, fast, slow, err, flush=True)
                 continue
             net = [Decimal(fold["net_pnl_rub"]) for fold in folds]
+
             row = {
                 "instrument": instrument,
                 "signal": signal,
@@ -215,6 +223,7 @@ def research(data, reports, instruments):
                 "positive_folds": sum(value > 0 for value in net),
                 "folds": folds,
             }
+
             rankings.append(row)
             print(
                 instrument,
@@ -233,6 +242,7 @@ def research(data, reports, instruments):
         ),
         reverse=True,
     )
+
     if not rankings:
         raise RuntimeError("no strategies ran successfully")
     write(reports / "training.json", rankings)
@@ -241,6 +251,7 @@ def research(data, reports, instruments):
         reports / "frozen.json",
         {key: candidate[key] for key in ("instrument", "signal", "fast", "slow")},
     )
+
     for name, fee in (("base", Decimal("0.0005")), ("stress", fees)):
         audit = reports / name
         audit.mkdir(mode=0o700)
@@ -286,6 +297,7 @@ if __name__ == "__main__":
         if args.instrument not in universe:
             parser.error("instrument absent from the capture")
         universe = [args.instrument]
+
     if args.smoke:
         print(
             run_fold(

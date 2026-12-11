@@ -1013,7 +1013,7 @@ impl OmsType {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl OptionKind {
-    /// The kind of option contract.
+    /// Underlying direction and exercise timing are explicit.
     #[new]
     fn py_new(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Self> {
         let t = Self::type_object(py);

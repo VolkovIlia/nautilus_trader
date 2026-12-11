@@ -44,6 +44,7 @@ impl ClassCut {
         if !self.evidence.is_empty() {
             info.push((ACCOUNT_EVIDENCE.to_owned(), json!(self.evidence)));
         }
+
         if let Some(margin) = &self.futures_margin {
             info.push((
                 "tbank.futures_margin.v1".to_owned(),
@@ -145,6 +146,7 @@ impl ClassScope {
         let mut executions = Vec::new();
         let mut operations = BTreeMap::new();
         let operations_at = clock();
+
         for row in crate::reconciliation::account_operations(
             client,
             owner.journal().account(),
@@ -168,6 +170,7 @@ impl ClassScope {
             );
         }
         let mut matched_ids = HashSet::new();
+
         for request in requests {
             let observation = owner.recover(request).await?;
             let order = owner
@@ -220,10 +223,12 @@ impl ClassScope {
         let mut deposit_cash = Decimal::ZERO;
         let mut evidence = BTreeMap::new();
         let mut delivery = None;
+
         for (id, row) in &operations {
             if matched_ids.contains(id) {
                 continue;
             }
+
             if row["type"] == "OPERATION_TYPE_INPUT" {
                 let amount = crate::live_instruments::money(&row["payment"], Currency::RUB())?;
                 ensure!(
@@ -246,6 +251,7 @@ impl ClassScope {
                 posted_cash = posted_cash
                     .checked_add(posting.amount_nanos)
                     .context("lifecycle cash overflow")?;
+
                 if let Some(expiration) = posting.delivery {
                     ensure!(
                         delivery.replace(expiration).is_none(),
@@ -259,6 +265,7 @@ impl ClassScope {
             deposit_cash.scale() == 9 && initial_cash == deposit_cash.mantissa(),
             "opening class cash differs from confirmed deposits"
         );
+
         for execution in &executions {
             if let Some(interest) = execution.accrued_interest {
                 evidence.insert(
@@ -277,6 +284,7 @@ impl ClassScope {
             "broker order inventory changed during reconciliation"
         );
         let (mut cash, mut units) = exact_ledger(initial_cash, &mut executions)?;
+
         if let Some(expiration) = &delivery {
             ensure!(
                 units == expiration.signed_qty
@@ -307,7 +315,7 @@ impl ClassScope {
             orders,
             facts: executions
                 .into_iter()
-                .map(|execution| fact(execution.fill))
+                .map(|execution| fact(&execution.fill))
                 .collect(),
             units,
             balances,
@@ -345,6 +353,7 @@ impl ClassScope {
             "unscoped broker wallet"
         );
         let mut balances = vec![balance(rub_currency, rub, locked)?];
+
         if let Some(asset) = self.asset_wallet {
             inventory.verify_positions(&HashMap::new())?;
             let mapping = &self.verified.manifest.mapping;
@@ -379,6 +388,7 @@ fn exact_ledger(
     let mut cash = initial;
     let mut quantity = Decimal::ZERO;
     let mut seen = HashSet::new();
+
     for execution in executions {
         let fill = &execution.fill;
         ensure!(
@@ -411,7 +421,7 @@ fn exact_ledger(
     Ok((cash, quantity))
 }
 
-pub(crate) fn fact(fill: nautilus_model::reports::FillReport) -> ExecutionFillFact {
+pub(crate) fn fact(fill: &nautilus_model::reports::FillReport) -> ExecutionFillFact {
     ExecutionFillFact {
         account_id: fill.account_id,
         instrument_id: fill.instrument_id,

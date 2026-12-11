@@ -2,27 +2,45 @@
 //! No broker RPC is performed while waiting for the journal lock. Each reader
 //! has a bounded persistence wait. Losing any required reader invalidates the generation.
 
-use std::{sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}},time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
 use anyhow::{Context, ensure};
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::identifiers::AccountId;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use crate::{execution::SandboxOrderClient,private_stream::{PrivateOrderStream,PrivateTradeStream},financial_stream::FinancialStream, provider::VerifiedInstrument};
 
-const MAX_PERSISTENCE_WAIT:Duration=Duration::from_secs(15);
+use crate::{
+    execution::SandboxOrderClient,
+    financial_stream::FinancialStream,
+    private_stream::{PrivateOrderStream, PrivateTradeStream},
+    provider::VerifiedInstrument,
+};
 
-#[derive(Debug,Default)]
-struct HealthState{active:AtomicBool,reconciled:AtomicBool,pending:AtomicUsize}
-#[derive(Clone,Debug,Default)]
+const MAX_PERSISTENCE_WAIT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Default)]
+struct HealthState {
+    active: AtomicBool,
+    reconciled: AtomicBool,
+    pending: AtomicUsize,
+}
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PrivateHealth(Arc<HealthState>);
-impl PrivateHealth{
+impl PrivateHealth {
     pub(crate) fn is_active(&self) -> bool {
         self.0.active.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_healthy(&self) -> bool {
-        self.is_active() && self.0.reconciled.load(Ordering::Acquire)
+        self.is_active()
+            && self.0.reconciled.load(Ordering::Acquire)
             && self.0.pending.load(Ordering::Acquire) == 0
     }
     pub(crate) fn clear(&self) {
@@ -34,56 +52,67 @@ impl PrivateHealth{
         self.0.reconciled.store(reconciled, Ordering::Release);
         self.0.active.store(true, Ordering::Release);
     }
-    fn pending(&self)->Pending{
-        self.0.pending.fetch_add(1,Ordering::AcqRel);
+    fn pending(&self) -> Pending {
+        self.0.pending.fetch_add(1, Ordering::AcqRel);
         Pending(self.clone())
     }
 }
 struct Pending(PrivateHealth);
-impl Drop for Pending{
-    fn drop(&mut self){self.0.0.pending.fetch_sub(1,Ordering::AcqRel);}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.0.pending.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 // Created before the task is submitted, so even an unpolled or aborted task
 // invalidates its generation when its future is dropped.
 struct Lease(PrivateHealth);
-impl Drop for Lease{
-    fn drop(&mut self){self.0.clear();}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
 }
 
-pub(crate) fn supervise(owner:Arc<Mutex<SandboxOrderClient>>,
-    mut trades:PrivateTradeStream,mut orders:PrivateOrderStream,
+pub(crate) fn supervise(
+    owner: Arc<Mutex<SandboxOrderClient>>,
+    mut trades: PrivateTradeStream,
+    mut orders: PrivateOrderStream,
     financial_streams: Option<(FinancialStream, FinancialStream)>,
-    health:PrivateHealth,cancel:CancellationToken,reconciled:bool)->impl Future<Output=()>+Send{
+    health: PrivateHealth,
+    cancel: CancellationToken,
+    reconciled: bool,
+) -> impl Future<Output = ()> + Send {
     health.activate(reconciled);
-    let lease=Lease(health.clone());
-    async move{
-        let _lease=lease;
-        let trade_owner=Arc::clone(&owner);
-        let trade_health=health.clone();
-        let trade_reader=async move{
-            loop{
-                let batch=trades.next_batch().await?;
-                let _pending=trade_health.pending();
-                let mut journal=tokio::time::timeout(MAX_PERSISTENCE_WAIT,trade_owner.lock()).await
+    let lease = Lease(health.clone());
+    async move {
+        let _lease = lease;
+        let trade_owner = Arc::clone(&owner);
+        let trade_health = health.clone();
+        let trade_reader = async move {
+            loop {
+                let batch = trades.next_batch().await?;
+                let _pending = trade_health.pending();
+                let mut journal = tokio::time::timeout(MAX_PERSISTENCE_WAIT, trade_owner.lock())
+                    .await
                     .context("private trade journal backpressure exceeded")?;
                 journal.retain_private_trade(batch)?;
             }
             #[allow(unreachable_code)]
-            Ok::<(),anyhow::Error>(())
+            Ok::<(), anyhow::Error>(())
         };
-        let order_owner=Arc::clone(&owner);
-        let order_health=health.clone();
-        let order_reader=async move{
-            loop{
-                let state=orders.next_state().await?;
-                let _pending=order_health.pending();
-                let mut journal=tokio::time::timeout(MAX_PERSISTENCE_WAIT,order_owner.lock()).await
+        let order_owner = Arc::clone(&owner);
+        let order_health = health.clone();
+        let order_reader = async move {
+            loop {
+                let state = orders.next_state().await?;
+                let _pending = order_health.pending();
+                let mut journal = tokio::time::timeout(MAX_PERSISTENCE_WAIT, order_owner.lock())
+                    .await
                     .context("private order journal backpressure exceeded")?;
                 journal.retain_private_order(state)?;
             }
             #[allow(unreachable_code)]
-            Ok::<(),anyhow::Error>(())
+            Ok::<(), anyhow::Error>(())
         };
         let financial_reader = async {
             let Some((positions, portfolio)) = financial_streams else {
@@ -94,14 +123,15 @@ pub(crate) fn supervise(owner:Arc<Mutex<SandboxOrderClient>>,
                 result = retain_financial(&owner, &health, portfolio) => result,
             }
         };
-        let result=tokio::select!{
+        let result = tokio::select! {
             biased;
             ()=cancel.cancelled()=>return,
             result=trade_reader=>result,
             result=order_reader=>result,
             result=financial_reader=>result,
         };
-        if let Err(error)=result{
+
+        if let Err(error) = result {
             log::warn!("T-Bank private observation generation invalidated: {error:#}");
         }
     }
@@ -119,7 +149,17 @@ pub(crate) struct RestPrivateRecovery {
 
 impl RestPrivateRecovery {
     pub(crate) async fn run(self, trades: PrivateTradeStream, orders: PrivateOrderStream) {
-        supervise(self.owner.clone(), trades, orders, None, self.health.clone(), self.cancel.clone(), true).await;
+        supervise(
+            self.owner.clone(),
+            trades,
+            orders,
+            None,
+            self.health.clone(),
+            self.cancel.clone(),
+            true,
+        )
+        .await;
+
         loop {
             tokio::select! {
                 biased;
@@ -131,6 +171,7 @@ impl RestPrivateRecovery {
                 () = self.cancel.cancelled() => return,
                 result = self.reconnect() => result,
             };
+
             if let Err(error) = result {
                 log::warn!("T-Bank sandbox private reconnection deferred: {error:#}");
             }
@@ -145,7 +186,13 @@ impl RestPrivateRecovery {
         orders.acknowledge().await?;
         trades.acknowledge(&orders).await?;
         let mut reader = std::pin::pin!(supervise(
-            self.owner.clone(), trades, orders, None, self.health.clone(), self.cancel.clone(), false,
+            self.owner.clone(),
+            trades,
+            orders,
+            None,
+            self.health.clone(),
+            self.cancel.clone(),
+            false,
         ));
         tokio::select! {
             biased;
@@ -160,7 +207,10 @@ impl RestPrivateRecovery {
 
     async fn verify_inventory(&self) -> anyhow::Result<()> {
         let mut owner = self.owner.lock().await;
-        ensure!(owner.account_access().await?.full_access, "sandbox full access required");
+        ensure!(
+            owner.account_access().await?.full_access,
+            "sandbox full access required"
+        );
         owner
             .verify_delayed_order_acknowledgement(&self.instruments, self.max_pages)
             .await?;
@@ -169,24 +219,37 @@ impl RestPrivateRecovery {
         let before = owner.account_observation(&self.instruments).await?;
         let active = owner.active_requests().await?;
         let mut retained = std::collections::HashSet::new();
+
         for id in owner.journal().requests() {
             let observation = owner.recover(id).await?;
             if !observation.status.is_terminal() {
                 retained.insert(id.to_string());
             } else if observation.lots_executed > 0 {
-                let intent = owner.journal().order(id).context("missing retained order")?;
-                let verified = self.instruments.iter()
+                let intent = owner
+                    .journal()
+                    .order(id)
+                    .context("missing retained order")?;
+                let verified = self
+                    .instruments
+                    .iter()
                     .find(|i| i.manifest.mapping.instrument == intent.instrument())
                     .context("missing retained order instrument")?;
-                owner.fills_for_observation(self.account, id, &observation, verified, self.max_pages).await?;
+                owner
+                    .fills_for_observation(self.account, id, &observation, verified, self.max_pages)
+                    .await?;
             }
         }
         let after = owner.account_observation(&self.instruments).await?;
-        ensure!(active == retained && owner.active_requests().await? == active,
-            "broker active inventory changed during reconnection");
+        ensure!(
+            active == retained && owner.active_requests().await? == active,
+            "broker active inventory changed during reconnection"
+        );
         owner.verify_no_stops().await?;
         before.verify_convergence(
-            &after, get_atomic_clock_realtime().get_time_ns(), self.max_age, self.max_age,
+            &after,
+            get_atomic_clock_realtime().get_time_ns(),
+            self.max_age,
+            self.max_age,
         )?;
         owner.journal().verify_private_recovery_inventory()?;
         Ok(())
@@ -209,16 +272,16 @@ async fn retain_financial(
 }
 
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
-    #[test]
-    fn generation_lease_clears_health_on_drop(){
-        let health=PrivateHealth::default();
+    #[rstest::rstest]
+    fn generation_lease_clears_health_on_drop() {
+        let health = PrivateHealth::default();
         assert!(!health.is_healthy());
         health.activate(true);
-        let lease=Lease(health.clone());
+        let lease = Lease(health.clone());
         assert!(health.is_healthy());
-        let pending=health.pending();
+        let pending = health.pending();
         assert!(health.is_active());
         assert!(!health.is_healthy());
         drop(pending);

@@ -1,4 +1,4 @@
-//! LiveNode execution for one explicitly verified non-equity sandbox instrument.
+//! `LiveNode` execution for one explicitly verified non-equity sandbox instrument.
 
 use std::{
     cell::{Cell, RefCell},
@@ -125,6 +125,7 @@ impl ClassExecutionClient {
             cut,
             false,
         )?;
+
         if require_cash {
             let balances = native.balances();
             ensure!(
@@ -186,6 +187,7 @@ impl ClassExecutionClient {
             .scope
             .reconcile(&self.client, &mut *self.owner.lock().await, self.account)
             .await?;
+
         if let Some(retained) = self.get_account().and_then(|account| account.last_event()) {
             cut.verify_evidence(&retained)?;
         }
@@ -211,6 +213,7 @@ fn native_inventory(
             && native.base_currency() == scope.base_currency(),
         "scoped native account configuration mismatch"
     );
+
     if let Some(retained) = native.last_event() {
         cut.verify_evidence(&retained)?;
     }
@@ -230,6 +233,7 @@ fn native_inventory(
                     if close.ts_event == delivery.close.ts_event
                         && close.close_price == delivery.close.close_price)
         });
+
         if units == cut.units {
             ensure!(closed, "native option settlement is missing");
         } else {
@@ -245,6 +249,7 @@ fn native_inventory(
             cut.units
         );
     }
+
     for fact in &cut.facts {
         let id = fact
             .client_order_id
@@ -323,6 +328,7 @@ impl LifecyclePoll {
             .spawn_named("tbank-lifecycle-refresh", async move {
                 let result = async {
                     let mut owner = owner.try_lock().context("sandbox order lane busy")?;
+
                     if scope.verified.manifest.family == InstrumentFamily::Bond {
                         scope.verified = client
                             .verify_instrument(&scope.verified.manifest, &scope.book)
@@ -358,9 +364,11 @@ impl LifecyclePoll {
         let last = native
             .last_event()
             .context("missing native account state")?;
+
         if last.ts_event >= cut.at {
             return Ok(());
         }
+
         if let Some(delivery) = &cut.delivery {
             let unsettled = self
                 .cache
@@ -374,6 +382,7 @@ impl LifecyclePoll {
                 )
                 .iter()
                 .any(|position| position.signed_qty > Decimal::ZERO);
+
             if unsettled {
                 // Cash is published on a later pass only after the position close is in the cache.
                 let mut status = ExecutionMassStatus::new(
@@ -489,6 +498,7 @@ impl ExecutionClient for ClassExecutionClient {
     }
     async fn connect(&mut self) -> anyhow::Result<()> {
         ensure!(!self.connected, "sandbox class client is already connected");
+
         if !self.tasks.is_open() {
             self.tasks
                 .finish_shutdown(Duration::from_secs(1), Duration::from_secs(2))
@@ -542,6 +552,7 @@ impl ExecutionClient for ClassExecutionClient {
             "sandbox class account lacks full access"
         );
         let verified = std::slice::from_ref(&self.scope.verified);
+
         if owner.journal().rest_spot_baseline().is_none() {
             ensure!(
                 owner.journal().requests().is_empty(),
@@ -750,6 +761,7 @@ impl ExecutionClient for ClassExecutionClient {
         let ready = Arc::clone(&self.ready);
         let account = self.account;
         let id = self.id;
+
         self.tasks.spawn(async move {
             let mut owner = owner.lock().await;
             let prepared = async {
@@ -812,6 +824,7 @@ impl ExecutionClient for ClassExecutionClient {
                 publish_order(&client, &mut owner, &scope, account, id, request, &sender).await
             }
             .await;
+
             if let Err(error) = result {
                 ready.store(false, Ordering::Release);
                 log::warn!("T-Bank class execution requires reconciliation: {error:#}");
@@ -851,6 +864,7 @@ impl ClassExecutionClient {
         let owner = Arc::clone(&self.owner);
         let account = self.account;
         let id = self.id;
+
         self.tasks.spawn(async move {
             let result = async {
                 let mut owner = owner.lock().await;
@@ -858,12 +872,14 @@ impl ClassExecutionClient {
                     .journal()
                     .request_for_client(order)
                     .context("unknown native class order")?;
+
                 if cancel && !owner.recover(request).await?.status.is_terminal() {
                     owner.cancel(UUID4::new(), request).await?;
                 }
                 publish_order(&client, &mut owner, &scope, account, id, request, &sender).await
             }
             .await;
+
             if let Err(error) = result {
                 log::warn!("T-Bank class order refresh withheld: {error:#}");
             }
@@ -1024,7 +1040,6 @@ fn bond_economics(
     })
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn publish_order(
     client: &TBankClient,
     owner: &mut SandboxOrderClient,
@@ -1054,6 +1069,7 @@ async fn publish_order(
         );
     }
     let mut last = None;
+
     for _ in 0..6 {
         match scope.reconcile(client, owner, account).await {
             Ok(cut) => {
@@ -1068,6 +1084,7 @@ async fn publish_order(
                     .cloned()
                     .map(|fact| fact.into_final_report())
                     .collect::<Result<Vec<_>, _>>()?;
+
                 if !facts.is_empty() {
                     let batch = ExecutionFactBatch {
                         client_id: id,

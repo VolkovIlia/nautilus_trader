@@ -190,7 +190,6 @@ nautilus-deribit = { workspace = true, optional = true, features = ["python"] }
 nautilus-derive = { workspace = true, optional = true, features = ["python"] }
 nautilus-dydx = { workspace = true, optional = true, features = ["python"] }
 nautilus-finfeed = { workspace = true, optional = true, features = ["python"] }
-nautilus-russian = { workspace = true, optional = true, features = ["python"] }
 nautilus-hyperliquid = { workspace = true, optional = true, features = [
   "python",
 ] }
@@ -204,6 +203,7 @@ nautilus-okx = { workspace = true, optional = true, features = ["python"] }
 nautilus-polymarket = { workspace = true, optional = true, features = [
   "python",
 ] }
+nautilus-russian = { workspace = true, optional = true, features = ["python"] }
 nautilus-sandbox = { workspace = true, optional = true, features = ["python"] }
 nautilus-tardis = { workspace = true, optional = true, features = [
   "python",

@@ -78,7 +78,7 @@ pub(crate) struct Posting {
 
 pub(crate) fn timestamp(value: &Value) -> anyhow::Result<UnixNanos> {
     let time: jiff::Timestamp = serde_json::from_value(value.clone())?;
-    Ok(try_datetime_to_unix_nanos(time)?)
+    try_datetime_to_unix_nanos(time)
 }
 
 pub(crate) fn posting(
@@ -140,14 +140,15 @@ fn option_delivery(
     observed: UnixNanos,
     amount: Decimal,
 ) -> anyhow::Result<OptionDelivery> {
+    // The reference expiry can be a date at midnight, while lastTradeDate has a time
+    const DAY_NS: u64 = 86_400_000_000_000;
+
     let manifest = &verified.manifest;
     let reference = &verified.source["instrument"];
     let last_trade = timestamp(&reference["lastTradeDate"])?;
     let expiry = manifest
         .expected_expiry
         .context("missing verified option expiry")?;
-    // The reference expiry can be a date at midnight, while lastTradeDate has a time.
-    const DAY_NS: u64 = 86_400_000_000_000;
     let earliest = UnixNanos::from(expiry.as_u64().saturating_sub(DAY_NS)).max(last_trade);
     ensure!(
         earliest <= at,

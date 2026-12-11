@@ -3645,21 +3645,23 @@ impl ExecutionManager {
                 if batch.validate().is_err() {
                     return;
                 }
+
                 for fact in &batch.facts {
                     let client_order_id = {
                         let cache = self.cache.borrow();
-                        fact.client_order_id.or_else(|| {
-                            cache.client_order_id(&fact.venue_order_id).copied()
-                        }).filter(|id| {
-                            cache.client_id(id) == Some(&batch.client_id)
-                                && cache.order(id).is_some_and(|order| {
-                                    order.account_id() == Some(fact.account_id)
-                                        && order.instrument_id() == fact.instrument_id
-                                        && order.venue_order_id() == Some(fact.venue_order_id)
-                                        && order.order_side() == fact.order_side
-                                })
-                        })
+                        fact.client_order_id
+                            .or_else(|| cache.client_order_id(&fact.venue_order_id).copied())
+                            .filter(|id| {
+                                cache.client_id(id) == Some(&batch.client_id)
+                                    && cache.order(id).is_some_and(|order| {
+                                        order.account_id() == Some(fact.account_id)
+                                            && order.instrument_id() == fact.instrument_id
+                                            && order.venue_order_id() == Some(fact.venue_order_id)
+                                            && order.order_side() == fact.order_side
+                                    })
+                            })
                     };
+
                     if let Some(id) = client_order_id {
                         self.record_local_activity(id);
                         self.record_position_activity(fact.instrument_id, fact.account_id);
@@ -8224,7 +8226,11 @@ mod tests {
         let venue_order_id = VenueOrderId::from("V-FACT-ACTIVITY");
         let instrument_id = crypto_perpetual_ethusdt().id();
         insert_accepted_limit_order(
-            &cache, client_order_id, venue_order_id, instrument_id, client_id,
+            &cache,
+            client_order_id,
+            venue_order_id,
+            instrument_id,
+            client_id,
         );
         let order = cache.borrow().order_owned(&client_order_id).unwrap();
         let account_id = order.account_id().unwrap();
@@ -8244,9 +8250,12 @@ mod tests {
             ts_event: UnixNanos::from(1_000),
             ts_init: UnixNanos::from(1_001),
         };
-        let report = |source, facts| ExecutionReport::Facts(Box::new(ExecutionFactBatch {
-            client_id: source, facts,
-        }));
+        let report = |source, facts| {
+            ExecutionReport::Facts(Box::new(ExecutionFactBatch {
+                client_id: source,
+                facts,
+            }))
+        };
         manager.observe_execution_report(&report(ClientId::from("OTHER"), vec![fact.clone()]));
         assert_eq!(manager.position_activity_revision(&key), 0);
         assert!(!manager.order_activity.contains_key(&client_order_id));
@@ -8256,7 +8265,14 @@ mod tests {
         manager.observe_execution_report(&report(client_id, vec![fact]));
         assert_eq!(manager.position_activity_revision(&key), 1);
         assert!(manager.order_activity.contains_key(&client_order_id));
-        assert_eq!(cache.borrow().order_owned(&client_order_id).unwrap().filled_qty(), Quantity::from("0.0"));
+        assert_eq!(
+            cache
+                .borrow()
+                .order_owned(&client_order_id)
+                .unwrap()
+                .filled_qty(),
+            Quantity::from("0.0")
+        );
     }
 
     #[rstest]

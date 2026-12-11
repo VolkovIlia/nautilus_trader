@@ -38,16 +38,24 @@ fn ordinal(date: Date) -> i64 {
     era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
 }
 
-pub(super) fn count_days(convention: DayCount, start: Date, on: Date, end: Date)
-    -> anyhow::Result<(i64, i64)> {
-    ensure!(start < end && start <= on && on <= end, "date outside coupon period");
+pub(super) fn count_days(
+    convention: DayCount,
+    start: Date,
+    on: Date,
+    end: Date,
+) -> anyhow::Result<(i64, i64)> {
+    ensure!(
+        start < end && start <= on && on <= end,
+        "date outside coupon period"
+    );
     let (days, denominator) = match convention {
         DayCount::Actual365Fixed => (ordinal(on) - ordinal(start), 365),
         DayCount::Actual360 => (ordinal(on) - ordinal(start), 360),
         DayCount::ThirtyEuropean360 => {
             let day = |date: Date| {
-                i64::from(date.year()) * 360 + i64::from(date.month()) * 30 +
-                    i64::from(date.day().min(30))
+                i64::from(date.year()) * 360
+                    + i64::from(date.month()) * 30
+                    + i64::from(date.day().min(30))
             };
             (day(on) - day(start), 360)
         }
@@ -59,17 +67,26 @@ pub(super) fn count_days(convention: DayCount, start: Date, on: Date, end: Date)
 mod tests {
     use super::*;
 
-    #[test]
+    #[rstest::rstest]
     fn calendar_boundaries_and_day_counts() {
         let start: Date = "2024-02-28".parse().unwrap();
         let on: Date = "2024-03-01".parse().unwrap();
         let end: Date = "2024-06-01".parse().unwrap();
-        assert_eq!(count_days(DayCount::Actual365Fixed, start, on, end).unwrap(), (2, 365));
-        assert_eq!(count_days(DayCount::Actual360, start, on, end).unwrap(), (2, 360));
+        assert_eq!(
+            count_days(DayCount::Actual365Fixed, start, on, end).unwrap(),
+            (2, 365)
+        );
+        assert_eq!(
+            count_days(DayCount::Actual360, start, on, end).unwrap(),
+            (2, 360)
+        );
         let start: Date = "2026-01-31".parse().unwrap();
         let on: Date = "2026-02-28".parse().unwrap();
         let end: Date = "2026-03-31".parse().unwrap();
-        assert_eq!(count_days(DayCount::ThirtyEuropean360, start, on, end).unwrap(), (28, 360));
+        assert_eq!(
+            count_days(DayCount::ThirtyEuropean360, start, on, end).unwrap(),
+            (28, 360)
+        );
         assert!(count_days(DayCount::Actual360, start, end, on).is_err());
     }
 }

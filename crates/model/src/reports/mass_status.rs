@@ -23,7 +23,11 @@ use serde::{Deserialize, Serialize};
 use crate::{
     data::InstrumentClose,
     identifiers::{AccountId, ClientId, InstrumentId, Venue, VenueOrderId},
-    reports::{fill::{ExecutionFillFact, FillReport}, order::OrderStatusReport, position::PositionStatusReport},
+    reports::{
+        fill::{ExecutionFillFact, FillReport},
+        order::OrderStatusReport,
+        position::PositionStatusReport,
+    },
 };
 
 /// Venue evidence for the delivery of a dated option in one account.

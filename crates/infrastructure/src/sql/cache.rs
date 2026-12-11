@@ -14,8 +14,15 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    collections::VecDeque, fmt::Debug, ops::ControlFlow, pin::Pin,
-    sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration,
+    collections::VecDeque,
+    fmt::Debug,
+    ops::ControlFlow,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use ahash::AHashMap;
@@ -162,13 +169,19 @@ mod tests {
         assert_eq!(config.database, Some("nautilus".to_string()));
     }
 
-    #[test]
+    #[rstest::rstest]
     fn test_fee_settlement_lost_success_ack_fences_writer() {
         let mut buffer = WriteBuffer::default();
         let (reply, receiver) = tokio::sync::oneshot::channel();
         drop(receiver);
         acknowledge_fee_settlement(&mut buffer, reply, Ok(()));
-        assert!(buffer.first_write_failure.as_deref().unwrap().contains("acknowledgement receiver dropped"));
+        assert!(
+            buffer
+                .first_write_failure
+                .as_deref()
+                .unwrap()
+                .contains("acknowledgement receiver dropped")
+        );
         assert!(buffer.settlement_fence.load(Ordering::Acquire));
     }
 
@@ -181,28 +194,45 @@ mod tests {
         let mut buffer = WriteBuffer::default();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let writer = DatabaseWriter(tx, Arc::clone(&buffer.settlement_fence));
-        writer.send(DatabaseQuery::Add("already-queued".to_owned(), vec![1])).unwrap();
+        writer
+            .send(DatabaseQuery::Add("already-queued".to_owned(), vec![1]))
+            .unwrap();
 
         let (reply, receiver) = tokio::sync::oneshot::channel();
         drop(receiver);
         acknowledge_fee_settlement(&mut buffer, reply, Ok(()));
-        let error = writer.send(DatabaseQuery::Add("stale".to_owned(), vec![2])).unwrap_err();
+        let error = writer
+            .send(DatabaseQuery::Add("stale".to_owned(), vec![2]))
+            .unwrap_err();
         assert_eq!(error.to_string(), SETTLEMENT_FENCE_ERROR);
 
         let flow = handle_query(
-            rx.try_recv().ok(), &mut buffer, Duration::from_secs(60), &pool, &trader_id,
-        ).await;
+            rx.try_recv().ok(),
+            &mut buffer,
+            Duration::from_secs(60),
+            &pool,
+            &trader_id,
+        )
+        .await;
         assert!(matches!(flow, ControlFlow::Continue(())));
         assert!(buffer.commands.is_empty());
-        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
 
         // Read-only canonical recovery remains possible, but does not clear
         // the fence. A closed pool deliberately forces the read to fail.
         let (reply, receiver) = tokio::sync::oneshot::channel();
         writer.send(WriteCommand::ReadRecovery(reply)).unwrap();
         let flow = handle_query(
-            rx.try_recv().ok(), &mut buffer, Duration::ZERO, &pool, &trader_id,
-        ).await;
+            rx.try_recv().ok(),
+            &mut buffer,
+            Duration::ZERO,
+            &pool,
+            &trader_id,
+        )
+        .await;
         assert!(matches!(flow, ControlFlow::Continue(())));
         assert!(receiver.await.unwrap().is_err());
         assert!(buffer.settlement_fence.load(Ordering::Acquire));
@@ -211,8 +241,13 @@ mod tests {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         writer.send(WriteCommand::Flush(reply)).unwrap();
         let flow = handle_query(
-            rx.try_recv().ok(), &mut buffer, Duration::ZERO, &pool, &trader_id,
-        ).await;
+            rx.try_recv().ok(),
+            &mut buffer,
+            Duration::ZERO,
+            &pool,
+            &trader_id,
+        )
+        .await;
         assert!(matches!(flow, ControlFlow::Continue(())));
         assert!(receiver.await.unwrap().is_err());
         assert!(buffer.settlement_fence.load(Ordering::Acquire));
@@ -236,23 +271,44 @@ mod tests {
         pool.close().await;
         let trader_id = TraderId::from("TRADER-001");
         let mut buffer = WriteBuffer::default();
-        buffer.commands.push_back(WriteCommand::Query(DatabaseQuery::Add(
-            "failed-predecessor".to_owned(), vec![1],
-        )));
+        buffer
+            .commands
+            .push_back(WriteCommand::Query(DatabaseQuery::Add(
+                "failed-predecessor".to_owned(),
+                vec![1],
+            )));
         let account = AccountState::new(
             AccountId::from("SIM-001"),
             nautilus_model::enums::AccountType::Cash,
-            vec![], vec![], false, UUID4::new(),
-            UnixNanos::default(), UnixNanos::default(), None,
+            vec![],
+            vec![],
+            false,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
         );
         let (reply, result) = tokio::sync::oneshot::channel();
         let flow = handle_query(
-            Some(WriteCommand::FeeSettlement { account, positions: vec![], previous_positions: vec![], reply }),
-            &mut buffer, Duration::ZERO, &pool, &trader_id,
-        ).await;
+            Some(WriteCommand::FeeSettlement {
+                account,
+                positions: vec![],
+                previous_positions: vec![],
+                reply,
+            }),
+            &mut buffer,
+            Duration::ZERO,
+            &pool,
+            &trader_id,
+        )
+        .await;
         assert!(matches!(flow, ControlFlow::Continue(())));
         let error = result.await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("fee settlement blocked by earlier writer failure"));
+        assert!(
+            error
+                .to_string()
+                .contains("fee settlement blocked by earlier writer failure")
+        );
         assert!(buffer.first_write_failure.is_some());
         assert!(buffer.settlement_fence.load(Ordering::Acquire));
         assert!(buffer.commands.is_empty());
@@ -265,9 +321,12 @@ mod tests {
         pool.close().await;
         let trader_id = TraderId::from("TRADER-001");
         let mut buffer = WriteBuffer::default();
-        buffer.commands.push_back(WriteCommand::Query(DatabaseQuery::Add(
-            "failed-predecessor".to_owned(), vec![1],
-        )));
+        buffer
+            .commands
+            .push_back(WriteCommand::Query(DatabaseQuery::Add(
+                "failed-predecessor".to_owned(),
+                vec![1],
+            )));
         let (reply, receiver) = tokio::sync::oneshot::channel();
         let flow = handle_query(
             Some(WriteCommand::ReadRecovery(reply)),
@@ -275,7 +334,8 @@ mod tests {
             Duration::ZERO,
             &pool,
             &trader_id,
-        ).await;
+        )
+        .await;
         assert!(matches!(flow, ControlFlow::Continue(())));
         assert!(receiver.await.unwrap().is_err());
         assert!(buffer.commands.is_empty());
@@ -545,8 +605,15 @@ impl PostgresCacheDatabase {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let settlement_fence = Arc::new(AtomicBool::new(false));
         let writer_fence = Arc::clone(&settlement_fence);
+
         let handle = get_runtime().spawn(async move {
-            Box::pin(Self::process_commands(rx, writer_pool, trader_id, writer_fence)).await;
+            Box::pin(Self::process_commands(
+                rx,
+                writer_pool,
+                trader_id,
+                writer_fence,
+            ))
+            .await;
         });
         Ok(Self {
             pool,
@@ -650,18 +717,17 @@ impl PostgresCacheDatabase {
         let mut currencies = self.load_currencies().await?;
         register_loaded_currencies(&mut currencies)?;
 
-        let (instruments, instrument_closes, synthetics, greeks, yield_curves) =
-            try_join!(
-                self.load_instruments(),
-                self.load_instrument_closes(),
-                self.load_synthetics(),
-                self.load_greeks(),
-                self.load_yield_curves()
-            )
-            .map_err(|e| {
-                let message = format!("Error loading cache data: {e}");
-                e.context(message)
-            })?;
+        let (instruments, instrument_closes, synthetics, greeks, yield_curves) = try_join!(
+            self.load_instruments(),
+            self.load_instrument_closes(),
+            self.load_synthetics(),
+            self.load_greeks(),
+            self.load_yield_curves()
+        )
+        .map_err(|e| {
+            let message = format!("Error loading cache data: {e}");
+            e.context(message)
+        })?;
 
         Ok(CacheMap {
             currencies,
@@ -679,15 +745,18 @@ impl PostgresCacheDatabase {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.tx.send(WriteCommand::ReadRecovery(reply))?;
         let snapshot = receiver.await??;
-        cache.accounts = snapshot.accounts
+        cache.accounts = snapshot
+            .accounts
             .into_iter()
             .map(|account| (account.id(), account))
             .collect();
-        cache.orders = snapshot.orders
+        cache.orders = snapshot
+            .orders
             .into_iter()
             .map(|order| (order.client_order_id(), order))
             .collect();
-        cache.positions = snapshot.positions
+        cache.positions = snapshot
+            .positions
             .into_iter()
             .map(|position| (position.id, position))
             .collect();
@@ -740,7 +809,10 @@ impl PostgresCacheDatabase {
 }
 
 #[derive(Debug)]
-struct DatabaseWriter(tokio::sync::mpsc::UnboundedSender<WriteCommand>, Arc<AtomicBool>);
+struct DatabaseWriter(
+    tokio::sync::mpsc::UnboundedSender<WriteCommand>,
+    Arc<AtomicBool>,
+);
 
 const SETTLEMENT_FENCE_ERROR: &str =
     "fee settlement recovery fence is active; reconnect and reload canonical state before writing";
@@ -748,8 +820,10 @@ const SETTLEMENT_FENCE_ERROR: &str =
 impl DatabaseWriter {
     fn send(&self, command: impl Into<WriteCommand>) -> anyhow::Result<()> {
         let command = command.into();
-        anyhow::ensure!(!self.1.load(Ordering::Acquire) || command.is_recovery_control(),
-            "{SETTLEMENT_FENCE_ERROR}");
+        anyhow::ensure!(
+            !self.1.load(Ordering::Acquire) || command.is_recovery_control(),
+            "{SETTLEMENT_FENCE_ERROR}"
+        );
         self.0.send(command)?;
         Ok(())
     }
@@ -791,8 +865,15 @@ enum WriteCommand {
 
 impl WriteCommand {
     fn is_recovery_control(&self) -> bool {
-        matches!(self, Self::ReadRecovery(_) | Self::Flush(_) | Self::FeeSettlement { .. }
-            | Self::PositionFeeSettlement { .. } | Self::ExecutionFacts { .. } | Self::Query(DatabaseQuery::Close))
+        matches!(
+            self,
+            Self::ReadRecovery(_)
+                | Self::Flush(_)
+                | Self::FeeSettlement { .. }
+                | Self::PositionFeeSettlement { .. }
+                | Self::ExecutionFacts { .. }
+                | Self::Query(DatabaseQuery::Close)
+        )
     }
 }
 
@@ -1056,18 +1137,28 @@ fn acknowledge_fee_settlement(
     result: anyhow::Result<()>,
 ) {
     if let Err(error) = &result {
-        buffer.first_write_failure.get_or_insert_with(|| format!("{error:#}"));
+        buffer
+            .first_write_failure
+            .get_or_insert_with(|| format!("{error:#}"));
         // Fence the producer before reporting the failure to its caller.
         buffer.settlement_fence.store(true, Ordering::Release);
     }
+
     if matches!(reply.send(result), Err(Ok(()))) {
-        let message = "fee settlement committed but acknowledgement receiver dropped; reload canonical state";
-        buffer.first_write_failure.get_or_insert_with(|| message.to_owned());
+        let message =
+            "fee settlement committed but acknowledgement receiver dropped; reload canonical state";
+        buffer
+            .first_write_failure
+            .get_or_insert_with(|| message.to_owned());
         buffer.settlement_fence.store(true, Ordering::Release);
         log::error!("{message}");
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the typed cache query dispatch and reply ownership together"
+)]
 async fn handle_query(
     maybe_msg: Option<WriteCommand>,
     buffer: &mut WriteBuffer,
@@ -1086,8 +1177,9 @@ async fn handle_query(
         // operations must still receive an explicit rejection.
         match msg {
             #[cfg(feature = "defi")]
-            WriteCommand::Query(DatabaseQuery::DefiCurrency(_, reply)
-                | DatabaseQuery::DefiInstrument(_, _, reply)) => {
+            WriteCommand::Query(
+                DatabaseQuery::DefiCurrency(_, reply) | DatabaseQuery::DefiInstrument(_, _, reply),
+            ) => {
                 let _ = reply.send(Err(anyhow::anyhow!("{SETTLEMENT_FENCE_ERROR}")));
             }
             _ => {}
@@ -1117,26 +1209,48 @@ async fn handle_query(
             let _ = reply.send(result);
             return ControlFlow::Continue(());
         }
-        WriteCommand::FeeSettlement { account, positions, previous_positions, reply } => {
+        WriteCommand::FeeSettlement {
+            account,
+            positions,
+            previous_positions,
+            reply,
+        } => {
             drain_buffer(pool, trader_id, buffer).await;
             let result = if let Some(error) = &buffer.first_write_failure {
-                Err(anyhow::anyhow!("fee settlement blocked by earlier writer failure: {error}"))
+                Err(anyhow::anyhow!(
+                    "fee settlement blocked by earlier writer failure: {error}"
+                ))
             } else {
                 DatabaseQueries::commit_fee_settlement(
-                    pool, trader_id, account, positions, previous_positions,
-                ).await
+                    pool,
+                    trader_id,
+                    account,
+                    positions,
+                    previous_positions,
+                )
+                .await
             };
             acknowledge_fee_settlement(buffer, reply, result);
             return ControlFlow::Continue(());
         }
-        WriteCommand::PositionFeeSettlement { positions, previous_positions, reply } => {
+        WriteCommand::PositionFeeSettlement {
+            positions,
+            previous_positions,
+            reply,
+        } => {
             drain_buffer(pool, trader_id, buffer).await;
             let result = if let Some(error) = &buffer.first_write_failure {
-                Err(anyhow::anyhow!("fee settlement blocked by earlier writer failure: {error}"))
+                Err(anyhow::anyhow!(
+                    "fee settlement blocked by earlier writer failure: {error}"
+                ))
             } else {
                 DatabaseQueries::commit_position_fee_settlement(
-                    pool, trader_id, positions, previous_positions,
-                ).await
+                    pool,
+                    trader_id,
+                    positions,
+                    previous_positions,
+                )
+                .await
             };
             acknowledge_fee_settlement(buffer, reply, result);
             return ControlFlow::Continue(());
@@ -1144,7 +1258,9 @@ async fn handle_query(
         WriteCommand::ExecutionFacts { batch, reply } => {
             drain_buffer(pool, trader_id, buffer).await;
             let result = if let Some(error) = &buffer.first_write_failure {
-                Err(anyhow::anyhow!("execution fact admission blocked by earlier writer failure: {error}"))
+                Err(anyhow::anyhow!(
+                    "execution fact admission blocked by earlier writer failure: {error}"
+                ))
             } else {
                 DatabaseQueries::commit_execution_facts(pool, *trader_id, &batch).await
             };
@@ -1157,7 +1273,8 @@ async fn handle_query(
             // Reading canonical state is allowed even after a write failure,
             // but must never clear the failure fence implicitly.
             drain_buffer(pool, trader_id, buffer).await;
-            let result = DatabaseQueries::load_financial_recovery_with_indexes(pool, *trader_id).await;
+            let result =
+                DatabaseQueries::load_financial_recovery_with_indexes(pool, *trader_id).await;
             let _ = reply.send(result);
             return ControlFlow::Continue(());
         }
@@ -1606,7 +1723,8 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         let batch = batch.clone();
         block_on_nautilus_with(|| async {
             let (reply, result) = tokio::sync::oneshot::channel();
-            self.tx.send(WriteCommand::ExecutionFacts { batch, reply })?;
+            self.tx
+                .send(WriteCommand::ExecutionFacts { batch, reply })?;
             result.await?
         })
     }
@@ -2108,13 +2226,22 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         previous_positions: &[Position],
     ) -> anyhow::Result<()> {
         let account = account_last_event(account)?;
-        let positions = positions.iter().map(|position|
-            PositionSnapshot::from_replay_state(position, None)).collect();
-        let previous_positions = previous_positions.iter().map(|position|
-            PositionSnapshot::from_replay_state(position, None)).collect();
+        let positions = positions
+            .iter()
+            .map(|position| PositionSnapshot::from_replay_state(position, None))
+            .collect();
+        let previous_positions = previous_positions
+            .iter()
+            .map(|position| PositionSnapshot::from_replay_state(position, None))
+            .collect();
         block_on_nautilus_with(|| async {
             let (reply, result) = tokio::sync::oneshot::channel();
-            self.tx.send(WriteCommand::FeeSettlement { account, positions, previous_positions, reply })?;
+            self.tx.send(WriteCommand::FeeSettlement {
+                account,
+                positions,
+                previous_positions,
+                reply,
+            })?;
             result.await?
         })
     }
@@ -2126,13 +2253,21 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         positions: &[&Position],
         previous_positions: &[Position],
     ) -> anyhow::Result<()> {
-        let positions = positions.iter().map(|position|
-            PositionSnapshot::from_replay_state(position, None)).collect();
-        let previous_positions = previous_positions.iter().map(|position|
-            PositionSnapshot::from_replay_state(position, None)).collect();
+        let positions = positions
+            .iter()
+            .map(|position| PositionSnapshot::from_replay_state(position, None))
+            .collect();
+        let previous_positions = previous_positions
+            .iter()
+            .map(|position| PositionSnapshot::from_replay_state(position, None))
+            .collect();
         block_on_nautilus_with(|| async {
             let (reply, result) = tokio::sync::oneshot::channel();
-            self.tx.send(WriteCommand::PositionFeeSettlement { positions, previous_positions, reply })?;
+            self.tx.send(WriteCommand::PositionFeeSettlement {
+                positions,
+                previous_positions,
+                reply,
+            })?;
             result.await?
         })
     }
@@ -2261,16 +2396,20 @@ async fn drain_buffer(pool: &PgPool, trader_id: &TraderId, buffer: &mut WriteBuf
                 )
                 .await
             }
-            WriteCommand::FeeSettlement { .. } | WriteCommand::PositionFeeSettlement { .. } =>
-                unreachable!("fee settlement runs before buffering"),
-            WriteCommand::ExecutionFacts { .. } =>
-                unreachable!("execution fact admission runs before buffering"),
+            WriteCommand::FeeSettlement { .. } | WriteCommand::PositionFeeSettlement { .. } => {
+                unreachable!("fee settlement runs before buffering")
+            }
+            WriteCommand::ExecutionFacts { .. } => {
+                unreachable!("execution fact admission runs before buffering")
+            }
             WriteCommand::ReadRecovery(_) => unreachable!("ReadRecovery runs before buffering"),
             WriteCommand::Flush(_) => unreachable!("Flush runs before buffering"),
         };
 
         if let Err(e) = result {
-            buffer.first_write_failure.get_or_insert_with(|| format!("{e:#}"));
+            buffer
+                .first_write_failure
+                .get_or_insert_with(|| format!("{e:#}"));
             log::error!("Error on query: {e:?}");
         }
     }
@@ -2315,8 +2454,14 @@ async fn execute_query(
             DatabaseQueries::add_position(pool, position_id, &event).await
         }
         DatabaseQuery::AddPositionWithSnapshot(position_id, event, snapshot) => {
-            DatabaseQueries::replace_position(pool, position_id, std::slice::from_ref(&event), Some(*snapshot), None)
-                .await
+            DatabaseQueries::replace_position(
+                pool,
+                position_id,
+                std::slice::from_ref(&event),
+                Some(*snapshot),
+                None,
+            )
+            .await
         }
         DatabaseQuery::AddPositionSnapshot(snapshot) => {
             DatabaseQueries::add_position_snapshot(pool, snapshot).await

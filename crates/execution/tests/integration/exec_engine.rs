@@ -85,7 +85,9 @@ use nautilus_model::{
     },
     instruments::{
         CryptoOption, CurrencyPair, FuturesContract, Instrument, InstrumentAny, OptionContract,
-        stubs::{audusd_sim, binary_option, crypto_option_btc_deribit, gbpusd_sim, option_contract_appl},
+        stubs::{
+            audusd_sim, binary_option, crypto_option_btc_deribit, gbpusd_sim, option_contract_appl,
+        },
     },
     orders::{
         FILL_REPORT_ORDER_TAG, Order, OrderAny, OrderList,
@@ -751,39 +753,87 @@ fn test_reported_premium_option_delivery_is_idempotent(mut option_contract_appl:
     let position_id = PositionId::from("POSITION-OPTION-001");
     let currency = Currency::USD();
     let fill = build_order_filled(
-        TraderId::test_default(), StrategyId::from("S-001"), instrument_id,
-        ClientOrderId::from("O-001"), VenueOrderId::from("V-001"), account,
-        TradeId::from("T-001"), OrderSide::Buy, OrderType::Limit, Quantity::from(1),
-        Price::from("0.30"), currency, LiquiditySide::Taker, Some(position_id),
+        TraderId::test_default(),
+        StrategyId::from("S-001"),
+        instrument_id,
+        ClientOrderId::from("O-001"),
+        VenueOrderId::from("V-001"),
+        account,
+        TradeId::from("T-001"),
+        OrderSide::Buy,
+        OrderType::Limit,
+        Quantity::from(1),
+        Price::from("0.30"),
+        currency,
+        LiquiditySide::Taker,
+        Some(position_id),
         Some(Money::from_decimal(dec!(0.01), currency).unwrap()),
     );
     let cache = engine.borrow().cache().clone();
     let opening_cash = AccountState::new(
-        account, AccountType::Cash, vec![], vec![], true, UUID4::new(),
-        UnixNanos::default(), UnixNanos::default(), Some(currency),
+        account,
+        AccountType::Cash,
+        vec![],
+        vec![],
+        true,
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        Some(currency),
     );
     {
         let mut cache = cache.borrow_mut();
         cache.add_instrument(instrument.clone()).unwrap();
-        cache.add_account(CashAccount::new(opening_cash, false, false).into()).unwrap();
-        cache.add_position_without_order(&Position::new(&instrument, fill.clone()), OmsType::Netting).unwrap();
+        cache
+            .add_account(CashAccount::new(opening_cash, false, false).into())
+            .unwrap();
+        cache
+            .add_position_without_order(&Position::new(&instrument, fill.clone()), OmsType::Netting)
+            .unwrap();
     }
-    engine.borrow_mut().register_client(Box::new(StubExecutionClient::new(
-        client, account, instrument_id.venue, OmsType::Netting, None,
-    ).with_reported_option(instrument_id))).unwrap();
+    engine
+        .borrow_mut()
+        .register_client(Box::new(
+            StubExecutionClient::new(client, account, instrument_id.venue, OmsType::Netting, None)
+                .with_reported_option(instrument_id),
+        ))
+        .unwrap();
     let close = InstrumentClose::new(
-        instrument_id, Price::from("1.20"), InstrumentCloseType::ContractExpired, expiration, expiration,
+        instrument_id,
+        Price::from("1.20"),
+        InstrumentCloseType::ContractExpired,
+        expiration,
+        expiration,
     );
-    let mut delivery = OptionDelivery { close, signed_qty: Decimal::TWO };
+    let mut delivery = OptionDelivery {
+        close,
+        signed_qty: Decimal::TWO,
+    };
     let (events, handler) = capture_position_events();
 
-    assert!(engine.borrow().recover_reported_option_delivery(client, account, &delivery).is_err());
+    assert!(
+        engine
+            .borrow()
+            .recover_reported_option_delivery(client, account, &delivery)
+            .is_err()
+    );
     assert!(cache.borrow().is_position_open(&position_id));
     delivery.signed_qty = Decimal::ONE;
-    engine.borrow().recover_reported_option_delivery(client, account, &delivery).unwrap();
-    engine.borrow().recover_reported_option_delivery(client, account, &delivery).unwrap();
+    engine
+        .borrow()
+        .recover_reported_option_delivery(client, account, &delivery)
+        .unwrap();
+    engine
+        .borrow()
+        .recover_reported_option_delivery(client, account, &delivery)
+        .unwrap();
     delivery.close.close_price = Price::from("1.21");
-    assert!(engine.borrow().recover_reported_option_delivery(client, account, &delivery).is_err());
+    assert!(
+        engine
+            .borrow()
+            .recover_reported_option_delivery(client, account, &delivery)
+            .is_err()
+    );
     msgbus::unsubscribe_position_events("events.position.*".into(), &handler);
 
     assert_eq!(events.borrow().len(), 1);

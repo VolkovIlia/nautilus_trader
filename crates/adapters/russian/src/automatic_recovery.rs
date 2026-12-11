@@ -1,5 +1,5 @@
 //! Bounded, core-clock-driven recovery of known sandbox orders and cash.
-//! The callback reads CacheView only on the core thread. Owned workers receive
+//! The callback reads `CacheView` only on the core thread. Owned workers receive
 //! cloned snapshots and perform read-only broker queries, never resubmission.
 
 use std::{
@@ -37,28 +37,37 @@ use crate::{
 };
 
 const MAX_PENDING_ORDERS: usize = 128;
-const INTERVAL:Duration=Duration::from_secs(15);
+const INTERVAL: Duration = Duration::from_secs(15);
 
 struct Busy(Arc<AtomicBool>);
-impl Drop for Busy{
-    fn drop(&mut self){self.0.store(false,Ordering::Release);}
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
-fn acquire(busy:&Arc<AtomicBool>)->Option<Busy>{
-    busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).ok()
-        .map(|_|Busy(busy.clone()))
+fn acquire(busy: &Arc<AtomicBool>) -> Option<Busy> {
+    busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| Busy(busy.clone()))
 }
 // Advance at selection time, not on successful RPC completion: a permanently
 // unresolved order must not starve other retained orders or their final fees.
 // The journal supplies deterministic request ordering. Each tick reads at
 // most one order from the broker, regardless of the retained history length.
-fn next_recovery_target(len:usize,cursor:&Cell<usize>,mut needs_recovery:impl FnMut(usize)->bool)
-    ->Option<usize>{
-    if len==0{cursor.set(0);return None;}
-    let start=cursor.get()%len;
-    for offset in 0..len{
-        let index=(start+offset)%len;
-        if needs_recovery(index){
-            cursor.set((index+1)%len);
+fn next_recovery_target(
+    len: usize,
+    cursor: &Cell<usize>,
+    mut needs_recovery: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    if len == 0 {
+        cursor.set(0);
+        return None;
+    }
+    let start = cursor.get() % len;
+    for offset in 0..len {
+        let index = (start + offset) % len;
+        if needs_recovery(index) {
+            cursor.set((index + 1) % len);
             return Some(index);
         }
     }
@@ -140,24 +149,30 @@ pub(crate) struct AutoRecovery {
 
 impl AutoRecovery {
     pub(crate) fn install(self, clock: &Rc<RefCell<dyn Clock>>, name: &str) -> anyhow::Result<()> {
-        let busy=Arc::new(AtomicBool::new(false));
-        let cursor=Cell::new(0_usize);
+        let busy = Arc::new(AtomicBool::new(false));
+        let cursor = Cell::new(0_usize);
         let last_coupon_poll = Cell::new(None::<u64>);
         let has_production_bond = self.production
             && self
                 .instruments
                 .iter()
                 .any(|row| row.manifest.family == crate::provider::InstrumentFamily::Bond);
-        let cancel=self.spawner.cancellation_token();
+        let cancel = self.spawner.cancellation_token();
         let interval = if self.production {
             Duration::from_secs(3)
         } else {
             INTERVAL
         };
         let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |event| {
-            if cancel.is_cancelled() || !self.startup_verified.load(Ordering::Acquire)
-                || !self.health.is_healthy() { return; }
-            let Some(lease)=acquire(&busy) else{return;};
+            if cancel.is_cancelled()
+                || !self.startup_verified.load(Ordering::Acquire)
+                || !self.health.is_healthy()
+            {
+                return;
+            }
+            let Some(lease) = acquire(&busy) else {
+                return;
+            };
             let at = event.ts_event.as_u64();
             let poll_coupons = has_production_bond
                 && last_coupon_poll
@@ -166,12 +181,20 @@ impl AutoRecovery {
             if has_production_bond && (last_coupon_poll.get().is_none() || poll_coupons) {
                 last_coupon_poll.set(Some(at));
             }
+
             if let Err(error) = self.tick(lease, &cursor, poll_coupons, has_production_bond) {
                 log::debug!("T-Bank automatic recovery deferred: {error:#}");
             }
         });
-        clock.try_borrow_mut()?.set_timer(name,interval,None,None,
-            Some(TimeEventCallback::from(callback)),Some(false),Some(false))
+        clock.try_borrow_mut()?.set_timer(
+            name,
+            interval,
+            None,
+            None,
+            Some(TimeEventCallback::from(callback)),
+            Some(false),
+            Some(false),
+        )
     }
 
     fn tick(
@@ -181,9 +204,10 @@ impl AutoRecovery {
         poll_coupons: bool,
         has_production_bond: bool,
     ) -> anyhow::Result<()> {
-        let owner=self.owner.try_lock().context("sandbox command lane busy")?;
-        let requests=owner.journal().requests();
+        let owner = self.owner.try_lock().context("sandbox command lane busy")?;
+        let requests = owner.journal().requests();
         let pending = CashCut::pending_orders(owner.journal());
+
         if requests.is_empty() && !poll_coupons {
             return Ok(());
         }
@@ -192,21 +216,42 @@ impl AutoRecovery {
             "automatic recovery pending order budget exceeded"
         );
         let (native, native_balance, positions, snapshots, evidence) = {
-            let cache=self.cache.try_borrow()?;
-            let native=cache.account(&self.account).context("native cash account unavailable")?.cloned();
+            let cache = self.cache.try_borrow()?;
+            let native = cache
+                .account(&self.account)
+                .context("native cash account unavailable")?
+                .cloned();
             let native_balance = recovery::reported_rub_balance(&native)?;
             let positions = recovery::sandbox_position_quantities(
-                owner.journal(), &cache, self.account, self.trader,
+                owner.journal(),
+                &cache,
+                self.account,
+                self.trader,
             )?;
-            let snapshots=recovery::capture_retained_orders(
-                owner.journal(),&cache,self.account,self.trader,self.client_id,None)?;
-            let evidence=recovery::RecoveryFeeEvidence::capture(&cache,self.account,&snapshots)?;
+            let snapshots = recovery::capture_retained_orders(
+                owner.journal(),
+                &cache,
+                self.account,
+                self.trader,
+                self.client_id,
+                None,
+            )?;
+            let evidence =
+                recovery::RecoveryFeeEvidence::capture(&cache, self.account, &snapshots)?;
             (native, native_balance, positions, snapshots, evidence)
         };
+
         if let Some(request) = owner.journal().unconfirmed_replacement() {
-            let original = owner.journal().replacement_target(request).context("replacement target missing")?;
-            let cached = snapshots.iter().find(|(id, _)| *id == original)
-                .context("native replacement target missing")?.1.clone();
+            let original = owner
+                .journal()
+                .replacement_target(request)
+                .context("replacement target missing")?;
+            let cached = snapshots
+                .iter()
+                .find(|(id, _)| *id == original)
+                .context("native replacement target missing")?
+                .1
+                .clone();
             let inner = Arc::clone(&self.owner);
             let sender = self.sender.clone();
             let health = self.health.clone();
@@ -229,20 +274,27 @@ impl AutoRecovery {
                         Ok::<(), anyhow::Error>(())
                     } => result,
                 };
+
                 if let Err(error) = result { log::debug!("T-Bank replacement recovery deferred: {error:#}"); }
             })?;
             return Ok(());
         }
+
         for (request, cached) in &snapshots {
-            if let Some(update) = crate::execution_client::retained_replacement_update(&owner, *request, cached)? {
-                self.sender.send(ExecutionEvent::Order(update))
+            if let Some(update) =
+                crate::execution_client::retained_replacement_update(&owner, *request, cached)?
+            {
+                self.sender
+                    .send(ExecutionEvent::Order(update))
                     .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
                 return Ok(());
             }
         }
-        let target=next_recovery_target(snapshots.len(),cursor,|index|{
-            let (id,order)=&snapshots[index];
-            evidence.verify_order_applied(owner.journal(),self.account,self.trader,*id,order).is_err()
+        let target = next_recovery_target(snapshots.len(), cursor, |index| {
+            let (id, order) = &snapshots[index];
+            evidence
+                .verify_order_applied(owner.journal(), self.account, self.trader, *id, order)
+                .is_err()
         });
         let new_cash_cut = if target.is_none() {
             evidence.verify_applied(owner.journal(), self.account, self.trader, &snapshots)?;
@@ -251,8 +303,12 @@ impl AutoRecovery {
                 // Cash refresh uses unencumbered cash and must wait for active orders to close
                 return Ok(());
             }
-            let synced = self.cash_cut.lock().map_err(|_| anyhow::anyhow!("cash cut lock poisoned"))?;
-            let changed = !synced.as_ref()
+            let synced = self
+                .cash_cut
+                .lock()
+                .map_err(|_| anyhow::anyhow!("cash cut lock poisoned"))?;
+            let changed = !synced
+                .as_ref()
                 .is_some_and(|cut| cut.matches(&requests, &pending, &native_balance));
 
             if !poll_coupons && !changed {
@@ -263,19 +319,19 @@ impl AutoRecovery {
             false
         };
         drop(owner);
-        let inner=Arc::clone(&self.owner);
+        let inner = Arc::clone(&self.owner);
         let cash = Arc::clone(&self.cash_cut);
-        let health=self.health.clone();
-        let instruments=self.instruments.clone();
-        let account=self.account;
-        let client_id=self.client_id;
-        let trader=self.trader;
-        let financial_source=self.financial_source;
-        let max_age=self.max_age;
-        let pages=self.max_pages;
+        let health = self.health.clone();
+        let instruments = self.instruments.clone();
+        let account = self.account;
+        let client_id = self.client_id;
+        let trader = self.trader;
+        let financial_source = self.financial_source;
+        let max_age = self.max_age;
+        let pages = self.max_pages;
         let production = self.production;
-        let sender=self.sender.clone();
-        let cancel=self.spawner.cancellation_token();
+        let sender = self.sender.clone();
+        let cancel = self.spawner.cancellation_token();
         self.spawner.spawn_named("tbank-auto-recovery",async move{
             let _lease=lease;
             let result=tokio::select!{
@@ -380,6 +436,7 @@ impl AutoRecovery {
                     Ok::<(),anyhow::Error>(())
                 }=>result,
             };
+
             if let Err(error)=result{log::debug!("T-Bank automatic recovery withheld: {error:#}");}
         })?;
         Ok(())
@@ -390,7 +447,7 @@ impl AutoRecovery {
 mod tests {
     use super::*;
 
-    #[test]
+    #[rstest::rstest]
     fn a_partial_fill_fee_or_cancel_invalidates_the_previously_verified_reserve() {
         use nautilus_model::types::{Currency, Money};
 
@@ -423,28 +480,28 @@ mod tests {
         assert!(!cut.matches(&[request], &[progress(1, Some(commission))], &balance));
         assert!(!cut.matches(&[request], &[], &balance));
     }
-    #[test]
+    #[rstest::rstest]
     fn recovery_rotation_does_not_starve_later_unsettled_orders() {
-        let cursor=Cell::new(0);
+        let cursor = Cell::new(0);
         // Index 0 stays unresolved (including a failed RPC); index 1 is already
         // verified; index 2 must still be selected to reconcile its final fees.
-        assert_eq!(next_recovery_target(3,&cursor,|i|i!=1),Some(0));
-        assert_eq!(next_recovery_target(3,&cursor,|i|i!=1),Some(2));
-        assert_eq!(next_recovery_target(3,&cursor,|i|i!=1),Some(0));
-        assert_eq!(next_recovery_target(3,&cursor,|_|false),None);
-        assert_eq!(next_recovery_target(3,&cursor,|i|i==2),Some(2));
+        assert_eq!(next_recovery_target(3, &cursor, |i| i != 1), Some(0));
+        assert_eq!(next_recovery_target(3, &cursor, |i| i != 1), Some(2));
+        assert_eq!(next_recovery_target(3, &cursor, |i| i != 1), Some(0));
+        assert_eq!(next_recovery_target(3, &cursor, |_| false), None);
+        assert_eq!(next_recovery_target(3, &cursor, |i| i == 2), Some(2));
         cursor.set(127);
-        assert_eq!(next_recovery_target(2,&cursor,|_|true),Some(1));
+        assert_eq!(next_recovery_target(2, &cursor, |_| true), Some(1));
         cursor.set(0);
         assert_eq!(next_recovery_target(130, &cursor, |i| i == 129), Some(129));
-        assert_eq!(next_recovery_target(0,&cursor,|_|true),None);
-        assert_eq!(cursor.get(),0);
+        assert_eq!(next_recovery_target(0, &cursor, |_| true), None);
+        assert_eq!(cursor.get(), 0);
     }
 
-    #[test]
-    fn automatic_worker_lease_is_exclusive_and_released(){
-        let busy=Arc::new(AtomicBool::new(false));
-        let first=acquire(&busy).unwrap();
+    #[rstest::rstest]
+    fn automatic_worker_lease_is_exclusive_and_released() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let first = acquire(&busy).unwrap();
         assert!(acquire(&busy).is_none());
         drop(first);
         assert!(acquire(&busy).is_some());

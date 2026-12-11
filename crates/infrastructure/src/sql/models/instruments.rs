@@ -132,7 +132,9 @@ impl<'r> FromRow<'r, PgRow> for InstrumentAnyRow {
                 let sqlx::types::Json(bond): sqlx::types::Json<nautilus_model::instruments::Bond> =
                     row.try_get("info")?;
                 if bond.id() != read_parsed(row, "id")? {
-                    return Err(sqlx::Error::Decode("Persistent bond identity mismatch".into()));
+                    return Err(sqlx::Error::Decode(
+                        "Persistent bond identity mismatch".into(),
+                    ));
                 }
                 Ok(Self(InstrumentAny::Bond(bond)))
             }

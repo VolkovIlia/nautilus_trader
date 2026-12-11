@@ -26,21 +26,36 @@ mod futures_risk;
 mod position;
 mod projection;
 mod replay;
-mod terms;
 mod terminal;
+mod terms;
 mod wire;
 
 pub use accrual::DayCount;
-pub use claims::{ClaimPayment, CouponAccrual, Entitlement, FinancialClaim, RightKind, TitleMovement};
-pub use futures_clearing::{ClearingCheckpoint, FuturesClearingMark, FuturesClearingResult, FuturesClearingSchedule, FuturesClearingSession};
-pub use futures_risk::{CashOrderIntent, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations, FxMarginMark, RecoveryHead};
-pub use position::{FinancialPosition, PositionEffects, PositionTreatment};
-pub use projection::{CashAuthority, CashReason, DeferredOptionFill, DeferredPremium, PendingBondFill, ReservedBondOrder, PremiumFunding, FeeCorrection, FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope};
-pub use replay::{FinancialArchive, capture_financial_archive, restore_financial_archive};
-pub use terms::{
-    BondConsideration, DatedTerms, ExactMoney, MarginKind, MarginRates, MoneyTerms, PublishedBondQuote, QuantityUnit,
-    QuoteConvention, Side, TermsBook, VariationFormula, variation_margin,
+pub use claims::{
+    ClaimPayment, CouponAccrual, Entitlement, FinancialClaim, RightKind, TitleMovement,
 };
-
-pub use terminal::{DeliveryConvention, DeliveryTarget, ExerciseAction, ExerciseStyle, OptionKind, PhysicalDelivery, SettlementMode, TerminalContract, TerminalSettlement};
+pub use futures_clearing::{
+    ClearingCheckpoint, FuturesClearingMark, FuturesClearingResult, FuturesClearingSchedule,
+    FuturesClearingSession,
+};
+pub use futures_risk::{
+    CashOrderIntent, FuturesCashMarginStatus, FuturesCollateral, FuturesOrderIntent,
+    FuturesOrderReservations, FxMarginMark, RecoveryHead,
+};
+pub use position::{FinancialPosition, PositionEffects, PositionTreatment};
+pub use projection::{
+    CashAuthority, CashReason, DeferredOptionFill, DeferredPremium, FeeCorrection, FinancialAction,
+    FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope, PendingBondFill,
+    PremiumFunding, ReservedBondOrder,
+};
+pub use replay::{FinancialArchive, capture_financial_archive, restore_financial_archive};
+pub use terminal::{
+    DeliveryConvention, DeliveryTarget, ExerciseAction, ExerciseStyle, OptionKind,
+    PhysicalDelivery, SettlementMode, TerminalContract, TerminalSettlement,
+};
+pub use terms::{
+    BondConsideration, DatedTerms, ExactMoney, MarginKind, MarginRates, MoneyTerms,
+    PublishedBondQuote, QuantityUnit, QuoteConvention, Side, TermsBook, VariationFormula,
+    variation_margin,
+};
 pub use wire::calculate_published_terms;

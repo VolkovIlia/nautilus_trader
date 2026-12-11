@@ -142,6 +142,7 @@ impl Cycle {
             .timestamp_ns()
             .as_u64()
             .saturating_sub(at.as_u64());
+
         if self.attempted || instrument != self.instrument || age > 30_000_000_000 {
             return Ok(());
         }
@@ -153,6 +154,7 @@ impl Cycle {
                 let (_, min_price) = self
                     .close
                     .context("sale has no opening order or price floor")?;
+
                 if bid.0 < min_price {
                     return Ok(());
                 }
@@ -283,6 +285,7 @@ impl Cycle {
             "open_orders": native_orders.iter().filter(|order| order.is_open()).count(),
             "positions": positions, "cycle_order": order,
         });
+
         if self.bond && matches!(self.mode, Mode::Submit | Mode::Sell) {
             snapshot["cash_reconciled"] = json!(self.bond_filled_at.is_some_and(|filled_at| {
                 wallet.locked.as_decimal().is_zero()
@@ -314,12 +317,14 @@ impl DataActor for Cycle {
                 serde_json::to_vec_pretty(&snapshot)?,
             )?;
         }
+
         match self.mode {
             Mode::Submit | Mode::Sell | Mode::Park | Mode::Hold => {
                 ensure!(
                     snapshot["cycle_order"].is_null() && snapshot["open_orders"] == 0,
                     "the order cycle requires a fresh client ID and no open orders"
                 );
+
                 if self.mode == Mode::Sell {
                     self.position_id = Some(self.closing_position()?);
                 }
@@ -419,6 +424,7 @@ impl DataActor for Cycle {
     fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
         if event.name.as_str() == WATCHDOG {
             self.attempted = true;
+
             if self
                 .cache()
                 .order(&self.order_id)
@@ -434,6 +440,7 @@ impl DataActor for Cycle {
                 .as_str()
                 .context("native balance missing")?
                 .parse()?;
+
             match self.mode {
                 Mode::Submit | Mode::Sell
                     if status == "FILLED" && snapshot["cash_reconciled"] == true =>
@@ -445,6 +452,7 @@ impl DataActor for Cycle {
                         self.report_path.with_extension("open.json"),
                         serde_json::to_vec_pretty(&snapshot)?,
                     )?;
+
                     if self.mode == Mode::Park {
                         self.handle.stop();
                     }
@@ -658,6 +666,7 @@ async fn main() -> anyhow::Result<()> {
         additional_instruments: config.additional_order_instruments,
         max_age_ns: 90_000_000_000,
     };
+
     if !execution.reconciliation.journal_path.try_exists()? {
         ensure!(
             mode == Mode::Verify,
@@ -725,6 +734,7 @@ async fn main() -> anyhow::Result<()> {
         Mode::Cancel | Mode::Hold => Some("CANCELED"),
         Mode::Verify => None,
     };
+
     if let Some(expected) = expected {
         ensure!(
             report["cycle_order"]["status"] == expected,
@@ -732,12 +742,14 @@ async fn main() -> anyhow::Result<()> {
             report["cycle_order"]["status"]
         );
     }
+
     if bond && matches!(mode, Mode::Submit | Mode::Sell) {
         ensure!(
             report["cash_reconciled"] == true,
             "bond filled but broker cash was not reconciled before the timeout; run verify with the same client order ID"
         );
     }
+
     if let Some(price) = replacement_price {
         let limit: Decimal = report["cycle_order"]["limit_price"]
             .as_str()

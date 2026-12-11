@@ -24,33 +24,37 @@ import time
 import uuid
 from decimal import Decimal
 from pathlib import Path
-from urllib.request import ProxyHandler, build_opener
+from urllib.request import ProxyHandler
+from urllib.request import build_opener
 
-from nautilus_trader.adapters.russian import (
-    RussianBarMapping,
-    TBankDataClientConfig,
-    TBankDataClientFactory,
-    TBankSandboxExecutionClientConfig,
-    TBankSandboxExecutionClientFactory,
-    verify_tbank_sandbox_instrument,
-)
+from sandbox_reference_cycle import NoRedirect
+from sandbox_reference_cycle import Sandbox
+from sandbox_reference_cycle import exact
+from sandbox_reference_cycle import load
+from sandbox_reference_cycle import save
+from sandbox_reference_cycle import snapshot
+
+from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.adapters.russian import TBankDataClientConfig
+from nautilus_trader.adapters.russian import TBankDataClientFactory
+from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
+from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
+from nautilus_trader.adapters.russian import verify_tbank_sandbox_instrument
 from nautilus_trader.common import Environment
 from nautilus_trader.infrastructure import PostgresCacheConfig
 from nautilus_trader.live import LiveNode
-from nautilus_trader.model import (
-    AccountId,
-    BarType,
-    ClientId,
-    ClientOrderId,
-    Currency,
-    InstrumentId,
-    OrderSide,
-    Quantity,
-    TimeInForce,
-    TraderId,
-)
+from nautilus_trader.model import AccountId
+from nautilus_trader.model import BarType
+from nautilus_trader.model import ClientId
+from nautilus_trader.model import ClientOrderId
+from nautilus_trader.model import Currency
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import OrderSide
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import TimeInForce
+from nautilus_trader.model import TraderId
 from nautilus_trader.trading import Strategy
-from sandbox_reference_cycle import NoRedirect, Sandbox, exact, load, save, snapshot
+
 
 DATA = ClientId("TBANK")
 EXEC = ClientId("TBANK_SANDBOX_EXECUTION")
@@ -59,32 +63,26 @@ RUB = Currency.from_str("RUB")
 
 def journal_cash(out):
     source = load(out, "opening-positions")
-    (cash,) = [
-        exact(item) for item in source["money"] if item["currency"].lower() == "rub"
-    ]
-    records = [
-        json.loads(row) for row in (out / "orders.journal").read_text().splitlines()
-    ]
+    (cash,) = [exact(item) for item in source["money"] if item["currency"].lower() == "rub"]
+    records = [json.loads(row) for row in (out / "orders.journal").read_text().splitlines()]
     orders = {
-        record["Submit"]["request_id"]: record["Submit"]
-        for record in records
-        if "Submit" in record
+        record["Submit"]["request_id"]: record["Submit"] for record in records if "Submit" in record
     }
     costs = {
         record["Costs"]["request_id"]: record["Costs"]["matched"]["costs"]
         for record in records
         if "Costs" in record
     }
+
     if len(orders) != 2 or orders.keys() != costs.keys():
         return None
+
     if {order["side"] for order in orders.values()} != {"BUY", "SELL"}:
         raise RuntimeError("retained fund orders do not form one round trip")
+
     for request, order in orders.items():
         (cost,) = costs[request]
-        gross = (
-            Decimal(cost["stage"]["price"]["amount_nanos"]).scaleb(-9)
-            * order["lot_size"]
-        )
+        gross = Decimal(cost["stage"]["price"]["amount_nanos"]).scaleb(-9) * order["lot_size"]
         fee = Decimal(cost["commission"]["amount_nanos"]).scaleb(-9)
         cash += (gross if order["side"] == "SELL" else -gross) - fee
     return cash
@@ -100,9 +98,8 @@ def create_input(client, out, ticker):
     with issuer.open(url, timeout=12) as result:
         source = result.read()
     table = json.loads(source, parse_float=Decimal)["securities"]
-    (listing,) = [
-        dict(zip(table["columns"], row, strict=True)) for row in table["data"]
-    ]
+    (listing,) = [dict(zip(table["columns"], row, strict=True)) for row in table["data"]]
+
     if (
         listing["SECID"] != ticker
         or listing["BOARDID"] != "TQBR"
@@ -121,15 +118,15 @@ def create_input(client, out, ticker):
     status = client.read(
         "MarketDataService", "GetTradingStatus", {"instrumentId": instrument["uid"]}
     )
-    if not (
-        status.get("marketOrderAvailableFlag") and status.get("apiTradeAvailableFlag")
-    ):
+
+    if not (status.get("marketOrderAvailableFlag") and status.get("apiTradeAvailableFlag")):
         raise RuntimeError("broker reference session does not allow market orders")
     out.mkdir(mode=0o700)
     (out / "iss-reference.json").write_bytes(source)
     save(out, "instrument", instrument)
     save(out, "trading-status", status)
     at = time.time_ns()
+
     terms = {
         "id": f"TQBR-{ticker}-current",
         "instrument": instrument_id,
@@ -145,6 +142,7 @@ def create_input(client, out, ticker):
             "margin": {},
         },
     }
+
     manifest = {
         "mapping": {
             "instrument": instrument_id,
@@ -160,13 +158,12 @@ def create_input(client, out, ticker):
         "position_uid": instrument["positionUid"],
         "exchange": instrument["exchange"],
     }
+
     save(out, "terms", [terms])
     save(out, "manifest", manifest)
     name = f"nautilus-native-fund-{uuid.uuid4().hex[:8]}"
     save(out, "account-intent", {"name": name})
-    account = client.read("SandboxService", "OpenSandboxAccount", {"name": name})[
-        "accountId"
-    ]
+    account = client.read("SandboxService", "OpenSandboxAccount", {"name": name})["accountId"]
     save(out, "account", {"accountId": account, "name": name})
     client.read(
         "SandboxService",
@@ -190,17 +187,14 @@ class FundCycle(Strategy):
         self.buy = None
         self.sell = None
         self.result = None
+
         if phase == "resume":
-            orders = [
-                record["Submit"] for record in self.records() if "Submit" in record
-            ]
+            orders = [record["Submit"] for record in self.records() if "Submit" in record]
             if len(orders) != 1 or orders[0]["side"] != "BUY":
                 raise RuntimeError("expected one retained buy and no retained sell")
             self.buy = ClientOrderId(orders[0]["client_order_id"])
             if not self.costs(self.buy):
-                raise RuntimeError(
-                    "retained buy costs must be reconciled before resuming"
-                )
+                raise RuntimeError("retained buy costs must be reconciled before resuming")
 
     def on_start(self):
         if self.observe_only:
@@ -214,15 +208,10 @@ class FundCycle(Strategy):
             self.unsubscribe_quotes(self.instrument, client_id=DATA)
 
     def positions(self):
-        return self.cache.positions_open(
-            instrument_id=self.instrument, account_id=self.account
-        )
+        return self.cache.positions_open(instrument_id=self.instrument, account_id=self.account)
 
     def records(self):
-        return [
-            json.loads(row)
-            for row in (self.out / "orders.journal").read_text().splitlines()
-        ]
+        return [json.loads(row) for row in (self.out / "orders.journal").read_text().splitlines()]
 
     def costs(self, order_id):
         records = self.records()
@@ -270,10 +259,7 @@ class FundCycle(Strategy):
         positions = self.positions()
         if self.buy is None and not positions:
             balance = self.cache.account(self.account).balance(RUB)
-            if (
-                ask * self.quantity.as_decimal() * Decimal("1.01")
-                > balance.free.as_decimal()
-            ):
+            if ask * self.quantity.as_decimal() * Decimal("1.01") > balance.free.as_decimal():
                 return
             order = self.order_factory.market(
                 self.instrument,
@@ -286,6 +272,7 @@ class FundCycle(Strategy):
             self.submit_order(order, client_id=EXEC)
         elif self.sell is None and len(positions) == 1 and self.costs(self.buy):
             position = positions[0]
+
             if (
                 position.opening_order_id != self.buy
                 or position.signed_qty != self.quantity.as_decimal()
@@ -307,13 +294,13 @@ class FundCycle(Strategy):
         balance = self.cache.account(self.account).balance(RUB)
         if balance is None or balance.total.as_decimal() != journal_cash(self.out):
             return
+
         self.result = {
-            "open_positions": [
-                str(position.signed_qty) for position in self.positions()
-            ],
+            "open_positions": [str(position.signed_qty) for position in self.positions()],
             "cash": str(balance.total.as_decimal()),
             "cash_locked": str(balance.locked.as_decimal()),
         }
+
         self.handle.stop()
 
 
@@ -324,11 +311,10 @@ def run_node(out, token, postgres, phase):
     mapping = manifest["mapping"]
 
     async def verify():
-        return await verify_tbank_sandbox_instrument(
-            token, json.dumps(manifest), terms, 12
-        )
+        return await verify_tbank_sandbox_instrument(token, json.dumps(manifest), terms, 12)
 
     verified = asyncio.run(verify())
+
     execution = TBankSandboxExecutionClientConfig(
         account,
         token,
@@ -337,27 +323,24 @@ def run_node(out, token, postgres, phase):
         terms,
         timeout_secs=12,
     )
+
     if phase == "trade":
         journal = out / "orders.journal"
         if not journal.exists():
             execution.create_journal()
-        elif any(
-            "Submit" in json.loads(row) for row in journal.read_text().splitlines()
-        ):
-            raise RuntimeError(
-                "an existing intent requires recovery before any new trade"
-            )
+        elif any("Submit" in json.loads(row) for row in journal.read_text().splitlines()):
+            raise RuntimeError("an existing intent requires recovery before any new trade")
+
     bars = RussianBarMapping(
         BarType.from_str(f"{mapping['instrument']}-1-MINUTE-LAST-EXTERNAL"),
         mapping["price_precision"],
         mapping["size_precision"],
         str(mapping["lot_size"]),
     )
+
     data = TBankDataClientConfig([(bars, mapping["uid"])], "sandbox", token, 12)
     node = (
-        LiveNode.builder(
-            "TBANK-NATIVE-FUND", TraderId("TBANK-FUND-001"), Environment.SANDBOX
-        )
+        LiveNode.builder("TBANK-NATIVE-FUND", TraderId("TBANK-FUND-001"), Environment.SANDBOX)
         .with_cache_database_factory(PostgresCacheConfig(**postgres))
         .with_timeout_connection_secs(55)
         .with_timeout_reconciliation_secs(60)
@@ -381,15 +364,10 @@ def run_node(out, token, postgres, phase):
 
 def verify_checkpoint(out, label, native):
     positions = load(out, f"{label}-positions")
-    funds = [
-        exact(item) for item in positions["money"] if item["currency"].lower() == "rub"
-    ]
-    if (
-        native is None
-        or funds != [Decimal(native["cash"])]
-        or Decimal(native["cash_locked"]) != 0
-    ):
+    funds = [exact(item) for item in positions["money"] if item["currency"].lower() == "rub"]
+    if native is None or funds != [Decimal(native["cash"])] or Decimal(native["cash_locked"]) != 0:
         raise RuntimeError(f"broker and native cash differ at {label}")
+
     if (
         native["open_positions"]
         or load(out, f"{label}-orders").get("orders")
@@ -407,18 +385,15 @@ def main():
     parser.add_argument("--ticker", default="OBLG")
     args = parser.parse_args()
     if args.phase == "replay":
-        closing_label = (
-            "resume" if (args.output / "resume-native.json").exists() else "trade"
-        )
+        closing_label = "resume" if (args.output / "resume-native.json").exists() else "trade"
         restored = load(args.output, "restart-native")
         verify_checkpoint(args.output, closing_label, restored)
         verify_checkpoint(args.output, "restart", restored)
         if Decimal(restored["cash"]) != journal_cash(args.output):
-            raise RuntimeError(
-                "retained fund fills and costs disagree with restored cash"
-            )
+            raise RuntimeError("retained fund fills and costs disagree with restored cash")
         print(json.dumps(restored))
         return
+
     if args.token_file is None or args.postgres is None:
         parser.error("trade and restart require --token-file and --postgres")
     client = Sandbox(args.token_file)

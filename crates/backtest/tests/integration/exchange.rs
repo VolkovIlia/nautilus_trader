@@ -5218,6 +5218,9 @@ fn process_rollover(
                 .unwrap();
             adjustments
         }
+        SimulationModuleResult::IsolatedFuturesWallet(_) => {
+            panic!("FX rollover must return cash adjustments")
+        }
     }
 }
 

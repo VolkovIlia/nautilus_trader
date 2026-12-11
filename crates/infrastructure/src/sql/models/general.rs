@@ -30,21 +30,25 @@ pub struct OrderEventOrderClientIdCombination {
 
 impl<'r> FromRow<'r, PgRow> for OrderEventOrderClientIdCombination {
     fn from_row(row: &'r PgRow) -> Result<Self, Error> {
-        let client_order_id = ClientOrderId::new_checked(row.try_get::<&str, _>("client_order_id")?)
-            .map_err(|error| Error::ColumnDecode {
-                index: "client_order_id".to_owned(),
-                source: Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    error.to_string(),
-                )),
-            })?;
-        let client_id = ClientId::new_checked(row.try_get::<&str, _>("client_id")?)
-            .map_err(|error| Error::ColumnDecode {
-                index: "client_id".to_owned(),
-                source: Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    error.to_string(),
-                )),
+        let client_order_id = ClientOrderId::new_checked(
+            row.try_get::<&str, _>("client_order_id")?,
+        )
+        .map_err(|error| Error::ColumnDecode {
+            index: "client_order_id".to_owned(),
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                error.to_string(),
+            )),
+        })?;
+        let client_id =
+            ClientId::new_checked(row.try_get::<&str, _>("client_id")?).map_err(|error| {
+                Error::ColumnDecode {
+                    index: "client_id".to_owned(),
+                    source: Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        error.to_string(),
+                    )),
+                }
             })?;
         Ok(Self {
             client_order_id,
@@ -61,21 +65,25 @@ pub struct OrderPositionIndexRow {
 
 impl<'r> FromRow<'r, PgRow> for OrderPositionIndexRow {
     fn from_row(row: &'r PgRow) -> Result<Self, Error> {
-        let client_order_id = ClientOrderId::new_checked(row.try_get::<&str, _>("client_order_id")?)
-            .map_err(|error| Error::ColumnDecode {
-                index: "client_order_id".to_owned(),
-                source: Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    error.to_string(),
-                )),
-            })?;
-        let position_id = PositionId::new_checked(row.try_get::<&str, _>("position_id")?)
-            .map_err(|error| Error::ColumnDecode {
-                index: "position_id".to_owned(),
-                source: Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    error.to_string(),
-                )),
+        let client_order_id = ClientOrderId::new_checked(
+            row.try_get::<&str, _>("client_order_id")?,
+        )
+        .map_err(|error| Error::ColumnDecode {
+            index: "client_order_id".to_owned(),
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                error.to_string(),
+            )),
+        })?;
+        let position_id =
+            PositionId::new_checked(row.try_get::<&str, _>("position_id")?).map_err(|error| {
+                Error::ColumnDecode {
+                    index: "position_id".to_owned(),
+                    source: Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        error.to_string(),
+                    )),
+                }
             })?;
         Ok(Self {
             client_order_id,

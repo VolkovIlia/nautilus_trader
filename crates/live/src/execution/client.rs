@@ -55,7 +55,9 @@ use nautilus_model::{
     },
     instruments::{Instrument, InstrumentAny},
     orders::OrderAny,
-    reports::{ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{
+        ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
+    },
     types::{AccountBalance, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -177,6 +179,18 @@ impl LiveExecutionClient {
         let guard = self.reserve_report_task().await?;
         let guard = Rc::new(guard);
         self.collect_worker_report(task, guard).await
+    }
+
+    #[expect(
+        clippy::await_holding_refcell_ref,
+        reason = "the report reservation serializes inline reports and protects the client lifecycle"
+    )]
+    async fn collect_retained_report<T>(
+        &self,
+        collect: impl AsyncFnOnce(&dyn ExecutionClient) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let _guard = self.reserve_report_task().await?;
+        collect(self.client.borrow().as_ref()).await
     }
 
     async fn collect_worker_report<T>(
@@ -512,29 +526,31 @@ impl ExecutionClient for LiveExecutionClient {
         self.collect_position_status_reports(cmd).await?.finish()
     }
 
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "report generation uses a shared client handle during lifecycle-controlled calls"
-    )]
     async fn generate_retained_execution_facts(
         &self,
     ) -> anyhow::Result<Option<Vec<ExecutionFillFact>>> {
-        let _guard = self.reserve_report_task().await?;
-        self.client.borrow().generate_retained_execution_facts().await
+        self.collect_retained_report(async |client| {
+            client.generate_retained_execution_facts().await
+        })
+        .await
     }
 
     async fn refresh_retained_execution_fee_correction(
         &self,
     ) -> anyhow::Result<Option<nautilus_model::reports::ExecutionFeeCorrectionDraft>> {
-        let _guard = self.reserve_report_task().await?;
-        self.client.borrow().refresh_retained_execution_fee_correction().await
+        self.collect_retained_report(async |client| {
+            client.refresh_retained_execution_fee_correction().await
+        })
+        .await
     }
 
     async fn generate_retained_execution_recovery(
         &self,
     ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
-        let _guard = self.reserve_report_task().await?;
-        self.client.borrow().generate_retained_execution_recovery().await
+        self.collect_retained_report(async |client| {
+            client.generate_retained_execution_recovery().await
+        })
+        .await
     }
 
     fn order_clock_lag_tolerance_ns(&self) -> u64 {
@@ -550,7 +566,8 @@ impl ExecutionClient for LiveExecutionClient {
     }
 
     fn reported_bond_order_economics(
-        &self, command: &SubmitOrder,
+        &self,
+        command: &SubmitOrder,
     ) -> anyhow::Result<nautilus_model::instruments::bond::BondOrderEconomics> {
         self.client.borrow().reported_bond_order_economics(command)
     }
@@ -559,25 +576,26 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().reported_option_instrument()
     }
 
-    async fn generate_startup_cash_state(&self) -> anyhow::Result<Option<nautilus_model::events::AccountState>> {
-        let _guard = self.reserve_report_task().await?;
-        self.client.borrow().generate_startup_cash_state().await
+    async fn generate_startup_cash_state(
+        &self,
+    ) -> anyhow::Result<Option<nautilus_model::events::AccountState>> {
+        self.collect_retained_report(async |client| client.generate_startup_cash_state().await)
+            .await
     }
 
     async fn verify_retained_financial_state(&self) -> anyhow::Result<bool> {
-        let _guard = self.reserve_report_task().await?;
-        self.client.borrow().verify_retained_financial_state().await
+        self.collect_retained_report(async |client| client.verify_retained_financial_state().await)
+            .await
     }
 
     async fn generate_mass_status(
         &self,
         lookback_mins: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
-        let _guard = self.reserve_report_task().await?;
-        self.client
-            .borrow()
-            .generate_mass_status(lookback_mins)
-            .await
+        self.collect_retained_report(async |client| {
+            client.generate_mass_status(lookback_mins).await
+        })
+        .await
     }
 
     fn register_external_order(

@@ -220,7 +220,11 @@ pub trait CacheDatabaseAdapter {
         Box::pin(async move {
             let (general, cache) = self.load_for_recovery(false).await?;
             let order_indexes = self.load_order_indexes().await?;
-            Ok(CacheRecovery { general, cache, order_indexes })
+            Ok(CacheRecovery {
+                general,
+                cache,
+                order_indexes,
+            })
         })
     }
 

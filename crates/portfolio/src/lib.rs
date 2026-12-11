@@ -80,11 +80,11 @@
 #![allow(clippy::clone_on_copy)]
 
 pub mod bond;
+pub mod config;
 pub mod futures;
+pub mod manager;
 pub mod mixed;
 pub mod mixed_performance;
-pub mod config;
-pub mod manager;
 pub mod portfolio;
 
 #[cfg(feature = "python")]

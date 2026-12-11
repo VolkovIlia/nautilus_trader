@@ -32,7 +32,9 @@ use crate::{
     identifiers::AccountId,
     instruments::InstrumentAny,
     position::Position,
-    reports::{ExecutionFeeCorrectionDraft, ExecutionFeeCorrectionFact, deferred_execution_fee_key},
+    reports::{
+        ExecutionFeeCorrectionDraft, ExecutionFeeCorrectionFact, deferred_execution_fee_key,
+    },
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 
@@ -62,8 +64,12 @@ struct ExecutionFeeCorrectionReceipt {
     previous_event_id: nautilus_core::UUID4,
 }
 
-fn correction_receipt(event: &AccountState) -> anyhow::Result<Option<ExecutionFeeCorrectionReceipt>> {
-    event.info.as_ref()
+fn correction_receipt(
+    event: &AccountState,
+) -> anyhow::Result<Option<ExecutionFeeCorrectionReceipt>> {
+    event
+        .info
+        .as_ref()
         .and_then(|info| info.get(EXECUTION_FEE_CORRECTION_INFO_KEY))
         .map(|value| serde_json::from_value(value.clone()).map_err(Into::into))
         .transpose()
@@ -105,16 +111,22 @@ impl AccountAny {
         draft: &ExecutionFeeCorrectionDraft,
     ) -> anyhow::Result<PreparedExecutionFeeAccountCorrection> {
         draft.validate()?;
-        anyhow::ensure!(draft.account_id == self.id(), "fee correction account mismatch");
+        anyhow::ensure!(
+            draft.account_id == self.id(),
+            "fee correction account mismatch"
+        );
         // Even a later correction returning a fee to its original amount
         // cannot make the same broker evidence eligible for another debit.
         for event in self.events_ref() {
             if let Some(receipt) = correction_receipt(event)? {
-                anyhow::ensure!(receipt.draft.evidence_sha256 != draft.evidence_sha256,
-                    "fee correction evidence already committed");
+                anyhow::ensure!(
+                    receipt.draft.evidence_sha256 != draft.evidence_sha256,
+                    "fee correction evidence already committed"
+                );
             }
         }
-        let previous_event_id = self.last_event()
+        let previous_event_id = self
+            .last_event()
             .ok_or_else(|| anyhow::anyhow!("fee correction requires an account state anchor"))?
             .event_id;
         let base = match self {
@@ -128,36 +140,56 @@ impl AccountAny {
         // Net signed differences per currency: a refund may fund another
         // fee increase in the same indivisible batch.
         let mut deltas: IndexMap<Currency, Money> = IndexMap::new();
+
         for change in &draft.changes {
             let key = deferred_execution_fee_key(draft.instrument_id, change.trade_id);
-            let posted = base.deferred_commission_postings.get(&key)
-                .ok_or_else(|| anyhow::anyhow!("missing original fee posting for {}", change.trade_id))?;
+            let posted = base.deferred_commission_postings.get(&key).ok_or_else(|| {
+                anyhow::anyhow!("missing original fee posting for {}", change.trade_id)
+            })?;
             let currency = posted.currency;
-            anyhow::ensure!(*posted == change.previous
-                && currency.precision == change.previous.currency.precision
-                && currency.precision == change.corrected.currency.precision,
-                "stale or inconsistent fee correction predecessor for {}", change.trade_id);
-            let balance = base.balances.get(&currency)
+            anyhow::ensure!(
+                *posted == change.previous
+                    && currency.precision == change.previous.currency.precision
+                    && currency.precision == change.corrected.currency.precision,
+                "stale or inconsistent fee correction predecessor for {}",
+                change.trade_id
+            );
+            let balance = base
+                .balances
+                .get(&currency)
                 .ok_or_else(|| anyhow::anyhow!("missing correction currency balance"))?;
-            anyhow::ensure!(balance.currency.precision == currency.precision,
-                "fee correction currency precision differs from account balance");
-            let delta = change.corrected.checked_sub(change.previous)
+            anyhow::ensure!(
+                balance.currency.precision == currency.precision,
+                "fee correction currency precision differs from account balance"
+            );
+            let delta = change
+                .corrected
+                .checked_sub(change.previous)
                 .ok_or_else(|| anyhow::anyhow!("fee correction difference overflow"))?;
-            let aggregate = deltas.entry(currency).or_insert_with(|| Money::zero(currency));
-            anyhow::ensure!(aggregate.currency.precision == currency.precision,
-                "inconsistent fee correction currency precision");
-            *aggregate = aggregate.checked_add(delta)
+            let aggregate = deltas
+                .entry(currency)
+                .or_insert_with(|| Money::zero(currency));
+            anyhow::ensure!(
+                aggregate.currency.precision == currency.precision,
+                "inconsistent fee correction currency precision"
+            );
+            *aggregate = aggregate
+                .checked_add(delta)
                 .ok_or_else(|| anyhow::anyhow!("net fee correction overflow"))?;
         }
 
         let mut balances = Vec::with_capacity(deltas.len());
         for (currency, delta) in deltas {
-            let previous_balance = *base.balances.get(&currency)
+            let previous_balance = *base
+                .balances
+                .get(&currency)
                 .ok_or_else(|| anyhow::anyhow!("missing correction currency balance"))?;
             let previous_commission_total = base.commission(&currency);
             if let Some(total) = previous_commission_total {
-                anyhow::ensure!(total.currency.precision == currency.precision,
-                    "fee correction commission total precision mismatch");
+                anyhow::ensure!(
+                    total.currency.precision == currency.precision,
+                    "fee correction commission total precision mismatch"
+                );
             }
             let (corrected_balance, corrected_commission_total) =
                 base.prepare_deferred_commission(delta)?;
@@ -186,7 +218,10 @@ impl AccountAny {
         prepared: &PreparedExecutionFeeAccountCorrection,
     ) -> anyhow::Result<()> {
         let expected = self.prepare_execution_fee_account_correction(&prepared.draft)?;
-        anyhow::ensure!(&expected == prepared, "stale or modified fee correction preparation");
+        anyhow::ensure!(
+            &expected == prepared,
+            "stale or modified fee correction preparation"
+        );
         Ok(())
     }
 
@@ -210,11 +245,16 @@ impl AccountAny {
         plan: &PreparedExecutionFeeAccountCorrection,
         ts_init: nautilus_core::UnixNanos,
     ) -> anyhow::Result<AccountState> {
-        let prior = self.last_event()
+        let prior = self
+            .last_event()
             .ok_or_else(|| anyhow::anyhow!("missing fee correction account predecessor"))?;
-        anyhow::ensure!(prior.event_id == plan.previous_event_id
-            && ts_init >= prior.ts_init && ts_init >= prior.ts_event
-            && ts_init >= plan.draft.verified_at, "stale fee correction event clock or anchor");
+        anyhow::ensure!(
+            prior.event_id == plan.previous_event_id
+                && ts_init >= prior.ts_init
+                && ts_init >= prior.ts_event
+                && ts_init >= plan.draft.verified_at,
+            "stale fee correction event clock or anchor"
+        );
         let mut balances = self.balances();
         for change in &plan.balances {
             balances.insert(change.corrected_balance.currency, change.corrected_balance);
@@ -232,14 +272,22 @@ impl AccountAny {
             draft: plan.draft.clone(),
             previous_event_id: plan.previous_event_id,
         };
-        let info = nautilus_core::Params::new(IndexMap::from([
-            (EXECUTION_FEE_CORRECTION_INFO_KEY.to_owned(), serde_json::to_value(receipt)?),
-        ]));
+        let info = nautilus_core::Params::new(IndexMap::from([(
+            EXECUTION_FEE_CORRECTION_INFO_KEY.to_owned(),
+            serde_json::to_value(receipt)?,
+        )]));
         Ok(AccountState::new(
-            self.id(), prior.account_type, balances.values().copied().collect(),
-            margins, false, nautilus_core::UUID4::new(), ts_init, ts_init,
+            self.id(),
+            prior.account_type,
+            balances.values().copied().collect(),
+            margins,
+            false,
+            nautilus_core::UUID4::new(),
+            ts_init,
+            ts_init,
             self.base_currency(),
-        ).with_info(Some(info)))
+        )
+        .with_info(Some(info)))
     }
 
     /// Reconstruct and verify a correction event from the exact predecessor.
@@ -260,22 +308,35 @@ impl AccountAny {
         reference.set_calculate_account_state(true);
         let plan = reference.prepare_execution_fee_account_correction(&receipt.draft)?;
         let expected = reference.build_execution_fee_correction_event(&plan, proposed.ts_init)?;
-        anyhow::ensure!(!proposed.is_reported
-            && proposed.account_id == expected.account_id
-            && proposed.account_type == expected.account_type
-            && proposed.base_currency == expected.base_currency
-            && proposed.ts_event == expected.ts_event
-            && !self.events_ref().iter().any(|event| event.event_id == proposed.event_id)
-            && serde_json::to_value(&proposed.info)? == serde_json::to_value(&expected.info)?,
-            "invalid fee correction account identity, clock or receipt anchor");
-        let balances: std::collections::HashSet<_> = proposed.balances.iter()
-            .map(|balance| balance.currency).collect();
-        let margins: std::collections::HashSet<_> = proposed.margins.iter()
-            .map(|margin| (margin.instrument_id, margin.currency)).collect();
-        anyhow::ensure!(balances.len() == proposed.balances.len()
-            && margins.len() == proposed.margins.len()
-            && expected.has_same_balances_and_margins(proposed),
-            "fee correction changes balances or margins beyond the exact difference");
+        anyhow::ensure!(
+            !proposed.is_reported
+                && proposed.account_id == expected.account_id
+                && proposed.account_type == expected.account_type
+                && proposed.base_currency == expected.base_currency
+                && proposed.ts_event == expected.ts_event
+                && !self
+                    .events_ref()
+                    .iter()
+                    .any(|event| event.event_id == proposed.event_id)
+                && serde_json::to_value(&proposed.info)? == serde_json::to_value(&expected.info)?,
+            "invalid fee correction account identity, clock or receipt anchor"
+        );
+        let balances: std::collections::HashSet<_> = proposed
+            .balances
+            .iter()
+            .map(|balance| balance.currency)
+            .collect();
+        let margins: std::collections::HashSet<_> = proposed
+            .margins
+            .iter()
+            .map(|margin| (margin.instrument_id, margin.currency))
+            .collect();
+        anyhow::ensure!(
+            balances.len() == proposed.balances.len()
+                && margins.len() == proposed.margins.len()
+                && expected.has_same_balances_and_margins(proposed),
+            "fee correction changes balances or margins beyond the exact difference"
+        );
         Ok(plan)
     }
 
@@ -291,30 +352,52 @@ impl AccountAny {
         &self,
         records: &[ExecutionFeeCorrectionFact],
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(!records.is_empty() && records.len() <= 4096,
-            "invalid retained correction fact inventory");
+        anyhow::ensure!(
+            !records.is_empty() && records.len() <= 4096,
+            "invalid retained correction fact inventory"
+        );
         let first = &records[0];
-        let mut events = self.events_ref().iter()
+        let mut events = self
+            .events_ref()
+            .iter()
             .filter(|event| event.event_id == first.account_event_id);
-        let event = events.next()
+        let event = events
+            .next()
             .ok_or_else(|| anyhow::anyhow!("missing retained fee correction account receipt"))?;
-        anyhow::ensure!(events.next().is_none() && event.account_id == self.id()
-            && !event.is_reported && event.ts_event == event.ts_init,
-            "ambiguous or invalid retained fee correction receipt");
+        anyhow::ensure!(
+            events.next().is_none()
+                && event.account_id == self.id()
+                && !event.is_reported
+                && event.ts_event == event.ts_init,
+            "ambiguous or invalid retained fee correction receipt"
+        );
         let receipt = correction_receipt(event)?
             .ok_or_else(|| anyhow::anyhow!("missing retained fee correction metadata"))?;
-        anyhow::ensure!(receipt.draft.account_id == self.id(),
-            "retained fee correction receipt belongs to another account");
-        let originals: Vec<_> = records.iter().map(|record| record.original.clone()).collect();
+        anyhow::ensure!(
+            receipt.draft.account_id == self.id(),
+            "retained fee correction receipt belongs to another account"
+        );
+        let originals: Vec<_> = records
+            .iter()
+            .map(|record| record.original.clone())
+            .collect();
         let expected = ExecutionFeeCorrectionFact::prepare_batch(
-            &receipt.draft, &originals, event.event_id, event.ts_init,
+            &receipt.draft,
+            &originals,
+            event.event_id,
+            event.ts_init,
         )?;
-        anyhow::ensure!(serde_json::to_value(&expected)? == serde_json::to_value(records)?,
-            "retained correction fact batch differs from account receipt");
+        anyhow::ensure!(
+            serde_json::to_value(&expected)? == serde_json::to_value(records)?,
+            "retained correction fact batch differs from account receipt"
+        );
+
         for change in &receipt.draft.changes {
             let key = deferred_execution_fee_key(receipt.draft.instrument_id, change.trade_id);
-            anyhow::ensure!(self.deferred_commission_posting(&key) == Some(change.corrected),
-                "retained correction fact differs from recovered fee posting");
+            anyhow::ensure!(
+                self.deferred_commission_posting(&key) == Some(change.corrected),
+                "retained correction fact differs from recovered fee posting"
+            );
         }
         Ok(())
     }
@@ -365,8 +448,10 @@ impl AccountAny {
     /// Returns an error if the event belongs to a different account or the account state cannot be
     /// applied (e.g., negative balance when borrowing is not allowed for a cash account).
     pub fn apply(&mut self, event: AccountState) -> anyhow::Result<()> {
-        anyhow::ensure!(correction_receipt(&event)?.is_none(),
-            "explicit fee correction requires an atomic committed recovery path");
+        anyhow::ensure!(
+            correction_receipt(&event)?.is_none(),
+            "explicit fee correction requires an atomic committed recovery path"
+        );
         Account::apply(self, event)
     }
 
@@ -381,7 +466,8 @@ impl AccountAny {
         fee: Money,
         ts_init: nautilus_core::UnixNanos,
     ) -> anyhow::Result<Option<AccountState>> {
-        let previous_event_id = self.last_event()
+        let previous_event_id = self
+            .last_event()
             .ok_or_else(|| anyhow::anyhow!("fee settlement requires an account state anchor"))?
             .event_id;
         let mut next = self.clone();
@@ -394,20 +480,32 @@ impl AccountAny {
             }
             _ => anyhow::bail!("unsupported deferred commission account type"),
         };
+
         if !base.post_deferred_commission(execution_key, fee)? {
             return Ok(None);
         }
         let info = nautilus_core::Params::new(IndexMap::from([
-            ("execution.deferred_fee.v1".to_owned(),
-                serde_json::to_value((execution_key, fee))?),
-            ("execution.deferred_fee.previous_event".to_owned(),
-                serde_json::Value::String(previous_event_id.to_string())),
+            (
+                "execution.deferred_fee.v1".to_owned(),
+                serde_json::to_value((execution_key, fee))?,
+            ),
+            (
+                "execution.deferred_fee.previous_event".to_owned(),
+                serde_json::Value::String(previous_event_id.to_string()),
+            ),
         ]));
         let state = AccountState::new(
-            base.id, base.account_type, base.balances.values().copied().collect(),
-            margins, false, nautilus_core::UUID4::new(), ts_init, ts_init,
+            base.id,
+            base.account_type,
+            base.balances.values().copied().collect(),
+            margins,
+            false,
+            nautilus_core::UUID4::new(),
+            ts_init,
+            ts_init,
             base.base_currency,
-        ).with_info(Some(info));
+        )
+        .with_info(Some(info));
         next.apply(state.clone())?;
         *self = next;
         Ok(Some(state))
@@ -421,40 +519,60 @@ impl AccountAny {
     /// Rejects inconsistent receipts, stale clocks, duplicate balances or
     /// margins, changed reservations and any unrelated monetary change.
     pub fn validate_deferred_fee_event(&self, proposed: &AccountState) -> anyhow::Result<()> {
-        let prior = self.last_event()
+        let prior = self
+            .last_event()
             .ok_or_else(|| anyhow::anyhow!("missing fee settlement predecessor"))?;
-        anyhow::ensure!(!proposed.is_reported && proposed.account_id == self.id()
-            && proposed.account_type == prior.account_type
-            && proposed.base_currency == self.base_currency()
-            && proposed.event_id != prior.event_id
-            && proposed.ts_event == proposed.ts_init
-            && proposed.ts_event >= prior.ts_event && proposed.ts_init >= prior.ts_init,
-            "invalid fee settlement account identity or clock");
+        anyhow::ensure!(
+            !proposed.is_reported
+                && proposed.account_id == self.id()
+                && proposed.account_type == prior.account_type
+                && proposed.base_currency == self.base_currency()
+                && proposed.event_id != prior.event_id
+                && proposed.ts_event == proposed.ts_init
+                && proposed.ts_event >= prior.ts_event
+                && proposed.ts_init >= prior.ts_init,
+            "invalid fee settlement account identity or clock"
+        );
 
-        let info = proposed.info.as_ref()
+        let info = proposed
+            .info
+            .as_ref()
             .ok_or_else(|| anyhow::anyhow!("missing fee settlement metadata"))?;
         let (key, fee): (String, Money) = serde_json::from_value(
             info.get("execution.deferred_fee.v1")
-                .ok_or_else(|| anyhow::anyhow!("missing fee settlement receipt"))?.clone(),
+                .ok_or_else(|| anyhow::anyhow!("missing fee settlement receipt"))?
+                .clone(),
         )?;
         let mut reference = self.clone();
         // Recovered account events do not retain runtime calculation policy.
         // Set it on this disposable verifier only, never on the live account.
         reference.set_calculate_account_state(true);
-        let expected = reference.settle_deferred_commission(&key, fee, proposed.ts_init)?
+        let expected = reference
+            .settle_deferred_commission(&key, fee, proposed.ts_init)?
             .ok_or_else(|| anyhow::anyhow!("fee already posted in predecessor"))?;
-        anyhow::ensure!(serde_json::to_value(&expected.info)? == serde_json::to_value(&proposed.info)?,
-            "fee settlement metadata or predecessor anchor mismatch");
+        anyhow::ensure!(
+            serde_json::to_value(&expected.info)? == serde_json::to_value(&proposed.info)?,
+            "fee settlement metadata or predecessor anchor mismatch"
+        );
 
-        let balances: std::collections::HashSet<_> = proposed.balances.iter()
-            .map(|balance| balance.currency).collect();
-        let margins: std::collections::HashSet<_> = proposed.margins.iter()
-            .map(|margin| (margin.instrument_id, margin.currency)).collect();
-        anyhow::ensure!(balances.len() == proposed.balances.len()
-            && margins.len() == proposed.margins.len(),
-            "duplicate fee settlement balance or margin");
-        anyhow::ensure!(expected.has_same_balances_and_margins(proposed),
-            "fee settlement changes balances or margins beyond the exact commission");
+        let balances: std::collections::HashSet<_> = proposed
+            .balances
+            .iter()
+            .map(|balance| balance.currency)
+            .collect();
+        let margins: std::collections::HashSet<_> = proposed
+            .margins
+            .iter()
+            .map(|margin| (margin.instrument_id, margin.currency))
+            .collect();
+        anyhow::ensure!(
+            balances.len() == proposed.balances.len() && margins.len() == proposed.margins.len(),
+            "duplicate fee settlement balance or margin"
+        );
+        anyhow::ensure!(
+            expected.has_same_balances_and_margins(proposed),
+            "fee settlement changes balances or margins beyond the exact commission"
+        );
         Ok(())
     }
 
@@ -505,10 +623,13 @@ impl AccountAny {
             anyhow::bail!("No account events provided to create `AccountAny`");
         };
 
-        anyhow::ensure!(correction_receipt(init_event)?.is_none(),
-            "fee correction history lacks its original account predecessor");
+        anyhow::ensure!(
+            correction_receipt(init_event)?.is_none(),
+            "fee correction history lacks its original account predecessor"
+        );
         let mut account = Self::from_state_checked(init_event.clone())?;
         account.restore_deferred_fee_evidence(init_event)?;
+
         for event in remaining_events {
             if correction_receipt(event)?.is_some() {
                 // Validate before applying the already calculated balance
@@ -534,12 +655,18 @@ impl AccountAny {
             Self::Margin(account) => &mut account.base,
             _ => anyhow::bail!("unsupported restored fee correction account"),
         };
+
         for change in &plan.draft.changes {
             let key = deferred_execution_fee_key(plan.draft.instrument_id, change.trade_id);
-            base.deferred_commission_postings.insert(key, change.corrected);
+            base.deferred_commission_postings
+                .insert(key, change.corrected);
         }
+
         for change in &plan.balances {
-            base.commissions.insert(change.corrected_balance.currency, change.corrected_commission_total);
+            base.commissions.insert(
+                change.corrected_balance.currency,
+                change.corrected_commission_total,
+            );
         }
         Ok(())
     }
@@ -547,17 +674,28 @@ impl AccountAny {
     // The account event already contains the resulting balances. Restore
     // evidence and commission totals only; never debit that balance again.
     fn restore_deferred_fee_evidence(&mut self, event: &AccountState) -> anyhow::Result<()> {
-        let Some(value) = event.info.as_ref()
+        let Some(value) = event
+            .info
+            .as_ref()
             .and_then(|info| info.get("execution.deferred_fee.v1"))
-        else { return Ok(()); };
-        anyhow::ensure!(!event.is_reported, "reported account event contains local fee posting");
+        else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            !event.is_reported,
+            "reported account event contains local fee posting"
+        );
         let (key, fee): (String, Money) = serde_json::from_value(value.clone())?;
-        anyhow::ensure!(!key.is_empty() && key.len() <= 4096, "invalid restored fee identity");
+        anyhow::ensure!(
+            !key.is_empty() && key.len() <= 4096,
+            "invalid restored fee identity"
+        );
         let base = match self {
             Self::Cash(account) => &mut account.base,
             Self::Margin(account) => &mut account.base,
             _ => anyhow::bail!("unsupported restored fee posting account"),
         };
+
         if let Some(previous) = base.deferred_commission_postings.get(&key) {
             anyhow::ensure!(*previous == fee, "conflicting restored fee posting");
             return Ok(());
@@ -677,16 +815,24 @@ mod tests {
     }
 
     #[rstest]
-    fn test_deferred_commission_event_replay_does_not_debit_again(cash_account_state: AccountState) {
+    fn test_deferred_commission_event_replay_does_not_debit_again(
+        cash_account_state: AccountState,
+    ) {
         let currency = cash_account_state.balances[0].currency;
         let fee = Money::new(1.25, currency);
         let initial = cash_account_state.balances[0];
         let mut account = AccountAny::try_from_state(cash_account_state).unwrap();
         account.set_calculate_account_state(true);
-        let state = account.settle_deferred_commission("trade-1", fee, UnixNanos::default())
-            .unwrap().unwrap();
-        assert!(account.settle_deferred_commission("trade-1", fee, UnixNanos::default())
-            .unwrap().is_none());
+        let state = account
+            .settle_deferred_commission("trade-1", fee, UnixNanos::default())
+            .unwrap()
+            .unwrap();
+        assert!(
+            account
+                .settle_deferred_commission("trade-1", fee, UnixNanos::default())
+                .unwrap()
+                .is_none()
+        );
         let posted = account.balance(Some(currency)).unwrap();
         assert_eq!(posted.total, initial.total.checked_sub(fee).unwrap());
         assert_eq!(posted.free, initial.free.checked_sub(fee).unwrap());
@@ -698,13 +844,23 @@ mod tests {
         assert_eq!(restored.deferred_commission_posting("trade-1"), Some(fee));
         assert_eq!(restored.balances(), account.balances());
         restored.set_calculate_account_state(true);
-        assert!(restored.settle_deferred_commission("trade-1", fee, UnixNanos::default())
-            .unwrap().is_none());
+        assert!(
+            restored
+                .settle_deferred_commission("trade-1", fee, UnixNanos::default())
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(restored.last_event().unwrap().event_id, state.event_id);
         let before = restored.balances();
-        assert!(restored.settle_deferred_commission(
-            "trade-1", Money::new(2.0, currency), UnixNanos::default(),
-        ).is_err());
+        assert!(
+            restored
+                .settle_deferred_commission(
+                    "trade-1",
+                    Money::new(2.0, currency),
+                    UnixNanos::default(),
+                )
+                .is_err()
+        );
         assert_eq!(restored.balances(), before);
         assert_eq!(restored.deferred_commission_posting("trade-1"), Some(fee));
     }
@@ -722,10 +878,14 @@ mod tests {
         let money = |value| Money::new(value, currency);
         let first_key = deferred_execution_fee_key(instrument_id, first);
         let second_key = deferred_execution_fee_key(instrument_id, second);
-        account.settle_deferred_commission(&first_key, money(1.0), UnixNanos::from(1))
-            .unwrap().unwrap();
-        account.settle_deferred_commission(&second_key, money(4.0), UnixNanos::from(2))
-            .unwrap().unwrap();
+        account
+            .settle_deferred_commission(&first_key, money(1.0), UnixNanos::from(1))
+            .unwrap()
+            .unwrap();
+        account
+            .settle_deferred_commission(&second_key, money(4.0), UnixNanos::from(2))
+            .unwrap()
+            .unwrap();
         let draft = ExecutionFeeCorrectionDraft {
             client_id: ClientId::from("SIM"),
             account_id: account.id(),
@@ -734,59 +894,117 @@ mod tests {
             evidence_sha256: "a".repeat(64),
             verified_at: UnixNanos::from(3),
             changes: vec![
-                ExecutionFeeChange { trade_id: first, previous: money(1.0), corrected: money(4.0) },
-                ExecutionFeeChange { trade_id: second, previous: money(4.0), corrected: money(2.0) },
+                ExecutionFeeChange {
+                    trade_id: first,
+                    previous: money(1.0),
+                    corrected: money(4.0),
+                },
+                ExecutionFeeChange {
+                    trade_id: second,
+                    previous: money(4.0),
+                    corrected: money(2.0),
+                },
             ],
         };
         let before = account.balances();
         let event_count = account.events().len();
-        let prepared = account.prepare_execution_fee_account_correction(&draft).unwrap();
-        assert_eq!(prepared.previous_event_id, account.last_event().unwrap().event_id);
+        let prepared = account
+            .prepare_execution_fee_account_correction(&draft)
+            .unwrap();
+        assert_eq!(
+            prepared.previous_event_id,
+            account.last_event().unwrap().event_id
+        );
         assert_eq!(prepared.balances.len(), 1);
         let change = &prepared.balances[0];
         let prior = before.get(&currency).unwrap();
         assert_eq!(change.previous_balance, *prior);
-        assert_eq!(change.corrected_balance.total, prior.total.checked_sub(money(1.0)).unwrap());
-        assert_eq!(change.corrected_balance.free, prior.free.checked_sub(money(1.0)).unwrap());
+        assert_eq!(
+            change.corrected_balance.total,
+            prior.total.checked_sub(money(1.0)).unwrap()
+        );
+        assert_eq!(
+            change.corrected_balance.free,
+            prior.free.checked_sub(money(1.0)).unwrap()
+        );
         assert_eq!(change.corrected_balance.locked, prior.locked);
         assert_eq!(change.previous_commission_total, Some(money(5.0)));
         assert_eq!(change.corrected_commission_total, money(6.0));
-        account.validate_prepared_execution_fee_account_correction(&prepared).unwrap();
-        assert_eq!(account.prepare_execution_fee_account_correction(&draft).unwrap(), prepared);
+        account
+            .validate_prepared_execution_fee_account_correction(&prepared)
+            .unwrap();
+        assert_eq!(
+            account
+                .prepare_execution_fee_account_correction(&draft)
+                .unwrap(),
+            prepared
+        );
 
         let mut zero_net = draft.clone();
         zero_net.changes[1].corrected = money(1.0);
-        let zero = account.prepare_execution_fee_account_correction(&zero_net).unwrap();
+        let zero = account
+            .prepare_execution_fee_account_correction(&zero_net)
+            .unwrap();
         assert_eq!(zero.balances[0].corrected_balance, *prior);
         assert_eq!(zero.balances[0].corrected_commission_total, money(5.0));
 
         let mut refund = draft.clone();
         refund.changes.remove(0);
-        let refunded = account.prepare_execution_fee_account_correction(&refund).unwrap();
-        assert_eq!(refunded.balances[0].corrected_balance.total,
-            prior.total.checked_add(money(2.0)).unwrap());
+        let refunded = account
+            .prepare_execution_fee_account_correction(&refund)
+            .unwrap();
+        assert_eq!(
+            refunded.balances[0].corrected_balance.total,
+            prior.total.checked_add(money(2.0)).unwrap()
+        );
 
         let mut stale = draft.clone();
         stale.changes[1].previous = money(3.0);
-        assert!(account.prepare_execution_fee_account_correction(&stale).is_err());
+        assert!(
+            account
+                .prepare_execution_fee_account_correction(&stale)
+                .is_err()
+        );
         let mut unknown = draft.clone();
         unknown.changes[1].trade_id = TradeId::from("Z");
-        assert!(account.prepare_execution_fee_account_correction(&unknown).is_err());
+        assert!(
+            account
+                .prepare_execution_fee_account_correction(&unknown)
+                .is_err()
+        );
         let mut foreign = draft.clone();
         foreign.account_id = AccountId::from("OTHER-001");
-        assert!(account.prepare_execution_fee_account_correction(&foreign).is_err());
+        assert!(
+            account
+                .prepare_execution_fee_account_correction(&foreign)
+                .is_err()
+        );
         let mut too_large = draft.clone();
         too_large.changes.truncate(1);
         too_large.changes[0].corrected = prior.free.checked_add(money(2.0)).unwrap();
-        assert!(account.prepare_execution_fee_account_correction(&too_large).is_err());
+        assert!(
+            account
+                .prepare_execution_fee_account_correction(&too_large)
+                .is_err()
+        );
         let mut forged = prepared.clone();
         forged.balances[0].corrected_commission_total = money(99.0);
-        assert!(account.validate_prepared_execution_fee_account_correction(&forged).is_err());
+        assert!(
+            account
+                .validate_prepared_execution_fee_account_correction(&forged)
+                .is_err()
+        );
 
         assert_eq!(account.balances(), before);
         assert_eq!(account.events().len(), event_count);
-        assert_eq!(account.deferred_commission_posting(&first_key), Some(money(1.0)));
-        assert_eq!(account.deferred_commission_posting(&second_key), Some(money(4.0)));
+        assert_eq!(
+            account.deferred_commission_posting(&first_key),
+            Some(money(1.0))
+        );
+        assert_eq!(
+            account.deferred_commission_posting(&second_key),
+            Some(money(4.0))
+        );
 
         // Even an unrelated intervening account event invalidates the anchor.
         let mut later = account.last_event().unwrap();
@@ -795,9 +1013,17 @@ mod tests {
         later.ts_event = UnixNanos::from(4);
         later.ts_init = later.ts_event;
         account.apply(later).unwrap();
-        assert!(account.validate_prepared_execution_fee_account_correction(&prepared).is_err());
+        assert!(
+            account
+                .validate_prepared_execution_fee_account_correction(&prepared)
+                .is_err()
+        );
         account.set_calculate_account_state(false);
-        assert!(account.prepare_execution_fee_account_correction(&draft).is_err());
+        assert!(
+            account
+                .prepare_execution_fee_account_correction(&draft)
+                .is_err()
+        );
     }
 
     #[rstest]
@@ -811,8 +1037,10 @@ mod tests {
         let instrument_id = InstrumentId::from("AUDUSD.SIM");
         let trade_id = TradeId::from("T-CORRECT");
         let key = deferred_execution_fee_key(instrument_id, trade_id);
-        account.settle_deferred_commission(&key, money(5.0), UnixNanos::from(1))
-            .unwrap().unwrap();
+        account
+            .settle_deferred_commission(&key, money(5.0), UnixNanos::from(1))
+            .unwrap()
+            .unwrap();
         let draft = ExecutionFeeCorrectionDraft {
             client_id: ClientId::from("SIM"),
             account_id: account.id(),
@@ -821,13 +1049,23 @@ mod tests {
             evidence_sha256: "a".repeat(64),
             verified_at: UnixNanos::from(2),
             changes: vec![ExecutionFeeChange {
-                trade_id, previous: money(5.0), corrected: money(8.0),
+                trade_id,
+                previous: money(5.0),
+                corrected: money(8.0),
             }],
         };
         let before = *account.balance(Some(currency)).unwrap();
-        assert!(account.prepare_execution_fee_correction_event(&draft, UnixNanos::from(1)).is_err());
-        let event = account.prepare_execution_fee_correction_event(&draft, UnixNanos::from(2)).unwrap();
-        account.validate_execution_fee_correction_event(&event).unwrap();
+        assert!(
+            account
+                .prepare_execution_fee_correction_event(&draft, UnixNanos::from(1))
+                .is_err()
+        );
+        let event = account
+            .prepare_execution_fee_correction_event(&draft, UnixNanos::from(2))
+            .unwrap();
+        account
+            .validate_execution_fee_correction_event(&event)
+            .unwrap();
         assert!(account.apply(event.clone()).is_err());
         assert_eq!(*account.balance(Some(currency)).unwrap(), before);
         assert_eq!(account.deferred_commission_posting(&key), Some(money(5.0)));
@@ -837,22 +1075,39 @@ mod tests {
         let persisted: Vec<AccountState> =
             serde_json::from_str(&serde_json::to_string(&history).unwrap()).unwrap();
         let mut restored = AccountAny::from_events(&persisted).unwrap();
-        assert_eq!(restored.balance(Some(currency)).unwrap().total, before.total.checked_sub(money(3.0)).unwrap());
-        assert_eq!(restored.balance(Some(currency)).unwrap().free, before.free.checked_sub(money(3.0)).unwrap());
-        assert_eq!(restored.balance(Some(currency)).unwrap().locked, before.locked);
+        assert_eq!(
+            restored.balance(Some(currency)).unwrap().total,
+            before.total.checked_sub(money(3.0)).unwrap()
+        );
+        assert_eq!(
+            restored.balance(Some(currency)).unwrap().free,
+            before.free.checked_sub(money(3.0)).unwrap()
+        );
+        assert_eq!(
+            restored.balance(Some(currency)).unwrap().locked,
+            before.locked
+        );
         assert_eq!(restored.deferred_commission_posting(&key), Some(money(8.0)));
-        assert!(restored.validate_execution_fee_correction_event(&event).is_err());
-        assert!(AccountAny::from_events(&[event.clone()]).is_err());
+        assert!(
+            restored
+                .validate_execution_fee_correction_event(&event)
+                .is_err()
+        );
+        assert!(AccountAny::from_events(std::slice::from_ref(&event)).is_err());
         let mut duplicated = persisted.clone();
         duplicated.push(event.clone());
         assert!(AccountAny::from_events(&duplicated).is_err());
 
-        let mut forged = persisted.clone();
+        let mut forged = persisted;
         forged.last_mut().unwrap().balances[0] = before;
         assert!(AccountAny::from_events(&forged).is_err());
-        let mut foreign = event.clone();
+        let mut foreign = event;
         foreign.is_reported = true;
-        assert!(account.validate_execution_fee_correction_event(&foreign).is_err());
+        assert!(
+            account
+                .validate_execution_fee_correction_event(&foreign)
+                .is_err()
+        );
 
         // Reversing the fee under fresh evidence does not release the identity
         // of the previously committed correction for another use.
@@ -862,12 +1117,20 @@ mod tests {
         reversal.verified_at = UnixNanos::from(3);
         reversal.changes[0].previous = money(8.0);
         reversal.changes[0].corrected = money(5.0);
-        history.push(restored.prepare_execution_fee_correction_event(&reversal, UnixNanos::from(3)).unwrap());
+        history.push(
+            restored
+                .prepare_execution_fee_correction_event(&reversal, UnixNanos::from(3))
+                .unwrap(),
+        );
         let mut reversed = AccountAny::from_events(&history).unwrap();
         assert_eq!(*reversed.balance(Some(currency)).unwrap(), before);
         assert_eq!(reversed.deferred_commission_posting(&key), Some(money(5.0)));
         reversed.set_calculate_account_state(true);
-        assert!(reversed.prepare_execution_fee_correction_event(&draft, UnixNanos::from(4)).is_err());
+        assert!(
+            reversed
+                .prepare_execution_fee_correction_event(&draft, UnixNanos::from(4))
+                .is_err()
+        );
 
         let mut latest = reversed.last_event().unwrap();
         latest.info = None;
@@ -881,7 +1144,7 @@ mod tests {
         assert_eq!(replayed.deferred_commission_posting(&key), Some(money(5.0)));
     }
 
-    #[test]
+    #[rstest::rstest]
     fn test_deferred_fee_event_rejects_unrelated_monetary_changes() {
         let mut initial = cash_account_state_multi();
         initial.ts_event = UnixNanos::from(1);
@@ -891,9 +1154,10 @@ mod tests {
         let fee = Money::new(0.25, currency);
         let mut calculated = prior.clone();
         calculated.set_calculate_account_state(true);
-        let event = calculated.settle_deferred_commission(
-            "trade-exact", fee, UnixNanos::from(2),
-        ).unwrap().unwrap();
+        let event = calculated
+            .settle_deferred_commission("trade-exact", fee, UnixNanos::from(2))
+            .unwrap()
+            .unwrap();
         prior.validate_deferred_fee_event(&event).unwrap();
         assert!(calculated.validate_deferred_fee_event(&event).is_err());
 
@@ -904,24 +1168,36 @@ mod tests {
         missing.balances.pop();
         assert!(prior.validate_deferred_fee_event(&missing).is_err());
         let mut wrong = event.clone();
-        let other = wrong.balances.iter_mut().find(|b| b.currency != currency).unwrap();
+        let other = wrong
+            .balances
+            .iter_mut()
+            .find(|b| b.currency != currency)
+            .unwrap();
         let delta = Money::new(1.0, other.currency);
         other.total = other.total.checked_add(delta).unwrap();
         other.free = other.free.checked_add(delta).unwrap();
         assert!(prior.validate_deferred_fee_event(&wrong).is_err());
 
         let mut wrong = event.clone();
-        let balance = wrong.balances.iter_mut().find(|b| b.currency == currency).unwrap();
+        let balance = wrong
+            .balances
+            .iter_mut()
+            .find(|b| b.currency == currency)
+            .unwrap();
         balance.total = balance.total.checked_sub(fee).unwrap();
         balance.free = balance.free.checked_sub(fee).unwrap();
         assert!(prior.validate_deferred_fee_event(&wrong).is_err());
         let mut wrong = event.clone();
-        let balance = wrong.balances.iter_mut().find(|b| b.currency == currency).unwrap();
+        let balance = wrong
+            .balances
+            .iter_mut()
+            .find(|b| b.currency == currency)
+            .unwrap();
         balance.locked = balance.locked.checked_add(fee).unwrap();
         balance.free = balance.free.checked_sub(fee).unwrap();
         assert!(prior.validate_deferred_fee_event(&wrong).is_err());
 
-        let mut stale = event.clone();
+        let mut stale = event;
         stale.ts_event = UnixNanos::default();
         stale.ts_init = stale.ts_event;
         assert!(prior.validate_deferred_fee_event(&stale).is_err());
@@ -929,22 +1205,24 @@ mod tests {
         for fee in [Money::zero(currency), Money::new(-0.25, currency)] {
             let mut reference = prior.clone();
             reference.set_calculate_account_state(true);
-            let event = reference.settle_deferred_commission("trade-signed", fee, UnixNanos::from(2))
-                .unwrap().unwrap();
+            let event = reference
+                .settle_deferred_commission("trade-signed", fee, UnixNanos::from(2))
+                .unwrap()
+                .unwrap();
             prior.validate_deferred_fee_event(&event).unwrap();
         }
     }
 
     #[rstest]
-    fn test_deferred_fee_receipt_survives_account_event_pruning(
-        cash_account_state: AccountState,
-    ) {
+    fn test_deferred_fee_receipt_survives_account_event_pruning(cash_account_state: AccountState) {
         let currency = cash_account_state.balances[0].currency;
         let mut account = AccountAny::try_from_state(cash_account_state).unwrap();
         account.set_calculate_account_state(true);
         let fee = Money::new(1.25, currency);
-        account.settle_deferred_commission("trade-pruned", fee, UnixNanos::from(1))
-            .unwrap().unwrap();
+        account
+            .settle_deferred_commission("trade-pruned", fee, UnixNanos::from(1))
+            .unwrap()
+            .unwrap();
         let mut latest = account.last_event().unwrap();
         latest.info = None;
         latest.event_id = UUID4::new();
@@ -955,12 +1233,18 @@ mod tests {
         assert_eq!(account.events().len(), 2);
         let mut restored = AccountAny::from_events(&account.events()).unwrap();
         assert_eq!(restored.last_event().unwrap().event_id, latest.event_id);
-        assert_eq!(restored.deferred_commission_posting("trade-pruned"), Some(fee));
+        assert_eq!(
+            restored.deferred_commission_posting("trade-pruned"),
+            Some(fee)
+        );
         assert_eq!(restored.balances(), account.balances());
         restored.set_calculate_account_state(true);
-        assert!(restored.settle_deferred_commission(
-            "trade-pruned", fee, UnixNanos::from(4),
-        ).unwrap().is_none());
+        assert!(
+            restored
+                .settle_deferred_commission("trade-pruned", fee, UnixNanos::from(4),)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[rstest]

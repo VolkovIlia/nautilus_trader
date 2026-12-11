@@ -19,38 +19,46 @@
 import argparse
 import json
 import threading
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC
+from datetime import datetime
+from datetime import time
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from nautilus_trader.adapters.russian import (
-    TBANK_CLIENT_ID,
-    RussianBarMapping,
-    TBankDataClientConfig,
-    TBankDataClientFactory,
-)
-from nautilus_trader.adapters.sandbox import (
-    SandboxExecutionClientConfig,
-    SandboxExecutionClientFactory,
-)
+from weekly_backtest import STARTING_CASH
+from weekly_backtest import instant
+from weekly_backtest import ns
+from weekly_backtest import write
+from weekly_catalog import bar_type
+from weekly_strategy import MOSCOW
+from weekly_strategy import RUB
+from weekly_strategy import WeeklyCash
+from weekly_strategy import WeeklyCashConfig
+
+from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
+from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.adapters.russian import TBankDataClientConfig
+from nautilus_trader.adapters.russian import TBankDataClientFactory
+from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
+from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
 from nautilus_trader.analysis.reporter import ReportProvider
 from nautilus_trader.common import Environment
-from nautilus_trader.execution import DefaultFillModel, MakerTakerFeeModel
-from nautilus_trader.live import DataClientConfig, LiveNode, LiveRiskEngineConfig
-from nautilus_trader.live.clients import DataClientFactory, MarketDataClient
-from nautilus_trader.model import (
-    AccountType,
-    BookType,
-    Money,
-    OmsType,
-    OrderFilled,
-    OrderSide,
-    TraderId,
-)
+from nautilus_trader.execution import DefaultFillModel
+from nautilus_trader.execution import MakerTakerFeeModel
+from nautilus_trader.live import DataClientConfig
+from nautilus_trader.live import LiveNode
+from nautilus_trader.live import LiveRiskEngineConfig
+from nautilus_trader.live.clients import DataClientFactory
+from nautilus_trader.live.clients import MarketDataClient
+from nautilus_trader.model import AccountType
+from nautilus_trader.model import BookType
+from nautilus_trader.model import Money
+from nautilus_trader.model import OmsType
+from nautilus_trader.model import OrderFilled
+from nautilus_trader.model import OrderSide
+from nautilus_trader.model import TraderId
 from nautilus_trader.persistence import ParquetDataCatalog
-from weekly_backtest import STARTING_CASH, instant, ns, write
-from weekly_catalog import bar_type
-from weekly_strategy import MOSCOW, RUB, WeeklyCash, WeeklyCashConfig
 
 
 class CatalogInstrumentClient(MarketDataClient):
@@ -66,9 +74,7 @@ class CatalogInstrumentFactory(DataClientFactory):
         self.instrument = instrument
 
     def create(self, *, name, config, cache, clock):
-        client = CatalogInstrumentClient(
-            name=name, config=config, cache=cache, clock=clock
-        )
+        client = CatalogInstrumentClient(name=name, config=config, cache=cache, clock=clock)
         client.instrument = self.instrument
         return client
 
@@ -95,10 +101,9 @@ class WeeklyPaper(WeeklyCash):
 
     def on_stop(self):
         self.clock.cancel_timer("market-check")
+
         if self.subscribed:
-            self.unsubscribe_quotes(
-                self.config.instrument_id, client_id=TBANK_CLIENT_ID
-            )
+            self.unsubscribe_quotes(self.config.instrument_id, client_id=TBANK_CLIENT_ID)
 
     def on_quote(self, quote):
         self.quote = quote
@@ -121,18 +126,18 @@ class WeeklyPaper(WeeklyCash):
 
     def market_check(self):
         now = self.clock.utc_now().astimezone(MOSCOW)
+
         if not self.smoke and (
             ns(now) < self.config.first_trade
             or now.weekday() >= 5
             or not time(9, 55) <= now.time() < time(18, 5)
         ):
             if self.subscribed:
-                self.unsubscribe_quotes(
-                    self.config.instrument_id, client_id=TBANK_CLIENT_ID
-                )
+                self.unsubscribe_quotes(self.config.instrument_id, client_id=TBANK_CLIENT_ID)
                 self.subscribed = False
             return
         symbol = self.config.instrument_id
+
         if not self.quote_fresh():
             if self.subscribed:
                 self.unsubscribe_quotes(symbol, client_id=TBANK_CLIENT_ID)
@@ -141,15 +146,10 @@ class WeeklyPaper(WeeklyCash):
 
         instrument = self.cache.instrument(symbol)
         owned = sum(
-            (
-                position.signed_qty
-                for position in self.cache.positions_open(instrument_id=symbol)
-            ),
+            (position.signed_qty for position in self.cache.positions_open(instrument_id=symbol)),
             Decimal(0),
         )
-        working = any(
-            not order.is_closed for order in self.cache.orders(instrument_id=symbol)
-        )
+        working = any(not order.is_closed for order in self.cache.orders(instrument_id=symbol))
         if self.quote_fresh() and not working:
             if self.smoke and not self.smoke_buy:
                 self.place(OrderSide.BUY, instrument.lot_size.as_decimal())
@@ -157,25 +157,21 @@ class WeeklyPaper(WeeklyCash):
             elif owned > 0 and (self.smoke or ns(now) >= self.config.final_exit):
                 self.place(OrderSide.SELL, owned)
                 self.smoke_sell = self.smoke
+
         if self.smoke_sell and owned == 0 and self.bars and not working:
             self.stop_node()
 
         close = now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
-        if (
-            self.requested
-            or ns(close) <= self.last_bar
-            or (not self.smoke and now.minute >= 2)
-        ):
+        if self.requested or ns(close) <= self.last_bar or (not self.smoke and now.minute >= 2):
             return
+
         if self.last_bar:
             start = datetime.fromtimestamp(self.last_bar // 1_000_000_000, tz=UTC)
         else:
             warmup_anchor = (
                 close
                 if self.smoke
-                else datetime.fromtimestamp(
-                    self.config.first_trade // 1_000_000_000, tz=UTC
-                )
+                else datetime.fromtimestamp(self.config.first_trade // 1_000_000_000, tz=UTC)
             )
             start = warmup_anchor - timedelta(days=14)
         self.requested = True
@@ -196,15 +192,15 @@ class WeeklyPaper(WeeklyCash):
                 if bar.ts_event <= self.last_bar:
                     continue
                 self.bars += 1
+
                 if self.smoke or not self.quote_fresh():
                     self.update_indicators(bar)
                 else:
                     if 0 <= self.clock.timestamp_ns() - bar.ts_event <= 120_000_000_000:
-                        session = datetime.fromtimestamp(
-                            bar.ts_event // 1_000_000_000, tz=MOSCOW
-                        )
+                        session = datetime.fromtimestamp(bar.ts_event // 1_000_000_000, tz=MOSCOW)
                         self.observed_sessions.add(session.date().isoformat())
                     super().on_bar(bar)
+
             if bars:
                 print(f"T-Bank candle {bars[-1]}, cumulative {self.bars}", flush=True)
         except Exception as error:
@@ -216,6 +212,7 @@ class WeeklyPaper(WeeklyCash):
 def reconcile_cash(orders):
     expected_cash = STARTING_CASH
     filled_quantity = Decimal(0)
+
     for order in orders:
         for event in order.events():
             if not isinstance(event, OrderFilled):
@@ -238,9 +235,7 @@ def run(args):
     stop_at = end + timedelta(hours=2, minutes=10)
     now = datetime.now(tz=MOSCOW)
     if not args.smoke and not now < start:
-        raise ValueError(
-            "start before the selected week to avoid a partial forward test"
-        )
+        raise ValueError("start before the selected week to avoid a partial forward test")
     args.output.mkdir(mode=0o700)
     selection = json.loads(args.candidate.read_bytes())
     write(
@@ -260,19 +255,23 @@ def run(args):
     records = json.loads((args.data / "universe.json").read_bytes())["instruments"]
     (metadata,) = [row for row in records if row["instrument_id"] == str(instrument.id)]
     bars = bar_type(instrument.id)
+
     mapping = RussianBarMapping(
         bars,
         instrument.price_precision,
         instrument.size_precision,
         str(instrument.lot_size),
     )
+
     data = TBankDataClientConfig(
         [(mapping, metadata["broker_reference"]["uid"])],
         "sandbox",
         args.token_file.read_text().strip(),
         12,
     )
+
     fee = Decimal("0.0005")
+
     execution = SandboxExecutionClientConfig(
         venue=instrument.id.venue,
         starting_balances=[Money.from_str(f"{STARTING_CASH} RUB")],
@@ -285,10 +284,9 @@ def run(args):
         bar_execution=False,
         liquidity_consumption=True,
     )
+
     node = (
-        LiveNode.builder(
-            "MOEX-WEEKLY-PAPER", TraderId("MOEX-WEEKLY-001"), Environment.SANDBOX
-        )
+        LiveNode.builder("MOEX-WEEKLY-PAPER", TraderId("MOEX-WEEKLY-001"), Environment.SANDBOX)
         .with_reconciliation(False)
         .with_delay_post_stop_secs(2)
         .with_risk_engine_config(
@@ -299,13 +297,12 @@ def run(args):
             )
         )
         .add_data_client(None, TBankDataClientFactory(), data)
-        .add_data_client(
-            "CATALOG", CatalogInstrumentFactory(instrument), DataClientConfig()
-        )
+        .add_data_client("CATALOG", CatalogInstrumentFactory(instrument), DataClientConfig())
         .add_simulated_exec_client("MOEX", SandboxExecutionClientFactory(), execution)
         .build()
     )
     handle = node.handle()
+
     strategy = WeeklyPaper(
         WeeklyCashConfig(
             instrument_id=instrument.id,
@@ -319,6 +316,7 @@ def run(args):
             data_client=TBANK_CLIENT_ID,
         )
     )
+
     strategy.smoke = args.smoke
     strategy.stop_node = handle.stop
     node.add_strategy(strategy)
@@ -332,24 +330,19 @@ def run(args):
         orders = node.cache.orders(instrument_id=instrument.id)
         positions = node.cache.positions(instrument_id=instrument.id)
         flat = not node.cache.positions_open(instrument_id=instrument.id)
-        final_cash = (
-            None if account is None else account.balance_total(RUB).as_decimal()
-        )
+        final_cash = None if account is None else account.balance_total(RUB).as_decimal()
         expected_cash, filled_quantity = reconcile_cash(orders)
-        expected_sessions = {
-            (start + timedelta(days=day)).date().isoformat() for day in range(5)
-        }
-        completed_week = datetime.now(
-            tz=MOSCOW
-        ) >= stop_at and expected_sessions.issubset(strategy.observed_sessions)
+        expected_sessions = {(start + timedelta(days=day)).date().isoformat() for day in range(5)}
+        completed_week = datetime.now(tz=MOSCOW) >= stop_at and expected_sessions.issubset(
+            strategy.observed_sessions
+        )
         ReportProvider.generate_fills_report(orders).to_csv(args.output / "fills.csv")
-        ReportProvider.generate_positions_report(
-            positions, node.cache.position_snapshots()
-        ).to_csv(args.output / "positions.csv")
+        ReportProvider.generate_positions_report(positions, node.cache.position_snapshots()).to_csv(
+            args.output / "positions.csv"
+        )
+
         if account is not None:
-            ReportProvider.generate_account_report(account).to_csv(
-                args.output / "account.csv"
-            )
+            ReportProvider.generate_account_report(account).to_csv(args.output / "account.csv")
         write(
             args.output / "summary.json",
             {
@@ -367,11 +360,10 @@ def run(args):
                 "expected_cash_rub": str(expected_cash),
                 "signed_filled_quantity": str(filled_quantity),
                 "max_drawdown": str(strategy.drawdown),
-                "callback_failure": None
-                if not strategy.failure
-                else str(strategy.failure),
+                "callback_failure": None if not strategy.failure else str(strategy.failure),
             },
         )
+
         if (
             strategy.failure
             or not strategy.quotes
@@ -384,9 +376,7 @@ def run(args):
             or (args.smoke and len(orders) != 2)
             or (not args.smoke and not completed_week)
         ):
-            raise RuntimeError(
-                f"incomplete paper cycle, see {args.output / 'summary.json'}"
-            )
+            raise RuntimeError(f"incomplete paper cycle, see {args.output / 'summary.json'}")
     finally:
         timer.cancel()
         node.dispose()
@@ -399,7 +389,5 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--token-file", required=True, type=Path)
     parser.add_argument("--monday", required=True)
-    parser.add_argument(
-        "--smoke", action="store_true", help="trade one virtual lot immediately"
-    )
+    parser.add_argument("--smoke", action="store_true", help="trade one virtual lot immediately")
     run(parser.parse_args())

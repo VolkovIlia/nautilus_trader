@@ -13,7 +13,6 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-
 //! Sampled economic-equity statistics for a ledger without external cash flows.
 //! Monetary changes remain exact; statistical ratios use binary64 explicitly.
 
@@ -52,7 +51,9 @@ pub struct MixedPerformance {
     pub calmar: Option<f64>,
 }
 
-fn finite(value: f64) -> Option<f64> { value.is_finite().then_some(value) }
+fn finite(value: f64) -> Option<f64> {
+    value.is_finite().then_some(value)
+}
 
 fn difference(a: i128, b: i128) -> anyhow::Result<i128> {
     a.checked_sub(b).context("mixed equity difference overflow")
@@ -67,12 +68,21 @@ fn difference(a: i128, b: i128) -> anyhow::Result<i128> {
 /// # Errors
 /// Rejects fewer than two observations, invalid or unordered clocks,
 /// nonpositive opening capital, or unrepresentable exact monetary changes.
-#[allow(clippy::cast_precision_loss, reason = "statistical ratios are intentionally binary64")]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "statistical ratios are intentionally binary64"
+)]
 pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerformance> {
-    let first = observations.first().context("missing opening equity observation")?;
-    let last = observations.last().context("missing closing equity observation")?;
-    ensure!(observations.len() >= 2 && !first.at.is_zero() && first.equity_nanos > 0,
-        "performance requires positive opening equity and two observations");
+    let first = observations
+        .first()
+        .context("missing opening equity observation")?;
+    let last = observations
+        .last()
+        .context("missing closing equity observation")?;
+    ensure!(
+        observations.len() >= 2 && !first.at.is_zero() && first.equity_nanos > 0,
+        "performance requires positive opening equity and two observations"
+    );
     let mut peak = *first;
     let mut drawdown_peak_at = first.at;
     let mut drawdown_trough_at = first.at;
@@ -85,22 +95,28 @@ pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerfor
     let mut m2 = 0.0;
     let mut downside_sq = 0.0;
     let mut count = 0_u32;
+
     for pair in observations.windows(2) {
         let prior = pair[0];
         let current = pair[1];
-        ensure!(prior.at < current.at, "equity observation clocks must strictly increase");
+        ensure!(
+            prior.at < current.at,
+            "equity observation clocks must strictly increase"
+        );
         let delta_ns = current.at.as_u64() - prior.at.as_u64();
         if let Some(expected) = interval {
             uniform &= expected == delta_ns;
         } else {
             interval = Some(delta_ns);
         }
+
         if current.equity_nanos > peak.equity_nanos {
             peak = current;
         } else {
             let loss = difference(peak.equity_nanos, current.equity_nanos)?;
             let drawdown = loss as f64 / peak.equity_nanos as f64;
             max_drawdown_nanos = max_drawdown_nanos.max(loss);
+
             if drawdown > max_drawdown {
                 max_drawdown = drawdown;
                 drawdown_peak_at = peak.at;
@@ -112,7 +128,9 @@ pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerfor
             // Difference before conversion preserves small changes on large balances.
             let ret = difference(current.equity_nanos, prior.equity_nanos)? as f64
                 / prior.equity_nanos as f64;
-            count = count.checked_add(1).context("too many return observations")?;
+            count = count
+                .checked_add(1)
+                .context("too many return observations")?;
             let deviation = ret - mean;
             mean += deviation / f64::from(count);
             m2 += deviation * (ret - mean);
@@ -132,12 +150,16 @@ pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerfor
             (last.equity_nanos as f64 / first.equity_nanos as f64).ln()
         };
         finite((log_growth * YEAR_NS / duration_ns as f64).exp_m1())
-    } else { None };
-    let calmar = cagr.filter(|_| max_drawdown > 0.0)
+    } else {
+        None
+    };
+    let calmar = cagr
+        .filter(|_| max_drawdown > 0.0)
         .and_then(|annual| finite(annual / max_drawdown));
     let mut annualized_volatility = None;
     let mut sharpe = None;
     let mut sortino = None;
+
     if let Some(period) = uniform_period_ns.filter(|_| solvent && count >= 2) {
         let annual = (YEAR_NS / period as f64).sqrt();
         let sigma = (m2.max(0.0) / f64::from(count - 1)).sqrt();
@@ -147,15 +169,28 @@ pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerfor
         if sigma > f64::EPSILON * mean.abs() {
             sharpe = finite(mean / sigma * annual);
         }
+
         if downside > 0.0 {
             sortino = finite(mean / downside * annual);
         }
     }
     Ok(MixedPerformance {
-        observations: observations.len(), duration_ns, uniform_period_ns,
-        opening_equity_nanos: first.equity_nanos, closing_equity_nanos: last.equity_nanos,
-        pnl_nanos, total_return, max_drawdown, max_drawdown_nanos,
-        drawdown_peak_at, drawdown_trough_at, cagr, annualized_volatility, sharpe, sortino, calmar,
+        observations: observations.len(),
+        duration_ns,
+        uniform_period_ns,
+        opening_equity_nanos: first.equity_nanos,
+        closing_equity_nanos: last.equity_nanos,
+        pnl_nanos,
+        total_return,
+        max_drawdown,
+        max_drawdown_nanos,
+        drawdown_peak_at,
+        drawdown_trough_at,
+        cagr,
+        annualized_volatility,
+        sharpe,
+        sortino,
+        calmar,
     })
 }
 
@@ -164,13 +199,24 @@ mod tests {
     use super::*;
     const DAY: u64 = 86_400_000_000_000;
     fn point(day: u64, equity: i128) -> EquityObservation {
-        EquityObservation { at: UnixNanos::from(1 + day * DAY), equity_nanos: equity }
+        EquityObservation {
+            at: UnixNanos::from(1 + day * DAY),
+            equity_nanos: equity,
+        }
     }
-    fn close(a: f64, b: f64) { assert!((a - b).abs() < 1e-10, "{a} != {b}"); }
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-10, "{a} != {b}");
+    }
 
-    #[test]
+    #[rstest::rstest]
     fn mixed_performance_measures_economic_equity_and_sample_risk() {
-        let result = analyze(&[point(0, 1000), point(1, 1200), point(2, 900), point(3, 1100)]).unwrap();
+        let result = analyze(&[
+            point(0, 1000),
+            point(1, 1200),
+            point(2, 900),
+            point(3, 1100),
+        ])
+        .unwrap();
         assert_eq!(result.pnl_nanos, 100);
         close(result.total_return, 0.1);
         close(result.max_drawdown, 0.25);
@@ -183,25 +229,32 @@ mod tests {
         let sigma = (returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / 2.0).sqrt();
         let annual = 365.25_f64.sqrt();
         close(result.sharpe.unwrap(), mean / sigma * annual);
-        close(result.sortino.unwrap(), mean / (0.25 / 3.0_f64.sqrt()) * annual);
+        close(
+            result.sortino.unwrap(),
+            mean / (0.25 / 3.0_f64.sqrt()) * annual,
+        );
         close(result.annualized_volatility.unwrap(), sigma * annual);
         close(result.calmar.unwrap(), result.cagr.unwrap() / 0.25);
     }
 
-    #[test]
+    #[rstest::rstest]
     fn mixed_performance_preserves_small_nonzero_return_volatility() {
         let capital = 1_000_000_000_000_000_000_i128;
         let result = analyze(&[
             point(0, capital),
             point(1, capital + 1),
             point(2, capital + 3),
-        ]).unwrap();
+        ])
+        .unwrap();
         assert_eq!(result.pnl_nanos, 3);
         assert!(result.annualized_volatility.unwrap() > 0.0);
-        close(result.sharpe.unwrap(), 3.0 / 2.0_f64.sqrt() * 365.25_f64.sqrt());
+        close(
+            result.sharpe.unwrap(),
+            3.0 / 2.0_f64.sqrt() * 365.25_f64.sqrt(),
+        );
     }
 
-    #[test]
+    #[rstest::rstest]
     fn mixed_performance_does_not_invent_regular_periods_or_post_default_returns() {
         let irregular = analyze(&[point(0, 100), point(1, 80), point(3, 110)]).unwrap();
         assert_eq!(irregular.uniform_period_ns, None);

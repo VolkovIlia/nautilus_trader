@@ -217,6 +217,7 @@ impl TBankClient {
                 json!({"accountId": account}),
             )
             .await;
+
         match response {
             Ok(value) => {
                 let attributes: MarginAttributes = serde_json::from_value(value)?;
@@ -499,6 +500,7 @@ impl TBankClient {
             at,
             max_age_ns,
         )?;
+
         if instrument.manifest.family == InstrumentFamily::Bond {
             order = order.with_production_bond_nominal(instrument.production_bond_nominal()?)?;
         }
@@ -510,6 +512,7 @@ impl TBankClient {
         let preview = self
             .production_order_estimate(&order, request.funding, max_lots)
             .await?;
+
         if let Some(cut) = &cut {
             verify_cash_coverage(cut, &order, &preview)?;
             self.production_no_orders(account).await?;
@@ -725,6 +728,7 @@ fn verify_estimate(
         .checked_mul(Decimal::from(units))
         .context("production order notional overflow")?;
     let mut accrued = Decimal::ZERO;
+
     if let Some(nominal) = order.production_bond_nominal() {
         principal_amount = principal_amount
             .checked_mul(nominal)
@@ -809,7 +813,7 @@ mod tests {
     use super::*;
     use crate::orders::tests::prepared;
 
-    #[test]
+    #[rstest::rstest]
     fn bond_preview_verifies_clean_amount_accrued_interest_and_fee() {
         use nautilus_model::financial::QuoteConvention;
 
@@ -865,7 +869,7 @@ mod tests {
         assert!(verify_estimate(&order, response, OrderFunding::OwnFunds, 9).is_err());
     }
 
-    #[test]
+    #[rstest::rstest]
     fn margin_components_preserve_signed_equity_and_separate_order_reserves() {
         let money = |units| json!({"currency": "rub", "units": units});
         let mut response = json!({

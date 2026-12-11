@@ -22,13 +22,19 @@ import json
 import os
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler
+from urllib.request import ProxyHandler
+from urllib.request import Request
+from urllib.request import build_opener
+
 
 BASE = "https://sandbox-invest-public-api.tbank.ru/rest/tinkoff.public.invest.api.contract.v1."
+
 SAMPLES = {
     "fund": ("EtfBy", "TQBR", "OBLG", "CURRENCY"),
     "bond": ("BondBy", "TQOB", "SU26238RMFS4", "POINT"),
@@ -37,6 +43,7 @@ SAMPLES = {
     "future": ("FutureBy", "SPBFUT", "MXZ6", "POINT"),
     "option": ("OptionBy", "SPBOPT", "SR270CX6", "CURRENCY"),
 }
+
 TERMINAL = {
     "EXECUTION_REPORT_STATUS_FILL",
     "EXECUTION_REPORT_STATUS_CANCELLED",
@@ -61,23 +68,22 @@ class Sandbox:
         if not token:
             raise ValueError("empty sandbox token file")
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
+
         self.headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
         }
+
         self.next_request = time.monotonic()
 
     def read(self, service, method, body):
         path = f"{service}/{method}"
+
         for attempt in range(4):
             try:
                 return self.call(path, body)
             except BrokerError as error:
-                if (
-                    attempt == 3
-                    or not method.startswith("Get")
-                    or error.status not in {429, 503}
-                ):
+                if attempt == 3 or not method.startswith("Get") or error.status not in {429, 503}:
                     raise
                 time.sleep(2**attempt)
 
@@ -109,9 +115,7 @@ def load(directory, label):
 
 
 def exact(quotation):
-    return Decimal(quotation.get("units", "0")) + Decimal(
-        quotation.get("nano", 0)
-    ).scaleb(-9)
+    return Decimal(quotation.get("units", "0")) + Decimal(quotation.get("nano", 0)).scaleb(-9)
 
 
 def snapshot(client, out, account, label):
@@ -129,21 +133,16 @@ def snapshot(client, out, account, label):
 
 
 def submit(client, out, account, uid, side, price_type):
-    book = client.read(
-        "MarketDataService", "GetOrderBook", {"instrumentId": uid, "depth": 1}
-    )
+    book = client.read("MarketDataService", "GetOrderBook", {"instrumentId": uid, "depth": 1})
     save(out, f"{side}-book", book)
     levels = book.get("asks" if side == "buy" else "bids", [])
-    if (
-        len(levels) != 1
-        or book.get("instrumentUid") != uid
-        or int(levels[0]["quantity"]) < 1
-    ):
+    if len(levels) != 1 or book.get("instrumentUid") != uid or int(levels[0]["quantity"]) < 1:
         raise RuntimeError(f"usable {side} book is unavailable")
     clock = datetime.fromisoformat(book["orderbookTs"])
     if not 0 <= (datetime.now(UTC) - clock).total_seconds() <= 60:
         raise RuntimeError(f"stale reference book for {side}")
     price = levels[0]["price"]
+
     request = {
         "accountId": account,
         "instrumentId": uid,
@@ -156,13 +155,16 @@ def submit(client, out, account, uid, side, price_type):
         "priceType": f"PRICE_TYPE_{price_type}",
         "confirmMarginTrade": False,
     }
+
     save(out, f"{side}-intent", request)
+
     query = {
         "accountId": account,
         "orderId": request["orderId"],
         "orderIdType": "ORDER_ID_TYPE_REQUEST",
         "priceType": request["priceType"],
     }
+
     try:
         ack = client.read("SandboxService", "PostSandboxOrder", request)
     except (BrokerError, OSError) as exc:
@@ -179,25 +181,26 @@ def settle(client, out, side, query):
         except BrokerError:
             time.sleep(0.5)
             continue
+
         if state.get("executionReportStatus") in TERMINAL:
             save(out, f"{side}-state", state)
             return int(state.get("lotsExecuted", "0")) == 1
         time.sleep(0.5)
-    active = client.read(
-        "SandboxService", "GetSandboxOrders", {"accountId": query["accountId"]}
-    )
+    active = client.read("SandboxService", "GetSandboxOrders", {"accountId": query["accountId"]})
     save(out, f"{side}-nonterminal", active)
     target = [
         order
         for order in active.get("orders", [])
         if order.get("orderRequestId") == query["orderId"]
     ]
+
     if len(target) == 1:
         cancel = {
             "accountId": query["accountId"],
             "orderId": target[0]["orderId"],
             "orderIdType": "ORDER_ID_TYPE_EXCHANGE",
         }
+
         save(
             out,
             f"{side}-cancel",
@@ -221,15 +224,11 @@ def capture(client, directory, kind, ticker_override):
     save(directory, "instrument", instrument)
     status = client.read("MarketDataService", "GetTradingStatus", {"instrumentId": uid})
     save(directory, "trading-status", status)
-    if not (
-        status.get("limitOrderAvailableFlag") and status.get("apiTradeAvailableFlag")
-    ):
+    if not (status.get("limitOrderAvailableFlag") and status.get("apiTradeAvailableFlag")):
         raise RuntimeError("broker reference session does not allow limit orders")
     name = f"nautilus-{kind}-{uuid.uuid4().hex[:8]}"
     save(directory, "account-intent", {"name": name})
-    account = client.read("SandboxService", "OpenSandboxAccount", {"name": name})[
-        "accountId"
-    ]
+    account = client.read("SandboxService", "OpenSandboxAccount", {"name": name})["accountId"]
     save(directory, "account", {"accountId": account, "name": name})
     client.read(
         "SandboxService",
@@ -267,10 +266,8 @@ def replay(directory):
         for state in (buy, sell)
     ):
         raise RuntimeError("reference round trip is incomplete")
-    if (
-        buy["instrumentUid"] != sell["instrumentUid"]
-        or buy["direction"] == sell["direction"]
-    ):
+
+    if buy["instrumentUid"] != sell["instrumentUid"] or buy["direction"] == sell["direction"]:
         raise RuntimeError("reference states do not form one round trip")
     positions = load(directory, "closing-positions")
     instrument = load(directory, "instrument")
@@ -301,8 +298,10 @@ def flat(directory, label):
     positions = load(directory, f"{label}-positions")
     if load(directory, f"{label}-orders").get("orders"):
         raise RuntimeError(f"active orders at {label}")
+
     if any(positions.get(key) for key in ("securities", "futures", "options")):
         raise RuntimeError(f"open positions at {label}")
+
     if any(exact(row) for row in positions.get("blocked", [])):
         raise RuntimeError(f"blocked cash at {label}")
     (wallet,) = [row for row in positions["money"] if exact(row) != 0]
@@ -313,9 +312,7 @@ def flat(directory, label):
 
 def timestamp_ns(value):
     when = datetime.fromisoformat(value)
-    return (
-        calendar.timegm(when.utctimetuple()) * 1_000_000_000 + when.microsecond * 1_000
-    )
+    return calendar.timegm(when.utctimetuple()) * 1_000_000_000 + when.microsecond * 1_000
 
 
 def native_input(client, reference, output, kind, ticker):
@@ -323,16 +320,19 @@ def native_input(client, reference, output, kind, ticker):
     accounts = client.read(
         "SandboxService", "GetSandboxAccounts", {"status": "ACCOUNT_STATUS_OPEN"}
     )
+
     if not any(
         row["id"] == account["accountId"] and row["name"] == account["name"]
         for row in accounts["accounts"]
     ):
         raise RuntimeError("reference account identity unavailable")
+
     if not account["name"].startswith(f"nautilus-{kind}-"):
         raise RuntimeError("reference account does not belong to this scenario")
     source = (reference / "instrument.json").read_bytes()
     instrument = json.loads(source)
     method, board, _, _ = SAMPLES[kind]
+
     if ticker is not None:
         instrument = client.read(
             "InstrumentsService",
@@ -343,6 +343,7 @@ def native_input(client, reference, output, kind, ticker):
                 "classCode": board,
             },
         )["instrument"]
+
         if instrument["ticker"] != ticker:
             raise RuntimeError("replacement reference identity differs")
         source = json.dumps(instrument, ensure_ascii=False).encode()
@@ -367,14 +368,15 @@ def native_metadata(source, kind):
     instrument_id = f"{instrument['ticker']}-{board}.MOEX"
     family = "currency" if kind == "metal" else kind
     convention = "CurrencyPerUnit"
+
     if family == "currency":
         convention = {
-            "CurrencyPerQuoteNominal": {
-                "quote_nominal": str(exact(instrument["nominal"]))
-            }
+            "CurrencyPerQuoteNominal": {"quote_nominal": str(exact(instrument["nominal"]))}
         }
+
     if family == "bond":
         nominal = instrument["nominal"]
+
         convention = {
             "CleanPercent": {
                 "nominal": str(exact(nominal)),
@@ -382,10 +384,10 @@ def native_metadata(source, kind):
                 "nominal_fx": None,
             }
         }
+
     if family == "future":
-        convention = {
-            "Points": {"tick_value": str(exact(instrument["minPriceIncrementAmount"]))}
-        }
+        convention = {"Points": {"tick_value": str(exact(instrument["minPriceIncrementAmount"]))}}
+
     manifest = {
         "mapping": {
             "instrument": instrument_id,
@@ -400,6 +402,7 @@ def native_metadata(source, kind):
         "position_uid": instrument["positionUid"],
         "exchange": instrument["exchange"],
     }
+
     if family in {"future", "option"}:
         manifest.update(
             expected_expiry=timestamp_ns(instrument["expirationDate"]),
@@ -407,6 +410,7 @@ def native_metadata(source, kind):
             expected_underlying_units=str(exact(instrument["basicAssetSize"])),
         )
     at = time.time_ns()
+
     terms = {
         "id": f"reference-{instrument_id}",
         "instrument": instrument_id,
@@ -422,6 +426,7 @@ def native_metadata(source, kind):
             "margin": {},
         },
     }
+
     return manifest, terms
 
 
@@ -440,14 +445,17 @@ def replay_native(inputs, output):
         raise RuntimeError("operation capture is incomplete")
     earlier = {row["id"] for row in opening_ops["items"]}
     new = {row["id"]: row for row in closing_ops["items"] if row["id"] not in earlier}
+
     for side in ("buy", "sell"):
         execution = load(output, side)
         fill = execution["fill"]
+
         if (
             fill["instrument_id"] != manifest["mapping"]["instrument"]
             or fill["order_side"] != side.upper()
         ):
             raise RuntimeError("native fill identity differs")
+
         if Decimal(fill["last_qty"]) != Decimal(manifest["mapping"]["lot_size"]):
             raise RuntimeError("native quantity differs from one lot")
         settlement = new.pop(fill["venue_order_id"])
@@ -457,10 +465,9 @@ def replay_native(inputs, output):
         if trade["num"] != fill["trade_id"]:
             raise RuntimeError("native trade identity differs")
         fee_targets = [
-            row
-            for row in new.values()
-            if row.get("parentOperationId") == settlement["id"]
+            row for row in new.values() if row.get("parentOperationId") == settlement["id"]
         ]
+
         if fee_targets:
             (debit,) = fee_targets
             if debit["type"] != "OPERATION_TYPE_BROKER_FEE":
@@ -472,6 +479,7 @@ def replay_native(inputs, output):
         else:
             if Decimal(fill["commission"].split()[0]) != 0:
                 raise RuntimeError("actual broker fee debit is absent")
+
         if execution["cash_principal"] is not None:
             amount = Decimal(execution["cash_principal"]["amount_nanos"]).scaleb(-9)
             if amount != exact(settlement["payment"]):
@@ -479,6 +487,7 @@ def replay_native(inputs, output):
             expected_cash += amount
         elif manifest["family"] != "future":
             raise RuntimeError("cash instrument principal missing")
+
     if new or expected_cash != closing_cash:
         raise RuntimeError(
             f"cash reconciliation failed: expected {expected_cash}, observed {closing_cash}"
@@ -527,12 +536,15 @@ def main():
             args.ticker,
         )
         return
+
     if args.mode == "native-checkpoint":
         native_checkpoint(Sandbox(args.token_file), args.input, args.output)
         return
+
     if args.mode == "native-replay":
         replay_native(args.input, args.output)
         return
+
     if args.mode == "capture":
         capture(Sandbox(args.token_file), args.output, args.kind, args.ticker)
     replay(args.output)

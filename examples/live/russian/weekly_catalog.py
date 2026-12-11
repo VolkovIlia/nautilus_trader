@@ -19,27 +19,26 @@
 import argparse
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
-from nautilus_trader.adapters.russian import (
-    MoexHistoryClient,
-    MoexSecurity,
-    RussianBarMapping,
-)
-from nautilus_trader.model import (
-    Bar,
-    BarType,
-    Currency,
-    Equity,
-    InstrumentId,
-    Price,
-    Quantity,
-    Symbol,
-)
-from nautilus_trader.persistence import ParquetDataCatalog
 from sandbox_reference_cycle import exact
+
+from nautilus_trader.adapters.russian import MoexHistoryClient
+from nautilus_trader.adapters.russian import MoexSecurity
+from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.model import Bar
+from nautilus_trader.model import BarType
+from nautilus_trader.model import Currency
+from nautilus_trader.model import Equity
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import Symbol
+from nautilus_trader.persistence import ParquetDataCatalog
+
 
 UNIVERSE = (
     "SBER",
@@ -74,6 +73,7 @@ def listing(ticker, rows):
     precision = max(0, -tick.as_tuple().exponent)
     if tick <= 0 or int(row["lot"]) < 1:
         raise ValueError(f"{ticker} has an invalid reference tick or lot")
+
     instrument = Equity(
         InstrumentId.from_str(f"{ticker}-TQBR.MOEX"),
         Symbol(ticker),
@@ -85,6 +85,7 @@ def listing(ticker, rows):
         isin=row.get("isin"),
         lot_size=Quantity.from_str(str(row["lot"])),
     )
+
     return instrument, row
 
 
@@ -93,20 +94,19 @@ async def capture(ticker, rows, out, start, end, semaphore):
     async with semaphore:
         history = await MoexHistoryClient(timeout_secs=20).bars(
             MoexSecurity("stock", "shares", "TQBR", ticker),
-            RussianBarMapping(
-                bar_type(instrument.id), instrument.price_precision, 0, "1"
-            ),
+            RussianBarMapping(bar_type(instrument.id), instrument.price_precision, 0, "1"),
             start,
             end,
             max_pages=40,
         )
+
     if not history:
         raise ValueError(f"{ticker} returned no historical bars")
     increment = instrument.price_increment.as_decimal()
+
     for bar in history:
         if any(
-            price.as_decimal() % increment
-            for price in (bar.open, bar.high, bar.low, bar.close)
+            price.as_decimal() % increment for price in (bar.open, bar.high, bar.low, bar.close)
         ):
             raise ValueError(f"{ticker} uses a different tick in the requested history")
     # ISS reports the inclusive final second. Use the same exclusive close as
@@ -127,6 +127,7 @@ async def capture(ticker, rows, out, start, end, semaphore):
     data = ParquetDataCatalog(str(out / "catalog"))
     data.write_instruments([instrument])
     data.write_bars(bars)
+
     return {
         "ticker": ticker,
         "instrument_id": str(instrument.id),
@@ -153,14 +154,12 @@ async def build(args):
     end = datetime.fromisoformat(args.end).replace(tzinfo=UTC)
     semaphore = asyncio.Semaphore(3)
     result = await asyncio.gather(
-        *(
-            capture(ticker, rows, args.output, start, end, semaphore)
-            for ticker in args.tickers
-        ),
+        *(capture(ticker, rows, args.output, start, end, semaphore) for ticker in args.tickers),
         return_exceptions=True,
     )
     instruments = []
     failures = {}
+
     for ticker, outcome in zip(args.tickers, result, strict=True):
         if isinstance(outcome, BaseException):
             failures[ticker] = str(outcome)
@@ -179,15 +178,14 @@ async def build(args):
             file,
             indent=2,
         )
+
     if not instruments:
         raise RuntimeError("all native historical captures failed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "reference", type=Path, help="retained T-Bank share reference JSON"
-    )
+    parser.add_argument("reference", type=Path, help="retained T-Bank share reference JSON")
     parser.add_argument("output", type=Path)
     parser.add_argument("--start", default="2026-07-06")
     parser.add_argument("--end", default="2026-12-11")

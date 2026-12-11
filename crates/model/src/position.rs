@@ -198,7 +198,7 @@ impl Position {
             instrument.instrument_class() != InstrumentClass::Bond,
             "bond position requires dated clean/accrued settlement basis",
         )?;
-        Self::new_from_fill(instrument, fill)
+        Self::new_from_fill(instrument, &fill)
     }
 
     /// Create a bond quantity and fee mirror for an independently settled broker fill.
@@ -206,17 +206,25 @@ impl Position {
     ///
     /// # Errors
     /// Rejects a non-bond, a short opening or invalid fill identity.
-    pub fn from_reported_bond_fill(instrument: &InstrumentAny, fill: OrderFilled) -> CorrectnessResult<Self> {
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "keeps the existing opening-fill constructor API"
+    )]
+    pub fn from_reported_bond_fill(
+        instrument: &InstrumentAny,
+        fill: OrderFilled,
+    ) -> CorrectnessResult<Self> {
         check_predicate_true(
-            instrument.instrument_class() == InstrumentClass::Bond && fill.order_side == OrderSide::Buy,
+            instrument.instrument_class() == InstrumentClass::Bond
+                && fill.order_side == OrderSide::Buy,
             "reported bond position must open long",
         )?;
-        Self::new_from_fill(instrument, fill)
+        Self::new_from_fill(instrument, &fill)
     }
 
-    fn new_from_fill(instrument: &InstrumentAny, fill: OrderFilled) -> CorrectnessResult<Self> {
-        Self::check_fill_instrument(instrument.id(), "instrument.id()", &fill)?;
-        let position_id = Self::fill_position_id(&fill)?;
+    fn new_from_fill(instrument: &InstrumentAny, fill: &OrderFilled) -> CorrectnessResult<Self> {
+        Self::check_fill_instrument(instrument.id(), "instrument.id()", fill)?;
+        let position_id = Self::fill_position_id(fill)?;
 
         let mut item = Self {
             events: Vec::<OrderFilled>::new(),
@@ -271,7 +279,7 @@ impl Position {
         };
 
         item.check_accounting()?;
-        item.apply_fill(&fill, true)?;
+        item.apply_fill(fill, true)?;
         Ok(item)
     }
 
@@ -1196,9 +1204,13 @@ impl Position {
     }
 
     fn apply_reported_bond_quantity(
-        &mut self, fill: &OrderFilled, clean_quote: Decimal, native_qty: Decimal,
+        &mut self,
+        fill: &OrderFilled,
+        clean_quote: Decimal,
+        native_qty: Decimal,
     ) -> CorrectnessResult<()> {
         let quote_quantity = mul_rounded(clean_quote, native_qty)?;
+
         match fill.order_side {
             OrderSide::Buy => {
                 self.buy_qty = quantity_add(self.buy_qty, fill.last_qty, self.size_precision)?;
@@ -1207,8 +1219,13 @@ impl Position {
                 self.avg_px_open = div(self.cost_open, self.signed_qty)?;
             }
             OrderSide::Sell => {
-                check_predicate_true(native_qty <= self.signed_qty, "reported bond sale would open a short")?;
-                let remaining_cost = if native_qty == self.signed_qty { Decimal::ZERO } else {
+                check_predicate_true(
+                    native_qty <= self.signed_qty,
+                    "reported bond sale would open a short",
+                )?;
+                let remaining_cost = if native_qty == self.signed_qty {
+                    Decimal::ZERO
+                } else {
                     mul_rounded(self.avg_px_open, sub(self.signed_qty, native_qty)?)?
                 };
                 self.cost_open = remaining_cost;
@@ -1764,17 +1781,20 @@ impl Position {
         );
         anyhow::ensure!(
             !self.fill_voids.iter().any(|record| {
-                record.event.client_order_id == client_order_id
-                    && record.event.trade_id == trade_id
+                record.event.client_order_id == client_order_id && record.event.trade_id == trade_id
             }),
             "voided execution requires explicit commission reconciliation",
         );
         let restatements = Self::price_restatement_indexes(&self.replay_events);
-        let fragments: Vec<_> = self.replay_events.iter().enumerate().filter_map(|(index, event)| {
-            Self::voidable_replay_fill(
-                &restatements, index, event, (client_order_id, trade_id),
-            ).map(|fill| (index, fill))
-        }).collect();
+        let fragments: Vec<_> = self
+            .replay_events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| {
+                Self::voidable_replay_fill(&restatements, index, event, (client_order_id, trade_id))
+                    .map(|fill| (index, fill))
+            })
+            .collect();
         let allocations = match fragments.as_slice() {
             [(index, _)] => vec![(*index, commission)],
             [(first_index, first), (second_index, second)]
@@ -1805,8 +1825,10 @@ impl Position {
         }
         let prior_pnl = next.rebuild_from_replay(|_| {})?;
         anyhow::ensure!(
-            next.quantity == self.quantity && next.signed_qty == self.signed_qty
-                && next.side == self.side && next.avg_px_open == self.avg_px_open
+            next.quantity == self.quantity
+                && next.signed_qty == self.signed_qty
+                && next.side == self.side
+                && next.avg_px_open == self.avg_px_open
                 && next.avg_px_close == self.avg_px_close,
             "commission finalization changed execution economics",
         );
@@ -1835,14 +1857,22 @@ impl Position {
     ) -> anyhow::Result<Vec<PositionFeeCorrectionReplacement>> {
         amount(previous)?;
         amount(corrected)?;
-        anyhow::ensure!(previous.currency == corrected.currency && previous != corrected,
-            "fee correction changes currency or has no effect");
-        anyhow::ensure!(source.commission.is_none() || source.commission == Some(previous),
-            "fee correction conflicts with original order commission");
-        anyhow::ensure!(!positions.is_empty() && positions.len() <= 2,
-            "invalid fee correction position inventory");
-        anyhow::ensure!(source.last_qty.non_zero() && source.causation_id.is_none(),
-            "fee correction requires an original unfragmented order execution");
+        anyhow::ensure!(
+            previous.currency == corrected.currency && previous != corrected,
+            "fee correction changes currency or has no effect"
+        );
+        anyhow::ensure!(
+            source.commission.is_none() || source.commission == Some(previous),
+            "fee correction conflicts with original order commission"
+        );
+        anyhow::ensure!(
+            !positions.is_empty() && positions.len() <= 2,
+            "invalid fee correction position inventory"
+        );
+        anyhow::ensure!(
+            source.last_qty.non_zero() && source.causation_id.is_none(),
+            "fee correction requires an original unfragmented order execution"
+        );
 
         // Locate original causal fragments before changing any derived state.
         // An existing replay price restatement or void requires a different
@@ -1850,31 +1880,50 @@ impl Position {
         let mut fragments = Vec::with_capacity(2);
         let mut seen_positions = AHashSet::new();
         let mut seen_events = AHashSet::new();
+
         for (owner, position) in positions.iter().enumerate() {
-            anyhow::ensure!(seen_positions.insert(position.id)
-                && position.trader_id == source.trader_id
-                && position.strategy_id == source.strategy_id
-                && position.instrument_id == source.instrument_id
-                && position.account_id == source.account_id,
-                "fee correction position ownership mismatch");
-            anyhow::ensure!(!position.is_currency_pair || position.base_currency != Some(previous.currency),
-                "base-currency fee correction requires quantity reconciliation");
-            anyhow::ensure!(!position.fill_voids.iter().any(|voided|
-                voided.event.client_order_id == source.client_order_id
-                    && voided.event.trade_id == source.trade_id),
-                "voided execution requires explicit quantity reconciliation");
+            anyhow::ensure!(
+                seen_positions.insert(position.id)
+                    && position.trader_id == source.trader_id
+                    && position.strategy_id == source.strategy_id
+                    && position.instrument_id == source.instrument_id
+                    && position.account_id == source.account_id,
+                "fee correction position ownership mismatch"
+            );
+            anyhow::ensure!(
+                !position.is_currency_pair || position.base_currency != Some(previous.currency),
+                "base-currency fee correction requires quantity reconciliation"
+            );
+            anyhow::ensure!(
+                !position
+                    .fill_voids
+                    .iter()
+                    .any(
+                        |voided| voided.event.client_order_id == source.client_order_id
+                            && voided.event.trade_id == source.trade_id
+                    ),
+                "voided execution requires explicit quantity reconciliation"
+            );
             let restatements = Self::price_restatement_indexes(&position.replay_events);
             let start = fragments.len();
+
             for (index, event) in position.replay_events.iter().enumerate() {
-                let PositionReplayEvent::Filled(fill) = event else { continue; };
-                if fill.client_order_id != source.client_order_id || fill.trade_id != source.trade_id {
+                let PositionReplayEvent::Filled(fill) = event else {
+                    continue;
+                };
+
+                if fill.client_order_id != source.client_order_id
+                    || fill.trade_id != source.trade_id
+                {
                     continue;
                 }
-                anyhow::ensure!(!restatements.contains(&index)
-                    && fill.position_id == Some(position.id)
-                    && seen_events.insert(fill.event_id)
-                    && fragments.len() < 2,
-                    "ambiguous or restated fee correction fragment");
+                anyhow::ensure!(
+                    !restatements.contains(&index)
+                        && fill.position_id == Some(position.id)
+                        && seen_events.insert(fill.event_id)
+                        && fragments.len() < 2,
+                    "ambiguous or restated fee correction fragment"
+                );
                 fragments.push((owner, index, fill));
             }
             anyhow::ensure!(fragments.len() > start, "unrelated fee correction position");
@@ -1889,8 +1938,10 @@ impl Position {
 
         let allocations = match fragments.as_slice() {
             [(owner, index, fill)] => {
-                anyhow::ensure!(serde_json::to_value(fill)? == serde_json::to_value(&old_source)?,
-                    "fee correction fragment disagrees with original execution or final fee");
+                anyhow::ensure!(
+                    serde_json::to_value(fill)? == serde_json::to_value(&old_source)?,
+                    "fee correction fragment disagrees with original execution or final fee"
+                );
                 vec![(*owner, *index, corrected)]
             }
             [first, second] => {
@@ -1899,24 +1950,42 @@ impl Position {
                 } else {
                     (second, first)
                 };
-                anyhow::ensure!(closing.2.event_id == source.event_id
-                    && opening.2.causation_id == Some(source.event_id)
-                    && (closing.0 != opening.0 || closing.1 < opening.1),
-                    "fee correction flip lacks causal fragment ordering");
+                anyhow::ensure!(
+                    closing.2.event_id == source.event_id
+                        && opening.2.causation_id == Some(source.event_id)
+                        && (closing.0 != opening.0 || closing.1 < opening.1),
+                    "fee correction flip lacks causal fragment ordering"
+                );
                 let (old_closing, old_opening) = old_source.split_for_position_flip(
-                    closing.2.last_qty, opening.2.position_id, opening.2.event_id,
+                    closing.2.last_qty,
+                    opening.2.position_id,
+                    opening.2.event_id,
                 )?;
-                anyhow::ensure!(serde_json::to_value(closing.2)? == serde_json::to_value(&old_closing)?
-                    && serde_json::to_value(opening.2)? == serde_json::to_value(&old_opening)?,
-                    "fee correction flip disagrees with original execution or allocated fees");
+                anyhow::ensure!(
+                    serde_json::to_value(closing.2)? == serde_json::to_value(&old_closing)?
+                        && serde_json::to_value(opening.2)? == serde_json::to_value(&old_opening)?,
+                    "fee correction flip disagrees with original execution or allocated fees"
+                );
                 let (new_closing, new_opening) = new_source.split_for_position_flip(
-                    closing.2.last_qty, opening.2.position_id, opening.2.event_id,
+                    closing.2.last_qty,
+                    opening.2.position_id,
+                    opening.2.event_id,
                 )?;
                 vec![
-                    (closing.0, closing.1, new_closing.commission
-                        .ok_or_else(|| anyhow::anyhow!("missing closing fee allocation"))?),
-                    (opening.0, opening.1, new_opening.commission
-                        .ok_or_else(|| anyhow::anyhow!("missing opening fee allocation"))?),
+                    (
+                        closing.0,
+                        closing.1,
+                        new_closing
+                            .commission
+                            .ok_or_else(|| anyhow::anyhow!("missing closing fee allocation"))?,
+                    ),
+                    (
+                        opening.0,
+                        opening.1,
+                        new_opening
+                            .commission
+                            .ok_or_else(|| anyhow::anyhow!("missing opening fee allocation"))?,
+                    ),
                 ]
             }
             _ => anyhow::bail!("missing or ambiguous fee correction execution fragments"),
@@ -1924,37 +1993,51 @@ impl Position {
 
         // This is a staged projection, not an ordinary fee replacement.
         // Retain full predecessors separately for the append-only audit receipt.
-        let mut replacements: Vec<_> = positions.iter().map(|position| (**position).clone()).collect();
+        let mut replacements: Vec<_> = positions
+            .iter()
+            .map(|position| (**position).clone())
+            .collect();
+
         for (owner, index, fee) in allocations {
-            let PositionReplayEvent::Filled(fill) = &mut replacements[owner].replay_events[index] else {
+            let PositionReplayEvent::Filled(fill) = &mut replacements[owner].replay_events[index]
+            else {
                 anyhow::bail!("fee correction fragment is not a retained fill");
             };
             fill.commission = Some(fee);
         }
-        positions.iter().zip(replacements).map(|(previous, mut replacement)| {
-            let prior_cycles_pnl = replacement.rebuild_from_replay(|_| {})?;
-            replacement.check_accounting()?;
-            anyhow::ensure!(replacement.id == previous.id
-                && replacement.account_id == previous.account_id
-                && replacement.quantity == previous.quantity
-                && replacement.signed_qty == previous.signed_qty
-                && replacement.side == previous.side
-                && replacement.ts_opened == previous.ts_opened
-                && replacement.ts_closed == previous.ts_closed
-                && replacement.ts_last == previous.ts_last
-                && replacement.avg_px_open == previous.avg_px_open
-                && replacement.avg_px_close == previous.avg_px_close
-                && replacement.cost_open == previous.cost_open
-                && replacement.cost_close == previous.cost_close
-                && replacement.events.iter().map(|fill| fill.event_id)
-                    .eq(previous.events.iter().map(|fill| fill.event_id)),
-                "fee correction changes execution exposure or lifecycle");
-            Ok(PositionFeeCorrectionReplacement {
-                previous: (**previous).clone(),
-                replacement,
-                prior_cycles_pnl,
+        positions
+            .iter()
+            .zip(replacements)
+            .map(|(previous, mut replacement)| {
+                let prior_cycles_pnl = replacement.rebuild_from_replay(|_| {})?;
+                replacement.check_accounting()?;
+                anyhow::ensure!(
+                    replacement.id == previous.id
+                        && replacement.account_id == previous.account_id
+                        && replacement.quantity == previous.quantity
+                        && replacement.signed_qty == previous.signed_qty
+                        && replacement.side == previous.side
+                        && replacement.ts_opened == previous.ts_opened
+                        && replacement.ts_closed == previous.ts_closed
+                        && replacement.ts_last == previous.ts_last
+                        && replacement.avg_px_open == previous.avg_px_open
+                        && replacement.avg_px_close == previous.avg_px_close
+                        && replacement.cost_open == previous.cost_open
+                        && replacement.cost_close == previous.cost_close
+                        && replacement
+                            .events
+                            .iter()
+                            .map(|fill| fill.event_id)
+                            .eq(previous.events.iter().map(|fill| fill.event_id)),
+                    "fee correction changes execution exposure or lifecycle"
+                );
+                Ok(PositionFeeCorrectionReplacement {
+                    previous: (**previous).clone(),
+                    replacement,
+                    prior_cycles_pnl,
+                })
             })
-        }).collect()
+            .collect()
     }
 
     /// Validate a proposed fee-only position replacement against its predecessor.
@@ -1969,50 +2052,74 @@ impl Position {
     /// Rejects changed execution identities, previously final commissions,
     /// ambiguous corrections, changed exposure or inconsistent derived state.
     pub fn validate_fee_replacement(&self, replacement: &Self) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.replay_events.is_empty()
-            && self.replay_events.len() == replacement.replay_events.len(),
-            "fee replacement changes retained execution history length");
-        anyhow::ensure!(self.quantity == replacement.quantity
-            && self.signed_qty == replacement.signed_qty && self.side == replacement.side
-            && self.ts_opened == replacement.ts_opened && self.ts_closed == replacement.ts_closed,
-            "fee replacement changes position exposure or lifecycle");
+        anyhow::ensure!(
+            !self.replay_events.is_empty()
+                && self.replay_events.len() == replacement.replay_events.len(),
+            "fee replacement changes retained execution history length"
+        );
+        anyhow::ensure!(
+            self.quantity == replacement.quantity
+                && self.signed_qty == replacement.signed_qty
+                && self.side == replacement.side
+                && self.ts_opened == replacement.ts_opened
+                && self.ts_closed == replacement.ts_closed,
+            "fee replacement changes position exposure or lifecycle"
+        );
 
         let restatements = Self::price_restatement_indexes(&self.replay_events);
         let mut next = self.clone();
-        for (index, (prior, proposed)) in next.replay_events.iter_mut()
-            .zip(replacement.replay_events.iter()).enumerate()
+        for (index, (prior, proposed)) in next
+            .replay_events
+            .iter_mut()
+            .zip(replacement.replay_events.iter())
+            .enumerate()
         {
             match (prior, proposed) {
                 (PositionReplayEvent::Filled(prior), PositionReplayEvent::Filled(proposed)) => {
                     if prior.commission != proposed.commission {
-                        let fee = proposed.commission
-                            .ok_or_else(|| anyhow::anyhow!("fee replacement removes a final commission"))?;
-                        anyhow::ensure!(prior.commission.is_none(),
-                            "fee replacement changes a final commission");
-                        anyhow::ensure!(!restatements.contains(&index)
-                            && !self.fill_voids.iter().any(|voided|
-                                voided.event.client_order_id == prior.client_order_id
+                        let fee = proposed.commission.ok_or_else(|| {
+                            anyhow::anyhow!("fee replacement removes a final commission")
+                        })?;
+                        anyhow::ensure!(
+                            prior.commission.is_none(),
+                            "fee replacement changes a final commission"
+                        );
+                        anyhow::ensure!(
+                            !restatements.contains(&index)
+                                && !self.fill_voids.iter().any(|voided| voided
+                                    .event
+                                    .client_order_id
+                                    == prior.client_order_id
                                     && voided.event.trade_id == prior.trade_id),
-                            "corrected execution requires explicit fee reconciliation");
-                        anyhow::ensure!(!self.is_currency_pair || self.base_currency != Some(fee.currency),
-                            "base-currency fee requires quantity reconciliation");
+                            "corrected execution requires explicit fee reconciliation"
+                        );
+                        anyhow::ensure!(
+                            !self.is_currency_pair || self.base_currency != Some(fee.currency),
+                            "base-currency fee requires quantity reconciliation"
+                        );
                         amount(fee)?;
                         prior.commission = Some(fee);
                     }
-                    anyhow::ensure!(serde_json::to_value(&*prior)? == serde_json::to_value(proposed)?,
-                        "fee replacement changes retained fill identity or economics");
+                    anyhow::ensure!(
+                        serde_json::to_value(&*prior)? == serde_json::to_value(proposed)?,
+                        "fee replacement changes retained fill identity or economics"
+                    );
                 }
                 (prior, proposed) => {
-                    anyhow::ensure!(serde_json::to_value(&*prior)? == serde_json::to_value(proposed)?,
-                        "fee replacement changes retained non-fill event");
+                    anyhow::ensure!(
+                        serde_json::to_value(&*prior)? == serde_json::to_value(proposed)?,
+                        "fee replacement changes retained non-fill event"
+                    );
                 }
             }
         }
 
         let _ = next.rebuild_from_replay(|_| {})?;
         next.check_accounting()?;
-        anyhow::ensure!(serde_json::to_value(&next)? == serde_json::to_value(replacement)?,
-            "fee replacement is not the canonical replay projection");
+        anyhow::ensure!(
+            serde_json::to_value(&next)? == serde_json::to_value(replacement)?,
+            "fee replacement is not the canonical replay projection"
+        );
         Ok(())
     }
 
@@ -2024,15 +2131,24 @@ impl Position {
     /// Rejects missing history, changed exposure, or changed current-cycle
     /// execution identities. A failed rebuild leaves the position unchanged.
     pub fn repair_financial_projection(&mut self) -> anyhow::Result<(bool, Option<Money>)> {
-        anyhow::ensure!(!self.replay_events.is_empty(), "missing position replay history");
+        anyhow::ensure!(
+            !self.replay_events.is_empty(),
+            "missing position replay history"
+        );
         let mut next = self.clone();
         let prior_pnl = next.rebuild_from_replay(|_| {})?;
         anyhow::ensure!(
-            next.id == self.id && next.account_id == self.account_id
-                && next.quantity == self.quantity && next.signed_qty == self.signed_qty
-                && next.side == self.side && next.ts_opened == self.ts_opened
+            next.id == self.id
+                && next.account_id == self.account_id
+                && next.quantity == self.quantity
+                && next.signed_qty == self.signed_qty
+                && next.side == self.side
+                && next.ts_opened == self.ts_opened
                 && next.ts_closed == self.ts_closed
-                && next.events.iter().map(|fill| fill.event_id)
+                && next
+                    .events
+                    .iter()
+                    .map(|fill| fill.event_id)
                     .eq(self.events.iter().map(|fill| fill.event_id)),
             "financial replay changes exposure or current execution identity",
         );
@@ -2041,7 +2157,8 @@ impl Position {
             || next.commissions != self.commissions
             || next.avg_px_open != self.avg_px_open
             || next.avg_px_close != self.avg_px_close
-            || next.cost_open != self.cost_open || next.cost_close != self.cost_close
+            || next.cost_open != self.cost_open
+            || next.cost_close != self.cost_close
             || next.qty_closed != self.qty_closed
             || next.realized_return != self.realized_return;
         if changed {
@@ -2513,7 +2630,10 @@ impl Position {
     ///
     /// Returns an error if inverse prices are invalid, precision is unsupported, or arithmetic overflows.
     pub fn try_realized_pnl(&self, last: Price, quantity: Quantity) -> CorrectnessResult<Money> {
-        check_predicate_true(self.instrument_class != InstrumentClass::Bond, "bond PnL requires dated settlement terms")?;
+        check_predicate_true(
+            self.instrument_class != InstrumentClass::Bond,
+            "bond PnL requires dated settlement terms",
+        )?;
         let qty = qty(quantity)?.min(self.signed_qty.abs());
         if qty.is_zero() {
             return Ok(Money::zero(self.settlement_currency));
@@ -2554,7 +2674,10 @@ impl Position {
         avg_px_close: Decimal,
         quantity: Quantity,
     ) -> CorrectnessResult<Money> {
-        check_predicate_true(self.instrument_class != InstrumentClass::Bond, "bond PnL requires dated settlement terms")?;
+        check_predicate_true(
+            self.instrument_class != InstrumentClass::Bond,
+            "bond PnL requires dated settlement terms",
+        )?;
         let qty = qty(quantity)?.min(self.signed_qty.abs());
         if qty.is_zero() {
             return Ok(Money::zero(self.settlement_currency));
@@ -2612,7 +2735,11 @@ impl Position {
     }
 
     fn unrealized_decimal(&self, last: Price) -> CorrectnessResult<Decimal> {
-        check_predicate_true(self.instrument_class != InstrumentClass::Bond, "bond PnL requires dated settlement terms")?;
+        check_predicate_true(
+            self.instrument_class != InstrumentClass::Bond,
+            "bond PnL requires dated settlement terms",
+        )?;
+
         if self.side == PositionSide::Flat {
             return Ok(Decimal::ZERO);
         }
@@ -8576,33 +8703,43 @@ mod tests {
         let quantity = position.quantity;
         let average = position.avg_px_open;
 
-        position.finalize_execution_commission(order_id, trade_id, fee).unwrap();
+        position
+            .finalize_execution_commission(order_id, trade_id, fee)
+            .unwrap();
         assert_eq!(position.quantity, quantity);
         assert_eq!(position.avg_px_open, average);
         assert_eq!(position.realized_pnl, expected.realized_pnl);
         assert_eq!(position.commissions, expected.commissions);
         assert_eq!(position.events.len(), 1);
 
-        position.finalize_execution_commission(order_id, trade_id, fee).unwrap();
+        position
+            .finalize_execution_commission(order_id, trade_id, fee)
+            .unwrap();
         assert_eq!(position.realized_pnl, expected.realized_pnl);
         assert_eq!(position.commissions, expected.commissions);
 
-        assert!(position.finalize_execution_commission(
-            order_id, trade_id, Money::from("3 USD"),
-        ).is_err());
+        assert!(
+            position
+                .finalize_execution_commission(order_id, trade_id, Money::from("3 USD"),)
+                .is_err()
+        );
         assert_eq!(position.realized_pnl, expected.realized_pnl);
         assert_eq!(position.commissions, expected.commissions);
 
         let serialized = serde_json::to_string(&position).unwrap();
         let mut restored: Position = serde_json::from_str(&serialized).unwrap();
-        restored.finalize_execution_commission(order_id, trade_id, fee).unwrap();
+        restored
+            .finalize_execution_commission(order_id, trade_id, fee)
+            .unwrap();
         assert_eq!(restored.realized_pnl, expected.realized_pnl);
         assert_eq!(restored.commissions, expected.commissions);
         assert_eq!(restored.quantity, quantity);
     }
 
     #[rstest]
-    fn test_explicit_fee_correction_preserves_original_and_flip_allocations(audusd_sim: CurrencyPair) {
+    fn test_explicit_fee_correction_preserves_original_and_flip_allocations(
+        audusd_sim: CurrencyPair,
+    ) {
         let instrument = InstrumentAny::CurrencyPair(audusd_sim);
         let first_id = PositionId::from("P-CORRECTION-A");
         let second_id = PositionId::from("P-CORRECTION-B");
@@ -8626,52 +8763,73 @@ mod tests {
         let previous = Money::from("5 USD");
         let corrected = Money::from("8 USD");
         source.commission = Some(previous);
-        let (closing, reopening) = source.split_for_position_flip(
-            opening.last_qty, Some(second_id), UUID4::new(),
-        ).unwrap();
+        let (closing, reopening) = source
+            .split_for_position_flip(opening.last_qty, Some(second_id), UUID4::new())
+            .unwrap();
         let mut first = Position::new(&instrument, opening.clone());
         first.try_apply(&closing).unwrap();
         let second = Position::new(&instrument, reopening.clone());
         let before = serde_json::to_value((&first, &second)).unwrap();
         let prepared = Position::prepare_execution_fee_correction(
-            &source, previous, corrected, &[&second, &first],
-        ).unwrap();
+            &source,
+            previous,
+            corrected,
+            &[&second, &first],
+        )
+        .unwrap();
         assert_eq!(prepared.len(), 2);
         assert_eq!(serde_json::to_value((&first, &second)).unwrap(), before);
         let mut corrected_source = source.clone();
         corrected_source.commission = Some(corrected);
-        let (expected_closing, expected_opening) = corrected_source.split_for_position_flip(
-            opening.last_qty, Some(second_id), reopening.event_id,
-        ).unwrap();
+        let (expected_closing, expected_opening) = corrected_source
+            .split_for_position_flip(opening.last_qty, Some(second_id), reopening.event_id)
+            .unwrap();
         let actual_second = &prepared[0].replacement;
         let actual_first = &prepared[1].replacement;
-        assert_eq!(actual_first.fill_fragments(source.client_order_id, source.trade_id)[0].commission,
-            expected_closing.commission);
-        assert_eq!(actual_second.fill_fragments(source.client_order_id, source.trade_id)[0].commission,
-            expected_opening.commission);
+        assert_eq!(
+            actual_first.fill_fragments(source.client_order_id, source.trade_id)[0].commission,
+            expected_closing.commission
+        );
+        assert_eq!(
+            actual_second.fill_fragments(source.client_order_id, source.trade_id)[0].commission,
+            expected_opening.commission
+        );
         assert_eq!(actual_first.quantity, first.quantity);
         assert_eq!(actual_second.quantity, second.quantity);
         assert!(first.validate_fee_replacement(actual_first).is_err());
-        assert!(Position::prepare_execution_fee_correction(
-            &source, previous, corrected, &[&first],
-        ).is_err());
-        assert!(Position::prepare_execution_fee_correction(
-            &source, previous, corrected, &[&first, &first],
-        ).is_err());
-        assert!(Position::prepare_execution_fee_correction(
-            &source, previous, corrected, &[actual_first, actual_second],
-        ).is_err());
+        assert!(
+            Position::prepare_execution_fee_correction(&source, previous, corrected, &[&first],)
+                .is_err()
+        );
+        assert!(
+            Position::prepare_execution_fee_correction(
+                &source,
+                previous,
+                corrected,
+                &[&first, &first],
+            )
+            .is_err()
+        );
+        assert!(
+            Position::prepare_execution_fee_correction(
+                &source,
+                previous,
+                corrected,
+                &[actual_first, actual_second],
+            )
+            .is_err()
+        );
 
         // The identical native split can reside in one NETTING replay log.
-        let mut net = Position::new(&instrument, opening.clone());
+        let mut net = Position::new(&instrument, opening);
         net.try_apply(&closing).unwrap();
         let mut reopening = reopening;
         reopening.position_id = Some(first_id);
         net.try_apply(&reopening).unwrap();
         let net_before = serde_json::to_value(&net).unwrap();
-        let net_plan = Position::prepare_execution_fee_correction(
-            &source, previous, corrected, &[&net],
-        ).unwrap();
+        let net_plan =
+            Position::prepare_execution_fee_correction(&source, previous, corrected, &[&net])
+                .unwrap();
         assert_eq!(net_plan.len(), 1);
         assert_eq!(net_plan[0].replacement.quantity, net.quantity);
         assert!(net_plan[0].prior_cycles_pnl.is_some());
@@ -8679,29 +8837,41 @@ mod tests {
 
         // A single, unsplit execution is corrected without a new fill.
         let single = Position::new(&instrument, source.clone());
-        let single_plan = Position::prepare_execution_fee_correction(
-            &source, previous, corrected, &[&single],
-        ).unwrap();
+        let single_plan =
+            Position::prepare_execution_fee_correction(&source, previous, corrected, &[&single])
+                .unwrap();
         assert_eq!(single_plan[0].replacement.events.len(), 1);
-        assert_eq!(single_plan[0].replacement.events[0].commission, Some(corrected));
+        assert_eq!(
+            single_plan[0].replacement.events[0].commission,
+            Some(corrected)
+        );
         assert_eq!(single.events[0].commission, Some(previous));
-        assert!(Position::prepare_execution_fee_correction(
-            &source, previous, Money::from("8 AUD"), &[&single],
-        ).is_err());
+        assert!(
+            Position::prepare_execution_fee_correction(
+                &source,
+                previous,
+                Money::from("8 AUD"),
+                &[&single],
+            )
+            .is_err()
+        );
     }
 
     #[rstest]
     fn test_fee_replacement_requires_canonical_replay(audusd_sim: CurrencyPair) {
         let instrument = InstrumentAny::CurrencyPair(audusd_sim);
         let mut fill = OrderFilledSpec::builder()
-            .position_id(PositionId::from("1")).build();
+            .position_id(PositionId::from("1"))
+            .build();
         fill.commission = None;
         let order_id = fill.client_order_id;
         let trade_id = fill.trade_id;
         let prior = Position::new(&instrument, fill);
         let fee = Money::from("2 USD");
         let mut settled = prior.clone();
-        settled.finalize_execution_commission(order_id, trade_id, fee).unwrap();
+        settled
+            .finalize_execution_commission(order_id, trade_id, fee)
+            .unwrap();
         prior.validate_fee_replacement(&settled).unwrap();
         settled.validate_fee_replacement(&settled).unwrap();
         assert!(settled.validate_fee_replacement(&prior).is_err());

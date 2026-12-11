@@ -68,6 +68,7 @@ async fn main() -> anyhow::Result<()> {
             <= 1,
         "select only one account audit mode"
     );
+
     if config.inspect_margin {
         let output = if let Some(report) = client.audit_production_margin(&config.account).await? {
             json!({
@@ -84,6 +85,7 @@ async fn main() -> anyhow::Result<()> {
         println!("{output}");
         return Ok(());
     }
+
     if let Some(period) = config.request_broker_report {
         let task = client
             .request_broker_report(&config.account, period)
@@ -93,6 +95,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let book = TermsBook::new(config.terms)?;
     let budget = 60_000_000_000;
+
     if let Some(request) = config.preview {
         let preview = client
             .preview_production_order(&config.account, &config.manifests, &book, &request, budget)
@@ -141,6 +144,7 @@ async fn main() -> anyhow::Result<()> {
             "trades": report.trades,
             "bond_coupon_postings": report.bond_coupon_postings,
         });
+
         if let Some(ref coverage) = coverage {
             output["broker_report"] = json!(coverage);
         }
@@ -172,6 +176,7 @@ async fn main() -> anyhow::Result<()> {
             "locked_cash_rub": audit.balance.locked.as_decimal().to_string(),
             "holdings": audit.inventory.holdings.len(),
         });
+
         if let Some(source) = portfolio_source {
             output["private_portfolio_snapshot_source"] = json!(source);
         }

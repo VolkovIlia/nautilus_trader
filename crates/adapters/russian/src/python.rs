@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// Explicit native bar mapping; volume conversion is never inferred.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
     name = "RussianBarMapping",
@@ -241,14 +241,7 @@ impl TBankDataClientConfig {
     fn instruments(&self) -> Vec<(PyBarMapping, String)> {
         self.instruments
             .iter()
-            .map(|(mapping, uid)| {
-                (
-                    PyBarMapping {
-                        inner: mapping.clone(),
-                    },
-                    uid.clone(),
-                )
-            })
+            .map(|(mapping, uid)| (PyBarMapping { inner: *mapping }, uid.clone()))
             .collect()
     }
 
@@ -266,7 +259,7 @@ impl TBankDataClientConfig {
     }
 }
 
-/// Factory for Native T-Bank market data in LiveNode.
+/// Factory for Native T-Bank market data in `LiveNode`.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -339,7 +332,7 @@ fn verify_tbank_sandbox_instrument<'py>(
     })
 }
 
-/// Configuration for journal-backed T-Bank sandbox execution in LiveNode.
+/// Configuration for journal-backed T-Bank sandbox execution in `LiveNode`.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -436,7 +429,7 @@ impl TBankSandboxExecutionClientConfig {
     }
 }
 
-/// Factory for native T-Bank sandbox execution in LiveNode.
+/// Factory for native T-Bank sandbox execution in `LiveNode`.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -472,7 +465,7 @@ fn parse_tbank_environment(environment: &str) -> PyResult<Environment> {
     }
 }
 
-/// Registers market history bindings and T-Bank factories for LiveNode.
+/// Registers market history bindings and T-Bank factories for `LiveNode`.
 ///
 /// # Errors
 /// Returns an error if Python module or factory registration fails.

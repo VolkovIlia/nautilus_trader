@@ -14,18 +14,25 @@ use crate::{
     tbank::TBankClient,
 };
 
-const PAGE_SIZE:u32=100;
+const PAGE_SIZE: u32 = 100;
 
 #[derive(Deserialize)]
-#[serde(rename_all="camelCase")]
+#[serde(rename_all = "camelCase")]
 struct Page {
-    #[serde(default)] has_next:bool,
-    #[serde(default)] next_cursor:String,
-    #[serde(default)] items:Vec<Value>,
+    #[serde(default)]
+    has_next: bool,
+    #[serde(default)]
+    next_cursor: String,
+    #[serde(default)]
+    items: Vec<Value>,
 }
 
 fn operation_start(order: &PreparedOrder) -> nautilus_core::UnixNanos {
-    order.prepared_at().as_u64().saturating_sub(crate::orders::MAX_BROKER_CLOCK_LAG_NS).into()
+    order
+        .prepared_at()
+        .as_u64()
+        .saturating_sub(crate::orders::MAX_BROKER_CLOCK_LAG_NS)
+        .into()
 }
 
 pub(crate) async fn terminal_operation_stages(
@@ -35,12 +42,19 @@ pub(crate) async fn terminal_operation_stages(
     verified: &VerifiedInstrument,
     max_pages: usize,
 ) -> anyhow::Result<Vec<BrokerFillStage>> {
-    let (operation, fee_debit) = sandbox_operation_and_fee(client, order, observation, max_pages).await?;
-    let expected_fee = observation.actual_commission.context("executed fee unavailable")?;
+    let (operation, fee_debit) =
+        sandbox_operation_and_fee(client, order, observation, max_pages).await?;
+    let expected_fee = observation
+        .actual_commission
+        .context("executed fee unavailable")?;
+
     if let Some(debit) = fee_debit.as_ref() {
         crate::reports::verify_sandbox_fee_debit(debit, expected_fee)?;
     } else {
-        ensure!(expected_fee.amount_nanos == 0, "sandbox fee debit not found");
+        ensure!(
+            expected_fee.amount_nanos == 0,
+            "sandbox fee debit not found"
+        );
     }
     crate::reports::sandbox_operation_stages(order, observation, verified, operation)
 }
@@ -52,25 +66,47 @@ pub(crate) async fn sandbox_operation_and_fee(
     max_pages: usize,
 ) -> anyhow::Result<(Value, Option<Value>)> {
     let rows = account_operations(
-        client, order.account(), operation_start(order), observation.observed_at, max_pages,
-    ).await?;
+        client,
+        order.account(),
+        operation_start(order),
+        observation.observed_at,
+        max_pages,
+    )
+    .await?;
     let mut matching = None;
     let mut fee_debit = None;
     let mut ids = HashSet::new();
+
     for row in rows {
-        let id = row.get("id").and_then(Value::as_str).context("operation ID missing")?;
-        ensure!(!id.is_empty() && ids.insert(id.to_owned()), "invalid or duplicate operation ID");
-        ensure!(row.get("brokerAccountId").and_then(Value::as_str) == Some(order.account()),
-            "operation account mismatch");
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .context("operation ID missing")?;
+        ensure!(
+            !id.is_empty() && ids.insert(id.to_owned()),
+            "invalid or duplicate operation ID"
+        );
+        ensure!(
+            row.get("brokerAccountId").and_then(Value::as_str) == Some(order.account()),
+            "operation account mismatch"
+        );
+
         if id == observation.venue_order_id {
             matching = Some(row);
-        } else if row.get("parentOperationId").and_then(Value::as_str) == Some(observation.venue_order_id.as_str())
+        } else if row.get("parentOperationId").and_then(Value::as_str)
+            == Some(observation.venue_order_id.as_str())
             && row.get("type").and_then(Value::as_str) == Some("OPERATION_TYPE_BROKER_FEE")
         {
-            ensure!(fee_debit.replace(row).is_none(), "multiple sandbox fee debits for order");
+            ensure!(
+                fee_debit.replace(row).is_none(),
+                "multiple sandbox fee debits for order"
+            );
         }
     }
-    Ok((matching.context("executed sandbox order operation missing")?, fee_debit))
+    Ok((
+        matching.context("executed sandbox order operation missing")?,
+        fee_debit,
+    ))
 }
 
 /// Collect all pages within an explicit budget. Cursor repetition, duplicate
@@ -83,9 +119,14 @@ pub(crate) async fn terminal_costs(
     verified: &VerifiedInstrument,
     max_pages: usize,
 ) -> anyhow::Result<MatchedCosts> {
-    ensure!((1..=100).contains(&max_pages),"invalid operation page budget");
-    ensure!(observation.status.is_terminal() && observation.lots_executed>0,
-        "terminal filled prefix required");
+    ensure!(
+        (1..=100).contains(&max_pages),
+        "invalid operation page budget"
+    );
+    ensure!(
+        observation.status.is_terminal() && observation.lots_executed > 0,
+        "terminal filled prefix required"
+    );
     let production = client.environment() == crate::tbank::Environment::Production;
     if production && order.production_bond_nominal().is_some() {
         let (operation, debit) =
@@ -93,6 +134,7 @@ pub(crate) async fn terminal_costs(
         let fee = observation
             .actual_commission
             .context("bond commission unavailable")?;
+
         if let Some(debit) = &debit {
             crate::reports::verify_sandbox_fee_debit(debit, fee)?;
         } else {
@@ -108,6 +150,7 @@ pub(crate) async fn terminal_costs(
             false,
         );
     }
+
     if production
         && verified.manifest.family == crate::provider::InstrumentFamily::Fund
         && observation
@@ -153,42 +196,74 @@ pub(crate) async fn terminal_costs(
             missing,
         );
     }
-    let mut cursor=String::new();
-    let mut cursors=HashSet::new();
-    let mut operation_ids=HashSet::new();
-    let mut matching=None;
+    let mut cursor = String::new();
+    let mut cursors = HashSet::new();
+    let mut operation_ids = HashSet::new();
+    let mut matching = None;
     let (service, method) = operations_rpc(client.environment());
+
     for _ in 0..max_pages {
-        let mut body=json!({"accountId":order.account(),"instrumentId":order.uid(),
+        let mut body = json!({"accountId":order.account(),"instrumentId":order.uid(),
             "from":operation_start(order).to_datetime_utc().to_string(),
             "to":observation.observed_at.to_datetime_utc().to_string(),
             "limit":PAGE_SIZE,"state":"OPERATION_STATE_EXECUTED",
             "withoutCommissions":false,"withoutTrades":false});
-        if !cursor.is_empty(){body["cursor"]=json!(cursor);}
-        let page:Page=serde_json::from_value(client.post(service,method,body).await?)?;
-        ensure!(page.items.len()<=PAGE_SIZE as usize,"oversized operation page");
+
+        if !cursor.is_empty() {
+            body["cursor"] = json!(cursor);
+        }
+        let page: Page = serde_json::from_value(client.post(service, method, body).await?)?;
+        ensure!(
+            page.items.len() <= PAGE_SIZE as usize,
+            "oversized operation page"
+        );
+
         for item in page.items {
-            let id=item.get("id").and_then(Value::as_str).context("operation ID missing")?;
-            ensure!(!id.is_empty() && operation_ids.insert(id.to_owned()),"duplicate operation ID");
-            ensure!(item.get("brokerAccountId").and_then(Value::as_str)==Some(order.account()),
-                "operation account mismatch");
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .context("operation ID missing")?;
+            ensure!(
+                !id.is_empty() && operation_ids.insert(id.to_owned()),
+                "duplicate operation ID"
+            );
+            ensure!(
+                item.get("brokerAccountId").and_then(Value::as_str) == Some(order.account()),
+                "operation account mismatch"
+            );
             // Other operations are retained as out of scope. Any overlapping
             // trade ID must match the entire execution, never a partial join.
-            let trades=item.pointer("/tradesInfo/trades").and_then(Value::as_array);
-            let overlaps=trades.is_some_and(|rows| rows.iter().any(|row|
-                row.get("num").and_then(Value::as_str).is_some_and(|id|stages.iter().any(|s|s.trade_id==id))));
+            let trades = item.pointer("/tradesInfo/trades").and_then(Value::as_array);
+            let overlaps = trades.is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row.get("num")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| stages.iter().any(|s| s.trade_id == id))
+                })
+            });
+
             if overlaps {
-                ensure!(matching.is_none(),"ambiguous operation authority");
-                matching=Some(crate::reports::match_terminal_costs_at_precision(order,observation,stages,verified,item,
-                    production, false)?);
+                ensure!(matching.is_none(), "ambiguous operation authority");
+                matching = Some(crate::reports::match_terminal_costs_at_precision(
+                    order,
+                    observation,
+                    stages,
+                    verified,
+                    item,
+                    production,
+                    false,
+                )?);
             }
         }
+
         if !page.has_next {
             return matching.context("no complete matching executed operation");
         }
-        ensure!(!page.next_cursor.is_empty() && cursors.insert(page.next_cursor.clone()),
-            "missing or repeated operations cursor");
-        cursor=page.next_cursor;
+        ensure!(
+            !page.next_cursor.is_empty() && cursors.insert(page.next_cursor.clone()),
+            "missing or repeated operations cursor"
+        );
+        cursor = page.next_cursor;
     }
     anyhow::bail!("operation coverage exceeds explicit page budget")
 }
@@ -201,7 +276,10 @@ pub(crate) async fn account_operations(
     to: nautilus_core::UnixNanos,
     max_pages: usize,
 ) -> anyhow::Result<Vec<Value>> {
-    ensure!((1..=100).contains(&max_pages), "invalid operation page budget");
+    ensure!(
+        (1..=100).contains(&max_pages),
+        "invalid operation page budget"
+    );
     ensure!(from < to, "invalid operations interval");
     let (service, method) = operations_rpc(client.environment());
     let mut body = json!({
@@ -213,16 +291,19 @@ pub(crate) async fn account_operations(
         "withoutCommissions": false,
         "withoutTrades": false,
     });
+
     if client.environment() == crate::tbank::Environment::Production {
         body["withoutOvernights"] = json!(false);
     }
     let mut cursors = HashSet::new();
     let mut operations = Vec::new();
+
     for _ in 0..max_pages {
-        let page: Page = serde_json::from_value(
-            client.post(service, method, body.clone()).await?,
-        )?;
-        ensure!(page.items.len() <= PAGE_SIZE as usize, "oversized operation page");
+        let page: Page = serde_json::from_value(client.post(service, method, body.clone()).await?)?;
+        ensure!(
+            page.items.len() <= PAGE_SIZE as usize,
+            "oversized operation page"
+        );
         operations.extend(page.items);
         if !page.has_next {
             return Ok(operations);
@@ -256,14 +337,24 @@ pub(crate) async fn active_requests(
     let raw = client
         .post(service, method, json!({"accountId":account}))
         .await?;
-    let rows=raw.get("orders").and_then(Value::as_array);
+    let rows = raw.get("orders").and_then(Value::as_array);
     // Protobuf JSON omits empty repeated fields. A non-object is not a valid empty response.
-    ensure!(raw.is_object() && (rows.is_some() || raw.get("orders").is_none()),"invalid active order inventory");
-    let mut ids=HashSet::new();
-    if let Some(rows)=rows {
+    ensure!(
+        raw.is_object() && (rows.is_some() || raw.get("orders").is_none()),
+        "invalid active order inventory"
+    );
+    let mut ids = HashSet::new();
+
+    if let Some(rows) = rows {
         for row in rows {
-            let id=row.get("orderRequestId").and_then(Value::as_str).context("active order lacks request identity")?;
-            ensure!(!id.is_empty() && ids.insert(id.to_owned()),"duplicate active request");
+            let id = row
+                .get("orderRequestId")
+                .and_then(Value::as_str)
+                .context("active order lacks request identity")?;
+            ensure!(
+                !id.is_empty() && ids.insert(id.to_owned()),
+                "duplicate active request"
+            );
         }
     }
     Ok(ids)

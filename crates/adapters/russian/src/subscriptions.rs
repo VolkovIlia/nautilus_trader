@@ -4,16 +4,28 @@
 //! acknowledgement generation, never claims trade or book history recovery.
 //! Cancellation fences all subsequent publication for the released consumer.
 
-use std::{collections::HashMap, sync::{Arc, Mutex}, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, ensure};
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
 use nautilus_core::UnixNanos;
 use nautilus_live::task::{TaskGroup, TaskRef};
-use nautilus_model::{data::{BarType, Data}, identifiers::InstrumentId};
+use nautilus_model::{
+    data::{BarType, Data},
+    identifiers::InstrumentId,
+};
 use tokio_util::sync::CancellationToken;
 
-use crate::{BarMapping, market::{MarketMapping, MarketSnapshot}, market_stream::{MarketObservation, interval}, tbank::TBankClient};
+use crate::{
+    BarMapping,
+    market::{MarketMapping, MarketSnapshot},
+    market_stream::{MarketObservation, interval},
+    tbank::TBankClient,
+};
 
 const MAX_STREAMS: usize = 16;
 const MAX_RECONNECTS: u32 = 3;
@@ -40,7 +52,10 @@ struct Publication {
 
 impl Publication {
     fn new() -> Self {
-        Self { state: Readiness::AwaitingSnapshot, last_event: None }
+        Self {
+            state: Readiness::AwaitingSnapshot,
+            last_event: None,
+        }
     }
 
     fn gap(&mut self) {
@@ -50,12 +65,22 @@ impl Publication {
     }
 
     fn admit(&mut self, snapshot: &MarketSnapshot, consumer: Consumer) -> anyhow::Result<bool> {
-        ensure!(!matches!(self.state, Readiness::Released | Readiness::Failed), "subscription not active");
+        ensure!(
+            !matches!(self.state, Readiness::Released | Readiness::Failed),
+            "subscription not active"
+        );
         let event = snapshot.depth.ts_event;
-        ensure!(self.last_event.is_none_or(|last| event >= last), "snapshot regressed across sessions");
+        ensure!(
+            self.last_event.is_none_or(|last| event >= last),
+            "snapshot regressed across sessions"
+        );
         self.last_event = Some(event);
         let ready = consumer == Consumer::Depth || snapshot.quote.is_some();
-        self.state = if ready { Readiness::Ready } else { Readiness::AwaitingSnapshot };
+        self.state = if ready {
+            Readiness::Ready
+        } else {
+            Readiness::AwaitingSnapshot
+        };
         Ok(ready)
     }
 }
@@ -72,7 +97,10 @@ impl OwnedStream {
     fn release(&self) {
         // The worker holds the same lock while sending. Once release returns,
         // it cannot enqueue another message from this stream.
-        let mut state = self.publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.state = Readiness::Released;
         self.cancel.cancel();
     }
@@ -86,60 +114,126 @@ pub(crate) struct Subscriptions {
 }
 
 impl Subscriptions {
-    pub(crate) fn subscribe(&mut self, client: TBankClient, mapping: MarketMapping,
-        consumer: Consumer, depth: usize, sender: EventSender<DataEvent>) -> anyhow::Result<()> {
+    pub(crate) fn subscribe(
+        &mut self,
+        client: TBankClient,
+        mapping: MarketMapping,
+        consumer: Consumer,
+        depth: usize,
+        sender: EventSender<DataEvent>,
+    ) -> anyhow::Result<()> {
         mapping.validate()?;
-        ensure!(matches!(depth, 1 | 10 | 20 | 30 | 40 | 50), "unsupported stream depth");
-        ensure!(consumer != Consumer::Quote || depth == 1, "quotes require depth one");
+        ensure!(
+            matches!(depth, 1 | 10 | 20 | 30 | 40 | 50),
+            "unsupported stream depth"
+        );
+        ensure!(
+            consumer != Consumer::Quote || depth == 1,
+            "quotes require depth one"
+        );
         let key = (mapping.instrument, consumer);
         if let Some(prior) = self.streams.get(&key) {
-            ensure!(prior.depth == depth, "release previous depth before changing it");
+            ensure!(
+                prior.depth == depth,
+                "release previous depth before changing it"
+            );
+
             if prior.task.is_active() {
                 return Ok(());
             }
             prior.release();
             self.streams.remove(&key);
         }
-        ensure!(self.streams.len() + self.candles.len() < MAX_STREAMS && self.tasks.len() < MAX_STREAMS, "stream capacity exhausted");
+        ensure!(
+            self.streams.len() + self.candles.len() < MAX_STREAMS && self.tasks.len() < MAX_STREAMS,
+            "stream capacity exhausted"
+        );
         let cancel = self.tasks.cancellation_token();
         let publication = Arc::new(Mutex::new(Publication::new()));
-        let task = self.tasks.spawn_named("tbank-book-stream", run(client, mapping, consumer, depth,
-            sender, cancel.clone(), Arc::clone(&publication)))?;
-        self.streams.insert(key, OwnedStream { depth, cancel, publication, task });
+        let task = self.tasks.spawn_named(
+            "tbank-book-stream",
+            run(
+                client,
+                mapping,
+                consumer,
+                depth,
+                sender,
+                cancel.clone(),
+                Arc::clone(&publication),
+            ),
+        )?;
+        self.streams.insert(
+            key,
+            OwnedStream {
+                depth,
+                cancel,
+                publication,
+                task,
+            },
+        );
         Ok(())
     }
 
-    pub(crate) fn unsubscribe(&mut self, instrument: InstrumentId, consumer: Consumer) -> anyhow::Result<()> {
+    pub(crate) fn unsubscribe(&mut self, instrument: InstrumentId, consumer: Consumer) {
         if let Some(stream) = self.streams.remove(&(instrument, consumer)) {
             stream.release();
         }
-        Ok(())
     }
 
-    pub(crate) fn subscribe_candles(&mut self, client: TBankClient, mapping: BarMapping,
-        uid: String, sender: EventSender<DataEvent>) -> anyhow::Result<()> {
+    pub(crate) fn subscribe_candles(
+        &mut self,
+        client: TBankClient,
+        mapping: BarMapping,
+        uid: String,
+        sender: EventSender<DataEvent>,
+    ) -> anyhow::Result<()> {
         crate::common::segment(&uid)?;
         interval(mapping.minutes()?)?;
-        ensure!(mapping.volume_multiplier.fract().is_zero(), "lot size must be integral");
+        ensure!(
+            mapping.volume_multiplier.fract().is_zero(),
+            "lot size must be integral"
+        );
         let key = mapping.bar_type;
         if let Some(prior) = self.candles.get(&key) {
-            if prior.task.is_active() { return Ok(()); }
+            if prior.task.is_active() {
+                return Ok(());
+            }
             // A gap requires explicit unsubscribe/backfill/resubscribe, not a silent retry.
             anyhow::bail!("candle session failed; repair history and release before resubscribing");
         }
-        ensure!(self.streams.len() + self.candles.len() < MAX_STREAMS &&
-            self.tasks.len() < MAX_STREAMS, "stream capacity exhausted");
+        ensure!(
+            self.streams.len() + self.candles.len() < MAX_STREAMS && self.tasks.len() < MAX_STREAMS,
+            "stream capacity exhausted"
+        );
         let cancel = self.tasks.cancellation_token();
         let publication = Arc::new(Mutex::new(Publication::new()));
-        let task = self.tasks.spawn_named("tbank-candle-stream", run_candles(client, mapping,
-            uid, sender, cancel.clone(), Arc::clone(&publication)))?;
-        self.candles.insert(key, OwnedStream { depth: 0, cancel, publication, task });
+        let task = self.tasks.spawn_named(
+            "tbank-candle-stream",
+            run_candles(
+                client,
+                mapping,
+                uid,
+                sender,
+                cancel.clone(),
+                Arc::clone(&publication),
+            ),
+        )?;
+        self.candles.insert(
+            key,
+            OwnedStream {
+                depth: 0,
+                cancel,
+                publication,
+                task,
+            },
+        );
         Ok(())
     }
 
-    pub(crate) fn unsubscribe_candles(&mut self, bar_type: BarType) -> anyhow::Result<()> {
-        if let Some(stream) = self.candles.remove(&bar_type) { stream.release(); }
-        Ok(())
+    pub(crate) fn unsubscribe_candles(&mut self, bar_type: BarType) {
+        if let Some(stream) = self.candles.remove(&bar_type) {
+            stream.release();
+        }
     }
 
     pub(crate) fn stop(&mut self) {
@@ -151,9 +245,11 @@ impl Subscriptions {
         self.tasks.abort();
     }
 
-    pub(crate) async fn connect(&mut self) -> anyhow::Result<()> {
+    pub(crate) async fn connect(&self) -> anyhow::Result<()> {
         if !self.tasks.is_open() {
-            self.tasks.finish_shutdown(Duration::from_secs(1), Duration::from_secs(2)).await?;
+            self.tasks
+                .finish_shutdown(Duration::from_secs(1), Duration::from_secs(2))
+                .await?;
             self.tasks.start_generation()?;
         }
         Ok(())
@@ -166,7 +262,9 @@ impl Subscriptions {
         self.streams.clear();
         self.candles.clear();
         self.tasks.begin_shutdown();
-        self.tasks.finish_shutdown(Duration::from_secs(1), Duration::from_secs(2)).await?;
+        self.tasks
+            .finish_shutdown(Duration::from_secs(1), Duration::from_secs(2))
+            .await?;
         Ok(())
     }
 }
@@ -180,8 +278,14 @@ impl Drop for Subscriptions {
 // A candle stream stops at the first discontinuity. Reconnecting without
 // historical coverage can silently omit a bar, so unlike book snapshots no
 // automatic recovery is allowed.
-async fn run_candles(client: TBankClient, mapping: BarMapping, uid: String,
-    sender: EventSender<DataEvent>, cancel: CancellationToken, publication: Arc<Mutex<Publication>>) {
+async fn run_candles(
+    client: TBankClient,
+    mapping: BarMapping,
+    uid: String,
+    sender: EventSender<DataEvent>,
+    cancel: CancellationToken,
+    publication: Arc<Mutex<Publication>>,
+) {
     let result = async {
         let mut stream = client.candle_stream(mapping, uid).await?;
         loop {
@@ -189,12 +293,20 @@ async fn run_candles(client: TBankClient, mapping: BarMapping, uid: String,
             let MarketObservation::Candle(bar) = observation else {
                 anyhow::bail!("unexpected candle stream observation");
             };
-            let mut state = publication.lock().map_err(|_| anyhow::anyhow!("publication lock poisoned"))?;
-            if cancel.is_cancelled() || state.state == Readiness::Released { return Ok::<(), anyhow::Error>(()); }
-            ensure!(state.last_event.is_none_or(|last| bar.ts_event > last), "duplicate candle");
+            let mut state = publication
+                .lock()
+                .map_err(|_| anyhow::anyhow!("publication lock poisoned"))?;
+            if cancel.is_cancelled() || state.state == Readiness::Released {
+                return Ok::<(), anyhow::Error>(());
+            }
+            ensure!(
+                state.last_event.is_none_or(|last| bar.ts_event > last),
+                "duplicate candle"
+            );
             state.last_event = Some(bar.ts_event);
             state.state = Readiness::Ready;
-            sender.send(DataEvent::Data(Data::Bar(bar)))
+            sender
+                .send(DataEvent::Data(Data::Bar(bar)))
                 .map_err(|_| anyhow::anyhow!("market data receiver closed"))?;
         }
     };
@@ -204,20 +316,32 @@ async fn run_candles(client: TBankClient, mapping: BarMapping, uid: String,
         () = cancel.cancelled() => return,
         result = result => result,
     };
+
     if let Err(error) = result {
-        if let Ok(mut state) = publication.lock() {
-            if state.state != Readiness::Released { state.state = Readiness::Failed; }
+        if let Ok(mut state) = publication.lock()
+            && state.state != Readiness::Released
+        {
+            state.state = Readiness::Failed;
         }
         log::error!("T-Bank candle stream stopped; history repair required: {error:#}");
     }
 }
 
-fn publish(snapshot: MarketSnapshot, consumer: Consumer, sender: &EventSender<DataEvent>,
-    publication: &Mutex<Publication>, cancel: &CancellationToken) -> anyhow::Result<()> {
-    let mut state = publication.lock().map_err(|_| anyhow::anyhow!("publication lock poisoned"))?;
+fn publish(
+    snapshot: MarketSnapshot,
+    consumer: Consumer,
+    sender: &EventSender<DataEvent>,
+    publication: &Mutex<Publication>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    let mut state = publication
+        .lock()
+        .map_err(|_| anyhow::anyhow!("publication lock poisoned"))?;
+
     if cancel.is_cancelled() || state.state == Readiness::Released {
         return Ok(());
     }
+
     if !state.admit(&snapshot, consumer)? {
         return Ok(());
     }
@@ -225,19 +349,28 @@ fn publish(snapshot: MarketSnapshot, consumer: Consumer, sender: &EventSender<Da
         Consumer::Quote => Data::Quote(snapshot.quote.context("missing quote")?),
         Consumer::Depth => Data::BookDepth(Box::new(snapshot.depth)),
     };
-    sender.send(DataEvent::Data(data)).map_err(|_| anyhow::anyhow!("market data receiver closed"))?;
+    sender
+        .send(DataEvent::Data(data))
+        .map_err(|_| anyhow::anyhow!("market data receiver closed"))?;
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
-async fn run(client: TBankClient, mapping: MarketMapping, consumer: Consumer, depth: usize,
-    sender: EventSender<DataEvent>, cancel: CancellationToken, publication: Arc<Mutex<Publication>>) {
+async fn run(
+    client: TBankClient,
+    mapping: MarketMapping,
+    consumer: Consumer,
+    depth: usize,
+    sender: EventSender<DataEvent>,
+    cancel: CancellationToken,
+    publication: Arc<Mutex<Publication>>,
+) {
     for attempt in 0..=MAX_RECONNECTS {
         let session = tokio::select! {
             biased;
             () = cancel.cancelled() => return,
             result = client.book_stream(mapping.clone(), depth) => result,
         };
+
         match session {
             Ok(mut stream) => loop {
                 let snapshot = tokio::select! {
@@ -245,9 +378,12 @@ async fn run(client: TBankClient, mapping: MarketMapping, consumer: Consumer, de
                     () = cancel.cancelled() => return,
                     result = stream.next_snapshot() => result,
                 };
+
                 match snapshot {
                     Ok(snapshot) => {
-                        if let Err(error) = publish(snapshot, consumer, &sender, &publication, &cancel) {
+                        if let Err(error) =
+                            publish(snapshot, consumer, &sender, &publication, &cancel)
+                        {
                             log::warn!("T-Bank snapshot publication stopped: {error:#}");
                             break;
                         }
@@ -261,8 +397,13 @@ async fn run(client: TBankClient, mapping: MarketMapping, consumer: Consumer, de
             Err(error) => log::warn!("T-Bank subscription connection failed: {error:#}"),
         }
         {
-            let Ok(mut state) = publication.lock() else { return };
-            if state.state == Readiness::Released { return; }
+            let Ok(mut state) = publication.lock() else {
+                return;
+            };
+
+            if state.state == Readiness::Released {
+                return;
+            }
             state.gap();
             if attempt == MAX_RECONNECTS {
                 state.state = Readiness::Failed;
@@ -280,18 +421,32 @@ async fn run(client: TBankClient, mapping: MarketMapping, consumer: Consumer, de
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::{
+        data::{BookOrder, OrderBookDepth},
+        enums::RecordFlag,
+    };
+
     use super::*;
-    use nautilus_model::data::{BookOrder, OrderBookDepth};
-    use nautilus_model::enums::RecordFlag;
 
     fn snapshot(at: u64) -> MarketSnapshot {
-        MarketSnapshot { depth: OrderBookDepth::new_checked("SBER.MOEX".parse().unwrap(),
-            Vec::<BookOrder>::new(), Vec::<BookOrder>::new(), Vec::<u32>::new(), Vec::<u32>::new(),
-            RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8, 0,
-            at.into(), at.into()).unwrap(), quote: None }
+        MarketSnapshot {
+            depth: OrderBookDepth::new_checked(
+                "SBER.MOEX".parse().unwrap(),
+                Vec::<BookOrder>::new(),
+                Vec::<BookOrder>::new(),
+                Vec::<u32>::new(),
+                Vec::<u32>::new(),
+                RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
+                0,
+                at.into(),
+                at.into(),
+            )
+            .unwrap(),
+            quote: None,
+        }
     }
 
-    #[test]
+    #[rstest::rstest]
     fn one_sided_book_does_not_create_quote_and_reconnect_cannot_regress() {
         let mut state = Publication::new();
         assert!(!state.admit(&snapshot(10), Consumer::Quote).unwrap());

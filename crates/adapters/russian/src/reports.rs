@@ -3,6 +3,7 @@
 //! only constructed after complete, matched terminal spot cost authority.
 
 use std::collections::{HashMap, HashSet};
+
 use anyhow::{Context, ensure};
 use jiff::Timestamp;
 use nautilus_core::datetime::try_datetime_to_unix_nanos;
@@ -14,10 +15,16 @@ use nautilus_model::{
     types::{Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize,Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use crate::{orders::{BrokerFillStage, BrokerOrderObservation, BrokerOrderStatus, OrderInstruction, PreparedOrder},
-    tbank::{Quotation, integer}, provider::{InstrumentFamily, VerifiedInstrument}};
+
+use crate::{
+    orders::{
+        BrokerFillStage, BrokerOrderObservation, BrokerOrderStatus, OrderInstruction, PreparedOrder,
+    },
+    provider::{InstrumentFamily, VerifiedInstrument},
+    tbank::{Quotation, integer},
+};
 
 fn quantity(order: &PreparedOrder, lots: i64) -> anyhow::Result<Quantity> {
     let value = Decimal::from(order.native_units(lots)?);
@@ -35,15 +42,20 @@ fn price(value: Decimal, precision: u8) -> anyhow::Result<Price> {
 /// Construct a native order report from the immutable request and a broker observation.
 /// The broker order date is required. Last time is the observation receipt, not an
 /// invented execution time. A report alone must never generate inferred fills.
-pub fn order_report(account: AccountId, order: &PreparedOrder, obs: &BrokerOrderObservation)
-    -> anyhow::Result<OrderStatusReport> {
+pub fn order_report(
+    account: AccountId,
+    order: &PreparedOrder,
+    obs: &BrokerOrderObservation,
+) -> anyhow::Result<OrderStatusReport> {
     obs.validate_retained(order)?;
-    let accepted = obs.order_date.context("broker order date unavailable; query state")?;
-    let (kind,tif) = match order.instruction() {
-        OrderInstruction::Market => (OrderType::Market,TimeInForce::Day),
-        OrderInstruction::LimitDay => (OrderType::Limit,TimeInForce::Day),
-        OrderInstruction::LimitIoc => (OrderType::Limit,TimeInForce::Ioc),
-        OrderInstruction::LimitFok => (OrderType::Limit,TimeInForce::Fok),
+    let accepted = obs
+        .order_date
+        .context("broker order date unavailable; query state")?;
+    let (kind, tif) = match order.instruction() {
+        OrderInstruction::Market => (OrderType::Market, TimeInForce::Day),
+        OrderInstruction::LimitDay => (OrderType::Limit, TimeInForce::Day),
+        OrderInstruction::LimitIoc => (OrderType::Limit, TimeInForce::Ioc),
+        OrderInstruction::LimitFok => (OrderType::Limit, TimeInForce::Fok),
     };
     let status = match obs.status {
         BrokerOrderStatus::New => OrderStatus::Accepted,
@@ -52,25 +64,43 @@ pub fn order_report(account: AccountId, order: &PreparedOrder, obs: &BrokerOrder
         BrokerOrderStatus::Cancelled => OrderStatus::Canceled,
         BrokerOrderStatus::Rejected => OrderStatus::Rejected,
     };
-    let mut report = OrderStatusReport::new(account,order.instrument(),Some(order.client_order_id()),
-        VenueOrderId::new_checked(&obs.venue_order_id)?,Some(order.side()),kind,tif,status,
-        quantity(order,obs.lots_requested)?,quantity(order,obs.lots_executed)?,
-        accepted,obs.observed_at,obs.observed_at,None);
-    report.price = order.native_price().map(|p| price(p,order.price_precision())).transpose()?;
+    let mut report = OrderStatusReport::new(
+        account,
+        order.instrument(),
+        Some(order.client_order_id()),
+        VenueOrderId::new_checked(&obs.venue_order_id)?,
+        Some(order.side()),
+        kind,
+        tif,
+        status,
+        quantity(order, obs.lots_requested)?,
+        quantity(order, obs.lots_executed)?,
+        accepted,
+        obs.observed_at,
+        obs.observed_at,
+        None,
+    );
+    report.price = order
+        .native_price()
+        .map(|p| price(p, order.price_precision()))
+        .transpose()?;
     Ok(report)
 }
 
 #[derive(Deserialize)]
 struct WireMoney {
     currency: String,
-    #[serde(flatten)] value: Quotation,
+    #[serde(flatten)]
+    value: Quotation,
 }
 impl WireMoney {
     fn exact(&self) -> anyhow::Result<ExactMoney> {
         let d = self.value.decimal()?;
-        ensure!(d.scale() == 9,"invalid wire precision");
-        Ok(ExactMoney { currency:self.currency.to_ascii_uppercase().parse::<Currency>()?,
-            amount_nanos:d.mantissa() })
+        ensure!(d.scale() == 9, "invalid wire precision");
+        Ok(ExactMoney {
+            currency: self.currency.to_ascii_uppercase().parse::<Currency>()?,
+            amount_nanos: d.mantissa(),
+        })
     }
 }
 #[derive(Deserialize)]
@@ -82,7 +112,8 @@ struct Trade {
 }
 #[derive(Deserialize)]
 struct Trades {
-    #[serde(default)] trades: Vec<Trade>,
+    #[serde(default)]
+    trades: Vec<Trade>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,11 +149,10 @@ pub struct SandboxExecution {
 
 /// Match a complete, single-lot execution using an independently queried order,
 /// executed operation and its fee debit. The actual Operation Trade ID supplies
-/// the fill identity when sandbox GetOrderState omits stages.
+/// the fill identity when sandbox `GetOrderState` omits stages.
 ///
 /// # Errors
 /// Rejects scope, identity, quantity, fee, timestamp or settlement conflicts.
-#[expect(clippy::too_many_arguments)]
 pub fn sandbox_execution(
     account: AccountId,
     order: &PreparedOrder,
@@ -155,13 +185,20 @@ pub fn sandbox_execution(
             && op.instrument_uid == order.uid()
             && op.position_uid == verified.manifest.position_uid
             && op.state == "OPERATION_STATE_EXECUTED"
-            && op.operation_type == match side {
-                OrderSide::Buy => "OPERATION_TYPE_BUY",
-                OrderSide::Sell => "OPERATION_TYPE_SELL",
-            }
+            && op.operation_type
+                == match side {
+                    OrderSide::Buy => "OPERATION_TYPE_BUY",
+                    OrderSide::Sell => "OPERATION_TYPE_SELL",
+                }
             && integer(&op.quantity)? == units
             && integer(&op.quantity_done)? == units
-            && op.quantity_rest.as_ref().map(integer).transpose()?.unwrap_or_default() == 0,
+            && op
+                .quantity_rest
+                .as_ref()
+                .map(integer)
+                .transpose()?
+                .unwrap_or_default()
+                == 0,
         "sandbox execution operation scope or quantity mismatch",
     );
     let [trade] = op.trades_info.trades.as_slice() else {
@@ -173,16 +210,21 @@ pub fn sandbox_execution(
             && integer(&trade.quantity)? == units,
         "sandbox operation trade chronology or quantity mismatch",
     );
-    let fee = observation.actual_commission.context("order commission missing")?;
+    let fee = observation
+        .actual_commission
+        .context("order commission missing")?;
     let reported_fee = op
         .commission
         .context("operation commission missing")?
         .exact()?;
     ensure!(
-        fee.currency == terms.money.currency && fee.amount_nanos >= 0
-            && fee.currency == reported_fee.currency && fee.amount_nanos == -reported_fee.amount_nanos,
+        fee.currency == terms.money.currency
+            && fee.amount_nanos >= 0
+            && fee.currency == reported_fee.currency
+            && fee.amount_nanos == -reported_fee.amount_nanos,
         "order commission disagrees with executed operation",
     );
+
     if let Some(debit) = fee_debit {
         ensure!(
             debit.get("parentOperationId").and_then(Value::as_str) == Some(op.id.as_str())
@@ -196,57 +238,110 @@ pub fn sandbox_execution(
         ensure!(fee.amount_nanos == 0, "broker fee debit missing");
     }
 
-    let payment = op.payment.context("sandbox execution payment missing")?.exact()?;
+    let payment = op
+        .payment
+        .context("sandbox execution payment missing")?
+        .exact()?;
     let wire_price = trade.price.value.decimal()?;
     let cash_currency = payment.currency.code.as_str();
-    ensure!(payment.currency == terms.money.currency, "sandbox payment currency mismatch");
+    ensure!(
+        payment.currency == terms.money.currency,
+        "sandbox payment currency mismatch"
+    );
     let native_price = match (verified.manifest.family, terms.money.quotation) {
         (
             InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Option,
             QuoteConvention::CurrencyPerUnit,
         ) => {
-            ensure!(trade.price.currency.eq_ignore_ascii_case(cash_currency), "trade price currency mismatch");
+            ensure!(
+                trade.price.currency.eq_ignore_ascii_case(cash_currency),
+                "trade price currency mismatch"
+            );
             wire_price
         }
-        (InstrumentFamily::Currency, QuoteConvention::CurrencyPerQuoteNominal { quote_nominal }) => {
-            ensure!(trade.price.currency.eq_ignore_ascii_case(cash_currency), "FX price currency mismatch");
-            wire_price.checked_mul(quote_nominal).context("FX quote overflow")?
+        (
+            InstrumentFamily::Currency,
+            QuoteConvention::CurrencyPerQuoteNominal { quote_nominal },
+        ) => {
+            ensure!(
+                trade.price.currency.eq_ignore_ascii_case(cash_currency),
+                "FX price currency mismatch"
+            );
+            wire_price
+                .checked_mul(quote_nominal)
+                .context("FX quote overflow")?
         }
-        (InstrumentFamily::Bond, QuoteConvention::CleanPercent { nominal, nominal_currency, nominal_fx: None }) => {
-            ensure!(terms.money.currency == nominal_currency && units == 1
-                && trade.price.currency.eq_ignore_ascii_case(cash_currency), "unsupported bond settlement denomination");
-            wire_price.checked_mul(Decimal::from(100))
-                .and_then(|price| price.checked_div(nominal)).context("bond quote conversion failed")?
+        (
+            InstrumentFamily::Bond,
+            QuoteConvention::CleanPercent {
+                nominal,
+                nominal_currency,
+                nominal_fx: None,
+            },
+        ) => {
+            ensure!(
+                terms.money.currency == nominal_currency
+                    && units == 1
+                    && trade.price.currency.eq_ignore_ascii_case(cash_currency),
+                "unsupported bond settlement denomination"
+            );
+            wire_price
+                .checked_mul(Decimal::from(100))
+                .and_then(|price| price.checked_div(nominal))
+                .context("bond quote conversion failed")?
         }
         (InstrumentFamily::Future, QuoteConvention::Points { .. }) => {
-            ensure!(trade.price.currency.eq_ignore_ascii_case("pt."), "missing futures point quotation");
+            ensure!(
+                trade.price.currency.eq_ignore_ascii_case("pt."),
+                "missing futures point quotation"
+            );
             wire_price
         }
         _ => anyhow::bail!("unsupported sandbox execution quote convention"),
     };
-    let amount = terms.money.consideration(native_price, Decimal::from(units), QuantityUnit::Native)?;
+    let amount =
+        terms
+            .money
+            .consideration(native_price, Decimal::from(units), QuantityUnit::Native)?;
     let mut gross = amount.amount_nanos;
     let accrued_interest = if verified.manifest.family == InstrumentFamily::Bond {
-        let accrued = op.accrued_int.context("bond has no reported accrued interest")?.exact()?;
-        ensure!(accrued.currency == payment.currency && accrued.amount_nanos >= 0,
-            "invalid reported bond accrued interest");
+        let accrued = op
+            .accrued_int
+            .context("bond has no reported accrued interest")?
+            .exact()?;
+        ensure!(
+            accrued.currency == payment.currency && accrued.amount_nanos >= 0,
+            "invalid reported bond accrued interest"
+        );
         ensure!(
             Decimal::try_from_i128_with_scale(amount.amount_nanos, 9)? == wire_price,
             "bond clean consideration disagrees with broker trade",
         );
-        gross = gross.checked_add(accrued.amount_nanos).context("dirty bond total overflow")?;
+        gross = gross
+            .checked_add(accrued.amount_nanos)
+            .context("dirty bond total overflow")?;
         Some(accrued)
     } else {
         None
     };
-    let expected = if side == OrderSide::Buy { gross.checked_neg().context("payment overflow")? } else { gross };
-    ensure!(payment.amount_nanos == expected, "sandbox payment disagrees with verified instrument terms");
+    let expected = if side == OrderSide::Buy {
+        gross.checked_neg().context("payment overflow")?
+    } else {
+        gross
+    };
+    ensure!(
+        payment.amount_nanos == expected,
+        "sandbox payment disagrees with verified instrument terms"
+    );
+
     if !observation.stages.is_empty() {
         let [stage] = observation.stages.as_slice() else {
             anyhow::bail!("multiple order stages contradict a single operation trade");
         };
         ensure!(
-            stage.lots == 1 && stage.execution_at == at && stage.trade_id == trade.num
+            stage.lots == 1
+                && stage.execution_at == at
+                && stage.trade_id == trade.num
                 && stage.price == trade.price.exact()?,
             "order stage contradicts executed operation",
         );
@@ -254,11 +349,20 @@ pub fn sandbox_execution(
     let commission = Decimal::try_from_i128_with_scale(fee.amount_nanos, 9)?;
     Ok(SandboxExecution {
         fill: FillReport::new(
-            account, order.instrument(), VenueOrderId::new_checked(&observation.venue_order_id)?,
-            TradeId::new_checked(&trade.num)?, side, quantity(order, 1)?,
+            account,
+            order.instrument(),
+            VenueOrderId::new_checked(&observation.venue_order_id)?,
+            TradeId::new_checked(&trade.num)?,
+            side,
+            quantity(order, 1)?,
             price(native_price, order.price_precision())?,
-            Money::from_decimal_exact(commission, fee.currency)?, LiquiditySide::NoLiquiditySide,
-            Some(order.client_order_id()), None, at, observation.observed_at, None,
+            Money::from_decimal_exact(commission, fee.currency)?,
+            LiquiditySide::NoLiquiditySide,
+            Some(order.client_order_id()),
+            None,
+            at,
+            observation.observed_at,
+            None,
         ),
         reported_payment: payment,
         cash_principal: (verified.manifest.family != InstrumentFamily::Future).then_some(payment),
@@ -312,35 +416,47 @@ pub(crate) fn allocate_execution_commission(
     total: i128,
     stages: &[(&str, i64)],
 ) -> anyhow::Result<Vec<i128>> {
-    ensure!(!stages.is_empty(),"no actual execution stages");
+    ensure!(!stages.is_empty(), "no actual execution stages");
     let weight = stages.iter().try_fold(0_u128, |a, (_, units)| {
         a.checked_add(u128::try_from(*units)?)
             .context("execution weight overflow")
     })?;
-    ensure!(weight>0,"zero allocation weight");
-    let magnitude=total.unsigned_abs();
-    let mut result=Vec::with_capacity(stages.len());
-    let mut ranking=Vec::with_capacity(stages.len());
-    let mut allocated=0_u128;
+    ensure!(weight > 0, "zero allocation weight");
+    let magnitude = total.unsigned_abs();
+    let mut result = Vec::with_capacity(stages.len());
+    let mut ranking = Vec::with_capacity(stages.len());
+    let mut allocated = 0_u128;
+
     for (i, (_, units)) in stages.iter().enumerate() {
         let numerator = magnitude
             .checked_mul(u128::try_from(*units)?)
             .context("allocation overflow")?;
-        let floor=numerator/weight;
-        allocated=allocated.checked_add(floor).context("allocation overflow")?;
+        let floor = numerator / weight;
+        allocated = allocated
+            .checked_add(floor)
+            .context("allocation overflow")?;
         result.push(floor);
-        ranking.push((i,numerator%weight));
+        ranking.push((i, numerator % weight));
     }
     ranking.sort_unstable_by(|(a, ar), (b, br)| {
         br.cmp(ar).then_with(|| stages[*a].0.cmp(stages[*b].0))
     });
-    let residual=usize::try_from(magnitude.checked_sub(allocated).context("allocation exceeds total")?)?;
-    ensure!(residual<=ranking.len(),"invalid allocation remainder");
-    for (i,_) in ranking.into_iter().take(residual) { result[i]+=1; }
-    result.into_iter().map(|n| {
-        let n=i128::try_from(n)?;
-        Ok(if total<0 {-n}else{n})
-    }).collect()
+    let residual = usize::try_from(
+        magnitude
+            .checked_sub(allocated)
+            .context("allocation exceeds total")?,
+    )?;
+    ensure!(residual <= ranking.len(), "invalid allocation remainder");
+    for (i, _) in ranking.into_iter().take(residual) {
+        result[i] += 1;
+    }
+    result
+        .into_iter()
+        .map(|n| {
+            let n = i128::try_from(n)?;
+            Ok(if total < 0 { -n } else { n })
+        })
+        .collect()
 }
 
 pub(crate) fn sandbox_operation_stages(
@@ -357,17 +473,24 @@ pub(crate) fn sandbox_operation_stages(
     let mut stages = Vec::new();
     let mut gross = 0_i128;
     let lot_size = order.native_units(1)?;
+
     for trade in &operation_data.trades_info.trades {
         let units = integer(&trade.quantity)?;
         let quote = trade.price.exact()?;
         ensure!(
-            units > 0 && units % lot_size == 0
-                && quote.currency.code.as_str() == "RUB" && quote.amount_nanos > 0,
+            units > 0
+                && units % lot_size == 0
+                && quote.currency.code.as_str() == "RUB"
+                && quote.amount_nanos > 0,
             "invalid sandbox operation trade quantity, price or currency"
         );
-        let notional = quote.amount_nanos.checked_mul(i128::from(units))
+        let notional = quote
+            .amount_nanos
+            .checked_mul(i128::from(units))
             .context("sandbox operation notional overflow")?;
-        gross = gross.checked_add(notional).context("sandbox operation total overflow")?;
+        gross = gross
+            .checked_add(notional)
+            .context("sandbox operation total overflow")?;
         stages.push(BrokerFillStage {
             trade_id: trade.num.clone(),
             lots: units / lot_size,
@@ -375,10 +498,18 @@ pub(crate) fn sandbox_operation_stages(
             execution_at: try_datetime_to_unix_nanos(trade.date)?,
         });
     }
-    let payment = operation_data.payment.context("sandbox operation payment unavailable")?.exact()?;
+    let payment = operation_data
+        .payment
+        .context("sandbox operation payment unavailable")?
+        .exact()?;
     ensure!(
         payment.currency.code.as_str() == "RUB"
-            && payment.amount_nanos == if order.side() == OrderSide::Buy { -gross } else { gross },
+            && payment.amount_nanos
+                == if order.side() == OrderSide::Buy {
+                    -gross
+                } else {
+                    gross
+                },
         "sandbox operation payment disagrees with confirmed trades"
     );
     match_terminal_costs(order, observation, &stages, verified, operation)?;
@@ -387,7 +518,9 @@ pub(crate) fn sandbox_operation_stages(
 
 pub(crate) fn verify_sandbox_fee_debit(row: &Value, expected: ExactMoney) -> anyhow::Result<()> {
     let debit: WireMoney = serde_json::from_value(
-        row.get("payment").context("sandbox fee debit payment missing")?.clone(),
+        row.get("payment")
+            .context("sandbox fee debit payment missing")?
+            .clone(),
     )?;
     let debit = debit.exact()?;
     ensure!(
@@ -400,9 +533,9 @@ pub(crate) fn verify_sandbox_fee_debit(row: &Value, expected: ExactMoney) -> any
 }
 
 /// Match one complete executed spot operation to retained broker stages. Quantity
-/// in an operation is native units, while OrderState stages are documented lots.
+/// in an operation is native units, while `OrderState` stages are documented lots.
 /// Any sandbox dialect mismatch is refused, never guessed. Aggregate costs must
-/// agree exactly with actual executed_commission from order state.
+/// agree exactly with actual `executed_commission` from order state.
 pub fn match_terminal_costs(
     order: &PreparedOrder,
     obs: &BrokerOrderObservation,
@@ -444,41 +577,92 @@ pub(crate) fn match_terminal_costs_at_precision(
     waived_fund_commission: bool,
 ) -> anyhow::Result<MatchedCosts> {
     obs.validate_retained(order)?;
-    ensure!(obs.status.is_terminal() && obs.lots_executed>0,"terminal filled prefix required");
+    ensure!(
+        obs.status.is_terminal() && obs.lots_executed > 0,
+        "terminal filled prefix required"
+    );
     let bond = production
         && order.production_bond_nominal().is_some()
         && verified.manifest.family == InstrumentFamily::Bond;
-    ensure!((matches!(verified.manifest.family,InstrumentFamily::Share|InstrumentFamily::Fund) || bond)
-        && verified.manifest.mapping.instrument==order.instrument()
-        && verified.manifest.mapping.uid==order.uid(),"spot instrument authority required");
-    let op:Operation=serde_json::from_value(operation)?;
-    ensure!(!op.id.is_empty() && (!bond || op.id == obs.venue_order_id)
-        && op.broker_account_id==order.account() && op.instrument_uid==order.uid()
-        && op.position_uid==verified.manifest.position_uid
-        && op.state=="OPERATION_STATE_EXECUTED"
-        && op.operation_type==match order.side() {OrderSide::Buy=>"OPERATION_TYPE_BUY",OrderSide::Sell=>"OPERATION_TYPE_SELL"},
-        "operation identity or state mismatch");
-    let done=integer(&op.quantity_done)?;
-    let rest=op.quantity_rest.as_ref().map(integer).transpose()?.unwrap_or(0);
-    ensure!(rest>=0 && done==order.native_units(obs.lots_executed)?
-        && done.checked_add(rest)==Some(integer(&op.quantity)?),"operation cumulative quantity mismatch");
-    let mut indexed=HashMap::new();
-    let mut total_lots=0_i64;
+    ensure!(
+        (matches!(
+            verified.manifest.family,
+            InstrumentFamily::Share | InstrumentFamily::Fund
+        ) || bond)
+            && verified.manifest.mapping.instrument == order.instrument()
+            && verified.manifest.mapping.uid == order.uid(),
+        "spot instrument authority required"
+    );
+    let op: Operation = serde_json::from_value(operation)?;
+    ensure!(
+        !op.id.is_empty()
+            && (!bond || op.id == obs.venue_order_id)
+            && op.broker_account_id == order.account()
+            && op.instrument_uid == order.uid()
+            && op.position_uid == verified.manifest.position_uid
+            && op.state == "OPERATION_STATE_EXECUTED"
+            && op.operation_type
+                == match order.side() {
+                    OrderSide::Buy => "OPERATION_TYPE_BUY",
+                    OrderSide::Sell => "OPERATION_TYPE_SELL",
+                },
+        "operation identity or state mismatch"
+    );
+    let done = integer(&op.quantity_done)?;
+    let rest = op
+        .quantity_rest
+        .as_ref()
+        .map(integer)
+        .transpose()?
+        .unwrap_or(0);
+    ensure!(
+        rest >= 0
+            && done == order.native_units(obs.lots_executed)?
+            && done.checked_add(rest) == Some(integer(&op.quantity)?),
+        "operation cumulative quantity mismatch"
+    );
+    let mut indexed = HashMap::new();
+    let mut total_lots = 0_i64;
+
     for stage in stages {
-        ensure!(stage.lots>0 && crate::orders::broker_timestamp_in_window(stage.execution_at, order.prepared_at(), obs.observed_at) && indexed.insert(stage.trade_id.as_str(),stage).is_none(),
-            "invalid retained stage");
-        total_lots=total_lots.checked_add(stage.lots).context("lot overflow")?;
+        ensure!(
+            stage.lots > 0
+                && crate::orders::broker_timestamp_in_window(
+                    stage.execution_at,
+                    order.prepared_at(),
+                    obs.observed_at
+                )
+                && indexed.insert(stage.trade_id.as_str(), stage).is_none(),
+            "invalid retained stage"
+        );
+        total_lots = total_lots.checked_add(stage.lots).context("lot overflow")?;
     }
-    ensure!(total_lots==obs.lots_executed,"retained stage coverage incomplete");
-    let mut matched=HashSet::new();
+    ensure!(
+        total_lots == obs.lots_executed,
+        "retained stage coverage incomplete"
+    );
+    let mut matched = HashSet::new();
+
     for row in op.trades_info.trades {
-        let stage=indexed.get(row.num.as_str()).context("operation trade not retained")?;
-        ensure!(matched.insert(row.num.clone()) && integer(&row.quantity)?==order.native_units(stage.lots)?
-            && row.price.exact()?==stage.price && crate::orders::operation_trade_time_matches(
-                try_datetime_to_unix_nanos(row.date)?, stage.execution_at, production),
-            "operation trade identity, quantity, price or timestamp mismatch");
+        let stage = indexed
+            .get(row.num.as_str())
+            .context("operation trade not retained")?;
+        ensure!(
+            matched.insert(row.num.clone())
+                && integer(&row.quantity)? == order.native_units(stage.lots)?
+                && row.price.exact()? == stage.price
+                && crate::orders::operation_trade_time_matches(
+                    try_datetime_to_unix_nanos(row.date)?,
+                    stage.execution_at,
+                    production
+                ),
+            "operation trade identity, quantity, price or timestamp mismatch"
+        );
     }
-    ensure!(matched.len()==indexed.len(),"operation trades incomplete");
+    ensure!(
+        matched.len() == indexed.len(),
+        "operation trades incomplete"
+    );
     let bond_cash = if bond {
         let rub = nautilus_model::types::Currency::RUB();
         let clean_nanos = stages.iter().try_fold(0_i128, |sum, stage| {
@@ -522,7 +706,9 @@ pub(crate) fn match_terminal_costs_at_precision(
     } else {
         None
     };
-    let actual = obs.actual_commission.context("actual aggregate commission unavailable")?;
+    let actual = obs
+        .actual_commission
+        .context("actual aggregate commission unavailable")?;
     let reported = match op.commission {
         Some(commission) => commission.exact()?,
         None if production
@@ -541,30 +727,62 @@ pub(crate) fn match_terminal_costs_at_precision(
                 || (actual.amount_nanos >= 0 && reported.amount_nanos == -actual.amount_nanos)),
         "actual aggregate commission mismatch"
     );
-    let allocations=allocate(actual.amount_nanos,stages)?;
-    Ok(MatchedCosts { operation_id:op.id, bond_cash, costs:stages.iter().cloned().zip(allocations)
-        .map(|(stage,amount_nanos)|AllocatedTradeCost{stage,commission:ExactMoney{currency:actual.currency,amount_nanos}}).collect() })
+    let allocations = allocate(actual.amount_nanos, stages)?;
+    Ok(MatchedCosts {
+        operation_id: op.id,
+        bond_cash,
+        costs: stages
+            .iter()
+            .cloned()
+            .zip(allocations)
+            .map(|(stage, amount_nanos)| AllocatedTradeCost {
+                stage,
+                commission: ExactMoney {
+                    currency: actual.currency,
+                    amount_nanos,
+                },
+            })
+            .collect(),
+    })
 }
 
 /// Verify a cumulative execution prefix independently of fee finality.
 /// Partial orders can expose genuine trade facts before their aggregate
-/// commission becomes final. This does not authorize a native FillReport.
+/// commission becomes final. This does not authorize a native `FillReport`.
 ///
 /// # Errors
 /// Rejects invalid identity, duplicate trades, future stages and incomplete
 /// cumulative quantities.
-pub fn verify_execution_prefix(order: &PreparedOrder, obs: &BrokerOrderObservation,
-    stages: &[BrokerFillStage]) -> anyhow::Result<()> {
+pub fn verify_execution_prefix(
+    order: &PreparedOrder,
+    obs: &BrokerOrderObservation,
+    stages: &[BrokerFillStage],
+) -> anyhow::Result<()> {
     obs.validate_retained(order)?;
     let mut ids = HashSet::new();
     let mut lots = 0_i64;
+
     for stage in stages {
-        ensure!(!stage.trade_id.is_empty() && ids.insert(stage.trade_id.as_str())
-            && stage.lots > 0 && crate::orders::broker_timestamp_in_window(stage.execution_at, order.prepared_at(), obs.observed_at) && stage.price.amount_nanos > 0,
-            "invalid cumulative execution stage");
-        lots = lots.checked_add(stage.lots).context("execution prefix quantity overflow")?;
+        ensure!(
+            !stage.trade_id.is_empty()
+                && ids.insert(stage.trade_id.as_str())
+                && stage.lots > 0
+                && crate::orders::broker_timestamp_in_window(
+                    stage.execution_at,
+                    order.prepared_at(),
+                    obs.observed_at
+                )
+                && stage.price.amount_nanos > 0,
+            "invalid cumulative execution stage"
+        );
+        lots = lots
+            .checked_add(stage.lots)
+            .context("execution prefix quantity overflow")?;
     }
-    ensure!(lots == obs.lots_executed, "cumulative execution prefix incomplete");
+    ensure!(
+        lots == obs.lots_executed,
+        "cumulative execution prefix incomplete"
+    );
     Ok(())
 }
 
@@ -575,18 +793,28 @@ pub fn verify_execution_prefix(order: &PreparedOrder, obs: &BrokerOrderObservati
 ///
 /// # Errors
 /// Rejects duplicate IDs, regressing quantities and altered execution facts.
-pub fn verify_execution_prefix_extension(previous: &[BrokerFillStage],
-    current: &[BrokerFillStage]) -> anyhow::Result<()> {
+pub fn verify_execution_prefix_extension(
+    previous: &[BrokerFillStage],
+    current: &[BrokerFillStage],
+) -> anyhow::Result<()> {
     let mut indexed = HashMap::new();
+
     for stage in current {
-        ensure!(stage.lots > 0 && indexed.insert(stage.trade_id.as_str(), stage).is_none(),
-            "invalid or duplicate current trade");
+        ensure!(
+            stage.lots > 0 && indexed.insert(stage.trade_id.as_str(), stage).is_none(),
+            "invalid or duplicate current trade"
+        );
     }
     let mut seen = HashSet::new();
+
     for stage in previous {
-        ensure!(seen.insert(stage.trade_id.as_str())
-            && indexed.get(stage.trade_id.as_str()).is_some_and(|actual| *actual == stage),
-            "previously retained trade disappeared or changed");
+        ensure!(
+            seen.insert(stage.trade_id.as_str())
+                && indexed
+                    .get(stage.trade_id.as_str())
+                    .is_some_and(|actual| *actual == stage),
+            "previously retained trade disappeared or changed"
+        );
     }
     Ok(())
 }
@@ -603,23 +831,47 @@ pub fn verify_private_spot(
     private: &[crate::private_stream::PrivateTrade],
     verified: &VerifiedInstrument,
 ) -> anyhow::Result<()> {
-    ensure!((matches!(verified.manifest.family,InstrumentFamily::Share|InstrumentFamily::Fund)
-        || verified.manifest.family == InstrumentFamily::Bond && order.production_bond_nominal().is_some())
-        &&verified.manifest.mapping.instrument==order.instrument()
-        &&verified.manifest.mapping.uid==order.uid(),"private spot comparison requires verified spot identity");
-    ensure!(private.len()==stages.len()&&!private.is_empty(),"private execution coverage incomplete");
-    let mut by_id=HashMap::new();
-    for stage in stages{
-        ensure!(by_id.insert(stage.trade_id.as_str(),stage).is_none(),"duplicate unary trade");
+    ensure!(
+        (matches!(
+            verified.manifest.family,
+            InstrumentFamily::Share | InstrumentFamily::Fund
+        ) || verified.manifest.family == InstrumentFamily::Bond
+            && order.production_bond_nominal().is_some())
+            && verified.manifest.mapping.instrument == order.instrument()
+            && verified.manifest.mapping.uid == order.uid(),
+        "private spot comparison requires verified spot identity"
+    );
+    ensure!(
+        private.len() == stages.len() && !private.is_empty(),
+        "private execution coverage incomplete"
+    );
+    let mut by_id = HashMap::new();
+
+    for stage in stages {
+        ensure!(
+            by_id.insert(stage.trade_id.as_str(), stage).is_none(),
+            "duplicate unary trade"
+        );
     }
-    for trade in private{
-        let stage=by_id.remove(trade.trade_id.as_str()).context("private trade missing from unary stages")?;
-        ensure!(trade.quantity==order.native_units(stage.lots)?
-            &&order.private_stage_price_matches(trade.quote_nanos, stage)
-            &&crate::private_stream::execution_time_matches(trade.execution_at,stage.execution_at),
-            "private and unary execution facts disagree");
+
+    for trade in private {
+        let stage = by_id
+            .remove(trade.trade_id.as_str())
+            .context("private trade missing from unary stages")?;
+        ensure!(
+            trade.quantity == order.native_units(stage.lots)?
+                && order.private_stage_price_matches(trade.quote_nanos, stage)
+                && crate::private_stream::execution_time_matches(
+                    trade.execution_at,
+                    stage.execution_at
+                ),
+            "private and unary execution facts disagree"
+        );
     }
-    ensure!(by_id.is_empty(),"unary execution missing from private facts");
+    ensure!(
+        by_id.is_empty(),
+        "unary execution missing from private facts"
+    );
     Ok(())
 }
 
@@ -639,44 +891,72 @@ pub fn execution_fill_facts(
 ) -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
     use nautilus_model::reports::{ExecutionFillFact, FillCommission};
     verify_execution_prefix(order, obs, stages)?;
-    ensure!((matches!(verified.manifest.family, InstrumentFamily::Share | InstrumentFamily::Fund)
-        || verified.manifest.family == InstrumentFamily::Bond && order.production_bond_nominal().is_some())
-        && verified.manifest.mapping.instrument == order.instrument()
-        && verified.manifest.mapping.uid == order.uid(), "spot execution identity mismatch");
+    ensure!(
+        (matches!(
+            verified.manifest.family,
+            InstrumentFamily::Share | InstrumentFamily::Fund
+        ) || verified.manifest.family == InstrumentFamily::Bond
+            && order.production_bond_nominal().is_some())
+            && verified.manifest.mapping.instrument == order.instrument()
+            && verified.manifest.mapping.uid == order.uid(),
+        "spot execution identity mismatch"
+    );
     let mut final_fees = HashMap::new();
     if let Some(costs) = matched {
-        let indexed: HashMap<_, _> = stages.iter().map(|stage| (stage.trade_id.as_str(), stage)).collect();
-        ensure!(costs.costs.len() == indexed.len() && costs.costs.iter().all(|cost|
-            indexed.get(cost.stage.trade_id.as_str()).is_some_and(|stage| *stage == &cost.stage)),
-            "matched costs do not cover retained execution facts");
+        let indexed: HashMap<_, _> = stages
+            .iter()
+            .map(|stage| (stage.trade_id.as_str(), stage))
+            .collect();
+        ensure!(
+            costs.costs.len() == indexed.len()
+                && costs.costs.iter().all(|cost| indexed
+                    .get(cost.stage.trade_id.as_str())
+                    .is_some_and(|stage| *stage == &cost.stage)),
+            "matched costs do not cover retained execution facts"
+        );
+
         for report in fill_reports(account, order, obs, costs)? {
-            ensure!(final_fees.insert(report.trade_id, report.commission).is_none(),
-                "duplicate final commission");
+            ensure!(
+                final_fees
+                    .insert(report.trade_id, report.commission)
+                    .is_none(),
+                "duplicate final commission"
+            );
         }
     }
     let mut facts = Vec::with_capacity(stages.len());
     for stage in stages {
         let trade_id = TradeId::new_checked(&stage.trade_id)?;
         let px = order.native_stage_quote(stage.price)?;
-        let commission = final_fees.get(&trade_id).copied()
+        let commission = final_fees
+            .get(&trade_id)
+            .copied()
             .map_or(FillCommission::Unknown, FillCommission::Final);
         let fact = ExecutionFillFact {
-            account_id: account, instrument_id: order.instrument(),
+            account_id: account,
+            instrument_id: order.instrument(),
             venue_order_id: VenueOrderId::new_checked(&obs.venue_order_id)?,
-            trade_id, order_side: order.side(), last_qty: quantity(order, stage.lots)?,
-            last_px: price(px, order.price_precision())?, commission,
+            trade_id,
+            order_side: order.side(),
+            last_qty: quantity(order, stage.lots)?,
+            last_px: price(px, order.price_precision())?,
+            commission,
             liquidity_side: LiquiditySide::NoLiquiditySide,
-            client_order_id: Some(order.client_order_id()), venue_position_id: None,
-            ts_event: stage.execution_at, ts_init: obs.observed_at,
+            client_order_id: Some(order.client_order_id()),
+            venue_position_id: None,
+            ts_event: stage.execution_at,
+            ts_init: obs.observed_at,
         };
         fact.validate()?;
         facts.push(fact);
     }
-    facts.sort_unstable_by(|a,b| (a.ts_event, a.trade_id.as_str()).cmp(&(b.ts_event,b.trade_id.as_str())));
+    facts.sort_unstable_by(|a, b| {
+        (a.ts_event, a.trade_id.as_str()).cmp(&(b.ts_event, b.trade_id.as_str()))
+    });
     Ok(facts)
 }
 
-/// Convert matched spot trade facts into native FillReports without silently
+/// Convert matched spot trade facts into native `FillReports` without silently
 /// rounding the allocated fees or assigning a guessed maker/taker side.
 pub fn fill_reports(
     account: AccountId,
@@ -685,43 +965,93 @@ pub fn fill_reports(
     matched: &MatchedCosts,
 ) -> anyhow::Result<Vec<FillReport>> {
     obs.validate_retained(order)?;
-    ensure!(obs.status.is_terminal() && !matched.operation_id.is_empty(),"terminal cost proof required");
-    let actual=obs.actual_commission.context("actual fee unavailable")?;
-    let mut seen=HashSet::new();
-    let mut lots=0_i64;
-    let mut fee=0_i128;
-    let mut reports=Vec::new();
+    ensure!(
+        obs.status.is_terminal() && !matched.operation_id.is_empty(),
+        "terminal cost proof required"
+    );
+    let actual = obs.actual_commission.context("actual fee unavailable")?;
+    let mut seen = HashSet::new();
+    let mut lots = 0_i64;
+    let mut fee = 0_i128;
+    let mut reports = Vec::new();
+
     for cost in &matched.costs {
-        let stage=&cost.stage;
-        ensure!(stage.lots>0 && seen.insert(stage.trade_id.as_str()) &&
-            crate::orders::broker_timestamp_in_window(stage.execution_at, order.prepared_at(), obs.observed_at)
-            && cost.commission.currency==actual.currency,"invalid matched cost");
-        lots=lots.checked_add(stage.lots).context("lot overflow")?;
-        fee=fee.checked_add(cost.commission.amount_nanos).context("fee overflow")?;
-        let px=order.native_stage_quote(stage.price)?;
-        let fee_decimal=Decimal::try_from_i128_with_scale(cost.commission.amount_nanos,9)?;
-        reports.push(FillReport::new(account,order.instrument(),VenueOrderId::new_checked(&obs.venue_order_id)?,
-            TradeId::new_checked(&stage.trade_id)?,order.side(),quantity(order,stage.lots)?,
-            price(px,order.price_precision())?,Money::from_decimal_exact(fee_decimal,actual.currency)?,
-            LiquiditySide::NoLiquiditySide,Some(order.client_order_id()),None,stage.execution_at,obs.observed_at,None));
+        let stage = &cost.stage;
+        ensure!(
+            stage.lots > 0
+                && seen.insert(stage.trade_id.as_str())
+                && crate::orders::broker_timestamp_in_window(
+                    stage.execution_at,
+                    order.prepared_at(),
+                    obs.observed_at
+                )
+                && cost.commission.currency == actual.currency,
+            "invalid matched cost"
+        );
+        lots = lots.checked_add(stage.lots).context("lot overflow")?;
+        fee = fee
+            .checked_add(cost.commission.amount_nanos)
+            .context("fee overflow")?;
+        let px = order.native_stage_quote(stage.price)?;
+        let fee_decimal = Decimal::try_from_i128_with_scale(cost.commission.amount_nanos, 9)?;
+        reports.push(FillReport::new(
+            account,
+            order.instrument(),
+            VenueOrderId::new_checked(&obs.venue_order_id)?,
+            TradeId::new_checked(&stage.trade_id)?,
+            order.side(),
+            quantity(order, stage.lots)?,
+            price(px, order.price_precision())?,
+            Money::from_decimal_exact(fee_decimal, actual.currency)?,
+            LiquiditySide::NoLiquiditySide,
+            Some(order.client_order_id()),
+            None,
+            stage.execution_at,
+            obs.observed_at,
+            None,
+        ));
     }
-    ensure!(lots==obs.lots_executed && fee==actual.amount_nanos,"matched totals disagree");
+    ensure!(
+        lots == obs.lots_executed && fee == actual.amount_nanos,
+        "matched totals disagree"
+    );
     Ok(reports)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
+    #[rstest::rstest]
     fn cumulative_partial_prefix_is_monotonic_and_order_independent() {
-        let money = ExactMoney { currency: "RUB".parse().unwrap(), amount_nanos: 100_000_000_000 };
-        let a = BrokerFillStage { trade_id: "a".into(), lots: 1, price: money, execution_at: 11_u64.into() };
-        let b = BrokerFillStage { trade_id: "b".into(), lots: 2, price: money, execution_at: 12_u64.into() };
-        assert!(verify_execution_prefix_extension(std::slice::from_ref(&a), &[b.clone(), a.clone()]).is_ok());
-        assert!(verify_execution_prefix_extension(std::slice::from_ref(&a), std::slice::from_ref(&b)).is_err());
+        let money = ExactMoney {
+            currency: "RUB".parse().unwrap(),
+            amount_nanos: 100_000_000_000,
+        };
+        let a = BrokerFillStage {
+            trade_id: "a".into(),
+            lots: 1,
+            price: money,
+            execution_at: 11_u64.into(),
+        };
+        let b = BrokerFillStage {
+            trade_id: "b".into(),
+            lots: 2,
+            price: money,
+            execution_at: 12_u64.into(),
+        };
+        assert!(
+            verify_execution_prefix_extension(std::slice::from_ref(&a), &[b.clone(), a.clone()])
+                .is_ok()
+        );
+        assert!(
+            verify_execution_prefix_extension(std::slice::from_ref(&a), std::slice::from_ref(&b))
+                .is_err()
+        );
         let mut changed = a.clone();
         changed.lots = 2;
-        assert!(verify_execution_prefix_extension(std::slice::from_ref(&a), &[changed, b]).is_err());
+        assert!(
+            verify_execution_prefix_extension(std::slice::from_ref(&a), &[changed, b]).is_err()
+        );
         assert!(verify_execution_prefix_extension(&[], &[a.clone(), a]).is_err());
     }
 
@@ -731,13 +1061,18 @@ mod tests {
 
         let order = crate::orders::tests::prepared();
         let (verified, _) = crate::orders::tests::fixture();
-        let observation = BrokerOrderObservation::decode(&order, json!({
-            "orderId": "venue", "orderRequestId": order.request_id().to_string(),
-            "instrumentUid": "uid", "executionReportStatus": "EXECUTION_REPORT_STATUS_FILL",
-            "lotsRequested": "2", "lotsExecuted": "2", "direction": "ORDER_DIRECTION_BUY",
-            "orderType": "ORDER_TYPE_LIMIT", "stages": [],
-            "executedCommission": {"currency": "rub", "units": "1"}
-        }), 20_u64.into()).unwrap();
+        let observation = BrokerOrderObservation::decode(
+            &order,
+            json!({
+                "orderId": "venue", "orderRequestId": order.request_id().to_string(),
+                "instrumentUid": "uid", "executionReportStatus": "EXECUTION_REPORT_STATUS_FILL",
+                "lotsRequested": "2", "lotsExecuted": "2", "direction": "ORDER_DIRECTION_BUY",
+                "orderType": "ORDER_TYPE_LIMIT", "stages": [],
+                "executedCommission": {"currency": "rub", "units": "1"}
+            }),
+            20_u64.into(),
+        )
+        .unwrap();
         let operation = json!({
             "id": "venue", "brokerAccountId": "account", "instrumentUid": "uid",
             "positionUid": "pos", "state": "OPERATION_STATE_EXECUTED", "type": "OPERATION_TYPE_BUY",
@@ -749,7 +1084,8 @@ mod tests {
                 "quantity": "20", "price": {"currency": "rub", "units": "100"}
             }]}
         });
-        let stages = sandbox_operation_stages(&order, &observation, &verified, operation.clone()).unwrap();
+        let stages =
+            sandbox_operation_stages(&order, &observation, &verified, operation.clone()).unwrap();
         assert_eq!(stages.len(), 1);
         assert_eq!(stages[0].trade_id, "confirmed-trade");
         assert_eq!(stages[0].lots, 2);
@@ -757,11 +1093,17 @@ mod tests {
         foreign["id"] = json!("foreign");
         assert!(sandbox_operation_stages(&order, &observation, &verified, foreign).is_err());
         let fee = observation.actual_commission.unwrap();
-        assert!(verify_sandbox_fee_debit(&json!({"payment":{"currency":"rub","units":"-1"}}), fee).is_ok());
-        assert!(verify_sandbox_fee_debit(&json!({"payment":{"currency":"rub","units":"-2"}}), fee).is_err());
+        assert!(
+            verify_sandbox_fee_debit(&json!({"payment":{"currency":"rub","units":"-1"}}), fee)
+                .is_ok()
+        );
+        assert!(
+            verify_sandbox_fee_debit(&json!({"payment":{"currency":"rub","units":"-2"}}), fee)
+                .is_err()
+        );
     }
 
-    #[test]
+    #[rstest::rstest]
     fn production_fund_zero_commission_needs_independent_order_evidence() {
         use serde_json::json;
 
@@ -773,8 +1115,8 @@ mod tests {
             "orderId": "venue", "orderRequestId": order.request_id().to_string(),
             "instrumentUid": "uid", "executionReportStatus": "EXECUTION_REPORT_STATUS_FILL",
             "lotsRequested": "2", "lotsExecuted": "2", "direction": "ORDER_DIRECTION_BUY",
-            "orderType": "ORDER_TYPE_LIMIT", "initialCommission": zero.clone(),
-            "executedCommission": zero.clone(), "serviceCommission": zero.clone(),
+            "orderType": "ORDER_TYPE_LIMIT", "initialCommission": zero,
+            "executedCommission": zero, "serviceCommission": zero,
             "stages": [{"tradeId": "trade", "quantity": "2", "price": {"currency": "rub", "units": "100"},
                 "executionTime": "1970-01-01T00:00:00.000000012Z"}],
         });
@@ -833,15 +1175,33 @@ mod tests {
         );
     }
 
-    #[test]
+    #[rstest::rstest]
     fn largest_remainder_conserves_signed_actual_fees() {
-        let money=ExactMoney{currency:"RUB".parse().unwrap(),amount_nanos:100_000_000_000};
-        let stages=vec![
-            BrokerFillStage{trade_id:"b".into(),lots:1,price:money,execution_at:11_u64.into()},
-            BrokerFillStage{trade_id:"a".into(),lots:1,price:money,execution_at:11_u64.into()},
-            BrokerFillStage{trade_id:"c".into(),lots:1,price:money,execution_at:11_u64.into()},
+        let money = ExactMoney {
+            currency: "RUB".parse().unwrap(),
+            amount_nanos: 100_000_000_000,
+        };
+        let stages = vec![
+            BrokerFillStage {
+                trade_id: "b".into(),
+                lots: 1,
+                price: money,
+                execution_at: 11_u64.into(),
+            },
+            BrokerFillStage {
+                trade_id: "a".into(),
+                lots: 1,
+                price: money,
+                execution_at: 11_u64.into(),
+            },
+            BrokerFillStage {
+                trade_id: "c".into(),
+                lots: 1,
+                price: money,
+                execution_at: 11_u64.into(),
+            },
         ];
-        assert_eq!(allocate(5,&stages).unwrap(),vec![2,2,1]);
-        assert_eq!(allocate(-5,&stages).unwrap(),vec![-2,-2,-1]);
+        assert_eq!(allocate(5, &stages).unwrap(), vec![2, 2, 1]);
+        assert_eq!(allocate(-5, &stages).unwrap(), vec![-2, -2, -1]);
     }
 }

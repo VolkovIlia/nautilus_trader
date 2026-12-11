@@ -23,13 +23,26 @@ impl BarMapping {
     /// Validates the supported bar specification and returns its length in minutes.
     pub fn minutes(self) -> anyhow::Result<usize> {
         let spec = self.bar_type.spec();
-        ensure!(self.bar_type.is_standard() && self.bar_type.is_externally_aggregated(),
-            "expected a standard external bar type");
-        ensure!(spec.price_type == PriceType::Last, "only LAST bars are supported");
-        ensure!(self.volume_multiplier > Decimal::ZERO, "volume multiplier must be positive");
+        ensure!(
+            self.bar_type.is_standard() && self.bar_type.is_externally_aggregated(),
+            "expected a standard external bar type"
+        );
+        ensure!(
+            spec.price_type == PriceType::Last,
+            "only LAST bars are supported"
+        );
+        ensure!(
+            self.volume_multiplier > Decimal::ZERO,
+            "volume multiplier must be positive"
+        );
+
         match spec.aggregation {
             BarAggregation::Minute => Ok(spec.step.get()),
-            BarAggregation::Hour => spec.step.get().checked_mul(60).context("bar interval overflow"),
+            BarAggregation::Hour => spec
+                .step
+                .get()
+                .checked_mul(60)
+                .context("bar interval overflow"),
             _ => anyhow::bail!("only intraday minute/hour bars are supported"),
         }
     }
@@ -38,21 +51,42 @@ impl BarMapping {
     ///
     /// For historical data, availability is conservatively set to the supplied
     /// receipt timestamp, never silently fabricated from the candle start.
-    pub(crate) fn convert(self, prices: [Decimal; 4], volume: Decimal,
-        end: Timestamp, received: UnixNanos) -> anyhow::Result<Bar> {
+    pub(crate) fn convert(
+        self,
+        prices: [Decimal; 4],
+        volume: Decimal,
+        end: Timestamp,
+        received: UnixNanos,
+    ) -> anyhow::Result<Bar> {
         self.minutes()?;
         let price = |value: Decimal| -> anyhow::Result<Price> {
             let p = Price::from_decimal_dp(value, self.price_precision)?;
-            ensure!(p.as_decimal() == value, "price precision would lose information");
+            ensure!(
+                p.as_decimal() == value,
+                "price precision would lose information"
+            );
             Ok(p)
         };
-        let volume = volume.checked_mul(self.volume_multiplier).context("volume overflow")?;
+        let volume = volume
+            .checked_mul(self.volume_multiplier)
+            .context("volume overflow")?;
         let quantity = Quantity::from_decimal_dp(volume, self.size_precision)?;
-        ensure!(quantity.as_decimal() == volume, "quantity precision would lose information");
+        ensure!(
+            quantity.as_decimal() == volume,
+            "quantity precision would lose information"
+        );
         let end = try_datetime_to_unix_nanos(end)?;
         ensure!(end <= received, "candle has not closed at receipt time");
-        Bar::new_checked(self.bar_type, price(prices[0])?, price(prices[1])?,
-            price(prices[2])?, price(prices[3])?, quantity, end, received)
+        Bar::new_checked(
+            self.bar_type,
+            price(prices[0])?,
+            price(prices[1])?,
+            price(prices[2])?,
+            price(prices[3])?,
+            quantity,
+            end,
+            received,
+        )
     }
 }
 
@@ -66,7 +100,10 @@ pub(crate) struct RequestPacer {
 
 impl RequestPacer {
     pub(crate) fn new(spacing: std::time::Duration) -> Self {
-        Self { next: std::sync::Arc::new(tokio::sync::Mutex::new(tokio::time::Instant::now())), spacing }
+        Self {
+            next: std::sync::Arc::new(tokio::sync::Mutex::new(tokio::time::Instant::now())),
+            spacing,
+        }
     }
 
     pub(crate) async fn wait(&self) {
@@ -84,25 +121,41 @@ impl RequestPacer {
 /// Honor provider Retry-After without retrying earlier than requested.
 /// A delay beyond the bounded automatic retry horizon stops the current
 /// operation, while still deferring other requests for up to one hour.
-pub(crate) fn retry_delay(headers: &std::collections::HashMap<String, String>,
-    now: Timestamp, retries: u32) -> (std::time::Duration, bool) {
+pub(crate) fn retry_delay(
+    headers: &std::collections::HashMap<String, String>,
+    now: Timestamp,
+    retries: u32,
+) -> (std::time::Duration, bool) {
     use std::time::Duration;
     let fallback = Duration::from_secs(1_u64 << (retries.min(3) + 1));
-    let server = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case("retry-after"))
+    let server = headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("retry-after"))
         .and_then(|(_, value)| nautilus_network::http::parse_retry_after(value.trim(), now))
         .unwrap_or(Duration::ZERO);
-    let reset = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case("x-ratelimit-reset"))
+    let reset = headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("x-ratelimit-reset"))
         .and_then(|(_, value)| value.trim().parse::<u64>().ok())
         .map_or(Duration::ZERO, Duration::from_secs);
     let delay = fallback.max(server).max(reset);
-    (delay.min(Duration::from_secs(3600)), delay <= Duration::from_secs(60))
+    (
+        delay.min(Duration::from_secs(3600)),
+        delay <= Duration::from_secs(60),
+    )
 }
 
 pub(crate) fn transport(timeout_secs: u64) -> anyhow::Result<HttpClient> {
-    ensure!((1..=120).contains(&timeout_secs), "timeout outside 1..=120 seconds");
+    ensure!(
+        (1..=120).contains(&timeout_secs),
+        "timeout outside 1..=120 seconds"
+    );
     Ok(HttpClient::builder()
         .headers(create_standard_nautilus_headers().into_iter().collect())
-        .header_keys(vec!["retry-after".to_owned(), "x-ratelimit-reset".to_owned()])
+        .header_keys(vec![
+            "retry-after".to_owned(),
+            "x-ratelimit-reset".to_owned(),
+        ])
         .timeout_secs(timeout_secs)
         .redirect_policy(HttpRedirectPolicy::Reject)
         .redact_url(true)
@@ -111,34 +164,64 @@ pub(crate) fn transport(timeout_secs: u64) -> anyhow::Result<HttpClient> {
 }
 
 pub(crate) fn segment(s: &str) -> anyhow::Result<()> {
-    ensure!(!s.is_empty() && s.len() <= 128 &&
-        s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')) &&
-        !matches!(s, "." | ".."), "invalid instrument or path identifier");
+    ensure!(
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+            && !matches!(s, "." | ".."),
+        "invalid instrument or path identifier"
+    );
     Ok(())
 }
 
 pub(crate) fn ordered(bars: &[Bar]) -> anyhow::Result<()> {
-    ensure!(bars.windows(2).all(|pair| pair[0].ts_event < pair[1].ts_event),
-        "duplicate or out-of-order bars");
+    ensure!(
+        bars.windows(2)
+            .all(|pair| pair[0].ts_event < pair[1].ts_event),
+        "duplicate or out-of-order bars"
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::{collections::HashMap, time::Duration};
 
-    #[test]
+    use super::*;
+
+    #[rstest::rstest]
     fn retry_after_respects_server_delay_and_bounded_retry_horizon() {
         let now: Timestamp = "2025-02-03T07:00:00Z".parse().unwrap();
         let headers = |value: &str| HashMap::from([("Retry-After".into(), value.into())]);
-        assert_eq!(retry_delay(&HashMap::new(), now, 0), (Duration::from_secs(2), true));
-        assert_eq!(retry_delay(&headers("1"), now, 1), (Duration::from_secs(4), true));
-        assert_eq!(retry_delay(&headers("30"), now, 0), (Duration::from_secs(30), true));
-        assert_eq!(retry_delay(&headers("120"), now, 0), (Duration::from_secs(120), false));
-        assert_eq!(retry_delay(&headers("999999"), now, 0), (Duration::from_secs(3600), false));
-        assert_eq!(retry_delay(&headers("invalid"), now, 2), (Duration::from_secs(8), true));
+        assert_eq!(
+            retry_delay(&HashMap::new(), now, 0),
+            (Duration::from_secs(2), true)
+        );
+        assert_eq!(
+            retry_delay(&headers("1"), now, 1),
+            (Duration::from_secs(4), true)
+        );
+        assert_eq!(
+            retry_delay(&headers("30"), now, 0),
+            (Duration::from_secs(30), true)
+        );
+        assert_eq!(
+            retry_delay(&headers("120"), now, 0),
+            (Duration::from_secs(120), false)
+        );
+        assert_eq!(
+            retry_delay(&headers("999999"), now, 0),
+            (Duration::from_secs(3600), false)
+        );
+        assert_eq!(
+            retry_delay(&headers("invalid"), now, 2),
+            (Duration::from_secs(8), true)
+        );
         let server_reset = HashMap::from([("X-RateLimit-Reset".into(), "45".into())]);
-        assert_eq!(retry_delay(&server_reset, now, 0), (Duration::from_secs(45), true));
+        assert_eq!(
+            retry_delay(&server_reset, now, 0),
+            (Duration::from_secs(45), true)
+        );
     }
 }

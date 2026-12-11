@@ -3,15 +3,15 @@
 Native Rust, using Nautilus network transport and model types. No OsEngine runtime,
 Python broker SDK, subprocess, or external trading engine is required.
 
-| Capability | Status |
-|---|---|
-| MOEX ISS board-specific intraday bars | Native history and archived replay with explicit board and volume mapping |
-| T-Bank reference catalog and intraday bars | REST capture, exact native grid audit and archived candle replay |
-| T-Bank market data | Native DataClient for quotes, depth snapshots and closed candles with explicit instrument mappings |
-| Python bindings | Async history clients and native LiveNode data and sandbox execution factories |
-| T-Bank account and order reconciliation | Sandbox journal, retained fills and commissions, and native startup recovery for RUB shares and funds |
-| T-Bank order execution | Sandbox routing in `LiveNode` for RUB shares and funds, and a dedicated account for each verified bond, currency pair, gold instrument, future or premium option |
-| Direct MOEX FIX/FAST/TWIME | Requires a separate exchange UAT profile and protocol acceptance |
+| Capability                                 | Status                                                                                                                                                           |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| MOEX ISS board-specific intraday bars      | Native history and archived replay with explicit board and volume mapping                                                                                        |
+| T-Bank reference catalog and intraday bars | REST capture, exact native grid audit and archived candle replay                                                                                                 |
+| T-Bank market data                         | Native DataClient for quotes, depth snapshots and closed candles with explicit instrument mappings                                                               |
+| Python bindings                            | Async history clients and native LiveNode data and sandbox execution factories                                                                                   |
+| T-Bank account and order reconciliation    | Sandbox journal, retained fills and commissions, and native startup recovery for RUB shares and funds                                                            |
+| T-Bank order execution                     | Sandbox routing in `LiveNode` for RUB shares and funds, and a dedicated account for each verified bond, currency pair, gold instrument, future or premium option |
+| Direct MOEX FIX/FAST/TWIME                 | Requires a separate exchange UAT profile and protocol acceptance                                                                                                 |
 
 Use explicit instrument IDs and dated instrument terms to construct BarMapping.
 No assumption that MOEX ticker alone is unique. T-Bank volume is in lots and
@@ -32,6 +32,12 @@ Register `MoexDataClientFactory` or `TBankDataClientFactory` from the `data` mod
 Local compilation, formatting, CI and authenticated endpoint verification are pending. The fixture tests are source-level only until executed. Do not use for live trading.
 
 The V2 wheel exposes `nautilus_trader.adapters.russian` with `RussianBarMapping`, `MoexSecurity`, `MoexHistoryClient`, and `TBankHistoryClient`. These return native Bar values via asynchronous Rust HTTP requests; Python only provides configuration. No connection or order submission occurs on construction.
+
+## Feature flags
+
+- `high-precision` uses the high-precision model types by default.
+- `python` exposes the adapter bindings. `extension-module` builds the Python extension.
+- `production-node` enables the native production cycle example and PostgreSQL cache.
 
 ## T-Bank current market data
 
@@ -757,12 +763,12 @@ permissions. Include ASTS Bridge and Plaza II read permissions where the UAT
 profile supports them. Record the actual board, session and permitted order
 operations in each acceptance result.
 
-| Market | Instruments | Data | Order and reconciliation interfaces |
-| --- | --- | --- | --- |
-| MOEX ASTS equity and bond market | Shares, funds, bonds | FAST ASTS | MFIX Transactional and ASTS Bridge |
-| MOEX ASTS FX market | Currency spot | FAST ASTS | MFIX Transactional and ASTS Bridge |
-| MOEX SPECTRA | Futures, options | FAST SPECTRA | TWIME and Plaza II |
-| T-Bank Invest API sandbox | Instruments admitted by the sandbox profile | Invest API streams | Sandbox order, execution and account APIs |
+| Market                           | Instruments                                 | Data               | Order and reconciliation interfaces       |
+| -------------------------------- | ------------------------------------------- | ------------------ | ----------------------------------------- |
+| MOEX ASTS equity and bond market | Shares, funds, bonds                        | FAST ASTS          | MFIX Transactional and ASTS Bridge        |
+| MOEX ASTS FX market              | Currency spot                               | FAST ASTS          | MFIX Transactional and ASTS Bridge        |
+| MOEX SPECTRA                     | Futures, options                            | FAST SPECTRA       | TWIME and Plaza II                        |
+| T-Bank Invest API sandbox        | Instruments admitted by the sandbox profile | Invest API streams | Sandbox order, execution and account APIs |
 
 For each MOEX profile, verify a limit order through placement, amendment,
 partial fill and cancellation of the remainder. Disconnect with an active

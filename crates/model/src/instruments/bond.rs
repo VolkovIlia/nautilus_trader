@@ -15,7 +15,7 @@
 
 //! Checked fixed-income instrument identity and economic admission.
 //!
-//! InstrumentAny carries the definition for Rust metadata transport only.
+//! `InstrumentAny` carries the definition for Rust metadata transport only.
 //! Generic matching and monetary accounting remain blocked for the bond class.
 
 use anyhow::ensure;
@@ -25,10 +25,11 @@ use serde::{Deserialize, Serialize};
 use ustr::Ustr;
 
 use super::{Instrument, InstrumentAny};
-
 use crate::{
     enums::{AssetClass, InstrumentClass, OptionKind, OrderSide},
-    financial::{BondConsideration, ExactMoney, PublishedBondQuote, QuantityUnit, QuoteConvention, TermsBook},
+    financial::{
+        BondConsideration, ExactMoney, PublishedBondQuote, QuantityUnit, QuoteConvention, TermsBook,
+    },
     identifiers::{InstrumentId, Symbol},
     types::{Currency, Money, Price, Quantity},
 };
@@ -37,8 +38,14 @@ use crate::{
 /// No default calendar, current accrued interest or redemption price is inferred.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "BondWire")]
-#[cfg_attr(feature = "python", pyo3::pyclass(module = "nautilus_trader.model", frozen, from_py_object))]
-#[cfg_attr(feature = "python", pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model"))]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(module = "nautilus_trader.model", frozen, from_py_object)
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
+)]
 pub struct Bond {
     id: InstrumentId,
     raw_symbol: Symbol,
@@ -72,10 +79,15 @@ impl TryFrom<BondWire> for Bond {
 
     fn try_from(wire: BondWire) -> anyhow::Result<Self> {
         let bond = Self {
-            id: wire.id, raw_symbol: wire.raw_symbol, currency: wire.currency,
-            lot_size: wire.lot_size, price_increment: wire.price_increment,
-            activation_at: wire.activation_at, maturity_at: wire.maturity_at,
-            effective_at: wire.effective_at, available_at: wire.available_at,
+            id: wire.id,
+            raw_symbol: wire.raw_symbol,
+            currency: wire.currency,
+            lot_size: wire.lot_size,
+            price_increment: wire.price_increment,
+            activation_at: wire.activation_at,
+            maturity_at: wire.maturity_at,
+            effective_at: wire.effective_at,
+            available_at: wire.available_at,
         };
         bond.validate_structure()?;
         Ok(bond)
@@ -98,12 +110,16 @@ impl BondOrderEconomics {
     /// # Errors
     /// Rejects insufficient funds/title or inconsistent currency.
     pub fn check_available(
-        &self, free_cash: ExactMoney, free_title: Decimal,
+        &self,
+        free_cash: ExactMoney,
+        free_title: Decimal,
     ) -> anyhow::Result<()> {
-        ensure!(free_cash.currency == self.cash_required.currency
-            && free_cash.amount_nanos >= self.cash_required.amount_nanos
-            && free_title >= self.title_required,
-            "insufficient available bond cash or settled title");
+        ensure!(
+            free_cash.currency == self.cash_required.currency
+                && free_cash.amount_nanos >= self.cash_required.amount_nanos
+                && free_title >= self.title_required,
+            "insufficient available bond cash or settled title"
+        );
         Ok(())
     }
 }
@@ -127,38 +143,71 @@ impl Bond {
         book: &TermsBook,
     ) -> anyhow::Result<Self> {
         ensure!(
-            !activation_at.is_zero() && activation_at <= effective_at
-                && effective_at < maturity_at && available_at < maturity_at,
+            !activation_at.is_zero()
+                && activation_at <= effective_at
+                && effective_at < maturity_at
+                && available_at < maturity_at,
             "invalid bond lifecycle"
         );
         let terms = book.resolve(id, effective_at, available_at)?;
         let money = terms.money;
-        let QuoteConvention::CleanPercent { nominal, nominal_currency, .. } = money.quotation
-        else { anyhow::bail!("bond requires clean-percent quotation"); };
-        ensure!(nominal > Decimal::ZERO && nominal_currency == money.currency,
-            "positive same-currency bond nominal required");
-        ensure!(money.quantity_increment == Decimal::ONE && money.lot_size.fract().is_zero(),
-            "bond requires integral native units and lots");
+        let QuoteConvention::CleanPercent {
+            nominal,
+            nominal_currency,
+            ..
+        } = money.quotation
+        else {
+            anyhow::bail!("bond requires clean-percent quotation");
+        };
+        ensure!(
+            nominal > Decimal::ZERO && nominal_currency == money.currency,
+            "positive same-currency bond nominal required"
+        );
+        ensure!(
+            money.quantity_increment == Decimal::ONE && money.lot_size.fract().is_zero(),
+            "bond requires integral native units and lots"
+        );
         let increment = Price::from_decimal_dp(money.price_increment, price_precision)?;
-        ensure!(increment.as_decimal() == money.price_increment,
-            "bond tick not exactly representable");
+        ensure!(
+            increment.as_decimal() == money.price_increment,
+            "bond tick not exactly representable"
+        );
         let bond = Self {
-            id, raw_symbol, currency: money.currency, lot_size: money.lot_size,
-            price_increment: increment, activation_at, maturity_at, effective_at, available_at,
+            id,
+            raw_symbol,
+            currency: money.currency,
+            lot_size: money.lot_size,
+            price_increment: increment,
+            activation_at,
+            maturity_at,
+            effective_at,
+            available_at,
         };
         bond.validate_structure()?;
         Ok(bond)
     }
 
     fn validate_structure(&self) -> anyhow::Result<()> {
-        ensure!(!self.activation_at.is_zero() && self.activation_at <= self.effective_at
-            && self.effective_at < self.maturity_at && self.available_at < self.maturity_at,
-            "invalid bond lifecycle");
-        ensure!(self.lot_size > Decimal::ZERO && self.lot_size.fract().is_zero(),
-            "positive integral bond lot required");
+        ensure!(
+            !self.activation_at.is_zero()
+                && self.activation_at <= self.effective_at
+                && self.effective_at < self.maturity_at
+                && self.available_at < self.maturity_at,
+            "invalid bond lifecycle"
+        );
+        ensure!(
+            self.lot_size > Decimal::ZERO && self.lot_size.fract().is_zero(),
+            "positive integral bond lot required"
+        );
         let quantity = Quantity::from_decimal_dp(self.lot_size, 0)?;
-        ensure!(quantity.as_decimal() == self.lot_size, "bond lot exceeds native quantity bounds");
-        ensure!(self.price_increment.is_positive(), "positive bond tick required");
+        ensure!(
+            quantity.as_decimal() == self.lot_size,
+            "bond lot exceeds native quantity bounds"
+        );
+        ensure!(
+            self.price_increment.is_positive(),
+            "positive bond tick required"
+        );
         Ok(())
     }
 
@@ -170,30 +219,51 @@ impl Bond {
     pub fn validate_definition(&self, book: &TermsBook) -> anyhow::Result<()> {
         self.validate_structure()?;
         let rebuilt = Self::new(
-            self.id, self.raw_symbol, self.activation_at, self.maturity_at,
-            self.effective_at, self.available_at, self.price_increment.precision, book,
+            self.id,
+            self.raw_symbol,
+            self.activation_at,
+            self.maturity_at,
+            self.effective_at,
+            self.available_at,
+            self.price_increment.precision,
+            book,
         )?;
-        ensure!(&rebuilt == self, "bond definition disagrees with published terms");
+        ensure!(
+            &rebuilt == self,
+            "bond definition disagrees with published terms"
+        );
         Ok(())
     }
 
     #[must_use]
-    pub const fn id(&self) -> InstrumentId { self.id }
+    pub const fn id(&self) -> InstrumentId {
+        self.id
+    }
 
     #[must_use]
-    pub const fn instrument_class(&self) -> InstrumentClass { InstrumentClass::Bond }
+    pub const fn instrument_class(&self) -> InstrumentClass {
+        InstrumentClass::Bond
+    }
 
     #[must_use]
-    pub const fn currency(&self) -> Currency { self.currency }
+    pub const fn currency(&self) -> Currency {
+        self.currency
+    }
 
     #[must_use]
-    pub const fn maturity_at(&self) -> UnixNanos { self.maturity_at }
+    pub const fn maturity_at(&self) -> UnixNanos {
+        self.maturity_at
+    }
 
     #[must_use]
-    pub const fn lot_size(&self) -> Decimal { self.lot_size }
+    pub const fn lot_size(&self) -> Decimal {
+        self.lot_size
+    }
 
     #[must_use]
-    pub const fn price_increment(&self) -> Price { self.price_increment }
+    pub const fn price_increment(&self) -> Price {
+        self.price_increment
+    }
 
     /// Checks a quotation against the native identity and both trade-time and
     /// settlement-time terms before returning the exact financial components.
@@ -212,21 +282,32 @@ impl Bond {
     ) -> anyhow::Result<BondConsideration> {
         self.validate_definition(book)?;
         ensure!(
-            quote.instrument == self.id && self.available_at <= quote.trade_at
-                && self.activation_at <= quote.trade_at && self.effective_at <= quote.trade_at
+            quote.instrument == self.id
+                && self.available_at <= quote.trade_at
+                && self.activation_at <= quote.trade_at
+                && self.effective_at <= quote.trade_at
                 && quote.trade_at <= quote.settlement_at
                 && quote.settlement_at < self.maturity_at
                 && quantity > Decimal::ZERO,
             "bond quote outside instrument identity or lifecycle"
         );
+
         for at in [quote.trade_at, quote.settlement_at] {
             let terms = book.resolve(self.id, at, quote.trade_at)?;
             let money = terms.money;
-            let QuoteConvention::CleanPercent { nominal, nominal_currency, .. } = money.quotation
-            else { anyhow::bail!("bond terms changed instrument family"); };
+            let QuoteConvention::CleanPercent {
+                nominal,
+                nominal_currency,
+                ..
+            } = money.quotation
+            else {
+                anyhow::bail!("bond terms changed instrument family");
+            };
             ensure!(
-                nominal > Decimal::ZERO && nominal_currency == self.currency
-                    && money.currency == self.currency && money.lot_size == self.lot_size
+                nominal > Decimal::ZERO
+                    && nominal_currency == self.currency
+                    && money.currency == self.currency
+                    && money.lot_size == self.lot_size
                     && money.quantity_increment == Decimal::ONE
                     && money.price_increment == self.price_increment.as_decimal(),
                 "bond terms require a new instrument definition"
@@ -251,17 +332,30 @@ impl Bond {
         quantity: Decimal,
         fee_bound: ExactMoney,
     ) -> anyhow::Result<BondOrderEconomics> {
-        ensure!(fee_bound.currency == self.currency && fee_bound.amount_nanos >= 0,
-            "explicit nonnegative bond fee bound required");
-        ensure!(quantity > Decimal::ZERO
-            && quantity.checked_rem(self.lot_size).is_some_and(|r| r.is_zero()),
-            "bond order must contain whole board lots");
+        ensure!(
+            fee_bound.currency == self.currency && fee_bound.amount_nanos >= 0,
+            "explicit nonnegative bond fee bound required"
+        );
+        ensure!(
+            quantity > Decimal::ZERO
+                && quantity
+                    .checked_rem(self.lot_size)
+                    .is_some_and(|r| r.is_zero()),
+            "bond order must contain whole board lots"
+        );
         let consideration = self.consideration(book, quote, quantity, QuantityUnit::Native)?;
         let (cash_required, title_required) = match side {
-            OrderSide::Buy => (consideration.dirty()?.checked_add(fee_bound)?, Decimal::ZERO),
+            OrderSide::Buy => (
+                consideration.dirty()?.checked_add(fee_bound)?,
+                Decimal::ZERO,
+            ),
             OrderSide::Sell => (fee_bound, quantity),
         };
-        Ok(BondOrderEconomics { consideration, cash_required, title_required })
+        Ok(BondOrderEconomics {
+            consideration,
+            cash_required,
+            title_required,
+        })
     }
 
     /// Prepares a settlement event payload from a checked bond and signed
@@ -280,9 +374,16 @@ impl Bond {
         commission: crate::financial::ExactMoney,
     ) -> anyhow::Result<crate::financial::FinancialAction> {
         self.consideration(book, &quote, delta.abs(), QuantityUnit::Native)?;
-        ensure!(commission.currency == self.currency, "bond commission currency mismatch");
+        ensure!(
+            commission.currency == self.currency,
+            "bond commission currency mismatch"
+        );
         Ok(crate::financial::FinancialAction::SettledBondFill {
-            position_id, trade_id, quote, delta, commission,
+            position_id,
+            trade_id,
+            quote,
+            delta,
+            commission,
         })
     }
 
@@ -299,11 +400,21 @@ impl Bond {
         delta: Decimal,
         commission: crate::financial::ExactMoney,
     ) -> anyhow::Result<crate::financial::FinancialAction> {
-        ensure!(quote.trade_at < quote.settlement_at, "deferred bond settlement required");
+        ensure!(
+            quote.trade_at < quote.settlement_at,
+            "deferred bond settlement required"
+        );
         self.consideration(book, &quote, delta.abs(), QuantityUnit::Native)?;
-        ensure!(commission.currency == self.currency, "bond commission currency mismatch");
+        ensure!(
+            commission.currency == self.currency,
+            "bond commission currency mismatch"
+        );
         Ok(crate::financial::FinancialAction::ReserveBondFill {
-            position_id, trade_id, quote, delta, commission,
+            position_id,
+            trade_id,
+            quote,
+            delta,
+            commission,
         })
     }
 
@@ -319,14 +430,20 @@ impl Bond {
         quote: &PublishedBondQuote,
         position: &crate::financial::FinancialPosition,
     ) -> anyhow::Result<crate::financial::ExactMoney> {
-        ensure!(position.instrument() == self.id && position.currency() == self.currency
-            && position.treatment() == crate::financial::PositionTreatment::Bond
-            && position.quantity() > Decimal::ZERO && position.last_at() <= quote.trade_at,
-            "bond mark position identity or chronology mismatch");
+        ensure!(
+            position.instrument() == self.id
+                && position.currency() == self.currency
+                && position.treatment() == crate::financial::PositionTreatment::Bond
+                && position.quantity() > Decimal::ZERO
+                && position.last_at() <= quote.trade_at,
+            "bond mark position identity or chronology mismatch"
+        );
         let value = self.consideration(book, quote, position.quantity(), QuantityUnit::Native)?;
         let basis = crate::financial::ExactMoney {
             currency: self.currency,
-            amount_nanos: position.clean_basis().checked_add(position.accrued_basis())
+            amount_nanos: position
+                .clean_basis()
+                .checked_add(position.accrued_basis())
                 .ok_or_else(|| anyhow::anyhow!("bond basis overflow"))?,
         };
         value.dirty()?.checked_sub(basis)
@@ -355,85 +472,167 @@ impl Bond {
     }
 
     #[getter]
-    fn type_name(&self) -> &'static str { "Bond" }
+    fn type_name(&self) -> &'static str {
+        "Bond"
+    }
 
     #[getter]
     #[pyo3(name = "id")]
-    fn py_id(&self) -> InstrumentId { self.id }
+    fn py_id(&self) -> InstrumentId {
+        self.id
+    }
 
     #[getter]
     #[pyo3(name = "raw_symbol")]
-    fn py_raw_symbol(&self) -> Symbol { self.raw_symbol }
+    fn py_raw_symbol(&self) -> Symbol {
+        self.raw_symbol
+    }
 
     #[getter]
     #[pyo3(name = "asset_class")]
-    fn py_asset_class(&self) -> AssetClass { AssetClass::Debt }
+    fn py_asset_class(&self) -> AssetClass {
+        AssetClass::Debt
+    }
 
     #[getter]
     #[pyo3(name = "instrument_class")]
-    fn py_instrument_class(&self) -> InstrumentClass { InstrumentClass::Bond }
+    fn py_instrument_class(&self) -> InstrumentClass {
+        InstrumentClass::Bond
+    }
 
     #[getter]
     #[pyo3(name = "quote_currency")]
-    fn py_quote_currency(&self) -> Currency { self.currency }
+    fn py_quote_currency(&self) -> Currency {
+        self.currency
+    }
 
     #[getter]
     #[pyo3(name = "lot_size")]
-    fn py_lot_size(&self) -> Decimal { self.lot_size }
+    fn py_lot_size(&self) -> Decimal {
+        self.lot_size
+    }
 
     #[getter]
     #[pyo3(name = "price_increment")]
-    fn py_price_increment(&self) -> Price { self.price_increment }
+    fn py_price_increment(&self) -> Price {
+        self.price_increment
+    }
 
     #[getter]
     #[pyo3(name = "maturity_at")]
-    fn py_maturity_at(&self) -> u64 { self.maturity_at.as_u64() }
+    fn py_maturity_at(&self) -> u64 {
+        self.maturity_at.as_u64()
+    }
 
     #[getter]
     #[pyo3(name = "ts_event")]
-    fn py_ts_event(&self) -> u64 { Instrument::ts_event(self).as_u64() }
+    fn py_ts_event(&self) -> u64 {
+        Instrument::ts_event(self).as_u64()
+    }
 
     #[getter]
     #[pyo3(name = "ts_init")]
-    fn py_ts_init(&self) -> u64 { Instrument::ts_init(self).as_u64() }
+    fn py_ts_init(&self) -> u64 {
+        Instrument::ts_init(self).as_u64()
+    }
 }
 
 impl Instrument for Bond {
-    fn into_any(self) -> InstrumentAny { InstrumentAny::Bond(self) }
-    fn id(&self) -> InstrumentId { self.id }
-    fn raw_symbol(&self) -> Symbol { self.raw_symbol }
-    fn asset_class(&self) -> AssetClass { AssetClass::Debt }
-    fn instrument_class(&self) -> InstrumentClass { InstrumentClass::Bond }
-    fn underlying(&self) -> Option<Ustr> { None }
-    fn base_currency(&self) -> Option<Currency> { None }
-    fn quote_currency(&self) -> Currency { self.currency }
-    fn settlement_currency(&self) -> Currency { self.currency }
-    fn isin(&self) -> Option<Ustr> { None }
-    fn option_kind(&self) -> Option<OptionKind> { None }
-    fn exchange(&self) -> Option<Ustr> { None }
-    fn strike_price(&self) -> Option<Price> { None }
-    fn activation_ns(&self) -> Option<UnixNanos> { Some(self.activation_at) }
+    fn into_any(self) -> InstrumentAny {
+        InstrumentAny::Bond(self)
+    }
+    fn id(&self) -> InstrumentId {
+        self.id
+    }
+    fn raw_symbol(&self) -> Symbol {
+        self.raw_symbol
+    }
+    fn asset_class(&self) -> AssetClass {
+        AssetClass::Debt
+    }
+    fn instrument_class(&self) -> InstrumentClass {
+        InstrumentClass::Bond
+    }
+    fn underlying(&self) -> Option<Ustr> {
+        None
+    }
+    fn base_currency(&self) -> Option<Currency> {
+        None
+    }
+    fn quote_currency(&self) -> Currency {
+        self.currency
+    }
+    fn settlement_currency(&self) -> Currency {
+        self.currency
+    }
+    fn isin(&self) -> Option<Ustr> {
+        None
+    }
+    fn option_kind(&self) -> Option<OptionKind> {
+        None
+    }
+    fn exchange(&self) -> Option<Ustr> {
+        None
+    }
+    fn strike_price(&self) -> Option<Price> {
+        None
+    }
+    fn activation_ns(&self) -> Option<UnixNanos> {
+        Some(self.activation_at)
+    }
     // Maturity is not derivative expiration; never route it to the generic
     // contract-expiry handler. The financial lifecycle owns redemption.
-    fn expiration_ns(&self) -> Option<UnixNanos> { None }
-    fn is_inverse(&self) -> bool { false }
-    fn price_precision(&self) -> u8 { self.price_increment.precision }
-    fn size_precision(&self) -> u8 { 0 }
-    fn price_increment(&self) -> Price { self.price_increment }
-    fn size_increment(&self) -> Quantity { Quantity::from(1) }
-    fn multiplier(&self) -> Quantity { Quantity::from(1) }
+    fn expiration_ns(&self) -> Option<UnixNanos> {
+        None
+    }
+    fn is_inverse(&self) -> bool {
+        false
+    }
+    fn price_precision(&self) -> u8 {
+        self.price_increment.precision
+    }
+    fn size_precision(&self) -> u8 {
+        0
+    }
+    fn price_increment(&self) -> Price {
+        self.price_increment
+    }
+    fn size_increment(&self) -> Quantity {
+        Quantity::from(1)
+    }
+    fn multiplier(&self) -> Quantity {
+        Quantity::from(1)
+    }
     fn lot_size(&self) -> Option<Quantity> {
         Quantity::from_decimal_dp(self.lot_size, 0).ok()
     }
-    fn max_quantity(&self) -> Option<Quantity> { None }
-    fn min_quantity(&self) -> Option<Quantity> { None }
-    fn max_notional(&self) -> Option<Money> { None }
-    fn min_notional(&self) -> Option<Money> { None }
-    fn max_price(&self) -> Option<Price> { None }
-    fn min_price(&self) -> Option<Price> { None }
-    fn info(&self) -> Option<&Params> { None }
-    fn ts_event(&self) -> UnixNanos { self.effective_at }
-    fn ts_init(&self) -> UnixNanos { self.effective_at.max(self.available_at) }
+    fn max_quantity(&self) -> Option<Quantity> {
+        None
+    }
+    fn min_quantity(&self) -> Option<Quantity> {
+        None
+    }
+    fn max_notional(&self) -> Option<Money> {
+        None
+    }
+    fn min_notional(&self) -> Option<Money> {
+        None
+    }
+    fn max_price(&self) -> Option<Price> {
+        None
+    }
+    fn min_price(&self) -> Option<Price> {
+        None
+    }
+    fn info(&self) -> Option<&Params> {
+        None
+    }
+    fn ts_event(&self) -> UnixNanos {
+        self.effective_at
+    }
+    fn ts_init(&self) -> UnixNanos {
+        self.effective_at.max(self.available_at)
+    }
 }
 
 #[cfg(test)]
@@ -441,33 +640,48 @@ mod tests {
     use super::*;
     use crate::financial::{DatedTerms, MarginRates, MoneyTerms};
 
-    fn d(value: &str) -> Decimal { value.parse().unwrap() }
+    fn d(value: &str) -> Decimal {
+        value.parse().unwrap()
+    }
 
     fn terms() -> DatedTerms {
         let currency = "RUB".parse().unwrap();
         DatedTerms {
-            id: "ofz-v1".into(), instrument: "OFZ.MOEX".parse().unwrap(),
-            effective_from: 1_u64.into(), effective_to: Some(20_u64.into()),
-            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            id: "ofz-v1".into(),
+            instrument: "OFZ.MOEX".parse().unwrap(),
+            effective_from: 1_u64.into(),
+            effective_to: Some(20_u64.into()),
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
             money: MoneyTerms {
-                currency, lot_size: d("10"), quantity_increment: Decimal::ONE,
-                price_increment: d("0.01"), margin: MarginRates::default(),
+                currency,
+                lot_size: d("10"),
+                quantity_increment: Decimal::ONE,
+                price_increment: d("0.01"),
+                margin: MarginRates::default(),
                 quotation: QuoteConvention::CleanPercent {
-                    nominal: d("1000"), nominal_currency: currency, nominal_fx: None,
+                    nominal: d("1000"),
+                    nominal_currency: currency,
+                    nominal_fx: None,
                 },
             },
         }
     }
 
-    #[test]
+    #[rstest::rstest]
     fn everdeep_bond_identity_lifecycle_and_amortized_quote() {
         let original = terms();
         let revised = DatedTerms {
-            id: "ofz-v2".into(), effective_from: 20_u64.into(), effective_to: None,
+            id: "ofz-v2".into(),
+            effective_from: 20_u64.into(),
+            effective_to: None,
             available_at: 5_u64.into(),
             money: MoneyTerms {
                 quotation: QuoteConvention::CleanPercent {
-                    nominal: d("800"), nominal_currency: original.money.currency, nominal_fx: None,
+                    nominal: d("800"),
+                    nominal_currency: original.money.currency,
+                    nominal_fx: None,
                 },
                 ..original.money
             },
@@ -475,68 +689,184 @@ mod tests {
         };
         let book = TermsBook::new(vec![original.clone(), revised.clone()]).unwrap();
         let bond = Bond::new(
-            original.instrument, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
-            2_u64.into(), 2_u64.into(), 2, &book,
-        ).unwrap();
+            original.instrument,
+            Symbol::from("OFZ"),
+            1_u64.into(),
+            100_u64.into(),
+            2_u64.into(),
+            2_u64.into(),
+            2,
+            &book,
+        )
+        .unwrap();
         assert_eq!(bond.instrument_class(), InstrumentClass::Bond);
         assert_eq!(bond.lot_size(), d("10"));
         let quote = PublishedBondQuote {
-            instrument: original.instrument, terms_id: revised.id.clone(),
-            trade_at: 19_u64.into(), settlement_at: 20_u64.into(), available_at: 18_u64.into(),
-            accrual_source_sha256: "b".repeat(64), clean_percent: d("99"),
+            instrument: original.instrument,
+            terms_id: revised.id.clone(),
+            trade_at: 19_u64.into(),
+            settlement_at: 20_u64.into(),
+            available_at: 18_u64.into(),
+            accrual_source_sha256: "b".repeat(64),
+            clean_percent: d("99"),
             accrued_per_bond: d("12.34"),
         };
-        let value = bond.consideration(&book, &quote, Decimal::ONE, QuantityUnit::Lots).unwrap();
+        let value = bond
+            .consideration(&book, &quote, Decimal::ONE, QuantityUnit::Lots)
+            .unwrap();
         assert_eq!(value.dirty().unwrap().amount_nanos, 8_043_400_000_000);
-        let fee_bound = ExactMoney { currency: bond.currency(), amount_nanos: 1_000_000_000 };
-        let buy = bond.order_economics(&book, &quote, OrderSide::Buy, d("10"), fee_bound).unwrap();
+        let fee_bound = ExactMoney {
+            currency: bond.currency(),
+            amount_nanos: 1_000_000_000,
+        };
+        let buy = bond
+            .order_economics(&book, &quote, OrderSide::Buy, d("10"), fee_bound)
+            .unwrap();
         assert_eq!(buy.cash_required.amount_nanos, 8_044_400_000_000);
-        assert!(buy.check_available(ExactMoney {
-            currency: bond.currency(), amount_nanos: 8_044_399_999_999,
-        }, Decimal::ZERO).is_err());
-        buy.check_available(buy.cash_required, Decimal::ZERO).unwrap();
-        let sell = bond.order_economics(&book, &quote, OrderSide::Sell, d("10"), fee_bound).unwrap();
+        assert!(
+            buy.check_available(
+                ExactMoney {
+                    currency: bond.currency(),
+                    amount_nanos: 8_044_399_999_999,
+                },
+                Decimal::ZERO
+            )
+            .is_err()
+        );
+        buy.check_available(buy.cash_required, Decimal::ZERO)
+            .unwrap();
+        let sell = bond
+            .order_economics(&book, &quote, OrderSide::Sell, d("10"), fee_bound)
+            .unwrap();
         assert_eq!(sell.cash_required, fee_bound);
         assert_eq!(sell.title_required, d("10"));
         assert!(sell.check_available(fee_bound, d("9")).is_err());
-        assert!(bond.order_economics(&book, &quote, OrderSide::Buy, d("9"), fee_bound).is_err());
-        let fee = crate::financial::ExactMoney { currency: bond.currency(), amount_nanos: 0 };
-        let action = bond.settled_fill_action(&book, quote.clone(), "p".into(), "trade".into(),
-            Decimal::ONE, fee).unwrap();
-        assert!(matches!(action, crate::financial::FinancialAction::SettledBondFill { .. }));
-        assert!(bond.settled_fill_action(&book, quote.clone(), "p".into(), "trade".into(),
-            Decimal::ZERO, fee).is_err());
+        assert!(
+            bond.order_economics(&book, &quote, OrderSide::Buy, d("9"), fee_bound)
+                .is_err()
+        );
+        let fee = crate::financial::ExactMoney {
+            currency: bond.currency(),
+            amount_nanos: 0,
+        };
+        let action = bond
+            .settled_fill_action(
+                &book,
+                quote.clone(),
+                "p".into(),
+                "trade".into(),
+                Decimal::ONE,
+                fee,
+            )
+            .unwrap();
+        assert!(matches!(
+            action,
+            crate::financial::FinancialAction::SettledBondFill { .. }
+        ));
+        assert!(
+            bond.settled_fill_action(
+                &book,
+                quote.clone(),
+                "p".into(),
+                "trade".into(),
+                Decimal::ZERO,
+                fee
+            )
+            .is_err()
+        );
         let empty = crate::financial::FinancialPosition::empty(
-            bond.id(), crate::financial::PositionTreatment::Bond, bond.currency());
-        let (position, _) = empty.prepare_fill(revised.money, "trade", 20_u64.into(),
-            Decimal::ONE, d("99"), Some(d("12.34")), fee).unwrap();
-        let mark = PublishedBondQuote { trade_at: 21_u64.into(), settlement_at: 22_u64.into(),
-            available_at: 21_u64.into(), clean_percent: d("100"), accrued_per_bond: d("15"),
-            ..quote.clone() };
-        assert_eq!(bond.unrealized(&book, &mark, &position).unwrap().amount_nanos, 10_660_000_000);
+            bond.id(),
+            crate::financial::PositionTreatment::Bond,
+            bond.currency(),
+        );
+        let (position, _) = empty
+            .prepare_fill(
+                revised.money,
+                "trade",
+                20_u64.into(),
+                Decimal::ONE,
+                d("99"),
+                Some(d("12.34")),
+                fee,
+            )
+            .unwrap();
+        let mark = PublishedBondQuote {
+            trade_at: 21_u64.into(),
+            settlement_at: 22_u64.into(),
+            available_at: 21_u64.into(),
+            clean_percent: d("100"),
+            accrued_per_bond: d("15"),
+            ..quote.clone()
+        };
+        assert_eq!(
+            bond.unrealized(&book, &mark, &position)
+                .unwrap()
+                .amount_nanos,
+            10_660_000_000
+        );
         assert!(bond.unrealized(&book, &quote, &position).is_err());
 
-        assert!(bond.consideration(&book, &quote, d("-1"), QuantityUnit::Native).is_err());
-        assert!(bond.consideration(&book, &PublishedBondQuote {
-            settlement_at: 100_u64.into(), ..quote.clone()
-        }, Decimal::ONE, QuantityUnit::Native).is_err());
-        assert!(bond.consideration(&book, &PublishedBondQuote {
-            instrument: "OTHER.MOEX".parse().unwrap(), ..quote.clone()
-        }, Decimal::ONE, QuantityUnit::Native).is_err());
-        let changed = TermsBook::new(vec![original, DatedTerms {
-            money: MoneyTerms { price_increment: d("0.05"), ..revised.money },
-            ..revised
-        }]).unwrap();
-        assert!(bond.consideration(&changed, &quote, Decimal::ONE, QuantityUnit::Native).is_err());
+        assert!(
+            bond.consideration(&book, &quote, d("-1"), QuantityUnit::Native)
+                .is_err()
+        );
+        assert!(
+            bond.consideration(
+                &book,
+                &PublishedBondQuote {
+                    settlement_at: 100_u64.into(),
+                    ..quote.clone()
+                },
+                Decimal::ONE,
+                QuantityUnit::Native
+            )
+            .is_err()
+        );
+        assert!(
+            bond.consideration(
+                &book,
+                &PublishedBondQuote {
+                    instrument: "OTHER.MOEX".parse().unwrap(),
+                    ..quote.clone()
+                },
+                Decimal::ONE,
+                QuantityUnit::Native
+            )
+            .is_err()
+        );
+        let changed = TermsBook::new(vec![
+            original,
+            DatedTerms {
+                money: MoneyTerms {
+                    price_increment: d("0.05"),
+                    ..revised.money
+                },
+                ..revised
+            },
+        ])
+        .unwrap();
+        assert!(
+            bond.consideration(&changed, &quote, Decimal::ONE, QuantityUnit::Native)
+                .is_err()
+        );
     }
 
-    #[test]
+    #[rstest::rstest]
     fn everdeep_bond_serialization_revalidates_structure_and_publications() {
         let original = terms();
         let id = original.instrument;
         let book = TermsBook::new(vec![original.clone()]).unwrap();
-        let bond = Bond::new(id, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
-            2_u64.into(), 2_u64.into(), 2, &book).unwrap();
+        let bond = Bond::new(
+            id,
+            Symbol::from("OFZ"),
+            1_u64.into(),
+            100_u64.into(),
+            2_u64.into(),
+            2_u64.into(),
+            2,
+            &book,
+        )
+        .unwrap();
         let value = serde_json::to_value(&bond).unwrap();
         let restored: Bond = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(restored, bond);
@@ -549,9 +879,19 @@ mod tests {
         let encoded = serde_json::to_vec(&instrument).unwrap();
         let decoded: InstrumentAny = serde_json::from_slice(&encoded).unwrap();
         assert!(instrument.same_definition(&decoded));
-        assert!(decoded.try_calculate_notional_value(Quantity::from(10), Price::from("99"), None).is_err());
-        assert!(decoded.try_calculate_base_quantity(Quantity::from(10), Price::from("99")).is_err());
-        let InstrumentAny::Bond(decoded) = decoded else { panic!("bond variant lost"); };
+        assert!(
+            decoded
+                .try_calculate_notional_value(Quantity::from(10), Price::from("99"), None)
+                .is_err()
+        );
+        assert!(
+            decoded
+                .try_calculate_base_quantity(Quantity::from(10), Price::from("99"))
+                .is_err()
+        );
+        let InstrumentAny::Bond(decoded) = decoded else {
+            panic!("bond variant lost");
+        };
         decoded.validate_definition(&book).unwrap();
         let mut malformed = value.clone();
         malformed["lot_size"] = serde_json::json!("-10");
@@ -561,23 +901,55 @@ mod tests {
         let changed: Bond = serde_json::from_value(changed).unwrap();
         assert!(changed.validate_definition(&book).is_err());
         let late = TermsBook::new(vec![DatedTerms {
-            available_at: 3_u64.into(), ..original
-        }]).unwrap();
+            available_at: 3_u64.into(),
+            ..original
+        }])
+        .unwrap();
         assert!(restored.validate_definition(&late).is_err());
     }
 
-    #[test]
+    #[rstest::rstest]
     fn everdeep_bond_definition_rejects_spot_and_future_publication() {
         let original = terms();
         let id = original.instrument;
         let spot = TermsBook::new(vec![DatedTerms {
-            money: MoneyTerms { quotation: QuoteConvention::CurrencyPerUnit, ..original.money },
+            money: MoneyTerms {
+                quotation: QuoteConvention::CurrencyPerUnit,
+                ..original.money
+            },
             ..original.clone()
-        }]).unwrap();
-        assert!(Bond::new(id, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
-            2_u64.into(), 2_u64.into(), 2, &spot).is_err());
-        let late = TermsBook::new(vec![DatedTerms { available_at: 3_u64.into(), ..original }]).unwrap();
-        assert!(Bond::new(id, Symbol::from("OFZ"), 1_u64.into(), 100_u64.into(),
-            2_u64.into(), 2_u64.into(), 2, &late).is_err());
+        }])
+        .unwrap();
+        assert!(
+            Bond::new(
+                id,
+                Symbol::from("OFZ"),
+                1_u64.into(),
+                100_u64.into(),
+                2_u64.into(),
+                2_u64.into(),
+                2,
+                &spot
+            )
+            .is_err()
+        );
+        let late = TermsBook::new(vec![DatedTerms {
+            available_at: 3_u64.into(),
+            ..original
+        }])
+        .unwrap();
+        assert!(
+            Bond::new(
+                id,
+                Symbol::from("OFZ"),
+                1_u64.into(),
+                100_u64.into(),
+                2_u64.into(),
+                2_u64.into(),
+                2,
+                &late
+            )
+            .is_err()
+        );
     }
 }

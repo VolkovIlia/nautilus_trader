@@ -248,6 +248,7 @@ impl TBankClient {
             page_response.page == page,
             "broker report page number mismatch"
         );
+
         if page_response.task_id.is_empty()
             && page_response.pages_count == 0
             && page_response.items_count == 0
@@ -275,6 +276,7 @@ impl TBankClient {
         let mut seen_tasks = HashSet::new();
         let mut rows = HashMap::new();
         let mut coverage = BrokerReportCoverage::default();
+
         for task in tasks {
             segment(&task.task_id)?;
             task.period.validate()?;
@@ -325,6 +327,7 @@ fn add_page(
         task_trades.len() + page.items_count <= MAX_ROWS,
         "broker report exceeds row budget"
     );
+
     for row in page.broker_report {
         let id = TradeId::new_checked(&row.trade_id)?;
         ensure!(
@@ -332,6 +335,7 @@ fn add_page(
             "duplicate trade within broker report"
         );
         let verified = row.verify(task.period)?;
+
         match rows.entry(id) {
             Entry::Vacant(entry) => {
                 entry.insert(verified);
@@ -359,6 +363,7 @@ fn verify_coverage(
         .map(|instrument| (instrument.manifest.mapping.instrument, instrument))
         .collect();
     let mut matched_orders = HashSet::new();
+
     for execution in &history.executions {
         let instrument = instruments
             .get(&execution.instrument_id)
@@ -366,6 +371,7 @@ fn verify_coverage(
         let mut order = None;
         let mut fee_nanos = 0_i128;
         let mut matched = 0;
+
         for trade in &execution.trades {
             let Some(row) = rows.remove(&trade.id) else {
                 continue;
@@ -399,6 +405,7 @@ fn verify_coverage(
                 && (missing > 0 || fee_nanos == execution.commission_nanos),
             "broker report fee disagrees with operation"
         );
+
         if missing == 0 {
             matched_orders.insert(order.context("broker report order missing")?);
         }
@@ -430,7 +437,7 @@ mod tests {
             "ticker": "SBER", "classCode": "TQBR", "quantity": "10", "direction": "Покупка",
             "tradeDatetime": "2026-01-02T10:00:00Z",
             "price": {"currency": "rub", "units": "300", "nano": 0},
-            "brokerCommission": {"currency": "rub", "units": "2", "nano": 500000000}
+            "brokerCommission": {"currency": "rub", "units": "2", "nano": 500_000_000}
         })
     }
 
@@ -445,7 +452,7 @@ mod tests {
         }
     }
 
-    fn report_page(rows: Vec<Value>) -> ReportPage {
+    fn report_page(rows: &[Value]) -> ReportPage {
         serde_json::from_value(json!({
             "taskId": "task-1", "pagesCount": 1, "page": 0,
             "itemsCount": rows.len(), "brokerReport": rows,
@@ -453,11 +460,11 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
+    #[rstest::rstest]
     fn report_page_rejects_duplicate_out_of_period_or_inconsistent_rows() {
         let task = task();
         let row = report_trade();
-        let duplicate = report_page(vec![row.clone(), row.clone()]);
+        let duplicate = report_page(&[row.clone(), row.clone()]);
         assert!(
             add_page(
                 &task,
@@ -475,14 +482,14 @@ mod tests {
             add_page(
                 &task,
                 1,
-                report_page(vec![bad_scope]),
+                report_page(&[bad_scope]),
                 &mut HashSet::new(),
                 &mut HashMap::new()
             )
             .is_err()
         );
 
-        let mut inconsistent = report_page(vec![row]);
+        let mut inconsistent = report_page(&[row]);
         inconsistent.items_count = 2;
         assert!(
             add_page(
@@ -553,7 +560,7 @@ mod tests {
         add_page(
             &task,
             1,
-            report_page(vec![row]),
+            report_page(&[row]),
             &mut HashSet::new(),
             &mut rows,
         )

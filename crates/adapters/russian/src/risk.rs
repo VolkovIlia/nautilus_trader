@@ -105,7 +105,7 @@ mod tests {
 
     use super::*;
     use crate::orders::tests::{fixture, prepared};
-    #[test]
+    #[rstest::rstest]
     fn margin_capacity_never_substitutes_for_own_cash() {
         let order = prepared();
         let currency = "RUB".parse().unwrap();
@@ -130,7 +130,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[rstest::rstest]
     fn sell_admission_uses_only_the_selected_sell_limits() {
         let (instrument, terms) = fixture();
         let order = PreparedOrder::prepare(

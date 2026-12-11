@@ -23,44 +23,44 @@ import re
 import threading
 import time
 import uuid
-from datetime import UTC, datetime, timedelta
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from decimal import ROUND_CEILING
+from decimal import ROUND_FLOOR
+from decimal import Decimal
 from pathlib import Path
 
-from nautilus_trader.adapters.russian import (
-    RussianBarMapping,
-    TBankDataClientConfig,
-    TBankDataClientFactory,
-    TBankSandboxExecutionClientConfig,
-    TBankSandboxExecutionClientFactory,
-    verify_tbank_sandbox_instrument,
-)
+from sandbox_reference_cycle import SAMPLES
+from sandbox_reference_cycle import Sandbox
+from sandbox_reference_cycle import exact
+from sandbox_reference_cycle import load
+from sandbox_reference_cycle import native_metadata
+from sandbox_reference_cycle import save
+from sandbox_reference_cycle import snapshot
+
+from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.adapters.russian import TBankDataClientConfig
+from nautilus_trader.adapters.russian import TBankDataClientFactory
+from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
+from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
+from nautilus_trader.adapters.russian import verify_tbank_sandbox_instrument
 from nautilus_trader.common import Environment
 from nautilus_trader.infrastructure import PostgresCacheConfig
 from nautilus_trader.live import LiveNode
-from nautilus_trader.model import (
-    AccountId,
-    BarType,
-    ClientId,
-    ClientOrderId,
-    InstrumentId,
-    OrderFilled,
-    OrderSide,
-    Price,
-    Quantity,
-    TimeInForce,
-    TraderId,
-)
+from nautilus_trader.model import AccountId
+from nautilus_trader.model import BarType
+from nautilus_trader.model import ClientId
+from nautilus_trader.model import ClientOrderId
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import OrderFilled
+from nautilus_trader.model import OrderSide
+from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import TimeInForce
+from nautilus_trader.model import TraderId
 from nautilus_trader.trading import Strategy
-from sandbox_reference_cycle import (
-    SAMPLES,
-    Sandbox,
-    exact,
-    load,
-    native_metadata,
-    save,
-    snapshot,
-)
+
 
 DATA = ClientId("TBANK")
 EXEC = ClientId("TBANK_SANDBOX_EXECUTION")
@@ -78,16 +78,13 @@ def initialize(api, out, kind, ticker):
             "classCode": board,
         },
     )["instrument"]
+
     if instrument["ticker"] != ticker:
         raise RuntimeError("broker reference ticker differs")
     source = json.dumps(instrument, ensure_ascii=False).encode()
     manifest, terms = native_metadata(source, kind)
-    status = api.read(
-        "MarketDataService", "GetTradingStatus", {"instrumentId": instrument["uid"]}
-    )
-    if not (
-        status.get("limitOrderAvailableFlag") and status.get("apiTradeAvailableFlag")
-    ):
+    status = api.read("MarketDataService", "GetTradingStatus", {"instrumentId": instrument["uid"]})
+    if not (status.get("limitOrderAvailableFlag") and status.get("apiTradeAvailableFlag")):
         raise RuntimeError("broker does not admit limit orders at this time")
     out.mkdir(mode=0o700)
     save(out, "manifest", manifest)
@@ -96,9 +93,7 @@ def initialize(api, out, kind, ticker):
     (out / "instrument.json").write_bytes(source)
     name = f"nautilus-live-{kind}-{uuid.uuid4().hex[:8]}"
     save(out, "account-intent", {"name": name})
-    account = api.read("SandboxService", "OpenSandboxAccount", {"name": name})[
-        "accountId"
-    ]
+    account = api.read("SandboxService", "OpenSandboxAccount", {"name": name})["accountId"]
     save(out, "account", {"accountId": account, "name": name})
     api.read(
         "SandboxService",
@@ -114,6 +109,7 @@ def initialize(api, out, kind, ticker):
 def bond_reference(api, out, label):
     instrument = load(out, "instrument")["uid"]
     now = datetime.now(UTC)
+
     for method, name, past_days, future_days in (
         ("GetAccruedInterests", "accrued-interest", 7, 3),
         ("GetBondCoupons", "coupon-calendar", 30, 180),
@@ -131,9 +127,7 @@ def bond_reference(api, out, label):
 
 
 class ClassCycle(Strategy):
-    def configure(
-        self, account, instrument, lot, phase, handle, observed_order, wait_secs
-    ):
+    def configure(self, account, instrument, lot, phase, handle, observed_order, wait_secs):
         self.account = account
         self.instrument = instrument
         self.lot = lot
@@ -150,9 +144,8 @@ class ClassCycle(Strategy):
             if self.observed_order is not None:
                 order = self.cache.order(self.observed_order)
                 events = order.events() if callable(order.events) else order.events
-                (self.fill,) = [
-                    event for event in events if isinstance(event, OrderFilled)
-                ]
+                (self.fill,) = [event for event in events if isinstance(event, OrderFilled)]
+
             if self.wait_secs:
                 self.clock.set_timer(
                     "collect-lifecycle",
@@ -166,9 +159,7 @@ class ClassCycle(Strategy):
             self.subscribe_quotes(self.instrument, client_id=DATA)
             self.request_book_snapshot(self.instrument, depth=10, client_id=DATA)
             self.next_book_request = time.monotonic() + 8
-            self.clock.set_timer(
-                "check-class-fill", timedelta(seconds=1), callback=self.on_timer
-            )
+            self.clock.set_timer("check-class-fill", timedelta(seconds=1), callback=self.on_timer)
 
     def on_stop(self):
         if self.phase not in {"restart", "reconcile"} and self.observed_order is None:
@@ -209,9 +200,7 @@ class ClassCycle(Strategy):
         top = ask if buy else bid
         tick = self.cache.instrument(self.instrument).price_increment.as_decimal()
         limit = top.as_decimal() * (Decimal("1.001") if buy else Decimal("0.999"))
-        raw_ticks = (limit / tick).to_integral_value(
-            rounding=ROUND_CEILING if buy else ROUND_FLOOR
-        )
+        raw_ticks = (limit / tick).to_integral_value(rounding=ROUND_CEILING if buy else ROUND_FLOOR)
         price = Price.from_str(format(raw_ticks * tick, "f"))
         order = self.order_factory.limit(
             self.instrument,
@@ -246,18 +235,17 @@ class ClassCycle(Strategy):
         if self.intent is None and time.monotonic() >= self.next_book_request:
             self.request_book_snapshot(self.instrument, depth=10, client_id=DATA)
             self.next_book_request = time.monotonic() + 8
+
         if self.fill is not None:
             account = self.cache.account(self.account)
-            if (
-                account is not None
-                and account.last_event.event_id != self.opening_event
-            ):
+            if account is not None and account.last_event.event_id != self.opening_event:
                 self.finish()
 
     def finish(self):
         account = self.cache.account(self.account)
         if account is None:
             return
+
         self.result = {
             "position": str(self.quantity()),
             "money": {
@@ -279,6 +267,7 @@ class ClassCycle(Strategy):
                 "fee": str(self.fill.commission.as_decimal()),
             },
         }
+
         info = account.last_event.info or {}
         self.result.update(
             (key, info[key])
@@ -296,26 +285,23 @@ def run_live(out, token, postgres, phase, observe, wait_secs=0):
     scenario = load(out, "scenario")
 
     async def verify():
-        return await verify_tbank_sandbox_instrument(
-            token, json.dumps(manifest), terms, 12
-        )
+        return await verify_tbank_sandbox_instrument(token, json.dumps(manifest), terms, 12)
 
     verified = asyncio.run(verify())
     journal = out / "orders.journal"
+
     execution = TBankSandboxExecutionClientConfig(
         account, token, journal, [verified], terms, timeout_secs=12
     )
+
     if not journal.exists():
         if phase != "buy":
             raise RuntimeError("cannot recover a missing execution journal")
         execution.create_journal()
     records = [json.loads(row) for row in journal.read_text().splitlines()]
-    states = {
-        row["Observe"]["request_id"]: row["Observe"]
-        for row in records
-        if "Observe" in row
-    }
+    states = {row["Observe"]["request_id"]: row["Observe"] for row in records if "Observe" in row}
     intents = [row["Submit"] for row in records if "Submit" in row]
+
     if any(
         states.get(order["request_id"], {}).get("status")
         not in {
@@ -325,13 +311,10 @@ def run_live(out, token, postgres, phase, observe, wait_secs=0):
         }
         for order in intents
     ):
-        raise RuntimeError(
-            "an unresolved submission requires recovery before this phase"
-        )
-    retained = [
-        order for order in intents if states[order["request_id"]]["lots_executed"] == 1
-    ]
+        raise RuntimeError("an unresolved submission requires recovery before this phase")
+    retained = [order for order in intents if states[order["request_id"]]["lots_executed"] == 1]
     actual = [order["side"] for order in retained]
+
     if phase == "reconcile":
         permitted = (["BUY"], ["BUY", "SELL"])
     else:
@@ -339,14 +322,17 @@ def run_live(out, token, postgres, phase, observe, wait_secs=0):
         if observe:
             expected.append(phase.upper())
         permitted = (expected,)
+
     if actual not in permitted:
         raise RuntimeError("existing journal requires investigation before this phase")
+
     bars = RussianBarMapping(
         BarType.from_str(f"{mapping['instrument']}-1-MINUTE-LAST-EXTERNAL"),
         mapping["price_precision"],
         mapping["size_precision"],
         str(mapping["lot_size"]),
     )
+
     data = TBankDataClientConfig([(bars, mapping["uid"])], "sandbox", token, 12)
     node = (
         LiveNode.builder(
@@ -392,25 +378,22 @@ def audit(out, phase, native, label=None):
     if native is None or load(out, f"{label}-orders").get("orders"):
         raise RuntimeError("missing terminal native state or active broker orders")
     broker_money = {
-        item["currency"].upper(): exact(item)
-        for item in positions["money"]
-        if exact(item)
+        item["currency"].upper(): exact(item) for item in positions["money"] if exact(item)
     }
     native_money = {
-        currency: Decimal(amount)
-        for currency, amount in native["money"].items()
-        if Decimal(amount)
+        currency: Decimal(amount) for currency, amount in native["money"].items() if Decimal(amount)
     }
-    if phase in {"sell", "restart"} and any(
-        exact(item) for item in positions.get("blocked", [])
-    ):
+
+    if phase in {"sell", "restart"} and any(exact(item) for item in positions.get("blocked", [])):
         raise RuntimeError("closing snapshot retains broker cash encumbrance")
+
     if "blocked" in native:
         broker_blocked = {
             item["currency"].upper(): exact(item)
             for item in positions.get("blocked", [])
             if exact(item)
         }
+
         if broker_blocked != {
             currency: Decimal(amount) for currency, amount in native["blocked"].items()
         }:
@@ -422,21 +405,23 @@ def audit(out, phase, native, label=None):
     )
     holdings = [row for row in broker_rows if row["instrumentUid"] == mapping["uid"]]
     broker_units = sum((Decimal(row["balance"]) for row in holdings), Decimal(0))
+
     if kind in {"currency", "metal"}:
         asset = load(out, "instrument")["nominal"]["currency"].upper()
         broker_units = broker_money.get(asset, Decimal(0))
+
     if phase == "reconcile":
         permitted_units = {Decimal(0), Decimal(mapping["lot_size"])}
     else:
-        permitted_units = {
-            Decimal(mapping["lot_size"]) if phase == "buy" else Decimal(0)
-        }
+        permitted_units = {Decimal(mapping["lot_size"]) if phase == "buy" else Decimal(0)}
+
     if (
         broker_money != native_money
         or broker_units != Decimal(native["position"])
         or broker_units not in permitted_units
     ):
         raise RuntimeError(f"broker and native cash or positions differ at {phase}")
+
     if "tbank.futures_margin.v1" in native and not broker_units:
         # A flat scoped account has no changing mark on an open contract.
         portfolio = load(out, f"{label}-portfolio")
@@ -446,10 +431,12 @@ def audit(out, phase, native, label=None):
         ):
             quotation = portfolio.get(broker_field)
             margin = native["tbank.futures_margin.v1"][native_field]
+
             if (None if quotation is None else exact(quotation).scaleb(9)) != (
                 None if margin is None else Decimal(margin)
             ):
                 raise RuntimeError("native variation margin differs from broker")
+
     if phase in {"restart", "reconcile"}:
         if native["fill"] is not None:
             raise RuntimeError("unexpected new fill during restart")
@@ -458,8 +445,10 @@ def audit(out, phase, native, label=None):
             fills.append(load(out, "sell-native")["fill"])
     else:
         fills = [native["fill"]]
+
     if any(fill is None for fill in fills):
         raise RuntimeError("missing native fill event")
+
     if len({fill["trade"] for fill in fills}) != len(fills):
         raise RuntimeError("duplicate trade across native orders")
     operations = load(out, f"{label}-operations")
@@ -471,43 +460,41 @@ def audit(out, phase, native, label=None):
         for row in operations["items"]
         for trade in row.get("tradesInfo", {}).get("trades", [])
     }
+
     for key, evidence in native.get("tbank.lifecycle.v1", {}).items():
         source, identity = key.split(":", 1)
         if source == "trade":
             row = by_trade[identity]
             if exact(row["accruedInt"]).scaleb(9) != Decimal(
                 evidence["accrued_interest_nanos"]
-            ) or exact(row["payment"]).scaleb(9) != Decimal(
-                evidence["dirty_payment_nanos"]
-            ):
-                raise RuntimeError(
-                    "recorded bond acquisition or sale differs from broker"
-                )
+            ) or exact(row["payment"]).scaleb(9) != Decimal(evidence["dirty_payment_nanos"]):
+                raise RuntimeError("recorded bond acquisition or sale differs from broker")
         else:
             row = by_id[identity]
-            if row["type"] != evidence["type"] or exact(row["payment"]).scaleb(
-                9
-            ) != Decimal(evidence["amount_nanos"]):
+            if row["type"] != evidence["type"] or exact(row["payment"]).scaleb(9) != Decimal(
+                evidence["amount_nanos"]
+            ):
                 raise RuntimeError("recorded lifecycle posting differs from broker")
+
     for fill in fills:
         (trade,) = [op for op in operations["items"] if op["id"] == fill["venue_order"]]
         (execution,) = trade["tradesInfo"]["trades"]
         wire = exact(execution["price"])
         if kind == "bond":
             wire = wire * 100 / exact(load(out, "instrument")["nominal"])
+
         if execution["num"] != fill["trade"] or (
             Decimal(execution["quantity"]),
             wire,
         ) != (Decimal(fill["quantity"]), Decimal(fill["price"])):
-            raise RuntimeError(
-                "native trade identity or economics differ from executed operation"
-            )
+            raise RuntimeError("native trade identity or economics differ from executed operation")
         (fee,) = [
             op
             for op in operations["items"]
             if op.get("parentOperationId") == trade["id"]
             and op["type"] == "OPERATION_TYPE_BROKER_FEE"
         ]
+
         if -exact(fee["payment"]) != Decimal(fill["fee"]):
             raise RuntimeError("native fill commission differs from broker debit")
     print(json.dumps({"phase": phase, **native}), flush=True)
@@ -515,13 +502,9 @@ def audit(out, phase, native, label=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "phase", choices=("init", "buy", "sell", "restart", "reconcile", "replay")
-    )
+    parser.add_argument("phase", choices=("init", "buy", "sell", "restart", "reconcile", "replay"))
     parser.add_argument("output", type=Path)
-    parser.add_argument(
-        "--kind", choices=("bond", "currency", "metal", "future", "option")
-    )
+    parser.add_argument("--kind", choices=("bond", "currency", "metal", "future", "option"))
     parser.add_argument("--ticker")
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--postgres", type=Path)
@@ -533,13 +516,14 @@ def main():
         args.phase not in {"reconcile", "replay"}
         or not re.fullmatch(r"reconcile-[a-zA-Z0-9-]+", args.label)
     ):
-        parser.error(
-            "--label requires reconcile or replay and a name such as reconcile-followup"
-        )
+        parser.error("--label requires reconcile or replay and a name such as reconcile-followup")
+
     if args.observe and args.phase not in {"buy", "sell"}:
         parser.error("--observe requires buy or sell")
+
     if args.wait_secs < 0 or (args.wait_secs and args.phase != "reconcile"):
         parser.error("--wait-secs requires reconcile and a nonnegative duration")
+
     if args.phase == "replay":
         if args.label is not None:
             audit(
@@ -549,6 +533,7 @@ def main():
                 args.label,
             )
             return
+
         for phase in ("buy", "sell", "restart"):
             audit(args.output, phase, load(args.output, f"{phase}-native"))
         return

@@ -85,8 +85,17 @@ use crate::{
 
 const CALLBACK_DRAIN_BUDGET: usize = 1024;
 
+type FuturesRouteEvidence = Rc<
+    dyn Fn(
+        &nautilus_common::messages::execution::SubmitOrder,
+        UnixNanos,
+    ) -> anyhow::Result<(
+        nautilus_model::financial::VariationFormula,
+        nautilus_model::financial::ExactMoney,
+    )>,
+>;
 type MixedStrategyMemory = Vec<(StrategyId, IndexMap<String, Vec<u8>>)>;
- 
+
 /// Runtime and explicit user-owned strategy memory at one checkpoint boundary.
 /// Subscriptions and timers must be recreated by recovery-aware startup code.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -99,7 +108,6 @@ struct MixedStrategyCheckpoint {
     runtime_digest: String,
     strategies: MixedStrategyMemory,
 }
-
 
 /// Explicit strategy-side handle for an isolated dated futures venue.
 /// The normal generic order cache is deliberately not mutated by this API.
@@ -115,7 +123,9 @@ pub struct FuturesRuntimeCommands {
 
 impl Debug for FuturesRuntimeCommands {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FuturesRuntimeCommands").field("lane", &self.lane).finish_non_exhaustive()
+        f.debug_struct("FuturesRuntimeCommands")
+            .field("lane", &self.lane)
+            .finish_non_exhaustive()
     }
 }
 
@@ -125,13 +135,25 @@ impl FuturesRuntimeCommands {
     ///
     /// # Errors
     /// Rejects unsupported commands, risk limits, unavailable state or wallet drift.
-    pub fn submit(&self, command: &nautilus_common::messages::execution::SubmitOrder,
+    pub fn submit(
+        &self,
+        command: &nautilus_common::messages::execution::SubmitOrder,
         formula: nautilus_model::financial::VariationFormula,
-        fee_bound: nautilus_model::financial::ExactMoney) -> anyhow::Result<()> {
-        let clock = self.clock.upgrade().ok_or_else(|| anyhow::anyhow!("futures clock dropped"))?;
+        fee_bound: nautilus_model::financial::ExactMoney,
+    ) -> anyhow::Result<()> {
+        let clock = self
+            .clock
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("futures clock dropped"))?;
         let now = clock.try_borrow()?.timestamp_ns();
-        let risk = self.risk.upgrade().ok_or_else(|| anyhow::anyhow!("futures risk engine dropped"))?;
-        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("futures exchange dropped"))?;
+        let risk = self
+            .risk
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("futures risk engine dropped"))?;
+        let exchange = self
+            .exchange
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("futures exchange dropped"))?;
         // Obtain the exchange before staging so a reentrant command cannot
         // leave a pending transaction that was never offered to the wallet.
         let venue = exchange.try_borrow_mut()?;
@@ -139,7 +161,8 @@ impl FuturesRuntimeCommands {
         venue.set_clock_time(now);
         let update = {
             let mut risk = risk.try_borrow_mut()?;
-            self.module.stage_runtime_submit(&mut risk, &self.lane, command, formula, fee_bound, now)?
+            self.module
+                .stage_runtime_submit(&mut risk, &self.lane, command, formula, fee_bound, now)?
         };
         Self::commit(&self.module, &venue, &update)?;
         drop(venue);
@@ -148,24 +171,40 @@ impl FuturesRuntimeCommands {
 
     // RiskEngine already holds its own mutable borrow on standard dispatch.
     // Never reborrow it or publish strategy events until the command drain.
-    fn submit_from_risk(&self, risk: &mut nautilus_risk::engine::RiskEngine,
+    fn submit_from_risk(
+        &self,
+        risk: &mut nautilus_risk::engine::RiskEngine,
         command: &nautilus_common::messages::execution::SubmitOrder,
         formula: nautilus_model::financial::VariationFormula,
-        fee_bound: nautilus_model::financial::ExactMoney) -> anyhow::Result<()> {
+        fee_bound: nautilus_model::financial::ExactMoney,
+    ) -> anyhow::Result<()> {
         let now = risk.clock().try_borrow()?.timestamp_ns();
-        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("futures exchange dropped"))?;
+        let exchange = self
+            .exchange
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("futures exchange dropped"))?;
         let venue = exchange.try_borrow_mut()?;
         venue.check_callback_error()?;
         venue.set_clock_time(now);
-        let update = self.module.stage_runtime_submit(risk, &self.lane, command, formula, fee_bound, now)?;
+        let update = self
+            .module
+            .stage_runtime_submit(risk, &self.lane, command, formula, fee_bound, now)?;
         Self::commit(&self.module, &venue, &update)
     }
 
-    fn cancel_from_execution(&self, command: &nautilus_common::messages::execution::CancelOrder)
-        -> anyhow::Result<()> {
-        let clock = self.clock.upgrade().ok_or_else(|| anyhow::anyhow!("futures clock dropped"))?;
+    fn cancel_from_execution(
+        &self,
+        command: &nautilus_common::messages::execution::CancelOrder,
+    ) -> anyhow::Result<()> {
+        let clock = self
+            .clock
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("futures clock dropped"))?;
         let now = clock.try_borrow()?.timestamp_ns();
-        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("futures exchange dropped"))?;
+        let exchange = self
+            .exchange
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("futures exchange dropped"))?;
         let venue = exchange.try_borrow_mut()?;
         venue.check_callback_error()?;
         venue.set_clock_time(now);
@@ -176,10 +215,19 @@ impl FuturesRuntimeCommands {
     /// Cancel an outstanding reservation, synchronizing released collateral.
     /// # Errors
     /// Rejects unknown ownership, expired command or wallet drift.
-    pub fn cancel(&self, command: &nautilus_common::messages::execution::CancelOrder) -> anyhow::Result<()> {
-        let clock = self.clock.upgrade().ok_or_else(|| anyhow::anyhow!("futures clock dropped"))?;
+    pub fn cancel(
+        &self,
+        command: &nautilus_common::messages::execution::CancelOrder,
+    ) -> anyhow::Result<()> {
+        let clock = self
+            .clock
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("futures clock dropped"))?;
         let now = clock.try_borrow()?.timestamp_ns();
-        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("futures exchange dropped"))?;
+        let exchange = self
+            .exchange
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("futures exchange dropped"))?;
         let venue = exchange.try_borrow_mut()?;
         venue.check_callback_error()?;
         venue.set_clock_time(now);
@@ -189,19 +237,23 @@ impl FuturesRuntimeCommands {
         self.module.publish_committed_notifications()
     }
 
-    fn commit(module: &crate::modules::dated_futures_clearing::DatedFuturesClearingModule,
-        venue: &SimulatedExchange, update: &crate::modules::IsolatedFuturesWalletUpdate) -> anyhow::Result<()> {
+    fn commit(
+        module: &crate::modules::dated_futures_clearing::DatedFuturesClearingModule,
+        venue: &SimulatedExchange,
+        update: &crate::modules::IsolatedFuturesWalletUpdate,
+    ) -> anyhow::Result<()> {
         use crate::modules::{AccountAdjustmentError, AccountAdjustmentOutcome, SimulationModule};
         let result = venue.apply_isolated_futures_wallet(update);
         let outcome = match &result {
             Ok(()) => AccountAdjustmentOutcome::Applied,
-            Err(e) => AccountAdjustmentOutcome::Failed(AccountAdjustmentError::AccountStateGeneration(e.to_string())),
+            Err(e) => AccountAdjustmentOutcome::Failed(
+                AccountAdjustmentError::AccountStateGeneration(e.to_string()),
+            ),
         };
         let ack = module.acknowledge(&[outcome]);
         result.and(ack)
     }
 }
-
 
 /// Explicit callback-side mixed runtime handle. It deliberately does not
 /// route generic native order events or create generic native positions.
@@ -216,7 +268,9 @@ pub struct MixedRuntimeCommands {
 
 impl Debug for MixedRuntimeCommands {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MixedRuntimeCommands").field("lane", &self.lane).finish_non_exhaustive()
+        f.debug_struct("MixedRuntimeCommands")
+            .field("lane", &self.lane)
+            .finish_non_exhaustive()
     }
 }
 
@@ -226,34 +280,55 @@ impl MixedRuntimeCommands {
     ///
     /// # Errors
     /// Rejects invalid command, inactive runtime, risk or wallet mismatch.
-    pub fn submit(&self, command: &nautilus_common::messages::execution::SubmitOrder,
+    pub fn submit(
+        &self,
+        command: &nautilus_common::messages::execution::SubmitOrder,
         treatment: crate::modules::dated_mixed::MixedRuntimeTreatment,
-        fee_bound: nautilus_model::financial::ExactMoney) -> anyhow::Result<()> {
-        let clock = self.clock.upgrade().ok_or_else(|| anyhow::anyhow!("mixed clock dropped"))?;
+        fee_bound: nautilus_model::financial::ExactMoney,
+    ) -> anyhow::Result<()> {
+        let clock = self
+            .clock
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("mixed clock dropped"))?;
         let now = clock.try_borrow()?.timestamp_ns();
-        let risk = self.risk.upgrade().ok_or_else(|| anyhow::anyhow!("mixed risk engine dropped"))?;
-        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        let risk = self
+            .risk
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("mixed risk engine dropped"))?;
+        let exchange = self
+            .exchange
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
         let venue = exchange.try_borrow_mut()?;
         venue.check_callback_error()?;
         venue.set_clock_time(now);
         let update = {
             let mut risk = risk.try_borrow_mut()?;
-            self.module.stage_runtime_submit(&mut risk, &self.lane, command, treatment, fee_bound, now)?
+            self.module
+                .stage_runtime_submit(&mut risk, &self.lane, command, treatment, fee_bound, now)?
         };
         self.commit(&venue, &update)
     }
 
     // Risk already holds its mutable borrow during normal strategy dispatch.
-    fn submit_from_risk(&self, risk: &mut nautilus_risk::engine::RiskEngine,
+    fn submit_from_risk(
+        &self,
+        risk: &mut nautilus_risk::engine::RiskEngine,
         command: &nautilus_common::messages::execution::SubmitOrder,
         treatment: crate::modules::dated_mixed::MixedRuntimeTreatment,
-        fee_bound: nautilus_model::financial::ExactMoney) -> anyhow::Result<()> {
+        fee_bound: nautilus_model::financial::ExactMoney,
+    ) -> anyhow::Result<()> {
         let now = risk.clock().try_borrow()?.timestamp_ns();
-        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        let exchange = self
+            .exchange
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
         let venue = exchange.try_borrow_mut()?;
         venue.check_callback_error()?;
         venue.set_clock_time(now);
-        let update = self.module.stage_runtime_submit(risk, &self.lane, command, treatment, fee_bound, now)?;
+        let update = self
+            .module
+            .stage_runtime_submit(risk, &self.lane, command, treatment, fee_bound, now)?;
         self.commit(&venue, &update)
     }
 
@@ -261,10 +336,19 @@ impl MixedRuntimeCommands {
     ///
     /// # Errors
     /// Rejects wrong owner, unavailable state or wallet mismatch.
-    pub fn cancel(&self, command: &nautilus_common::messages::execution::CancelOrder) -> anyhow::Result<()> {
-        let clock = self.clock.upgrade().ok_or_else(|| anyhow::anyhow!("mixed clock dropped"))?;
+    pub fn cancel(
+        &self,
+        command: &nautilus_common::messages::execution::CancelOrder,
+    ) -> anyhow::Result<()> {
+        let clock = self
+            .clock
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("mixed clock dropped"))?;
         let now = clock.try_borrow()?.timestamp_ns();
-        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        let exchange = self
+            .exchange
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
         let venue = exchange.try_borrow_mut()?;
         venue.check_callback_error()?;
         venue.set_clock_time(now);
@@ -278,12 +362,21 @@ impl MixedRuntimeCommands {
     /// # Errors
     /// Rejects dropped runtime, queued venue commands or incomplete boundaries.
     pub fn capture_checkpoint(&self) -> anyhow::Result<(Vec<u8>, String)> {
-        let clock = self.clock.upgrade().ok_or_else(|| anyhow::anyhow!("mixed clock dropped"))?;
+        let clock = self
+            .clock
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("mixed clock dropped"))?;
         let at = clock.try_borrow()?.timestamp_ns();
-        let exchange = self.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        let exchange = self
+            .exchange
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
         let venue = exchange.try_borrow()?;
         venue.check_callback_error()?;
-        anyhow::ensure!(!venue.has_pending_commands(at), "mixed checkpoint has pending venue commands");
+        anyhow::ensure!(
+            !venue.has_pending_commands(at),
+            "mixed checkpoint has pending venue commands"
+        );
         self.module.capture_runtime_checkpoint(at)
     }
 
@@ -292,18 +385,29 @@ impl MixedRuntimeCommands {
     ///
     /// # Errors
     /// Rejects invalid packages and incompatible financial or mirror state.
-    pub fn verify_checkpoint(&self, bytes: &[u8], digest: &str,
-        revision: u64, at: UnixNanos) -> anyhow::Result<()> {
-        self.module.verify_runtime_checkpoint(bytes, digest, revision, at)
+    pub fn verify_checkpoint(
+        &self,
+        bytes: &[u8],
+        digest: &str,
+        revision: u64,
+        at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        self.module
+            .verify_runtime_checkpoint(bytes, digest, revision, at)
     }
 
-    fn commit(&self, venue: &SimulatedExchange, update: &crate::modules::IsolatedFuturesWalletUpdate)
-        -> anyhow::Result<()> {
+    fn commit(
+        &self,
+        venue: &SimulatedExchange,
+        update: &crate::modules::IsolatedFuturesWalletUpdate,
+    ) -> anyhow::Result<()> {
         use crate::modules::{AccountAdjustmentError, AccountAdjustmentOutcome, SimulationModule};
         let result = venue.apply_isolated_futures_wallet(update);
         let outcome = match &result {
             Ok(()) => AccountAdjustmentOutcome::Applied,
-            Err(error) => AccountAdjustmentOutcome::Failed(AccountAdjustmentError::AccountStateGeneration(error.to_string())),
+            Err(error) => AccountAdjustmentOutcome::Failed(
+                AccountAdjustmentError::AccountStateGeneration(error.to_string()),
+            ),
         };
         let ack = self.module.acknowledge(&[outcome]);
         result.and(ack)
@@ -322,6 +426,10 @@ impl MixedRuntimeCommands {
 /// - Realistic order matching and execution simulation.
 /// - Strategy and portfolio performance analysis.
 /// - Transition from backtesting to live trading.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent runtime flags control unrelated execution policies"
+)]
 pub struct BacktestEngine {
     kernel: NautilusKernel,
     instance_id: UUID4,
@@ -541,21 +649,28 @@ impl BacktestEngine {
     /// # Errors
     /// Rejects invalid configuration, a previously started run or duplicate venue.
     pub fn add_historical_futures_replay(
-        &mut self, config: crate::modules::dated_futures_clearing::HistoricalFuturesReplayConfig,
+        &mut self,
+        config: crate::modules::dated_futures_clearing::HistoricalFuturesReplayConfig,
     ) -> anyhow::Result<()> {
         use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+
         use crate::modules::SimulationModuleHandle;
-        anyhow::ensure!(self.run_id.is_none(), "configure historical futures replay before running");
+        anyhow::ensure!(
+            self.run_id.is_none(),
+            "configure historical futures replay before running"
+        );
         let venue = config.venue;
         let (module, _) = config.build()?;
         let balances = module.starting_balances()?;
-        let config = SimulatedVenueConfig::builder().venue(venue)
+        let config = SimulatedVenueConfig::builder()
+            .venue(venue)
             .oms_type(nautilus_model::enums::OmsType::Netting)
             .account_type(nautilus_model::enums::AccountType::Margin)
             .book_type(BookType::L1_MBP)
             .starting_balances(balances)
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::from_rc(Rc::new(module))]).build()?;
+            .modules(vec![SimulationModuleHandle::from_rc(Rc::new(module))])
+            .build()?;
         self.add_venue(config)
     }
 
@@ -564,7 +679,8 @@ impl BacktestEngine {
     /// # Errors
     /// Rejects invalid configuration, a previously started run or duplicate venue.
     pub fn add_historical_mixed_replay(
-        &mut self, config: crate::modules::dated_mixed::MixedReplayConfig,
+        &mut self,
+        config: crate::modules::dated_mixed::MixedReplayConfig,
     ) -> anyhow::Result<()> {
         self.install_mixed_replay(config).map(|_| ())
     }
@@ -577,27 +693,33 @@ impl BacktestEngine {
     /// Rejects invalid configuration, existing checkpoint state or venue conflicts.
     #[cfg(unix)]
     pub fn add_checkpointed_historical_mixed_replay(
-        &mut self, config: crate::modules::dated_mixed::MixedReplayConfig,
+        &mut self,
+        config: crate::modules::dated_mixed::MixedReplayConfig,
         directory: std::path::PathBuf,
     ) -> anyhow::Result<()> {
         use crate::modules::dated_mixed::DatedMixedModule;
         let venue = config.venue;
-        anyhow::ensure!(self.run_id.is_none() && !self.venues.contains_key(&venue),
-            "configure checkpointed mixed replay before running on a fresh venue");
+        anyhow::ensure!(
+            self.run_id.is_none() && !self.venues.contains_key(&venue),
+            "configure checkpointed mixed replay before running on a fresh venue"
+        );
         let module = Rc::new(DatedMixedModule::new(config)?);
         module.enable_financial_checkpoints(directory)?;
         self.install_mixed_module(venue, module).map(|_| ())
     }
 
     /// Verify and advance an isolated historical checkpoint using the supplied
-    /// configuration without mutating a BacktestEngine or native cache.
+    /// configuration without mutating a `BacktestEngine` or native cache.
     ///
     /// # Errors
     /// Rejects invalid configuration, checkpoint or nonconsecutive boundaries.
     pub fn advance_historical_mixed_checkpoint(
         config: crate::modules::dated_mixed::MixedReplayConfig,
-        bytes: &[u8], digest: &str, revision: u64,
-        at: UnixNanos, next_at: UnixNanos,
+        bytes: &[u8],
+        digest: &str,
+        revision: u64,
+        at: UnixNanos,
+        next_at: UnixNanos,
     ) -> anyhow::Result<(Vec<u8>, String)> {
         let module = crate::modules::dated_mixed::DatedMixedModule::new(config)?;
         module.advance_core_checkpoint(bytes, digest, revision, at, next_at)
@@ -611,9 +733,13 @@ impl BacktestEngine {
     #[cfg(unix)]
     pub fn resume_historical_mixed_checkpoint(
         config: crate::modules::dated_mixed::MixedReplayConfig,
-        directory: &std::path::Path, minimum_generation: u64, max_steps: usize,
-    ) -> anyhow::Result<(crate::modules::dated_mixed::MixedCoreHead,
-        crate::modules::dated_mixed::MixedRunReport)> {
+        directory: &std::path::Path,
+        minimum_generation: u64,
+        max_steps: usize,
+    ) -> anyhow::Result<(
+        crate::modules::dated_mixed::MixedCoreHead,
+        crate::modules::dated_mixed::MixedRunReport,
+    )> {
         let module = crate::modules::dated_mixed::DatedMixedModule::new(config)?;
         module.resume_latest_core(directory, minimum_generation, max_steps)
     }
@@ -621,15 +747,27 @@ impl BacktestEngine {
     /// JSON interface to bounded historical recovery, using the existing exact
     /// report schema and decimal-string checkpoint counters.
     #[cfg(unix)]
-    pub fn resume_historical_mixed_checkpoint_json(config_json: &str,
-        directory: &std::path::Path, minimum_generation: u64, max_steps: usize)
-        -> anyhow::Result<String> {
+    /// # Errors
+    /// Returns an error if the operation encounters invalid checkpoint data, mismatched source
+    /// lineage, or failed replay.
+    pub fn resume_historical_mixed_checkpoint_json(
+        config_json: &str,
+        directory: &std::path::Path,
+        minimum_generation: u64,
+        max_steps: usize,
+    ) -> anyhow::Result<String> {
         use crate::modules::dated_mixed::HistoricalMixedReplayConfig;
-        anyhow::ensure!(config_json.len() <= 128 * 1024 * 1024,
-            "historical mixed configuration size limit exceeded");
+        anyhow::ensure!(
+            config_json.len() <= 128 * 1024 * 1024,
+            "historical mixed configuration size limit exceeded"
+        );
         let wire: HistoricalMixedReplayConfig = serde_json::from_str(config_json)?;
         let (head, report) = Self::resume_historical_mixed_checkpoint(
-            wire.into_config()?, directory, minimum_generation, max_steps)?;
+            wire.into_config()?,
+            directory,
+            minimum_generation,
+            max_steps,
+        )?;
         Ok(serde_json::to_string(&serde_json::json!({
             "schema": "nautilus-mixed-recovery/v1",
             "head": {
@@ -644,19 +782,32 @@ impl BacktestEngine {
     }
 
     /// Configure an explicit mixed strategy callback lane. Generic Strategy
-    /// submit_order routing remains disabled until order mirrors are installed.
+    /// `submit_order` routing remains disabled until order mirrors are installed.
     ///
     /// # Errors
     /// Rejects invalid owner, duplicate venue or incompatible replay configuration.
-    pub fn add_mixed_runtime_replay(&mut self, config: crate::modules::dated_mixed::MixedReplayConfig,
-        lane: nautilus_common::messages::execution::futures::FuturesCommandLane)
-        -> anyhow::Result<MixedRuntimeCommands> {
-        anyhow::ensure!(lane.trader_id == self.config.trader_id(), "mixed runtime trader mismatch");
+    pub fn add_mixed_runtime_replay(
+        &mut self,
+        config: crate::modules::dated_mixed::MixedReplayConfig,
+        lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
+    ) -> anyhow::Result<MixedRuntimeCommands> {
+        anyhow::ensure!(
+            lane.trader_id == self.config.trader_id(),
+            "mixed runtime trader mismatch"
+        );
         let venue = config.venue;
         let module = self.install_mixed_replay(config)?;
-        let exchange = self.venues.get(&venue).ok_or_else(|| anyhow::anyhow!("missing installed mixed venue"))?;
-        Ok(MixedRuntimeCommands { module, exchange: Rc::downgrade(exchange),
-            risk: Rc::downgrade(&self.kernel.risk_engine), clock: Rc::downgrade(&self.kernel.clock), lane })
+        let exchange = self
+            .venues
+            .get(&venue)
+            .ok_or_else(|| anyhow::anyhow!("missing installed mixed venue"))?;
+        Ok(MixedRuntimeCommands {
+            module,
+            exchange: Rc::downgrade(exchange),
+            risk: Rc::downgrade(&self.kernel.risk_engine),
+            clock: Rc::downgrade(&self.kernel.clock),
+            lane,
+        })
     }
 
     /// Attach native order mirrors to an installed explicit mixed runtime.
@@ -664,16 +815,37 @@ impl BacktestEngine {
     ///
     /// # Errors
     /// Rejects incompatible definitions, cache ownership or running engine.
-    pub fn register_mixed_runtime_cache(&mut self, runtime: &MixedRuntimeCommands,
-        definitions: Vec<InstrumentAny>) -> anyhow::Result<()> {
-        anyhow::ensure!(self.run_id.is_none(), "register mixed mirrors before running");
-        let venue = runtime.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
-        anyhow::ensure!(self.venues.values().any(|exchange| Rc::ptr_eq(exchange, &venue)),
-            "mixed runtime belongs to a different engine");
+    pub fn register_mixed_runtime_cache(
+        &mut self,
+        runtime: &MixedRuntimeCommands,
+        definitions: Vec<InstrumentAny>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.run_id.is_none(),
+            "register mixed mirrors before running"
+        );
+        let venue = runtime
+            .exchange
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        anyhow::ensure!(
+            self.venues
+                .values()
+                .any(|exchange| Rc::ptr_eq(exchange, &venue)),
+            "mixed runtime belongs to a different engine"
+        );
         let handle: Rc<dyn crate::modules::SimulationModule> = runtime.module.clone();
-        anyhow::ensure!(venue.borrow().contains_module(&handle), "mixed runtime module not installed");
-        let ids = runtime.module.attach_runtime_cache(self.kernel.cache.clone(), definitions)?;
-        self.kernel.portfolio.borrow().register_dated_mixed_observations(runtime.module.account_id(), &ids)?;
+        anyhow::ensure!(
+            venue.borrow().contains_module(&handle),
+            "mixed runtime module not installed"
+        );
+        let ids = runtime
+            .module
+            .attach_runtime_cache(self.kernel.cache.clone(), definitions)?;
+        self.kernel
+            .portfolio
+            .borrow()
+            .register_dated_mixed_observations(runtime.module.account_id(), &ids)?;
         Ok(())
     }
 
@@ -686,96 +858,210 @@ impl BacktestEngine {
     /// # Errors
     /// Rejects nonfresh engines, unsupported runtime owners or invalid recovery.
     /// If owner initialization has begun and recovery fails, reset is required.
-    pub fn run_recovered_mixed_runtime(&mut self, runtime: &MixedRuntimeCommands,
-        bytes: &[u8], digest: &str, revision: u64, at: UnixNanos, end: UnixNanos,
-        run_config_id: Option<String>) -> anyhow::Result<()> {
-        self.run_recovered_mixed_runtime_inner(runtime, bytes, digest, revision, at, end,
-            run_config_id, None)
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the existing runtime continuation takes explicit recovery, clock, and run controls"
+    )]
+    pub fn run_recovered_mixed_runtime(
+        &mut self,
+        runtime: &MixedRuntimeCommands,
+        bytes: &[u8],
+        digest: &str,
+        revision: u64,
+        at: UnixNanos,
+        end: UnixNanos,
+        run_config_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.run_recovered_mixed_runtime_inner(
+            runtime,
+            bytes,
+            digest,
+            revision,
+            at,
+            end,
+            run_config_id,
+            None,
+        )
     }
 
     /// Capture strategy-owned memory with the native runtime at a caller-established
     /// quiescent boundary. Save callbacks must be side-effect free. Strategy startup
     /// must recreate subscriptions and timers and must not duplicate historical orders.
-    pub fn capture_mixed_strategy_checkpoint(&self, runtime: &MixedRuntimeCommands,
-        revision: u64) -> anyhow::Result<(Vec<u8>, String)> {
-        anyhow::ensure!(self.run_id.is_some() && self.run_finished.is_none()
-            && !self.mixed_recovery_failed && self.venues.len() == 1 && self.data_len == 0
-            && data_cmd_queue_is_empty() && trading_cmd_queue_is_empty(),
-            "mixed strategy checkpoint requires an active quiescent scheduled engine");
-        let exchange = runtime.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
-        anyhow::ensure!(self.venues.values().any(|venue| Rc::ptr_eq(venue, &exchange)),
-            "mixed runtime does not belong to this engine");
+    ///
+    /// # Errors
+    /// Returns an error if the operation encounters an active or inconsistent runtime checkpoint or
+    /// a failed strategy state callback.
+    pub fn capture_mixed_strategy_checkpoint(
+        &self,
+        runtime: &MixedRuntimeCommands,
+        revision: u64,
+    ) -> anyhow::Result<(Vec<u8>, String)> {
+        anyhow::ensure!(
+            self.run_id.is_some()
+                && self.run_finished.is_none()
+                && !self.mixed_recovery_failed
+                && self.venues.len() == 1
+                && self.data_len == 0
+                && data_cmd_queue_is_empty()
+                && trading_cmd_queue_is_empty(),
+            "mixed strategy checkpoint requires an active quiescent scheduled engine"
+        );
+        let exchange = runtime
+            .exchange
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        anyhow::ensure!(
+            self.venues
+                .values()
+                .any(|venue| Rc::ptr_eq(venue, &exchange)),
+            "mixed runtime does not belong to this engine"
+        );
         let at = self.kernel.clock.try_borrow()?.timestamp_ns();
         let (bytes, digest) = runtime.capture_checkpoint()?;
         runtime.verify_checkpoint(&bytes, &digest, revision, at)?;
-        let strategies = nautilus_system::trader::Trader::capture_backtest_strategy_state(&self.kernel.trader)?;
-        anyhow::ensure!(data_cmd_queue_is_empty() && trading_cmd_queue_is_empty(),
-            "strategy save callback queued commands");
+        let strategies =
+            nautilus_system::trader::Trader::capture_backtest_strategy_state(&self.kernel.trader)?;
+        anyhow::ensure!(
+            data_cmd_queue_is_empty() && trading_cmd_queue_is_empty(),
+            "strategy save callback queued commands"
+        );
         let (after, after_digest) = runtime.capture_checkpoint()?;
-        anyhow::ensure!(after == bytes && after_digest == digest,
-            "strategy save callback changed mixed runtime");
-        let package = MixedStrategyCheckpoint { version: 1, at, revision, runtime: bytes,
-            runtime_digest: digest, strategies };
+        anyhow::ensure!(
+            after == bytes && after_digest == digest,
+            "strategy save callback changed mixed runtime"
+        );
+        let package = MixedStrategyCheckpoint {
+            version: 1,
+            at,
+            revision,
+            runtime: bytes,
+            runtime_digest: digest,
+            strategies,
+        };
         let bytes = serde_json::to_vec(&package)?;
-        anyhow::ensure!(bytes.len() <= 1536 * 1024 * 1024, "mixed strategy checkpoint too large");
+        anyhow::ensure!(
+            bytes.len() <= 1536 * 1024 * 1024,
+            "mixed strategy checkpoint too large"
+        );
         let digest = blake3::hash(&bytes).to_hex().to_string();
         Ok((bytes, digest))
     }
 
     /// Resume a checkpoint with explicitly recovery-aware strategies. Strategy
-    /// load callbacks run before on_start; on_start must recreate future-only
+    /// load callbacks run before `on_start`; `on_start` must recreate future-only
     /// subscriptions and timers. Arbitrary callback or timer images are not supported.
-    pub fn run_recovered_mixed_strategy(&mut self, runtime: &MixedRuntimeCommands,
-        bytes: &[u8], digest: &str, revision: u64, at: UnixNanos, end: UnixNanos,
-        run_config_id: Option<String>) -> anyhow::Result<()> {
-        anyhow::ensure!(bytes.len() <= 1536 * 1024 * 1024
-            && blake3::hash(bytes).to_hex().as_str() == digest,
-            "mixed strategy checkpoint size or digest mismatch");
+    ///
+    /// # Errors
+    /// Returns an error if the operation encounters an incompatible checkpoint, strategy state, or
+    /// execution continuation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the existing restart API keeps recovery identity and run controls explicit"
+    )]
+    pub fn run_recovered_mixed_strategy(
+        &mut self,
+        runtime: &MixedRuntimeCommands,
+        bytes: &[u8],
+        digest: &str,
+        revision: u64,
+        at: UnixNanos,
+        end: UnixNanos,
+        run_config_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            bytes.len() <= 1536 * 1024 * 1024 && blake3::hash(bytes).to_hex().as_str() == digest,
+            "mixed strategy checkpoint size or digest mismatch"
+        );
         let package: MixedStrategyCheckpoint = serde_json::from_slice(bytes)?;
-        anyhow::ensure!(package.version == 1 && package.at == at && package.revision == revision,
-            "mixed strategy checkpoint metadata mismatch");
-        self.run_recovered_mixed_runtime_inner(runtime, &package.runtime, &package.runtime_digest,
-            revision, at, end, run_config_id, Some(package.strategies))
+        anyhow::ensure!(
+            package.version == 1 && package.at == at && package.revision == revision,
+            "mixed strategy checkpoint metadata mismatch"
+        );
+        self.run_recovered_mixed_runtime_inner(
+            runtime,
+            &package.runtime,
+            &package.runtime_digest,
+            revision,
+            at,
+            end,
+            run_config_id,
+            Some(package.strategies),
+        )
     }
 
-    fn run_recovered_mixed_runtime_inner(&mut self, runtime: &MixedRuntimeCommands,
-        bytes: &[u8], digest: &str, revision: u64, at: UnixNanos, end: UnixNanos,
-        run_config_id: Option<String>, strategy_memory: Option<MixedStrategyMemory>) -> anyhow::Result<()> {
-        anyhow::ensure!(self.run_id.is_none() && !self.mixed_recovery_failed
-            && self.venues.len() == 1 && self.data_len == 0 && at < end
-            && !self.kernel.is_event_store_replay_configured(),
-            "mixed runtime recovery requires a fresh dedicated scheduled engine");
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shares the live continuation controls with the public restart entry points"
+    )]
+    fn run_recovered_mixed_runtime_inner(
+        &mut self,
+        runtime: &MixedRuntimeCommands,
+        bytes: &[u8],
+        digest: &str,
+        revision: u64,
+        at: UnixNanos,
+        end: UnixNanos,
+        run_config_id: Option<String>,
+        strategy_memory: Option<MixedStrategyMemory>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.run_id.is_none()
+                && !self.mixed_recovery_failed
+                && self.venues.len() == 1
+                && self.data_len == 0
+                && at < end
+                && !self.kernel.is_event_store_replay_configured(),
+            "mixed runtime recovery requires a fresh dedicated scheduled engine"
+        );
         {
             let trader = self.kernel.trader.borrow();
-            anyhow::ensure!(trader.actor_ids().is_empty() && trader.exec_algorithm_ids().is_empty(),
-                "actor/algorithm recovery requires an explicit state protocol");
+            anyhow::ensure!(
+                trader.actor_ids().is_empty() && trader.exec_algorithm_ids().is_empty(),
+                "actor/algorithm recovery requires an explicit state protocol"
+            );
             let ids = trader.strategy_ids();
-            anyhow::ensure!(match &strategy_memory {
-                Some(states) => ids.iter().eq(states.iter().map(|(id, _)| id)),
-                None => ids.is_empty(),
-            }, "mixed strategy recovery registration mismatch");
+            anyhow::ensure!(
+                match &strategy_memory {
+                    Some(states) => ids.iter().eq(states.iter().map(|(id, _)| id)),
+                    None => ids.is_empty(),
+                },
+                "mixed strategy recovery registration mismatch"
+            );
         }
-        let exchange = runtime.exchange.upgrade().ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+        let exchange = runtime
+            .exchange
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
         let handle: Rc<dyn crate::modules::SimulationModule> = runtime.module.clone();
-        anyhow::ensure!(self.venues.values().any(|venue| Rc::ptr_eq(venue, &exchange))
-            && exchange.borrow().contains_module(&handle),
-            "mixed runtime does not belong to this engine");
-        let update = runtime.module.runtime_recovery_wallet(bytes, digest, revision, at)?;
+        anyhow::ensure!(
+            self.venues
+                .values()
+                .any(|venue| Rc::ptr_eq(venue, &exchange))
+                && exchange.borrow().contains_module(&handle),
+            "mixed runtime does not belong to this engine"
+        );
+        let update = runtime
+            .module
+            .runtime_recovery_wallet(bytes, digest, revision, at)?;
         self.with_queued_callbacks(|engine| {
             let result = (|| -> anyhow::Result<()> {
                 let clocks = engine.collect_all_clocks();
                 Self::set_all_clocks_time(&clocks, at);
                 // Account and kernel owners must exist before reconciliation;
                 // schedule registration must wait for the restored cursors.
-                engine.initialize_run_owners(at, run_config_id, &clocks)?;
-                anyhow::ensure!(!engine.kernel.is_event_store_replay(),
-                    "event-store recovery is not supported by mixed runtime");
+                engine.initialize_run_owners(at, run_config_id, &clocks);
+                anyhow::ensure!(
+                    !engine.kernel.is_event_store_replay(),
+                    "event-store recovery is not supported by mixed runtime"
+                );
                 {
                     let venue = exchange.try_borrow_mut()?;
                     venue.set_clock_time(at);
                     venue.apply_isolated_futures_wallet(&update)?;
                 }
-                runtime.module.install_runtime_checkpoint(bytes, digest, revision, at)?;
+                runtime
+                    .module
+                    .install_runtime_checkpoint(bytes, digest, revision, at)?;
                 {
                     let portfolio = engine.kernel.portfolio.borrow().clone_shallow();
                     let venue = exchange.try_borrow()?;
@@ -783,14 +1069,21 @@ impl BacktestEngine {
                     venue.open_module_portfolios(&portfolio, at)?;
                 }
                 engine.set_scheduled_module_timers(at)?;
+
                 if let Some(states) = strategy_memory {
-                    nautilus_system::trader::Trader::restore_backtest_strategy_state(&engine.kernel.trader, states)?;
-                    anyhow::ensure!(data_cmd_queue_is_empty() && trading_cmd_queue_is_empty(),
-                        "strategy load callback queued commands before startup");
+                    nautilus_system::trader::Trader::restore_backtest_strategy_state(
+                        &engine.kernel.trader,
+                        states,
+                    )?;
+                    anyhow::ensure!(
+                        data_cmd_queue_is_empty() && trading_cmd_queue_is_empty(),
+                        "strategy load callback queued commands before startup"
+                    );
                 }
                 engine.start_trader()?;
                 engine.run_batch(Some(at), Some(end), None, false)
             })();
+
             if result.is_err() {
                 engine.mixed_recovery_failed = true;
                 engine.abort_run();
@@ -806,59 +1099,98 @@ impl BacktestEngine {
     /// # Errors
     /// Rejects a running engine, foreign runtime, duplicate route or incompatible definitions.
     #[expect(clippy::type_complexity)]
-    pub fn register_mixed_strategy_routes(&mut self, runtime: &MixedRuntimeCommands,
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "keeps the existing shared evidence handle in the public route API"
+    )]
+    pub fn register_mixed_strategy_routes(
+        &mut self,
+        runtime: &MixedRuntimeCommands,
         definitions: Vec<InstrumentAny>,
-        evidence: Rc<dyn Fn(&nautilus_common::messages::execution::SubmitOrder, UnixNanos)
-            -> anyhow::Result<(crate::modules::dated_mixed::MixedRuntimeTreatment,
-                nautilus_model::financial::ExactMoney)>>) -> anyhow::Result<()> {
-        let ids: Vec<_> = definitions.iter().map(|definition| definition.id()).collect();
+        evidence: Rc<
+            dyn Fn(
+                &nautilus_common::messages::execution::SubmitOrder,
+                UnixNanos,
+            ) -> anyhow::Result<(
+                crate::modules::dated_mixed::MixedRuntimeTreatment,
+                nautilus_model::financial::ExactMoney,
+            )>,
+        >,
+    ) -> anyhow::Result<()> {
+        let ids: Vec<_> = definitions
+            .iter()
+            .map(|definition| definition.id())
+            .collect();
         {
             let risk = self.kernel.risk_engine.borrow();
             let execution = self.kernel.exec_engine.borrow();
-            anyhow::ensure!(ids.iter().all(|id| !risk.has_mixed_submit_route(*id)
-                && !risk.has_futures_submit_route(*id) && !risk.has_bond_submit_route(*id)
-                && !execution.has_mixed_cancel_route(*id) && !execution.has_futures_cancel_route(*id)
-                && !execution.has_bond_cancel_route(*id)), "conflicting mixed strategy route");
+            anyhow::ensure!(
+                ids.iter().all(|id| !risk.has_mixed_submit_route(*id)
+                    && !risk.has_futures_submit_route(*id)
+                    && !risk.has_bond_submit_route(*id)
+                    && !execution.has_mixed_cancel_route(*id)
+                    && !execution.has_futures_cancel_route(*id)
+                    && !execution.has_bond_cancel_route(*id)),
+                "conflicting mixed strategy route"
+            );
         }
         self.register_mixed_runtime_cache(runtime, definitions)?;
         for id in ids {
             let submit = runtime.clone();
             let source = evidence.clone();
-            self.kernel.risk_engine.borrow_mut().register_mixed_submit_route(id, Rc::new(move |risk, cmd| {
-                let at = risk.clock().try_borrow()?.timestamp_ns();
-                let (treatment, fee_bound) = source(cmd, at)?;
-                submit.submit_from_risk(risk, cmd, treatment, fee_bound)
-            }))?;
+            self.kernel
+                .risk_engine
+                .borrow_mut()
+                .register_mixed_submit_route(
+                    id,
+                    Rc::new(move |risk, cmd| {
+                        let at = risk.clock().try_borrow()?.timestamp_ns();
+                        let (treatment, fee_bound) = source(cmd, at)?;
+                        submit.submit_from_risk(risk, cmd, treatment, fee_bound)
+                    }),
+                )?;
             let cancel = runtime.clone();
-            self.kernel.exec_engine.borrow_mut().register_mixed_cancel_route(id,
-                Rc::new(move |cmd| cancel.cancel(cmd)))?;
+            self.kernel
+                .exec_engine
+                .borrow_mut()
+                .register_mixed_cancel_route(id, Rc::new(move |cmd| cancel.cancel(cmd)))?;
             self.add_market_data_client_if_not_exists(id.venue);
         }
         Ok(())
     }
 
-    fn install_mixed_replay(&mut self, config: crate::modules::dated_mixed::MixedReplayConfig)
-        -> anyhow::Result<Rc<crate::modules::dated_mixed::DatedMixedModule>> {
+    fn install_mixed_replay(
+        &mut self,
+        config: crate::modules::dated_mixed::MixedReplayConfig,
+    ) -> anyhow::Result<Rc<crate::modules::dated_mixed::DatedMixedModule>> {
         use crate::modules::dated_mixed::DatedMixedModule;
-        anyhow::ensure!(self.run_id.is_none(), "configure mixed replay before running");
+        anyhow::ensure!(
+            self.run_id.is_none(),
+            "configure mixed replay before running"
+        );
         let venue = config.venue;
         let module = Rc::new(DatedMixedModule::new(config)?);
         self.install_mixed_module(venue, module)
     }
 
-    fn install_mixed_module(&mut self, venue: Venue,
-        module: Rc<crate::modules::dated_mixed::DatedMixedModule>)
-        -> anyhow::Result<Rc<crate::modules::dated_mixed::DatedMixedModule>> {
+    fn install_mixed_module(
+        &mut self,
+        venue: Venue,
+        module: Rc<crate::modules::dated_mixed::DatedMixedModule>,
+    ) -> anyhow::Result<Rc<crate::modules::dated_mixed::DatedMixedModule>> {
         use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+
         use crate::modules::SimulationModuleHandle;
         let balances = module.starting_balances()?;
-        let config = SimulatedVenueConfig::builder().venue(venue)
+        let config = SimulatedVenueConfig::builder()
+            .venue(venue)
             .oms_type(nautilus_model::enums::OmsType::Netting)
             .account_type(nautilus_model::enums::AccountType::Margin)
             .book_type(BookType::L1_MBP)
             .starting_balances(balances)
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build()?;
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+            .build()?;
         self.add_venue(config)?;
         Ok(module)
     }
@@ -868,36 +1200,56 @@ impl BacktestEngine {
     ///
     /// # Errors
     /// Rejects invalid configuration, conflicting routes or unsupported definitions.
-    pub fn add_mixed_strategy_replay(&mut self, config: crate::modules::dated_mixed::MixedStrategyReplayConfig,
-        definitions: Vec<InstrumentAny>) -> anyhow::Result<()> {
+    pub fn add_mixed_strategy_replay(
+        &mut self,
+        config: crate::modules::dated_mixed::MixedStrategyReplayConfig,
+        definitions: Vec<InstrumentAny>,
+    ) -> anyhow::Result<()> {
         let runtime = self.install_mixed_strategy_replay(config, definitions)?;
         self.mixed_strategy_runtime = Some(runtime);
         Ok(())
     }
 
-    fn install_mixed_strategy_replay(&mut self, config: crate::modules::dated_mixed::MixedStrategyReplayConfig,
-        definitions: Vec<InstrumentAny>) -> anyhow::Result<MixedRuntimeCommands> {
+    fn install_mixed_strategy_replay(
+        &mut self,
+        config: crate::modules::dated_mixed::MixedStrategyReplayConfig,
+        definitions: Vec<InstrumentAny>,
+    ) -> anyhow::Result<MixedRuntimeCommands> {
         use nautilus_common::messages::execution::futures::FuturesCommandLane;
-        let lane = FuturesCommandLane { trader_id: self.config.trader_id(),
-            strategy_id: config.strategy_id, client_id: config.client_id };
+        let lane = FuturesCommandLane {
+            trader_id: self.config.trader_id(),
+            strategy_id: config.strategy_id,
+            client_id: config.client_id,
+        };
         let (historical, evidence) = config.build(&definitions)?;
-        anyhow::ensure!(self.run_id.is_none() && !self.venues.contains_key(&historical.venue),
-            "configure a new mixed strategy venue before running");
+        anyhow::ensure!(
+            self.run_id.is_none() && !self.venues.contains_key(&historical.venue),
+            "configure a new mixed strategy venue before running"
+        );
         {
             let risk = self.kernel.risk_engine.borrow();
             let execution = self.kernel.exec_engine.borrow();
             let cache = self.kernel.cache.borrow();
-            anyhow::ensure!(definitions.iter().all(|definition| {
-                let id = definition.id();
-                cache.instrument(&id).is_none()
-                    && !risk.has_mixed_submit_route(id) && !risk.has_bond_submit_route(id)
-                    && !risk.has_futures_submit_route(id) && !execution.has_mixed_cancel_route(id)
-                    && !execution.has_bond_cancel_route(id) && !execution.has_futures_cancel_route(id)
-            }), "mixed strategy requires fresh instrument and route ownership");
+            anyhow::ensure!(
+                definitions.iter().all(|definition| {
+                    let id = definition.id();
+                    cache.instrument(&id).is_none()
+                        && !risk.has_mixed_submit_route(id)
+                        && !risk.has_bond_submit_route(id)
+                        && !risk.has_futures_submit_route(id)
+                        && !execution.has_mixed_cancel_route(id)
+                        && !execution.has_bond_cancel_route(id)
+                        && !execution.has_futures_cancel_route(id)
+                }),
+                "mixed strategy requires fresh instrument and route ownership"
+            );
         }
         let runtime = self.add_mixed_runtime_replay(historical, lane)?;
-        self.register_mixed_strategy_routes(&runtime, definitions,
-            Rc::new(move |command, at| evidence.submission(command, at)))?;
+        self.register_mixed_strategy_routes(
+            &runtime,
+            definitions,
+            Rc::new(move |command, at| evidence.submission(command, at)),
+        )?;
         Ok(runtime)
     }
 
@@ -907,44 +1259,93 @@ impl BacktestEngine {
     ///
     /// # Errors
     /// Rejects invalid JSON, definitions, checkpoint or recovery lifecycle.
-    pub fn run_recovered_mixed_strategy_json(&mut self, config_json: &str,
-        definitions: Vec<InstrumentAny>, bytes: &[u8], digest: &str,
-        revision: u64, at: UnixNanos, end: UnixNanos) -> anyhow::Result<()> {
-        anyhow::ensure!(config_json.len() <= 128 * 1024 * 1024
-            && bytes.len() <= 1536 * 1024 * 1024
-            && blake3::hash(bytes).to_hex().as_str() == digest,
-            "mixed recovery input size or digest mismatch");
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the existing JSON restart API keeps paths, identity, and run controls explicit"
+    )]
+    pub fn run_recovered_mixed_strategy_json(
+        &mut self,
+        config_json: &str,
+        definitions: Vec<InstrumentAny>,
+        bytes: &[u8],
+        digest: &str,
+        revision: u64,
+        at: UnixNanos,
+        end: UnixNanos,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            config_json.len() <= 128 * 1024 * 1024
+                && bytes.len() <= 1536 * 1024 * 1024
+                && blake3::hash(bytes).to_hex().as_str() == digest,
+            "mixed recovery input size or digest mismatch"
+        );
         let package: MixedStrategyCheckpoint = serde_json::from_slice(bytes)?;
-        anyhow::ensure!(package.version == 1 && package.at == at && package.revision == revision,
-            "mixed strategy checkpoint metadata mismatch");
-        anyhow::ensure!(self.run_id.is_none() && self.venues.is_empty() && self.data_len == 0
-            && !self.mixed_recovery_failed && at < end && !self.kernel.is_event_store_replay_configured(),
-            "mixed JSON recovery requires a fresh scheduled engine");
+        anyhow::ensure!(
+            package.version == 1 && package.at == at && package.revision == revision,
+            "mixed strategy checkpoint metadata mismatch"
+        );
+        anyhow::ensure!(
+            self.run_id.is_none()
+                && self.venues.is_empty()
+                && self.data_len == 0
+                && !self.mixed_recovery_failed
+                && at < end
+                && !self.kernel.is_event_store_replay_configured(),
+            "mixed JSON recovery requires a fresh scheduled engine"
+        );
         {
             let trader = self.kernel.trader.borrow();
-            anyhow::ensure!(trader.actor_ids().is_empty() && trader.exec_algorithm_ids().is_empty()
-                && trader.strategy_ids().iter().eq(package.strategies.iter().map(|(id, _)| id)),
-                "mixed strategy recovery registration mismatch");
+            anyhow::ensure!(
+                trader.actor_ids().is_empty()
+                    && trader.exec_algorithm_ids().is_empty()
+                    && trader
+                        .strategy_ids()
+                        .iter()
+                        .eq(package.strategies.iter().map(|(id, _)| id)),
+                "mixed strategy recovery registration mismatch"
+            );
         }
-        let config: crate::modules::dated_mixed::MixedStrategyReplayConfig = serde_json::from_str(config_json)?;
+        let config: crate::modules::dated_mixed::MixedStrategyReplayConfig =
+            serde_json::from_str(config_json)?;
         let result = (|| {
             let runtime = self.install_mixed_strategy_replay(config, definitions)?;
             self.mixed_strategy_runtime = Some(runtime.clone());
-            self.run_recovered_mixed_runtime_inner(&runtime, &package.runtime, &package.runtime_digest,
-                revision, at, end, None, Some(package.strategies))
+            self.run_recovered_mixed_runtime_inner(
+                &runtime,
+                &package.runtime,
+                &package.runtime_digest,
+                revision,
+                at,
+                end,
+                None,
+                Some(package.strategies),
+            )
         })();
-        if result.is_err() { self.mixed_recovery_failed = true; }
+
+        if result.is_err() {
+            self.mixed_recovery_failed = true;
+        }
         result
     }
 
     /// Request an in-memory strategy checkpoint at an exact scheduled replay
     /// boundary. Capture occurs after settlement, samples and notification delivery.
     /// A timestamp that is never reached produces no checkpoint.
+    ///
+    /// # Errors
+    /// Returns an error if the operation encounters an invalid clock, duplicate request, or an
+    /// unregistered mixed runtime.
     pub fn request_mixed_strategy_checkpoint(&mut self, at: UnixNanos) -> anyhow::Result<()> {
-        anyhow::ensure!(self.run_id.is_none() && self.mixed_strategy_runtime.is_some()
-            && self.venues.len() == 1 && self.data_len == 0 && !at.is_zero()
-            && self.mixed_checkpoint_at.is_none() && self.mixed_captured_checkpoint.is_none(),
-            "mixed checkpoint requires a fresh configured scheduled engine");
+        anyhow::ensure!(
+            self.run_id.is_none()
+                && self.mixed_strategy_runtime.is_some()
+                && self.venues.len() == 1
+                && self.data_len == 0
+                && !at.is_zero()
+                && self.mixed_checkpoint_at.is_none()
+                && self.mixed_captured_checkpoint.is_none(),
+            "mixed checkpoint requires a fresh configured scheduled engine"
+        );
         self.mixed_checkpoint_at = Some(at);
         Ok(())
     }
@@ -958,10 +1359,15 @@ impl BacktestEngine {
     ///
     /// # Errors
     /// Rejects oversized/invalid JSON and incompatible native definitions.
-    pub fn add_mixed_strategy_replay_json(&mut self, config_json: &str,
-        definitions: Vec<InstrumentAny>) -> anyhow::Result<()> {
-        anyhow::ensure!(config_json.len() <= 128 * 1024 * 1024,
-            "mixed strategy configuration size limit exceeded");
+    pub fn add_mixed_strategy_replay_json(
+        &mut self,
+        config_json: &str,
+        definitions: Vec<InstrumentAny>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            config_json.len() <= 128 * 1024 * 1024,
+            "mixed strategy configuration size limit exceeded"
+        );
         self.add_mixed_strategy_replay(serde_json::from_str(config_json)?, definitions)
     }
 
@@ -971,7 +1377,10 @@ impl BacktestEngine {
     /// Rejects oversized or malformed JSON, unsupported versions and invalid replay configuration.
     pub fn add_historical_mixed_replay_json(&mut self, config_json: &str) -> anyhow::Result<()> {
         use crate::modules::dated_mixed::HistoricalMixedReplayConfig;
-        anyhow::ensure!(config_json.len() <= 128 * 1024 * 1024, "historical mixed configuration size limit exceeded");
+        anyhow::ensure!(
+            config_json.len() <= 128 * 1024 * 1024,
+            "historical mixed configuration size limit exceeded"
+        );
         let wire: HistoricalMixedReplayConfig = serde_json::from_str(config_json)?;
         self.add_historical_mixed_replay(wire.into_config()?)
     }
@@ -980,8 +1389,11 @@ impl BacktestEngine {
     /// statistics do not describe the separate financial ledger.
     #[must_use]
     pub fn mixed_run_reports(&self) -> Vec<crate::modules::dated_mixed::MixedRunReport> {
-        let mut reports: Vec<_> = self.venues.values()
-            .flat_map(|exchange| exchange.borrow().mixed_run_reports()).collect();
+        let mut reports: Vec<_> = self
+            .venues
+            .values()
+            .flat_map(|exchange| exchange.borrow().mixed_run_reports())
+            .collect();
         reports.sort_by_key(|report| report.account.to_string());
         reports
     }
@@ -991,7 +1403,9 @@ impl BacktestEngine {
     /// # Errors
     /// Propagates invalid performance input and serialization errors.
     pub fn mixed_run_reports_json(&self) -> anyhow::Result<String> {
-        Ok(serde_json::to_string(&crate::result::mixed_reports_json(&self.mixed_run_reports())?)?)
+        Ok(serde_json::to_string(&crate::result::mixed_reports_json(
+            &self.mixed_run_reports(),
+        )?)?)
     }
 
     /// Parse the versioned historical replay configuration from JSON.
@@ -999,7 +1413,10 @@ impl BacktestEngine {
     /// # Errors
     /// Rejects invalid JSON, oversized configuration or invalid financial inputs.
     pub fn add_historical_futures_replay_json(&mut self, config_json: &str) -> anyhow::Result<()> {
-        anyhow::ensure!(config_json.len() <= 128 * 1024 * 1024, "historical futures configuration size limit exceeded");
+        anyhow::ensure!(
+            config_json.len() <= 128 * 1024 * 1024,
+            "historical futures configuration size limit exceeded"
+        );
         self.add_historical_futures_replay(serde_json::from_str(config_json)?)
     }
 
@@ -1078,35 +1495,67 @@ impl BacktestEngine {
         bond: nautilus_model::instruments::Bond,
         evidence: Rc<dyn crate::modules::bond_strategy_route::BondStrategyEvidence>,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(self.run_id.is_none() && lane.trader_id == self.config.trader_id(),
-            "register bond route before running the owning trader");
+        anyhow::ensure!(
+            self.run_id.is_none() && lane.trader_id == self.config.trader_id(),
+            "register bond route before running the owning trader"
+        );
         let id = bond.id();
-        let exchange = self.venues.get(&id.venue).ok_or_else(|| anyhow::anyhow!("missing bond venue"))?;
+        let exchange = self
+            .venues
+            .get(&id.venue)
+            .ok_or_else(|| anyhow::anyhow!("missing bond venue"))?;
         let handle: Rc<dyn crate::modules::SimulationModule> = module.clone();
-        anyhow::ensure!(exchange.borrow().contains_module(&handle), "bond module is not attached to venue");
-        anyhow::ensure!(!self.kernel.risk_engine.borrow().has_bond_submit_route(id)
-            && !self.kernel.exec_engine.borrow().has_bond_cancel_route(id), "duplicate bond strategy route");
+        anyhow::ensure!(
+            exchange.borrow().contains_module(&handle),
+            "bond module is not attached to venue"
+        );
+        anyhow::ensure!(
+            !self.kernel.risk_engine.borrow().has_bond_submit_route(id)
+                && !self.kernel.exec_engine.borrow().has_bond_cancel_route(id),
+            "duplicate bond strategy route"
+        );
         module.attach_native_order_cache(&lane, &bond, self.kernel.cache.clone())?;
         if exchange.borrow().book_type() == BookType::L3_MBO {
             module.enable_registered_replay(id, lane.clone(), evidence.clone());
-            exchange.borrow_mut().register_bond_replay_route(id, module.clone());
+            exchange
+                .borrow_mut()
+                .register_bond_replay_route(id, module.clone());
         }
         self.add_market_data_client_if_not_exists(id.venue);
         let submit_module = module.clone();
         let submit_lane = lane.clone();
         let submit_evidence = evidence.clone();
-        self.kernel.risk_engine.borrow_mut().register_bond_submit_route(id, Rc::new(move |risk, cmd| {
-            let now = risk.clock().borrow().timestamp_ns();
-            let input = submit_evidence.submission(cmd, now)?;
-            submit_module.submit_native_order(risk, &submit_lane, cmd, &bond,
-                input.quote, input.fee_bound, input.source_sha256)?;
-            Ok(())
-        }))?;
-        self.kernel.exec_engine.borrow_mut().register_bond_cancel_route(id, Rc::new(move |cmd| {
-            let digest = evidence.cancellation(cmd)?;
-            module.cancel_native_order(&lane, cmd, digest)?;
-            Ok(())
-        }))?;
+        self.kernel
+            .risk_engine
+            .borrow_mut()
+            .register_bond_submit_route(
+                id,
+                Rc::new(move |risk, cmd| {
+                    let now = risk.clock().borrow().timestamp_ns();
+                    let input = submit_evidence.submission(cmd, now)?;
+                    submit_module.submit_native_order(
+                        risk,
+                        &submit_lane,
+                        cmd,
+                        &bond,
+                        input.quote,
+                        input.fee_bound,
+                        input.source_sha256,
+                    )?;
+                    Ok(())
+                }),
+            )?;
+        self.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_bond_cancel_route(
+                id,
+                Rc::new(move |cmd| {
+                    let digest = evidence.cancellation(cmd)?;
+                    module.cancel_native_order(&lane, cmd, digest)?;
+                    Ok(())
+                }),
+            )?;
         Ok(())
     }
 
@@ -1121,16 +1570,24 @@ impl BacktestEngine {
         module: Rc<crate::modules::dated_futures_clearing::DatedFuturesClearingModule>,
         contract: nautilus_model::instruments::FuturesContract,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(self.run_id.is_none(), "register futures replay before running");
+        anyhow::ensure!(
+            self.run_id.is_none(),
+            "register futures replay before running"
+        );
         let venue = contract.id.venue;
-        let exchange = self.venues.get(&venue).ok_or_else(|| anyhow::anyhow!("missing futures replay venue"))?;
-        exchange.borrow_mut().register_futures_replay(contract, module)?;
+        let exchange = self
+            .venues
+            .get(&venue)
+            .ok_or_else(|| anyhow::anyhow!("missing futures replay venue"))?;
+        exchange
+            .borrow_mut()
+            .register_futures_replay(contract, module)?;
         self.add_market_data_client_if_not_exists(venue);
         Ok(())
     }
 
     /// Register an explicit runtime futures command lane for callbacks. The
-    /// generic SubmitOrder dispatch is intentionally not enabled on this venue.
+    /// generic `SubmitOrder` dispatch is intentionally not enabled on this venue.
     /// # Errors
     /// Rejects scheduled fills, incompatible definitions, duplicate routes or owner mismatch.
     pub fn register_futures_runtime(
@@ -1139,17 +1596,27 @@ impl BacktestEngine {
         contract: nautilus_model::instruments::FuturesContract,
         lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
     ) -> anyhow::Result<FuturesRuntimeCommands> {
-        anyhow::ensure!(self.run_id.is_none() && lane.trader_id == self.config.trader_id(),
-            "register futures runtime before running the owning trader");
+        anyhow::ensure!(
+            self.run_id.is_none() && lane.trader_id == self.config.trader_id(),
+            "register futures runtime before running the owning trader"
+        );
         let venue = contract.id.venue;
-        let exchange = self.venues.get(&venue).cloned().ok_or_else(|| anyhow::anyhow!("missing futures venue"))?;
+        let exchange = self
+            .venues
+            .get(&venue)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing futures venue"))?;
         module.attach_runtime_contract(contract.clone())?;
-        exchange.borrow_mut().register_futures_replay(contract, module.clone())?;
+        exchange
+            .borrow_mut()
+            .register_futures_replay(contract, module.clone())?;
         self.add_market_data_client_if_not_exists(venue);
         Ok(FuturesRuntimeCommands {
-            module, exchange: Rc::downgrade(&exchange),
+            module,
+            exchange: Rc::downgrade(&exchange),
             risk: Rc::downgrade(&self.kernel.risk_engine),
-            clock: Rc::downgrade(&self.kernel.clock), lane,
+            clock: Rc::downgrade(&self.kernel.clock),
+            lane,
         })
     }
 
@@ -1159,6 +1626,10 @@ impl BacktestEngine {
     ///
     /// # Errors
     /// Rejects incompatible runtime registration or persistent/mixed order cache.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "keeps the existing shared module handle in the public route API"
+    )]
     pub fn register_futures_runtime_with_cache(
         &mut self,
         module: Rc<crate::modules::dated_futures_clearing::DatedFuturesClearingModule>,
@@ -1168,7 +1639,10 @@ impl BacktestEngine {
         let instrument = contract.id;
         let runtime = self.register_futures_runtime(module.clone(), contract, lane)?;
         module.attach_runtime_cache(self.kernel.cache.clone())?;
-        self.kernel.portfolio.borrow().register_dated_futures_observations(module.account_id(), instrument)?;
+        self.kernel
+            .portfolio
+            .borrow()
+            .register_dated_futures_observations(module.account_id(), instrument)?;
         Ok(runtime)
     }
 
@@ -1176,28 +1650,51 @@ impl BacktestEngine {
     /// dated futures contract. The evidence callback supplies the explicit
     /// variation formula and fee ceiling at the current simulation clock.
     /// Unsupported order types are denied, not sent to generic execution.
+    ///
+    /// # Errors
+    /// Returns an error if the operation encounters invalid registration or incompatible native
+    /// risk and execution routes.
     pub fn register_futures_strategy_route(
         &mut self,
         module: Rc<crate::modules::dated_futures_clearing::DatedFuturesClearingModule>,
         contract: nautilus_model::instruments::FuturesContract,
         lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
-        evidence: Rc<dyn Fn(&nautilus_common::messages::execution::SubmitOrder, UnixNanos)
-            -> anyhow::Result<(nautilus_model::financial::VariationFormula, nautilus_model::financial::ExactMoney)>>,
+        evidence: FuturesRouteEvidence,
     ) -> anyhow::Result<()> {
         let instrument = contract.id;
-        anyhow::ensure!(!self.kernel.risk_engine.borrow().has_futures_submit_route(instrument)
-            && !self.kernel.exec_engine.borrow().has_futures_cancel_route(instrument),
-            "duplicate futures strategy route");
+        anyhow::ensure!(
+            !self
+                .kernel
+                .risk_engine
+                .borrow()
+                .has_futures_submit_route(instrument)
+                && !self
+                    .kernel
+                    .exec_engine
+                    .borrow()
+                    .has_futures_cancel_route(instrument),
+            "duplicate futures strategy route"
+        );
         let runtime = self.register_futures_runtime_with_cache(module, contract, lane)?;
         let submit = runtime.clone();
-        self.kernel.risk_engine.borrow_mut().register_futures_submit_route(instrument, Rc::new(move |risk, cmd| {
-            let at = risk.clock().try_borrow()?.timestamp_ns();
-            let (formula, fee_bound) = evidence(cmd, at)?;
-            submit.submit_from_risk(risk, cmd, formula, fee_bound)
-        }))?;
-        self.kernel.exec_engine.borrow_mut().register_futures_cancel_route(instrument, Rc::new(move |cmd| {
-            runtime.cancel_from_execution(cmd)
-        }))?;
+        self.kernel
+            .risk_engine
+            .borrow_mut()
+            .register_futures_submit_route(
+                instrument,
+                Rc::new(move |risk, cmd| {
+                    let at = risk.clock().try_borrow()?.timestamp_ns();
+                    let (formula, fee_bound) = evidence(cmd, at)?;
+                    submit.submit_from_risk(risk, cmd, formula, fee_bound)
+                }),
+            )?;
+        self.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_futures_cancel_route(
+                instrument,
+                Rc::new(move |cmd| runtime.cancel_from_execution(cmd)),
+            )?;
         Ok(())
     }
 
@@ -1214,44 +1711,72 @@ impl BacktestEngine {
     ) -> anyhow::Result<()> {
         use nautilus_common::messages::execution::futures::FuturesCommandLane;
         use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+
         use crate::modules::SimulationModuleHandle;
         let instrument = contract.id;
         let venue = instrument.venue;
-        anyhow::ensure!(self.run_id.is_none() && !self.venues.contains_key(&venue)
-            && !self.kernel.risk_engine.borrow().has_futures_submit_route(instrument)
-            && !self.kernel.exec_engine.borrow().has_futures_cancel_route(instrument),
-            "configure a new isolated futures strategy venue before running");
+        anyhow::ensure!(
+            self.run_id.is_none()
+                && !self.venues.contains_key(&venue)
+                && !self
+                    .kernel
+                    .risk_engine
+                    .borrow()
+                    .has_futures_submit_route(instrument)
+                && !self
+                    .kernel
+                    .exec_engine
+                    .borrow()
+                    .has_futures_cancel_route(instrument),
+            "configure a new isolated futures strategy venue before running"
+        );
         let account = AccountId::from(format!("{venue}-001").as_str());
         {
             let cache = self.kernel.cache.borrow();
-            anyhow::ensure!(cache.is_isolated_futures_account(&account, instrument)
-                && cache.instrument(&instrument).is_none(),
-                "futures strategy replay requires a fresh isolated in-memory cache");
+            anyhow::ensure!(
+                cache.is_isolated_futures_account(&account, instrument)
+                    && cache.instrument(&instrument).is_none(),
+                "futures strategy replay requires a fresh isolated in-memory cache"
+            );
         }
-        let lane = FuturesCommandLane { trader_id: self.config.trader_id(),
-            strategy_id: config.strategy_id, client_id: config.client_id };
+        let lane = FuturesCommandLane {
+            trader_id: self.config.trader_id(),
+            strategy_id: config.strategy_id,
+            client_id: config.client_id,
+        };
         let (module, balance, policy) = config.build(&contract)?;
         let module = Rc::new(module);
-        let venue_config = SimulatedVenueConfig::builder().venue(venue)
+        let venue_config = SimulatedVenueConfig::builder()
+            .venue(venue)
             .oms_type(nautilus_model::enums::OmsType::Netting)
             .account_type(nautilus_model::enums::AccountType::Margin)
             .book_type(BookType::L3_MBO)
             .starting_balances(vec![balance])
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build()?;
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+            .build()?;
         self.add_venue(venue_config)?;
-        self.register_futures_strategy_route(module, contract, lane,
-            Rc::new(move |command, at| policy.submission(command, at)))
+        self.register_futures_strategy_route(
+            module,
+            contract,
+            lane,
+            Rc::new(move |command, at| policy.submission(command, at)),
+        )
     }
 
     /// Parse the versioned strategy replay configuration.
     ///
     /// # Errors
     /// Rejects oversized/invalid JSON and incompatible native contracts.
-    pub fn add_futures_strategy_replay_json(&mut self, config_json: &str,
-        contract: nautilus_model::instruments::FuturesContract) -> anyhow::Result<()> {
-        anyhow::ensure!(config_json.len() <= 128 * 1024 * 1024,
-            "futures strategy configuration size limit exceeded");
+    pub fn add_futures_strategy_replay_json(
+        &mut self,
+        config_json: &str,
+        contract: nautilus_model::instruments::FuturesContract,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            config_json.len() <= 128 * 1024 * 1024,
+            "futures strategy configuration size limit exceeded"
+        );
         self.add_futures_strategy_replay(serde_json::from_str(config_json)?, contract)
     }
 
@@ -1687,8 +2212,11 @@ impl BacktestEngine {
         run_config_id: Option<String>,
         streaming: bool,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.mixed_recovery_failed,
-            "failed mixed runtime recovery requires engine reset");
+        anyhow::ensure!(
+            !self.mixed_recovery_failed,
+            "failed mixed runtime recovery requires engine reset"
+        );
+
         if let Some(error) = actor::callback_failure() {
             self.abort_run();
             return Err(error.into());
@@ -1765,11 +2293,15 @@ impl BacktestEngine {
 
         let clocks = self.collect_all_clocks();
         Self::set_all_clocks_time(&clocks, start_ns);
+
         if self.run_id.is_none() {
             {
                 let portfolio = self.kernel.portfolio.borrow().clone_shallow();
+
                 for exchange in self.venues.values() {
-                    exchange.borrow().prepare_module_portfolios(&portfolio, start_ns, end_ns, streaming)?;
+                    exchange
+                        .borrow()
+                        .prepare_module_portfolios(&portfolio, start_ns, end_ns, streaming)?;
                 }
             }
             self.initialize_run(start_ns, run_config_id, &clocks)?;
@@ -1782,8 +2314,11 @@ impl BacktestEngine {
 
             {
                 let portfolio = self.kernel.portfolio.borrow().clone_shallow();
+
                 for exchange in self.venues.values() {
-                    exchange.borrow().open_module_portfolios(&portfolio, start_ns)?;
+                    exchange
+                        .borrow()
+                        .open_module_portfolios(&portfolio, start_ns)?;
                 }
             }
             self.start_trader()?;
@@ -1842,11 +2377,16 @@ impl BacktestEngine {
     ) -> anyhow::Result<()> {
         self.set_instrument_expiration_timers()?;
         self.set_scheduled_module_timers(start_ns)?;
-        self.initialize_run_owners(start_ns, run_config_id, clocks)
+        self.initialize_run_owners(start_ns, run_config_id, clocks);
+        Ok(())
     }
 
-    fn initialize_run_owners(&mut self, start_ns: UnixNanos,
-        run_config_id: Option<String>, clocks: &ClockSnapshot) -> anyhow::Result<()> {
+    fn initialize_run_owners(
+        &mut self,
+        start_ns: UnixNanos,
+        run_config_id: Option<String>,
+        clocks: &ClockSnapshot,
+    ) {
         {
             let cache = self.kernel.cache.borrow();
             let instruments = cache
@@ -1899,7 +2439,6 @@ impl BacktestEngine {
 
         // Start kernel, then stop before trader startup for event-store replay
         self.kernel.start();
-        Ok(())
     }
 
     fn start_trader(&mut self) -> anyhow::Result<()> {
@@ -2624,8 +3163,9 @@ impl BacktestEngine {
     ///
     /// # Errors
     /// Rejects uninitialized run clocks or inconsistent financial report state.
-    pub fn futures_run_reports(&self)
-        -> anyhow::Result<Vec<crate::modules::dated_futures_clearing::FuturesRunReport>> {
+    pub fn futures_run_reports(
+        &self,
+    ) -> anyhow::Result<Vec<crate::modules::dated_futures_clearing::FuturesRunReport>> {
         let at = self.kernel.clock.borrow().timestamp_ns();
         let mut reports = Vec::new();
         for exchange in self.venues.values() {
@@ -2643,7 +3183,9 @@ impl BacktestEngine {
     /// Propagates financial reporting or serialization errors.
     pub fn futures_run_reports_json(&self) -> anyhow::Result<String> {
         let reports = self.futures_run_reports()?;
-        Ok(serde_json::to_string(&crate::result::futures_reports_json(&reports))?)
+        Ok(serde_json::to_string(
+            &crate::result::futures_reports_json(&reports),
+        )?)
     }
 
     /// Return the backtest result from the last run.
@@ -3194,10 +3736,12 @@ impl BacktestEngine {
 
         self.settle_expired_option_variations(ts_now)?;
         self.run_venue_modules(ts_now, settlement_scope)?;
+
         if !self.kernel.is_shutdown_requested() {
             // Clone route handles before matching: fill callbacks may access
             // the exchange, so never hold its RefCell borrow during dispatch.
             let mut has_bond_routes = false;
+
             for exchange in self.venues.values() {
                 let routes = exchange.borrow().automatic_bond_routes();
                 has_bond_routes |= !routes.is_empty();
@@ -3207,17 +3751,26 @@ impl BacktestEngine {
                     self.drain_command_queues()?;
                 }
             }
-            if has_bond_routes { self.settle_venues(ts_now, settlement_scope)?; }
+
+            if has_bond_routes {
+                self.settle_venues(ts_now, settlement_scope)?;
+            }
         }
         self.run_venue_liquidations(ts_now, settlement_scope)?;
+
         if !self.kernel.is_shutdown_requested() {
             let portfolio = self.kernel.portfolio.borrow().clone_shallow();
+
             for exchange in self.venues.values() {
-                exchange.borrow().sample_module_portfolios(&portfolio, ts_now)?;
+                exchange
+                    .borrow()
+                    .sample_module_portfolios(&portfolio, ts_now)?;
             }
             self.refresh_dynamic_module_timers(ts_now, false)?;
             if self.mixed_checkpoint_at == Some(ts_now) {
-                let runtime = self.mixed_strategy_runtime.as_ref()
+                let runtime = self
+                    .mixed_strategy_runtime
+                    .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("missing configured mixed strategy runtime"))?;
                 let revision = runtime.module.checkpoint_revision()?;
                 let captured = self.capture_mixed_strategy_checkpoint(runtime, revision)?;
@@ -3317,20 +3870,27 @@ impl BacktestEngine {
 
     // Keep at most one wakeup per venue. Reconcile both the clock and its
     // accumulator, because a canceled alert may already have left the clock.
-    fn refresh_dynamic_module_timers(&mut self, now: UnixNanos, allow_equal: bool)
-        -> anyhow::Result<()> {
+    fn refresh_dynamic_module_timers(
+        &mut self,
+        now: UnixNanos,
+        allow_equal: bool,
+    ) -> anyhow::Result<()> {
         let mut next = Vec::with_capacity(self.venues.len());
         for (venue, exchange) in &self.venues {
             let at = exchange.borrow().next_dynamic_module_deadline()?;
-            anyhow::ensure!(at.is_none_or(|at| !at.is_zero()
-                && (at > now || (allow_equal && at == now))),
-                "dynamic module deadline not consumed or predates simulation clock on {venue}");
+            anyhow::ensure!(
+                at.is_none_or(|at| !at.is_zero() && (at > now || (allow_equal && at == now))),
+                "dynamic module deadline not consumed or predates simulation clock on {venue}"
+            );
             next.push((*venue, at));
         }
         let mut clock = self.kernel.clock.borrow_mut();
+
         for (venue, at) in next {
             let prior = self.dynamic_module_timers.get(&venue).copied();
-            if prior == at { continue; }
+            if prior == at {
+                continue;
+            }
             let name = format!("DYNAMIC-MODULE:{venue}");
             if prior.is_some() {
                 if clock.timer_exists(&ustr::Ustr::from(name.as_str())) {
@@ -3339,30 +3899,46 @@ impl BacktestEngine {
                 self.accumulator.cancel_timer(&name);
                 self.dynamic_module_timers.remove(&venue);
             }
+
             if let Some(at) = at {
                 let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(|_| {});
-                clock.set_time_alert_ns(&name, at, Some(TimeEventCallback::from(callback)), Some(false))?;
+                clock.set_time_alert_ns(
+                    &name,
+                    at,
+                    Some(TimeEventCallback::from(callback)),
+                    Some(false),
+                )?;
                 self.dynamic_module_timers.insert(venue, at);
             }
         }
         Ok(())
     }
 
-    fn set_scheduled_module_timers(&self,start_ns:UnixNanos)->anyhow::Result<()>{
+    fn set_scheduled_module_timers(&self, start_ns: UnixNanos) -> anyhow::Result<()> {
         // Validate all deadlines before registering any timers. Past cash
         // obligations must be modeled in opening cash, not silently replayed.
-        let mut deadlines=Vec::new();
-        for (venue,exchange) in &self.venues{
-            for at in exchange.borrow().scheduled_module_deadlines()?{
-                anyhow::ensure!(at>=start_ns&&!at.is_zero(),"scheduled module deadline predates run");
-                deadlines.push((*venue,at));
+        let mut deadlines = Vec::new();
+
+        for (venue, exchange) in &self.venues {
+            for at in exchange.borrow().scheduled_module_deadlines()? {
+                anyhow::ensure!(
+                    at >= start_ns && !at.is_zero(),
+                    "scheduled module deadline predates run"
+                );
+                deadlines.push((*venue, at));
             }
         }
-        let mut clock=self.kernel.clock.borrow_mut();
-        for (venue,at) in deadlines{
-            let name=format!("SCHEDULED-MODULE:{venue}:{at}");
-            let callback:Rc<dyn Fn(TimeEvent)>=Rc::new(|_|{});
-            clock.set_time_alert_ns(&name,at,Some(TimeEventCallback::from(callback)),Some(false))?;
+        let mut clock = self.kernel.clock.borrow_mut();
+
+        for (venue, at) in deadlines {
+            let name = format!("SCHEDULED-MODULE:{venue}:{at}");
+            let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(|_| {});
+            clock.set_time_alert_ns(
+                &name,
+                at,
+                Some(TimeEventCallback::from(callback)),
+                Some(false),
+            )?;
         }
         Ok(())
     }
@@ -3655,9 +4231,13 @@ impl BacktestEngine {
             // borrow; publish after both command queues have released it.
             for exchange in self.venues.values() {
                 let futures = exchange.borrow().futures_replay_module();
-                if let Some(module) = futures { module.publish_committed_notifications()?; }
+                if let Some(module) = futures {
+                    module.publish_committed_notifications()?;
+                }
                 let mixed = exchange.borrow().mixed_notification_modules();
-                for module in mixed { crate::modules::SimulationModule::publish_mixed_notifications(&module)?; }
+                for module in mixed {
+                    crate::modules::SimulationModule::publish_mixed_notifications(&module)?;
+                }
             }
 
             let callbacks_pending = if actor::can_skip_callback_drain() {
@@ -5277,55 +5857,119 @@ mod tests {
     #[case(0)]
     #[case(1)]
     #[case(2)]
-    fn moex_cash_schedule_strategy_bond_route_updates_native_cache_without_positions(#[case] mode: u8) {
-        use crate::modules::{
-            bond_strategy_route::{BondExecutionCandidate, BondStrategyEvidence, BondSubmissionEvidence},
-            dated_bond_settlement::{DynamicBondSettlementModule, NativeBondExecution},
+    fn moex_cash_schedule_strategy_bond_route_updates_native_cache_without_positions(
+        #[case] mode: u8,
+    ) {
+        use nautilus_common::messages::execution::{
+            CancelOrder, SubmitOrder, TradingCommand, bond::BondCommandLane,
         };
-        use nautilus_common::messages::execution::{CancelOrder, SubmitOrder, TradingCommand, bond::BondCommandLane};
         use nautilus_model::{
             data::{OrderBookDelta, order::BookOrder},
             enums::BookAction,
-            financial::{DatedTerms, ExactMoney, FinancialScope, MarginRates, MoneyTerms,
-                PublishedBondQuote, QuoteConvention, TermsBook},
+            financial::{
+                DatedTerms, ExactMoney, FinancialScope, MarginRates, MoneyTerms,
+                PublishedBondQuote, QuoteConvention, TermsBook,
+            },
             identifiers::{Symbol, TradeId},
             instruments::Bond,
         };
         use rust_decimal::Decimal;
 
-        struct Evidence { quote: PublishedBondQuote, fee: ExactMoney, mode: u8 }
+        use crate::modules::{
+            bond_strategy_route::{
+                BondExecutionCandidate, BondStrategyEvidence, BondSubmissionEvidence,
+            },
+            dated_bond_settlement::{DynamicBondSettlementModule, NativeBondExecution},
+        };
+
+        struct Evidence {
+            quote: PublishedBondQuote,
+            fee: ExactMoney,
+            mode: u8,
+        }
         impl BondStrategyEvidence for Evidence {
-            fn submission(&self, command: &SubmitOrder, now: UnixNanos) -> anyhow::Result<BondSubmissionEvidence> {
-                anyhow::ensure!(now == self.quote.trade_at && command.instrument_id == self.quote.instrument,
-                    "test evidence unavailable");
-                Ok(BondSubmissionEvidence { quote: self.quote.clone(), fee_bound: ExactMoney { amount_nanos: self.fee.amount_nanos * if self.mode == 0 { 1 } else { 2 }, ..self.fee },
-                    source_sha256: "c".repeat(64) })
+            fn submission(
+                &self,
+                command: &SubmitOrder,
+                now: UnixNanos,
+            ) -> anyhow::Result<BondSubmissionEvidence> {
+                anyhow::ensure!(
+                    now == self.quote.trade_at && command.instrument_id == self.quote.instrument,
+                    "test evidence unavailable"
+                );
+                Ok(BondSubmissionEvidence {
+                    quote: self.quote.clone(),
+                    fee_bound: ExactMoney {
+                        amount_nanos: self.fee.amount_nanos * if self.mode == 0 { 1 } else { 2 },
+                        ..self.fee
+                    },
+                    source_sha256: "c".repeat(64),
+                })
             }
-            fn automatic_execution_enabled(&self) -> bool { true }
-            fn partial_execution_enabled(&self) -> bool { self.mode != 0 }
-            fn execution(&self, candidate: &BondExecutionCandidate<'_>) -> anyhow::Result<Option<NativeBondExecution>> {
-                if candidate.client_order_id != ClientOrderId::from("O-FILL") { return Ok(None); }
-                assert_eq!(candidate.quantity, Decimal::ONE);
+            fn automatic_execution_enabled(&self) -> bool {
+                true
+            }
+            fn partial_execution_enabled(&self) -> bool {
+                self.mode != 0
+            }
+            fn execution(
+                &self,
+                candidate: &BondExecutionCandidate<'_>,
+            ) -> anyhow::Result<Option<NativeBondExecution>> {
+                if candidate.client_order_id != ClientOrderId::from("O-FILL") {
+                    return Ok(None);
+                }
+                anyhow::ensure!(
+                    candidate.quantity == Decimal::ONE,
+                    "unexpected bond fill quantity"
+                );
                 let first = candidate.clean_price == Price::from("98.00");
                 if first {
-                    assert_eq!(candidate.now, self.quote.trade_at);
-                    assert_eq!(candidate.reservation.delta, Decimal::from(if self.mode == 0 { 1 } else { 2 }));
+                    anyhow::ensure!(
+                        candidate.now == self.quote.trade_at,
+                        "unexpected bond trade time"
+                    );
+                    anyhow::ensure!(
+                        candidate.reservation.delta
+                            == Decimal::from(if self.mode == 0 { 1 } else { 2 }),
+                        "unexpected reserved bond quantity"
+                    );
                 } else {
-                    assert_ne!(self.mode, 0);
-                    assert_eq!(candidate.clean_price, Price::from("99.00"));
-                    assert_eq!(candidate.reservation.delta, Decimal::ONE);
-                    assert_eq!(candidate.now, if self.mode == 1 { self.quote.trade_at } else { 3_u64.into() });
+                    anyhow::ensure!(self.mode != 0, "unexpected second bond fill");
+                    anyhow::ensure!(
+                        candidate.clean_price == Price::from("99.00"),
+                        "unexpected bond fill price"
+                    );
+                    anyhow::ensure!(
+                        candidate.reservation.delta == Decimal::ONE,
+                        "unexpected reserved bond quantity"
+                    );
+                    let expected_at = if self.mode == 1 {
+                        self.quote.trade_at
+                    } else {
+                        3_u64.into()
+                    };
+                    anyhow::ensure!(candidate.now == expected_at, "unexpected bond trade time");
                 }
                 Ok(Some(NativeBondExecution {
-                    command_id: UUID4::from_bytes([if first { 7 } else { 8 }; 16]), instrument: candidate.instrument,
+                    command_id: UUID4::from_bytes([if first { 7 } else { 8 }; 16]),
+                    instrument: candidate.instrument,
                     client_order_id: candidate.client_order_id,
                     trade_id: TradeId::new(if first { "trade-1" } else { "trade-2" }),
-                    quote: PublishedBondQuote { clean_percent: candidate.clean_price.as_decimal(),
-                        trade_at: candidate.now, available_at: candidate.now, ..self.quote.clone() },
-                    commission: self.fee, source_sha256: "e".repeat(64), max_age_ns: 0,
+                    quote: PublishedBondQuote {
+                        clean_percent: candidate.clean_price.as_decimal(),
+                        trade_at: candidate.now,
+                        available_at: candidate.now,
+                        ..self.quote.clone()
+                    },
+                    commission: self.fee,
+                    source_sha256: "e".repeat(64),
+                    max_age_ns: 0,
                 }))
             }
-            fn cancellation(&self, _: &CancelOrder) -> anyhow::Result<String> { Ok("d".repeat(64)) }
+            fn cancellation(&self, _: &CancelOrder) -> anyhow::Result<String> {
+                Ok("d".repeat(64))
+            }
         }
 
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
@@ -5338,65 +5982,162 @@ mod tests {
         let expiry = UnixNanos::from(4_u64);
         let settlement = UnixNanos::from(5_u64);
         let terms = DatedTerms {
-            id: "bond".into(), instrument, effective_from: start, effective_to: None,
-            available_at: start, source_sha256: "a".repeat(64), supersedes: None,
+            id: "bond".into(),
+            instrument,
+            effective_from: start,
+            effective_to: None,
+            available_at: start,
+            source_sha256: "a".repeat(64),
+            supersedes: None,
             money: MoneyTerms {
-                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2),
+                margin: MarginRates::default(),
                 quotation: QuoteConvention::CleanPercent {
-                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                    nominal: Decimal::from(800),
+                    nominal_currency: currency,
+                    nominal_fx: None,
                 },
             },
         };
         let book = TermsBook::new(vec![terms.clone()]).unwrap();
-        let bond = Bond::new(instrument, Symbol::from("OFZ"), start, 100_u64.into(),
-            start, start, 2, &book).unwrap();
-        let opening = ExactMoney { currency, amount_nanos: 4_000_000_000_000 };
-        let fee = ExactMoney { currency, amount_nanos: 1_000_000_000 };
+        let bond = Bond::new(
+            instrument,
+            Symbol::from("OFZ"),
+            start,
+            100_u64.into(),
+            start,
+            start,
+            2,
+            &book,
+        )
+        .unwrap();
+        let opening = ExactMoney {
+            currency,
+            amount_nanos: 4_000_000_000_000,
+        };
+        let fee = ExactMoney {
+            currency,
+            amount_nanos: 1_000_000_000,
+        };
         let quote = PublishedBondQuote {
-            instrument, terms_id: "bond".into(), trade_at: trade,
-            settlement_at: settlement, available_at: trade,
-            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(99),
+            instrument,
+            terms_id: "bond".into(),
+            trade_at: trade,
+            settlement_at: settlement,
+            available_at: trade,
+            accrual_source_sha256: "b".repeat(64),
+            clean_percent: Decimal::from(99),
             accrued_per_bond: Decimal::new(1234, 2),
         };
-        let module = Rc::new(DynamicBondSettlementModule::new(
-            venue, account, "strategy-route".into(), opening, vec![terms], engine.kernel.clock.clone(),
-        ).unwrap());
-        engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
-            .oms_type(OmsType::Netting).account_type(AccountType::Cash).book_type(BookType::L3_MBO)
-            .starting_balances(vec![Money::from("4000 RUB")])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
+        let module = Rc::new(
+            DynamicBondSettlementModule::new(
+                venue,
+                account,
+                "strategy-route".into(),
+                opening,
+                vec![terms],
+                engine.kernel.clock.clone(),
+            )
+            .unwrap(),
+        );
+        engine
+            .add_venue(
+                SimulatedVenueConfig::builder()
+                    .venue(venue)
+                    .oms_type(OmsType::Netting)
+                    .account_type(AccountType::Cash)
+                    .book_type(BookType::L3_MBO)
+                    .starting_balances(vec![Money::from("4000 RUB")])
+                    .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                    .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
         let lane = BondCommandLane {
-            scope: FinancialScope { dataset: "strategy-route".into(), environment: "backtest".into(),
-                account: account.to_string() },
-            trader_id: engine.config.trader_id(), strategy_id: StrategyId::from("BOND-001"), client_id: None,
+            scope: FinancialScope {
+                dataset: "strategy-route".into(),
+                environment: "backtest".into(),
+                account: account.to_string(),
+            },
+            trader_id: engine.config.trader_id(),
+            strategy_id: StrategyId::from("BOND-001"),
+            client_id: None,
         };
-        engine.register_bond_strategy_route(module.clone(), lane.clone(), bond, Rc::new(Evidence {
-            quote: quote.clone(), fee, mode,
-        })).unwrap();
+        engine
+            .register_bond_strategy_route(
+                module.clone(),
+                lane.clone(),
+                bond,
+                Rc::new(Evidence { quote, fee, mode }),
+            )
+            .unwrap();
         let ask = BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(1), 2);
         let mut rows = vec![
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add,
+            Data::BookDelta(OrderBookDelta::new(
+                instrument,
+                BookAction::Add,
                 BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(1), 1),
-                0, 1, start, start)),
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add, ask,
-                0, 2, start, start)),
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, ask,
-                0, 3, trade, trade)),
+                0,
+                1,
+                start,
+                start,
+            )),
+            Data::BookDelta(OrderBookDelta::new(
+                instrument,
+                BookAction::Add,
+                ask,
+                0,
+                2,
+                start,
+                start,
+            )),
+            Data::BookDelta(OrderBookDelta::new(
+                instrument,
+                BookAction::Update,
+                ask,
+                0,
+                3,
+                trade,
+                trade,
+            )),
         ];
+
         if mode == 1 {
-            rows.push(Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add,
+            rows.push(Data::BookDelta(OrderBookDelta::new(
+                instrument,
+                BookAction::Add,
                 BookOrder::new(OrderSide::Sell, Price::from("99.00"), Quantity::from(1), 3),
-                0, 4, trade, trade)));
+                0,
+                4,
+                trade,
+                trade,
+            )));
         }
         let update_seq = if mode == 1 { 5 } else { 4 };
-        rows.push(Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, ask,
-            0, update_seq, 3_u64.into(), 3_u64.into())));
+        rows.push(Data::BookDelta(OrderBookDelta::new(
+            instrument,
+            BookAction::Update,
+            ask,
+            0,
+            update_seq,
+            3_u64.into(),
+            3_u64.into(),
+        )));
+
         if mode == 2 {
-            rows.push(Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add,
+            rows.push(Data::BookDelta(OrderBookDelta::new(
+                instrument,
+                BookAction::Add,
                 BookOrder::new(OrderSide::Sell, Price::from("99.00"), Quantity::from(1), 3),
-                0, 5, 3_u64.into(), 3_u64.into())));
+                0,
+                5,
+                3_u64.into(),
+                3_u64.into(),
+            )));
         }
         engine.add_data(rows, None, true, true).unwrap();
         let risk = engine.kernel.risk_engine.clone();
@@ -5405,62 +6146,173 @@ mod tests {
         let handle = module.clone();
         let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
             let mut ids = Vec::new();
-            for (name, pos) in [("O-FILL", "P-FILL"), ("O-CANCEL", "P-CANCEL"), ("O-EXPIRE", "P-EXPIRE")] {
+
+            for (name, pos) in [
+                ("O-FILL", "P-FILL"),
+                ("O-CANCEL", "P-CANCEL"),
+                ("O-EXPIRE", "P-EXPIRE"),
+            ] {
                 let id = ClientOrderId::from(name);
                 let position_id = PositionId::from(pos);
                 let order = OrderTestBuilder::new(OrderType::Limit)
-                    .trader_id(lane.trader_id).strategy_id(lane.strategy_id)
-                    .instrument_id(instrument).client_order_id(id).side(OrderSide::Buy)
-                    .quantity(Quantity::from(if mode != 0 && name == "O-FILL" { 2_u64 } else { 1_u64 })).price(Price::from("99.00"))
-                    .time_in_force(TimeInForce::Gtd).expire_time(expiry).ts_init(trade).build();
-                let command = SubmitOrder::new(lane.trader_id, None, lane.strategy_id, instrument, id,
-                    order.init_event().clone(), None, Some(position_id), None, UUID4::new(), trade, None);
-                cache.borrow_mut().add_order(order, Some(position_id), None, false).unwrap();
-                risk.borrow_mut().execute(TradingCommand::SubmitOrder(command));
-                assert_eq!(cache.borrow().order(&id).unwrap().status(), OrderStatus::Accepted);
+                    .trader_id(lane.trader_id)
+                    .strategy_id(lane.strategy_id)
+                    .instrument_id(instrument)
+                    .client_order_id(id)
+                    .side(OrderSide::Buy)
+                    .quantity(Quantity::from(if mode != 0 && name == "O-FILL" {
+                        2_u64
+                    } else {
+                        1_u64
+                    }))
+                    .price(Price::from("99.00"))
+                    .time_in_force(TimeInForce::Gtd)
+                    .expire_time(expiry)
+                    .ts_init(trade)
+                    .build();
+                let command = SubmitOrder::new(
+                    lane.trader_id,
+                    None,
+                    lane.strategy_id,
+                    instrument,
+                    id,
+                    order.init_event().clone(),
+                    None,
+                    Some(position_id),
+                    None,
+                    UUID4::new(),
+                    trade,
+                    None,
+                );
+                cache
+                    .borrow_mut()
+                    .add_order(order, Some(position_id), None, false)
+                    .unwrap();
+                risk.borrow_mut()
+                    .execute(TradingCommand::SubmitOrder(command));
+                assert_eq!(
+                    cache.borrow().order(&id).unwrap().status(),
+                    OrderStatus::Accepted
+                );
                 ids.push(id);
             }
             let venue_order = cache.borrow().order(&ids[1]).unwrap().venue_order_id();
-            exec.borrow().execute(TradingCommand::CancelOrder(CancelOrder::new(
-                lane.trader_id, None, lane.strategy_id, instrument, ids[1], venue_order,
-                UUID4::new(), trade, None, None,
-            )));
-            assert_eq!(cache.borrow().order(&ids[1]).unwrap().status(), OrderStatus::Canceled);
-            assert_eq!(handle.replay_book().unwrap().best_ask_size(), Some(Quantity::from(1)));
-            assert_eq!(cache.borrow().order(&ids[0]).unwrap().status(), OrderStatus::Accepted);
-            assert!(cache.borrow().positions(None, None, None, Some(&account), None).is_empty());
+            exec.borrow()
+                .execute(TradingCommand::CancelOrder(CancelOrder::new(
+                    lane.trader_id,
+                    None,
+                    lane.strategy_id,
+                    instrument,
+                    ids[1],
+                    venue_order,
+                    UUID4::new(),
+                    trade,
+                    None,
+                    None,
+                )));
+            assert_eq!(
+                cache.borrow().order(&ids[1]).unwrap().status(),
+                OrderStatus::Canceled
+            );
+            assert_eq!(
+                handle.replay_book().unwrap().best_ask_size(),
+                Some(Quantity::from(1))
+            );
+            assert_eq!(
+                cache.borrow().order(&ids[0]).unwrap().status(),
+                OrderStatus::Accepted
+            );
+            assert!(
+                cache
+                    .borrow()
+                    .positions(None, None, None, Some(&account), None)
+                    .is_empty()
+            );
             assert_eq!(handle.projection().revision(), 4);
         });
-        engine.kernel.clock.borrow_mut().set_time_alert_ns(
-            "test-bond-strategy-route", trade, Some(TimeEventCallback::from(callback)), Some(false),
-        ).unwrap();
-        engine.run(Some(start), Some(6_u64.into()), None, false).unwrap();
+        engine
+            .kernel
+            .clock
+            .borrow_mut()
+            .set_time_alert_ns(
+                "test-bond-strategy-route",
+                trade,
+                Some(TimeEventCallback::from(callback)),
+                Some(false),
+            )
+            .unwrap();
+        engine
+            .run(Some(start), Some(6_u64.into()), None, false)
+            .unwrap();
         assert!(module.replay_book().unwrap().best_ask_size().is_none());
-        assert_eq!(module.replay_book().unwrap().sequence, if mode == 0 { 4 } else { 5 });
+        assert_eq!(
+            module.replay_book().unwrap().sequence,
+            if mode == 0 { 4 } else { 5 }
+        );
         let cache = engine.kernel.cache.borrow();
-        assert_eq!(cache.order(&ClientOrderId::from("O-FILL")).unwrap().status(), OrderStatus::Filled);
-        assert_eq!(cache.order(&ClientOrderId::from("O-EXPIRE")).unwrap().status(), OrderStatus::Expired);
-        assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
-        assert_eq!(cache.account_for_venue(&venue).unwrap().balance(Some(currency)).unwrap().total,
-            Money::from(if mode == 0 { "3202.66 RUB" } else { "2397.32 RUB" }));
-        assert_eq!(module.projection().revision(), if mode == 0 { 7 } else { 9 });
-        assert_eq!(module.order_notifications_since(0).unwrap().len(), if mode == 0 { 6 } else { 7 });
+        assert_eq!(
+            cache
+                .order(&ClientOrderId::from("O-FILL"))
+                .unwrap()
+                .status(),
+            OrderStatus::Filled
+        );
+        assert_eq!(
+            cache
+                .order(&ClientOrderId::from("O-EXPIRE"))
+                .unwrap()
+                .status(),
+            OrderStatus::Expired
+        );
+        assert!(
+            cache
+                .positions(None, None, None, Some(&account), None)
+                .is_empty()
+        );
+        assert_eq!(
+            cache
+                .account_for_venue(&venue)
+                .unwrap()
+                .balance(Some(currency))
+                .unwrap()
+                .total,
+            Money::from(if mode == 0 {
+                "3202.66 RUB"
+            } else {
+                "2397.32 RUB"
+            })
+        );
+        assert_eq!(
+            module.projection().revision(),
+            if mode == 0 { 7 } else { 9 }
+        );
+        assert_eq!(
+            module.order_notifications_since(0).unwrap().len(),
+            if mode == 0 { 6 } else { 7 }
+        );
     }
 
     #[rstest]
     fn moex_cash_schedule_native_bond_gateway_checks_risk_and_commits_execution() {
-        use crate::modules::dated_bond_settlement::{DynamicBondSettlementModule, NativeBondExecution};
-        use nautilus_common::messages::execution::{CancelOrder, SubmitOrder, bond::BondCommandLane};
+        use nautilus_common::messages::execution::{
+            CancelOrder, SubmitOrder, bond::BondCommandLane,
+        };
         use nautilus_model::{
             data::order::BookOrder,
             events::OrderInitialized,
-            financial::{DatedTerms, ExactMoney, FinancialScope, MarginRates, MoneyTerms,
-                PublishedBondQuote, QuoteConvention, TermsBook},
+            financial::{
+                DatedTerms, ExactMoney, FinancialScope, MarginRates, MoneyTerms,
+                PublishedBondQuote, QuoteConvention, TermsBook,
+            },
             identifiers::{Symbol, TradeId},
             instruments::Bond,
             orderbook::OrderBook,
         };
         use rust_decimal::Decimal;
+
+        use crate::modules::dated_bond_settlement::{
+            DynamicBondSettlementModule, NativeBondExecution,
+        };
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let account = AccountId::from("MOEX-001");
@@ -5470,39 +6322,83 @@ mod tests {
         let trade = UnixNanos::from(2_u64);
         let settlement = UnixNanos::from(5_u64);
         let terms = DatedTerms {
-            id: "bond".into(), instrument, effective_from: start, effective_to: None,
-            available_at: start, source_sha256: "a".repeat(64), supersedes: None,
+            id: "bond".into(),
+            instrument,
+            effective_from: start,
+            effective_to: None,
+            available_at: start,
+            source_sha256: "a".repeat(64),
+            supersedes: None,
             money: MoneyTerms {
-                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2),
+                margin: MarginRates::default(),
                 quotation: QuoteConvention::CleanPercent {
-                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                    nominal: Decimal::from(800),
+                    nominal_currency: currency,
+                    nominal_fx: None,
                 },
             },
         };
         let book = TermsBook::new(vec![terms.clone()]).unwrap();
-        let bond = Bond::new(instrument, Symbol::from("OFZ"), start, 100_u64.into(),
-            start, start, 2, &book).unwrap();
-        let opening = ExactMoney { currency, amount_nanos: 3_000_000_000_000 };
-        let fee = ExactMoney { currency, amount_nanos: 1_000_000_000 };
+        let bond = Bond::new(
+            instrument,
+            Symbol::from("OFZ"),
+            start,
+            100_u64.into(),
+            start,
+            start,
+            2,
+            &book,
+        )
+        .unwrap();
+        let opening = ExactMoney {
+            currency,
+            amount_nanos: 3_000_000_000_000,
+        };
+        let fee = ExactMoney {
+            currency,
+            amount_nanos: 1_000_000_000,
+        };
         let quote = PublishedBondQuote {
-            instrument, terms_id: "bond".into(), trade_at: trade,
-            settlement_at: settlement, available_at: trade,
-            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(99),
+            instrument,
+            terms_id: "bond".into(),
+            trade_at: trade,
+            settlement_at: settlement,
+            available_at: trade,
+            accrual_source_sha256: "b".repeat(64),
+            clean_percent: Decimal::from(99),
             accrued_per_bond: Decimal::new(1234, 2),
         };
-        let module = Rc::new(DynamicBondSettlementModule::new(
-            venue, account, "native-gateway".into(), opening, vec![terms], engine.kernel.clock.clone(),
-        ).unwrap());
-        let config = SimulatedVenueConfig::builder().venue(venue)
-            .oms_type(OmsType::Netting).account_type(AccountType::Cash).book_type(BookType::L1_MBP)
+        let module = Rc::new(
+            DynamicBondSettlementModule::new(
+                venue,
+                account,
+                "native-gateway".into(),
+                opening,
+                vec![terms],
+                engine.kernel.clock.clone(),
+            )
+            .unwrap(),
+        );
+        let config = SimulatedVenueConfig::builder()
+            .venue(venue)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Cash)
+            .book_type(BookType::L1_MBP)
             .starting_balances(vec![Money::from("3000 RUB")])
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap();
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+            .build()
+            .unwrap();
         engine.add_venue(config).unwrap();
         let lane = BondCommandLane {
             scope: FinancialScope {
-                dataset: "native-gateway".into(), environment: "backtest".into(), account: account.to_string(),
+                dataset: "native-gateway".into(),
+                environment: "backtest".into(),
+                account: account.to_string(),
             },
             trader_id: engine.config.trader_id(),
             strategy_id: StrategyId::from("BOND-001"),
@@ -5510,21 +6406,35 @@ mod tests {
         };
         let make_submit = |id: &str, position: &str, quantity: u32| {
             let client_order_id = ClientOrderId::from(id);
-            let mut init = OrderInitialized::default();
-            init.trader_id = lane.trader_id;
-            init.strategy_id = lane.strategy_id;
-            init.instrument_id = instrument;
-            init.client_order_id = client_order_id;
-            init.order_side = OrderSide::Buy;
-            init.order_type = OrderType::Limit;
-            init.quantity = Quantity::from(u64::from(quantity));
-            init.time_in_force = TimeInForce::Gtd;
-            init.price = Some(Price::from("99.00"));
-            init.expire_time = Some(4_u64.into());
-            init.ts_event = trade;
-            init.ts_init = trade;
-            SubmitOrder::new(lane.trader_id, None, lane.strategy_id, instrument, client_order_id,
-                init, None, Some(PositionId::from(position)), None, UUID4::new(), trade, None)
+            let init = OrderInitialized {
+                trader_id: lane.trader_id,
+                strategy_id: lane.strategy_id,
+                instrument_id: instrument,
+                client_order_id,
+                order_side: OrderSide::Buy,
+                order_type: OrderType::Limit,
+                quantity: Quantity::from(u64::from(quantity)),
+                time_in_force: TimeInForce::Gtd,
+                price: Some(Price::from("99.00")),
+                expire_time: Some(4_u64.into()),
+                ts_event: trade,
+                ts_init: trade,
+                ..Default::default()
+            };
+            SubmitOrder::new(
+                lane.trader_id,
+                None,
+                lane.strategy_id,
+                instrument,
+                client_order_id,
+                init,
+                None,
+                Some(PositionId::from(position)),
+                None,
+                UUID4::new(),
+                trade,
+                None,
+            )
         };
         let oversized = make_submit("too-large", "p-large", 2);
         let buy = make_submit("buy", "p-buy", 1);
@@ -5534,47 +6444,127 @@ mod tests {
         let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
             let mut risk = risk.borrow_mut();
             risk.set_max_notional_per_order(instrument, Decimal::from(1000));
-            let rejected = handle.submit_native_order(&mut risk, &lane, &oversized, &bond,
-                quote.clone(), fee, "c".repeat(64)).unwrap_err();
+            let rejected = handle
+                .submit_native_order(
+                    &mut risk,
+                    &lane,
+                    &oversized,
+                    &bond,
+                    quote.clone(),
+                    fee,
+                    "c".repeat(64),
+                )
+                .unwrap_err();
             assert!(format!("{rejected:#}").contains("maximum monetary notional"));
             assert_eq!(handle.projection().revision(), 0);
-            let accepted = handle.submit_native_order(&mut risk, &lane, &buy, &bond,
-                quote.clone(), fee, "c".repeat(64)).unwrap();
+            let accepted = handle
+                .submit_native_order(
+                    &mut risk,
+                    &lane,
+                    &buy,
+                    &bond,
+                    quote.clone(),
+                    fee,
+                    "c".repeat(64),
+                )
+                .unwrap();
             assert!(matches!(accepted.event, OrderEventAny::Accepted(_)));
-            let second = handle.submit_native_order(&mut risk, &lane, &cancel, &bond,
-                quote.clone(), fee, "c".repeat(64)).unwrap();
-            let OrderEventAny::Accepted(second) = second.event else { panic!("missing acceptance"); };
+            let second = handle
+                .submit_native_order(
+                    &mut risk,
+                    &lane,
+                    &cancel,
+                    &bond,
+                    quote.clone(),
+                    fee,
+                    "c".repeat(64),
+                )
+                .unwrap();
+            let OrderEventAny::Accepted(second) = second.event else {
+                panic!("missing acceptance");
+            };
             drop(risk);
-            let cancellation = CancelOrder::new(lane.trader_id, None, lane.strategy_id, instrument,
-                cancel.client_order_id, Some(second.venue_order_id), UUID4::new(), trade, None, None);
+            let cancellation = CancelOrder::new(
+                lane.trader_id,
+                None,
+                lane.strategy_id,
+                instrument,
+                cancel.client_order_id,
+                Some(second.venue_order_id),
+                UUID4::new(),
+                trade,
+                None,
+                None,
+            );
             let mut wrong = cancellation.clone();
             wrong.venue_order_id = Some(VenueOrderId::new("incorrect"));
-            assert!(handle.cancel_native_order(&lane, &wrong, "d".repeat(64)).is_err());
-            let canceled = handle.cancel_native_order(&lane, &cancellation, "d".repeat(64)).unwrap();
+            assert!(
+                handle
+                    .cancel_native_order(&lane, &wrong, "d".repeat(64))
+                    .is_err()
+            );
+            let canceled = handle
+                .cancel_native_order(&lane, &cancellation, "d".repeat(64))
+                .unwrap();
             assert!(matches!(canceled.event, OrderEventAny::Canceled(_)));
             let mut depth = OrderBook::new(instrument, BookType::L3_MBO);
-            depth.add(BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(1), 1),
-                0, 1, trade);
-            depth.add(BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(2), 2),
-                0, 2, trade);
+            depth.add(
+                BookOrder::new(OrderSide::Buy, Price::from("97.00"), Quantity::from(1), 1),
+                0,
+                1,
+                trade,
+            );
+            depth.add(
+                BookOrder::new(OrderSide::Sell, Price::from("98.00"), Quantity::from(2), 2),
+                0,
+                2,
+                trade,
+            );
             let execution = NativeBondExecution {
-                command_id: UUID4::new(), instrument, client_order_id: buy.client_order_id,
+                command_id: UUID4::new(),
+                instrument,
+                client_order_id: buy.client_order_id,
                 trade_id: TradeId::new("trade-1"),
-                quote: PublishedBondQuote { clean_percent: Decimal::from(98), ..quote.clone() },
-                commission: fee, source_sha256: "e".repeat(64), max_age_ns: 0,
+                quote: PublishedBondQuote {
+                    clean_percent: Decimal::from(98),
+                    ..quote.clone()
+                },
+                commission: fee,
+                source_sha256: "e".repeat(64),
+                max_age_ns: 0,
             };
-            let filled = handle.match_native_order(&lane, &mut depth, execution.clone()).unwrap().unwrap();
+            let filled = handle
+                .match_native_order(&lane, &mut depth, execution.clone())
+                .unwrap()
+                .unwrap();
             assert!(matches!(filled.event, OrderEventAny::Filled(_)));
-            assert_eq!(filled.dirty_consideration.unwrap().amount_nanos, 796_340_000_000);
+            assert_eq!(
+                filled.dirty_consideration.unwrap().amount_nanos,
+                796_340_000_000
+            );
             assert_eq!(depth.best_ask_size(), Some(Quantity::from(1)));
-            assert!(handle.match_native_order(&lane, &mut depth, execution).is_err());
+            assert!(
+                handle
+                    .match_native_order(&lane, &mut depth, execution)
+                    .is_err()
+            );
             assert_eq!(depth.best_ask_size(), Some(Quantity::from(1)));
             assert_eq!(handle.projection().revision(), 4);
         });
-        engine.kernel.clock.borrow_mut().set_time_alert_ns(
-            "test-native-bond-gateway", trade, Some(TimeEventCallback::from(callback)), Some(false),
-        ).unwrap();
-        engine.run(Some(start), Some(6_u64.into()), None, false).unwrap();
+        engine
+            .kernel
+            .clock
+            .borrow_mut()
+            .set_time_alert_ns(
+                "test-native-bond-gateway",
+                trade,
+                Some(TimeEventCallback::from(callback)),
+                Some(false),
+            )
+            .unwrap();
+        engine
+            .run(Some(start), Some(6_u64.into()), None, false)
+            .unwrap();
         let ledger = module.projection();
         assert_eq!(ledger.revision(), 5);
         assert_eq!(ledger.balance(currency), Some(2_202_660_000_000));
@@ -5586,23 +6576,33 @@ mod tests {
         assert!(matches!(events[2].event, OrderEventAny::Canceled(_)));
         assert!(matches!(events[3].event, OrderEventAny::Filled(_)));
         let cache = engine.kernel.cache.borrow();
-        assert_eq!(cache.account_for_venue(&venue).unwrap().balance(Some(currency)).unwrap().total,
-            Money::from("2202.66 RUB"));
+        assert_eq!(
+            cache
+                .account_for_venue(&venue)
+                .unwrap()
+                .balance(Some(currency))
+                .unwrap()
+                .total,
+            Money::from("2202.66 RUB")
+        );
     }
 
     #[rstest]
     #[case(false)]
     #[case(true)]
     fn moex_cash_schedule_automatic_bond_equity_without_market_data(#[case] future_only: bool) {
-        use crate::modules::dated_bond_settlement::DynamicBondSettlementModule;
         use nautilus_model::{
-            financial::{DatedTerms, ExactMoney, FinancialAction, FinancialEvent, FinancialScope,
-                MarginRates, MoneyTerms, PublishedBondQuote, QuoteConvention, TermsBook},
+            financial::{
+                DatedTerms, ExactMoney, FinancialAction, FinancialEvent, FinancialScope,
+                MarginRates, MoneyTerms, PublishedBondQuote, QuoteConvention, TermsBook,
+            },
             identifiers::Symbol,
             instruments::Bond,
         };
         use nautilus_portfolio::bond::BondMark;
         use rust_decimal::Decimal;
+
+        use crate::modules::dated_bond_settlement::DynamicBondSettlementModule;
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let account = AccountId::from("MOEX-001");
@@ -5615,73 +6615,162 @@ mod tests {
         let settlement = UnixNanos::from(2 * day + 1);
         let end = UnixNanos::from(3 * day);
         let terms = DatedTerms {
-            id: "bond".into(), instrument, effective_from: start, effective_to: None,
-            available_at: start, source_sha256: "a".repeat(64), supersedes: None,
+            id: "bond".into(),
+            instrument,
+            effective_from: start,
+            effective_to: None,
+            available_at: start,
+            source_sha256: "a".repeat(64),
+            supersedes: None,
             money: MoneyTerms {
-                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2),
+                margin: MarginRates::default(),
                 quotation: QuoteConvention::CleanPercent {
-                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                    nominal: Decimal::from(800),
+                    nominal_currency: currency,
+                    nominal_fx: None,
                 },
             },
         };
         let book = TermsBook::new(vec![terms.clone()]).unwrap();
-        let bond = Bond::new(instrument, Symbol::from("OFZ"), start, (10 * day).into(),
-            start, start, 2, &book).unwrap();
-        let opening = ExactMoney { currency, amount_nanos: 2_000_000_000_000 };
-        let fee = ExactMoney { currency, amount_nanos: 1_000_000_000 };
+        let bond = Bond::new(
+            instrument,
+            Symbol::from("OFZ"),
+            start,
+            (10 * day).into(),
+            start,
+            start,
+            2,
+            &book,
+        )
+        .unwrap();
+        let opening = ExactMoney {
+            currency,
+            amount_nanos: 2_000_000_000_000,
+        };
+        let fee = ExactMoney {
+            currency,
+            amount_nanos: 1_000_000_000,
+        };
         let quote = PublishedBondQuote {
-            instrument, terms_id: "bond".into(), trade_at: trade,
-            settlement_at: settlement, available_at: trade,
-            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(99),
+            instrument,
+            terms_id: "bond".into(),
+            trade_at: trade,
+            settlement_at: settlement,
+            available_at: trade,
+            accrual_source_sha256: "b".repeat(64),
+            clean_percent: Decimal::from(99),
             accrued_per_bond: Decimal::new(1234, 2),
         };
         let mark = |at| BondMark {
-            bond: bond.clone(), quote: PublishedBondQuote {
-                trade_at: at, settlement_at: at, available_at: at,
-                clean_percent: Decimal::from(100), accrued_per_bond: Decimal::from(15),
+            bond: bond.clone(),
+            quote: PublishedBondQuote {
+                trade_at: at,
+                settlement_at: at,
+                available_at: at,
+                clean_percent: Decimal::from(100),
+                accrued_per_bond: Decimal::from(15),
                 ..quote.clone()
             },
         };
-        let marks = if future_only { vec![mark(end)] } else { vec![mark(end), mark(middle)] };
-        let module = Rc::new(DynamicBondSettlementModule::new(
-            venue, account, "auto-equity".into(), opening, vec![terms], engine.kernel.clock.clone(),
-        ).unwrap().with_equity_sampling(marks, 0).unwrap());
-        let config = SimulatedVenueConfig::builder().venue(venue)
-            .oms_type(OmsType::Netting).account_type(AccountType::Cash).book_type(BookType::L1_MBP)
+        let marks = if future_only {
+            vec![mark(end)]
+        } else {
+            vec![mark(end), mark(middle)]
+        };
+        let module = Rc::new(
+            DynamicBondSettlementModule::new(
+                venue,
+                account,
+                "auto-equity".into(),
+                opening,
+                vec![terms],
+                engine.kernel.clock.clone(),
+            )
+            .unwrap()
+            .with_equity_sampling(marks, 0)
+            .unwrap(),
+        );
+        let config = SimulatedVenueConfig::builder()
+            .venue(venue)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Cash)
+            .book_type(BookType::L1_MBP)
             .starting_balances(vec![Money::from("2000 RUB")])
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap();
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+            .build()
+            .unwrap();
         engine.add_venue(config).unwrap();
         let scope = FinancialScope {
-            dataset: "auto-equity".into(), environment: "backtest".into(), account: account.to_string(),
+            dataset: "auto-equity".into(),
+            environment: "backtest".into(),
+            account: account.to_string(),
         };
         let event = |id: &str, sequence: u64, action: FinancialAction| FinancialEvent {
-            scope: scope.clone(), event_id: id.into(), source_sha256: "c".repeat(64),
-            effective_at: trade, available_at: trade, sequence, expected_revision: sequence - 1, action,
+            scope: scope.clone(),
+            event_id: id.into(),
+            source_sha256: "c".repeat(64),
+            effective_at: trade,
+            available_at: trade,
+            sequence,
+            expected_revision: sequence - 1,
+            action,
         };
+
         for _ in 0..2 {
             let events = [
-                event("order", 1, FinancialAction::ReserveBondOrder {
-                    order_id: "o".into(), position_id: "p".into(), bond: bond.clone(),
-                    limit: quote.clone(), delta: Decimal::ONE, fee_bound: fee,
-                    expires_at: Some(middle),
-                }),
-                event("execution", 2, FinancialAction::ExecuteReservedBondOrder {
-                    order_id: "o".into(), trade_id: "trade".into(), quote: quote.clone(), commission: fee,
-                }),
+                event(
+                    "order",
+                    1,
+                    FinancialAction::ReserveBondOrder {
+                        order_id: "o".into(),
+                        position_id: "p".into(),
+                        bond: bond.clone(),
+                        limit: quote.clone(),
+                        delta: Decimal::ONE,
+                        fee_bound: fee,
+                        expires_at: Some(middle),
+                    },
+                ),
+                event(
+                    "execution",
+                    2,
+                    FinancialAction::ExecuteReservedBondOrder {
+                        order_id: "o".into(),
+                        trade_id: "trade".into(),
+                        quote: quote.clone(),
+                        commission: fee,
+                    },
+                ),
             ];
             let handle = module.clone();
             let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
-                for event in &events { handle.apply_command(event.clone()).unwrap(); }
+                for event in &events {
+                    handle.apply_command(event.clone()).unwrap();
+                }
             });
-            engine.kernel.clock.borrow_mut().set_time_alert_ns(
-                "test-bond-trade", trade, Some(TimeEventCallback::from(callback)), Some(false),
-            ).unwrap();
+            engine
+                .kernel
+                .clock
+                .borrow_mut()
+                .set_time_alert_ns(
+                    "test-bond-trade",
+                    trade,
+                    Some(TimeEventCallback::from(callback)),
+                    Some(false),
+                )
+                .unwrap();
             let result = engine.run(Some(start), Some(end), None, false);
             if future_only {
                 let error = result.unwrap_err();
-                assert!(format!("{error:#}").contains("no visible bond mark"), "{error:#}");
+                assert!(
+                    format!("{error:#}").contains("no visible bond mark"),
+                    "{error:#}"
+                );
                 assert_eq!(module.projection().revision(), 2);
                 return;
             }
@@ -5706,102 +6795,204 @@ mod tests {
             }
             engine.reset().unwrap();
             assert_eq!(module.projection().revision(), 0);
-            assert!(engine.kernel.portfolio.borrow().snapshots(&account).is_empty());
+            assert!(
+                engine
+                    .kernel
+                    .portfolio
+                    .borrow()
+                    .snapshots(&account)
+                    .is_empty()
+            );
         }
     }
 
     #[rstest]
     fn moex_cash_schedule_dynamic_bond_deadlines_rearm_without_market_data() {
-        use crate::modules::dated_bond_settlement::DynamicBondSettlementModule;
         use nautilus_model::{
-            financial::{DatedTerms, ExactMoney, FinancialAction, FinancialEvent, FinancialScope,
-                MarginRates, MoneyTerms, PublishedBondQuote, QuoteConvention, TermsBook},
+            financial::{
+                DatedTerms, ExactMoney, FinancialAction, FinancialEvent, FinancialScope,
+                MarginRates, MoneyTerms, PublishedBondQuote, QuoteConvention, TermsBook,
+            },
             identifiers::Symbol,
             instruments::Bond,
         };
         use rust_decimal::Decimal;
+
+        use crate::modules::dated_bond_settlement::DynamicBondSettlementModule;
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let account = AccountId::from("MOEX-001");
         let currency: Currency = "RUB".parse().unwrap();
         let instrument = InstrumentId::from("OFZ.MOEX");
         let terms = DatedTerms {
-            id: "bond".into(), instrument, effective_from: 1_u64.into(),
-            effective_to: None, available_at: 1_u64.into(), source_sha256: "a".repeat(64),
-            supersedes: None, money: MoneyTerms {
-                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                price_increment: Decimal::new(1, 2), margin: MarginRates::default(),
+            id: "bond".into(),
+            instrument,
+            effective_from: 1_u64.into(),
+            effective_to: None,
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
+            money: MoneyTerms {
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2),
+                margin: MarginRates::default(),
                 quotation: QuoteConvention::CleanPercent {
-                    nominal: Decimal::from(800), nominal_currency: currency, nominal_fx: None,
+                    nominal: Decimal::from(800),
+                    nominal_currency: currency,
+                    nominal_fx: None,
                 },
             },
         };
         let book = TermsBook::new(vec![terms.clone()]).unwrap();
-        let bond = Bond::new(instrument, Symbol::from("OFZ"), 1_u64.into(),
-            100_u64.into(), 1_u64.into(), 1_u64.into(), 2, &book).unwrap();
-        let opening = ExactMoney { currency, amount_nanos: 2_000_000_000_000 };
-        let fee = ExactMoney { currency, amount_nanos: 1_000_000_000 };
-        let module = Rc::new(DynamicBondSettlementModule::new(
-            venue, account, "dynamic".into(), opening, vec![terms], engine.kernel.clock.clone(),
-        ).unwrap());
-        let config = SimulatedVenueConfig::builder().venue(venue)
-            .oms_type(OmsType::Netting).account_type(AccountType::Cash).book_type(BookType::L1_MBP)
+        let bond = Bond::new(
+            instrument,
+            Symbol::from("OFZ"),
+            1_u64.into(),
+            100_u64.into(),
+            1_u64.into(),
+            1_u64.into(),
+            2,
+            &book,
+        )
+        .unwrap();
+        let opening = ExactMoney {
+            currency,
+            amount_nanos: 2_000_000_000_000,
+        };
+        let fee = ExactMoney {
+            currency,
+            amount_nanos: 1_000_000_000,
+        };
+        let module = Rc::new(
+            DynamicBondSettlementModule::new(
+                venue,
+                account,
+                "dynamic".into(),
+                opening,
+                vec![terms],
+                engine.kernel.clock.clone(),
+            )
+            .unwrap(),
+        );
+        let config = SimulatedVenueConfig::builder()
+            .venue(venue)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Cash)
+            .book_type(BookType::L1_MBP)
             .starting_balances(vec![Money::from("2000 RUB")])
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap();
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+            .build()
+            .unwrap();
         engine.add_venue(config).unwrap();
         let quote = PublishedBondQuote {
-            instrument, terms_id: "bond".into(), trade_at: 1_u64.into(),
-            settlement_at: 5_u64.into(), available_at: 1_u64.into(),
-            accrual_source_sha256: "b".repeat(64), clean_percent: Decimal::from(99),
+            instrument,
+            terms_id: "bond".into(),
+            trade_at: 1_u64.into(),
+            settlement_at: 5_u64.into(),
+            available_at: 1_u64.into(),
+            accrual_source_sha256: "b".repeat(64),
+            clean_percent: Decimal::from(99),
             accrued_per_bond: Decimal::new(1234, 2),
         };
         let scope = FinancialScope {
-            dataset: "dynamic".into(), environment: "backtest".into(), account: account.to_string(),
+            dataset: "dynamic".into(),
+            environment: "backtest".into(),
+            account: account.to_string(),
         };
         let event = |id: &str, sequence: u64, action: FinancialAction| FinancialEvent {
-            scope: scope.clone(), event_id: id.into(), source_sha256: "c".repeat(64),
-            effective_at: 1_u64.into(), available_at: 1_u64.into(),
-            sequence, expected_revision: sequence - 1, action,
+            scope: scope.clone(),
+            event_id: id.into(),
+            source_sha256: "c".repeat(64),
+            effective_at: 1_u64.into(),
+            available_at: 1_u64.into(),
+            sequence,
+            expected_revision: sequence - 1,
+            action,
         };
+
         for _ in 0..2 {
             BacktestEngine::set_all_clocks_time(&engine.collect_all_clocks(), 1_u64.into());
-            module.apply_command(event("expiry", 1, FinancialAction::ReserveBondOrder {
-                order_id: "expires".into(), position_id: "unused".into(), bond: bond.clone(),
-                limit: quote.clone(), delta: Decimal::ONE, fee_bound: fee,
-                expires_at: Some(3_u64.into()),
-            })).unwrap();
-            module.apply_command(event("order", 2, FinancialAction::ReserveBondOrder {
-                order_id: "filled".into(), position_id: "position".into(), bond: bond.clone(),
-                limit: quote.clone(), delta: Decimal::ONE, fee_bound: fee,
-                expires_at: Some(4_u64.into()),
-            })).unwrap();
-            module.apply_command(event("execution", 3, FinancialAction::ExecuteReservedBondOrder {
-                order_id: "filled".into(), trade_id: "trade".into(), quote: quote.clone(),
-                commission: fee,
-            })).unwrap();
+            module
+                .apply_command(event(
+                    "expiry",
+                    1,
+                    FinancialAction::ReserveBondOrder {
+                        order_id: "expires".into(),
+                        position_id: "unused".into(),
+                        bond: bond.clone(),
+                        limit: quote.clone(),
+                        delta: Decimal::ONE,
+                        fee_bound: fee,
+                        expires_at: Some(3_u64.into()),
+                    },
+                ))
+                .unwrap();
+            module
+                .apply_command(event(
+                    "order",
+                    2,
+                    FinancialAction::ReserveBondOrder {
+                        order_id: "filled".into(),
+                        position_id: "position".into(),
+                        bond: bond.clone(),
+                        limit: quote.clone(),
+                        delta: Decimal::ONE,
+                        fee_bound: fee,
+                        expires_at: Some(4_u64.into()),
+                    },
+                ))
+                .unwrap();
+            module
+                .apply_command(event(
+                    "execution",
+                    3,
+                    FinancialAction::ExecuteReservedBondOrder {
+                        order_id: "filled".into(),
+                        trade_id: "trade".into(),
+                        quote: quote.clone(),
+                        commission: fee,
+                    },
+                ))
+                .unwrap();
             assert_eq!(module.projection().next_bond_deadline(), Some(3_u64.into()));
-            engine.run(Some(1_u64.into()), Some(6_u64.into()), None, false).unwrap();
+            engine
+                .run(Some(1_u64.into()), Some(6_u64.into()), None, false)
+                .unwrap();
             let ledger = module.projection();
             assert_eq!(ledger.revision(), 5);
             assert!(ledger.reserved_bond_order("expires").is_none());
             assert_eq!(ledger.next_bond_deadline(), None);
-            assert_eq!(ledger.position("position").unwrap().quantity(), Decimal::ONE);
+            assert_eq!(
+                ledger.position("position").unwrap().quantity(),
+                Decimal::ONE
+            );
             assert_eq!(ledger.balance(currency), Some(1_194_660_000_000));
             {
                 let cache = engine.kernel.cache.borrow();
                 let account = cache.account_for_venue(&venue).unwrap();
-                assert_eq!(account.balance(Some(currency)).unwrap().total, Money::from("1194.66 RUB"));
+                assert_eq!(
+                    account.balance(Some(currency)).unwrap().total,
+                    Money::from("1194.66 RUB")
+                );
             }
             let at = engine.kernel.clock.borrow().timestamp_ns();
             let mark = nautilus_portfolio::bond::BondMark {
-                bond: bond.clone(), quote: PublishedBondQuote {
-                    trade_at: at, settlement_at: at, available_at: at,
-                    clean_percent: Decimal::from(100), accrued_per_bond: Decimal::from(15),
+                bond: bond.clone(),
+                quote: PublishedBondQuote {
+                    trade_at: at,
+                    settlement_at: at,
+                    available_at: at,
+                    clean_percent: Decimal::from(100),
+                    accrued_per_bond: Decimal::from(15),
                     ..quote.clone()
                 },
             };
-            let snapshot = module.portfolio_snapshot(&engine.kernel.portfolio.borrow(), &[mark], 0).unwrap();
+            let snapshot = module
+                .portfolio_snapshot(&engine.kernel.portfolio.borrow(), &[mark], 0)
+                .unwrap();
             assert_eq!(snapshot.equity_nanos, 2_009_660_000_000);
             assert_eq!(snapshot.available_cash_nanos, 1_194_660_000_000);
             assert_eq!(snapshot.exposures[0].settled_quantity, Decimal::ONE);
@@ -5810,13 +7001,18 @@ mod tests {
         }
     }
 
-    #[test]
+    #[rstest::rstest]
     fn moex_mixed_json_replay_samples_and_resets_without_market_data() {
-        use crate::modules::dated_mixed::{HistoricalMixedReplayConfig, MixedReplayAction, MixedSample};
-        use nautilus_model::financial::{DatedTerms, ExactMoney, FinancialAction, FinancialEvent,
-            FinancialScope, MarginRates, MoneyTerms, PositionTreatment, QuoteConvention, VariationFormula};
+        use nautilus_model::financial::{
+            DatedTerms, ExactMoney, FinancialAction, FinancialEvent, FinancialScope, MarginRates,
+            MoneyTerms, PositionTreatment, QuoteConvention, VariationFormula,
+        };
         use nautilus_portfolio::{futures::FuturesMark, mixed::MixedMark};
         use rust_decimal::Decimal;
+
+        use crate::modules::dated_mixed::{
+            HistoricalMixedReplayConfig, MixedReplayAction, MixedSample,
+        };
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let currency: Currency = "RUB".parse().unwrap();
         let venue = Venue::from("MOEX");
@@ -5825,40 +7021,84 @@ mod tests {
         let start = UnixNanos::from(day);
         let trade = UnixNanos::from(day + 1);
         let end = UnixNanos::from(day * 2);
-        let scope = FinancialScope { dataset: "mixed-json".into(), environment: "backtest".into(),
-            account: "MOEX-001".into() };
+        let scope = FinancialScope {
+            dataset: "mixed-json".into(),
+            environment: "backtest".into(),
+            account: "MOEX-001".into(),
+        };
         let wire = HistoricalMixedReplayConfig {
-            schema: "nautilus-historical-mixed-replay/v1".into(), venue, dataset: scope.dataset.clone(),
+            schema: "nautilus-historical-mixed-replay/v1".into(),
+            venue,
+            dataset: scope.dataset.clone(),
             opening_cash_nanos: "1000000000000".into(),
             terms: vec![DatedTerms {
-                id: "stock".into(), instrument, effective_from: start, effective_to: None,
-                available_at: start, source_sha256: "a".repeat(64), supersedes: None,
-                money: MoneyTerms { currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                    price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
-                    margin: MarginRates::default() },
+                id: "stock".into(),
+                instrument,
+                effective_from: start,
+                effective_to: None,
+                available_at: start,
+                source_sha256: "a".repeat(64),
+                supersedes: None,
+                money: MoneyTerms {
+                    currency,
+                    lot_size: Decimal::ONE,
+                    quantity_increment: Decimal::ONE,
+                    price_increment: Decimal::ONE,
+                    quotation: QuoteConvention::CurrencyPerUnit,
+                    margin: MarginRates::default(),
+                },
             }],
             actions: vec![MixedReplayAction::Financial(FinancialEvent {
-                scope, event_id: "stock-fill".into(), source_sha256: "b".repeat(64),
-                effective_at: trade, available_at: trade, sequence: 1, expected_revision: 0,
-                action: FinancialAction::Fill { position_id: "stock".into(), instrument,
-                    terms_id: "stock".into(), treatment: PositionTreatment::Spot, trade_id: "trade".into(),
-                    delta: Decimal::ONE, price: Decimal::from(100), accrued_per_bond: None,
-                    commission: ExactMoney { currency, amount_nanos: 0 } },
+                scope,
+                event_id: "stock-fill".into(),
+                source_sha256: "b".repeat(64),
+                effective_at: trade,
+                available_at: trade,
+                sequence: 1,
+                expected_revision: 0,
+                action: FinancialAction::Fill {
+                    position_id: "stock".into(),
+                    instrument,
+                    terms_id: "stock".into(),
+                    treatment: PositionTreatment::Spot,
+                    trade_id: "trade".into(),
+                    delta: Decimal::ONE,
+                    price: Decimal::from(100),
+                    accrued_per_bond: None,
+                    commission: ExactMoney {
+                        currency,
+                        amount_nanos: 0,
+                    },
+                },
             })],
-            clearing: Vec::new(), samples: vec![MixedSample { at: end, marks: vec![
-                MixedMark::Other(FuturesMark { instrument, terms_id: "stock".into(),
-                    source_sha256: "c".repeat(64), observed_at: end, available_at: end,
-                    price: Decimal::from(120), formula: VariationFormula::PriceDifferenceCurrentPointValue }),
-            ] }], max_mark_age_ns: 0,
+            clearing: Vec::new(),
+            samples: vec![MixedSample {
+                at: end,
+                marks: vec![MixedMark::Other(FuturesMark {
+                    instrument,
+                    terms_id: "stock".into(),
+                    source_sha256: "c".repeat(64),
+                    observed_at: end,
+                    available_at: end,
+                    price: Decimal::from(120),
+                    formula: VariationFormula::PriceDifferenceCurrentPointValue,
+                })],
+            }],
+            max_mark_age_ns: 0,
         };
         let mut invalid = wire.clone();
         invalid.schema = "unsupported".into();
-        assert!(engine.add_historical_mixed_replay_json(&serde_json::to_string(&invalid).unwrap()).is_err());
+        assert!(
+            engine
+                .add_historical_mixed_replay_json(&serde_json::to_string(&invalid).unwrap())
+                .is_err()
+        );
         let json = serde_json::to_string(&wire).unwrap();
         engine.add_historical_mixed_replay_json(&json).unwrap();
         for _ in 0..2 {
             engine.run(Some(start), Some(end), None, false).unwrap();
-            let report: serde_json::Value = serde_json::from_str(&engine.mixed_run_reports_json().unwrap()).unwrap();
+            let report: serde_json::Value =
+                serde_json::from_str(&engine.mixed_run_reports_json().unwrap()).unwrap();
             let r = &report["accounts"][0];
             assert_eq!(r["complete"], true);
             assert_eq!(r["revision"], "1");
@@ -5870,15 +7110,26 @@ mod tests {
         }
     }
 
-    #[test]
+    #[rstest::rstest]
     fn moex_mixed_foreign_orders_reconcile_native_wallet_and_report_locks_on_reset() {
-        use crate::modules::dated_mixed::{HistoricalMixedReplayConfig, MixedAutoMatchPolicy,
-            MixedFxConversion, MixedReplayAction, MixedSample};
-        use nautilus_model::{data::{OrderBookDelta, order::BookOrder},
-            enums::BookAction, financial::{CashOrderIntent, DatedTerms, ExactMoney,
-                MarginRates, MoneyTerms, PositionTreatment, QuoteConvention, Side, VariationFormula}};
-        use nautilus_portfolio::{futures::{FuturesFxMark, FuturesMark}, mixed::MixedMark};
+        use nautilus_model::{
+            data::{OrderBookDelta, order::BookOrder},
+            enums::BookAction,
+            financial::{
+                CashOrderIntent, DatedTerms, ExactMoney, MarginRates, MoneyTerms,
+                PositionTreatment, QuoteConvention, Side, VariationFormula,
+            },
+        };
+        use nautilus_portfolio::{
+            futures::{FuturesFxMark, FuturesMark},
+            mixed::MixedMark,
+        };
         use rust_decimal::Decimal;
+
+        use crate::modules::dated_mixed::{
+            HistoricalMixedReplayConfig, MixedAutoMatchPolicy, MixedFxConversion,
+            MixedReplayAction, MixedSample,
+        };
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let rub: Currency = "RUB".parse().unwrap();
@@ -5886,61 +7137,124 @@ mod tests {
         let stock = InstrumentId::from("USDSTOCK.MOEX");
         let day = 86_400_000_000_000_u64;
         let at = |offset: u64| UnixNanos::from(day + offset);
-        let money = |currency, amount: i128| ExactMoney { currency, amount_nanos: amount * 1_000_000_000 };
-        let delta = |seq: u64, price: &str, offset: u64| MixedReplayAction::MarketDelta(
-            OrderBookDelta::new(stock, BookAction::Add,
+        let money = |currency, amount: i128| ExactMoney {
+            currency,
+            amount_nanos: amount * 1_000_000_000,
+        };
+        let delta = |seq: u64, price: &str, offset: u64| {
+            MixedReplayAction::MarketDelta(OrderBookDelta::new(
+                stock,
+                BookAction::Add,
                 BookOrder::new(OrderSide::Sell, Price::from(price), Quantity::from(1), seq),
-                0, seq, at(offset), at(offset)));
+                0,
+                seq,
+                at(offset),
+                at(offset),
+            ))
+        };
         let sample = |offset: u64, price: Option<i64>| {
             let time = at(offset);
             let mut marks = vec![MixedMark::Fx(FuturesFxMark {
-                currency: usd, source_sha256: "d".repeat(64), observed_at: time,
-                available_at: time, rub_per_unit: Decimal::from(90),
+                currency: usd,
+                source_sha256: "d".repeat(64),
+                observed_at: time,
+                available_at: time,
+                rub_per_unit: Decimal::from(90),
             })];
+
             if let Some(price) = price {
-                marks.push(MixedMark::Other(FuturesMark { instrument: stock, terms_id: "stock".into(),
-                    source_sha256: "d".repeat(64), observed_at: time, available_at: time,
-                    price: Decimal::from(price), formula: VariationFormula::PriceDifferenceCurrentPointValue }));
+                marks.push(MixedMark::Other(FuturesMark {
+                    instrument: stock,
+                    terms_id: "stock".into(),
+                    source_sha256: "d".repeat(64),
+                    observed_at: time,
+                    available_at: time,
+                    price: Decimal::from(price),
+                    formula: VariationFormula::PriceDifferenceCurrentPointValue,
+                }));
             }
             MixedSample { at: time, marks }
         };
         let wire = HistoricalMixedReplayConfig {
-            schema: "nautilus-historical-mixed-replay/v1".into(), venue,
-            dataset: "mixed-foreign-engine".into(), opening_cash_nanos: "1000000000000".into(),
+            schema: "nautilus-historical-mixed-replay/v1".into(),
+            venue,
+            dataset: "mixed-foreign-engine".into(),
+            opening_cash_nanos: "1000000000000".into(),
             terms: vec![DatedTerms {
-                id: "stock".into(), instrument: stock, effective_from: at(0), effective_to: None,
-                available_at: at(0), source_sha256: "a".repeat(64), supersedes: None,
-                money: MoneyTerms { currency: usd, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                    price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
-                    margin: MarginRates::default() },
+                id: "stock".into(),
+                instrument: stock,
+                effective_from: at(0),
+                effective_to: None,
+                available_at: at(0),
+                source_sha256: "a".repeat(64),
+                supersedes: None,
+                money: MoneyTerms {
+                    currency: usd,
+                    lot_size: Decimal::ONE,
+                    quantity_increment: Decimal::ONE,
+                    price_increment: Decimal::ONE,
+                    quotation: QuoteConvention::CurrencyPerUnit,
+                    margin: MarginRates::default(),
+                },
             }],
             actions: vec![
-                MixedReplayAction::FxConversion(MixedFxConversion { id: "buy-usd".into(),
-                    at: at(1), available_at: at(1), source_sha256: "b".repeat(64),
-                    foreign: money(usd, 10), rub_per_unit: Decimal::from(90), commission: money(rub, 0) }),
-                MixedReplayAction::EnableAutoMatch(MixedAutoMatchPolicy { instrument: stock, at: at(2),
-                    fee_per_unit: money(usd, 1), source_sha256: "c".repeat(64), max_age_ns: 1 }),
-                MixedReplayAction::ReserveCash(CashOrderIntent { id: "buy".into(), position_id: "stock".into(),
-                    instrument: stock, terms_id: "stock".into(), source_sha256: "a".repeat(64),
-                    treatment: PositionTreatment::Spot, side: Side::Buy, quantity: Decimal::from(2),
-                    limit: Decimal::from(4), fee_bound: money(usd, 2), at: at(2), expires_at: at(8) }),
-                delta(1, "3", 3), delta(2, "5", 4), delta(3, "4", 5),
+                MixedReplayAction::FxConversion(MixedFxConversion {
+                    id: "buy-usd".into(),
+                    at: at(1),
+                    available_at: at(1),
+                    source_sha256: "b".repeat(64),
+                    foreign: money(usd, 10),
+                    rub_per_unit: Decimal::from(90),
+                    commission: money(rub, 0),
+                }),
+                MixedReplayAction::EnableAutoMatch(MixedAutoMatchPolicy {
+                    instrument: stock,
+                    at: at(2),
+                    fee_per_unit: money(usd, 1),
+                    source_sha256: "c".repeat(64),
+                    max_age_ns: 1,
+                }),
+                MixedReplayAction::ReserveCash(CashOrderIntent {
+                    id: "buy".into(),
+                    position_id: "stock".into(),
+                    instrument: stock,
+                    terms_id: "stock".into(),
+                    source_sha256: "a".repeat(64),
+                    treatment: PositionTreatment::Spot,
+                    side: Side::Buy,
+                    quantity: Decimal::from(2),
+                    limit: Decimal::from(4),
+                    fee_bound: money(usd, 2),
+                    at: at(2),
+                    expires_at: at(8),
+                }),
+                delta(1, "3", 3),
+                delta(2, "5", 4),
+                delta(3, "4", 5),
             ],
-            clearing: vec![], samples: vec![sample(2, None), sample(3, Some(3)), sample(8, Some(4))],
+            clearing: vec![],
+            samples: vec![sample(2, None), sample(3, Some(3)), sample(8, Some(4))],
             max_mark_age_ns: 0,
         };
-        engine.add_historical_mixed_replay_json(&serde_json::to_string(&wire).unwrap()).unwrap();
+        engine
+            .add_historical_mixed_replay_json(&serde_json::to_string(&wire).unwrap())
+            .unwrap();
         let mut prior = None;
         for _ in 0..2 {
             engine.run(Some(at(0)), Some(at(8)), None, false).unwrap();
-            let report: serde_json::Value = serde_json::from_str(&engine.mixed_run_reports_json().unwrap()).unwrap();
+            let report: serde_json::Value =
+                serde_json::from_str(&engine.mixed_run_reports_json().unwrap()).unwrap();
             let account = &report["accounts"][0];
             assert_eq!(account["complete"], true);
             assert_eq!(account["revision"], "3");
             let samples = account["samples"].as_array().unwrap();
             assert_eq!(samples.len(), 4);
-            for (index, total, locked) in [(0, "0", None), (1, "10000000000", Some("10000000000")),
-                (2, "6000000000", Some("5000000000")), (3, "1000000000", None)] {
+            for (index, total, locked) in [
+                (0, "0", None),
+                (1, "10000000000", Some("10000000000")),
+                (2, "6000000000", Some("5000000000")),
+                (3, "1000000000", None),
+            ] {
                 assert_eq!(samples[index]["foreign_cash"][0]["currency"], "USD");
                 assert_eq!(samples[index]["foreign_cash"][0]["amount_nanos"], total);
                 let reserves = samples[index]["foreign_cash_reserves"].as_array().unwrap();
@@ -5961,9 +7275,15 @@ mod tests {
                 assert_eq!(balance.total, Money::from("1 USD"));
                 assert_eq!(balance.free, balance.total);
                 assert!(balance.locked.is_zero());
-                assert_eq!(native.balance(Some(rub)).unwrap().total, Money::from("100 RUB"));
+                assert_eq!(
+                    native.balance(Some(rub)).unwrap().total,
+                    Money::from("100 RUB")
+                );
             }
-            if let Some(previous) = &prior { assert_eq!(previous, &report); }
+
+            if let Some(previous) = &prior {
+                assert_eq!(previous, &report);
+            }
             prior = Some(report);
             engine.reset().unwrap();
             assert!(engine.mixed_run_reports()[0].samples.is_empty());
@@ -5974,11 +7294,16 @@ mod tests {
     #[case(false)]
     #[case(true)]
     fn moex_cash_schedule_futures_equity_without_market_data(#[case] future_only: bool) {
-        use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule, ScheduledFuturesFill};
-        use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
-            FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula};
+        use nautilus_model::financial::{
+            DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession, MarginRates,
+            MoneyTerms, QuoteConvention, VariationFormula,
+        };
         use nautilus_portfolio::futures::FuturesMark;
         use rust_decimal::Decimal;
+
+        use crate::modules::dated_futures_clearing::{
+            DatedFuturesClearingModule, ScheduledFuturesFill,
+        };
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let account = AccountId::from("MOEX-001");
@@ -5991,48 +7316,117 @@ mod tests {
         let clearing = UnixNanos::from(2 * day + 1);
         let end = UnixNanos::from(3 * day);
         let formula = VariationFormula::PriceDifferenceCurrentPointValue;
-        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let money = |v: i128| ExactMoney {
+            currency,
+            amount_nanos: v * 1_000_000_000,
+        };
         let terms = DatedTerms {
-            id: "future".into(), instrument, effective_from: start, effective_to: None,
-            available_at: start, source_sha256: "a".repeat(64), supersedes: None,
+            id: "future".into(),
+            instrument,
+            effective_from: start,
+            effective_to: None,
+            available_at: start,
+            source_sha256: "a".repeat(64),
+            supersedes: None,
             money: MoneyTerms {
-                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
-                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
-                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE,
+                quotation: QuoteConvention::Points {
+                    tick_value: Decimal::from(10),
+                },
+                margin: MarginRates {
+                    initial_buy: Some(Decimal::from(150)),
+                    initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)),
+                    maintenance_sell: Some(Decimal::from(120)),
+                },
             },
         };
         let fill = ScheduledFuturesFill {
-            id: "open".into(), source_sha256: "b".repeat(64), at: trade, available_at: trade,
-            position_id: "long".into(), instrument, terms_id: "future".into(), formula,
-            delta: Decimal::ONE, price: Decimal::from(100), commission: money(0),
+            id: "open".into(),
+            source_sha256: "b".repeat(64),
+            at: trade,
+            available_at: trade,
+            position_id: "long".into(),
+            instrument,
+            terms_id: "future".into(),
+            formula,
+            delta: Decimal::ONE,
+            price: Decimal::from(100),
+            commission: money(0),
         };
-        let session = FuturesClearingSession { id: "day".into(), at: clearing,
-            marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
-                source_sha256: "a".repeat(64), available_at: clearing, price: Decimal::from(110), formula }] };
+        let session = FuturesClearingSession {
+            id: "day".into(),
+            at: clearing,
+            marks: vec![FuturesClearingMark {
+                instrument,
+                terms_id: "future".into(),
+                source_sha256: "a".repeat(64),
+                available_at: clearing,
+                price: Decimal::from(110),
+                formula,
+            }],
+        };
         let mark = |at, price| FuturesMark {
-            instrument, terms_id: "future".into(), source_sha256: "c".repeat(64),
-            observed_at: at, available_at: at, price: Decimal::from(price), formula,
+            instrument,
+            terms_id: "future".into(),
+            source_sha256: "c".repeat(64),
+            observed_at: at,
+            available_at: at,
+            price: Decimal::from(price),
+            formula,
         };
-        let marks = if future_only { vec![mark(end, 120_i64)] }
-            else { vec![mark(middle, 110_i64), mark(end, 105_i64)] };
-        let module = Rc::new(DatedFuturesClearingModule::new(venue, account, "futures-equity".into(),
-            money(1000), vec![terms], vec![fill], vec![session]).unwrap()
-            .with_equity_sampling(marks, 0).unwrap());
-        engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
-            .oms_type(OmsType::Netting).account_type(AccountType::Margin).book_type(BookType::L1_MBP)
-            .starting_balances(vec![Money::from("1000 RUB")])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
+        let marks = if future_only {
+            vec![mark(end, 120_i64)]
+        } else {
+            vec![mark(middle, 110_i64), mark(end, 105_i64)]
+        };
+        let module = Rc::new(
+            DatedFuturesClearingModule::new(
+                venue,
+                account,
+                "futures-equity".into(),
+                money(1000),
+                vec![terms],
+                vec![fill],
+                vec![session],
+            )
+            .unwrap()
+            .with_equity_sampling(marks, 0)
+            .unwrap(),
+        );
+        engine
+            .add_venue(
+                SimulatedVenueConfig::builder()
+                    .venue(venue)
+                    .oms_type(OmsType::Netting)
+                    .account_type(AccountType::Margin)
+                    .book_type(BookType::L1_MBP)
+                    .starting_balances(vec![Money::from("1000 RUB")])
+                    .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                    .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+
         for _ in 0..2 {
             let result = engine.run(Some(start), Some(end), None, false);
             if future_only {
                 let error = result.unwrap_err();
-                assert!(format!("{error:#}").contains("no visible futures valuation mark"), "{error:#}");
+                assert!(
+                    format!("{error:#}").contains("no visible futures valuation mark"),
+                    "{error:#}"
+                );
                 return;
             }
             result.unwrap();
-            assert_eq!(module.projection().balance(currency), Some(money(1100).amount_nanos));
+            assert_eq!(
+                module.projection().balance(currency),
+                Some(money(1100).amount_nanos)
+            );
             {
                 let portfolio = engine.kernel.portfolio.borrow();
                 let samples = portfolio.snapshots(&account);
@@ -6057,7 +7451,10 @@ mod tests {
             let exact = report.valuation.as_ref().unwrap();
             assert_eq!(exact.equity_nanos, money(1050).amount_nanos);
             assert_eq!(exact.unrealized_nanos, money(-50).amount_nanos);
-            assert_eq!(exact.exposures[0].gross_notional_nanos, money(1050).amount_nanos);
+            assert_eq!(
+                exact.exposures[0].gross_notional_nanos,
+                money(1050).amount_nanos
+            );
             let drawdown = report.sampled_drawdown.as_ref().unwrap();
             assert_eq!(drawdown.samples, 3);
             assert_eq!(drawdown.peak_equity_nanos, money(1100).amount_nanos);
@@ -6065,12 +7462,28 @@ mod tests {
             let json = engine.futures_run_reports_json().unwrap();
             let wire: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert_eq!(wire["schema"], "nautilus-futures-run-report/v1");
-            assert_eq!(wire["accounts"][0]["valuation"]["equity_nanos"], "1050000000000");
-            assert_eq!(wire["accounts"][0]["sampled_drawdown"]["max_drawdown_nanos"], "50000000000");
-            assert_eq!(wire["accounts"][0]["valuation"]["exposures"][0]["gross_quantity"], "1");
+            assert_eq!(
+                wire["accounts"][0]["valuation"]["equity_nanos"],
+                "1050000000000"
+            );
+            assert_eq!(
+                wire["accounts"][0]["sampled_drawdown"]["max_drawdown_nanos"],
+                "50000000000"
+            );
+            assert_eq!(
+                wire["accounts"][0]["valuation"]["exposures"][0]["gross_quantity"],
+                "1"
+            );
             assert_eq!(engine.futures_run_reports_json().unwrap(), json);
             engine.reset().unwrap();
-            assert!(engine.kernel.portfolio.borrow().snapshots(&account).is_empty());
+            assert!(
+                engine
+                    .kernel
+                    .portfolio
+                    .borrow()
+                    .snapshots(&account)
+                    .is_empty()
+            );
             assert_eq!(module.projection().revision(), 0);
         }
     }
@@ -6079,81 +7492,174 @@ mod tests {
     #[case(false, false)]
     #[case(true, false)]
     #[case(false, true)]
-    fn moex_cash_schedule_futures_margin_call_cancels_pending_orders(#[case] liquidate: bool, #[case] default: bool) {
-        use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule,
-            ScheduledFuturesFill, ScheduledFuturesOrderAction};
-        use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesCashMarginStatus,
-            FuturesClearingMark, FuturesClearingSession, FuturesOrderIntent, MarginRates,
-            MoneyTerms, QuoteConvention, Side, VariationFormula};
+    fn moex_cash_schedule_futures_margin_call_cancels_pending_orders(
+        #[case] liquidate: bool,
+        #[case] default: bool,
+    ) {
+        use nautilus_model::financial::{
+            DatedTerms, ExactMoney, FuturesCashMarginStatus, FuturesClearingMark,
+            FuturesClearingSession, FuturesOrderIntent, MarginRates, MoneyTerms, QuoteConvention,
+            Side, VariationFormula,
+        };
         use rust_decimal::Decimal;
+
+        use crate::modules::dated_futures_clearing::{
+            DatedFuturesClearingModule, ScheduledFuturesFill, ScheduledFuturesOrderAction,
+        };
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let account = AccountId::from("MOEX-001");
         let currency: Currency = "RUB".parse().unwrap();
         let instrument = InstrumentId::from("FUT.MOEX");
         let formula = VariationFormula::PriceDifferenceCurrentPointValue;
-        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let money = |v: i128| ExactMoney {
+            currency,
+            amount_nanos: v * 1_000_000_000,
+        };
         let terms = DatedTerms {
-            id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
-            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            id: "future".into(),
+            instrument,
+            effective_from: 1_u64.into(),
+            effective_to: None,
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
             money: MoneyTerms {
-                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
-                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
-                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE,
+                quotation: QuoteConvention::Points {
+                    tick_value: Decimal::from(10),
+                },
+                margin: MarginRates {
+                    initial_buy: Some(Decimal::from(150)),
+                    initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)),
+                    maintenance_sell: Some(Decimal::from(120)),
+                },
             },
         };
         let order = |id: &str, position_id: &str, side| FuturesOrderIntent {
-            id: id.into(), position_id: position_id.into(), instrument, terms_id: "future".into(),
-            source_sha256: "a".repeat(64), formula, side, quantity: Decimal::ONE,
-            limit: Decimal::from(100), fee_bound: money(0), at: 2_u64.into(), expires_at: 9_u64.into(),
+            id: id.into(),
+            position_id: position_id.into(),
+            instrument,
+            terms_id: "future".into(),
+            source_sha256: "a".repeat(64),
+            formula,
+            side,
+            quantity: Decimal::ONE,
+            limit: Decimal::from(100),
+            fee_bound: money(0),
+            at: 2_u64.into(),
+            expires_at: 9_u64.into(),
         };
         let fill = ScheduledFuturesFill {
-            id: "short-fill".into(), source_sha256: "b".repeat(64), at: 3_u64.into(),
-            available_at: 3_u64.into(), position_id: "short".into(), instrument,
-            terms_id: "future".into(), formula, delta: -Decimal::ONE,
-            price: Decimal::from(100), commission: money(0),
+            id: "short-fill".into(),
+            source_sha256: "b".repeat(64),
+            at: 3_u64.into(),
+            available_at: 3_u64.into(),
+            position_id: "short".into(),
+            instrument,
+            terms_id: "future".into(),
+            formula,
+            delta: -Decimal::ONE,
+            price: Decimal::from(100),
+            commission: money(0),
         };
-        let session = FuturesClearingSession { id: "stress".into(), at: 4_u64.into(),
-            marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
-                source_sha256: "a".repeat(64), available_at: 4_u64.into(), price: Decimal::from(if default { 160 } else { 140 }), formula }] };
+        let session = FuturesClearingSession {
+            id: "stress".into(),
+            at: 4_u64.into(),
+            marks: vec![FuturesClearingMark {
+                instrument,
+                terms_id: "future".into(),
+                source_sha256: "a".repeat(64),
+                available_at: 4_u64.into(),
+                price: Decimal::from(if default { 160 } else { 140 }),
+                formula,
+            }],
+        };
         let mut fills = vec![fill];
         let mut liquidation_ids = std::collections::BTreeSet::new();
+
         if liquidate {
             fills.push(ScheduledFuturesFill {
-                id: "forced-close".into(), source_sha256: "c".repeat(64), at: 5_u64.into(),
-                available_at: 5_u64.into(), position_id: "short".into(), instrument,
-                terms_id: "future".into(), formula, delta: Decimal::ONE,
-                price: Decimal::from(140), commission: money(1),
+                id: "forced-close".into(),
+                source_sha256: "c".repeat(64),
+                at: 5_u64.into(),
+                available_at: 5_u64.into(),
+                position_id: "short".into(),
+                instrument,
+                terms_id: "future".into(),
+                formula,
+                delta: Decimal::ONE,
+                price: Decimal::from(140),
+                commission: money(1),
             });
             liquidation_ids.insert("forced-close".into());
         }
-        let module = Rc::new(DatedFuturesClearingModule::new(venue, account, "margin-call".into(),
-            money(500), vec![terms], fills, vec![session]).unwrap()
-            .with_order_schedule_and_liquidations(vec![
-                ScheduledFuturesOrderAction::Reserve(order("open", "short", Side::Sell)),
-                ScheduledFuturesOrderAction::Reserve(order("pending", "other", Side::Buy)),
-            ], std::collections::BTreeMap::from([("short-fill".into(), "open".into())]), liquidation_ids).unwrap()
-            .with_margin_call_cancellation());
-        engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
-            .oms_type(OmsType::Netting).account_type(AccountType::Margin).book_type(BookType::L1_MBP)
-            .starting_balances(vec![Money::from("500 RUB")])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
+        let module = Rc::new(
+            DatedFuturesClearingModule::new(
+                venue,
+                account,
+                "margin-call".into(),
+                money(500),
+                vec![terms],
+                fills,
+                vec![session],
+            )
+            .unwrap()
+            .with_order_schedule_and_liquidations(
+                vec![
+                    ScheduledFuturesOrderAction::Reserve(order("open", "short", Side::Sell)),
+                    ScheduledFuturesOrderAction::Reserve(order("pending", "other", Side::Buy)),
+                ],
+                std::collections::BTreeMap::from([("short-fill".into(), "open".into())]),
+                liquidation_ids,
+            )
+            .unwrap()
+            .with_margin_call_cancellation(),
+        );
+        engine
+            .add_venue(
+                SimulatedVenueConfig::builder()
+                    .venue(venue)
+                    .oms_type(OmsType::Netting)
+                    .account_type(AccountType::Margin)
+                    .book_type(BookType::L1_MBP)
+                    .starting_balances(vec![Money::from("500 RUB")])
+                    .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                    .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+
         for _ in 0..2 {
             let result = engine.run(Some(1_u64.into()), Some(10_u64.into()), None, false);
             if default {
                 assert!(format!("{:#}", result.unwrap_err()).contains("futures cash default"));
-                let outcome = module.cash_default().expect("retain actual default journal");
+                let outcome = module
+                    .cash_default()
+                    .expect("retain actual default journal");
                 assert_eq!(outcome.at, UnixNanos::from(4_u64));
                 assert_eq!(outcome.acknowledged_revision, 1);
                 assert_eq!(outcome.projection.revision(), 2);
                 assert_eq!(outcome.collateral.cash, money(-100));
-                assert_eq!(outcome.collateral.cash_status(), FuturesCashMarginStatus::NegativeCash);
+                assert_eq!(
+                    outcome.collateral.cash_status(),
+                    FuturesCashMarginStatus::NegativeCash
+                );
                 assert_eq!(outcome.collateral.order_reserve, money(0));
-                assert_eq!(outcome.projection.position("short").unwrap().quantity(), -Decimal::ONE);
+                assert_eq!(
+                    outcome.projection.position("short").unwrap().quantity(),
+                    -Decimal::ONE
+                );
                 assert_eq!(outcome.margin_calls.len(), 1);
-                assert_eq!(outcome.margin_calls[0].canceled_orders, vec!["pending".to_string()]);
+                assert_eq!(
+                    outcome.margin_calls[0].canceled_orders,
+                    vec!["pending".to_string()]
+                );
                 let reports = engine.futures_run_reports().unwrap();
                 assert_eq!(reports.len(), 1);
                 let report = &reports[0];
@@ -6165,8 +7671,8 @@ mod tests {
                 assert_eq!(report.residual[0].quantity, -Decimal::ONE);
                 assert!(report.valuation.is_none() && report.valuation_error.is_some());
                 assert!(report.sampled_drawdown.is_none());
-                let wire: serde_json::Value = serde_json::from_str(
-                    &engine.futures_run_reports_json().unwrap()).unwrap();
+                let wire: serde_json::Value =
+                    serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
                 let account = &wire["accounts"][0];
                 assert_eq!(account["cash_default"], true);
                 assert_eq!(account["cash_debt_nanos"], "100000000000");
@@ -6185,7 +7691,10 @@ mod tests {
                 {
                     let cache = engine.kernel.cache.borrow();
                     let native = cache.account_for_venue(&venue).unwrap();
-                    assert_eq!(native.balance(Some(currency)).unwrap().total, Money::from("500 RUB"));
+                    assert_eq!(
+                        native.balance(Some(currency)).unwrap().total,
+                        Money::from("500 RUB")
+                    );
                 }
                 engine.reset().unwrap();
                 assert!(module.cash_default().is_none());
@@ -6202,10 +7711,19 @@ mod tests {
             assert_eq!(call.collateral_before_cancel.cash, money(100));
             assert_eq!(call.collateral_before_cancel.order_reserve, money(150));
             assert_eq!(call.collateral_after_cancel.order_reserve, money(0));
-            assert_eq!(call.collateral_after_cancel.position_maintenance, money(120));
+            assert_eq!(
+                call.collateral_after_cancel.position_maintenance,
+                money(120)
+            );
             assert_eq!(call.canceled_orders, vec!["pending".to_string()]);
-            assert_eq!(module.projection().position("short").unwrap().quantity(),
-                if liquidate { Decimal::ZERO } else { -Decimal::ONE });
+            assert_eq!(
+                module.projection().position("short").unwrap().quantity(),
+                if liquidate {
+                    Decimal::ZERO
+                } else {
+                    -Decimal::ONE
+                }
+            );
             {
                 let cache = engine.kernel.cache.borrow();
                 let native = cache.account_for_venue(&venue).unwrap();
@@ -6235,87 +7753,195 @@ mod tests {
     #[case(true, false, true, true, true)]
     #[case(true, false, true, false, true)]
     #[case(true, true, true, false, true)]
-    fn moex_cash_schedule_historical_futures_json_configuration(#[case] terminal: bool,
-        #[case] short: bool, #[case] physical: bool, #[case] marked: bool, #[case] fx: bool) {
-        use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig, ScheduledFuturesFill, ScheduledFuturesExpiry,
-            HistoricalFuturesSamplingConfig, HistoricalFuturesMark};
-        use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
-            FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula,
-            PhysicalDelivery, DeliveryTarget, DeliveryConvention, PositionTreatment};
-        use rust_decimal::Decimal;
+    fn moex_cash_schedule_historical_futures_json_configuration(
+        #[case] terminal: bool,
+        #[case] short: bool,
+        #[case] physical: bool,
+        #[case] marked: bool,
+        #[case] fx: bool,
+    ) {
+        use nautilus_model::financial::{
+            DatedTerms, DeliveryConvention, DeliveryTarget, ExactMoney, FuturesClearingMark,
+            FuturesClearingSession, MarginRates, MoneyTerms, PhysicalDelivery, PositionTreatment,
+            QuoteConvention, VariationFormula,
+        };
         use nautilus_portfolio::futures::FuturesFxMark;
+        use rust_decimal::Decimal;
+
+        use crate::modules::dated_futures_clearing::{
+            HistoricalFuturesMark, HistoricalFuturesReplayConfig, HistoricalFuturesSamplingConfig,
+            ScheduledFuturesExpiry, ScheduledFuturesFill,
+        };
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let currency: Currency = "RUB".parse().unwrap();
         let instrument = InstrumentId::from("FUT.MOEX");
         let formula = VariationFormula::PriceDifferenceCurrentPointValue;
-        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
+        let money = |v: i128| ExactMoney {
+            currency,
+            amount_nanos: v * 1_000_000_000,
+        };
         let terms = DatedTerms {
-            id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
-            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            id: "future".into(),
+            instrument,
+            effective_from: 1_u64.into(),
+            effective_to: None,
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
             money: MoneyTerms {
-                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
-                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
-                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE,
+                quotation: QuoteConvention::Points {
+                    tick_value: Decimal::from(10),
+                },
+                margin: MarginRates {
+                    initial_buy: Some(Decimal::from(150)),
+                    initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)),
+                    maintenance_sell: Some(Decimal::from(120)),
+                },
             },
         };
         let fill = |id: &str, at: u64, delta: i64, price: i64| ScheduledFuturesFill {
-            id: id.into(), source_sha256: "b".repeat(64), at: at.into(), available_at: at.into(),
-            position_id: "long".into(), instrument, terms_id: "future".into(), formula,
-            delta: Decimal::from(delta), price: Decimal::from(price), commission: money(2),
+            id: id.into(),
+            source_sha256: "b".repeat(64),
+            at: at.into(),
+            available_at: at.into(),
+            position_id: "long".into(),
+            instrument,
+            terms_id: "future".into(),
+            formula,
+            delta: Decimal::from(delta),
+            price: Decimal::from(price),
+            commission: money(2),
         };
         let security = InstrumentId::from("SHARE.MOEX");
         let foreign: Currency = "CNY".parse().unwrap();
         let mut terms_inventory = vec![terms];
         if physical && !fx {
             terms_inventory.push(DatedTerms {
-                id: "share".into(), instrument: security, effective_from: 1_u64.into(),
-                effective_to: None, available_at: 1_u64.into(), source_sha256: "c".repeat(64),
-                supersedes: None, money: MoneyTerms {
-                    currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                    price_increment: Decimal::ONE, quotation: QuoteConvention::CurrencyPerUnit,
+                id: "share".into(),
+                instrument: security,
+                effective_from: 1_u64.into(),
+                effective_to: None,
+                available_at: 1_u64.into(),
+                source_sha256: "c".repeat(64),
+                supersedes: None,
+                money: MoneyTerms {
+                    currency,
+                    lot_size: Decimal::ONE,
+                    quantity_increment: Decimal::ONE,
+                    price_increment: Decimal::ONE,
+                    quotation: QuoteConvention::CurrencyPerUnit,
                     margin: MarginRates::default(),
                 },
             });
         }
         let delivery = physical.then(|| PhysicalDelivery {
-            target: if fx { DeliveryTarget::Currency { currency: foreign } }
-                else { DeliveryTarget::Position { position_id: "delivered-share".into(), instrument: security,
-                    terms_id: "share".into(), treatment: PositionTreatment::Spot, expiry: None } },
-            convention: DeliveryConvention::StrikeBasis, units_per_contract: Decimal::TEN,
-            basis_price: Decimal::from(120), underlying_point_value: Decimal::ONE,
+            target: if fx {
+                DeliveryTarget::Currency { currency: foreign }
+            } else {
+                DeliveryTarget::Position {
+                    position_id: "delivered-share".into(),
+                    instrument: security,
+                    terms_id: "share".into(),
+                    treatment: PositionTreatment::Spot,
+                    expiry: None,
+                }
+            },
+            convention: DeliveryConvention::StrikeBasis,
+            units_per_contract: Decimal::TEN,
+            basis_price: Decimal::from(120),
+            underlying_point_value: Decimal::ONE,
         });
         let direction = if short { -1 } else { 1 };
         let mut fills = vec![fill("open", 2, direction, 100)];
-        if !terminal { fills.push(fill("close", 5, -direction, 120)); }
+        if !terminal {
+            fills.push(fill("close", 5, -direction, 120));
+        }
         let config = HistoricalFuturesReplayConfig {
-            schema: "nautilus-historical-futures-replay/v1".into(), venue,
+            schema: "nautilus-historical-futures-replay/v1".into(),
+            venue,
             dataset: "json-fixture".into(),
-            opening_cash_nanos: money(if physical { 2000 } else { 1000 }).amount_nanos.to_string(),
-            terms: terms_inventory, fills, option_fills: vec![], option_settlements: vec![],
-            expiry_settlements: if terminal { vec![ScheduledFuturesExpiry { id: "final".into(), instrument,
-                terms_id: "future".into(), source_sha256: "a".repeat(64), at: 5_u64.into(),
-                available_at: 5_u64.into(), price: Decimal::from(120), formula,
-                fee_per_contract: Decimal::from(2), delivery }] } else { vec![] },
-            sessions: vec![FuturesClearingSession { id: "day".into(), at: 3_u64.into(),
-                marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
-                    source_sha256: "a".repeat(64), available_at: 3_u64.into(), price: Decimal::from(110), formula }] }],
-            order_actions: vec![], fill_orders: Default::default(), liquidation_fills: Default::default(),
-            cancel_on_margin_call: true, equity_sampling: marked.then(|| HistoricalFuturesSamplingConfig {
-                marks: if fx { vec![] } else { vec![HistoricalFuturesMark {
-                    instrument: security, terms_id: "share".into(),
-                    source_sha256: "d".repeat(64), observed_at: 6_u64.into(), available_at: 6_u64.into(),
-                    price: Decimal::from(125), formula }] },
-                fx_marks: if fx { vec![FuturesFxMark { currency: foreign,
-                    source_sha256: "d".repeat(64), observed_at: 6_u64.into(), available_at: 6_u64.into(),
-                    rub_per_unit: Decimal::from(125) }] } else { vec![] }, max_age_ns: 0,
+            opening_cash_nanos: money(if physical { 2000 } else { 1000 })
+                .amount_nanos
+                .to_string(),
+            terms: terms_inventory,
+            fills,
+            option_fills: vec![],
+            option_settlements: vec![],
+            expiry_settlements: if terminal {
+                vec![ScheduledFuturesExpiry {
+                    id: "final".into(),
+                    instrument,
+                    terms_id: "future".into(),
+                    source_sha256: "a".repeat(64),
+                    at: 5_u64.into(),
+                    available_at: 5_u64.into(),
+                    price: Decimal::from(120),
+                    formula,
+                    fee_per_contract: Decimal::from(2),
+                    delivery,
+                }]
+            } else {
+                vec![]
+            },
+            sessions: vec![FuturesClearingSession {
+                id: "day".into(),
+                at: 3_u64.into(),
+                marks: vec![FuturesClearingMark {
+                    instrument,
+                    terms_id: "future".into(),
+                    source_sha256: "a".repeat(64),
+                    available_at: 3_u64.into(),
+                    price: Decimal::from(110),
+                    formula,
+                }],
+            }],
+            order_actions: vec![],
+            fill_orders: std::collections::BTreeMap::new(),
+            liquidation_fills: std::collections::BTreeSet::new(),
+            cancel_on_margin_call: true,
+            equity_sampling: marked.then(|| HistoricalFuturesSamplingConfig {
+                marks: if fx {
+                    vec![]
+                } else {
+                    vec![HistoricalFuturesMark {
+                        instrument: security,
+                        terms_id: "share".into(),
+                        source_sha256: "d".repeat(64),
+                        observed_at: 6_u64.into(),
+                        available_at: 6_u64.into(),
+                        price: Decimal::from(125),
+                        formula,
+                    }]
+                },
+                fx_marks: if fx {
+                    vec![FuturesFxMark {
+                        currency: foreign,
+                        source_sha256: "d".repeat(64),
+                        observed_at: 6_u64.into(),
+                        available_at: 6_u64.into(),
+                        rub_per_unit: Decimal::from(125),
+                    }]
+                } else {
+                    vec![]
+                },
+                max_age_ns: 0,
             }),
         };
         let json = serde_json::to_string(&config).unwrap();
         let mut bad = config.clone();
         bad.schema = "unsupported".into();
-        assert!(engine.add_historical_futures_replay_json(&serde_json::to_string(&bad).unwrap()).is_err());
+        assert!(
+            engine
+                .add_historical_futures_replay_json(&serde_json::to_string(&bad).unwrap())
+                .is_err()
+        );
+
         if terminal {
             let mut bad = config.clone();
             bad.fills.push(fill("late", 5, -direction, 120));
@@ -6324,6 +7950,7 @@ mod tests {
             bad.expiry_settlements[0].available_at = 6_u64.into();
             assert!(engine.add_historical_futures_replay(bad).is_err());
         }
+
         if fx && marked {
             let mut bad = config.clone();
             bad.equity_sampling.as_mut().unwrap().fx_marks[0].rub_per_unit = Decimal::ZERO;
@@ -6339,23 +7966,36 @@ mod tests {
         for _ in 0..2 {
             let result = engine.run(Some(1_u64.into()), Some(6_u64.into()), None, false);
             if physical && short {
-                assert!(format!("{:#}", result.unwrap_err()).contains(
-                    if fx { "insufficient owned currency" } else { "insufficient owned securities" }));
+                assert!(format!("{:#}", result.unwrap_err()).contains(if fx {
+                    "insufficient owned currency"
+                } else {
+                    "insufficient owned securities"
+                }));
+
                 if fx {
                     let cache = engine.kernel.cache.borrow();
                     let account = cache.account_for_venue(&venue).unwrap();
-                    assert_eq!(account.balance(Some(foreign)).unwrap().total, Money::zero(foreign));
+                    assert_eq!(
+                        account.balance(Some(foreign)).unwrap().total,
+                        Money::zero(foreign)
+                    );
                 }
                 engine.reset().unwrap();
                 continue;
             }
             result.unwrap();
-            let wire: serde_json::Value = serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
+            let wire: serde_json::Value =
+                serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
             let report = &wire["accounts"][0];
             assert_eq!(report["account"], "MOEX-001");
             assert_eq!(report["revision"], "3");
-            let expected = if physical { "996000000000" }
-                else if short { "796000000000" } else { "1196000000000" };
+            let expected = if physical {
+                "996000000000"
+            } else if short {
+                "796000000000"
+            } else {
+                "1196000000000"
+            };
             assert_eq!(report["collateral"]["cash_nanos"], expected);
             if fx {
                 let cash = &report["foreign_cash"][0];
@@ -6370,9 +8010,13 @@ mod tests {
                     assert_eq!(balance.free, balance.total);
                     assert!(balance.locked.is_zero());
                 }
+
                 if marked {
                     assert_eq!(report["valuation"]["equity_nanos"], "2246000000000");
-                    assert_eq!(report["valuation"]["foreign_cash_value_nanos"], "1250000000000");
+                    assert_eq!(
+                        report["valuation"]["foreign_cash_value_nanos"],
+                        "1250000000000"
+                    );
                     assert_eq!(report["valuation"]["available_cash_nanos"], expected);
                 } else {
                     assert!(report["valuation"].is_null());
@@ -6385,7 +8029,10 @@ mod tests {
                 assert_eq!(delivered["basis_nanos"], "1200000000000");
                 if marked {
                     assert_eq!(report["valuation"]["equity_nanos"], "2246000000000");
-                    assert_eq!(report["valuation"]["delivered_security_value_nanos"], "1250000000000");
+                    assert_eq!(
+                        report["valuation"]["delivered_security_value_nanos"],
+                        "1250000000000"
+                    );
                     assert_eq!(report["valuation"]["available_cash_nanos"], expected);
                     assert_eq!(report["valuation"]["unrealized_nanos"], "50000000000");
                 } else {
@@ -6403,108 +8050,186 @@ mod tests {
         }
     }
 
+    type OptionCashLifecycleCase = (bool, bool, bool, bool, i128, bool, u64, u64);
+
     #[rstest]
-    #[case(false, false, false, true, 1045, false, 0, 6)]
-    #[case(false, true, false, true, 945, false, 0, 6)]
-    #[case(false, false, true, true, 977, false, 0, 6)]
-    #[case(true, false, false, true, 1045, false, 0, 6)]
-    #[case(true, true, false, true, 945, false, 0, 6)]
-    #[case(true, false, true, true, 977, false, 0, 6)]
-    #[case(false, false, false, false, 0, false, 0, 6)]
-    #[case(false, false, false, true, 1045, true, 0, 6)]
-    #[case(false, true, false, true, 945, true, 0, 6)]
-    #[case(true, false, false, true, 1045, true, 0, 6)]
-    #[case(true, true, false, true, 945, true, 0, 6)]
-    #[case(false, false, false, true, 1045, true, 7, 4)]
-    #[case(false, true, false, true, 945, true, 7, 4)]
-    #[case(false, false, false, true, 1045, true, 3, 4)]
-    #[case(false, true, false, true, 945, true, 3, 4)]
-    #[case(false, false, false, true, 1045, false, 7, 6)]
-    #[case(false, true, false, true, 945, false, 7, 6)]
-    #[case(false, false, false, true, 1045, false, 7, 8)]
-    #[case(false, true, false, true, 945, false, 7, 8)]
-    #[case(false, false, false, true, 1045, false, 5, 6)]
-    #[case(false, false, false, true, 0, false, 7, 8)]
-    fn moex_cash_schedule_historical_option_cash_lifecycle(
-        #[case] margined: bool, #[case] short: bool, #[case] lapse: bool,
-        #[case] confirmed: bool, #[case] expected_cash: i128, #[case] pre_expiry: bool,
-        #[case] payment_at: u64, #[case] end: u64,
-    ) {
-        use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig,
-            ScheduledOptionFill, ScheduledOptionSettlement, HistoricalFuturesSamplingConfig, HistoricalFuturesMark,
-            ScheduledDeferredPremium};
-        use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
-            FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula,
-            PositionTreatment, TerminalSettlement, TerminalContract, SettlementMode,
-            OptionKind, ExerciseStyle, ExerciseAction};
+    #[case((false, false, false, true, 1045, false, 0, 6))]
+    #[case((false, true, false, true, 945, false, 0, 6))]
+    #[case((false, false, true, true, 977, false, 0, 6))]
+    #[case((true, false, false, true, 1045, false, 0, 6))]
+    #[case((true, true, false, true, 945, false, 0, 6))]
+    #[case((true, false, true, true, 977, false, 0, 6))]
+    #[case((false, false, false, false, 0, false, 0, 6))]
+    #[case((false, false, false, true, 1045, true, 0, 6))]
+    #[case((false, true, false, true, 945, true, 0, 6))]
+    #[case((true, false, false, true, 1045, true, 0, 6))]
+    #[case((true, true, false, true, 945, true, 0, 6))]
+    #[case((false, false, false, true, 1045, true, 7, 4))]
+    #[case((false, true, false, true, 945, true, 7, 4))]
+    #[case((false, false, false, true, 1045, true, 3, 4))]
+    #[case((false, true, false, true, 945, true, 3, 4))]
+    #[case((false, false, false, true, 1045, false, 7, 6))]
+    #[case((false, true, false, true, 945, false, 7, 6))]
+    #[case((false, false, false, true, 1045, false, 7, 8))]
+    #[case((false, true, false, true, 945, false, 7, 8))]
+    #[case((false, false, false, true, 1045, false, 5, 6))]
+    #[case((false, false, false, true, 0, false, 7, 8))]
+    fn moex_cash_schedule_historical_option_cash_lifecycle(#[case] input: OptionCashLifecycleCase) {
+        use nautilus_model::financial::{
+            DatedTerms, ExactMoney, ExerciseAction, ExerciseStyle, FuturesClearingMark,
+            FuturesClearingSession, MarginRates, MoneyTerms, OptionKind, PositionTreatment,
+            QuoteConvention, SettlementMode, TerminalContract, TerminalSettlement,
+            VariationFormula,
+        };
         use rust_decimal::Decimal;
+
+        use crate::modules::dated_futures_clearing::{
+            HistoricalFuturesMark, HistoricalFuturesReplayConfig, HistoricalFuturesSamplingConfig,
+            ScheduledDeferredPremium, ScheduledOptionFill, ScheduledOptionSettlement,
+        };
+
+        let (margined, short, lapse, confirmed, expected_cash, pre_expiry, payment_at, end) = input;
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let currency: Currency = "RUB".parse().unwrap();
         let instrument = InstrumentId::from("OPT.MOEX");
         let formula = VariationFormula::PriceDifferenceCurrentPointValue;
-        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
-        let treatment = if margined { PositionTreatment::MarginedOption(formula) }
-            else { PositionTreatment::PremiumOption };
+        let money = |v: i128| ExactMoney {
+            currency,
+            amount_nanos: v * 1_000_000_000,
+        };
+        let treatment = if margined {
+            PositionTreatment::MarginedOption(formula)
+        } else {
+            PositionTreatment::PremiumOption
+        };
         let terms = DatedTerms {
-            id: "option".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
-            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            id: "option".into(),
+            instrument,
+            effective_from: 1_u64.into(),
+            effective_to: None,
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
             money: MoneyTerms {
-                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                price_increment: Decimal::ONE, quotation: if margined {
-                    QuoteConvention::Points { tick_value: Decimal::ONE }
-                } else { QuoteConvention::CurrencyPerUnit },
-                margin: MarginRates { initial_buy: Some(Decimal::from(100)), initial_sell: Some(Decimal::from(200)),
-                    maintenance_buy: Some(Decimal::from(80)), maintenance_sell: Some(Decimal::from(150)) },
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE,
+                quotation: if margined {
+                    QuoteConvention::Points {
+                        tick_value: Decimal::ONE,
+                    }
+                } else {
+                    QuoteConvention::CurrencyPerUnit
+                },
+                margin: MarginRates {
+                    initial_buy: Some(Decimal::from(100)),
+                    initial_sell: Some(Decimal::from(200)),
+                    maintenance_buy: Some(Decimal::from(80)),
+                    maintenance_sell: Some(Decimal::from(150)),
+                },
             },
         };
         let fill = ScheduledOptionFill {
-            id: "trade".into(), instrument, position_id: "option-cycle".into(), terms_id: "option".into(),
-            source_sha256: "b".repeat(64), at: 2_u64.into(), cutoff: 5_u64.into(), treatment,
-            delta: Decimal::from(if short { -1 } else { 1 }), price: Decimal::from(20), commission: money(2),
+            id: "trade".into(),
+            instrument,
+            position_id: "option-cycle".into(),
+            terms_id: "option".into(),
+            source_sha256: "b".repeat(64),
+            at: 2_u64.into(),
+            cutoff: 5_u64.into(),
+            treatment,
+            delta: Decimal::from(if short { -1 } else { 1 }),
+            price: Decimal::from(20),
+            commission: money(2),
             deferred_premium: (payment_at != 0).then(|| ScheduledDeferredPremium {
-                claim_id: "premium-1".into(), payment_at: payment_at.into(), source_sha256: "d".repeat(64),
+                claim_id: "premium-1".into(),
+                payment_at: payment_at.into(),
+                source_sha256: "d".repeat(64),
             }),
         };
         let terminal = ScheduledOptionSettlement {
-            at: 5_u64.into(), available_at: 5_u64.into(), source_sha256: "a".repeat(64),
+            at: 5_u64.into(),
+            available_at: 5_u64.into(),
+            source_sha256: "a".repeat(64),
             instruction: TerminalSettlement {
-                position_id: "option-cycle".into(), instrument, terms_id: "option".into(),
-                authorization_id: "exchange-final".into(), settlement_at: 5_u64.into(),
-                mode: SettlementMode::Cash, settlement_fee_per_contract: Decimal::ONE,
+                position_id: "option-cycle".into(),
+                instrument,
+                terms_id: "option".into(),
+                authorization_id: "exchange-final".into(),
+                settlement_at: 5_u64.into(),
+                mode: SettlementMode::Cash,
+                settlement_fee_per_contract: Decimal::ONE,
                 contract: TerminalContract::Option {
-                    kind: OptionKind::Call, style: ExerciseStyle::European,
-                    action: if lapse { ExerciseAction::Lapse } else if short { ExerciseAction::Assignment }
-                        else { ExerciseAction::Exercise },
-                    decision_at: 5_u64.into(), cutoff: 5_u64.into(), strike: Decimal::from(100),
+                    kind: OptionKind::Call,
+                    style: ExerciseStyle::European,
+                    action: if lapse {
+                        ExerciseAction::Lapse
+                    } else if short {
+                        ExerciseAction::Assignment
+                    } else {
+                        ExerciseAction::Exercise
+                    },
+                    decision_at: 5_u64.into(),
+                    cutoff: 5_u64.into(),
+                    strike: Decimal::from(100),
                     settlement_price: Decimal::from(if lapse { 90 } else { 170 }),
-                    units_per_contract: Decimal::ONE, underlying_point_value: Decimal::ONE,
+                    units_per_contract: Decimal::ONE,
+                    underlying_point_value: Decimal::ONE,
                     exercise_fee_per_contract: Decimal::from(2),
                 },
                 delivery: None,
             },
         };
         let config = HistoricalFuturesReplayConfig {
-            schema: "nautilus-historical-futures-replay/v1".into(), venue,
-            dataset: "option-lifecycle".into(), opening_cash_nanos: money(
-                if payment_at != 0 && expected_cash == 0 { 21 } else { 1000 }).amount_nanos.to_string(),
-            terms: vec![terms], fills: vec![], expiry_settlements: vec![], order_actions: vec![],
-            option_fills: vec![fill], option_settlements: if confirmed { vec![terminal] } else { vec![] },
-            sessions: if margined { vec![FuturesClearingSession {
-                id: "day".into(), at: 3_u64.into(), marks: vec![FuturesClearingMark {
-                    instrument, terms_id: "option".into(), source_sha256: "a".repeat(64),
-                    available_at: 3_u64.into(), price: Decimal::from(30), formula,
-                }],
-            }] } else { vec![] },
-            fill_orders: Default::default(), liquidation_fills: Default::default(),
-            cancel_on_margin_call: false, equity_sampling: None,
+            schema: "nautilus-historical-futures-replay/v1".into(),
+            venue,
+            dataset: "option-lifecycle".into(),
+            opening_cash_nanos: money(if payment_at != 0 && expected_cash == 0 {
+                21
+            } else {
+                1000
+            })
+            .amount_nanos
+            .to_string(),
+            terms: vec![terms],
+            fills: vec![],
+            expiry_settlements: vec![],
+            order_actions: vec![],
+            option_fills: vec![fill],
+            option_settlements: if confirmed { vec![terminal] } else { vec![] },
+            sessions: if margined {
+                vec![FuturesClearingSession {
+                    id: "day".into(),
+                    at: 3_u64.into(),
+                    marks: vec![FuturesClearingMark {
+                        instrument,
+                        terms_id: "option".into(),
+                        source_sha256: "a".repeat(64),
+                        available_at: 3_u64.into(),
+                        price: Decimal::from(30),
+                        formula,
+                    }],
+                }]
+            } else {
+                vec![]
+            },
+            fill_orders: std::collections::BTreeMap::new(),
+            liquidation_fills: std::collections::BTreeSet::new(),
+            cancel_on_margin_call: false,
+            equity_sampling: None,
         };
         let mut bad = config.clone();
         bad.option_fills[0].at = 5_u64.into();
         assert!(engine.add_historical_futures_replay(bad).is_err());
         if payment_at != 0 {
             let mut bad = config.clone();
-            bad.option_fills[0].deferred_premium.as_mut().unwrap().payment_at = 2_u64.into();
+            bad.option_fills[0]
+                .deferred_premium
+                .as_mut()
+                .unwrap()
+                .payment_at = 2_u64.into();
             assert!(engine.add_historical_futures_replay(bad).is_err());
             let mut bad = config.clone();
             bad.option_fills[0].treatment = PositionTreatment::MarginedOption(formula);
@@ -6514,75 +8239,168 @@ mod tests {
         // Independently value the open option before expiry. A premium option
         // is a signed asset/liability, not just its unrealized PnL.
         if pre_expiry {
-        let mut partial = config.clone();
-        partial.equity_sampling = Some(HistoricalFuturesSamplingConfig {
-            marks: vec![HistoricalFuturesMark { instrument, terms_id: "option".into(),
-                source_sha256: "c".repeat(64), observed_at: 4_u64.into(), available_at: 4_u64.into(),
-                price: Decimal::from(35), formula }],
-            fx_marks: vec![], max_age_ns: 0,
-        });
+            let mut partial = config;
+            partial.equity_sampling = Some(HistoricalFuturesSamplingConfig {
+                marks: vec![HistoricalFuturesMark {
+                    instrument,
+                    terms_id: "option".into(),
+                    source_sha256: "c".repeat(64),
+                    observed_at: 4_u64.into(),
+                    available_at: 4_u64.into(),
+                    price: Decimal::from(35),
+                    formula,
+                }],
+                fx_marks: vec![],
+                max_age_ns: 0,
+            });
             engine.add_historical_futures_replay(partial).unwrap();
-            engine.run(Some(1_u64.into()), Some(4_u64.into()), None, false).unwrap();
-            let wire: serde_json::Value = serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
+            engine
+                .run(Some(1_u64.into()), Some(4_u64.into()), None, false)
+                .unwrap();
+            let wire: serde_json::Value =
+                serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
             let report = &wire["accounts"][0];
-            let equity = money(if short { 983 } else { 1013 }).amount_nanos.to_string();
-            assert_eq!(report["valuation"]["equity_nanos"].as_str(), Some(equity.as_str()));
-            let premium_value = money(if margined { 0 } else if short { -35 } else { 35 }).amount_nanos.to_string();
-            assert_eq!(report["valuation"]["premium_option_value_nanos"].as_str(), Some(premium_value.as_str()));
+            let equity = money(if short { 983 } else { 1013 })
+                .amount_nanos
+                .to_string();
+            assert_eq!(
+                report["valuation"]["equity_nanos"].as_str(),
+                Some(equity.as_str())
+            );
+            let premium_value = money(if margined {
+                0
+            } else if short {
+                -35
+            } else {
+                35
+            })
+            .amount_nanos
+            .to_string();
+            assert_eq!(
+                report["valuation"]["premium_option_value_nanos"].as_str(),
+                Some(premium_value.as_str())
+            );
             assert_eq!(report["open_options"].as_array().unwrap().len(), 1);
+
             if payment_at != 0 {
                 let pending = payment_at > 4;
-                let cash = if pending { 998 } else if short { 1018 } else { 978 };
+                let cash = if pending {
+                    998
+                } else if short {
+                    1018
+                } else {
+                    978
+                };
                 let reserve = if pending && !short { 20 } else { 0 };
-                assert_eq!(report["collateral"]["cash_nanos"], money(cash).amount_nanos.to_string());
-                assert_eq!(report["collateral"]["premium_reserve_nanos"], money(reserve).amount_nanos.to_string());
-                assert_eq!(report["valuation"]["premium_payable_nanos"], money(reserve).amount_nanos.to_string());
-                assert_eq!(report["valuation"]["premium_receivable_nanos"],
-                    money(if pending && short { 20 } else { 0 }).amount_nanos.to_string());
-                assert_eq!(report["pending_premiums"].as_array().unwrap().len(), usize::from(pending));
+                assert_eq!(
+                    report["collateral"]["cash_nanos"],
+                    money(cash).amount_nanos.to_string()
+                );
+                assert_eq!(
+                    report["collateral"]["premium_reserve_nanos"],
+                    money(reserve).amount_nanos.to_string()
+                );
+                assert_eq!(
+                    report["valuation"]["premium_payable_nanos"],
+                    money(reserve).amount_nanos.to_string()
+                );
+                assert_eq!(
+                    report["valuation"]["premium_receivable_nanos"],
+                    money(if pending && short { 20 } else { 0 })
+                        .amount_nanos
+                        .to_string()
+                );
+                assert_eq!(
+                    report["pending_premiums"].as_array().unwrap().len(),
+                    usize::from(pending)
+                );
                 {
                     let cache = engine.kernel.cache.borrow();
                     let account = cache.account_for_venue(&venue).unwrap();
                     let wallet = account.balance(Some(currency)).unwrap();
-                    assert_eq!(wallet.locked, Money::from(format!("{} RUB", if short { 200 } else { reserve }).as_str()));
+                    assert_eq!(
+                        wallet.locked,
+                        Money::from(format!("{} RUB", if short { 200 } else { reserve }).as_str())
+                    );
                 }
             }
             engine.reset().unwrap();
             return;
         }
-        engine.add_historical_futures_replay_json(&serde_json::to_string(&config).unwrap()).unwrap();
+        engine
+            .add_historical_futures_replay_json(&serde_json::to_string(&config).unwrap())
+            .unwrap();
+
         for _ in 0..2 {
             let result = engine.run(Some(1_u64.into()), Some(end.into()), None, false);
             if payment_at != 0 && expected_cash == 0 {
                 let error = format!("{:#}", result.unwrap_err());
-                assert!(error.contains("insufficient cash after financial reserves"), "{error}");
+                assert!(
+                    error.contains("insufficient cash after financial reserves"),
+                    "{error}"
+                );
                 let cache = engine.kernel.cache.borrow();
                 let account = cache.account_for_venue(&venue).unwrap();
                 let balance = account.balance(Some(currency)).unwrap();
                 assert_eq!(balance.total, Money::from("21 RUB"));
                 assert!(balance.locked.is_zero());
             } else if !confirmed {
-                assert!(format!("{:#}", result.unwrap_err()).contains("open option reached cutoff"));
+                assert!(
+                    format!("{:#}", result.unwrap_err()).contains("open option reached cutoff")
+                );
             } else {
                 result.unwrap();
-                let wire: serde_json::Value = serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
+                let wire: serde_json::Value =
+                    serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
                 let report = &wire["accounts"][0];
                 let expected = money(expected_cash).amount_nanos.to_string();
                 let pending = payment_at > end;
-                let cash = if pending { expected_cash + if short { -20 } else { 20 } } else { expected_cash };
-                assert_eq!(report["collateral"]["cash_nanos"], money(cash).amount_nanos.to_string());
-                assert_eq!(report["valuation"]["equity_nanos"].as_str(), Some(expected.as_str()));
-                assert_eq!(report["pending_premiums"].as_array().unwrap().len(), usize::from(pending));
-                assert_eq!(report["collateral"]["premium_reserve_nanos"],
-                    money(if pending && !short { 20 } else { 0 }).amount_nanos.to_string());
-                assert_eq!(report["valuation"]["premium_receivable_nanos"],
-                    money(if pending && short { 20 } else { 0 }).amount_nanos.to_string());
-                assert_eq!(report["valuation"]["premium_payable_nanos"],
-                    money(if pending && !short { 20 } else { 0 }).amount_nanos.to_string());
+                let cash = if pending {
+                    expected_cash + if short { -20 } else { 20 }
+                } else {
+                    expected_cash
+                };
+                assert_eq!(
+                    report["collateral"]["cash_nanos"],
+                    money(cash).amount_nanos.to_string()
+                );
+                assert_eq!(
+                    report["valuation"]["equity_nanos"].as_str(),
+                    Some(expected.as_str())
+                );
+                assert_eq!(
+                    report["pending_premiums"].as_array().unwrap().len(),
+                    usize::from(pending)
+                );
+                assert_eq!(
+                    report["collateral"]["premium_reserve_nanos"],
+                    money(if pending && !short { 20 } else { 0 })
+                        .amount_nanos
+                        .to_string()
+                );
+                assert_eq!(
+                    report["valuation"]["premium_receivable_nanos"],
+                    money(if pending && short { 20 } else { 0 })
+                        .amount_nanos
+                        .to_string()
+                );
+                assert_eq!(
+                    report["valuation"]["premium_payable_nanos"],
+                    money(if pending && !short { 20 } else { 0 })
+                        .amount_nanos
+                        .to_string()
+                );
                 assert_eq!(report["collateral"]["position_initial_nanos"], "0");
                 assert_eq!(report["collateral"]["position_maintenance_nanos"], "0");
                 assert!(report["open_options"].as_array().unwrap().is_empty());
-                assert_eq!(report["revision"], if margined || (payment_at != 0 && !pending) { "3" } else { "2" });
+                assert_eq!(
+                    report["revision"],
+                    if margined || (payment_at != 0 && !pending) {
+                        "3"
+                    } else {
+                        "2"
+                    }
+                );
             }
             engine.reset().unwrap();
         }
@@ -6597,123 +8415,263 @@ mod tests {
     #[case(true, true, false, true, false, 935, 935)]
     #[case(true, false, false, false, true, 1055, 1055)]
     fn moex_cash_schedule_historical_option_physical_delivery(
-        #[case] futures: bool, #[case] futures_basis: bool, #[case] put: bool,
-        #[case] short: bool, #[case] margined: bool, #[case] expected_cash: i128,
+        #[case] futures: bool,
+        #[case] futures_basis: bool,
+        #[case] put: bool,
+        #[case] short: bool,
+        #[case] margined: bool,
+        #[case] expected_cash: i128,
         #[case] expected_equity: i128,
     ) {
-        use crate::modules::dated_futures_clearing::{HistoricalFuturesReplayConfig,
-            HistoricalFuturesSamplingConfig, HistoricalFuturesMark, ScheduledOptionFill,
-            ScheduledOptionSettlement, ScheduledFuturesExpiry};
-        use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
-            FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula,
-            PositionTreatment, TerminalSettlement, TerminalContract, SettlementMode,
-            OptionKind, ExerciseStyle, ExerciseAction, PhysicalDelivery, DeliveryTarget, DeliveryConvention};
+        use nautilus_model::financial::{
+            DatedTerms, DeliveryConvention, DeliveryTarget, ExactMoney, ExerciseAction,
+            ExerciseStyle, FuturesClearingMark, FuturesClearingSession, MarginRates, MoneyTerms,
+            OptionKind, PhysicalDelivery, PositionTreatment, QuoteConvention, SettlementMode,
+            TerminalContract, TerminalSettlement, VariationFormula,
+        };
         use rust_decimal::Decimal;
+
+        use crate::modules::dated_futures_clearing::{
+            HistoricalFuturesMark, HistoricalFuturesReplayConfig, HistoricalFuturesSamplingConfig,
+            ScheduledFuturesExpiry, ScheduledOptionFill, ScheduledOptionSettlement,
+        };
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let currency: Currency = "RUB".parse().unwrap();
         let instrument = InstrumentId::from("OPT.MOEX");
         let underlying = InstrumentId::from(if futures { "FUT.MOEX" } else { "SHARE.MOEX" });
         let formula = VariationFormula::PriceDifferenceCurrentPointValue;
-        let money = |v: i128| ExactMoney { currency, amount_nanos: v * 1_000_000_000 };
-        let rates = MarginRates { initial_buy: Some(Decimal::from(100)), initial_sell: Some(Decimal::from(200)),
-            maintenance_buy: Some(Decimal::from(80)), maintenance_sell: Some(Decimal::from(150)) };
-        let option_treatment = if margined { PositionTreatment::MarginedOption(formula) }
-            else { PositionTreatment::PremiumOption };
-        let target_treatment = if futures { PositionTreatment::Futures(formula) } else { PositionTreatment::Spot };
+        let money = |v: i128| ExactMoney {
+            currency,
+            amount_nanos: v * 1_000_000_000,
+        };
+        let rates = MarginRates {
+            initial_buy: Some(Decimal::from(100)),
+            initial_sell: Some(Decimal::from(200)),
+            maintenance_buy: Some(Decimal::from(80)),
+            maintenance_sell: Some(Decimal::from(150)),
+        };
+        let option_treatment = if margined {
+            PositionTreatment::MarginedOption(formula)
+        } else {
+            PositionTreatment::PremiumOption
+        };
+        let target_treatment = if futures {
+            PositionTreatment::Futures(formula)
+        } else {
+            PositionTreatment::Spot
+        };
         let terms = |id: &str, instrument: InstrumentId, points: bool| DatedTerms {
-            id: id.into(), instrument, effective_from: 1_u64.into(), effective_to: None,
-            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            id: id.into(),
+            instrument,
+            effective_from: 1_u64.into(),
+            effective_to: None,
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
             money: MoneyTerms {
-                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                price_increment: Decimal::ONE, quotation: if points {
-                    QuoteConvention::Points { tick_value: Decimal::ONE }
-                } else { QuoteConvention::CurrencyPerUnit },
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE,
+                quotation: if points {
+                    QuoteConvention::Points {
+                        tick_value: Decimal::ONE,
+                    }
+                } else {
+                    QuoteConvention::CurrencyPerUnit
+                },
                 margin: rates,
             },
         };
         let underlying_price = if put { 90 } else { 170 };
         let mut sessions = Vec::new();
         if margined {
-            sessions.push(FuturesClearingSession { id: "option-day".into(), at: 3_u64.into(),
-                marks: vec![FuturesClearingMark { instrument, terms_id: "option".into(),
-                    source_sha256: "a".repeat(64), available_at: 3_u64.into(), price: Decimal::from(30), formula }] });
+            sessions.push(FuturesClearingSession {
+                id: "option-day".into(),
+                at: 3_u64.into(),
+                marks: vec![FuturesClearingMark {
+                    instrument,
+                    terms_id: "option".into(),
+                    source_sha256: "a".repeat(64),
+                    available_at: 3_u64.into(),
+                    price: Decimal::from(30),
+                    formula,
+                }],
+            });
         }
+
         if futures {
-            sessions.push(FuturesClearingSession { id: "future-day".into(), at: 6_u64.into(),
-                marks: vec![FuturesClearingMark { instrument: underlying, terms_id: "underlying".into(),
-                    source_sha256: "a".repeat(64), available_at: 6_u64.into(), price: Decimal::from(175), formula }] });
+            sessions.push(FuturesClearingSession {
+                id: "future-day".into(),
+                at: 6_u64.into(),
+                marks: vec![FuturesClearingMark {
+                    instrument: underlying,
+                    terms_id: "underlying".into(),
+                    source_sha256: "a".repeat(64),
+                    available_at: 6_u64.into(),
+                    price: Decimal::from(175),
+                    formula,
+                }],
+            });
         }
         let config = HistoricalFuturesReplayConfig {
-            schema: "nautilus-historical-futures-replay/v1".into(), venue,
-            dataset: "physical-option".into(), opening_cash_nanos: money(1000).amount_nanos.to_string(),
-            terms: vec![terms("option", instrument, margined), terms("underlying", underlying, futures)],
-            fills: vec![], order_actions: vec![], sessions,
-            fill_orders: Default::default(), liquidation_fills: Default::default(),
+            schema: "nautilus-historical-futures-replay/v1".into(),
+            venue,
+            dataset: "physical-option".into(),
+            opening_cash_nanos: money(1000).amount_nanos.to_string(),
+            terms: vec![
+                terms("option", instrument, margined),
+                terms("underlying", underlying, futures),
+            ],
+            fills: vec![],
+            order_actions: vec![],
+            sessions,
+            fill_orders: std::collections::BTreeMap::new(),
+            liquidation_fills: std::collections::BTreeSet::new(),
             cancel_on_margin_call: true,
-            expiry_settlements: if futures { vec![ScheduledFuturesExpiry {
-                id: "future-expiry".into(), instrument: underlying, terms_id: "underlying".into(),
-                source_sha256: "a".repeat(64), at: 8_u64.into(), available_at: 8_u64.into(),
-                price: Decimal::from(180), formula, fee_per_contract: Decimal::ZERO, delivery: None,
-            }] } else { vec![] },
+            expiry_settlements: if futures {
+                vec![ScheduledFuturesExpiry {
+                    id: "future-expiry".into(),
+                    instrument: underlying,
+                    terms_id: "underlying".into(),
+                    source_sha256: "a".repeat(64),
+                    at: 8_u64.into(),
+                    available_at: 8_u64.into(),
+                    price: Decimal::from(180),
+                    formula,
+                    fee_per_contract: Decimal::ZERO,
+                    delivery: None,
+                }]
+            } else {
+                vec![]
+            },
             option_fills: vec![ScheduledOptionFill {
-                id: "trade".into(), instrument, position_id: "option-cycle".into(), terms_id: "option".into(),
-                source_sha256: "b".repeat(64), at: 2_u64.into(), cutoff: 5_u64.into(),
-                treatment: option_treatment, delta: Decimal::from(if short { -1 } else { 1 }),
-                price: Decimal::from(20), commission: money(2), deferred_premium: None,
+                id: "trade".into(),
+                instrument,
+                position_id: "option-cycle".into(),
+                terms_id: "option".into(),
+                source_sha256: "b".repeat(64),
+                at: 2_u64.into(),
+                cutoff: 5_u64.into(),
+                treatment: option_treatment,
+                delta: Decimal::from(if short { -1 } else { 1 }),
+                price: Decimal::from(20),
+                commission: money(2),
+                deferred_premium: None,
             }],
             option_settlements: vec![ScheduledOptionSettlement {
-                at: 5_u64.into(), available_at: 5_u64.into(), source_sha256: "a".repeat(64),
+                at: 5_u64.into(),
+                available_at: 5_u64.into(),
+                source_sha256: "a".repeat(64),
                 instruction: TerminalSettlement {
-                    position_id: "option-cycle".into(), instrument, terms_id: "option".into(),
-                    authorization_id: "exchange-exercise".into(), settlement_at: 5_u64.into(),
-                    mode: SettlementMode::Security(underlying), settlement_fee_per_contract: Decimal::ONE,
+                    position_id: "option-cycle".into(),
+                    instrument,
+                    terms_id: "option".into(),
+                    authorization_id: "exchange-exercise".into(),
+                    settlement_at: 5_u64.into(),
+                    mode: SettlementMode::Security(underlying),
+                    settlement_fee_per_contract: Decimal::ONE,
                     contract: TerminalContract::Option {
-                        kind: if put { OptionKind::Put } else { OptionKind::Call },
+                        kind: if put {
+                            OptionKind::Put
+                        } else {
+                            OptionKind::Call
+                        },
                         style: ExerciseStyle::European,
-                        action: if short { ExerciseAction::Assignment } else { ExerciseAction::Exercise },
-                        decision_at: 5_u64.into(), cutoff: 5_u64.into(), strike: Decimal::from(100),
-                        settlement_price: Decimal::from(underlying_price), units_per_contract: Decimal::ONE,
-                        underlying_point_value: Decimal::ONE, exercise_fee_per_contract: Decimal::from(2),
+                        action: if short {
+                            ExerciseAction::Assignment
+                        } else {
+                            ExerciseAction::Exercise
+                        },
+                        decision_at: 5_u64.into(),
+                        cutoff: 5_u64.into(),
+                        strike: Decimal::from(100),
+                        settlement_price: Decimal::from(underlying_price),
+                        units_per_contract: Decimal::ONE,
+                        underlying_point_value: Decimal::ONE,
+                        exercise_fee_per_contract: Decimal::from(2),
                     },
                     delivery: Some(PhysicalDelivery {
-                        target: DeliveryTarget::Position { position_id: "delivery-cycle".into(),
-                            instrument: underlying, terms_id: "underlying".into(), treatment: target_treatment,
-                            expiry: futures.then(|| UnixNanos::from(8_u64)) },
-                        convention: if futures_basis { DeliveryConvention::FuturesBasis } else { DeliveryConvention::StrikeBasis },
+                        target: DeliveryTarget::Position {
+                            position_id: "delivery-cycle".into(),
+                            instrument: underlying,
+                            terms_id: "underlying".into(),
+                            treatment: target_treatment,
+                            expiry: futures.then(|| UnixNanos::from(8_u64)),
+                        },
+                        convention: if futures_basis {
+                            DeliveryConvention::FuturesBasis
+                        } else {
+                            DeliveryConvention::StrikeBasis
+                        },
                         units_per_contract: Decimal::ONE,
-                        basis_price: Decimal::from(if futures_basis { underlying_price } else { 100 }),
+                        basis_price: Decimal::from(if futures_basis {
+                            underlying_price
+                        } else {
+                            100
+                        }),
                         underlying_point_value: Decimal::ONE,
                     }),
                 },
             }],
-            equity_sampling: if futures { None } else { Some(HistoricalFuturesSamplingConfig {
-                marks: vec![HistoricalFuturesMark { instrument: underlying, terms_id: "underlying".into(),
-                    source_sha256: "c".repeat(64), observed_at: 9_u64.into(), available_at: 9_u64.into(),
-                    price: Decimal::from(underlying_price), formula }],
-                fx_marks: vec![], max_age_ns: 0,
-            }) },
+            equity_sampling: if futures {
+                None
+            } else {
+                Some(HistoricalFuturesSamplingConfig {
+                    marks: vec![HistoricalFuturesMark {
+                        instrument: underlying,
+                        terms_id: "underlying".into(),
+                        source_sha256: "c".repeat(64),
+                        observed_at: 9_u64.into(),
+                        available_at: 9_u64.into(),
+                        price: Decimal::from(underlying_price),
+                        formula,
+                    }],
+                    fx_marks: vec![],
+                    max_age_ns: 0,
+                })
+            },
         };
+
         if futures {
             let mut invalid = config.clone();
             invalid.expiry_settlements.clear();
             assert!(engine.add_historical_futures_replay(invalid).is_err());
         }
         let mut invalid = config.clone();
-        invalid.option_settlements[0].instruction.delivery.as_mut().unwrap().units_per_contract = Decimal::from(2);
+        invalid.option_settlements[0]
+            .instruction
+            .delivery
+            .as_mut()
+            .unwrap()
+            .units_per_contract = Decimal::from(2);
         assert!(engine.add_historical_futures_replay(invalid).is_err());
         assert!(engine.list_venues().is_empty());
-        engine.add_historical_futures_replay_json(&serde_json::to_string(&config).unwrap()).unwrap();
+        engine
+            .add_historical_futures_replay_json(&serde_json::to_string(&config).unwrap())
+            .unwrap();
+
         for _ in 0..2 {
             let result = engine.run(Some(1_u64.into()), Some(9_u64.into()), None, false);
+
             if !futures && short && !put {
-                assert!(format!("{:#}", result.unwrap_err()).contains("insufficient owned securities"));
+                assert!(
+                    format!("{:#}", result.unwrap_err()).contains("insufficient owned securities")
+                );
             } else {
                 result.unwrap();
-                let wire: serde_json::Value = serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
+                let wire: serde_json::Value =
+                    serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
                 let report = &wire["accounts"][0];
-                assert_eq!(report["collateral"]["cash_nanos"], money(expected_cash).amount_nanos.to_string());
-                assert_eq!(report["valuation"]["equity_nanos"], money(expected_equity).amount_nanos.to_string());
+                assert_eq!(
+                    report["collateral"]["cash_nanos"],
+                    money(expected_cash).amount_nanos.to_string()
+                );
+                assert_eq!(
+                    report["valuation"]["equity_nanos"],
+                    money(expected_equity).amount_nanos.to_string()
+                );
                 assert!(report["open_options"].as_array().unwrap().is_empty());
                 assert!(report["residual"].as_array().unwrap().is_empty());
                 assert_eq!(report["collateral"]["position_initial_nanos"], "0");
@@ -6721,9 +8679,15 @@ mod tests {
                     assert!(report["delivered_positions"].as_array().unwrap().is_empty());
                     assert_eq!(report["revision"], if margined { "5" } else { "4" });
                 } else {
-                    assert_eq!(report["delivered_positions"][0]["position_id"], "delivery-cycle");
+                    assert_eq!(
+                        report["delivered_positions"][0]["position_id"],
+                        "delivery-cycle"
+                    );
                     assert_eq!(report["delivered_positions"][0]["quantity"], "1");
-                    assert_eq!(report["delivered_positions"][0]["basis_nanos"], "100000000000");
+                    assert_eq!(
+                        report["delivered_positions"][0]["basis_nanos"],
+                        "100000000000"
+                    );
                 }
             }
             engine.reset().unwrap();
@@ -6732,43 +8696,101 @@ mod tests {
 
     #[rstest]
     fn moex_cash_schedule_futures_clearing_replays_wallet_and_resets() {
-        use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule, ScheduledFuturesFill};
-        use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
-            FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula};
+        use nautilus_model::financial::{
+            DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession, MarginRates,
+            MoneyTerms, QuoteConvention, VariationFormula,
+        };
         use rust_decimal::Decimal;
+
+        use crate::modules::dated_futures_clearing::{
+            DatedFuturesClearingModule, ScheduledFuturesFill,
+        };
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let account = AccountId::from("MOEX-001");
         let currency: Currency = "RUB".parse().unwrap();
         let instrument = InstrumentId::from("FUT.MOEX");
         let formula = VariationFormula::PriceDifferenceCurrentPointValue;
-        let money = |amount: i128| ExactMoney { currency, amount_nanos: amount * 1_000_000_000 };
+        let money = |amount: i128| ExactMoney {
+            currency,
+            amount_nanos: amount * 1_000_000_000,
+        };
         let terms = DatedTerms {
-            id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
-            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            id: "future".into(),
+            instrument,
+            effective_from: 1_u64.into(),
+            effective_to: None,
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
             money: MoneyTerms {
-                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
-                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
-                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE,
+                quotation: QuoteConvention::Points {
+                    tick_value: Decimal::from(10),
+                },
+                margin: MarginRates {
+                    initial_buy: Some(Decimal::from(150)),
+                    initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)),
+                    maintenance_sell: Some(Decimal::from(120)),
+                },
             },
         };
         let fill = |id: &str, at: u64, delta: i64, price: i64| ScheduledFuturesFill {
-            id: id.into(), source_sha256: "b".repeat(64), at: at.into(), available_at: at.into(),
-            position_id: "long".into(), instrument, terms_id: "future".into(), formula,
-            delta: Decimal::from(delta), price: Decimal::from(price), commission: money(0),
+            id: id.into(),
+            source_sha256: "b".repeat(64),
+            at: at.into(),
+            available_at: at.into(),
+            position_id: "long".into(),
+            instrument,
+            terms_id: "future".into(),
+            formula,
+            delta: Decimal::from(delta),
+            price: Decimal::from(price),
+            commission: money(0),
         };
-        let session = FuturesClearingSession { id: "day".into(), at: 3_u64.into(),
-            marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
-                source_sha256: "a".repeat(64), available_at: 3_u64.into(), price: Decimal::from(110), formula }] };
-        let module = Rc::new(DatedFuturesClearingModule::new(venue, account, "futures-test".into(),
-            money(1000), vec![terms], vec![fill("open", 2, 1, 100), fill("close", 5, -1, 120)],
-            vec![session]).unwrap());
-        engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
-            .oms_type(OmsType::Netting).account_type(AccountType::Margin).book_type(BookType::L1_MBP)
-            .starting_balances(vec![Money::from("1000 RUB")])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
+        let session = FuturesClearingSession {
+            id: "day".into(),
+            at: 3_u64.into(),
+            marks: vec![FuturesClearingMark {
+                instrument,
+                terms_id: "future".into(),
+                source_sha256: "a".repeat(64),
+                available_at: 3_u64.into(),
+                price: Decimal::from(110),
+                formula,
+            }],
+        };
+        let module = Rc::new(
+            DatedFuturesClearingModule::new(
+                venue,
+                account,
+                "futures-test".into(),
+                money(1000),
+                vec![terms],
+                vec![fill("open", 2, 1, 100), fill("close", 5, -1, 120)],
+                vec![session],
+            )
+            .unwrap(),
+        );
+        engine
+            .add_venue(
+                SimulatedVenueConfig::builder()
+                    .venue(venue)
+                    .oms_type(OmsType::Netting)
+                    .account_type(AccountType::Margin)
+                    .book_type(BookType::L1_MBP)
+                    .starting_balances(vec![Money::from("1000 RUB")])
+                    .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                    .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+
         for _ in 0..2 {
             let cache = engine.kernel.cache.clone();
             let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
@@ -6779,19 +8801,36 @@ mod tests {
                 assert_eq!(balance.locked, Money::from("150 RUB"));
                 assert_eq!(balance.free, Money::from("950 RUB"));
             });
-            engine.kernel.clock.borrow_mut().set_time_alert_ns(
-                "test-futures-margin-lock", 4_u64.into(), Some(TimeEventCallback::from(callback)), Some(false),
-            ).unwrap();
-            engine.run(Some(1_u64.into()), Some(6_u64.into()), None, false).unwrap();
+            engine
+                .kernel
+                .clock
+                .borrow_mut()
+                .set_time_alert_ns(
+                    "test-futures-margin-lock",
+                    4_u64.into(),
+                    Some(TimeEventCallback::from(callback)),
+                    Some(false),
+                )
+                .unwrap();
+            engine
+                .run(Some(1_u64.into()), Some(6_u64.into()), None, false)
+                .unwrap();
             assert_eq!(module.applied_count(), 1);
             let report = module.last_clearing().unwrap();
             assert_eq!(report.variation, money(100));
             assert_eq!(report.initial_margin, money(150));
             assert_eq!(module.projection().revision(), 3);
-            assert_eq!(module.projection().position("long").unwrap().quantity(), Decimal::ZERO);
+            assert_eq!(
+                module.projection().position("long").unwrap().quantity(),
+                Decimal::ZERO
+            );
             {
                 let cache = engine.kernel.cache.borrow();
-                assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
+                assert!(
+                    cache
+                        .positions(None, None, None, Some(&account), None)
+                        .is_empty()
+                );
                 let native = cache.account_for_venue(&venue).unwrap();
                 let balance = native.balance(Some(currency)).unwrap();
                 assert_eq!(balance.total, Money::from("1200 RUB"));
@@ -6806,95 +8845,208 @@ mod tests {
 
     #[rstest]
     fn moex_cash_schedule_futures_native_commands_reserve_and_release_wallet() {
-        use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule, ScheduledFuturesFill, ScheduledFuturesOrderAction};
         use nautilus_common::messages::execution::{SubmitOrder, futures::FuturesCommandLane};
-        use nautilus_model::financial::TermsBook;
-        use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
-            FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula};
+        use nautilus_model::financial::{
+            DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession, MarginRates,
+            MoneyTerms, QuoteConvention, TermsBook, VariationFormula,
+        };
         use rust_decimal::Decimal;
+
+        use crate::modules::dated_futures_clearing::{
+            DatedFuturesClearingModule, ScheduledFuturesFill, ScheduledFuturesOrderAction,
+        };
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let account = AccountId::from("MOEX-001");
         let currency: Currency = "RUB".parse().unwrap();
         let instrument = InstrumentId::from("FUT.MOEX");
         let formula = VariationFormula::PriceDifferenceCurrentPointValue;
-        let money = |amount: i128| ExactMoney { currency, amount_nanos: amount * 1_000_000_000 };
+        let money = |amount: i128| ExactMoney {
+            currency,
+            amount_nanos: amount * 1_000_000_000,
+        };
         let terms = DatedTerms {
-            id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
-            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            id: "future".into(),
+            instrument,
+            effective_from: 1_u64.into(),
+            effective_to: None,
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
             money: MoneyTerms {
-                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
-                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
-                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE,
+                quotation: QuoteConvention::Points {
+                    tick_value: Decimal::from(10),
+                },
+                margin: MarginRates {
+                    initial_buy: Some(Decimal::from(150)),
+                    initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)),
+                    maintenance_sell: Some(Decimal::from(120)),
+                },
             },
         };
         let book = TermsBook::new(vec![terms.clone()]).unwrap();
-        let lane = FuturesCommandLane { trader_id: engine.config.trader_id(),
-            strategy_id: StrategyId::from("FUTURES-001"), client_id: None };
-        let submit = |id: &str, position: &str, at: u64, expiry: u64, side: OrderSide, price: &str| {
-            let client_order_id = ClientOrderId::from(id);
-            let at = UnixNanos::from(at);
-            let order = OrderTestBuilder::new(OrderType::Limit)
-                .trader_id(lane.trader_id).strategy_id(lane.strategy_id).instrument_id(instrument)
-                .client_order_id(client_order_id).side(side).quantity(Quantity::from(1))
-                .price(Price::from(price)).time_in_force(TimeInForce::Gtd)
-                .expire_time(expiry.into()).ts_init(at).build();
-            let command = SubmitOrder::new(lane.trader_id, None, lane.strategy_id, instrument,
-                client_order_id, order.init_event().clone(), None, Some(PositionId::from(position)),
-                None, UUID4::new(), at, None);
-            lane.submit_intent(&command, &book, formula, money(5), at).unwrap()
+        let lane = FuturesCommandLane {
+            trader_id: engine.config.trader_id(),
+            strategy_id: StrategyId::from("FUTURES-001"),
+            client_id: None,
         };
+        let submit =
+            |id: &str, position: &str, at: u64, expiry: u64, side: OrderSide, price: &str| {
+                let client_order_id = ClientOrderId::from(id);
+                let at = UnixNanos::from(at);
+                let order = OrderTestBuilder::new(OrderType::Limit)
+                    .trader_id(lane.trader_id)
+                    .strategy_id(lane.strategy_id)
+                    .instrument_id(instrument)
+                    .client_order_id(client_order_id)
+                    .side(side)
+                    .quantity(Quantity::from(1))
+                    .price(Price::from(price))
+                    .time_in_force(TimeInForce::Gtd)
+                    .expire_time(expiry.into())
+                    .ts_init(at)
+                    .build();
+                let command = SubmitOrder::new(
+                    lane.trader_id,
+                    None,
+                    lane.strategy_id,
+                    instrument,
+                    client_order_id,
+                    order.init_event().clone(),
+                    None,
+                    Some(PositionId::from(position)),
+                    None,
+                    UUID4::new(),
+                    at,
+                    None,
+                );
+                lane.submit_intent(&command, &book, formula, money(5), at)
+                    .unwrap()
+            };
         let buy = submit("BUY", "P", 2, 9, OrderSide::Buy, "100");
         let sell = submit("SELL", "P", 6, 9, OrderSide::Sell, "120");
         let expires = submit("EXPIRE", "OTHER", 2, 4, OrderSide::Sell, "100");
         let position_id = buy.position_id.clone();
         let links = std::collections::BTreeMap::from([
-            ("open".to_string(), buy.id.clone()), ("close".to_string(), sell.id.clone()),
+            ("open".to_string(), buy.id.clone()),
+            ("close".to_string(), sell.id.clone()),
         ]);
-        let actions = vec![ScheduledFuturesOrderAction::Reserve(buy),
-            ScheduledFuturesOrderAction::Reserve(expires), ScheduledFuturesOrderAction::Reserve(sell)];
+        let actions = vec![
+            ScheduledFuturesOrderAction::Reserve(buy),
+            ScheduledFuturesOrderAction::Reserve(expires),
+            ScheduledFuturesOrderAction::Reserve(sell),
+        ];
         let fill = |id: &str, at: u64, delta: i64, price: i64| ScheduledFuturesFill {
-            id: id.into(), source_sha256: "b".repeat(64), at: at.into(), available_at: at.into(),
-            position_id: position_id.clone(), instrument, terms_id: "future".into(), formula,
-            delta: Decimal::from(delta), price: Decimal::from(price), commission: money(0),
+            id: id.into(),
+            source_sha256: "b".repeat(64),
+            at: at.into(),
+            available_at: at.into(),
+            position_id: position_id.clone(),
+            instrument,
+            terms_id: "future".into(),
+            formula,
+            delta: Decimal::from(delta),
+            price: Decimal::from(price),
+            commission: money(0),
         };
-        let session = FuturesClearingSession { id: "day".into(), at: 5_u64.into(),
-            marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
-                source_sha256: "a".repeat(64), available_at: 5_u64.into(), price: Decimal::from(110), formula }] };
-        let module = Rc::new(DatedFuturesClearingModule::new(venue, account, "futures-test".into(),
-            money(1000), vec![terms], vec![fill("open", 4, 1, 100), fill("close", 8, -1, 120)],
-            vec![session]).unwrap().with_order_schedule(actions, links).unwrap());
-        engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
-            .oms_type(OmsType::Netting).account_type(AccountType::Margin).book_type(BookType::L1_MBP)
-            .starting_balances(vec![Money::from("1000 RUB")])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
+        let session = FuturesClearingSession {
+            id: "day".into(),
+            at: 5_u64.into(),
+            marks: vec![FuturesClearingMark {
+                instrument,
+                terms_id: "future".into(),
+                source_sha256: "a".repeat(64),
+                available_at: 5_u64.into(),
+                price: Decimal::from(110),
+                formula,
+            }],
+        };
+        let module = Rc::new(
+            DatedFuturesClearingModule::new(
+                venue,
+                account,
+                "futures-test".into(),
+                money(1000),
+                vec![terms],
+                vec![fill("open", 4, 1, 100), fill("close", 8, -1, 120)],
+                vec![session],
+            )
+            .unwrap()
+            .with_order_schedule(actions, links)
+            .unwrap(),
+        );
+        engine
+            .add_venue(
+                SimulatedVenueConfig::builder()
+                    .venue(venue)
+                    .oms_type(OmsType::Netting)
+                    .account_type(AccountType::Margin)
+                    .book_type(BookType::L1_MBP)
+                    .starting_balances(vec![Money::from("1000 RUB")])
+                    .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                    .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+
         for _ in 0..2 {
-            for (at, total, locked) in [(3_u64, "1000 RUB", "340 RUB"), (7_u64, "1100 RUB", "335 RUB")] {
-            let cache = engine.kernel.cache.clone();
-            let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
-                let cache = cache.borrow();
-                let native = cache.account_for_venue(&venue).unwrap();
-                let balance = native.balance(Some(currency)).unwrap();
-                assert_eq!(balance.total, Money::from(total));
-                assert_eq!(balance.locked, Money::from(locked));
-                assert_eq!(balance.free.checked_add(balance.locked), Some(balance.total));
-            });
-            engine.kernel.clock.borrow_mut().set_time_alert_ns(
-                &format!("test-futures-margin-lock-{at}"), at.into(), Some(TimeEventCallback::from(callback)), Some(false),
-            ).unwrap();
+            for (at, total, locked) in [
+                (3_u64, "1000 RUB", "340 RUB"),
+                (7_u64, "1100 RUB", "335 RUB"),
+            ] {
+                let cache = engine.kernel.cache.clone();
+                let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+                    let cache = cache.borrow();
+                    let native = cache.account_for_venue(&venue).unwrap();
+                    let balance = native.balance(Some(currency)).unwrap();
+                    assert_eq!(balance.total, Money::from(total));
+                    assert_eq!(balance.locked, Money::from(locked));
+                    assert_eq!(
+                        balance.free.checked_add(balance.locked),
+                        Some(balance.total)
+                    );
+                });
+                engine
+                    .kernel
+                    .clock
+                    .borrow_mut()
+                    .set_time_alert_ns(
+                        &format!("test-futures-margin-lock-{at}"),
+                        at.into(),
+                        Some(TimeEventCallback::from(callback)),
+                        Some(false),
+                    )
+                    .unwrap();
             }
-            engine.run(Some(1_u64.into()), Some(10_u64.into()), None, false).unwrap();
+            engine
+                .run(Some(1_u64.into()), Some(10_u64.into()), None, false)
+                .unwrap();
             assert_eq!(module.applied_count(), 1);
             let report = module.last_clearing().unwrap();
             assert_eq!(report.variation, money(100));
             assert_eq!(report.initial_margin, money(150));
             assert_eq!(module.projection().revision(), 3);
-            assert_eq!(module.projection().position(&position_id).unwrap().quantity(), Decimal::ZERO);
+            assert_eq!(
+                module
+                    .projection()
+                    .position(&position_id)
+                    .unwrap()
+                    .quantity(),
+                Decimal::ZERO
+            );
             {
                 let cache = engine.kernel.cache.borrow();
-                assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
+                assert!(
+                    cache
+                        .positions(None, None, None, Some(&account), None)
+                        .is_empty()
+                );
                 let native = cache.account_for_venue(&venue).unwrap();
                 let balance = native.balance(Some(currency)).unwrap();
                 assert_eq!(balance.total, Money::from("1200 RUB"));
@@ -6913,110 +9065,309 @@ mod tests {
     #[case(true, false, true)]
     #[case(true, true, false)]
     fn moex_cash_schedule_futures_l3_matching_updates_wallet_and_depth(
-        #[case] liquidate: bool, #[case] has_bid: bool, #[case] has_evidence: bool,
+        #[case] liquidate: bool,
+        #[case] has_bid: bool,
+        #[case] has_evidence: bool,
     ) {
-        use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule, ScheduledFuturesOrderAction, FuturesReplayEvidence, FuturesReplayFillEvidence, FuturesLiquidationStop};
+        #[derive(Debug)]
+        struct Evidence {
+            currency: Currency,
+            has_evidence: bool,
+        }
+        impl FuturesReplayEvidence for Evidence {
+            fn execution(
+                &self,
+                order: &FuturesOrderIntent,
+                preview: &FuturesFillPreview,
+                at: UnixNanos,
+            ) -> anyhow::Result<Option<FuturesReplayFillEvidence>> {
+                anyhow::ensure!(
+                    preview.quantity == Quantity::from(1),
+                    "unexpected replay fill quantity"
+                );
+                anyhow::ensure!(
+                    preview.price.as_decimal() == order.limit,
+                    "unexpected replay fill price"
+                );
+                Ok(Some(FuturesReplayFillEvidence {
+                    trade_id: format!("matched-{}", preview.source_sequence),
+                    source_sha256: "b".repeat(64),
+                    available_at: at,
+                    commission: ExactMoney {
+                        currency: self.currency,
+                        amount_nanos: 0,
+                    },
+                }))
+            }
+            fn liquidation(
+                &self,
+                _position_id: &str,
+                preview: &FuturesFillPreview,
+                at: UnixNanos,
+            ) -> anyhow::Result<Option<FuturesReplayFillEvidence>> {
+                anyhow::ensure!(
+                    preview.quantity == Quantity::from(1),
+                    "unexpected replay fill quantity"
+                );
+                anyhow::ensure!(
+                    preview.side == OrderSide::Sell,
+                    "unexpected liquidation side"
+                );
+                anyhow::ensure!(
+                    preview.price == Price::from("60"),
+                    "unexpected liquidation price"
+                );
+
+                if !self.has_evidence {
+                    return Ok(None);
+                }
+                Ok(Some(FuturesReplayFillEvidence {
+                    trade_id: format!("forced-{}", preview.source_sequence),
+                    source_sha256: "c".repeat(64),
+                    available_at: at,
+                    commission: ExactMoney {
+                        currency: self.currency,
+                        amount_nanos: 0,
+                    },
+                }))
+            }
+        }
+
         use nautilus_common::messages::execution::{SubmitOrder, futures::FuturesCommandLane};
-        use nautilus_model::financial::{TermsBook, FuturesOrderIntent};
-        use nautilus_model::{data::{OrderBookDelta, order::BookOrder}, enums::BookAction, instruments::FuturesContract};
         use nautilus_execution::matching_engine::bond::FuturesFillPreview;
-        use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
-            FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula};
+        use nautilus_model::{
+            data::{OrderBookDelta, order::BookOrder},
+            enums::BookAction,
+            financial::{
+                DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession,
+                FuturesOrderIntent, MarginRates, MoneyTerms, QuoteConvention, TermsBook,
+                VariationFormula,
+            },
+            instruments::FuturesContract,
+        };
         use rust_decimal::Decimal;
+
+        use crate::modules::dated_futures_clearing::{
+            DatedFuturesClearingModule, FuturesLiquidationStop, FuturesReplayEvidence,
+            FuturesReplayFillEvidence, ScheduledFuturesOrderAction,
+        };
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let account = AccountId::from("MOEX-001");
         let currency: Currency = "RUB".parse().unwrap();
         let instrument = InstrumentId::from("FUT.MOEX");
         let formula = VariationFormula::PriceDifferenceCurrentPointValue;
-        let money = |amount: i128| ExactMoney { currency, amount_nanos: amount * 1_000_000_000 };
+        let money = |amount: i128| ExactMoney {
+            currency,
+            amount_nanos: amount * 1_000_000_000,
+        };
         let terms = DatedTerms {
-            id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
-            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            id: "future".into(),
+            instrument,
+            effective_from: 1_u64.into(),
+            effective_to: None,
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
             money: MoneyTerms {
-                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
-                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
-                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE,
+                quotation: QuoteConvention::Points {
+                    tick_value: Decimal::from(10),
+                },
+                margin: MarginRates {
+                    initial_buy: Some(Decimal::from(150)),
+                    initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)),
+                    maintenance_sell: Some(Decimal::from(120)),
+                },
             },
         };
         let book = TermsBook::new(vec![terms.clone()]).unwrap();
-        let lane = FuturesCommandLane { trader_id: engine.config.trader_id(),
-            strategy_id: StrategyId::from("FUTURES-001"), client_id: None };
-        let submit = |id: &str, position: &str, at: u64, expiry: u64, side: OrderSide, price: &str| {
-            let client_order_id = ClientOrderId::from(id);
-            let at = UnixNanos::from(at);
-            let order = OrderTestBuilder::new(OrderType::Limit)
-                .trader_id(lane.trader_id).strategy_id(lane.strategy_id).instrument_id(instrument)
-                .client_order_id(client_order_id).side(side).quantity(Quantity::from(1))
-                .price(Price::from(price)).time_in_force(TimeInForce::Gtd)
-                .expire_time(expiry.into()).ts_init(at).build();
-            let command = SubmitOrder::new(lane.trader_id, None, lane.strategy_id, instrument,
-                client_order_id, order.init_event().clone(), None, Some(PositionId::from(position)),
-                None, UUID4::new(), at, None);
-            lane.submit_intent(&command, &book, formula, money(5), at).unwrap()
+        let lane = FuturesCommandLane {
+            trader_id: engine.config.trader_id(),
+            strategy_id: StrategyId::from("FUTURES-001"),
+            client_id: None,
         };
+        let submit =
+            |id: &str, position: &str, at: u64, expiry: u64, side: OrderSide, price: &str| {
+                let client_order_id = ClientOrderId::from(id);
+                let at = UnixNanos::from(at);
+                let order = OrderTestBuilder::new(OrderType::Limit)
+                    .trader_id(lane.trader_id)
+                    .strategy_id(lane.strategy_id)
+                    .instrument_id(instrument)
+                    .client_order_id(client_order_id)
+                    .side(side)
+                    .quantity(Quantity::from(1))
+                    .price(Price::from(price))
+                    .time_in_force(TimeInForce::Gtd)
+                    .expire_time(expiry.into())
+                    .ts_init(at)
+                    .build();
+                let command = SubmitOrder::new(
+                    lane.trader_id,
+                    None,
+                    lane.strategy_id,
+                    instrument,
+                    client_order_id,
+                    order.init_event().clone(),
+                    None,
+                    Some(PositionId::from(position)),
+                    None,
+                    UUID4::new(),
+                    at,
+                    None,
+                );
+                lane.submit_intent(&command, &book, formula, money(5), at)
+                    .unwrap()
+            };
         let buy = submit("BUY", "P", 2, 9, OrderSide::Buy, "100");
         let sell = submit("SELL", "P", 6, 9, OrderSide::Sell, "120");
         let expires = submit("EXPIRE", "OTHER", 2, 4, OrderSide::Sell, "100");
         let position_id = buy.position_id.clone();
-        let mut actions = vec![ScheduledFuturesOrderAction::Reserve(buy),
-            ScheduledFuturesOrderAction::Reserve(expires)];
-        if !liquidate { actions.push(ScheduledFuturesOrderAction::Reserve(sell)); }
-        #[derive(Debug)]
-        struct Evidence { currency: Currency, has_evidence: bool }
-        impl FuturesReplayEvidence for Evidence {
-            fn execution(&self, order: &FuturesOrderIntent, preview: &FuturesFillPreview, at: UnixNanos)
-                -> anyhow::Result<Option<FuturesReplayFillEvidence>> {
-                assert_eq!(preview.quantity, Quantity::from(1));
-                assert_eq!(preview.price.as_decimal(), order.limit);
-                Ok(Some(FuturesReplayFillEvidence { trade_id: format!("matched-{}", preview.source_sequence),
-                    source_sha256: "b".repeat(64), available_at: at,
-                    commission: ExactMoney { currency: self.currency, amount_nanos: 0 } }))
-            }
-            fn liquidation(&self, _position_id: &str, preview: &FuturesFillPreview, at: UnixNanos)
-                -> anyhow::Result<Option<FuturesReplayFillEvidence>> {
-                assert_eq!(preview.quantity, Quantity::from(1));
-                assert_eq!(preview.side, OrderSide::Sell);
-                assert_eq!(preview.price, Price::from("60"));
-                if !self.has_evidence { return Ok(None); }
-                Ok(Some(FuturesReplayFillEvidence { trade_id: format!("forced-{}", preview.source_sequence),
-                    source_sha256: "c".repeat(64), available_at: at,
-                    commission: ExactMoney { currency: self.currency, amount_nanos: 0 } }))
-            }
-        }
-        let session = FuturesClearingSession { id: "day".into(), at: 5_u64.into(),
-            marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
-                source_sha256: "a".repeat(64), available_at: 5_u64.into(), price: Decimal::from(if liquidate { 55 } else { 110 }), formula }] };
-        let module = DatedFuturesClearingModule::new(venue, account, "futures-test".into(),
-            money(if liquidate { 500 } else { 1000 }), vec![terms], vec![], vec![session]).unwrap()
-            .with_order_schedule(actions, std::collections::BTreeMap::new()).unwrap()
-            .with_market_matching(instrument, 0, Rc::new(Evidence { currency, has_evidence })).unwrap();
-        let module = Rc::new(if liquidate { module.with_market_liquidation().unwrap() } else { module });
-        engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
-            .oms_type(OmsType::Netting).account_type(AccountType::Margin).book_type(BookType::L3_MBO)
-            .starting_balances(vec![Money::from(if liquidate { "500 RUB" } else { "1000 RUB" })])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
-        let contract = FuturesContract::builder()
-            .instrument_id(instrument).raw_symbol(nautilus_model::identifiers::Symbol::from("FUT"))
-            .asset_class(nautilus_model::enums::AssetClass::Index)
-            .underlying(ustr::Ustr::from("INDEX")).activation_ns(1_u64.into()).expiration_ns(100_u64.into())
-            .currency(currency).price_precision(0).price_increment(Price::from("1"))
-            .multiplier(Quantity::from(1)).lot_size(Quantity::from(1))
-            .ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();
-        engine.register_futures_market_replay(module.clone(), contract).unwrap();
-        let ask = BookOrder::new(OrderSide::Sell, Price::from("100"), Quantity::from(1), 1);
-        let bid = BookOrder::new(OrderSide::Buy, Price::from(if liquidate { "60" } else { "120" }), Quantity::from(1), 2);
-        let mut data = vec![
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add, ask, 0, 1, 4_u64.into(), 4_u64.into())),
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, ask, 0, 2, 6_u64.into(), 6_u64.into())),
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Delete, ask, 0, 3, 7_u64.into(), 7_u64.into())),
+        let mut actions = vec![
+            ScheduledFuturesOrderAction::Reserve(buy),
+            ScheduledFuturesOrderAction::Reserve(expires),
         ];
+
+        if !liquidate {
+            actions.push(ScheduledFuturesOrderAction::Reserve(sell));
+        }
+        let session = FuturesClearingSession {
+            id: "day".into(),
+            at: 5_u64.into(),
+            marks: vec![FuturesClearingMark {
+                instrument,
+                terms_id: "future".into(),
+                source_sha256: "a".repeat(64),
+                available_at: 5_u64.into(),
+                price: Decimal::from(if liquidate { 55 } else { 110 }),
+                formula,
+            }],
+        };
+        let module = DatedFuturesClearingModule::new(
+            venue,
+            account,
+            "futures-test".into(),
+            money(if liquidate { 500 } else { 1000 }),
+            vec![terms],
+            vec![],
+            vec![session],
+        )
+        .unwrap()
+        .with_order_schedule(actions, std::collections::BTreeMap::new())
+        .unwrap()
+        .with_market_matching(
+            instrument,
+            0,
+            Rc::new(Evidence {
+                currency,
+                has_evidence,
+            }),
+        )
+        .unwrap();
+        let module = Rc::new(if liquidate {
+            module.with_market_liquidation().unwrap()
+        } else {
+            module
+        });
+        engine
+            .add_venue(
+                SimulatedVenueConfig::builder()
+                    .venue(venue)
+                    .oms_type(OmsType::Netting)
+                    .account_type(AccountType::Margin)
+                    .book_type(BookType::L3_MBO)
+                    .starting_balances(vec![Money::from(if liquidate {
+                        "500 RUB"
+                    } else {
+                        "1000 RUB"
+                    })])
+                    .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                    .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        let contract = FuturesContract::builder()
+            .instrument_id(instrument)
+            .raw_symbol(nautilus_model::identifiers::Symbol::from("FUT"))
+            .asset_class(nautilus_model::enums::AssetClass::Index)
+            .underlying(ustr::Ustr::from("INDEX"))
+            .activation_ns(1_u64.into())
+            .expiration_ns(100_u64.into())
+            .currency(currency)
+            .price_precision(0)
+            .price_increment(Price::from("1"))
+            .multiplier(Quantity::from(1))
+            .lot_size(Quantity::from(1))
+            .ts_event(1_u64.into())
+            .ts_init(1_u64.into())
+            .build()
+            .unwrap();
+        engine
+            .register_futures_market_replay(module.clone(), contract)
+            .unwrap();
+        let ask = BookOrder::new(OrderSide::Sell, Price::from("100"), Quantity::from(1), 1);
+        let bid = BookOrder::new(
+            OrderSide::Buy,
+            Price::from(if liquidate { "60" } else { "120" }),
+            Quantity::from(1),
+            2,
+        );
+        let mut data = vec![
+            Data::BookDelta(OrderBookDelta::new(
+                instrument,
+                BookAction::Add,
+                ask,
+                0,
+                1,
+                4_u64.into(),
+                4_u64.into(),
+            )),
+            Data::BookDelta(OrderBookDelta::new(
+                instrument,
+                BookAction::Update,
+                ask,
+                0,
+                2,
+                6_u64.into(),
+                6_u64.into(),
+            )),
+            Data::BookDelta(OrderBookDelta::new(
+                instrument,
+                BookAction::Delete,
+                ask,
+                0,
+                3,
+                7_u64.into(),
+                7_u64.into(),
+            )),
+        ];
+
         if has_bid {
             data.extend([
-                Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add, bid, 0, 4, 8_u64.into(), 8_u64.into())),
-                Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, bid, 0, 5, 9_u64.into(), 9_u64.into())),
+                Data::BookDelta(OrderBookDelta::new(
+                    instrument,
+                    BookAction::Add,
+                    bid,
+                    0,
+                    4,
+                    8_u64.into(),
+                    8_u64.into(),
+                )),
+                Data::BookDelta(OrderBookDelta::new(
+                    instrument,
+                    BookAction::Update,
+                    bid,
+                    0,
+                    5,
+                    9_u64.into(),
+                    9_u64.into(),
+                )),
             ]);
         }
         engine.add_data(data, None, true, true).unwrap();
@@ -7024,42 +9375,86 @@ mod tests {
         for _ in 0..2 {
             for (at, total, locked) in if liquidate {
                 [(3_u64, "500 RUB", "340 RUB"), (7_u64, "50 RUB", "50 RUB")]
-            } else { [(3_u64, "1000 RUB", "340 RUB"), (7_u64, "1100 RUB", "335 RUB")] } {
-            let cache = engine.kernel.cache.clone();
-            let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
-                let cache = cache.borrow();
-                let native = cache.account_for_venue(&venue).unwrap();
-                let balance = native.balance(Some(currency)).unwrap();
-                assert_eq!(balance.total, Money::from(total));
-                assert_eq!(balance.locked, Money::from(locked));
-                assert_eq!(balance.free.checked_add(balance.locked), Some(balance.total));
-            });
-            engine.kernel.clock.borrow_mut().set_time_alert_ns(
-                &format!("test-futures-margin-lock-{at}"), at.into(), Some(TimeEventCallback::from(callback)), Some(false),
-            ).unwrap();
+            } else {
+                [
+                    (3_u64, "1000 RUB", "340 RUB"),
+                    (7_u64, "1100 RUB", "335 RUB"),
+                ]
+            } {
+                let cache = engine.kernel.cache.clone();
+                let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+                    let cache = cache.borrow();
+                    let native = cache.account_for_venue(&venue).unwrap();
+                    let balance = native.balance(Some(currency)).unwrap();
+                    assert_eq!(balance.total, Money::from(total));
+                    assert_eq!(balance.locked, Money::from(locked));
+                    assert_eq!(
+                        balance.free.checked_add(balance.locked),
+                        Some(balance.total)
+                    );
+                });
+                engine
+                    .kernel
+                    .clock
+                    .borrow_mut()
+                    .set_time_alert_ns(
+                        &format!("test-futures-margin-lock-{at}"),
+                        at.into(),
+                        Some(TimeEventCallback::from(callback)),
+                        Some(false),
+                    )
+                    .unwrap();
             }
-            engine.run(Some(1_u64.into()), Some(10_u64.into()), None, false).unwrap();
+            engine
+                .run(Some(1_u64.into()), Some(10_u64.into()), None, false)
+                .unwrap();
             let depth = module.executable_book().unwrap();
             assert_eq!(depth.sequence, if has_bid { 5 } else { 3 });
             assert!(depth.best_ask_size().is_none());
-            assert_eq!(depth.best_bid_size(), if liquidate && has_bid && !has_evidence {
-                Some(Quantity::from(1))
-            } else { None });
+            assert_eq!(
+                depth.best_bid_size(),
+                if liquidate && has_bid && !has_evidence {
+                    Some(Quantity::from(1))
+                } else {
+                    None
+                }
+            );
             assert_eq!(module.applied_count(), 1);
             let report = module.last_clearing().unwrap();
             assert_eq!(report.variation, money(if liquidate { -450 } else { 100 }));
             assert_eq!(report.initial_margin, money(150));
-            assert_eq!(module.projection().revision(), if incomplete { 2 } else { 3 });
-            assert_eq!(module.projection().position(&position_id).unwrap().quantity(),
-                if incomplete { Decimal::ONE } else { Decimal::ZERO });
+            assert_eq!(
+                module.projection().revision(),
+                if incomplete { 2 } else { 3 }
+            );
+            assert_eq!(
+                module
+                    .projection()
+                    .position(&position_id)
+                    .unwrap()
+                    .quantity(),
+                if incomplete {
+                    Decimal::ONE
+                } else {
+                    Decimal::ZERO
+                }
+            );
+
             if liquidate {
                 let report = module.liquidation_report().unwrap();
-                let expected = if !has_bid { FuturesLiquidationStop::InsufficientExecutableDepth }
-                    else if !has_evidence { FuturesLiquidationStop::MissingExecutionEvidence }
-                    else { FuturesLiquidationStop::MaintenanceRestored };
+                let expected = if !has_bid {
+                    FuturesLiquidationStop::InsufficientExecutableDepth
+                } else if !has_evidence {
+                    FuturesLiquidationStop::MissingExecutionEvidence
+                } else {
+                    FuturesLiquidationStop::MaintenanceRestored
+                };
                 assert_eq!(report.stop, expected);
                 assert_eq!(report.collateral_before.cash, money(50));
-                assert_eq!(report.collateral_after.cash, money(if incomplete { 50 } else { 100 }));
+                assert_eq!(
+                    report.collateral_after.cash,
+                    money(if incomplete { 50 } else { 100 })
+                );
                 assert_eq!(report.executed_slices, usize::from(!incomplete));
                 assert_eq!(report.residual.len(), usize::from(incomplete));
                 if incomplete {
@@ -7073,11 +9468,24 @@ mod tests {
             }
             {
                 let cache = engine.kernel.cache.borrow();
-                assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
+                assert!(
+                    cache
+                        .positions(None, None, None, Some(&account), None)
+                        .is_empty()
+                );
                 let native = cache.account_for_venue(&venue).unwrap();
                 let balance = native.balance(Some(currency)).unwrap();
-                assert_eq!(balance.total, Money::from(if incomplete { "50 RUB" }
-                    else if liquidate { "100 RUB" } else { "1200 RUB" }));
+                assert_eq!(
+                    balance.total,
+                    Money::from(if incomplete {
+                        "50 RUB"
+                    } else if liquidate {
+                        "100 RUB"
+                    } else {
+                        "1200 RUB"
+                    })
+                );
+
                 if incomplete {
                     assert_eq!(balance.locked, balance.total);
                     assert!(balance.free.is_zero());
@@ -7098,128 +9506,335 @@ mod tests {
     #[case(false, false)]
     #[case(true, false)]
     #[case(true, true)]
-    fn moex_cash_schedule_futures_runtime_commands_match_and_expire(#[case] mirror: bool, #[case] routed: bool) {
-        use crate::modules::dated_futures_clearing::{DatedFuturesClearingModule, FuturesReplayEvidence, FuturesReplayFillEvidence,
-            FuturesStrategyReplayConfig, FuturesStrategyFeePolicy, HistoricalFuturesReplayConfig};
-        use nautilus_common::messages::execution::{SubmitOrder, CancelOrder, TradingCommand, futures::FuturesCommandLane};
-        use nautilus_model::financial::{TermsBook, FuturesOrderIntent};
-        use nautilus_model::{data::{OrderBookDelta, order::BookOrder}, enums::BookAction, instruments::FuturesContract};
+    fn moex_cash_schedule_futures_runtime_commands_match_and_expire(
+        #[case] mirror: bool,
+        #[case] routed: bool,
+    ) {
+        #[derive(Debug)]
+        struct Evidence {
+            currency: Currency,
+        }
+        impl FuturesReplayEvidence for Evidence {
+            fn execution(
+                &self,
+                order: &FuturesOrderIntent,
+                preview: &FuturesFillPreview,
+                at: UnixNanos,
+            ) -> anyhow::Result<Option<FuturesReplayFillEvidence>> {
+                anyhow::ensure!(
+                    preview.quantity == Quantity::from(1),
+                    "unexpected replay fill quantity"
+                );
+                anyhow::ensure!(
+                    preview.price.as_decimal() == order.limit,
+                    "unexpected replay fill price"
+                );
+                Ok(Some(FuturesReplayFillEvidence {
+                    trade_id: format!("matched-{}", preview.source_sequence),
+                    source_sha256: "b".repeat(64),
+                    available_at: at,
+                    commission: ExactMoney {
+                        currency: self.currency,
+                        amount_nanos: 0,
+                    },
+                }))
+            }
+        }
+
+        use nautilus_common::messages::execution::{
+            CancelOrder, SubmitOrder, TradingCommand, futures::FuturesCommandLane,
+        };
         use nautilus_execution::matching_engine::bond::FuturesFillPreview;
-        use nautilus_model::financial::{DatedTerms, ExactMoney, FuturesClearingMark,
-            FuturesClearingSession, MarginRates, MoneyTerms, QuoteConvention, VariationFormula};
+        use nautilus_model::{
+            data::{OrderBookDelta, order::BookOrder},
+            enums::BookAction,
+            financial::{
+                DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession,
+                FuturesOrderIntent, MarginRates, MoneyTerms, QuoteConvention, TermsBook,
+                VariationFormula,
+            },
+            instruments::FuturesContract,
+        };
         use rust_decimal::Decimal;
+
+        use crate::modules::dated_futures_clearing::{
+            DatedFuturesClearingModule, FuturesReplayEvidence, FuturesReplayFillEvidence,
+            FuturesStrategyFeePolicy, FuturesStrategyReplayConfig, HistoricalFuturesReplayConfig,
+        };
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let venue = Venue::from("MOEX");
         let account = AccountId::from("MOEX-001");
         let currency: Currency = "RUB".parse().unwrap();
         let instrument = InstrumentId::from("FUT.MOEX");
         let formula = VariationFormula::PriceDifferenceCurrentPointValue;
-        let money = move |amount: i128| ExactMoney { currency, amount_nanos: amount * 1_000_000_000 };
+        let money = move |amount: i128| ExactMoney {
+            currency,
+            amount_nanos: amount * 1_000_000_000,
+        };
         let terms = DatedTerms {
-            id: "future".into(), instrument, effective_from: 1_u64.into(), effective_to: None,
-            available_at: 1_u64.into(), source_sha256: "a".repeat(64), supersedes: None,
+            id: "future".into(),
+            instrument,
+            effective_from: 1_u64.into(),
+            effective_to: None,
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
             money: MoneyTerms {
-                currency, lot_size: Decimal::ONE, quantity_increment: Decimal::ONE,
-                price_increment: Decimal::ONE, quotation: QuoteConvention::Points { tick_value: Decimal::from(10) },
-                margin: MarginRates { initial_buy: Some(Decimal::from(150)), initial_sell: Some(Decimal::from(180)),
-                    maintenance_buy: Some(Decimal::from(100)), maintenance_sell: Some(Decimal::from(120)) },
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE,
+                quotation: QuoteConvention::Points {
+                    tick_value: Decimal::from(10),
+                },
+                margin: MarginRates {
+                    initial_buy: Some(Decimal::from(150)),
+                    initial_sell: Some(Decimal::from(180)),
+                    maintenance_buy: Some(Decimal::from(100)),
+                    maintenance_sell: Some(Decimal::from(120)),
+                },
             },
         };
         let book = TermsBook::new(vec![terms.clone()]).unwrap();
-        let lane = FuturesCommandLane { trader_id: engine.config.trader_id(),
-            strategy_id: StrategyId::from("FUTURES-001"), client_id: None };
-        let submit = |id: &str, position: &str, at: u64, expiry: u64, side: OrderSide, price: &str| {
-            let client_order_id = ClientOrderId::from(id);
-            let at = UnixNanos::from(at);
-            let order = OrderTestBuilder::new(OrderType::Limit)
-                .trader_id(lane.trader_id).strategy_id(lane.strategy_id).instrument_id(instrument)
-                .client_order_id(client_order_id).side(side).quantity(Quantity::from(1))
-                .price(Price::from(price)).time_in_force(TimeInForce::Gtd)
-                .expire_time(expiry.into()).ts_init(at).build();
-            let command = SubmitOrder::new(lane.trader_id, None, lane.strategy_id, instrument,
-                client_order_id, order.init_event().clone(), None, Some(PositionId::from(position)),
-                None, UUID4::new(), at, None);
-            (command, order)
+        let lane = FuturesCommandLane {
+            trader_id: engine.config.trader_id(),
+            strategy_id: StrategyId::from("FUTURES-001"),
+            client_id: None,
         };
+        let submit =
+            |id: &str, position: &str, at: u64, expiry: u64, side: OrderSide, price: &str| {
+                let client_order_id = ClientOrderId::from(id);
+                let at = UnixNanos::from(at);
+                let order = OrderTestBuilder::new(OrderType::Limit)
+                    .trader_id(lane.trader_id)
+                    .strategy_id(lane.strategy_id)
+                    .instrument_id(instrument)
+                    .client_order_id(client_order_id)
+                    .side(side)
+                    .quantity(Quantity::from(1))
+                    .price(Price::from(price))
+                    .time_in_force(TimeInForce::Gtd)
+                    .expire_time(expiry.into())
+                    .ts_init(at)
+                    .build();
+                let command = SubmitOrder::new(
+                    lane.trader_id,
+                    None,
+                    lane.strategy_id,
+                    instrument,
+                    client_order_id,
+                    order.init_event().clone(),
+                    None,
+                    Some(PositionId::from(position)),
+                    None,
+                    UUID4::new(),
+                    at,
+                    None,
+                );
+                (command, order)
+            };
         let (buy, buy_order) = submit("BUY", "P", 2, 9, OrderSide::Buy, "100");
         let (sell, sell_order) = submit("SELL", "P", 6, 9, OrderSide::Sell, "120");
         let (expires, expires_order) = submit("EXPIRE", "OTHER", 2, 4, OrderSide::Sell, "100");
         let (canceled, canceled_order) = submit("CANCEL", "THIRD", 2, 9, OrderSide::Buy, "90");
-        let position_id = lane.submit_intent(&buy, &book, formula, money(5), 2_u64.into()).unwrap().position_id;
-        let cancel = CancelOrder::new(lane.trader_id, None, lane.strategy_id, instrument,
-            canceled.client_order_id, None, UUID4::new(), 3_u64.into(), None, None);
-        #[derive(Debug)]
-        struct Evidence { currency: Currency }
-        impl FuturesReplayEvidence for Evidence {
-            fn execution(&self, order: &FuturesOrderIntent, preview: &FuturesFillPreview, at: UnixNanos)
-                -> anyhow::Result<Option<FuturesReplayFillEvidence>> {
-                assert_eq!(preview.quantity, Quantity::from(1));
-                assert_eq!(preview.price.as_decimal(), order.limit);
-                Ok(Some(FuturesReplayFillEvidence { trade_id: format!("matched-{}", preview.source_sequence),
-                    source_sha256: "b".repeat(64), available_at: at,
-                    commission: ExactMoney { currency: self.currency, amount_nanos: 0 } }))
-            }
-        }
-        let session = FuturesClearingSession { id: "day".into(), at: 5_u64.into(),
-            marks: vec![FuturesClearingMark { instrument, terms_id: "future".into(),
-                source_sha256: "a".repeat(64), available_at: 5_u64.into(), price: Decimal::from(110), formula }] };
+        let position_id = lane
+            .submit_intent(&buy, &book, formula, money(5), 2_u64.into())
+            .unwrap()
+            .position_id;
+        let cancel = CancelOrder::new(
+            lane.trader_id,
+            None,
+            lane.strategy_id,
+            instrument,
+            canceled.client_order_id,
+            None,
+            UUID4::new(),
+            3_u64.into(),
+            None,
+            None,
+        );
+        let session = FuturesClearingSession {
+            id: "day".into(),
+            at: 5_u64.into(),
+            marks: vec![FuturesClearingMark {
+                instrument,
+                terms_id: "future".into(),
+                source_sha256: "a".repeat(64),
+                available_at: 5_u64.into(),
+                price: Decimal::from(110),
+                formula,
+            }],
+        };
         let contract = FuturesContract::builder()
-            .instrument_id(instrument).raw_symbol(nautilus_model::identifiers::Symbol::from("FUT"))
+            .instrument_id(instrument)
+            .raw_symbol(nautilus_model::identifiers::Symbol::from("FUT"))
             .asset_class(nautilus_model::enums::AssetClass::Index)
-            .underlying(ustr::Ustr::from("INDEX")).activation_ns(1_u64.into()).expiration_ns(100_u64.into())
-            .currency(currency).price_precision(0).price_increment(Price::from("1"))
-            .multiplier(Quantity::from(1)).lot_size(Quantity::from(1))
-            .ts_event(1_u64.into()).ts_init(1_u64.into()).build().unwrap();
+            .underlying(ustr::Ustr::from("INDEX"))
+            .activation_ns(1_u64.into())
+            .expiration_ns(100_u64.into())
+            .currency(currency)
+            .price_precision(0)
+            .price_increment(Price::from("1"))
+            .multiplier(Quantity::from(1))
+            .lot_size(Quantity::from(1))
+            .ts_event(1_u64.into())
+            .ts_init(1_u64.into())
+            .build()
+            .unwrap();
         let (module, runtime) = if routed {
             let config = FuturesStrategyReplayConfig {
                 schema: "nautilus-futures-strategy-replay/v1".into(),
                 historical: HistoricalFuturesReplayConfig {
-                    schema: "nautilus-historical-futures-replay/v1".into(), venue,
-                    dataset: "futures-test".into(), opening_cash_nanos: money(1000).amount_nanos.to_string(),
-                    terms: vec![terms], fills: vec![], option_fills: vec![], option_settlements: vec![], sessions: vec![session], expiry_settlements: vec![], order_actions: vec![],
-                    fill_orders: Default::default(), liquidation_fills: Default::default(),
-                    cancel_on_margin_call: false, equity_sampling: None,
+                    schema: "nautilus-historical-futures-replay/v1".into(),
+                    venue,
+                    dataset: "futures-test".into(),
+                    opening_cash_nanos: money(1000).amount_nanos.to_string(),
+                    terms: vec![terms],
+                    fills: vec![],
+                    option_fills: vec![],
+                    option_settlements: vec![],
+                    sessions: vec![session],
+                    expiry_settlements: vec![],
+                    order_actions: vec![],
+                    fill_orders: std::collections::BTreeMap::new(),
+                    liquidation_fills: std::collections::BTreeSet::new(),
+                    cancel_on_margin_call: false,
+                    equity_sampling: None,
                 },
-                strategy_id: lane.strategy_id, client_id: lane.client_id, max_depth_age_ns: 0,
-                fee_policy: FuturesStrategyFeePolicy { source_sha256: "b".repeat(64),
-                    available_at: 1_u64.into(), effective_from: 1_u64.into(), effective_to: 100_u64.into(),
-                    commission_per_contract: money(5), formula },
-                partial: true, liquidate: false,
+                strategy_id: lane.strategy_id,
+                client_id: lane.client_id,
+                max_depth_age_ns: 0,
+                fee_policy: FuturesStrategyFeePolicy {
+                    source_sha256: "b".repeat(64),
+                    available_at: 1_u64.into(),
+                    effective_from: 1_u64.into(),
+                    effective_to: 100_u64.into(),
+                    commission_per_contract: money(5),
+                    formula,
+                },
+                partial: true,
+                liquidate: false,
             };
             let mut invalid = config.clone();
             invalid.fee_policy.commission_per_contract = money(-1);
-            assert!(engine.add_futures_strategy_replay(invalid, contract.clone()).is_err());
+            assert!(
+                engine
+                    .add_futures_strategy_replay(invalid, contract.clone())
+                    .is_err()
+            );
             assert!(engine.list_venues().is_empty());
             let json = serde_json::to_string(&config).unwrap();
-            engine.add_futures_strategy_replay_json(&json, contract).unwrap();
-            let module = engine.venues.get(&venue).unwrap().borrow().futures_replay_module().unwrap();
+            engine
+                .add_futures_strategy_replay_json(&json, contract)
+                .unwrap();
+            let module = engine
+                .venues
+                .get(&venue)
+                .unwrap()
+                .borrow()
+                .futures_replay_module()
+                .unwrap();
             (module, None)
         } else {
-            let module = Rc::new(DatedFuturesClearingModule::new(venue, account, "futures-test".into(),
-                money(1000), vec![terms], vec![], vec![session]).unwrap()
-                .with_market_matching(instrument, 0, Rc::new(Evidence { currency })).unwrap());
-            engine.add_venue(SimulatedVenueConfig::builder().venue(venue)
-                .oms_type(OmsType::Netting).account_type(AccountType::Margin).book_type(BookType::L3_MBO)
-                .starting_balances(vec![Money::from("1000 RUB")])
-                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-                .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap()).unwrap();
+            let module = Rc::new(
+                DatedFuturesClearingModule::new(
+                    venue,
+                    account,
+                    "futures-test".into(),
+                    money(1000),
+                    vec![terms],
+                    vec![],
+                    vec![session],
+                )
+                .unwrap()
+                .with_market_matching(instrument, 0, Rc::new(Evidence { currency }))
+                .unwrap(),
+            );
+            engine
+                .add_venue(
+                    SimulatedVenueConfig::builder()
+                        .venue(venue)
+                        .oms_type(OmsType::Netting)
+                        .account_type(AccountType::Margin)
+                        .book_type(BookType::L3_MBO)
+                        .starting_balances(vec![Money::from("1000 RUB")])
+                        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                        .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap();
             let runtime = if mirror {
-                engine.register_futures_runtime_with_cache(module.clone(), contract, lane).unwrap()
+                engine
+                    .register_futures_runtime_with_cache(module.clone(), contract, lane)
+                    .unwrap()
             } else {
-                engine.register_futures_runtime(module.clone(), contract, lane).unwrap()
+                engine
+                    .register_futures_runtime(module.clone(), contract, lane)
+                    .unwrap()
             };
             (module, Some(runtime))
         };
         let ask = BookOrder::new(OrderSide::Sell, Price::from("100"), Quantity::from(1), 1);
         let bid = BookOrder::new(OrderSide::Buy, Price::from("120"), Quantity::from(1), 2);
-        engine.add_data(vec![
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add, ask, 0, 1, 4_u64.into(), 4_u64.into())),
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, ask, 0, 2, 6_u64.into(), 6_u64.into())),
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Delete, ask, 0, 3, 7_u64.into(), 7_u64.into())),
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Add, bid, 0, 4, 8_u64.into(), 8_u64.into())),
-            Data::BookDelta(OrderBookDelta::new(instrument, BookAction::Update, bid, 0, 5, 9_u64.into(), 9_u64.into())),
-        ], None, true, true).unwrap();
-        if let Some(runtime) = &runtime { assert!(runtime.submit(&buy, formula, money(5)).is_err()); }
+        engine
+            .add_data(
+                vec![
+                    Data::BookDelta(OrderBookDelta::new(
+                        instrument,
+                        BookAction::Add,
+                        ask,
+                        0,
+                        1,
+                        4_u64.into(),
+                        4_u64.into(),
+                    )),
+                    Data::BookDelta(OrderBookDelta::new(
+                        instrument,
+                        BookAction::Update,
+                        ask,
+                        0,
+                        2,
+                        6_u64.into(),
+                        6_u64.into(),
+                    )),
+                    Data::BookDelta(OrderBookDelta::new(
+                        instrument,
+                        BookAction::Delete,
+                        ask,
+                        0,
+                        3,
+                        7_u64.into(),
+                        7_u64.into(),
+                    )),
+                    Data::BookDelta(OrderBookDelta::new(
+                        instrument,
+                        BookAction::Add,
+                        bid,
+                        0,
+                        4,
+                        8_u64.into(),
+                        8_u64.into(),
+                    )),
+                    Data::BookDelta(OrderBookDelta::new(
+                        instrument,
+                        BookAction::Update,
+                        bid,
+                        0,
+                        5,
+                        9_u64.into(),
+                        9_u64.into(),
+                    )),
+                ],
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+
+        if let Some(runtime) = &runtime {
+            assert!(runtime.submit(&buy, formula, money(5)).is_err());
+        }
         let published = Rc::new(RefCell::new(Vec::new()));
         let received = published.clone();
         msgbus::subscribe_order_events(
@@ -7230,20 +9845,29 @@ mod tests {
             Some(0),
         );
         let mut previous_notifications = None;
+
         for _ in 0..2 {
             let buy = buy.clone();
             let expires = expires.clone();
             let canceled = canceled.clone();
             let commands = runtime.clone();
             let cache = engine.kernel.cache.clone();
-            let initial_orders = [buy_order.clone(), expires_order.clone(), canceled_order.clone()];
+            let initial_orders = [
+                buy_order.clone(),
+                expires_order.clone(),
+                canceled_order.clone(),
+            ];
             let risk = engine.kernel.risk_engine.clone();
             let open: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
                 if mirror {
                     for (order, command) in initial_orders.iter().zip([&buy, &expires, &canceled]) {
-                        cache.borrow_mut().add_order(order.clone(), command.position_id, None, false).unwrap();
+                        cache
+                            .borrow_mut()
+                            .add_order(order.clone(), command.position_id, None, false)
+                            .unwrap();
                     }
                 }
+
                 if let Some(commands) = &commands {
                     commands.submit(&buy, formula, money(5)).unwrap();
                     commands.submit(&expires, formula, money(5)).unwrap();
@@ -7251,13 +9875,22 @@ mod tests {
                     assert!(commands.submit(&buy, formula, money(5)).is_err());
                 } else {
                     for command in [&buy, &expires, &canceled] {
-                        risk.borrow_mut().execute(TradingCommand::SubmitOrder(command.clone()));
+                        risk.borrow_mut()
+                            .execute(TradingCommand::SubmitOrder(command.clone()));
                     }
                 }
             });
-            engine.kernel.clock.borrow_mut().set_time_alert_ns(
-                "test-futures-runtime-open", 2_u64.into(), Some(TimeEventCallback::from(open)), Some(false),
-            ).unwrap();
+            engine
+                .kernel
+                .clock
+                .borrow_mut()
+                .set_time_alert_ns(
+                    "test-futures-runtime-open",
+                    2_u64.into(),
+                    Some(TimeEventCallback::from(open)),
+                    Some(false),
+                )
+                .unwrap();
             let cancel = cancel.clone();
             let commands = runtime.clone();
             let execution = engine.kernel.exec_engine.clone();
@@ -7266,12 +9899,22 @@ mod tests {
                     commands.cancel(&cancel).unwrap();
                     assert!(commands.cancel(&cancel).is_err());
                 } else {
-                    execution.borrow().execute(TradingCommand::CancelOrder(cancel.clone()));
+                    execution
+                        .borrow()
+                        .execute(TradingCommand::CancelOrder(cancel.clone()));
                 }
             });
-            engine.kernel.clock.borrow_mut().set_time_alert_ns(
-                "test-futures-runtime-cancel", 3_u64.into(), Some(TimeEventCallback::from(cancel_callback)), Some(false),
-            ).unwrap();
+            engine
+                .kernel
+                .clock
+                .borrow_mut()
+                .set_time_alert_ns(
+                    "test-futures-runtime-cancel",
+                    3_u64.into(),
+                    Some(TimeEventCallback::from(cancel_callback)),
+                    Some(false),
+                )
+                .unwrap();
             let sell = sell.clone();
             let sell_order = sell_order.clone();
             let cache = engine.kernel.cache.clone();
@@ -7279,53 +9922,106 @@ mod tests {
             let risk = engine.kernel.risk_engine.clone();
             let close: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
                 if mirror {
-                    cache.borrow_mut().add_order(sell_order.clone(), sell.position_id, None, false).unwrap();
+                    cache
+                        .borrow_mut()
+                        .add_order(sell_order.clone(), sell.position_id, None, false)
+                        .unwrap();
                 }
+
                 if let Some(commands) = &commands {
                     commands.submit(&sell, formula, money(5)).unwrap();
                 } else {
-                    risk.borrow_mut().execute(TradingCommand::SubmitOrder(sell.clone()));
+                    risk.borrow_mut()
+                        .execute(TradingCommand::SubmitOrder(sell.clone()));
                 }
             });
-            engine.kernel.clock.borrow_mut().set_time_alert_ns(
-                "test-futures-runtime-close", 6_u64.into(), Some(TimeEventCallback::from(close)), Some(false),
-            ).unwrap();
-            for (at, total, locked) in [(7_u64, if routed { "1095 RUB" } else { "1100 RUB" }, "335 RUB")] {
-            let cache = engine.kernel.cache.clone();
-            let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
-                let cache = cache.borrow();
-                let native = cache.account_for_venue(&venue).unwrap();
-                let balance = native.balance(Some(currency)).unwrap();
-                assert_eq!(balance.total, Money::from(total));
-                assert_eq!(balance.locked, Money::from(locked));
-                assert_eq!(balance.free.checked_add(balance.locked), Some(balance.total));
-            });
-            engine.kernel.clock.borrow_mut().set_time_alert_ns(
-                &format!("test-futures-margin-lock-{at}"), at.into(), Some(TimeEventCallback::from(callback)), Some(false),
-            ).unwrap();
+            engine
+                .kernel
+                .clock
+                .borrow_mut()
+                .set_time_alert_ns(
+                    "test-futures-runtime-close",
+                    6_u64.into(),
+                    Some(TimeEventCallback::from(close)),
+                    Some(false),
+                )
+                .unwrap();
+
+            {
+                let (at, total, locked) = (
+                    7_u64,
+                    if routed { "1095 RUB" } else { "1100 RUB" },
+                    "335 RUB",
+                );
+                let cache = engine.kernel.cache.clone();
+                let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+                    let cache = cache.borrow();
+                    let native = cache.account_for_venue(&venue).unwrap();
+                    let balance = native.balance(Some(currency)).unwrap();
+                    assert_eq!(balance.total, Money::from(total));
+                    assert_eq!(balance.locked, Money::from(locked));
+                    assert_eq!(
+                        balance.free.checked_add(balance.locked),
+                        Some(balance.total)
+                    );
+                });
+                engine
+                    .kernel
+                    .clock
+                    .borrow_mut()
+                    .set_time_alert_ns(
+                        &format!("test-futures-margin-lock-{at}"),
+                        at.into(),
+                        Some(TimeEventCallback::from(callback)),
+                        Some(false),
+                    )
+                    .unwrap();
             }
-            engine.run(Some(1_u64.into()), Some(10_u64.into()), None, false).unwrap();
+            engine
+                .run(Some(1_u64.into()), Some(10_u64.into()), None, false)
+                .unwrap();
             let depth = module.executable_book().unwrap();
             assert_eq!(depth.sequence, 5);
             assert!(depth.best_bid_size().is_none() && depth.best_ask_size().is_none());
             let notifications = module.order_notifications_since(0).unwrap();
             assert_eq!(notifications.len(), 8);
             if mirror {
-                assert_eq!(*published.borrow(), notifications.iter().map(|n| n.event.clone()).collect::<Vec<_>>());
+                assert_eq!(
+                    *published.borrow(),
+                    notifications
+                        .iter()
+                        .map(|n| n.event.clone())
+                        .collect::<Vec<_>>()
+                );
             } else {
                 assert!(published.borrow().is_empty());
             }
             published.borrow_mut().clear();
-            use nautilus_model::events::OrderEventAny;
-            assert!(matches!(&notifications[0].event, OrderEventAny::Accepted(_)));
-            assert!(matches!(&notifications[3].event, OrderEventAny::Canceled(_)));
+            assert!(matches!(
+                &notifications[0].event,
+                OrderEventAny::Accepted(_)
+            ));
+            assert!(matches!(
+                &notifications[3].event,
+                OrderEventAny::Canceled(_)
+            ));
             assert!(matches!(&notifications[4].event, OrderEventAny::Expired(_)));
             assert!(matches!(&notifications[5].event, OrderEventAny::Filled(_)));
-            assert!(matches!(&notifications[6].event, OrderEventAny::Accepted(_)));
+            assert!(matches!(
+                &notifications[6].event,
+                OrderEventAny::Accepted(_)
+            ));
             assert!(matches!(&notifications[7].event, OrderEventAny::Filled(_)));
-            assert_eq!(notifications.iter().map(|n| n.sequence).collect::<Vec<_>>(), (1..=8).collect::<Vec<_>>());
-            assert_eq!(module.order_notifications_since(7).unwrap(), notifications[7..]);
+            assert_eq!(
+                notifications.iter().map(|n| n.sequence).collect::<Vec<_>>(),
+                (1..=8).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                module.order_notifications_since(7).unwrap(),
+                notifications[7..]
+            );
             assert!(module.order_notifications_since(9).is_err());
+
             if let Some(previous) = &previous_notifications {
                 assert_eq!(previous, &notifications);
             }
@@ -7335,20 +10031,43 @@ mod tests {
             assert_eq!(report.variation, money(100));
             assert_eq!(report.initial_margin, money(150));
             assert_eq!(module.projection().revision(), 3);
-            assert_eq!(module.projection().position(&position_id).unwrap().quantity(), Decimal::ZERO);
+            assert_eq!(
+                module
+                    .projection()
+                    .position(&position_id)
+                    .unwrap()
+                    .quantity(),
+                Decimal::ZERO
+            );
             {
                 let cache = engine.kernel.cache.borrow();
-                assert!(cache.positions(None, None, None, Some(&account), None).is_empty());
+                assert!(
+                    cache
+                        .positions(None, None, None, Some(&account), None)
+                        .is_empty()
+                );
+
                 if mirror {
                     use nautilus_model::enums::OrderStatus;
-                    for (id, status) in [("BUY", OrderStatus::Filled), ("SELL", OrderStatus::Filled),
-                        ("EXPIRE", OrderStatus::Expired), ("CANCEL", OrderStatus::Canceled)] {
-                        assert_eq!(cache.order(&ClientOrderId::from(id)).unwrap().status(), status);
+
+                    for (id, status) in [
+                        ("BUY", OrderStatus::Filled),
+                        ("SELL", OrderStatus::Filled),
+                        ("EXPIRE", OrderStatus::Expired),
+                        ("CANCEL", OrderStatus::Canceled),
+                    ] {
+                        assert_eq!(
+                            cache.order(&ClientOrderId::from(id)).unwrap().status(),
+                            status
+                        );
                     }
                 }
                 let native = cache.account_for_venue(&venue).unwrap();
                 let balance = native.balance(Some(currency)).unwrap();
-                assert_eq!(balance.total, Money::from(if routed { "1190 RUB" } else { "1200 RUB" }));
+                assert_eq!(
+                    balance.total,
+                    Money::from(if routed { "1190 RUB" } else { "1200 RUB" })
+                );
                 assert_eq!(balance.free, balance.total);
                 assert!(balance.locked.is_zero());
             }
@@ -7361,32 +10080,52 @@ mod tests {
     }
 
     #[rstest]
-    fn moex_cash_schedule_runs_without_market_data_and_resets(){
-        use crate::modules::dated_cash::{DatedCashAdjustment,DatedCashModule};
-        use nautilus_model::financial::{CashReason,ExactMoney};
-        let mut engine=BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
-        let venue=Venue::from("MOEX");
-        let currency:Currency="RUB".parse().unwrap();
-        let event=DatedCashAdjustment{event_id:"tax-1".into(),source_sha256:"a".repeat(64),
-            effective_at:3_u64.into(),available_at:1_u64.into(),reason:CashReason::Tax,
-            amount:ExactMoney{currency,amount_nanos:-10_000_000_000}};
-        let module=Rc::new(DatedCashModule::new(venue,AccountId::from("MOEX-001"),vec![event]).unwrap());
-        let config=SimulatedVenueConfig::builder().venue(venue)
-            .oms_type(OmsType::Netting).account_type(AccountType::Cash).book_type(BookType::L1_MBP)
+    fn moex_cash_schedule_runs_without_market_data_and_resets() {
+        use nautilus_model::financial::{CashReason, ExactMoney};
+
+        use crate::modules::dated_cash::{DatedCashAdjustment, DatedCashModule};
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue = Venue::from("MOEX");
+        let currency: Currency = "RUB".parse().unwrap();
+        let event = DatedCashAdjustment {
+            event_id: "tax-1".into(),
+            source_sha256: "a".repeat(64),
+            effective_at: 3_u64.into(),
+            available_at: 1_u64.into(),
+            reason: CashReason::Tax,
+            amount: ExactMoney {
+                currency,
+                amount_nanos: -10_000_000_000,
+            },
+        };
+        let module =
+            Rc::new(DatedCashModule::new(venue, AccountId::from("MOEX-001"), vec![event]).unwrap());
+        let config = SimulatedVenueConfig::builder()
+            .venue(venue)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Cash)
+            .book_type(BookType::L1_MBP)
             .starting_balances(vec![Money::from("100 RUB")])
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .modules(vec![SimulationModuleHandle::from_rc(module.clone())]).build().unwrap();
+            .modules(vec![SimulationModuleHandle::from_rc(module.clone())])
+            .build()
+            .unwrap();
         engine.add_venue(config).unwrap();
-        for _ in 0..2{
-            engine.run(Some(1_u64.into()),Some(5_u64.into()),None,false).unwrap();
-            assert_eq!(module.applied_count(),1);
+        for _ in 0..2 {
+            engine
+                .run(Some(1_u64.into()), Some(5_u64.into()), None, false)
+                .unwrap();
+            assert_eq!(module.applied_count(), 1);
             {
-                let cache=engine.kernel.cache.borrow();
-                let account=cache.account_for_venue(&venue).unwrap();
-                assert_eq!(account.balance(Some(currency)).unwrap().total,Money::from("90 RUB"));
+                let cache = engine.kernel.cache.borrow();
+                let account = cache.account_for_venue(&venue).unwrap();
+                assert_eq!(
+                    account.balance(Some(currency)).unwrap().total,
+                    Money::from("90 RUB")
+                );
             }
             engine.reset().unwrap();
-            assert_eq!(module.applied_count(),0);
+            assert_eq!(module.applied_count(), 0);
         }
     }
 

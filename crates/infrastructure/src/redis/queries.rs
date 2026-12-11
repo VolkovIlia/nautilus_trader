@@ -1810,6 +1810,7 @@ impl DatabaseQueries {
             }
             _ => Position::new_checked(&instrument, first_fill.clone())?,
         };
+
         for fill in remaining_fills {
             if position.trade_ids.contains(&fill.trade_id) {
                 anyhow::bail!(

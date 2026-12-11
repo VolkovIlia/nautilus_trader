@@ -280,9 +280,16 @@ impl EncodeToRecordBatch for InstrumentAny {
         let (type_name, instruments) = by_type.iter().next().unwrap();
         match type_name.as_str() {
             "Bond" => {
-                let bonds: Vec<_> = instruments.iter().map(|i| {
-                    if let Self::Bond(bond) = i { bond.clone() } else { unreachable!() }
-                }).collect();
+                let bonds: Vec<_> = instruments
+                    .iter()
+                    .map(|i| {
+                        if let Self::Bond(bond) = i {
+                            bond.clone()
+                        } else {
+                            unreachable!()
+                        }
+                    })
+                    .collect();
                 nautilus_model::instruments::Bond::encode_batch(metadata, &bonds)
             }
             "Cfd" => {
@@ -569,7 +576,7 @@ impl EncodeToRecordBatch for InstrumentAny {
             Self::Betting(_) => "BettingInstrument",
             Self::PerpetualContract(_) => "PerpetualContract",
             Self::TokenizedAsset(_) => "TokenizedAsset",
-                Self::Bond(_) => "Bond",
+            Self::Bond(_) => "Bond",
         };
 
         metadata.insert(KEY_TYPE_NAME.to_string(), type_name.to_string());

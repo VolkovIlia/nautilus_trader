@@ -79,15 +79,18 @@ async fn execute(
         at,
         30_000_000_000,
     )?;
+
     if let Err(error) = owner.submit(order, 30_000_000_000).await {
         eprintln!("{label} submission needs recovery: {error:#}");
     }
     let mut last = None;
+
     for _ in 0..15 {
         match owner.recover(request).await {
             Ok(observation) if observation.status == BrokerOrderStatus::Filled => {
                 // The operation may appear slightly after the terminal order state.
                 let mut last_error = None;
+
                 for _ in 0..5 {
                     match owner
                         .reconcile_terminal_execution(request, &verified, terms, 5)
@@ -108,6 +111,7 @@ async fn execute(
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+
     if last.is_some() {
         owner.cancel(UUID4::new(), request).await?;
         let final_state = owner.recover(request).await?;
@@ -152,6 +156,7 @@ fn replay(
         .as_array()
         .context("missing captured operation rows")?;
     let native_account = AccountId::new_checked(format!("TBANK_SANDBOX-{}", account.account_id))?;
+
     for request in requests {
         let order = journal.order(request).context("missing retained order")?;
         let obs = journal

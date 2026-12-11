@@ -22,7 +22,6 @@ use nautilus_model::{
     identifiers::{ClientOrderId, InstrumentId},
     types::Price,
 };
-
 use rust_decimal::Decimal;
 
 use super::dated_bond_settlement::NativeBondExecution;
@@ -51,26 +50,37 @@ pub struct BondSubmissionEvidence {
 /// Implementations must not use future publications or synthesize missing
 /// settlement terms. No broker interaction is authorized by this trait.
 pub trait BondStrategyEvidence {
-    /// Resolve quote and fee evidence visible when RiskEngine handles a submit.
+    /// Resolve quote and fee evidence visible when `RiskEngine` handles a submit.
     ///
     /// # Errors
     /// Returns an error when the evidence is absent or not applicable.
-    fn submission(&self, command: &SubmitOrder, now: UnixNanos) -> anyhow::Result<BondSubmissionEvidence>;
+    fn submission(
+        &self,
+        command: &SubmitOrder,
+        now: UnixNanos,
+    ) -> anyhow::Result<BondSubmissionEvidence>;
 
     /// Explicit opt-in; existing manual providers are not inspected by the
     /// automatic scheduler, even when registered on an L3 venue.
-    fn automatic_execution_enabled(&self) -> bool { false }
+    fn automatic_execution_enabled(&self) -> bool {
+        false
+    }
 
     /// Opt in to partial and successive price-level fills. Existing evidence
     /// providers remain full-fill only unless they support per-slice fees and IDs.
-    fn partial_execution_enabled(&self) -> bool { false }
+    fn partial_execution_enabled(&self) -> bool {
+        false
+    }
 
     /// Opt in to automatic execution using independently sourced settlement
     /// quote, fees and stable execution identities. None leaves the order open.
     /// The default preserves explicit/manual execution for existing providers.
     /// # Errors
     /// Returns an error when the evidence source detects invalid data.
-    fn execution(&self, _candidate: &BondExecutionCandidate<'_>) -> anyhow::Result<Option<NativeBondExecution>> {
+    fn execution(
+        &self,
+        _candidate: &BondExecutionCandidate<'_>,
+    ) -> anyhow::Result<Option<NativeBondExecution>> {
         Ok(None)
     }
 

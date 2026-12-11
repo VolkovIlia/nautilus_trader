@@ -18,33 +18,51 @@ workspace = true
 [features]
 default = ["high-precision"]
 high-precision = ["nautilus-model/high-precision"]
-python = ["dep:pyo3", "dep:pyo3-async-runtimes", "dep:pyo3-stub-gen", "nautilus-system/python", "nautilus-model/python", "nautilus-core/python"]
+python = [
+  "dep:pyo3",
+  "dep:pyo3-async-runtimes",
+  "dep:pyo3-stub-gen",
+  "nautilus-system/python",
+  "nautilus-model/python",
+  "nautilus-core/python",
+]
 extension-module = ["python", "pyo3/extension-module"]
-production-node = ["dep:nautilus-infrastructure", "dep:nautilus-trading", "nautilus-live/node"]
+production-node = [
+  "dep:nautilus-infrastructure",
+  "dep:nautilus-trading",
+  "nautilus-live/node",
+]
 
 [dependencies]
-anyhow = { workspace = true }
-async-trait = { workspace = true }
-log = { workspace = true }
 nautilus-common = { workspace = true, features = ["live"] }
-nautilus-live = { workspace = true }
-nautilus-infrastructure = { workspace = true, features = ["postgres"], optional = true }
-nautilus-trading = { workspace = true, optional = true }
-nautilus-system = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["macros", "time"] }
-tokio-util = { workspace = true, features = ["rt"] }
-jiff = { workspace = true }
-http = { workspace = true }
-prost = "0.13.5"
-prost-types = "0.13.5"
-tonic = { workspace = true, features = ["codegen", "prost", "tls-native-roots"] }
 nautilus-core = { workspace = true }
+nautilus-infrastructure = { workspace = true, features = [
+  "postgres",
+], optional = true }
+nautilus-live = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-network = { workspace = true }
+nautilus-system = { workspace = true, optional = true }
+nautilus-trading = { workspace = true, optional = true }
+
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+http = { workspace = true }
+jiff = { workspace = true }
+log = { workspace = true }
+prost = "0.13.5"
+prost-types = "0.13.5"
 rust_decimal = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 sha2 = "0.10.9"
+tokio = { workspace = true, features = ["macros", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tonic = { workspace = true, features = [
+  "codegen",
+  "prost",
+  "tls-native-roots",
+] }
 url = { workspace = true }
 
 pyo3 = { workspace = true, optional = true }
@@ -58,4 +76,5 @@ tempfile = { workspace = true }
 
 [[example]]
 name = "production_spot_cycle"
+doc = false
 required-features = ["production-node"]

@@ -140,6 +140,7 @@ async fn capture(directory: &Path, token_file: &Path) -> anyhow::Result<()> {
     let client = TBankClient::new(Environment::Sandbox, token.trim().to_owned().into(), 30)?;
     // Use a new directory so partially captured data cannot mix with an earlier run.
     fs::create_dir(directory).context("create a new capture directory")?;
+
     for kind in InstrumentKind::ALL {
         let family = kind.method();
         let catalog = client
@@ -172,6 +173,7 @@ fn audit(directory: &Path) -> anyhow::Result<()> {
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut identities = BTreeMap::<InstrumentId, BTreeSet<&str>>::new();
+
     for (_, rows) in &catalogs {
         for row in rows {
             if let Ok(id) = row.instrument_id() {
@@ -182,8 +184,10 @@ fn audit(directory: &Path) -> anyhow::Result<()> {
 
     let mut report = BufWriter::new(File::create(directory.join("catalog-grid.jsonl"))?);
     let mut summary = BTreeMap::new();
+
     for (family, rows) in &catalogs {
         let mut counts = Counts::default();
+
         for row in rows {
             let id = row.instrument_id();
             let grid = id
@@ -246,6 +250,7 @@ async fn main() -> anyhow::Result<()> {
         args.next()
             .context("expected the catalog capture directory")?,
     );
+
     if command == "capture" {
         let token_file = PathBuf::from(args.next().context("expected the sandbox token file")?);
         ensure!(

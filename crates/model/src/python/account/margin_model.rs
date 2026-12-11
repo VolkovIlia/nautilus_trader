@@ -30,7 +30,7 @@ use crate::{
         LeveragedMarginModel, MarginModel, MarginModelAny, StandardMarginModel,
     },
     instruments::{
-        BettingInstrument, BinaryOption, Cfd, Commodity, CryptoFuture, CryptoFuturesSpread,
+        BettingInstrument, BinaryOption, Bond, Cfd, Commodity, CryptoFuture, CryptoFuturesSpread,
         CryptoOption, CryptoOptionSpread, CryptoPerpetual, CurrencyPair, Equity, FuturesContract,
         FuturesSpread, IndexInstrument, Instrument, InstrumentAny, OptionContract, OptionSpread,
         PerpetualContract, TokenizedAsset,
@@ -186,6 +186,7 @@ fn instrument_to_pyobject(py: Python<'_>, instrument: &dyn Instrument) -> PyResu
     convert!(
         BettingInstrument,
         BinaryOption,
+        Bond,
         Cfd,
         Commodity,
         CryptoFuture,
@@ -295,9 +296,50 @@ mod tests {
     use crate::{
         accounts::{MarginAccount, margin_model::MarginModelHandle},
         events::account::stubs::margin_account_state,
+        financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
+        identifiers::{InstrumentId, Symbol},
         instruments::stubs::*,
         python::instruments::pyobject_to_instrument_any,
+        types::Currency,
     };
+
+    fn bond_for_conversion() -> Bond {
+        let instrument = InstrumentId::from("OFZ.MOEX");
+        let currency = Currency::RUB();
+        let terms = TermsBook::new(vec![DatedTerms {
+            id: "ofz".into(),
+            instrument,
+            effective_from: 1_u64.into(),
+            effective_to: None,
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
+            money: MoneyTerms {
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: dec!(0.01),
+                margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: dec!(1000),
+                    nominal_currency: currency,
+                    nominal_fx: None,
+                },
+            },
+        }])
+        .unwrap();
+        Bond::new(
+            instrument,
+            Symbol::from("OFZ"),
+            1_u64.into(),
+            100_u64.into(),
+            2_u64.into(),
+            2_u64.into(),
+            2,
+            &terms,
+        )
+        .unwrap()
+    }
 
     #[rstest]
     #[case(None)]
@@ -393,6 +435,7 @@ model = CustomMargin()
     #[rstest]
     #[case(InstrumentAny::Betting(betting()))]
     #[case(InstrumentAny::BinaryOption(binary_option()))]
+    #[case(InstrumentAny::Bond(bond_for_conversion()))]
     #[case(InstrumentAny::Cfd(cfd_gold()))]
     #[case(InstrumentAny::Commodity(commodity_gold()))]
     #[case(InstrumentAny::CryptoFuture(crypto_future_btcusdt(
@@ -427,6 +470,7 @@ model = CustomMargin()
             let concrete: &dyn Instrument = match &instrument {
                 InstrumentAny::Betting(i) => i,
                 InstrumentAny::BinaryOption(i) => i,
+                InstrumentAny::Bond(i) => i,
                 InstrumentAny::Cfd(i) => i,
                 InstrumentAny::Commodity(i) => i,
                 InstrumentAny::CryptoFuture(i) => i,

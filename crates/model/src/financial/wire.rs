@@ -20,9 +20,8 @@ use anyhow::{Context, ensure};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use crate::types::Currency;
-
 use super::{DayCount, MarginKind, MarginRates, MoneyTerms, QuantityUnit, QuoteConvention, Side};
+use crate::types::Currency;
 
 #[derive(Deserialize)]
 struct Publication {
@@ -97,22 +96,33 @@ fn required(value: Option<&str>, name: &str) -> anyhow::Result<Decimal> {
 
 impl Publication {
     fn money(&self) -> anyhow::Result<MoneyTerms> {
-        ensure!(self.version == 1 && self.financial_profile == format!("moex.v1.{}", self.asset),
-            "unsupported financial profile");
+        ensure!(
+            self.version == 1 && self.financial_profile == format!("moex.v1.{}", self.asset),
+            "unsupported financial profile"
+        );
         let currency: Currency = self.currency.parse()?;
         let e = &self.economics;
         let quotation = match (self.asset.as_str(), self.quotation_unit.as_str()) {
-            ("share" | "fund" | "option" | "bond", "currency_per_unit") =>
-                QuoteConvention::CurrencyPerUnit,
+            ("share" | "fund" | "option" | "bond", "currency_per_unit") => {
+                QuoteConvention::CurrencyPerUnit
+            }
             ("fx", "currency_per_quote_nominal") => {
-                let _: Currency = e.base_currency.as_deref().context("missing base currency")?.parse()?;
+                let _: Currency = e
+                    .base_currency
+                    .as_deref()
+                    .context("missing base currency")?
+                    .parse()?;
                 QuoteConvention::CurrencyPerQuoteNominal {
                     quote_nominal: required(e.quote_nominal.as_deref(), "quote_nominal")?,
                 }
             }
             ("bond", "clean_percent") => QuoteConvention::CleanPercent {
                 nominal: required(e.nominal.as_deref(), "nominal")?,
-                nominal_currency: e.nominal_currency.as_deref().context("missing nominal currency")?.parse()?,
+                nominal_currency: e
+                    .nominal_currency
+                    .as_deref()
+                    .context("missing nominal currency")?
+                    .parse()?,
                 nominal_fx: optional(e.nominal_fx.as_deref())?,
             },
             ("future" | "option", "points") => QuoteConvention::Points {
@@ -138,20 +148,36 @@ impl Publication {
     }
 
     fn admit(&self, request: &Request) -> anyhow::Result<QuantityUnit> {
-        ensure!(self.instrument_id == request.instrument_id, "instrument mismatch");
+        ensure!(
+            self.instrument_id == request.instrument_id,
+            "instrument mismatch"
+        );
         let _: crate::identifiers::InstrumentId = self.instrument_id.parse()?;
-        ensure!(self.source.content_sha256.len() == 64 &&
-            self.source.content_sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
-            "invalid source digest");
-        ensure!(self.effective_from_ns.is_some_and(|start| start <= request.effective_at_ns) &&
-            self.effective_to_ns.is_none_or(|end| request.effective_at_ns < end) &&
-            self.available_at_ns <= request.available_at_ns, "terms are not visible in requested window");
+        ensure!(
+            self.source.content_sha256.len() == 64
+                && self
+                    .source
+                    .content_sha256
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "invalid source digest"
+        );
+        ensure!(
+            self.effective_from_ns
+                .is_some_and(|start| start <= request.effective_at_ns)
+                && self
+                    .effective_to_ns
+                    .is_none_or(|end| request.effective_at_ns < end)
+                && self.available_at_ns <= request.available_at_ns,
+            "terms are not visible in requested window"
+        );
         let native_unit = match self.asset.as_str() {
             "fx" => "base_currency_units",
             "future" | "option" => "contracts",
             "share" | "fund" | "bond" => "security_units",
             _ => anyhow::bail!("unsupported asset"),
         };
+
         if request.unit == "lots" {
             Ok(QuantityUnit::Lots)
         } else {
@@ -170,7 +196,10 @@ impl Publication {
 /// # Errors
 /// Rejects malformed or invisible terms, unsupported requests and inexact amounts.
 pub fn calculate_published_terms(terms_json: &str, request_json: &str) -> anyhow::Result<i128> {
-    ensure!(terms_json.len() <= 1_048_576 && request_json.len() <= 65_536, "request too large");
+    ensure!(
+        terms_json.len() <= 1_048_576 && request_json.len() <= 65_536,
+        "request too large"
+    );
     let terms: Publication = serde_json::from_str(terms_json)?;
     let request: Request = serde_json::from_str(request_json)?;
     let unit = terms.admit(&request)?;
@@ -178,38 +207,62 @@ pub fn calculate_published_terms(terms_json: &str, request_json: &str) -> anyhow
     let quantity = decimal(&request.quantity)?;
     let amount = match request.operation.as_str() {
         "consideration" => {
-            ensure!(request.accrual_date.is_none() && request.side.is_none() && request.kind.is_none(),
-                "unexpected consideration arguments");
+            ensure!(
+                request.accrual_date.is_none() && request.side.is_none() && request.kind.is_none(),
+                "unexpected consideration arguments"
+            );
             money.consideration(required(request.price.as_deref(), "price")?, quantity, unit)?
         }
         "dirty_bond" => {
-            ensure!(request.side.is_none() && request.kind.is_none(), "unexpected bond arguments");
-            let accrual_date = request.accrual_date.as_deref().context("missing accrual date")?;
+            ensure!(
+                request.side.is_none() && request.kind.is_none(),
+                "unexpected bond arguments"
+            );
+            let accrual_date = request
+                .accrual_date
+                .as_deref()
+                .context("missing accrual date")?;
             let on: jiff::civil::Date = accrual_date.parse()?;
             let price = required(request.price.as_deref(), "price")?;
             let e = &terms.economics;
             if e.accrued_on.as_deref() == Some(accrual_date) && e.accrued_interest.is_some() {
                 let accrued = required(e.accrued_interest.as_deref(), "accrued_interest")?;
-                money.bond_consideration(price, quantity, unit, accrued)?.dirty()?
+                money
+                    .bond_consideration(price, quantity, unit, accrued)?
+                    .dirty()?
             } else {
-                ensure!(e.coupon_kind.as_deref() == Some("fixed"),
-                    "published ACI is required for a non-fixed coupon");
+                ensure!(
+                    e.coupon_kind.as_deref() == Some("fixed"),
+                    "published ACI is required for a non-fixed coupon"
+                );
                 let convention = match e.day_count.as_deref() {
                     Some("ACT/365F") => DayCount::Actual365Fixed,
                     Some("ACT/360") => DayCount::Actual360,
                     Some("30E/360") => DayCount::ThirtyEuropean360,
                     _ => anyhow::bail!("unsupported or missing day count"),
                 };
-                let start = e.coupon_start.as_deref().context("missing coupon start")?.parse()?;
-                let end = e.coupon_end.as_deref().context("missing coupon end")?.parse()?;
+                let start = e
+                    .coupon_start
+                    .as_deref()
+                    .context("missing coupon start")?
+                    .parse()?;
+                let end = e
+                    .coupon_end
+                    .as_deref()
+                    .context("missing coupon end")?
+                    .parse()?;
                 let rate = required(e.coupon_rate.as_deref(), "coupon_rate")?;
                 let clean = money.consideration(price, quantity, unit)?;
-                let accrued = money.fixed_accrual(quantity, unit, rate, convention, start, on, end)?;
+                let accrued =
+                    money.fixed_accrual(quantity, unit, rate, convention, start, on, end)?;
                 clean.checked_add(accrued)?
             }
         }
         "margin" => {
-            ensure!(request.price.is_none() && request.accrual_date.is_none(), "unexpected margin arguments");
+            ensure!(
+                request.price.is_none() && request.accrual_date.is_none(),
+                "unexpected margin arguments"
+            );
             let side = match request.side.as_deref().context("missing side")? {
                 "buy" => Side::Buy,
                 "sell" => Side::Sell,
@@ -220,9 +273,12 @@ pub fn calculate_published_terms(terms_json: &str, request_json: &str) -> anyhow
                 "maintenance" => MarginKind::Maintenance,
                 _ => anyhow::bail!("invalid margin kind"),
             };
-            ensure!(matches!(terms.asset.as_str(), "future" | "option") ||
-                (kind == MarginKind::Maintenance && matches!(terms.asset.as_str(), "share" | "fund" | "fx")),
-                "unsupported margin operation");
+            ensure!(
+                matches!(terms.asset.as_str(), "future" | "option")
+                    || (kind == MarginKind::Maintenance
+                        && matches!(terms.asset.as_str(), "share" | "fund" | "fx")),
+                "unsupported margin operation"
+            );
             money.margin(side, kind, quantity, unit)?
         }
         _ => anyhow::bail!("unsupported calculation operation"),
@@ -244,14 +300,22 @@ mod tests {
         "economics":{}
     }"#;
 
-    #[test]
+    #[rstest::rstest]
     fn publication_boundary_accepts_exact_strings_and_rejects_future_data() {
         let request = r#"{"instrument_id":"TEST.MOEX","effective_at_ns":20,
             "available_at_ns":5,"quantity":"132","unit":"lots",
             "operation":"consideration","price":"23.72"}"#;
-        assert_eq!(calculate_published_terms(TERMS, request).unwrap(), 31_310_400_000_000);
-        assert!(calculate_published_terms(TERMS, &request.replace("\"available_at_ns\":5",
-            "\"available_at_ns\":4")).is_err());
+        assert_eq!(
+            calculate_published_terms(TERMS, request).unwrap(),
+            31_310_400_000_000
+        );
+        assert!(
+            calculate_published_terms(
+                TERMS,
+                &request.replace("\"available_at_ns\":5", "\"available_at_ns\":4")
+            )
+            .is_err()
+        );
         assert!(calculate_published_terms(TERMS, &request.replace("\"132\"", "132")).is_err());
     }
 }

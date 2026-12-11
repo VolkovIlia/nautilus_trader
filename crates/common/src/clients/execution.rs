@@ -29,7 +29,9 @@ use nautilus_model::{
     },
     instruments::InstrumentAny,
     orders::OrderAny,
-    reports::{ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{
+        ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
+    },
     types::{AccountBalance, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -524,11 +526,14 @@ pub trait ExecutionClient {
     async fn generate_retained_execution_recovery(
         &self,
     ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
-        Ok(self.generate_retained_execution_facts().await?.map(|facts| RetainedExecutionRecovery {
-            orders: None,
-            facts,
-            option_deliveries: Vec::new(),
-        }))
+        Ok(self
+            .generate_retained_execution_facts()
+            .await?
+            .map(|facts| RetainedExecutionRecovery {
+                orders: None,
+                facts,
+                option_deliveries: Vec::new(),
+            }))
     }
 
     /// Returns the maximum lag of broker order timestamps behind local submission receipts.
@@ -556,7 +561,8 @@ pub trait ExecutionClient {
     /// # Errors
     /// Rejects missing or stale broker terms or an out-of-scope order.
     fn reported_bond_order_economics(
-        &self, _: &SubmitOrder,
+        &self,
+        _: &SubmitOrder,
     ) -> anyhow::Result<nautilus_model::instruments::bond::BondOrderEconomics> {
         anyhow::bail!("broker-reported bond admission unavailable")
     }
@@ -565,7 +571,9 @@ pub trait ExecutionClient {
     ///
     /// # Errors
     /// Returns an error when the account scope or cash reconciliation fails.
-    async fn generate_startup_cash_state(&self) -> anyhow::Result<Option<nautilus_model::events::AccountState>> {
+    async fn generate_startup_cash_state(
+        &self,
+    ) -> anyhow::Result<Option<nautilus_model::events::AccountState>> {
         Ok(None)
     }
 

@@ -238,16 +238,28 @@ impl BaseAccount {
         fee: Money,
     ) -> anyhow::Result<(AccountBalance, Money)> {
         anyhow::ensure!(self.calculate_account_state, "broker owns account balances");
-        anyhow::ensure!(self.base_currency.is_none_or(|currency| currency == fee.currency),
-            "deferred commission requires explicit currency conversion");
-        let balance = self.balances.get(&fee.currency)
+        anyhow::ensure!(
+            self.base_currency
+                .is_none_or(|currency| currency == fee.currency),
+            "deferred commission requires explicit currency conversion"
+        );
+        let balance = self
+            .balances
+            .get(&fee.currency)
             .ok_or_else(|| anyhow::anyhow!("missing deferred commission balance"))?;
-        let total = balance.total.checked_sub(fee)
+        let total = balance
+            .total
+            .checked_sub(fee)
             .ok_or_else(|| anyhow::anyhow!("deferred commission balance overflow"))?;
-        anyhow::ensure!(total >= balance.locked,
-            "deferred commission exceeds available free funds");
+        anyhow::ensure!(
+            total >= balance.locked,
+            "deferred commission exceeds available free funds"
+        );
         let updated = AccountBalance::from_money_total_and_locked(total, balance.locked)?;
-        let accumulated = self.commissions.get(&fee.currency).copied()
+        let accumulated = self
+            .commissions
+            .get(&fee.currency)
+            .copied()
             .unwrap_or_else(|| Money::zero(fee.currency))
             .checked_add(fee)
             .ok_or_else(|| anyhow::anyhow!("deferred commission total overflow"))?;
@@ -268,8 +280,11 @@ impl BaseAccount {
         fee: Money,
     ) -> anyhow::Result<bool> {
         anyhow::ensure!(self.calculate_account_state, "broker owns account balances");
-        anyhow::ensure!(!execution_key.is_empty() && execution_key.len() <= 4096,
-            "invalid deferred commission execution identity");
+        anyhow::ensure!(
+            !execution_key.is_empty() && execution_key.len() <= 4096,
+            "invalid deferred commission execution identity"
+        );
+
         if let Some(existing) = self.deferred_commission_postings.get(execution_key) {
             anyhow::ensure!(*existing == fee, "conflicting deferred commission posting");
             return Ok(false);
@@ -279,7 +294,8 @@ impl BaseAccount {
         if !fee.is_zero() {
             self.commissions.insert(fee.currency, accumulated);
         }
-        self.deferred_commission_postings.insert(execution_key.to_owned(), fee);
+        self.deferred_commission_postings
+            .insert(execution_key.to_owned(), fee);
         Ok(true)
     }
 
@@ -378,17 +394,23 @@ impl BaseAccount {
         // history, not just their resulting snapshot. Until a verifiable
         // history checkpoint exists, preserve the prefix through the last
         // correction, including ordinary predecessor events.
-        let correction_prefix = self.events.iter().rposition(|event|
-            event.info.as_ref().is_some_and(|info|
-                info.contains_key(crate::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY)));
+        let correction_prefix = self.events.iter().rposition(|event| {
+            event.info.as_ref().is_some_and(|info| {
+                info.contains_key(crate::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY)
+            })
+        });
 
         for (index, event) in self.events.iter().enumerate() {
             // Fee receipts are accounting evidence, not disposable telemetry.
             // Always keep the latest balance snapshot even when an older
             // receipt is the only other event surviving the cutoff.
-            let fee_receipt = event.info.as_ref().is_some_and(|info|
-                info.contains_key("execution.deferred_fee.v1"));
-            if fee_receipt || index + 1 == self.events.len()
+            let fee_receipt = event
+                .info
+                .as_ref()
+                .is_some_and(|info| info.contains_key("execution.deferred_fee.v1"));
+
+            if fee_receipt
+                || index + 1 == self.events.len()
                 || correction_prefix.is_some_and(|last| index <= last)
                 || purge_cutoff.is_none_or(|cutoff| event.ts_event > cutoff)
             {
@@ -414,8 +436,11 @@ impl BaseAccount {
         price: Price,
         use_quote_for_inverse: Option<bool>,
     ) -> anyhow::Result<Money> {
-        anyhow::ensure!(instrument.instrument_class() != InstrumentClass::Bond,
-            "bond reservation requires dated cash and title economics");
+        anyhow::ensure!(
+            instrument.instrument_class() != InstrumentClass::Bond,
+            "bond reservation requires dated cash and title economics"
+        );
+
         match side {
             // A buy at a negative price settles as a credit rather than a debit, so it
             // reserves nothing. Clamping per order rather than after aggregation keeps a
@@ -457,8 +482,11 @@ impl BaseAccount {
         fill: &OrderFilled,
         position: Option<Position>,
     ) -> anyhow::Result<Vec<Money>> {
-        anyhow::ensure!(instrument.instrument_class() != InstrumentClass::Bond,
-            "bond fills require explicit settlement accounting");
+        anyhow::ensure!(
+            instrument.instrument_class() != InstrumentClass::Bond,
+            "bond fills require explicit settlement accounting"
+        );
+
         if let Some(commission) = fill.commission {
             amount(commission)?;
         }

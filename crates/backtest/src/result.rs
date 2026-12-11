@@ -126,10 +126,11 @@ pub(crate) fn mixed_reports_json(
 pub(crate) fn futures_reports_json(
     reports: &[crate::modules::dated_futures_clearing::FuturesRunReport],
 ) -> Value {
+    use nautilus_model::financial::{FuturesCashMarginStatus, FuturesCollateral};
+
     use crate::modules::dated_futures_clearing::{
         FuturesLiquidationResidual, FuturesLiquidationStop,
     };
-    use nautilus_model::financial::{FuturesCashMarginStatus, FuturesCollateral};
 
     let stop = |reason: FuturesLiquidationStop| match reason {
         FuturesLiquidationStop::MaintenanceRestored => "maintenance_restored",
@@ -144,23 +145,30 @@ pub(crate) fn futures_reports_json(
         FuturesCashMarginStatus::MaintenanceDeficit => "maintenance_deficit",
         FuturesCashMarginStatus::NegativeCash => "negative_cash",
     };
-    let collateral = |c: &FuturesCollateral| json!({
-        "currency": c.cash.currency.code.as_str(),
-        "cash_nanos": c.cash.amount_nanos.to_string(),
-        "position_initial_nanos": c.position_initial.amount_nanos.to_string(),
-        "position_maintenance_nanos": c.position_maintenance.amount_nanos.to_string(),
-        "order_reserve_nanos": c.order_reserve.amount_nanos.to_string(),
-        "premium_reserve_nanos": c.premium_reserve.amount_nanos.to_string(),
-        "required_nanos": c.required.amount_nanos.to_string(),
-        "status": status(c.cash_status()),
-    });
+    let collateral = |c: &FuturesCollateral| {
+        json!({
+            "currency": c.cash.currency.code.as_str(),
+            "cash_nanos": c.cash.amount_nanos.to_string(),
+            "position_initial_nanos": c.position_initial.amount_nanos.to_string(),
+            "position_maintenance_nanos": c.position_maintenance.amount_nanos.to_string(),
+            "order_reserve_nanos": c.order_reserve.amount_nanos.to_string(),
+            "premium_reserve_nanos": c.premium_reserve.amount_nanos.to_string(),
+            "required_nanos": c.required.amount_nanos.to_string(),
+            "status": status(c.cash_status()),
+        })
+    };
     let residual = |positions: &[FuturesLiquidationResidual]| -> Vec<Value> {
-        positions.iter().map(|p| json!({
-            "position_id": p.position_id,
-            "instrument": p.instrument.to_string(),
-            "quantity": p.quantity.normalize().to_string(),
-            "blocked_by": p.blocked_by.map(stop),
-        })).collect()
+        positions
+            .iter()
+            .map(|p| {
+                json!({
+                    "position_id": p.position_id,
+                    "instrument": p.instrument.to_string(),
+                    "quantity": p.quantity.normalize().to_string(),
+                    "blocked_by": p.blocked_by.map(stop),
+                })
+            })
+            .collect()
     };
     let accounts: Vec<Value> = reports.iter().map(|r| {
         let liquidation = r.liquidation_report.as_ref().map(|l| json!({

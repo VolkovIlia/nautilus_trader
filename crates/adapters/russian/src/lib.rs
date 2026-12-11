@@ -1,4 +1,10 @@
 //! Native MOEX ISS and T-Bank Invest market data, reconciliation, and execution.
+//!
+//! # Feature Flags
+//!
+//! - `high-precision` enables the high-precision Nautilus numeric types and is enabled by default.
+//! - `python` exposes the adapter bindings, and `extension-module` builds the Python extension.
+//! - `production-node` builds the native production cycle example with PostgreSQL cache support.
 #![deny(unsafe_code)]
 
 pub mod accounts;
@@ -9,7 +15,6 @@ pub mod data;
 pub mod execution;
 pub mod execution_client;
 pub mod financial_bridge;
-mod financial_inventory;
 pub mod financial_stream;
 pub mod grpc;
 pub mod history_cache;
@@ -20,21 +25,22 @@ pub mod moex;
 pub mod order_journal;
 pub mod orders;
 pub mod private_stream;
-mod private_supervisor;
 pub mod production_cash;
 pub mod provider;
-mod reconciliation;
-mod recovery;
 pub mod reports;
-mod risk;
 pub mod tbank;
 
 mod automatic_recovery;
 mod class_execution;
 mod class_recovery;
 mod common;
-mod live_instruments;
+mod financial_inventory;
 mod lifecycle;
+mod live_instruments;
+mod private_supervisor;
+mod reconciliation;
+mod recovery;
+mod risk;
 mod subscriptions;
 
 pub use common::BarMapping;

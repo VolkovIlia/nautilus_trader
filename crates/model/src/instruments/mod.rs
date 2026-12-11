@@ -626,8 +626,10 @@ pub trait Instrument: Any + Send {
         quantity: Quantity,
         last_price: Price,
     ) -> anyhow::Result<Quantity> {
-        anyhow::ensure!(self.instrument_class() != InstrumentClass::Bond,
-            "bond quantity conversion requires dated settlement economics");
+        anyhow::ensure!(
+            self.instrument_class() != InstrumentClass::Bond,
+            "bond quantity conversion requires dated settlement economics"
+        );
         let last_px = last_price.as_decimal();
         if last_px.is_zero() {
             anyhow::bail!("`last_price` was zero when calculating base quantity");
@@ -832,8 +834,10 @@ pub(crate) fn try_notional_value(
     use_quote_for_inverse: bool,
     currency: Currency,
 ) -> anyhow::Result<Money> {
-    anyhow::ensure!(instrument_class != InstrumentClass::Bond,
-        "bond notional requires dated nominal and accrued interest");
+    anyhow::ensure!(
+        instrument_class != InstrumentClass::Bond,
+        "bond notional requires dated nominal and accrued interest"
+    );
     let amount = if is_inverse && use_quote_for_inverse {
         quantity.as_decimal()
     } else if instrument_class.divides_notional_by_price(is_inverse) {
@@ -1865,8 +1869,13 @@ mod tests {
     #[rstest]
     fn everdeep_bond_notional_rejects_generic_percent_as_money() {
         let result = try_notional_value(
-            Quantity::from("10"), Price::from("99"), Quantity::from("1"),
-            InstrumentClass::Bond, false, false, Currency::USD(),
+            Quantity::from("10"),
+            Price::from("99"),
+            Quantity::from("1"),
+            InstrumentClass::Bond,
+            false,
+            false,
+            Currency::USD(),
         );
         assert!(result.is_err());
     }

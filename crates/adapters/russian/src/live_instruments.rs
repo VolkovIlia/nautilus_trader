@@ -84,9 +84,7 @@ pub(crate) fn definition(
     let lot = Quantity::from(u64::from(mapping.lot_size));
     let one = Quantity::from(1);
     let date = |value: Option<jiff::Timestamp>| -> anyhow::Result<UnixNanos> {
-        Ok(try_datetime_to_unix_nanos(
-            value.context("missing lifecycle date")?,
-        )?)
+        try_datetime_to_unix_nanos(value.context("missing lifecycle date")?)
     };
     let mut asset_wallet = None;
     let instrument = match manifest.family {

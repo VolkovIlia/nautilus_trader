@@ -21,35 +21,44 @@ import json
 import subprocess
 import sys
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from nautilus_trader.adapters.russian import (
-    TBANK_CLIENT_ID,
-    RussianBarMapping,
-    TBankDataClientConfig,
-    TBankDataClientFactory,
-    TBankSandboxExecutionClientConfig,
-    TBankSandboxExecutionClientFactory,
-    verify_tbank_sandbox_instrument,
-)
-from nautilus_trader.common import Environment
-from nautilus_trader.infrastructure import PostgresCacheConfig
-from nautilus_trader.live import LiveNode, LiveRiskEngineConfig
-from nautilus_trader.model import (
-    AccountId,
-    ClientId,
-    InstrumentId,
-    OrderFilled,
-    OrderSide,
-    TraderId,
-)
-from sandbox_reference_cycle import Sandbox, exact, load, save, snapshot
-from weekly_backtest import STARTING_CASH, instant, ns, write
+from sandbox_reference_cycle import Sandbox
+from sandbox_reference_cycle import exact
+from sandbox_reference_cycle import load
+from sandbox_reference_cycle import save
+from sandbox_reference_cycle import snapshot
+from weekly_backtest import STARTING_CASH
+from weekly_backtest import instant
+from weekly_backtest import ns
+from weekly_backtest import write
 from weekly_catalog import bar_type
 from weekly_live import WeeklyPaper
-from weekly_strategy import MOSCOW, RUB, WeeklyCashConfig
+from weekly_strategy import MOSCOW
+from weekly_strategy import RUB
+from weekly_strategy import WeeklyCashConfig
+
+from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
+from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.adapters.russian import TBankDataClientConfig
+from nautilus_trader.adapters.russian import TBankDataClientFactory
+from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
+from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
+from nautilus_trader.adapters.russian import verify_tbank_sandbox_instrument
+from nautilus_trader.common import Environment
+from nautilus_trader.infrastructure import PostgresCacheConfig
+from nautilus_trader.live import LiveNode
+from nautilus_trader.live import LiveRiskEngineConfig
+from nautilus_trader.model import AccountId
+from nautilus_trader.model import ClientId
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import OrderFilled
+from nautilus_trader.model import OrderSide
+from nautilus_trader.model import TraderId
+
 
 EXEC = ClientId("TBANK_SANDBOX_EXECUTION")
 
@@ -57,15 +66,14 @@ EXEC = ClientId("TBANK_SANDBOX_EXECUTION")
 class WeeklyTBank(WeeklyPaper):
     def on_start(self):
         self.activated = True
+
         if self.phase == "audit":
             self.stop_node()
             return
         account = self.portfolio.account(**self.account_scope)
         cash = None if account is None else account.balance_total(RUB)
         if cash is None:
-            self.failure = RuntimeError(
-                "reconciled strategy cash account is unavailable"
-            )
+            self.failure = RuntimeError("reconciled strategy cash account is unavailable")
             self.stop_node()
             return
         write(
@@ -89,6 +97,7 @@ class WeeklyTBank(WeeklyPaper):
                 super().market_check()
             return
         symbol = self.config.instrument_id
+
         if not self.quote_fresh():
             if self.subscribed:
                 self.unsubscribe_quotes(symbol, client_id=TBANK_CLIENT_ID)
@@ -101,6 +110,7 @@ class WeeklyTBank(WeeklyPaper):
         quantity = self.cache.instrument(symbol).lot_size.as_decimal() * self.test_lots
         expected = 0 if self.phase == "buy" else quantity
         target = quantity if self.phase == "buy" else 0
+
         if self.denied_orders:
             self.stop_node()
         elif self.smoke_buy:
@@ -108,31 +118,25 @@ class WeeklyTBank(WeeklyPaper):
                 self.stop_if_cash_settled(orders)
         elif owned == expected and all(order.is_closed for order in orders):
             self.cash_before_leg = (
-                self.portfolio.account(**self.account_scope)
-                .balance_total(RUB)
-                .as_decimal()
+                self.portfolio.account(**self.account_scope).balance_total(RUB).as_decimal()
             )
             self.orders_before_leg = {order.client_order_id for order in orders}
-            self.place(
-                OrderSide.BUY if self.phase == "buy" else OrderSide.SELL, quantity
-            )
+            self.place(OrderSide.BUY if self.phase == "buy" else OrderSide.SELL, quantity)
             self.smoke_buy = True
         else:
-            raise RuntimeError(
-                f"unexpected position or orders before {self.phase} smoke leg"
-            )
+            raise RuntimeError(f"unexpected position or orders before {self.phase} smoke leg")
 
     def stop_if_cash_settled(self, orders):
         delta = Decimal(0)
+
         for order in orders:
             if order.client_order_id in self.orders_before_leg:
                 continue
+
             for event in order.events():
                 if isinstance(event, OrderFilled) and event.commission is not None:
                     principal = event.last_px.as_decimal() * event.last_qty.as_decimal()
-                    delta += (
-                        principal if event.order_side == OrderSide.SELL else -principal
-                    )
+                    delta += principal if event.order_side == OrderSide.SELL else -principal
                     delta -= event.commission.as_decimal()
         live_cash = self.portfolio.account(**self.account_scope).balance_total(RUB)
         if delta and live_cash.as_decimal() == self.cash_before_leg + delta:
@@ -141,6 +145,7 @@ class WeeklyTBank(WeeklyPaper):
 
     def on_historical_bars(self, bars):
         super().on_historical_bars(bars)
+
         if self.risk_halted and not self.halt_marker.exists():
             write(self.halt_marker, {"at": self.clock.utc_now().isoformat()})
 
@@ -154,6 +159,7 @@ def native_cut(node, strategy, account_id, symbol):
         raise RuntimeError("reconciled RUB cash is unavailable")
     orders = node.cache.orders(instrument_id=symbol, account_id=account_id)
     positions = node.cache.positions_open(instrument_id=symbol, account_id=account_id)
+
     return {
         "instrument": str(symbol),
         "cash_rub": str(balance.as_decimal()),
@@ -243,6 +249,7 @@ def compare_broker(state, token_file, label, native):
         )
         save(state, f"{label}-operations-{index}", page)
         operations.extend(page["items"])
+
     if page["hasNext"]:
         raise RuntimeError("broker operation history exceeds the audit page budget")
     executed = {
@@ -252,8 +259,10 @@ def compare_broker(state, token_file, label, native):
         and row.get("instrumentUid") == manifest["uid"]
         and row["type"] in {"OPERATION_TYPE_BUY", "OPERATION_TYPE_SELL"}
     }
+
     if set(executed) != {q["venue_order_id"] for q in orders if q["fills"]}:
         raise RuntimeError(f"broker and native executed order IDs differ for {label}")
+
     for index, order in enumerate(orders):
         venue_order = order["venue_order_id"]
         result = client.read(
@@ -267,6 +276,7 @@ def compare_broker(state, token_file, label, native):
             },
         )
         save(state, f"{label}-order-{index}", result)
+
         status = {
             "FILL": "FILLED",
             "CANCELLED": "CANCELED",
@@ -274,17 +284,16 @@ def compare_broker(state, token_file, label, native):
             "PARTIALLYFILL": "PARTIALLY_FILLED",
             "REJECTED": "REJECTED",
         }
+
         if (
             result["orderId"] != venue_order
             or result["instrumentUid"] != manifest["uid"]
-            or status[
-                result["executionReportStatus"].removeprefix("EXECUTION_REPORT_STATUS_")
-            ]
+            or status[result["executionReportStatus"].removeprefix("EXECUTION_REPORT_STATUS_")]
             != order["status"]
-            or Decimal(result["lotsExecuted"]) * manifest["lot_size"]
-            != Decimal(order["filled"])
+            or Decimal(result["lotsExecuted"]) * manifest["lot_size"] != Decimal(order["filled"])
         ):
             raise RuntimeError(f"broker order status or quantity differs for {label}")
+
         if not order["fills"]:
             continue
         operation = executed[venue_order]
@@ -293,8 +302,7 @@ def compare_broker(state, token_file, label, native):
             for t in operation["tradesInfo"]["trades"]
         )
         native_trades = sorted(
-            (t["trade_id"], Decimal(t["qty"]), Decimal(t["price"]))
-            for t in order["fills"]
+            (t["trade_id"], Decimal(t["qty"]), Decimal(t["price"])) for t in order["fills"]
         )
         broker_fee = -sum(
             (
@@ -306,10 +314,9 @@ def compare_broker(state, token_file, label, native):
             ),
             Decimal(0),
         )
-        native_fee = sum(
-            (Decimal(t["commission_rub"]) for t in order["fills"]), Decimal(0)
-        )
+        native_fee = sum((Decimal(t["commission_rub"]) for t in order["fills"]), Decimal(0))
         side = operation["type"].removeprefix("OPERATION_TYPE_")
+
         if (
             broker_trades != native_trades
             or broker_fee != native_fee
@@ -358,6 +365,7 @@ def run_week(args):
             "--token-file",
             str(args.token_file),
         ]
+
         if until:
             call += ["--stop-at", until.replace(tzinfo=None).isoformat()]
         with (args.state / f"{label}.log").open("xb") as log:
@@ -365,6 +373,7 @@ def run_week(args):
         return load(args.state, label)
 
     observed = set()
+
     for label, stop in (("first-half", restart), ("second-half", end)):
         prior = phase("trade", label, stop)
         observed.update(prior.pop("observed_sessions"))
@@ -373,9 +382,7 @@ def run_week(args):
         if prior != after:
             raise RuntimeError(f"native data changed after the {label} restart")
         compare_broker(args.state, args.token_file, f"{label}-broker", after)
-    flat = Decimal(after["position_units"]) == 0 and all(
-        q["closed"] for q in after["orders"]
-    )
+    flat = Decimal(after["position_units"]) == 0 and all(q["closed"] for q in after["orders"])
     sessions = {(start + timedelta(days=i)).date().isoformat() for i in range(5)}
     cash = Decimal(after["cash_rub"])
     write(
@@ -388,10 +395,9 @@ def run_week(args):
             "flat": flat,
         },
     )
+
     if not flat or not sessions.issubset(observed):
-        raise RuntimeError(
-            "the week ended with an incomplete market-data or inventory check"
-        )
+        raise RuntimeError("the week ended with an incomplete market-data or inventory check")
 
 
 def run(args):
@@ -409,9 +415,7 @@ def run(args):
     postgres = json.loads((root / "postgres.json").read_bytes())
     token = args.token_file.read_text().strip()
     (manifest,) = [
-        row["mapping"]
-        for row in manifests
-        if row["mapping"]["instrument"] == str(symbol)
+        row["mapping"] for row in manifests if row["mapping"]["instrument"] == str(symbol)
     ]
     start = instant(args.monday)
     end = start + timedelta(days=4, hours=16)
@@ -425,6 +429,7 @@ def run(args):
         raise ValueError("invalid trading week or stop time")
     validated = asyncio.run(verified_instruments(token, manifests, terms))
     journal = root / "orders.journal"
+
     execution = TBankSandboxExecutionClientConfig(
         account,
         token,
@@ -434,11 +439,13 @@ def run(args):
         timeout_secs=12,
         max_age_ns=60_000_000_000,
     )
+
     if not journal.exists():
         if args.phase != "audit":
             raise RuntimeError("initialize the durable journal with an audit phase")
         execution.create_journal()
     bar = bar_type(symbol)
+
     data = TBankDataClientConfig(
         [
             (
@@ -455,10 +462,9 @@ def run(args):
         token,
         12,
     )
+
     node = (
-        LiveNode.builder(
-            "OZON-TBANK-WEEKLY", TraderId("MOEX-OZON-001"), Environment.SANDBOX
-        )
+        LiveNode.builder("OZON-TBANK-WEEKLY", TraderId("MOEX-OZON-001"), Environment.SANDBOX)
         .with_cache_database_factory(PostgresCacheConfig(**postgres))
         .with_delay_post_stop_secs(5)
         .with_timeout_connection_secs(90)
@@ -474,6 +480,7 @@ def run(args):
         .add_exec_client(None, TBankSandboxExecutionClientFactory(), execution)
         .build()
     )
+
     strategy = WeeklyTBank(
         WeeklyCashConfig(
             instrument_id=symbol,
@@ -489,6 +496,7 @@ def run(args):
             account_id=account_id,
         )
     )
+
     strategy.phase = args.phase
     strategy.ready = ready
     strategy.activated = False
@@ -500,16 +508,13 @@ def run(args):
     strategy.risk_halted = strategy.halt_marker.exists()
     strategy.entry_equity_limit = STARTING_CASH * Decimal("0.92")
     node.add_strategy(strategy)
-    duration = (
-        max(1, (stop_at - now).total_seconds())
-        if args.phase == "trade"
-        else args.seconds
-    )
+    duration = max(1, (stop_at - now).total_seconds()) if args.phase == "trade" else args.seconds
     timer = threading.Timer(duration, strategy.stop_node)
     timer.daemon = True
     timer.start()
     try:
         node.run()
+
         if not strategy.activated:
             raise RuntimeError("LiveNode did not finish startup reconciliation")
         cut = native_cut(node, strategy, account_id, symbol)
@@ -524,10 +529,7 @@ def run(args):
             or strategy.denied_orders
             or (
                 expected is not None
-                and (
-                    not strategy.smoke_cash_settled
-                    or Decimal(cut["position_units"]) != expected
-                )
+                and (not strategy.smoke_cash_settled or Decimal(cut["position_units"]) != expected)
             )
         ):
             raise RuntimeError(f"incomplete {args.phase} phase")

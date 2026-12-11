@@ -2467,10 +2467,16 @@ where
         );
     }
 
-    let is_bond = core.cache_ref().instrument(&order.instrument_id()).is_some_and(|instrument|
-        instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond);
-    anyhow::ensure!(!is_bond || (order.emulation_trigger().is_none() && order.exec_algorithm_id().is_none()),
-        "bond strategy orders cannot use generic emulation or execution algorithms");
+    let is_bond = core
+        .cache_ref()
+        .instrument(&order.instrument_id())
+        .is_some_and(|instrument| {
+            instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond
+        });
+    anyhow::ensure!(
+        !is_bond || (order.emulation_trigger().is_none() && order.exec_algorithm_id().is_none()),
+        "bond strategy orders cannot use generic emulation or execution algorithms"
+    );
 
     let market_exit_tag = core.market_exit_tag;
     let is_market_exit_order = order
@@ -2534,7 +2540,9 @@ where
     }
 
     // Dated bond expiry is owned by the financial ledger, not the strategy's timer.
-    if !is_bond { strategy.set_gtd_expiry(order)?; }
+    if !is_bond {
+        strategy.set_gtd_expiry(order)?;
+    }
     Ok(())
 }
 

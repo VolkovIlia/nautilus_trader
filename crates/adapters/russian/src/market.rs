@@ -2,11 +2,13 @@
 //!
 //! REST snapshots do not establish stream continuity. The venue does not expose
 //! stable trade IDs in this response, so recent trades are not manufactured into
-//! native TradeTick identities. Prices remain in the instrument's quote units.
+//! native `TradeTick` identities. Prices remain in the instrument's quote units.
 
 use anyhow::{Context, ensure};
 use jiff::Timestamp;
-use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime};
+use nautilus_core::{
+    UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
+};
 use nautilus_model::{
     data::{BookOrder, OrderBookDepth, QuoteTick},
     enums::{OrderSide, RecordFlag},
@@ -17,7 +19,11 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{BarMapping, common::segment, tbank::{TBankClient, Quotation, integer}};
+use crate::{
+    BarMapping,
+    common::segment,
+    tbank::{Quotation, TBankClient, integer},
+};
 
 /// Verified binding of one native instrument to a T-Bank instrument UID.
 /// The caller supplies current, sourced precision and lot size.
@@ -35,10 +41,18 @@ impl MarketMapping {
     /// Builds the same mapping used by the historical client. A FIGI alias
     /// is insufficient: snapshot response identity must match the configured UID.
     pub(crate) fn from_bar(mapping: BarMapping, uid: &str) -> anyhow::Result<Self> {
-        let result = Self { instrument: mapping.bar_type.instrument_id(), uid: uid.to_owned(),
-            price_precision: mapping.price_precision, size_precision: mapping.size_precision,
-            lot_size: mapping.volume_multiplier.normalize().to_string().parse()
-                .context("market lot size must be a positive u32")? };
+        let result = Self {
+            instrument: mapping.bar_type.instrument_id(),
+            uid: uid.to_owned(),
+            price_precision: mapping.price_precision,
+            size_precision: mapping.size_precision,
+            lot_size: mapping
+                .volume_multiplier
+                .normalize()
+                .to_string()
+                .parse()
+                .context("market lot size must be a positive u32")?,
+        };
         result.validate()?;
         Ok(result)
     }
@@ -50,7 +64,10 @@ impl MarketMapping {
     }
 
     pub(crate) fn identity(&self, uid: &str) -> anyhow::Result<()> {
-        ensure!(uid == self.uid, "T-Bank response UID does not match configured instrument");
+        ensure!(
+            uid == self.uid,
+            "T-Bank response UID does not match configured instrument"
+        );
         Ok(())
     }
 
@@ -60,7 +77,10 @@ impl MarketMapping {
 
     pub(crate) fn price_decimal(&self, decimal: Decimal) -> anyhow::Result<Price> {
         let price = Price::from_decimal_dp(decimal, self.price_precision)?;
-        ensure!(price.as_decimal() == decimal, "price precision would lose information");
+        ensure!(
+            price.as_decimal() == decimal,
+            "price precision would lose information"
+        );
         Ok(price)
     }
 
@@ -71,10 +91,15 @@ impl MarketMapping {
     pub(crate) fn quantity_lots(&self, lots: i64) -> anyhow::Result<Quantity> {
         let lots = u64::try_from(lots).context("negative market quantity")?;
         ensure!(lots > 0, "market level or trade has zero quantity");
-        let units = lots.checked_mul(u64::from(self.lot_size)).context("market quantity overflow")?;
+        let units = lots
+            .checked_mul(u64::from(self.lot_size))
+            .context("market quantity overflow")?;
         let value = Decimal::from(units);
         let quantity = Quantity::from_decimal_dp(value, self.size_precision)?;
-        ensure!(quantity.as_decimal() == value, "quantity precision would lose information");
+        ensure!(
+            quantity.as_decimal() == value,
+            "quantity precision would lose information"
+        );
         Ok(quantity)
     }
 }
@@ -195,31 +220,50 @@ struct WireStatus {
 
 fn timestamp(time: Timestamp, received: UnixNanos) -> anyhow::Result<UnixNanos> {
     let event = try_datetime_to_unix_nanos(time)?;
-    ensure!(event.as_u64() > 0 && event <= received, "invalid exchange timestamp");
+    ensure!(
+        event.as_u64() > 0 && event <= received,
+        "invalid exchange timestamp"
+    );
     Ok(event)
 }
 
-fn levels(mapping: &MarketMapping, rows: Vec<Level>, side: OrderSide)
-    -> anyhow::Result<Vec<BookOrder>> {
+fn levels(
+    mapping: &MarketMapping,
+    rows: Vec<Level>,
+    side: OrderSide,
+) -> anyhow::Result<Vec<BookOrder>> {
     let mut result: Vec<BookOrder> = Vec::with_capacity(rows.len());
     for row in rows {
         let price = mapping.price(&row.price)?;
         let size = mapping.quantity(&row.quantity)?;
+
         if let Some(previous) = result.last() {
-            ensure!(if side == OrderSide::Buy { previous.price > price } else { previous.price < price },
-                "duplicate or unsorted market level");
+            ensure!(
+                if side == OrderSide::Buy {
+                    previous.price > price
+                } else {
+                    previous.price < price
+                },
+                "duplicate or unsorted market level"
+            );
         }
         result.push(BookOrder::new(side, price, size, 0));
     }
     Ok(result)
 }
 
-fn decode_book(value: Value, mapping: &MarketMapping, depth: usize, received: UnixNanos)
-    -> anyhow::Result<MarketSnapshot> {
+fn decode_book(
+    value: Value,
+    mapping: &MarketMapping,
+    depth: usize,
+    received: UnixNanos,
+) -> anyhow::Result<MarketSnapshot> {
     let wire: WireBook = serde_json::from_value(value)?;
     mapping.identity(&wire.instrument_uid)?;
-    ensure!(wire.depth == depth && wire.bids.len() <= depth && wire.asks.len() <= depth,
-        "book depth does not match request");
+    ensure!(
+        wire.depth == depth && wire.bids.len() <= depth && wire.asks.len() <= depth,
+        "book depth does not match request"
+    );
     let event = timestamp(wire.orderbook_ts, received)?;
     let bids = levels(mapping, wire.bids, OrderSide::Buy)?;
     let asks = levels(mapping, wire.asks, OrderSide::Sell)?;
@@ -227,52 +271,109 @@ fn decode_book(value: Value, mapping: &MarketMapping, depth: usize, received: Un
 }
 
 // Shared REST/gRPC snapshot boundary; provider sequence and order counts are absent.
-pub(crate) fn native_snapshot(mapping: &MarketMapping, bids: Vec<BookOrder>, asks: Vec<BookOrder>,
-    depth: usize, event: UnixNanos, received: UnixNanos) -> anyhow::Result<MarketSnapshot> {
-    ensure!(bids.len() <= depth && asks.len() <= depth, "snapshot exceeds configured depth");
-    ensure!(event.as_u64() > 0 && event <= received, "invalid exchange timestamp");
-    ensure!(bids.windows(2).all(|pair| pair[0].price > pair[1].price) &&
-        asks.windows(2).all(|pair| pair[0].price < pair[1].price),
-        "duplicate or unsorted market levels");
+pub(crate) fn native_snapshot(
+    mapping: &MarketMapping,
+    bids: Vec<BookOrder>,
+    asks: Vec<BookOrder>,
+    depth: usize,
+    event: UnixNanos,
+    received: UnixNanos,
+) -> anyhow::Result<MarketSnapshot> {
+    ensure!(
+        bids.len() <= depth && asks.len() <= depth,
+        "snapshot exceeds configured depth"
+    );
+    ensure!(
+        event.as_u64() > 0 && event <= received,
+        "invalid exchange timestamp"
+    );
+    ensure!(
+        bids.windows(2).all(|pair| pair[0].price > pair[1].price)
+            && asks.windows(2).all(|pair| pair[0].price < pair[1].price),
+        "duplicate or unsorted market levels"
+    );
     let quote = match (bids.first(), asks.first()) {
         (Some(bid), Some(ask)) => {
             ensure!(bid.price < ask.price, "crossed or locked order book");
-            Some(QuoteTick::new_checked(mapping.instrument, bid.price, ask.price,
-                bid.size, ask.size, event, received)?)
+            Some(QuoteTick::new_checked(
+                mapping.instrument,
+                bid.price,
+                ask.price,
+                bid.size,
+                ask.size,
+                event,
+                received,
+            )?)
         }
         _ => None,
     };
     let bid_counts = vec![0; bids.len()];
     let ask_counts = vec![0; asks.len()];
-    let depth = OrderBookDepth::new_checked(mapping.instrument, bids, asks, bid_counts, ask_counts,
-        RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8, 0, event, received)?;
+    let depth = OrderBookDepth::new_checked(
+        mapping.instrument,
+        bids,
+        asks,
+        bid_counts,
+        ask_counts,
+        RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
+        0,
+        event,
+        received,
+    )?;
     Ok(MarketSnapshot { depth, quote })
 }
 
-fn decode_last(value: Value, mapping: &MarketMapping, received: UnixNanos)
-    -> anyhow::Result<MarketLastPrice> {
+fn decode_last(
+    value: Value,
+    mapping: &MarketMapping,
+    received: UnixNanos,
+) -> anyhow::Result<MarketLastPrice> {
     let mut wire: LastPrices = serde_json::from_value(value)?;
     ensure!(wire.last_prices.len() == 1, "expected one last price");
     let row = wire.last_prices.pop().context("last price unavailable")?;
     mapping.identity(&row.instrument_uid)?;
-    ensure!(row.last_price_type == "LAST_PRICE_EXCHANGE", "last price source is not exchange");
-    Ok(MarketLastPrice { instrument: mapping.instrument, price: mapping.price(&row.price)?,
-        ts_event: timestamp(row.time, received)?, ts_init: received })
+    ensure!(
+        row.last_price_type == "LAST_PRICE_EXCHANGE",
+        "last price source is not exchange"
+    );
+    Ok(MarketLastPrice {
+        instrument: mapping.instrument,
+        price: mapping.price(&row.price)?,
+        ts_event: timestamp(row.time, received)?,
+        ts_init: received,
+    })
 }
 
-fn decode_trades(value: Value, mapping: &MarketMapping, from: Timestamp, to: Timestamp,
-    received: UnixNanos) -> anyhow::Result<Vec<AnonymousTrade>> {
+fn decode_trades(
+    value: Value,
+    mapping: &MarketMapping,
+    from: Timestamp,
+    to: Timestamp,
+    received: UnixNanos,
+) -> anyhow::Result<Vec<AnonymousTrade>> {
     let wire: Trades = serde_json::from_value(value)?;
     let mut result = Vec::with_capacity(wire.trades.len());
     for row in wire.trades {
         mapping.identity(&row.instrument_uid)?;
-        ensure!(row.time >= from && row.time <= to, "trade outside requested interval");
-        ensure!(row.trade_source.as_deref().is_none_or(|s| s == "TRADE_SOURCE_EXCHANGE"),
-            "unexpected trade source");
+        ensure!(
+            row.time >= from && row.time <= to,
+            "trade outside requested interval"
+        );
+        ensure!(
+            row.trade_source
+                .as_deref()
+                .is_none_or(|s| s == "TRADE_SOURCE_EXCHANGE"),
+            "unexpected trade source"
+        );
         let event = timestamp(row.time, received)?;
-        result.push(AnonymousTrade { instrument: mapping.instrument, price: mapping.price(&row.price)?,
-            quantity: mapping.quantity(&row.quantity)?, direction: row.direction, ts_event: event,
-            ts_init: received });
+        result.push(AnonymousTrade {
+            instrument: mapping.instrument,
+            price: mapping.price(&row.price)?,
+            quantity: mapping.quantity(&row.quantity)?,
+            direction: row.direction,
+            ts_event: event,
+            ts_init: received,
+        });
     }
     // Preserve multiplicity, including otherwise identical trades. No fake IDs.
     Ok(result)
@@ -284,13 +385,26 @@ impl TBankClient {
     ///
     /// # Errors
     /// Refuses missing timestamps, wrong identity, malformed or crossed books.
-    pub async fn order_book(&self, mapping: &MarketMapping, depth: usize)
-        -> anyhow::Result<MarketSnapshot> {
+    pub async fn order_book(
+        &self,
+        mapping: &MarketMapping,
+        depth: usize,
+    ) -> anyhow::Result<MarketSnapshot> {
         mapping.validate()?;
         ensure!((1..=50).contains(&depth), "snapshot depth must be 1..=50");
-        let value = self.post("MarketDataService", "GetOrderBook",
-            json!({"instrumentId": mapping.uid, "depth": depth})).await?;
-        decode_book(value, mapping, depth, get_atomic_clock_realtime().get_time_ns())
+        let value = self
+            .post(
+                "MarketDataService",
+                "GetOrderBook",
+                json!({"instrumentId": mapping.uid, "depth": depth}),
+            )
+            .await?;
+        decode_book(
+            value,
+            mapping,
+            depth,
+            get_atomic_clock_realtime().get_time_ns(),
+        )
     }
 
     /// Read the latest explicitly exchange-sourced price.
@@ -299,8 +413,13 @@ impl TBankClient {
     /// Refuses missing price, identity mismatch and unsupported source.
     pub async fn last_price(&self, mapping: &MarketMapping) -> anyhow::Result<MarketLastPrice> {
         mapping.validate()?;
-        let value = self.post("MarketDataService", "GetLastPrices",
-            json!({"instrumentId": [mapping.uid], "lastPriceType": "LAST_PRICE_EXCHANGE"})).await?;
+        let value = self
+            .post(
+                "MarketDataService",
+                "GetLastPrices",
+                json!({"instrumentId": [mapping.uid], "lastPriceType": "LAST_PRICE_EXCHANGE"}),
+            )
+            .await?;
         decode_last(value, mapping, get_atomic_clock_realtime().get_time_ns())
     }
 
@@ -309,17 +428,35 @@ impl TBankClient {
     ///
     /// # Errors
     /// Refuses older or future intervals, mismatched identities and invalid trade values.
-    pub async fn recent_trades(&self, mapping: &MarketMapping, from: Timestamp, to: Timestamp)
-        -> anyhow::Result<Vec<AnonymousTrade>> {
+    pub async fn recent_trades(
+        &self,
+        mapping: &MarketMapping,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<Vec<AnonymousTrade>> {
         mapping.validate()?;
         let now = get_atomic_clock_realtime().get_time_ns().to_datetime_utc();
-        ensure!(from <= to && to <= now &&
-            now.as_nanosecond() - from.as_nanosecond() <= 3_600_000_000_000,
-            "recent trades require a window inside the last hour");
-        let value = self.post("MarketDataService", "GetLastTrades",
-            json!({"instrumentId": mapping.uid, "from": from.to_string(), "to": to.to_string(),
-                "tradeSource": "TRADE_SOURCE_EXCHANGE"})).await?;
-        decode_trades(value, mapping, from, to, get_atomic_clock_realtime().get_time_ns())
+        ensure!(
+            from <= to
+                && to <= now
+                && now.as_nanosecond() - from.as_nanosecond() <= 3_600_000_000_000,
+            "recent trades require a window inside the last hour"
+        );
+        let value = self
+            .post(
+                "MarketDataService",
+                "GetLastTrades",
+                json!({"instrumentId": mapping.uid, "from": from.to_string(), "to": to.to_string(),
+                "tradeSource": "TRADE_SOURCE_EXCHANGE"}),
+            )
+            .await?;
+        decode_trades(
+            value,
+            mapping,
+            from,
+            to,
+            get_atomic_clock_realtime().get_time_ns(),
+        )
     }
 
     /// Read broker trading permissions without inferring availability from a quote.
@@ -328,13 +465,24 @@ impl TBankClient {
     /// Refuses malformed responses or wrong instrument identity.
     pub async fn trading_status(&self, mapping: &MarketMapping) -> anyhow::Result<TradingStatus> {
         mapping.validate()?;
-        let wire: WireStatus = serde_json::from_value(self.post("MarketDataService", "GetTradingStatus",
-            json!({"instrumentId": mapping.uid})).await?)?;
+        let wire: WireStatus = serde_json::from_value(
+            self.post(
+                "MarketDataService",
+                "GetTradingStatus",
+                json!({"instrumentId": mapping.uid}),
+            )
+            .await?,
+        )?;
         mapping.identity(&wire.instrument_uid)?;
         ensure!(!wire.trading_status.is_empty(), "missing trading status");
-        Ok(TradingStatus { instrument: mapping.instrument, source_status: wire.trading_status,
-            limit_orders: wire.limit_order_available_flag, market_orders: wire.market_order_available_flag,
-            api_trading: wire.api_trade_available_flag, observed_at: get_atomic_clock_realtime().get_time_ns() })
+        Ok(TradingStatus {
+            instrument: mapping.instrument,
+            source_status: wire.trading_status,
+            limit_orders: wire.limit_order_available_flag,
+            market_orders: wire.market_order_available_flag,
+            api_trading: wire.api_trade_available_flag,
+            observed_at: get_atomic_clock_realtime().get_time_ns(),
+        })
     }
 }
 
@@ -343,8 +491,13 @@ mod tests {
     use super::*;
 
     fn mapping() -> MarketMapping {
-        MarketMapping { instrument: "SBER.MOEX".parse().unwrap(), uid: "verified-uid".into(),
-            price_precision: 2, size_precision: 0, lot_size: 10 }
+        MarketMapping {
+            instrument: "SBER.MOEX".parse().unwrap(),
+            uid: "verified-uid".into(),
+            price_precision: 2,
+            size_precision: 0,
+            lot_size: 10,
+        }
     }
 
     fn received() -> UnixNanos {
@@ -353,12 +506,12 @@ mod tests {
 
     fn book() -> Value {
         json!({"instrumentUid": "verified-uid", "depth": 2, "orderbookTs": "2025-02-03T07:00:00Z",
-            "bids": [{"price":{"units":"100","nano":250000000},"quantity":"3"},
+            "bids": [{"price":{"units":"100","nano":250_000_000},"quantity":"3"},
                 {"price":{"units":"100"},"quantity":"1"}],
             "asks": [{"price":{"units":"101"},"quantity":"2"}]})
     }
 
-    #[test]
+    #[rstest::rstest]
     fn snapshot_maps_native_units_and_does_not_invent_second_side() {
         let result = decode_book(book(), &mapping(), 2, received()).unwrap();
         assert_eq!(result.depth.bids.len(), 2);
@@ -369,10 +522,15 @@ mod tests {
         assert_eq!(quote.ts_event.as_u64(), received().as_u64() - 1_000_000_000);
         let mut one_side = book();
         one_side["asks"] = json!([]);
-        assert!(decode_book(one_side, &mapping(), 2, received()).unwrap().quote.is_none());
+        assert!(
+            decode_book(one_side, &mapping(), 2, received())
+                .unwrap()
+                .quote
+                .is_none()
+        );
     }
 
-    #[test]
+    #[rstest::rstest]
     fn invalid_depth_crossed_book_and_identity_are_rejected() {
         let mut value = book();
         value["instrumentUid"] = json!("other");
@@ -386,14 +544,20 @@ mod tests {
         assert!(decode_book(book(), &mapping(), 1, received()).is_err());
     }
 
-    #[test]
+    #[rstest::rstest]
     fn recent_anonymous_trades_keep_equal_records_and_exact_lots() {
         let row = json!({"instrumentUid":"verified-uid","time":"2025-02-03T07:00:00Z",
-            "price":{"units":"100","nano":250000000},"quantity":"3",
+            "price":{"units":"100","nano":250_000_000},"quantity":"3",
             "direction":"TRADE_DIRECTION_BUY","tradeSource":"TRADE_SOURCE_EXCHANGE"});
         let rows = json!({"trades":[row.clone(), row]});
-        let result = decode_trades(rows, &mapping(), "2025-02-03T06:59:00Z".parse().unwrap(),
-            "2025-02-03T07:00:01Z".parse().unwrap(), received()).unwrap();
+        let result = decode_trades(
+            rows,
+            &mapping(),
+            "2025-02-03T06:59:00Z".parse().unwrap(),
+            "2025-02-03T07:00:01Z".parse().unwrap(),
+            received(),
+        )
+        .unwrap();
         assert_eq!(result.len(), 2);
         assert_eq!(result[0], result[1]);
         assert_eq!(result[0].quantity.as_decimal(), Decimal::from(30));

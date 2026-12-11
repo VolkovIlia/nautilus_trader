@@ -67,31 +67,48 @@ pub(super) fn scaled(
     let mut negative = false;
     let mut top = vec![power(scale)?];
     let mut bottom = Vec::new();
+
     for n in numerator {
         negative ^= n.is_sign_negative();
         top.push(n.mantissa().unsigned_abs());
         bottom.push(power(n.scale())?);
     }
+
     for d in denominator {
         negative ^= d.is_sign_negative();
         top.push(power(d.scale())?);
         bottom.push(d.mantissa().unsigned_abs());
     }
     reduce(&mut top, &mut bottom);
-    ensure!(bottom.iter().all(|d| *d == 1), "result requires explicit rounding");
+    ensure!(
+        bottom.iter().all(|d| *d == 1),
+        "result requires explicit rounding"
+    );
     signed(multiply(&top)?, negative)
 }
 
 // Exact positive rational quotient and remainder. The remainder/total
 // fraction is the share of the original basis represented by discarded units.
-pub(super) fn split_unit_parts(quantity: Decimal, numerator: u64, denominator: u64,
-    increment: Decimal) -> anyhow::Result<(u128, u128, u128)> {
-    ensure!(quantity > Decimal::ZERO && numerator > 0 && denominator > 0
-        && increment > Decimal::ZERO, "invalid split unit factors");
-    let mut top = [quantity.mantissa().unsigned_abs(), u128::from(numerator),
-        power(increment.scale())?];
-    let mut bottom = [power(quantity.scale())?, u128::from(denominator),
-        increment.mantissa().unsigned_abs()];
+pub(super) fn split_unit_parts(
+    quantity: Decimal,
+    numerator: u64,
+    denominator: u64,
+    increment: Decimal,
+) -> anyhow::Result<(u128, u128, u128)> {
+    ensure!(
+        quantity > Decimal::ZERO && numerator > 0 && denominator > 0 && increment > Decimal::ZERO,
+        "invalid split unit factors"
+    );
+    let mut top = [
+        quantity.mantissa().unsigned_abs(),
+        u128::from(numerator),
+        power(increment.scale())?,
+    ];
+    let mut bottom = [
+        power(quantity.scale())?,
+        u128::from(denominator),
+        increment.mantissa().unsigned_abs(),
+    ];
     reduce(&mut top, &mut bottom);
     let n = multiply(&top)?;
     let d = multiply(&bottom)?;
@@ -101,10 +118,17 @@ pub(super) fn split_unit_parts(quantity: Decimal, numerator: u64, denominator: u
 // Conservative rounding for collateral only: exact integer factor
 // cancellation, then floor in the declared cash precision.
 pub(super) fn scaled_floor_nonnegative(numerator: &[Decimal], scale: u32) -> anyhow::Result<i128> {
-    ensure!(numerator.iter().all(|d| *d >= Decimal::ZERO), "negative collateral factor");
-    if numerator.iter().any(Decimal::is_zero) { return Ok(0); }
+    ensure!(
+        numerator.iter().all(|d| *d >= Decimal::ZERO),
+        "negative collateral factor"
+    );
+
+    if numerator.iter().any(Decimal::is_zero) {
+        return Ok(0);
+    }
     let mut top = vec![power(scale)?];
     let mut bottom = Vec::new();
+
     for n in numerator {
         top.push(n.mantissa().unsigned_abs());
         bottom.push(power(n.scale())?);
@@ -117,11 +141,15 @@ pub(super) fn scaled_floor_nonnegative(numerator: &[Decimal], scale: u32) -> any
 // caller subtracts the returned allocation and the final close consumes the
 // remaining basis. No Decimal context or floating-point operations are used.
 pub(super) fn allocate(nanos: i128, part: Decimal, whole: Decimal) -> anyhow::Result<i128> {
-    ensure!(whole > Decimal::ZERO && part >= Decimal::ZERO && part <= whole,
-        "invalid basis allocation fraction");
+    ensure!(
+        whole > Decimal::ZERO && part >= Decimal::ZERO && part <= whole,
+        "invalid basis allocation fraction"
+    );
+
     if part == whole {
         return Ok(nanos);
     }
+
     if part.is_zero() || nanos == 0 {
         return Ok(0);
     }
@@ -141,21 +169,23 @@ pub(super) fn allocate(nanos: i128, part: Decimal, whole: Decimal) -> anyhow::Re
     // and the denominator at most 190. Fixed-width U512 therefore
     // covers every valid Decimal ratio without heap allocation or rounding
     // until the final integer quotient. ruint is already a model dependency.
-    let n = U512::from(nanos.unsigned_abs())
-        * U512::from(ratio_top[0])
-        * U512::from(ratio_top[1]);
+    let n = U512::from(nanos.unsigned_abs()) * U512::from(ratio_top[0]) * U512::from(ratio_top[1]);
     let d = U512::from(ratio_bottom[0]) * U512::from(ratio_bottom[1]);
     let quotient = (n / d).to::<u128>(); // part < whole bounds the quotient
     let remainder = n % d;
-    let round_up = remainder > d - remainder ||
-        (remainder == d - remainder && quotient % 2 == 1);
-    let result = quotient.checked_add(u128::from(round_up)).context("basis overflow")?;
+    let round_up = remainder > d - remainder || (remainder == d - remainder && quotient % 2 == 1);
+    let result = quotient
+        .checked_add(u128::from(round_up))
+        .context("basis overflow")?;
     signed(result, nanos < 0)
 }
 
 // Rescale existing signed monetary basis with exact rational factors.
-pub(super) fn rescale(nanos: i128, numerator: &[Decimal], denominator: &[Decimal])
-    -> anyhow::Result<i128> {
+pub(super) fn rescale(
+    nanos: i128,
+    numerator: &[Decimal],
+    denominator: &[Decimal],
+) -> anyhow::Result<i128> {
     ensure!(denominator.iter().all(|d| !d.is_zero()), "zero denominator");
     if nanos == 0 || numerator.iter().any(Decimal::is_zero) {
         return Ok(0);
@@ -163,37 +193,50 @@ pub(super) fn rescale(nanos: i128, numerator: &[Decimal], denominator: &[Decimal
     let mut negative = nanos < 0;
     let mut top = vec![nanos.unsigned_abs()];
     let mut bottom = Vec::new();
+
     for n in numerator {
         negative ^= n.is_sign_negative();
         top.push(n.mantissa().unsigned_abs());
         bottom.push(power(n.scale())?);
     }
+
     for d in denominator {
         negative ^= d.is_sign_negative();
         top.push(power(d.scale())?);
         bottom.push(d.mantissa().unsigned_abs());
     }
     reduce(&mut top, &mut bottom);
-    ensure!(bottom.iter().all(|d| *d == 1), "basis conversion requires explicit rounding");
+    ensure!(
+        bottom.iter().all(|d| *d == 1),
+        "basis conversion requires explicit rounding"
+    );
     signed(multiply(&top)?, negative)
 }
 
 // Decimal checked_add can rescale; prove that the result is exact.
 pub(super) fn quantity_add(left: Decimal, right: Decimal) -> anyhow::Result<Decimal> {
     let scale = left.scale().max(right.scale());
-    let expected = scaled(&[left], &[], scale)?.checked_add(scaled(&[right], &[], scale)?)
+    let expected = scaled(&[left], &[], scale)?
+        .checked_add(scaled(&[right], &[], scale)?)
         .context("quantity overflow")?;
     let result = left.checked_add(right).context("quantity overflow")?;
-    ensure!(scaled(&[result], &[], scale)? == expected, "inexact quantity addition");
+    ensure!(
+        scaled(&[result], &[], scale)? == expected,
+        "inexact quantity addition"
+    );
     Ok(result)
 }
 
 // Check decimal multiplication against its exact scaled integer representation.
 pub(super) fn quantity_mul(left: Decimal, right: Decimal) -> anyhow::Result<Decimal> {
-    let result = left.checked_mul(right).context("quantity multiplication overflow")?;
+    let result = left
+        .checked_mul(right)
+        .context("quantity multiplication overflow")?;
     // Rescaling to the result's precision rejects a rounded product.
-    ensure!(scaled(&[left, right], &[], result.scale())? == result.mantissa(),
-        "inexact quantity multiplication");
+    ensure!(
+        scaled(&[left, right], &[], result.scale())? == result.mantissa(),
+        "inexact quantity multiplication"
+    );
     Ok(result)
 }
 
@@ -207,7 +250,8 @@ fn bounded_mul_div(value: u128, part: u128, whole: u128) -> (u128, u128) {
 
     let mut quotient = 0_u128;
     let mut remainder = 0_u128;
-    for bit in (0..(u128::BITS - value.leading_zeros())).rev() {
+
+    for bit in (0..value.bit_width()).rev() {
         quotient *= 2;
         // Double the remainder modulo whole without overflowing.
         if remainder >= whole - remainder {
@@ -232,32 +276,57 @@ fn bounded_mul_div(value: u128, part: u128, whole: u128) -> (u128, u128) {
 // Exact cumulative basis allocation for full i128 nanounit payment ratios.
 pub(super) fn allocate_ratio(nanos: i128, part: u128, whole: u128) -> anyhow::Result<i128> {
     ensure!(whole > 0 && part <= whole, "invalid payment fraction");
-    if part == whole { return Ok(nanos); }
-    if part == 0 || nanos == 0 { return Ok(0); }
+    if part == whole {
+        return Ok(nanos);
+    }
+
+    if part == 0 || nanos == 0 {
+        return Ok(0);
+    }
     let (quotient, remainder) = bounded_mul_div(nanos.unsigned_abs(), part, whole);
-    let round_up = remainder > whole - remainder ||
-        (remainder == whole - remainder && quotient % 2 == 1);
-    signed(quotient.checked_add(u128::from(round_up)).context("basis overflow")?, nanos < 0)
+    let round_up =
+        remainder > whole - remainder || (remainder == whole - remainder && quotient % 2 == 1);
+    signed(
+        quotient
+            .checked_add(u128::from(round_up))
+            .context("basis overflow")?,
+        nanos < 0,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
+    #[rstest::rstest]
     fn exact_money_rejects_subnano_and_nonterminating_values() {
-        assert_eq!(scaled(&[Decimal::new(156552, 4)], &[], 9).unwrap(), 15_655_200_000);
+        assert_eq!(
+            scaled(&[Decimal::new(156_552, 4)], &[], 9).unwrap(),
+            15_655_200_000
+        );
         assert!(scaled(&[Decimal::ONE], &[Decimal::from(3)], 9).is_err());
         assert!(scaled(&[Decimal::new(1, 10)], &[], 9).is_err());
-        assert_eq!(scaled(&[Decimal::from(3)], &[Decimal::from(3)], 9).unwrap(), 1_000_000_000);
+        assert_eq!(
+            scaled(&[Decimal::from(3)], &[Decimal::from(3)], 9).unwrap(),
+            1_000_000_000
+        );
     }
 
-    #[test]
+    #[rstest::rstest]
     fn payment_ratio_handles_full_width_without_intermediate_overflow() {
         let whole = u128::MAX;
-        assert_eq!(allocate_ratio(i128::MAX, whole - 1, whole).unwrap(), i128::MAX);
-        assert_eq!(allocate_ratio(i128::MIN, whole - 1, whole).unwrap(), i128::MIN + 1);
-        assert_eq!(allocate_ratio(i128::MAX, whole - 2, whole).unwrap(), i128::MAX - 1);
+        assert_eq!(
+            allocate_ratio(i128::MAX, whole - 1, whole).unwrap(),
+            i128::MAX
+        );
+        assert_eq!(
+            allocate_ratio(i128::MIN, whole - 1, whole).unwrap(),
+            i128::MIN + 1
+        );
+        assert_eq!(
+            allocate_ratio(i128::MAX, whole - 2, whole).unwrap(),
+            i128::MAX - 1
+        );
         assert_eq!(allocate_ratio(i128::MIN, whole, whole).unwrap(), i128::MIN);
         assert_eq!(allocate_ratio(1, 1, 2).unwrap(), 0);
         assert_eq!(allocate_ratio(-3, 1, 2).unwrap(), -2);
@@ -269,12 +338,18 @@ mod tests {
         assert_eq!((q, rem), (whole - 2, 1));
     }
 
-    #[test]
+    #[rstest::rstest]
     fn decimal_basis_allocation_covers_wide_ratios() {
         let part = Decimal::from_parts(u32::MAX - 2, u32::MAX, u32::MAX, false, 28);
         let whole = Decimal::MAX;
-        assert_eq!(allocate(i128::MAX, part, whole).unwrap(), 17014118346_i128);
-        assert_eq!(allocate(i128::MIN, part, whole).unwrap(), -17014118346_i128);
+        assert_eq!(
+            allocate(i128::MAX, part, whole).unwrap(),
+            17_014_118_346_i128
+        );
+        assert_eq!(
+            allocate(i128::MIN, part, whole).unwrap(),
+            -17_014_118_346_i128
+        );
         assert_eq!(allocate(i128::MAX, Decimal::new(1, 28), whole).unwrap(), 0);
         let basis = i128::MIN;
         let paid = allocate(basis, part, whole).unwrap();
@@ -282,7 +357,7 @@ mod tests {
         assert_eq!(paid.checked_add(residual).unwrap(), basis);
     }
 
-    #[test]
+    #[rstest::rstest]
     fn decimal_basis_allocation_avoids_intermediate_overflow() {
         let part = Decimal::new(3, 1);
         let whole = Decimal::new(7, 1);
@@ -290,9 +365,18 @@ mod tests {
         let min_allocation = (i128::MIN / 7) * 3 - 1;
         assert_eq!(allocate(i128::MAX, part, whole).unwrap(), max_allocation);
         assert_eq!(allocate(i128::MIN, part, whole).unwrap(), min_allocation);
-        assert_eq!(allocate(i128::MAX, Decimal::new(30, 2), whole).unwrap(), max_allocation);
-        assert_eq!(allocate(5, Decimal::new(1, 1), Decimal::new(20, 2)).unwrap(), 2);
-        assert_eq!(allocate(7, Decimal::new(1, 1), Decimal::new(20, 2)).unwrap(), 4);
+        assert_eq!(
+            allocate(i128::MAX, Decimal::new(30, 2), whole).unwrap(),
+            max_allocation
+        );
+        assert_eq!(
+            allocate(5, Decimal::new(1, 1), Decimal::new(20, 2)).unwrap(),
+            2
+        );
+        assert_eq!(
+            allocate(7, Decimal::new(1, 1), Decimal::new(20, 2)).unwrap(),
+            4
+        );
 
         let basis = i128::MAX;
         let allocated = allocate(basis, part, whole).unwrap();
@@ -301,7 +385,7 @@ mod tests {
         assert_eq!(allocated.checked_add(final_close).unwrap(), basis);
     }
 
-    #[test]
+    #[rstest::rstest]
     fn allocation_is_signed_ties_to_even_and_consumes_residual() {
         let two = Decimal::from(2);
         assert_eq!(allocate(1, Decimal::ONE, two).unwrap(), 0);

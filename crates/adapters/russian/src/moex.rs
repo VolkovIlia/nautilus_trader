@@ -6,11 +6,14 @@ use nautilus_model::data::Bar;
 use nautilus_network::http::HttpClient;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use sha2::{Digest,Sha256};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::{BarMapping, common::{ordered, segment, transport}};
+use crate::{
+    BarMapping,
+    common::{ordered, segment, transport},
+};
 
 const BASE: &str = "https://iss.moex.com/iss/";
 
@@ -35,39 +38,42 @@ impl Security {
         self.validate()?;
         Ok(Url::parse(&format!(
             "{BASE}engines/{}/markets/{}/boards/{}/securities/{}/candles.json",
-            self.engine, self.market, self.board, self.secid))?)
+            self.engine, self.market, self.board, self.secid
+        ))?)
     }
 }
 
 /// One original ISS response, including the terminal empty page.
 #[derive(Clone, Debug)]
 pub struct IssPage {
-    pub url:String,
-    pub offset:usize,
-    pub received_at:UnixNanos,
-    pub sha256:String,
-    pub bytes:Vec<u8>,
+    pub url: String,
+    pub offset: usize,
+    pub received_at: UnixNanos,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
 }
 
 /// Complete bounded retrieval, with source bytes and normalized native bars.
 #[derive(Clone, Debug)]
 pub struct IssHistory {
-    pub bars:Vec<Bar>,
-    pub pages:Vec<IssPage>,
+    pub bars: Vec<Bar>,
+    pub pages: Vec<IssPage>,
 }
 
 /// Explicit replay clock policy. Retrieval clocks are never confused with
 /// simulated historical availability. The latency is a caller assumption.
-#[derive(Clone,Copy,Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum ReplayAvailability {
     Observed,
     AssumedDelayNs(u64),
 }
 
-const MAX_PAGE_BYTES:usize=8*1024*1024;
-const MAX_HISTORY_BYTES:usize=128*1024*1024;
+const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HISTORY_BYTES: usize = 128 * 1024 * 1024;
 
-fn digest(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 #[derive(Clone, Debug)]
 pub struct MoexIssClient {
@@ -98,40 +104,69 @@ fn decimal(value: &Value) -> anyhow::Result<Decimal> {
 // ISS uses Moscow local civil timestamps. Restrict to the fixed UTC+3 era;
 // older history needs explicit DST ambiguity resolution.
 fn moscow_timestamp(value: &str) -> anyhow::Result<Timestamp> {
-    ensure!(value.len() == 19 && value.as_bytes()[10] == b' ' &&
-        value.is_ascii() && &value[..10] >= "2015-01-01",
-        "unsupported ISS local timestamp (only 2015+ second precision)");
+    ensure!(
+        value.len() == 19
+            && value.as_bytes()[10] == b' '
+            && value.is_ascii()
+            && &value[..10] >= "2015-01-01",
+        "unsupported ISS local timestamp (only 2015+ second precision)"
+    );
     Ok(format!("{}T{}+03:00", &value[..10], &value[11..]).parse()?)
 }
 
-fn decode(body: &[u8], mapping: BarMapping, from: Timestamp, to: Timestamp,
-    received: UnixNanos) -> anyhow::Result<(usize, Vec<Bar>)> {
+fn decode(
+    body: &[u8],
+    mapping: BarMapping,
+    from: Timestamp,
+    to: Timestamp,
+    received: UnixNanos,
+) -> anyhow::Result<(usize, Vec<Bar>)> {
     let table = serde_json::from_slice::<Response>(body)?.candles;
     let col = |name: &str| -> anyhow::Result<usize> {
-        let mut indices = table.columns.iter().enumerate().filter(|(_, c)| c.as_str() == name);
+        let mut indices = table
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.as_str() == name);
         let index = indices.next().context("missing ISS column")?.0;
         ensure!(indices.next().is_none(), "duplicate ISS column");
         Ok(index)
     };
-    let [o,h,l,c,v,b,e] = ["open","high","low","close","volume","begin","end"]
-        .map(col).into_iter().collect::<Result<Vec<_>,_>>()?
-        .try_into().map_err(|_| anyhow::anyhow!("invalid ISS schema"))?;
+    let [o, h, l, c, v, b, e] = ["open", "high", "low", "close", "volume", "begin", "end"]
+        .map(col)
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid ISS schema"))?;
     let mut out = Vec::new();
     let mut previous = None;
+
     for row in &table.data {
         ensure!(row.len() == table.columns.len(), "invalid ISS row width");
         let start = moscow_timestamp(row[b].as_str().context("missing begin")?)?;
         let inclusive_end = moscow_timestamp(row[e].as_str().context("missing end")?)?;
         let end = Timestamp::from_nanosecond(inclusive_end.as_nanosecond() + 1_000_000_000)?;
         ensure!(start < end, "invalid ISS time interval");
-        ensure!(previous.is_none_or(|p| start > p), "duplicate/out-of-order ISS rows");
+        ensure!(
+            previous.is_none_or(|p| start > p),
+            "duplicate/out-of-order ISS rows"
+        );
         previous = Some(start);
         if start < from || end > to || end.as_nanosecond() > i128::from(received.as_u64()) {
             continue;
         }
         let volume = decimal(&row[v]).context("ISS candle volume unavailable or invalid")?;
-        out.push(mapping.convert([decimal(&row[o])?,decimal(&row[h])?,
-            decimal(&row[l])?,decimal(&row[c])?], volume, end, received)?);
+        out.push(mapping.convert(
+            [
+                decimal(&row[o])?,
+                decimal(&row[h])?,
+                decimal(&row[l])?,
+                decimal(&row[c])?,
+            ],
+            volume,
+            end,
+            received,
+        )?);
     }
     Ok((table.data.len(), out))
 }
@@ -156,25 +191,48 @@ pub struct DatedIssWindow {
 }
 
 /// Plan a point-in-time historical request without using future publications.
-pub fn dated_history_windows(mapping: BarMapping, book: &nautilus_model::financial::TermsBook,
-    from: Timestamp, to: Timestamp, volume_unit: IssVolumeUnit) -> anyhow::Result<Vec<DatedIssWindow>> {
+pub fn dated_history_windows(
+    mapping: BarMapping,
+    book: &nautilus_model::financial::TermsBook,
+    from: Timestamp,
+    to: Timestamp,
+    volume_unit: IssVolumeUnit,
+) -> anyhow::Result<Vec<DatedIssWindow>> {
     use nautilus_core::datetime::try_datetime_to_unix_nanos;
     use nautilus_model::types::{Price, Quantity};
     let minutes = mapping.minutes()?;
-    ensure!(matches!(minutes, 1 | 10 | 60) && from < to, "invalid dated ISS range");
+    ensure!(
+        matches!(minutes, 1 | 10 | 60) && from < to,
+        "invalid dated ISS range"
+    );
     let start = try_datetime_to_unix_nanos(from)?;
     let end = try_datetime_to_unix_nanos(to)?;
     let instrument = mapping.bar_type.instrument_id();
     let step = i128::try_from(minutes)? * 60_000_000_000;
     let mut boundaries = vec![start, end];
-    for terms in book.ordered_versions().into_iter().filter(|terms| terms.instrument == instrument) {
-        for clock in [Some(terms.effective_from), terms.effective_to, Some(terms.available_at)].into_iter().flatten() {
-            if start < clock && clock < end { boundaries.push(clock); }
+
+    for terms in book
+        .ordered_versions()
+        .into_iter()
+        .filter(|terms| terms.instrument == instrument)
+    {
+        for clock in [
+            Some(terms.effective_from),
+            terms.effective_to,
+            Some(terms.available_at),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if start < clock && clock < end {
+                boundaries.push(clock);
+            }
         }
     }
     boundaries.sort_unstable();
     boundaries.dedup();
     let mut result: Vec<DatedIssWindow> = Vec::new();
+
     for pair in boundaries.windows(2) {
         let terms = book.resolve(instrument, pair[0], pair[0])?;
         let money = terms.money;
@@ -183,22 +241,41 @@ pub fn dated_history_windows(mapping: BarMapping, book: &nautilus_model::financi
             IssVolumeUnit::Native => Decimal::ONE,
             IssVolumeUnit::Lots => money.lot_size,
         };
-        dated.price_precision = dated.price_precision.max(u8::try_from(money.price_increment.normalize().scale())?);
-        dated.size_precision = dated.size_precision.max(u8::try_from(money.quantity_increment.normalize().scale())?);
-        ensure!(Price::from_decimal_dp(money.price_increment, dated.price_precision)?.as_decimal() == money.price_increment
-            && Quantity::from_decimal_dp(money.quantity_increment, dated.size_precision)?.as_decimal() == money.quantity_increment,
-            "dated ISS increments cannot be represented");
+        dated.price_precision = dated
+            .price_precision
+            .max(u8::try_from(money.price_increment.normalize().scale())?);
+        dated.size_precision = dated
+            .size_precision
+            .max(u8::try_from(money.quantity_increment.normalize().scale())?);
+        ensure!(
+            Price::from_decimal_dp(money.price_increment, dated.price_precision)?.as_decimal()
+                == money.price_increment
+                && Quantity::from_decimal_dp(money.quantity_increment, dated.size_precision)?
+                    .as_decimal()
+                    == money.quantity_increment,
+            "dated ISS increments cannot be represented"
+        );
         let from = Timestamp::from_nanosecond(i128::from(pair[0].as_u64()))?;
         let to = Timestamp::from_nanosecond(i128::from(pair[1].as_u64()))?;
+
         if let Some(prior) = result.last_mut() {
             if prior.terms_id == terms.id {
                 prior.to = to;
                 continue;
             }
-            ensure!(from.as_nanosecond().rem_euclid(step) == 0, "dated ISS terms change inside a candle");
+            ensure!(
+                from.as_nanosecond().rem_euclid(step) == 0,
+                "dated ISS terms change inside a candle"
+            );
         }
-        result.push(DatedIssWindow { from, to, mapping: dated, terms_id: terms.id.clone(),
-            source_sha256: terms.source_sha256.clone(), price_increment: money.price_increment });
+        result.push(DatedIssWindow {
+            from,
+            to,
+            mapping: dated,
+            terms_id: terms.id.clone(),
+            source_sha256: terms.source_sha256.clone(),
+            price_increment: money.price_increment,
+        });
         ensure!(result.len() <= 1000, "dated ISS segment budget exceeded");
     }
     Ok(result)
@@ -207,7 +284,10 @@ pub fn dated_history_windows(mapping: BarMapping, book: &nautilus_model::financi
 impl MoexIssClient {
     /// Constructs a disconnected client with no credentials and no implicit proxy.
     pub fn new(timeout_secs: u64) -> anyhow::Result<Self> {
-        Ok(Self { http: transport(timeout_secs)?, pacer: crate::common::RequestPacer::new(std::time::Duration::from_millis(250)) })
+        Ok(Self {
+            http: transport(timeout_secs)?,
+            pacer: crate::common::RequestPacer::new(std::time::Duration::from_millis(250)),
+        })
     }
 
     /// Retrieves board-specific intraday history with bounded, atomic pagination.
@@ -218,40 +298,80 @@ impl MoexIssClient {
     /// # Errors
     /// Fails on unsupported intervals, malformed records, non-success HTTP
     /// responses, exhausted page budget, or duplicate bars. No partial results.
-    pub async fn bars(&self, security: &Security, mapping: BarMapping,
-        from: Timestamp, to: Timestamp, max_pages: usize) -> anyhow::Result<Vec<Bar>> {
-        Ok(self.history(security,mapping,from,to,max_pages).await?.bars)
+    pub async fn bars(
+        &self,
+        security: &Security,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<Bar>> {
+        Ok(self
+            .history(security, mapping, from, to, max_pages)
+            .await?
+            .bars)
     }
 
     /// Retrieve dated ISS segments, retaining original pages and terms identity.
     /// The page and byte budgets apply to the entire request, not each segment.
-    pub async fn dated_history(&self, security: &Security, mapping: BarMapping,
-        book: &nautilus_model::financial::TermsBook, from: Timestamp, to: Timestamp,
-        volume_unit: IssVolumeUnit, max_pages: usize)
-        -> anyhow::Result<Vec<(DatedIssWindow, IssHistory)>> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keeps the existing history API for independently specified source bounds and terms"
+    )]
+    pub async fn dated_history(
+        &self,
+        security: &Security,
+        mapping: BarMapping,
+        book: &nautilus_model::financial::TermsBook,
+        from: Timestamp,
+        to: Timestamp,
+        volume_unit: IssVolumeUnit,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<(DatedIssWindow, IssHistory)>> {
         security.validate()?;
         let windows = dated_history_windows(mapping, book, from, to, volume_unit)?;
-        ensure!((1..=1000).contains(&max_pages) && windows.len() <= max_pages / 2,
-            "invalid dated ISS page budget");
+        ensure!(
+            (1..=1000).contains(&max_pages) && windows.len() <= max_pages / 2,
+            "invalid dated ISS page budget"
+        );
         let mut remaining = max_pages;
         let mut total = 0_usize;
         let mut count = 0_usize;
         let mut previous = None;
         let mut result = Vec::with_capacity(windows.len());
         for window in windows {
-            let history = self.history(security, window.mapping, window.from, window.to, remaining).await?;
-            remaining = remaining.checked_sub(history.pages.len()).context("ISS page budget exhausted")?;
+            let history = self
+                .history(security, window.mapping, window.from, window.to, remaining)
+                .await?;
+            remaining = remaining
+                .checked_sub(history.pages.len())
+                .context("ISS page budget exhausted")?;
+
             for page in &history.pages {
-                total = total.checked_add(page.bytes.len()).context("ISS evidence size overflow")?;
+                total = total
+                    .checked_add(page.bytes.len())
+                    .context("ISS evidence size overflow")?;
             }
-            ensure!(total <= MAX_HISTORY_BYTES, "dated ISS evidence budget exceeded");
-            count = count.checked_add(history.bars.len()).context("ISS bar count overflow")?;
+            ensure!(
+                total <= MAX_HISTORY_BYTES,
+                "dated ISS evidence budget exceeded"
+            );
+            count = count
+                .checked_add(history.bars.len())
+                .context("ISS bar count overflow")?;
             ensure!(count <= 1_000_000, "dated ISS bar budget exceeded");
             for bar in &history.bars {
-                ensure!(previous.is_none_or(|at| at < bar.ts_event), "dated ISS bars overlap");
+                ensure!(
+                    previous.is_none_or(|at| at < bar.ts_event),
+                    "dated ISS bars overlap"
+                );
+
                 for price in [bar.open, bar.high, bar.low, bar.close] {
-                    ensure!(price.as_decimal().checked_rem(window.price_increment) == Some(Decimal::ZERO),
-                        "historical ISS price is off published tick grid");
+                    ensure!(
+                        price.as_decimal().checked_rem(window.price_increment)
+                            == Some(Decimal::ZERO),
+                        "historical ISS price is off published tick grid"
+                    );
                 }
                 previous = Some(bar.ts_event);
             }
@@ -264,64 +384,141 @@ impl MoexIssClient {
     /// In offline mode a missing observation fails without network access.
     /// Only entirely elapsed ranges are eligible for cache population.
     #[cfg(unix)]
-    pub async fn cached_history(&self, cache: &crate::history_cache::HistoryCache,
-        security: &Security, mapping: BarMapping, from: Timestamp, to: Timestamp,
-        max_pages: usize, offline: bool) -> anyhow::Result<IssHistory> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keeps the existing cache API for explicit source scope and freshness"
+    )]
+    pub async fn cached_history(
+        &self,
+        cache: &crate::history_cache::HistoryCache,
+        security: &Security,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+        max_pages: usize,
+        offline: bool,
+    ) -> anyhow::Result<IssHistory> {
         security.validate()?;
-        ensure!(from < to && matches!(mapping.minutes()?, 1 | 10 | 60)
-            && (1..=1000).contains(&max_pages), "invalid cached ISS request");
-        let key = crate::history_cache::HistoryCache::key("moex", &(
-            &security.engine, &security.market, &security.board, &security.secid,
-            mapping.bar_type.to_string(), mapping.price_precision, mapping.size_precision,
-            mapping.volume_multiplier.to_string(), from.to_string(), to.to_string()))?;
+        ensure!(
+            from < to
+                && matches!(mapping.minutes()?, 1 | 10 | 60)
+                && (1..=1000).contains(&max_pages),
+            "invalid cached ISS request"
+        );
+        let key = crate::history_cache::HistoryCache::key(
+            "moex",
+            &(
+                &security.engine,
+                &security.market,
+                &security.board,
+                &security.secid,
+                mapping.bar_type.to_string(),
+                mapping.price_precision,
+                mapping.size_precision,
+                mapping.volume_multiplier.to_string(),
+                from.to_string(),
+                to.to_string(),
+            ),
+        )?;
+
         if let Some(hash) = cache.lookup(&key)? {
             let history = IssHistory::load(cache.directory(), &hash, security, mapping, from, to)?;
-            ensure!(history.pages.len() <= max_pages, "cached ISS page budget exceeded");
+            ensure!(
+                history.pages.len() <= max_pages,
+                "cached ISS page budget exceeded"
+            );
             return Ok(history);
         }
         ensure!(!offline, "offline ISS historical cache miss");
-        ensure!(to.as_nanosecond() <= i128::from(get_atomic_clock_realtime().get_time_ns().as_u64()),
-            "cannot cache an unfinished ISS history range");
+        ensure!(
+            to.as_nanosecond() <= i128::from(get_atomic_clock_realtime().get_time_ns().as_u64()),
+            "cannot cache an unfinished ISS history range"
+        );
         let history = self.history(security, mapping, from, to, max_pages).await?;
         let hash = history.persist(cache.directory(), security, mapping, from, to)?;
         let winner = cache.publish(&key, &hash)?;
-        if winner == hash { return Ok(history); }
+        if winner == hash {
+            return Ok(history);
+        }
         let history = IssHistory::load(cache.directory(), &winner, security, mapping, from, to)?;
-        ensure!(history.pages.len() <= max_pages, "cached ISS page budget exceeded");
+        ensure!(
+            history.pages.len() <= max_pages,
+            "cached ISS page budget exceeded"
+        );
         Ok(history)
     }
 
     /// Resolve dated terms before reading any cache entries. Every segment
     /// is revalidated against the currently supplied historical terms.
     #[cfg(unix)]
-    pub async fn cached_dated_history(&self, cache: &crate::history_cache::HistoryCache,
-        security: &Security, mapping: BarMapping, book: &nautilus_model::financial::TermsBook,
-        from: Timestamp, to: Timestamp, unit: IssVolumeUnit, max_pages: usize, offline: bool)
-        -> anyhow::Result<Vec<(DatedIssWindow, IssHistory)>> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keeps the existing cache API with independent dated terms and freshness"
+    )]
+    pub async fn cached_dated_history(
+        &self,
+        cache: &crate::history_cache::HistoryCache,
+        security: &Security,
+        mapping: BarMapping,
+        book: &nautilus_model::financial::TermsBook,
+        from: Timestamp,
+        to: Timestamp,
+        unit: IssVolumeUnit,
+        max_pages: usize,
+        offline: bool,
+    ) -> anyhow::Result<Vec<(DatedIssWindow, IssHistory)>> {
         security.validate()?;
         let windows = dated_history_windows(mapping, book, from, to, unit)?;
-        ensure!((1..=1000).contains(&max_pages) && windows.len() <= max_pages,
-            "invalid cached dated ISS page budget");
+        ensure!(
+            (1..=1000).contains(&max_pages) && windows.len() <= max_pages,
+            "invalid cached dated ISS page budget"
+        );
         let mut remaining = max_pages;
         let mut total = 0_usize;
         let mut count = 0_usize;
         let mut previous = None;
         let mut result = Vec::with_capacity(windows.len());
         for window in windows {
-            let history = self.cached_history(cache, security, window.mapping,
-                window.from, window.to, remaining, offline).await?;
-            remaining = remaining.checked_sub(history.pages.len()).context("ISS page budget exhausted")?;
+            let history = self
+                .cached_history(
+                    cache,
+                    security,
+                    window.mapping,
+                    window.from,
+                    window.to,
+                    remaining,
+                    offline,
+                )
+                .await?;
+            remaining = remaining
+                .checked_sub(history.pages.len())
+                .context("ISS page budget exhausted")?;
+
             for page in &history.pages {
-                total = total.checked_add(page.bytes.len()).context("ISS evidence size overflow")?;
+                total = total
+                    .checked_add(page.bytes.len())
+                    .context("ISS evidence size overflow")?;
             }
-            ensure!(total <= MAX_HISTORY_BYTES, "cached dated ISS evidence budget exceeded");
-            count = count.checked_add(history.bars.len()).context("ISS bar count overflow")?;
+            ensure!(
+                total <= MAX_HISTORY_BYTES,
+                "cached dated ISS evidence budget exceeded"
+            );
+            count = count
+                .checked_add(history.bars.len())
+                .context("ISS bar count overflow")?;
             ensure!(count <= 1_000_000, "cached dated ISS bar budget exceeded");
             for bar in &history.bars {
-                ensure!(previous.is_none_or(|at| at < bar.ts_event), "cached dated ISS bars overlap");
+                ensure!(
+                    previous.is_none_or(|at| at < bar.ts_event),
+                    "cached dated ISS bars overlap"
+                );
+
                 for price in [bar.open, bar.high, bar.low, bar.close] {
-                    ensure!(price.as_decimal().checked_rem(window.price_increment) == Some(Decimal::ZERO),
-                        "cached ISS price is off published tick grid");
+                    ensure!(
+                        price.as_decimal().checked_rem(window.price_increment)
+                            == Some(Decimal::ZERO),
+                        "cached ISS price is off published tick grid"
+                    );
                 }
                 previous = Some(bar.ts_event);
             }
@@ -332,34 +529,55 @@ impl MoexIssClient {
 
     /// Retrieve original pages and normalized history together, all or error.
     /// Byte and page budgets are explicit upper bounds for retained evidence.
-    pub async fn history(&self,security:&Security,mapping:BarMapping,from:Timestamp,to:Timestamp,
-        max_pages:usize)->anyhow::Result<IssHistory>{
+    pub async fn history(
+        &self,
+        security: &Security,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+        max_pages: usize,
+    ) -> anyhow::Result<IssHistory> {
         let minutes = mapping.minutes()?;
         ensure!(matches!(minutes, 1 | 10 | 60), "unsupported ISS interval");
-        ensure!(from < to && (1..=1000).contains(&max_pages), "invalid range or page budget");
+        ensure!(
+            from < to && (1..=1000).contains(&max_pages),
+            "invalid range or page budget"
+        );
         let tz = jiff::tz::TimeZone::get("Europe/Moscow")?;
         let first = from.to_zoned(tz.clone()).date().to_string();
         let last = to.to_zoned(tz).date().to_string();
-        ensure!(first.as_str() >= "2015-01-01", "ISS pre-2015 history is unsupported");
-        let mut offset = 0usize;
-        let mut pages=Vec::new();
-        let mut bytes=0_usize;
-        let mut digests=std::collections::HashSet::new();
+        ensure!(
+            first.as_str() >= "2015-01-01",
+            "ISS pre-2015 history is unsupported"
+        );
+        let mut offset = 0_usize;
+        let mut pages = Vec::new();
+        let mut bytes = 0_usize;
+        let mut digests = std::collections::HashSet::new();
         let mut all: Vec<Bar> = Vec::new();
+
         for _ in 0..max_pages {
             let mut url = security.url()?;
-            url.query_pairs_mut().append_pair("iss.meta","off")
-                .append_pair("iss.only","candles")
-                .append_pair("from",&first).append_pair("till",&last)
-                .append_pair("interval",&minutes.to_string())
-                .append_pair("start",&offset.to_string());
+            url.query_pairs_mut()
+                .append_pair("iss.meta", "off")
+                .append_pair("iss.only", "candles")
+                .append_pair("from", &first)
+                .append_pair("till", &last)
+                .append_pair("interval", &minutes.to_string())
+                .append_pair("start", &offset.to_string());
             let mut retries = 0_u32;
             let response = loop {
                 self.pacer.wait().await;
-                let response = self.http.get(url.to_string(), None, None, None, None).await?;
+                let response = self
+                    .http
+                    .get(url.to_string(), None, None, None, None)
+                    .await?;
+
                 if matches!(response.status.as_u16(), 429 | 503) {
-                    let (delay, allowed) = crate::common::retry_delay(&response.headers, Timestamp::now(), retries);
+                    let (delay, allowed) =
+                        crate::common::retry_delay(&response.headers, Timestamp::now(), retries);
                     self.pacer.defer(delay).await;
+
                     if allowed && retries < 3 {
                         retries += 1;
                         continue;
@@ -367,22 +585,50 @@ impl MoexIssClient {
                 }
                 break response;
             };
-            ensure!(response.status.is_success(), "ISS HTTP {}", response.status.as_u16());
-            ensure!(response.body.len()<=MAX_PAGE_BYTES,"ISS page exceeds evidence budget");
-            bytes=bytes.checked_add(response.body.len()).context("ISS evidence size overflow")?;
-            ensure!(bytes<=MAX_HISTORY_BYTES,"ISS history exceeds evidence budget");
-            let received_at=get_atomic_clock_realtime().get_time_ns();
-            let (count, mut bars) = decode(&response.body,mapping,from,to,received_at)?;
-            let sha256=digest(&response.body);
-            ensure!(count==0||digests.insert(sha256.clone()),"repeated nonempty ISS page");
-            pages.push(IssPage{url:url.to_string(),offset,received_at,sha256,bytes:response.body.to_vec()});
+            ensure!(
+                response.status.is_success(),
+                "ISS HTTP {}",
+                response.status.as_u16()
+            );
+            ensure!(
+                response.body.len() <= MAX_PAGE_BYTES,
+                "ISS page exceeds evidence budget"
+            );
+            bytes = bytes
+                .checked_add(response.body.len())
+                .context("ISS evidence size overflow")?;
+            ensure!(
+                bytes <= MAX_HISTORY_BYTES,
+                "ISS history exceeds evidence budget"
+            );
+            let received_at = get_atomic_clock_realtime().get_time_ns();
+            let (count, mut bars) = decode(&response.body, mapping, from, to, received_at)?;
+            let sha256 = digest(&response.body);
+            ensure!(
+                count == 0 || digests.insert(sha256.clone()),
+                "repeated nonempty ISS page"
+            );
+            pages.push(IssPage {
+                url: url.to_string(),
+                offset,
+                received_at,
+                sha256,
+                bytes: response.body.to_vec(),
+            });
+
             if count == 0 {
                 ordered(&all)?;
-                return Ok(IssHistory{bars:all,pages});
+                return Ok(IssHistory { bars: all, pages });
             }
-            offset = offset.checked_add(count).context("ISS pagination overflow")?;
+            offset = offset
+                .checked_add(count)
+                .context("ISS pagination overflow")?;
+
             if let (Some(previous), Some(next)) = (all.last(), bars.first()) {
-                ensure!(previous.ts_event < next.ts_event, "duplicate/out-of-order ISS pages");
+                ensure!(
+                    previous.ts_event < next.ts_event,
+                    "duplicate/out-of-order ISS pages"
+                );
             }
             all.append(&mut bars);
         }
@@ -394,12 +640,25 @@ impl MoexIssClient {
 const MAX_ARCHIVE_BYTES: usize = MAX_HISTORY_BYTES + 64 * 1024;
 
 #[cfg(unix)]
-fn archive_metadata(security: &Security, mapping: BarMapping, from: Timestamp, to: Timestamp)
-    -> anyhow::Result<Vec<u8>> {
+fn archive_metadata(
+    security: &Security,
+    mapping: BarMapping,
+    from: Timestamp,
+    to: Timestamp,
+) -> anyhow::Result<Vec<u8>> {
     security.validate()?;
-    Ok(serde_json::to_vec(&(&security.engine, &security.market, &security.board, &security.secid,
-        mapping.bar_type.to_string(), mapping.price_precision, mapping.size_precision,
-        mapping.volume_multiplier.to_string(), from.to_string(), to.to_string()))?)
+    Ok(serde_json::to_vec(&(
+        &security.engine,
+        &security.market,
+        &security.board,
+        &security.secid,
+        mapping.bar_type.to_string(),
+        mapping.price_precision,
+        mapping.size_precision,
+        mapping.volume_multiplier.to_string(),
+        from.to_string(),
+        to.to_string(),
+    ))?)
 }
 
 #[cfg(unix)]
@@ -411,7 +670,9 @@ fn archive_put(bytes: &mut Vec<u8>, field: &[u8]) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 fn archive_take<'a>(rest: &mut &'a [u8], len: usize) -> anyhow::Result<&'a [u8]> {
-    let (head, tail) = rest.split_at_checked(len).context("truncated ISS archive")?;
+    let (head, tail) = rest
+        .split_at_checked(len)
+        .context("truncated ISS archive")?;
     *rest = tail;
     Ok(head)
 }
@@ -426,14 +687,27 @@ fn archive_field<'a>(rest: &mut &'a [u8], limit: usize) -> anyhow::Result<&'a [u
 #[cfg(unix)]
 fn read_archive(directory: &std::path::Path, expected: &str) -> anyhow::Result<Vec<u8>> {
     use std::{fs, io::Read};
-    ensure!(expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_digit()
-        || (b'a'..=b'f').contains(&b)), "invalid ISS archive digest");
+    ensure!(
+        expected.len() == 64
+            && expected
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid ISS archive digest"
+    );
     let path = directory.join(format!("{expected}.isshist"));
     let meta = fs::symlink_metadata(&path)?;
-    ensure!(meta.file_type().is_file() && meta.len() <= MAX_ARCHIVE_BYTES as u64, "invalid ISS archive file");
+    ensure!(
+        meta.file_type().is_file() && meta.len() <= MAX_ARCHIVE_BYTES as u64,
+        "invalid ISS archive file"
+    );
     let mut bytes = Vec::new();
-    fs::File::open(path)?.take(MAX_ARCHIVE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX_ARCHIVE_BYTES && digest(&bytes) == expected, "ISS archive digest mismatch");
+    fs::File::open(path)?
+        .take(MAX_ARCHIVE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_ARCHIVE_BYTES && digest(&bytes) == expected,
+        "ISS archive digest mismatch"
+    );
     Ok(bytes)
 }
 
@@ -441,10 +715,20 @@ impl IssHistory {
     /// Persist original ISS pages as an immutable, content-addressed archive.
     /// Retain the returned digest independently of the archive directory.
     #[cfg(unix)]
-    pub fn persist(&self, directory: &std::path::Path, security: &Security,
-        mapping: BarMapping, from: Timestamp, to: Timestamp) -> anyhow::Result<String> {
-        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt,
-            sync::atomic::{AtomicU64, Ordering}};
+    pub fn persist(
+        &self,
+        directory: &std::path::Path,
+        security: &Security,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<String> {
+        use std::{
+            fs,
+            io::Write,
+            os::unix::fs::OpenOptionsExt,
+            sync::atomic::{AtomicU64, Ordering},
+        };
         static NONCE: AtomicU64 = AtomicU64::new(0);
         self.replay(security, mapping, from, to, ReplayAvailability::Observed)?;
         let mut bytes = b"ISSHIST1".to_vec();
@@ -454,28 +738,49 @@ impl IssHistory {
             bytes.extend_from_slice(&page.received_at.as_u64().to_le_bytes());
             archive_put(&mut bytes, &page.bytes)?;
         }
-        ensure!(bytes.len() <= MAX_ARCHIVE_BYTES, "ISS archive exceeds budget");
+        ensure!(
+            bytes.len() <= MAX_ARCHIVE_BYTES,
+            "ISS archive exceeds budget"
+        );
         let expected = digest(&bytes);
         let dir = fs::File::open(directory)?;
-        ensure!(dir.metadata()?.is_dir(), "ISS archive destination must be a directory");
+        ensure!(
+            dir.metadata()?.is_dir(),
+            "ISS archive destination must be a directory"
+        );
         let target = directory.join(format!("{expected}.isshist"));
-        let (temporary, mut file) = (0..128).find_map(|_| {
-            let path = directory.join(format!(".isshist-{}-{}.tmp", std::process::id(),
-                NONCE.fetch_add(1, Ordering::Relaxed)));
-            match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
-                Ok(file) => Some(Ok((path, file))),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(error) => Some(Err(error)),
-            }
-        }).context("ISS temporary filename exhausted")??;
+        let (temporary, mut file) = (0..128)
+            .find_map(|_| {
+                let path = directory.join(format!(
+                    ".isshist-{}-{}.tmp",
+                    std::process::id(),
+                    NONCE.fetch_add(1, Ordering::Relaxed)
+                ));
+
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                {
+                    Ok(file) => Some(Ok((path, file))),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(error) => Some(Err(error)),
+                }
+            })
+            .context("ISS temporary filename exhausted")??;
         let result = (|| -> anyhow::Result<()> {
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
+
             match fs::hard_link(&temporary, &target) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    ensure!(read_archive(directory, &expected)? == bytes, "existing ISS archive differs");
+                    ensure!(
+                        read_archive(directory, &expected)? == bytes,
+                        "existing ISS archive differs"
+                    );
                     fs::File::open(&target)?.sync_all()?;
                 }
                 Err(error) => return Err(error.into()),
@@ -492,17 +797,30 @@ impl IssHistory {
 
     /// Reconstruct original page identities and native bars without networking.
     #[cfg(unix)]
-    pub fn load(directory: &std::path::Path, expected: &str, security: &Security,
-        mapping: BarMapping, from: Timestamp, to: Timestamp) -> anyhow::Result<Self> {
+    pub fn load(
+        directory: &std::path::Path,
+        expected: &str,
+        security: &Security,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<Self> {
         let bytes = read_archive(directory, expected)?;
         let mut rest = bytes.as_slice();
-        ensure!(archive_take(&mut rest, 8)? == b"ISSHIST1", "invalid ISS archive version");
-        ensure!(archive_field(&mut rest, 4096)? == archive_metadata(security, mapping, from, to)?,
-            "ISS archive request mismatch");
+        ensure!(
+            archive_take(&mut rest, 8)? == b"ISSHIST1",
+            "invalid ISS archive version"
+        );
+        ensure!(
+            archive_field(&mut rest, 4096)? == archive_metadata(security, mapping, from, to)?,
+            "ISS archive request mismatch"
+        );
         let count = u32::from_le_bytes(archive_take(&mut rest, 4)?.try_into()?) as usize;
         let minutes = mapping.minutes()?;
-        ensure!((1..=1000).contains(&count) && matches!(minutes, 1 | 10 | 60) && from < to,
-            "invalid ISS archive request");
+        ensure!(
+            (1..=1000).contains(&count) && matches!(minutes, 1 | 10 | 60) && from < to,
+            "invalid ISS archive request"
+        );
         let tz = jiff::tz::TimeZone::get("Europe/Moscow")?;
         let first = from.to_zoned(tz.clone()).date().to_string();
         let last = to.to_zoned(tz).date().to_string();
@@ -510,18 +828,35 @@ impl IssHistory {
         let mut total = 0_usize;
         let mut pages = Vec::with_capacity(count);
         let mut bars = Vec::new();
+
         for _ in 0..count {
-            let received_at = UnixNanos::from(u64::from_le_bytes(archive_take(&mut rest, 8)?.try_into()?));
+            let received_at =
+                UnixNanos::from(u64::from_le_bytes(archive_take(&mut rest, 8)?.try_into()?));
             ensure!(!received_at.is_zero(), "invalid ISS receipt clock");
             let body = archive_field(&mut rest, MAX_PAGE_BYTES)?;
-            total = total.checked_add(body.len()).context("ISS archive size overflow")?;
-            ensure!(total <= MAX_HISTORY_BYTES, "ISS archive evidence budget exceeded");
+            total = total
+                .checked_add(body.len())
+                .context("ISS archive size overflow")?;
+            ensure!(
+                total <= MAX_HISTORY_BYTES,
+                "ISS archive evidence budget exceeded"
+            );
             let mut url = security.url()?;
-            url.query_pairs_mut().append_pair("iss.meta","off").append_pair("iss.only","candles")
-                .append_pair("from",&first).append_pair("till",&last)
-                .append_pair("interval",&minutes.to_string()).append_pair("start",&offset.to_string());
+            url.query_pairs_mut()
+                .append_pair("iss.meta", "off")
+                .append_pair("iss.only", "candles")
+                .append_pair("from", &first)
+                .append_pair("till", &last)
+                .append_pair("interval", &minutes.to_string())
+                .append_pair("start", &offset.to_string());
             let (rows, decoded) = decode(body, mapping, from, to, received_at)?;
-            pages.push(IssPage { url: url.to_string(), offset, received_at, sha256: digest(body), bytes: body.to_vec() });
+            pages.push(IssPage {
+                url: url.to_string(),
+                offset,
+                received_at,
+                sha256: digest(body),
+                bytes: body.to_vec(),
+            });
             offset = offset.checked_add(rows).context("ISS offset overflow")?;
             bars.extend(decoded);
             ensure!(bars.len() <= 1_000_000, "ISS archive bar budget exceeded");
@@ -532,44 +867,86 @@ impl IssHistory {
         Ok(history)
     }
 
-
     /// Re-decode every retained original response and prove that normalized
     /// bars match. This validates content and request identity, not a licence
     /// or external signature. The trusted caller owns the evidence archive.
-    pub fn replay(&self,security:&Security,mapping:BarMapping,from:Timestamp,to:Timestamp,
-        availability:ReplayAvailability)->anyhow::Result<Vec<Bar>>{
-        let minutes=mapping.minutes()?;
-        ensure!(matches!(minutes,1|10|60)&&from<to&&!self.pages.is_empty()&&self.pages.len()<=1000,
-            "invalid retained ISS request");
-        let tz=jiff::tz::TimeZone::get("Europe/Moscow")?;
-        let first=from.to_zoned(tz.clone()).date().to_string();
-        let last=to.to_zoned(tz).date().to_string();
-        ensure!(first.as_str()>="2015-01-01","unsupported historical clock");
-        let mut offset=0_usize;
-        let mut total=0_usize;
-        let mut result=Vec::new();
-        let mut seen=std::collections::HashSet::new();
-        for (index,page) in self.pages.iter().enumerate(){
-            let mut url=security.url()?;
-            url.query_pairs_mut().append_pair("iss.meta","off").append_pair("iss.only","candles")
-                .append_pair("from",&first).append_pair("till",&last)
-                .append_pair("interval",&minutes.to_string()).append_pair("start",&offset.to_string());
-            ensure!(page.offset==offset&&page.url==url.as_str()&&page.sha256==digest(&page.bytes),
-                "ISS evidence identity mismatch");
-            ensure!(page.bytes.len()<=MAX_PAGE_BYTES,"ISS evidence page exceeds budget");
-            total=total.checked_add(page.bytes.len()).context("ISS evidence size overflow")?;
-            ensure!(total<=MAX_HISTORY_BYTES,"ISS evidence exceeds budget");
-            let (count,mut bars)=decode(&page.bytes,mapping,from,to,page.received_at)?;
-            ensure!((count==0)==(index+1==self.pages.len()),"ISS terminal page missing or premature");
-            ensure!(count==0||seen.insert(&page.sha256),"duplicate ISS evidence page");
-            offset=offset.checked_add(count).context("ISS offset overflow")?;
+    pub fn replay(
+        &self,
+        security: &Security,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+        availability: ReplayAvailability,
+    ) -> anyhow::Result<Vec<Bar>> {
+        let minutes = mapping.minutes()?;
+        ensure!(
+            matches!(minutes, 1 | 10 | 60)
+                && from < to
+                && !self.pages.is_empty()
+                && self.pages.len() <= 1000,
+            "invalid retained ISS request"
+        );
+        let tz = jiff::tz::TimeZone::get("Europe/Moscow")?;
+        let first = from.to_zoned(tz.clone()).date().to_string();
+        let last = to.to_zoned(tz).date().to_string();
+        ensure!(
+            first.as_str() >= "2015-01-01",
+            "unsupported historical clock"
+        );
+        let mut offset = 0_usize;
+        let mut total = 0_usize;
+        let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for (index, page) in self.pages.iter().enumerate() {
+            let mut url = security.url()?;
+            url.query_pairs_mut()
+                .append_pair("iss.meta", "off")
+                .append_pair("iss.only", "candles")
+                .append_pair("from", &first)
+                .append_pair("till", &last)
+                .append_pair("interval", &minutes.to_string())
+                .append_pair("start", &offset.to_string());
+            ensure!(
+                page.offset == offset
+                    && page.url == url.as_str()
+                    && page.sha256 == digest(&page.bytes),
+                "ISS evidence identity mismatch"
+            );
+            ensure!(
+                page.bytes.len() <= MAX_PAGE_BYTES,
+                "ISS evidence page exceeds budget"
+            );
+            total = total
+                .checked_add(page.bytes.len())
+                .context("ISS evidence size overflow")?;
+            ensure!(total <= MAX_HISTORY_BYTES, "ISS evidence exceeds budget");
+            let (count, mut bars) = decode(&page.bytes, mapping, from, to, page.received_at)?;
+            ensure!(
+                (count == 0) == (index + 1 == self.pages.len()),
+                "ISS terminal page missing or premature"
+            );
+            ensure!(
+                count == 0 || seen.insert(&page.sha256),
+                "duplicate ISS evidence page"
+            );
+            offset = offset.checked_add(count).context("ISS offset overflow")?;
             result.append(&mut bars);
         }
         ordered(&result)?;
-        ensure!(result==self.bars,"normalized ISS history differs from retained bytes");
-        if let ReplayAvailability::AssumedDelayNs(delay)=availability{
-            for bar in &mut result{
-                bar.ts_init=bar.ts_event.as_u64().checked_add(delay).context("replay clock overflow")?.into();
+        ensure!(
+            result == self.bars,
+            "normalized ISS history differs from retained bytes"
+        );
+
+        if let ReplayAvailability::AssumedDelayNs(delay) = availability {
+            for bar in &mut result {
+                bar.ts_init = bar
+                    .ts_event
+                    .as_u64()
+                    .checked_add(delay)
+                    .context("replay clock overflow")?
+                    .into();
             }
         }
         Ok(result)
@@ -596,7 +973,7 @@ mod tests {
         (from, to, received)
     }
 
-    #[test]
+    #[rstest::rstest]
     fn decodes_reordered_columns_and_native_bars() {
         let body = br#"{"candles":{"columns":["volume","close","begin","open","end","low","high"],"data":[[3,102.15,"2025-02-03 10:00:00",100.25,"2025-02-03 10:00:59",99.99,103.00]]}}"#;
         let (from, to, received) = window();
@@ -605,32 +982,50 @@ mod tests {
         assert_eq!(bars.len(), 1);
         assert_eq!(bars[0].close.as_decimal(), Decimal::new(10215, 2));
         assert_eq!(bars[0].volume.as_decimal(), Decimal::from(30));
-        assert_eq!(bars[0].ts_event.as_u64(), received.as_u64() - 60_000_000_000);
+        assert_eq!(
+            bars[0].ts_event.as_u64(),
+            received.as_u64() - 60_000_000_000
+        );
         assert_eq!(bars[0].ts_init, received);
     }
 
-    #[test]
+    #[rstest::rstest]
     fn rejects_price_only_iss_candles_without_fabricating_volume() {
         let body = br#"{"candles":{"columns":["open","close","high","low","value","volume","begin","end"],
             "data":[[12.3355,12.3395,12.34,12.3335,null,null,"2025-02-03 10:00:00","2025-02-03 10:00:59"]]}}"#;
         let (from, to, received) = window();
         let error = decode(body, mapping(), from, to, received).unwrap_err();
-        assert_eq!(error.to_string(), "ISS candle volume unavailable or invalid");
+        assert_eq!(
+            error.to_string(),
+            "ISS candle volume unavailable or invalid"
+        );
     }
 
-    #[test]
+    #[rstest::rstest]
     fn dated_iss_volume_units_are_explicit_and_point_in_time() {
         use nautilus_core::datetime::try_datetime_to_unix_nanos;
-        use nautilus_model::financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook};
+        use nautilus_model::financial::{
+            DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook,
+        };
         let (from, to, _) = window();
         let start = try_datetime_to_unix_nanos(from).unwrap();
         let change = (start.as_u64() + 60_000_000_000).into();
         let term = |id: &str, effective_from, effective_to, available_at, lot| DatedTerms {
-            id: id.into(), instrument: mapping().bar_type.instrument_id(), effective_from, effective_to,
-            available_at, source_sha256: "a".repeat(64), supersedes: None,
-            money: MoneyTerms { currency: "RUB".parse().unwrap(), lot_size: Decimal::from(lot),
-                quantity_increment: Decimal::ONE, price_increment: Decimal::new(1, 2),
-                quotation: QuoteConvention::CurrencyPerUnit, margin: MarginRates::default() },
+            id: id.into(),
+            instrument: mapping().bar_type.instrument_id(),
+            effective_from,
+            effective_to,
+            available_at,
+            source_sha256: "a".repeat(64),
+            supersedes: None,
+            money: MoneyTerms {
+                currency: "RUB".parse().unwrap(),
+                lot_size: Decimal::from(lot),
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2),
+                quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates::default(),
+            },
         };
         let old = term("old", start, Some(change), start, 10_i64);
         let new = term("new", change, None, change, 1_i64);
@@ -639,46 +1034,92 @@ mod tests {
         assert_eq!(lots.len(), 2);
         assert_eq!(lots[0].mapping.volume_multiplier, Decimal::TEN);
         assert_eq!(lots[1].mapping.volume_multiplier, Decimal::ONE);
-        let native = dated_history_windows(mapping(), &book, from, to, IssVolumeUnit::Native).unwrap();
-        assert!(native.iter().all(|window| window.mapping.volume_multiplier == Decimal::ONE));
-        let late = DatedTerms { available_at: (change.as_u64() + 1).into(), ..new };
+        let native =
+            dated_history_windows(mapping(), &book, from, to, IssVolumeUnit::Native).unwrap();
+        assert!(
+            native
+                .iter()
+                .all(|window| window.mapping.volume_multiplier == Decimal::ONE)
+        );
+        let late = DatedTerms {
+            available_at: (change.as_u64() + 1).into(),
+            ..new
+        };
         let book = TermsBook::new(vec![old, late]).unwrap();
         assert!(dated_history_windows(mapping(), &book, from, to, IssVolumeUnit::Lots).is_err());
     }
 
-    #[test]
+    #[rstest::rstest]
     fn rejects_duplicate_columns_and_unsafe_paths() {
         let body = br#"{"candles":{"columns":["open","open","high","low","close","volume","begin","end"],"data":[]}}"#;
         let (from, to, received) = window();
         assert!(decode(body, mapping(), from, to, received).is_err());
-        let security = Security { engine: "stock".into(), market: "shares".into(),
-            board: "TQBR".into(), secid: "../SBER".into() };
+        let security = Security {
+            engine: "stock".into(),
+            market: "shares".into(),
+            board: "TQBR".into(),
+            secid: "../SBER".into(),
+        };
         assert!(security.validate().is_err());
     }
 
-    #[test]
-    fn retained_pages_replay_and_reject_changed_bytes(){
-        let security=Security{engine:"stock".into(),market:"shares".into(),board:"TQBR".into(),secid:"SBER".into()};
-        let (from,to,received)=window();
+    #[rstest::rstest]
+    fn retained_pages_replay_and_reject_changed_bytes() {
+        let security = Security {
+            engine: "stock".into(),
+            market: "shares".into(),
+            board: "TQBR".into(),
+            secid: "SBER".into(),
+        };
+        let (from, to, received) = window();
         let body=br#"{"candles":{"columns":["volume","close","begin","open","end","low","high"],"data":[[3,102.15,"2025-02-03 10:00:00",100.25,"2025-02-03 10:00:59",99.99,103.00]]}}"#.to_vec();
         let empty=br#"{"candles":{"columns":["volume","close","begin","open","end","low","high"],"data":[]}}"#.to_vec();
-        let (_,bars)=decode(&body,mapping(),from,to,received).unwrap();
-        let make=|offset:usize,bytes:Vec<u8>|{
-            let mut url=security.url().unwrap();
-            url.query_pairs_mut().append_pair("iss.meta","off").append_pair("iss.only","candles")
-                .append_pair("from","2025-02-03").append_pair("till","2025-02-03")
-                .append_pair("interval","1").append_pair("start",&offset.to_string());
-            IssPage{url:url.to_string(),offset,received_at:received,sha256:digest(&bytes),bytes}
+        let (_, bars) = decode(&body, mapping(), from, to, received).unwrap();
+        let make = |offset: usize, bytes: Vec<u8>| {
+            let mut url = security.url().unwrap();
+            url.query_pairs_mut()
+                .append_pair("iss.meta", "off")
+                .append_pair("iss.only", "candles")
+                .append_pair("from", "2025-02-03")
+                .append_pair("till", "2025-02-03")
+                .append_pair("interval", "1")
+                .append_pair("start", &offset.to_string());
+            IssPage {
+                url: url.to_string(),
+                offset,
+                received_at: received,
+                sha256: digest(&bytes),
+                bytes,
+            }
         };
-        let mut history=IssHistory{bars,pages:vec![make(0,body),make(1,empty)]};
-        let bars=history.replay(&security,mapping(),from,to,ReplayAvailability::AssumedDelayNs(5)).unwrap();
-        assert_eq!(bars[0].ts_init.as_u64(),bars[0].ts_event.as_u64()+5);
+        let mut history = IssHistory {
+            bars,
+            pages: vec![make(0, body), make(1, empty)],
+        };
+        let bars = history
+            .replay(
+                &security,
+                mapping(),
+                from,
+                to,
+                ReplayAvailability::AssumedDelayNs(5),
+            )
+            .unwrap();
+        assert_eq!(bars[0].ts_init.as_u64(), bars[0].ts_event.as_u64() + 5);
         #[cfg(unix)]
         {
             let dir = tempfile::tempdir().unwrap();
-            let hash = history.persist(dir.path(), &security, mapping(), from, to).unwrap();
-            assert_eq!(history.persist(dir.path(), &security, mapping(), from, to).unwrap(), hash);
-            let loaded = IssHistory::load(dir.path(), &hash, &security, mapping(), from, to).unwrap();
+            let hash = history
+                .persist(dir.path(), &security, mapping(), from, to)
+                .unwrap();
+            assert_eq!(
+                history
+                    .persist(dir.path(), &security, mapping(), from, to)
+                    .unwrap(),
+                hash
+            );
+            let loaded =
+                IssHistory::load(dir.path(), &hash, &security, mapping(), from, to).unwrap();
             assert_eq!(loaded.bars, history.bars);
             assert_eq!(loaded.pages.len(), history.pages.len());
             for (actual, expected) in loaded.pages.iter().zip(&history.pages) {
@@ -693,29 +1134,45 @@ mod tests {
             assert!(IssHistory::load(dir.path(), &hash, &wrong, mapping(), from, to).is_err());
             let mut wrong_mapping = mapping();
             wrong_mapping.volume_multiplier = Decimal::ONE;
-            assert!(IssHistory::load(dir.path(), &hash, &security, wrong_mapping, from, to).is_err());
-            assert!(IssHistory::load(dir.path(), "../invalid", &security, mapping(), from, to).is_err());
+            assert!(
+                IssHistory::load(dir.path(), &hash, &security, wrong_mapping, from, to).is_err()
+            );
+            assert!(
+                IssHistory::load(dir.path(), "../invalid", &security, mapping(), from, to).is_err()
+            );
             let target = dir.path().join(format!("{hash}.isshist"));
             std::fs::write(&target, b"broken").unwrap();
             assert!(IssHistory::load(dir.path(), &hash, &security, mapping(), from, to).is_err());
-            assert!(history.persist(dir.path(), &security, mapping(), from, to).is_err());
+            assert!(
+                history
+                    .persist(dir.path(), &security, mapping(), from, to)
+                    .is_err()
+            );
             assert_eq!(std::fs::read(target).unwrap(), b"broken");
         }
         let mut incomplete = history.clone();
         incomplete.pages.pop();
-        assert!(incomplete.replay(&security, mapping(), from, to, ReplayAvailability::Observed).is_err());
+        assert!(
+            incomplete
+                .replay(&security, mapping(), from, to, ReplayAvailability::Observed)
+                .is_err()
+        );
         history.pages[0].bytes.push(b' ');
-        assert!(history.replay(&security,mapping(),from,to,ReplayAvailability::Observed).is_err());
+        assert!(
+            history
+                .replay(&security, mapping(), from, to, ReplayAvailability::Observed)
+                .is_err()
+        );
     }
 
-    #[test]
+    #[rstest::rstest]
     fn maps_moscow_wall_clock() {
         let expected: Timestamp = "2025-02-03T07:00:00Z".parse().unwrap();
         assert_eq!(moscow_timestamp("2025-02-03 10:00:00").unwrap(), expected);
         assert!(moscow_timestamp("2013-10-27 02:30:00").is_err());
     }
 
-    #[test]
+    #[rstest::rstest]
     fn parses_decimal_without_float_roundtrip() {
         let value: Value = serde_json::from_str("12345678.123456789").unwrap();
         assert_eq!(decimal(&value).unwrap().to_string(), "12345678.123456789");

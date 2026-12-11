@@ -20,7 +20,11 @@ use anyhow::Context;
 #[cfg(feature = "defi")]
 use nautilus_common::defi::cache::InstrumentMigration;
 use nautilus_common::{
-    cache::{CacheSnapshotRef, execution_fact_storage_key_for, database::{CacheOrderIndexes, POSITION_OMS_KEY_PREFIX}},
+    cache::{
+        CacheSnapshotRef,
+        database::{CacheOrderIndexes, POSITION_OMS_KEY_PREFIX},
+        execution_fact_storage_key_for,
+    },
     signal::Signal,
 };
 use nautilus_model::{
@@ -41,7 +45,10 @@ use nautilus_model::{
     },
     orders::{Order, OrderAny},
     position::{Position, PositionReplayEvent},
-    reports::{ExecutionFeeCorrectionDraft, ExecutionFeeCorrectionFact, ExecutionFillFact, FillCommission, deferred_execution_fee_key},
+    reports::{
+        ExecutionFeeCorrectionDraft, ExecutionFeeCorrectionFact, ExecutionFillFact, FillCommission,
+        deferred_execution_fee_key,
+    },
     types::{Currency, Money},
 };
 #[cfg(feature = "defi")]
@@ -86,9 +93,12 @@ const FEE_CORRECTION_STAGE_PREFIX: &str = "execution.fee_correction.stage.v1:";
 const FEE_CORRECTION_FACT_PREFIX: &str = "execution.fee_correction.fact.v1:";
 
 fn reserved_fee_correction_key(key: &str) -> bool {
-    [FEE_CORRECTION_STAGE_PREFIX, FEE_CORRECTION_FACT_PREFIX].iter()
-        .any(|prefix| key.starts_with(*prefix)
-            || scoped_general_key(key).is_some_and(|logical| logical.starts_with(*prefix)))
+    [FEE_CORRECTION_STAGE_PREFIX, FEE_CORRECTION_FACT_PREFIX]
+        .iter()
+        .any(|prefix| {
+            key.starts_with(*prefix)
+                || scoped_general_key(key).is_some_and(|logical| logical.starts_with(*prefix))
+        })
 }
 
 macro_rules! select_instruments {
@@ -214,18 +224,24 @@ impl DatabaseQueries {
     ///
     /// Returns an error if the INSERT or UPDATE operation fails.
     pub async fn add(pool: &PgPool, key: String, value: Vec<u8>) -> anyhow::Result<()> {
-        anyhow::ensure!(!reserved_fee_correction_key(&key),
-            "fee correction records require the dedicated transactional path");
+        anyhow::ensure!(
+            !reserved_fee_correction_key(&key),
+            "fee correction records require the dedicated transactional path"
+        );
+
         if let Some(logical_key) = scoped_general_key(&key)
             && logical_key.starts_with("execution.fact_index.v2:")
         {
             let mut transaction = pool.begin().await?;
-            Self::advance_execution_fact(&mut transaction, &key, logical_key, &value, false).await?;
+            Self::advance_execution_fact(&mut transaction, &key, logical_key, &value, false)
+                .await?;
             transaction.commit().await?;
             return Ok(());
         }
-        anyhow::ensure!(!key.starts_with("execution.fact_index.v2:"),
-            "execution facts require trader-scoped storage");
+        anyhow::ensure!(
+            !key.starts_with("execution.fact_index.v2:"),
+            "execution facts require trader-scoped storage"
+        );
         Self::upsert_general(pool, &key, &value).await
     }
 
@@ -240,8 +256,11 @@ impl DatabaseQueries {
     ) -> anyhow::Result<()> {
         let (client, fact): (ClientId, ExecutionFillFact) = serde_json::from_slice(value)?;
         fact.validate()?;
-        anyhow::ensure!(execution_fact_storage_key_for(fact.account_id, fact.instrument_id, fact.trade_id)
-            == logical_key, "execution fact storage identity mismatch");
+        anyhow::ensure!(
+            execution_fact_storage_key_for(fact.account_id, fact.instrument_id, fact.trade_id)
+                == logical_key,
+            "execution fact storage identity mismatch"
+        );
 
         let inserted = sqlx::query(
             "INSERT INTO general (id, value) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
@@ -250,24 +269,37 @@ impl DatabaseQueries {
         .bind(value)
         .execute(&mut **transaction)
         .await?;
+
         if inserted.rows_affected() == 0 {
-            let previous: Vec<u8> = sqlx::query_scalar(
-                "SELECT value FROM general WHERE id = $1 FOR UPDATE",
-            )
-            .bind(key)
-            .fetch_one(&mut **transaction)
-            .await?;
-            let (prior_client, prior): (ClientId, ExecutionFillFact) = serde_json::from_slice(&previous)?;
+            let previous: Vec<u8> =
+                sqlx::query_scalar("SELECT value FROM general WHERE id = $1 FOR UPDATE")
+                    .bind(key)
+                    .fetch_one(&mut **transaction)
+                    .await?;
+            let (prior_client, prior): (ClientId, ExecutionFillFact) =
+                serde_json::from_slice(&previous)?;
             prior.validate()?;
-            anyhow::ensure!(execution_fact_storage_key_for(prior.account_id, prior.instrument_id, prior.trade_id)
-                == logical_key && prior_client == client && prior.same_execution(&fact),
-                "retained execution identity or source changed");
+            anyhow::ensure!(
+                execution_fact_storage_key_for(
+                    prior.account_id,
+                    prior.instrument_id,
+                    prior.trade_id
+                ) == logical_key
+                    && prior_client == client
+                    && prior.same_execution(&fact),
+                "retained execution identity or source changed"
+            );
 
             let advances = prior.commission.advances_to(fact.commission)?;
-            anyhow::ensure!(!advances || fact.ts_init >= prior.ts_init,
-                "stale execution commission transition");
-            anyhow::ensure!(!require_authoritative || advances || prior == fact,
-                "durable execution authority differs from proposed state; reload canonical facts");
+            anyhow::ensure!(
+                !advances || fact.ts_init >= prior.ts_init,
+                "stale execution commission transition"
+            );
+            anyhow::ensure!(
+                !require_authoritative || advances || prior == fact,
+                "durable execution authority differs from proposed state; reload canonical facts"
+            );
+
             if advances {
                 sqlx::query("UPDATE general SET value = $2 WHERE id = $1")
                     .bind(key)
@@ -290,12 +322,24 @@ impl DatabaseQueries {
         batch: &nautilus_common::messages::execution::ExecutionFactBatch,
     ) -> anyhow::Result<()> {
         batch.validate()?;
-        let mut rows = batch.facts.iter().map(|fact| {
-            (execution_fact_storage_key_for(fact.account_id, fact.instrument_id, fact.trade_id), fact)
-        }).collect::<Vec<_>>();
+        let mut rows = batch
+            .facts
+            .iter()
+            .map(|fact| {
+                (
+                    execution_fact_storage_key_for(
+                        fact.account_id,
+                        fact.instrument_id,
+                        fact.trade_id,
+                    ),
+                    fact,
+                )
+            })
+            .collect::<Vec<_>>();
         rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let prefix = trader_general_key_prefix(trader_id);
         let mut transaction = pool.begin().await?;
+
         for (logical, fact) in rows {
             let key = format!("{prefix}{logical}");
             let value = serde_json::to_vec(&(batch.client_id, fact))?;
@@ -328,11 +372,16 @@ impl DatabaseQueries {
     ///
     /// Returns an error if the database operation fails.
     pub async fn delete(pool: &PgPool, key: &str) -> anyhow::Result<()> {
-        anyhow::ensure!(!key.starts_with("execution.fact_index.v2:")
-            && !scoped_general_key(key).is_some_and(|logical| logical.starts_with("execution.fact_index.v2:")),
-            "retained execution facts cannot be deleted individually");
-        anyhow::ensure!(!reserved_fee_correction_key(key),
-            "fee correction records cannot be deleted individually");
+        anyhow::ensure!(
+            !key.starts_with("execution.fact_index.v2:")
+                && !scoped_general_key(key)
+                    .is_some_and(|logical| logical.starts_with("execution.fact_index.v2:")),
+            "retained execution facts cannot be deleted individually"
+        );
+        anyhow::ensure!(
+            !reserved_fee_correction_key(key),
+            "fee correction records cannot be deleted individually"
+        );
         Self::delete_general(pool, key).await
     }
 
@@ -631,7 +680,9 @@ impl DatabaseQueries {
             Some(InstrumentAny::Bond(bond)) => bond,
             _ => instrument_any,
         };
-        let info = if let Some(bond) = instrument_any.downcast_ref::<nautilus_model::instruments::Bond>() {
+        let info = if let Some(bond) =
+            instrument_any.downcast_ref::<nautilus_model::instruments::Bond>()
+        {
             Some(serde_json::to_string(bond)?)
         } else {
             instrument.info().map(serde_json::to_string).transpose()?
@@ -2149,6 +2200,7 @@ impl DatabaseQueries {
         for event in events {
             Self::insert_position_event(&mut transaction, event).await?;
         }
+
         if let Some(snapshot) = snapshot {
             Self::insert_position_snapshot(&mut transaction, snapshot).await?;
         } else {
@@ -2376,13 +2428,25 @@ impl DatabaseQueries {
         let positions = Self::load_positions_on(&mut transaction, &trader_id).await?;
         let accounts = Self::load_accounts_on(&mut transaction, &trader_id).await?;
         let orders = Self::load_orders_on(&mut transaction, &trader_id).await?;
-        let correction_prefix = format!("{}{FEE_CORRECTION_FACT_PREFIX}", trader_general_key_prefix(trader_id));
-        anyhow::ensure!(!general.iter().any(|row| row.id.starts_with(&correction_prefix)
-            || row.id.starts_with(FEE_CORRECTION_FACT_PREFIX))
-            && !accounts.iter().any(|account| account.events_ref().iter().any(|event|
-                event.info.as_ref().is_some_and(|info| info.contains_key(
-                    nautilus_model::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY)))),
-            "committed fee correction recovery is not activated; explicit reconciliation required");
+        let correction_prefix = format!(
+            "{}{FEE_CORRECTION_FACT_PREFIX}",
+            trader_general_key_prefix(trader_id)
+        );
+        anyhow::ensure!(
+            !general
+                .iter()
+                .any(|row| row.id.starts_with(&correction_prefix)
+                    || row.id.starts_with(FEE_CORRECTION_FACT_PREFIX))
+                && !accounts
+                    .iter()
+                    .any(|account| account.events_ref().iter().any(|event| event
+                        .info
+                        .as_ref()
+                        .is_some_and(|info| info.contains_key(
+                            nautilus_model::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY
+                        )))),
+            "committed fee correction recovery is not activated; explicit reconciliation required"
+        );
         let order_position =
             Self::load_index_order_position_on(&mut transaction, &trader_id).await?;
         let order_client =
@@ -2393,7 +2457,10 @@ impl DatabaseQueries {
             positions,
             accounts,
             orders,
-            order_indexes: CacheOrderIndexes { order_position, order_client },
+            order_indexes: CacheOrderIndexes {
+                order_position,
+                order_client,
+            },
         })
     }
 
@@ -2541,6 +2608,10 @@ impl DatabaseQueries {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep both database event encodings and their bindings together"
+    )]
     async fn insert_account_event(
         transaction: &mut Transaction<'_, Postgres>,
         account_event: AccountState,
@@ -2587,20 +2658,21 @@ impl DatabaseQueries {
 
         // Ordinary account writes must use the same lock as atomic fee
         // settlements, so they cannot race the predecessor verification.
-        let _: String = sqlx::query_scalar(
-            r#"SELECT id FROM "account" WHERE id = $1 FOR UPDATE"#,
-        )
-        .bind(account_event.account_id.to_string())
-        .fetch_one(&mut **transaction)
-        .await?;
+        let _: String = sqlx::query_scalar(r#"SELECT id FROM "account" WHERE id = $1 FOR UPDATE"#)
+            .bind(account_event.account_id.to_string())
+            .fetch_one(&mut **transaction)
+            .await?;
 
         // Fee receipts belong exclusively to the atomic settlement path.
         // A subsequent publication of the exact committed event is harmless;
         // an ordinary queued write must never introduce or change a receipt.
-        let has_fee_metadata = account_event.info.as_ref().is_some_and(|info|
+        let has_fee_metadata = account_event.info.as_ref().is_some_and(|info| {
             info.contains_key("execution.deferred_fee.v1")
                 || info.contains_key("execution.deferred_fee.previous_event")
-                || info.contains_key(nautilus_model::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY));
+                || info
+                    .contains_key(nautilus_model::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY)
+        });
+
         if !append_only && has_fee_metadata {
             let existing = sqlx::query_as::<_, AccountEventRow>(
                 r#"SELECT * FROM "account_event" WHERE id = $1
@@ -2611,9 +2683,13 @@ impl DatabaseQueries {
             .bind(trader_id.to_string())
             .fetch_optional(&mut **transaction)
             .await?;
-            let existing = existing.context("fee receipt requires atomic settlement")?.0;
-            anyhow::ensure!(serde_json::to_value(&existing)? == event,
-                "ordinary account write conflicts with committed fee receipt");
+            let existing = existing
+                .context("fee receipt requires atomic settlement")?
+                .0;
+            anyhow::ensure!(
+                serde_json::to_value(&existing)? == event,
+                "ordinary account write conflicts with committed fee receipt"
+            );
             return Ok(());
         }
 
@@ -2670,6 +2746,10 @@ impl DatabaseQueries {
     ///
     /// # Errors
     /// Rejects invalid ownership or any failed write or commit.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep the complete atomic fee settlement sequence visible in one transaction"
+    )]
     pub async fn commit_fee_settlement(
         pool: &PgPool,
         trader_id: &TraderId,
@@ -2677,25 +2757,41 @@ impl DatabaseQueries {
         positions: Vec<PositionSnapshot>,
         previous_positions: Vec<PositionSnapshot>,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(positions.len() == previous_positions.len(),
-            "missing fee settlement predecessor snapshots");
-        anyhow::ensure!(!account_event.is_reported && account_event.info.as_ref()
-            .is_some_and(|info| info.contains_key("execution.deferred_fee.v1")),
-            "missing calculated fee receipt");
-        anyhow::ensure!(!positions.is_empty() && positions.iter().all(|position|
-            position.account_id == account_event.account_id && position.trader_id == *trader_id),
-            "invalid fee settlement position ownership");
+        anyhow::ensure!(
+            positions.len() == previous_positions.len(),
+            "missing fee settlement predecessor snapshots"
+        );
+        anyhow::ensure!(
+            !account_event.is_reported
+                && account_event
+                    .info
+                    .as_ref()
+                    .is_some_and(|info| info.contains_key("execution.deferred_fee.v1")),
+            "missing calculated fee receipt"
+        );
+        anyhow::ensure!(
+            !positions.is_empty()
+                && positions
+                    .iter()
+                    .all(|position| position.account_id == account_event.account_id
+                        && position.trader_id == *trader_id),
+            "invalid fee settlement position ownership"
+        );
         let mut transaction = pool.begin().await?;
         // Serialize fee postings for the same account, including across writer
         // connections. Refuse to create a settlement for an unknown account.
-        let account_exists: Option<String> = sqlx::query_scalar(
-            r#"SELECT id FROM "account" WHERE id = $1 FOR UPDATE"#,
-        )
-        .bind(account_event.account_id.to_string())
-        .fetch_optional(&mut *transaction)
-        .await?;
-        anyhow::ensure!(account_exists.is_some(), "missing persisted fee settlement account");
-        let expected_previous = account_event.info.as_ref()
+        let account_exists: Option<String> =
+            sqlx::query_scalar(r#"SELECT id FROM "account" WHERE id = $1 FOR UPDATE"#)
+                .bind(account_event.account_id.to_string())
+                .fetch_optional(&mut *transaction)
+                .await?;
+        anyhow::ensure!(
+            account_exists.is_some(),
+            "missing persisted fee settlement account"
+        );
+        let expected_previous = account_event
+            .info
+            .as_ref()
             .and_then(|info| info.get("execution.deferred_fee.previous_event"))
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("missing fee settlement account state anchor"))?;
@@ -2713,15 +2809,21 @@ impl DatabaseQueries {
         .bind(trader_id.to_string())
         .fetch_all(&mut *transaction)
         .await?;
-        anyhow::ensure!(latest.len() == 1 && latest[0] == expected_previous,
-            "stale or ambiguous fee settlement account state; reload canonical history");
-        let receipt = account_event.info.as_ref()
+        anyhow::ensure!(
+            latest.len() == 1 && latest[0] == expected_previous,
+            "stale or ambiguous fee settlement account state; reload canonical history"
+        );
+        let receipt = account_event
+            .info
+            .as_ref()
             .and_then(|info| info.get("execution.deferred_fee.v1"))
             .ok_or_else(|| anyhow::anyhow!("missing fee receipt"))?;
         let (execution_key, fee): (String, nautilus_model::types::Money) =
             serde_json::from_value(receipt.clone())?;
-        anyhow::ensure!(!execution_key.is_empty() && execution_key.len() <= 4096,
-            "invalid fee settlement execution identity");
+        anyhow::ensure!(
+            !execution_key.is_empty() && execution_key.len() <= 4096,
+            "invalid fee settlement execution identity"
+        );
         // Reject already committed identities rather than replacing a balance
         // with a potentially stale snapshot. Recovery must reload the receipt
         // and canonical account before attempting another settlement.
@@ -2736,7 +2838,8 @@ impl DatabaseQueries {
         .bind(&execution_key)
         .fetch_all(&mut *transaction)
         .await?;
-        for value in prior {
+
+        if let Some(value) = prior.into_iter().next() {
             let (_, existing_fee): (String, nautilus_model::types::Money) =
                 serde_json::from_str(&value)?;
             anyhow::ensure!(existing_fee == fee, "conflicting persisted fee receipt");
@@ -2744,31 +2847,43 @@ impl DatabaseQueries {
         }
         // Reconstruct from the actual durable account history under the
         // account lock, not from caller-provided balance snapshots.
-        let events = Self::load_account_events_on(
-            &mut transaction, &account_event.account_id, trader_id,
-        ).await?;
+        let events =
+            Self::load_account_events_on(&mut transaction, &account_event.account_id, trader_id)
+                .await?;
         let persisted = AccountAny::from_events(&events)?;
         persisted.validate_deferred_fee_event(&account_event)?;
-        Self::validate_fee_position_predecessors(&mut transaction, trader_id, &positions, &previous_positions).await?;
+        Self::validate_fee_position_predecessors(
+            &mut transaction,
+            trader_id,
+            &positions,
+            &previous_positions,
+        )
+        .await?;
         Self::validate_fee_execution(
-            &mut transaction, trader_id, account_event.account_id, &execution_key, Some(fee),
-            &positions, &previous_positions,
-        ).await?;
+            &mut transaction,
+            trader_id,
+            account_event.account_id,
+            &execution_key,
+            Some(fee),
+            &positions,
+            &previous_positions,
+        )
+        .await?;
         let event_id = account_event.event_id.to_string();
         let account_id = account_event.account_id.to_string();
         // A fee receipt must be append-only, not an update of an older event.
-        let event_exists: bool = sqlx::query_scalar(
-            r#"SELECT EXISTS(SELECT 1 FROM "account_event" WHERE id = $1)"#,
-        )
-        .bind(&event_id)
-        .fetch_one(&mut *transaction)
-        .await?;
+        let event_exists: bool =
+            sqlx::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "account_event" WHERE id = $1)"#)
+                .bind(&event_id)
+                .fetch_one(&mut *transaction)
+                .await?;
         anyhow::ensure!(!event_exists, "fee settlement event ID already exists");
 
         Self::insert_account_event(&mut transaction, account_event, trader_id, true).await?;
         for position in positions {
             Self::insert_position_snapshot(&mut transaction, position).await?;
         }
+
         if let Err(error) = transaction.commit().await {
             // A transport error is not proof of rollback. Probe the durable
             // receipt on another connection, but never publish stale local
@@ -2786,15 +2901,20 @@ impl DatabaseQueries {
             .fetch_optional(pool)
             .await;
             let outcome = match receipt {
-                Ok(Some(value)) => match serde_json::from_str::<(String, nautilus_model::types::Money)>(&value) {
-                    Ok((key, stored_fee)) if key == execution_key && stored_fee == fee =>
-                        "matching durable receipt found",
-                    _ => "conflicting durable receipt found",
-                },
+                Ok(Some(value)) => {
+                    match serde_json::from_str::<(String, nautilus_model::types::Money)>(&value) {
+                        Ok((key, stored_fee)) if key == execution_key && stored_fee == fee => {
+                            "matching durable receipt found"
+                        }
+                        _ => "conflicting durable receipt found",
+                    }
+                }
                 Ok(None) => "receipt not observed; rollback not established",
                 Err(_) => "receipt lookup failed",
             };
-            anyhow::bail!("fee settlement COMMIT failed: {error}; {outcome}; reload canonical state before retry");
+            anyhow::bail!(
+                "fee settlement COMMIT failed: {error}; {outcome}; reload canonical state before retry"
+            );
         }
         Ok(())
     }
@@ -2802,6 +2922,10 @@ impl DatabaseQueries {
     // Tie both cash and position-only settlement to one original execution
     // and a durable authoritative final fee from the registered execution client.
     // The snapshots have already passed canonical replay and predecessor checks.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validate all persisted evidence against the same locked SQL cut"
+    )]
     async fn validate_fee_execution(
         transaction: &mut Transaction<'_, Postgres>,
         trader_id: &TraderId,
@@ -2812,62 +2936,99 @@ impl DatabaseQueries {
         previous_positions: &[PositionSnapshot],
     ) -> anyhow::Result<()> {
         let mut fragments = Vec::<OrderFilled>::with_capacity(2);
+
         for (replacement, previous) in positions.iter().zip(previous_positions) {
             let previous: Position = serde_json::from_value(
-                previous.replay_state.clone().context("missing predecessor replay")?,
+                previous
+                    .replay_state
+                    .clone()
+                    .context("missing predecessor replay")?,
             )?;
             let replacement: Position = serde_json::from_value(
-                replacement.replay_state.clone().context("missing replacement replay")?,
+                replacement
+                    .replay_state
+                    .clone()
+                    .context("missing replacement replay")?,
             )?;
             let mut covered = false;
-            for (prior, proposed) in previous.replay_events.iter().zip(replacement.replay_events.iter()) {
+
+            for (prior, proposed) in previous
+                .replay_events
+                .iter()
+                .zip(replacement.replay_events.iter())
+            {
                 let (PositionReplayEvent::Filled(prior), PositionReplayEvent::Filled(proposed)) =
-                    (prior, proposed) else { continue; };
-                let matches_key = deferred_execution_fee_key(proposed.instrument_id, proposed.trade_id)
-                    == execution_key;
-                anyhow::ensure!(prior.commission == proposed.commission || matches_key,
-                    "cash fee transaction modifies an unrelated execution commission");
+                    (prior, proposed)
+                else {
+                    continue;
+                };
+                let matches_key =
+                    deferred_execution_fee_key(proposed.instrument_id, proposed.trade_id)
+                        == execution_key;
+                anyhow::ensure!(
+                    prior.commission == proposed.commission || matches_key,
+                    "cash fee transaction modifies an unrelated execution commission"
+                );
+
                 if matches_key {
-                    anyhow::ensure!(proposed.account_id == account_id
-                        && proposed.trader_id == *trader_id
-                        && proposed.last_qty.non_zero() && proposed.commission.is_some(),
-                        "invalid cash fee position fragment");
-                    anyhow::ensure!(fragments.len() < 2,
-                        "ambiguous cash fee execution fragments");
+                    anyhow::ensure!(
+                        proposed.account_id == account_id
+                            && proposed.trader_id == *trader_id
+                            && proposed.last_qty.non_zero()
+                            && proposed.commission.is_some(),
+                        "invalid cash fee position fragment"
+                    );
+                    anyhow::ensure!(
+                        fragments.len() < 2,
+                        "ambiguous cash fee execution fragments"
+                    );
                     covered = true;
                     fragments.push(proposed.clone());
                 }
             }
-            anyhow::ensure!(covered, "cash fee transaction contains an unrelated position");
+            anyhow::ensure!(
+                covered,
+                "cash fee transaction contains an unrelated position"
+            );
         }
-        let first = fragments.first().context("missing cash fee execution fragments")?;
-        let events = Self::load_order_events_on(
-            transaction, &first.client_order_id, trader_id,
-        ).await?;
+        let first = fragments
+            .first()
+            .context("missing cash fee execution fragments")?;
+        let events =
+            Self::load_order_events_on(transaction, &first.client_order_id, trader_id).await?;
         let mut sources = events.iter().filter_map(|event| match event {
             OrderEventAny::Filled(fill) if fill.trade_id == first.trade_id => Some(fill),
             _ => None,
         });
-        let source = sources.next().context("missing original persisted cash fee execution")?;
-        anyhow::ensure!(sources.next().is_none()
-            && !events.iter().any(|event| matches!(event, OrderEventAny::FillVoided(voided)
+        let source = sources
+            .next()
+            .context("missing original persisted cash fee execution")?;
+        anyhow::ensure!(
+            sources.next().is_none()
+                && !events
+                    .iter()
+                    .any(|event| matches!(event, OrderEventAny::FillVoided(voided)
                 if voided.trade_id == first.trade_id)),
-            "ambiguous or voided original cash fee execution");
-        anyhow::ensure!(source.commission.is_none() && source.account_id == account_id
-            && source.trader_id == *trader_id
-            && deferred_execution_fee_key(source.instrument_id, source.trade_id) == execution_key,
-            "cash fee receipt does not identify an originally uncommissioned execution");
-        let logical_key = execution_fact_storage_key_for(account_id, source.instrument_id, source.trade_id);
+            "ambiguous or voided original cash fee execution"
+        );
+        anyhow::ensure!(
+            source.commission.is_none()
+                && source.account_id == account_id
+                && source.trader_id == *trader_id
+                && deferred_execution_fee_key(source.instrument_id, source.trade_id)
+                    == execution_key,
+            "cash fee receipt does not identify an originally uncommissioned execution"
+        );
+        let logical_key =
+            execution_fact_storage_key_for(account_id, source.instrument_id, source.trade_id);
         let storage_key = format!("{}{logical_key}", trader_general_key_prefix(*trader_id));
-        let stored: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT value FROM general WHERE id = $1 FOR UPDATE",
-        )
-        .bind(storage_key)
-        .fetch_optional(&mut **transaction)
-        .await?;
-        let (client, fact): (ClientId, ExecutionFillFact) = serde_json::from_slice(
-            &stored.context("missing durable final execution fact")?,
-        )?;
+        let stored: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT value FROM general WHERE id = $1 FOR UPDATE")
+                .bind(storage_key)
+                .fetch_optional(&mut **transaction)
+                .await?;
+        let (client, fact): (ClientId, ExecutionFillFact) =
+            serde_json::from_slice(&stored.context("missing durable final execution fact")?)?;
         fact.validate()?;
         let clients: Vec<String> = sqlx::query_scalar(
             r#"SELECT DISTINCT client_id FROM "order_event"
@@ -2877,60 +3038,85 @@ impl DatabaseQueries {
         .bind(source.client_order_id.to_string())
         .fetch_all(&mut **transaction)
         .await?;
-        anyhow::ensure!(clients.len() == 1 && clients[0] == client.to_string(),
-            "durable execution fact has conflicting client ownership");
-        anyhow::ensure!(fact.account_id == source.account_id
-            && fact.instrument_id == source.instrument_id
-            && fact.venue_order_id == source.venue_order_id
-            && fact.trade_id == source.trade_id
-            && fact.client_order_id.is_none_or(|id| id == source.client_order_id)
-            && fact.order_side == source.order_side
-            && fact.last_qty == source.last_qty
-            && fact.last_px == source.last_px
-            && fact.ts_event == source.ts_event,
-            "durable execution fact conflicts with original execution");
+        anyhow::ensure!(
+            clients.len() == 1 && clients[0] == client.to_string(),
+            "durable execution fact has conflicting client ownership"
+        );
+        anyhow::ensure!(
+            fact.account_id == source.account_id
+                && fact.instrument_id == source.instrument_id
+                && fact.venue_order_id == source.venue_order_id
+                && fact.trade_id == source.trade_id
+                && fact
+                    .client_order_id
+                    .is_none_or(|id| id == source.client_order_id)
+                && fact.order_side == source.order_side
+                && fact.last_qty == source.last_qty
+                && fact.last_px == source.last_px
+                && fact.ts_event == source.ts_event,
+            "durable execution fact conflicts with original execution"
+        );
         let FillCommission::Final(fee) = fact.commission else {
             anyhow::bail!("durable execution fact has no final commission");
         };
-        anyhow::ensure!(cash_fee.is_none_or(|amount| amount == fee),
-            "cash fee amount differs from authoritative execution fact");
+        anyhow::ensure!(
+            cash_fee.is_none_or(|amount| amount == fee),
+            "cash fee amount differs from authoritative execution fact"
+        );
+
         for fragment in &fragments {
-            anyhow::ensure!(fragment.account_id == source.account_id
-                && fragment.trader_id == source.trader_id
-                && fragment.strategy_id == source.strategy_id
-                && fragment.instrument_id == source.instrument_id
-                && fragment.client_order_id == source.client_order_id
-                && fragment.venue_order_id == source.venue_order_id
-                && fragment.trade_id == source.trade_id
-                && fragment.order_side == source.order_side
-                && fragment.order_type == source.order_type
-                && fragment.last_px == source.last_px
-                && fragment.currency == source.currency
-                && fragment.ts_event == source.ts_event,
-                "cash fee fragment identity differs from original execution");
+            anyhow::ensure!(
+                fragment.account_id == source.account_id
+                    && fragment.trader_id == source.trader_id
+                    && fragment.strategy_id == source.strategy_id
+                    && fragment.instrument_id == source.instrument_id
+                    && fragment.client_order_id == source.client_order_id
+                    && fragment.venue_order_id == source.venue_order_id
+                    && fragment.trade_id == source.trade_id
+                    && fragment.order_side == source.order_side
+                    && fragment.order_type == source.order_type
+                    && fragment.last_px == source.last_px
+                    && fragment.currency == source.currency
+                    && fragment.ts_event == source.ts_event,
+                "cash fee fragment identity differs from original execution"
+            );
         }
+
         match fragments.as_slice() {
             [only] => {
-                anyhow::ensure!(only.event_id == source.event_id
-                    && only.last_qty == source.last_qty && only.commission == Some(fee),
-                    "cash fee differs from original execution commission or quantity");
+                anyhow::ensure!(
+                    only.event_id == source.event_id
+                        && only.last_qty == source.last_qty
+                        && only.commission == Some(fee),
+                    "cash fee differs from original execution commission or quantity"
+                );
             }
             [a, b] => {
-                let (closing, opening) = if a.event_id == source.event_id { (a, b) } else { (b, a) };
-                anyhow::ensure!(closing.event_id == source.event_id
-                    && opening.causation_id == Some(source.event_id)
-                    && opening.event_id != closing.event_id,
-                    "cash fee flip lacks unique execution provenance");
+                let (closing, opening) = if a.event_id == source.event_id {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                anyhow::ensure!(
+                    closing.event_id == source.event_id
+                        && opening.causation_id == Some(source.event_id)
+                        && opening.event_id != closing.event_id,
+                    "cash fee flip lacks unique execution provenance"
+                );
                 let mut charged = source.clone();
                 charged.commission = Some(fee);
                 let (expected_closing, expected_opening) = charged.split_for_position_flip(
-                    closing.last_qty, opening.position_id, opening.event_id,
+                    closing.last_qty,
+                    opening.position_id,
+                    opening.event_id,
                 )?;
-                anyhow::ensure!(closing.last_qty == expected_closing.last_qty
-                    && opening.last_qty == expected_opening.last_qty
-                    && closing.commission == expected_closing.commission
-                    && opening.commission == expected_opening.commission,
-                    "cash fee differs from native position fee allocation");
+                anyhow::ensure!(
+                    closing.last_qty == expected_closing.last_qty
+                        && opening.last_qty == expected_opening.last_qty
+                        && closing.commission == expected_closing.commission
+                        && opening.commission == expected_opening.commission,
+                    "cash fee differs from native position fee allocation"
+                );
             }
             _ => anyhow::bail!("missing or ambiguous cash fee execution fragments"),
         }
@@ -2944,30 +3130,49 @@ impl DatabaseQueries {
         positions: &[PositionSnapshot],
         previous_positions: &[PositionSnapshot],
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(!positions.is_empty() && positions.len() == previous_positions.len(),
-            "missing fee settlement predecessor snapshots");
+        type FeeSettlementPredecessor = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<serde_json::Value>,
+        );
+
+        anyhow::ensure!(
+            !positions.is_empty() && positions.len() == previous_positions.len(),
+            "missing fee settlement predecessor snapshots"
+        );
         // Acquire position row locks in a stable order across concurrent settlements.
         // Keep each replacement paired with its original predecessor snapshot.
         let mut pairs: Vec<_> = positions.iter().zip(previous_positions).collect();
         pairs.sort_unstable_by_key(|(position, _)| position.position_id.to_string());
         let mut seen = std::collections::HashSet::new();
+
         for (position, previous) in pairs {
-            anyhow::ensure!(previous.position_id == position.position_id
-                && previous.account_id == position.account_id
-                && previous.trader_id == position.trader_id
-                && position.trader_id == *trader_id
-                && previous.instrument_id == position.instrument_id
-                && previous.strategy_id == position.strategy_id
-                && previous.quantity == position.quantity
-                && previous.signed_qty == position.signed_qty
-                && previous.side == position.side
-                && previous.ts_last == position.ts_last,
-                "fee settlement predecessor identity mismatch");
-            anyhow::ensure!(seen.insert(position.position_id),
-                "duplicate position in persisted fee settlement");
-            anyhow::ensure!(position.replay_state.is_some(),
-                "fee settlement requires complete serialized position replay state");
-            let current: Option<(String, String, String, String, String, String, Option<serde_json::Value>)> = sqlx::query_as(
+            anyhow::ensure!(
+                previous.position_id == position.position_id
+                    && previous.account_id == position.account_id
+                    && previous.trader_id == position.trader_id
+                    && position.trader_id == *trader_id
+                    && previous.instrument_id == position.instrument_id
+                    && previous.strategy_id == position.strategy_id
+                    && previous.quantity == position.quantity
+                    && previous.signed_qty == position.signed_qty
+                    && previous.side == position.side
+                    && previous.ts_last == position.ts_last,
+                "fee settlement predecessor identity mismatch"
+            );
+            anyhow::ensure!(
+                seen.insert(position.position_id),
+                "duplicate position in persisted fee settlement"
+            );
+            anyhow::ensure!(
+                position.replay_state.is_some(),
+                "fee settlement requires complete serialized position replay state"
+            );
+            let current: Option<FeeSettlementPredecessor> = sqlx::query_as(
                 r#"SELECT account_id, instrument_id, strategy_id, quantity, ts_last, signed_qty::text, replay_state
                     FROM "position" WHERE id = $1 AND trader_id = $2 FOR UPDATE"#,
             )
@@ -2975,30 +3180,43 @@ impl DatabaseQueries {
             .bind(trader_id.to_string())
             .fetch_optional(&mut **transaction)
             .await?;
-            let Some((owner, instrument, strategy, quantity, ts_last, signed_qty, replay_state)) = current else {
+            let Some((owner, instrument, strategy, quantity, ts_last, signed_qty, replay_state)) =
+                current
+            else {
                 anyhow::bail!("missing persisted fee settlement position");
             };
-            anyhow::ensure!(owner == position.account_id.to_string()
-                && instrument == position.instrument_id.to_string()
-                && strategy == position.strategy_id.to_string(),
-                "foreign persisted fee settlement position");
-            anyhow::ensure!(quantity == position.quantity.to_string()
-                && ts_last == position.ts_last.to_string()
-                && signed_qty.parse::<rust_decimal::Decimal>()? == position.signed_qty,
-                "stale fee settlement position exposure or event timestamp");
-            anyhow::ensure!(previous.replay_state.is_some()
-                && replay_state == previous.replay_state,
-                "stale or missing persisted predecessor replay state; reload canonical position");
+            anyhow::ensure!(
+                owner == position.account_id.to_string()
+                    && instrument == position.instrument_id.to_string()
+                    && strategy == position.strategy_id.to_string(),
+                "foreign persisted fee settlement position"
+            );
+            anyhow::ensure!(
+                quantity == position.quantity.to_string()
+                    && ts_last == position.ts_last.to_string()
+                    && signed_qty.parse::<rust_decimal::Decimal>()? == position.signed_qty,
+                "stale fee settlement position exposure or event timestamp"
+            );
+            anyhow::ensure!(
+                previous.replay_state.is_some() && replay_state == previous.replay_state,
+                "stale or missing persisted predecessor replay state; reload canonical position"
+            );
             let prior: Position = serde_json::from_value(
                 replay_state.context("missing persisted predecessor replay state")?,
             )?;
             let replacement: Position = serde_json::from_value(
-                position.replay_state.clone().context("missing replacement replay state")?,
+                position
+                    .replay_state
+                    .clone()
+                    .context("missing replacement replay state")?,
             )?;
             prior.validate_fee_replacement(&replacement)?;
-            let canonical = PositionSnapshot::from_replay_state(&replacement, position.unrealized_pnl);
-            anyhow::ensure!(serde_json::to_value(&canonical)? == serde_json::to_value(position)?,
-                "fee settlement snapshot disagrees with canonical replay state");
+            let canonical =
+                PositionSnapshot::from_replay_state(&replacement, position.unrealized_pnl);
+            anyhow::ensure!(
+                serde_json::to_value(&canonical)? == serde_json::to_value(position)?,
+                "fee settlement snapshot disagrees with canonical replay state"
+            );
         }
         Ok(())
     }
@@ -3013,49 +3231,88 @@ impl DatabaseQueries {
         previous_positions: &[PositionSnapshot],
     ) -> anyhow::Result<()> {
         let mut target: Option<(AccountId, String)> = None;
+
         for (replacement, previous) in positions.iter().zip(previous_positions) {
             let previous: Position = serde_json::from_value(
-                previous.replay_state.clone().context("missing predecessor replay")?,
+                previous
+                    .replay_state
+                    .clone()
+                    .context("missing predecessor replay")?,
             )?;
             let replacement: Position = serde_json::from_value(
-                replacement.replay_state.clone().context("missing replacement replay")?,
+                replacement
+                    .replay_state
+                    .clone()
+                    .context("missing replacement replay")?,
             )?;
-            for (prior, proposed) in previous.replay_events.iter().zip(replacement.replay_events.iter()) {
+
+            for (prior, proposed) in previous
+                .replay_events
+                .iter()
+                .zip(replacement.replay_events.iter())
+            {
                 let (PositionReplayEvent::Filled(prior), PositionReplayEvent::Filled(proposed)) =
-                    (prior, proposed) else { continue; };
+                    (prior, proposed)
+                else {
+                    continue;
+                };
+
                 if prior.commission == proposed.commission {
                     continue;
                 }
-                let candidate = (proposed.account_id,
-                    deferred_execution_fee_key(proposed.instrument_id, proposed.trade_id));
-                anyhow::ensure!(target.as_ref().is_none_or(|known| known == &candidate),
-                    "position fee transaction modifies multiple executions");
+                let candidate = (
+                    proposed.account_id,
+                    deferred_execution_fee_key(proposed.instrument_id, proposed.trade_id),
+                );
+                anyhow::ensure!(
+                    target.as_ref().is_none_or(|known| known == &candidate),
+                    "position fee transaction modifies multiple executions"
+                );
                 target = Some(candidate);
             }
         }
+
         if let Some((account, key)) = target {
             Self::validate_fee_execution(
-                transaction, trader_id, account, &key, None, positions, previous_positions,
-            ).await?;
+                transaction,
+                trader_id,
+                account,
+                &key,
+                None,
+                positions,
+                previous_positions,
+            )
+            .await?;
         }
         Ok(())
     }
 
     // Scope the immutable stage by native order, not a caller-chosen hash.
     // Re-verifying the same contradiction must not create parallel stages.
-    fn fee_correction_stage_key(trader_id: TraderId, draft: &ExecutionFeeCorrectionDraft) -> String {
+    fn fee_correction_stage_key(
+        trader_id: TraderId,
+        draft: &ExecutionFeeCorrectionDraft,
+    ) -> String {
         let account = draft.account_id.to_string();
         let instrument = draft.instrument_id.to_string();
         let order = draft.client_order_id.to_string();
-        format!("{}{FEE_CORRECTION_STAGE_PREFIX}{}:{account}{}:{instrument}{}:{order}",
-            trader_general_key_prefix(trader_id), account.len(), instrument.len(), order.len())
+        format!(
+            "{}{FEE_CORRECTION_STAGE_PREFIX}{}:{account}{}:{instrument}{}:{order}",
+            trader_general_key_prefix(trader_id),
+            account.len(),
+            instrument.len(),
+            order.len()
+        )
     }
 
     // Unique per original execution, independent of evidence digest/order.
     // The immutable raw fact remains at its existing storage key.
     fn fee_correction_fact_key(trader_id: TraderId, fact: &ExecutionFillFact) -> String {
-        format!("{}{FEE_CORRECTION_FACT_PREFIX}{}", trader_general_key_prefix(trader_id),
-            execution_fact_storage_key_for(fact.account_id, fact.instrument_id, fact.trade_id))
+        format!(
+            "{}{FEE_CORRECTION_FACT_PREFIX}{}",
+            trader_general_key_prefix(trader_id),
+            execution_fact_storage_key_for(fact.account_id, fact.instrument_id, fact.trade_id)
+        )
     }
 
     /// Atomically retain the original native executions, facts, account
@@ -3077,10 +3334,14 @@ impl DatabaseQueries {
         // Obtain one consistent cut, including rows not yet materialized in a
         // caller's cache. Activation will still have to compare this cut again.
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *transaction).await?;
-        let prior_stage: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT value FROM general WHERE id = $1 FOR UPDATE",
-        ).bind(&key).fetch_optional(&mut *transaction).await?;
+            .execute(&mut *transaction)
+            .await?;
+        let prior_stage: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT value FROM general WHERE id = $1 FOR UPDATE")
+                .bind(&key)
+                .fetch_optional(&mut *transaction)
+                .await?;
+
         if let Some(bytes) = prior_stage {
             let stage: StagedExecutionFeeCorrection = serde_json::from_slice(&bytes)?;
             anyhow::ensure!(stage.draft == *draft, "conflicting staged fee correction");
@@ -3091,10 +3352,21 @@ impl DatabaseQueries {
 
         let stage = Self::prepare_fee_correction_cut(&mut transaction, trader_id, draft).await?;
         let bytes = serde_json::to_vec(&stage)?;
-        let inserted = sqlx::query("INSERT INTO general (id, value) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING")
-            .bind(&key).bind(bytes).execute(&mut *transaction).await?;
-        anyhow::ensure!(inserted.rows_affected() == 1, "concurrent fee correction staging; reload retained stage");
-        transaction.commit().await.context("fee correction staging commit uncertain; reload retained stage")?;
+        let inserted = sqlx::query(
+            "INSERT INTO general (id, value) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(&key)
+        .bind(bytes)
+        .execute(&mut *transaction)
+        .await?;
+        anyhow::ensure!(
+            inserted.rows_affected() == 1,
+            "concurrent fee correction staging; reload retained stage"
+        );
+        transaction
+            .commit()
+            .await
+            .context("fee correction staging commit uncertain; reload retained stage")?;
         Ok(stage)
     }
 
@@ -3114,7 +3386,8 @@ impl DatabaseQueries {
         draft.validate()?;
         let mut transaction = pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *transaction).await?;
+            .execute(&mut *transaction)
+            .await?;
         let stage = Self::revalidate_fee_correction_cut(&mut transaction, trader_id, draft).await?;
         transaction.commit().await?;
         Ok(stage)
@@ -3222,13 +3495,16 @@ impl DatabaseQueries {
         draft.validate()?;
         let mut transaction = pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
-            .execute(&mut *transaction).await?;
-        let result = Self::write_staged_fee_correction(
-            &mut transaction, trader_id, draft, ts_init,
-        ).await;
+            .execute(&mut *transaction)
+            .await?;
+        let result =
+            Self::write_staged_fee_correction(&mut transaction, trader_id, draft, ts_init).await;
         // Never commit this path. In particular, a successful readback is
         // not permission to publish corrected state or clear quarantine.
-        transaction.rollback().await.context("fee correction rehearsal rollback not acknowledged")?;
+        transaction
+            .rollback()
+            .await
+            .context("fee correction rehearsal rollback not acknowledged")?;
         result
     }
 
@@ -3239,10 +3515,15 @@ impl DatabaseQueries {
         ts_init: nautilus_core::UnixNanos,
     ) -> anyhow::Result<AccountState> {
         let stage = Self::revalidate_fee_correction_cut(transaction, trader_id, draft).await?;
-        anyhow::ensure!(!stage.corrected_positions.is_empty()
-            && stage.corrected_positions.len() == stage.previous_positions.len()
-            && stage.original_executions.iter().all(|fill| fill.commission.is_none()),
-            "calculated fee correction requires original deferred executions");
+        anyhow::ensure!(
+            !stage.corrected_positions.is_empty()
+                && stage.corrected_positions.len() == stage.previous_positions.len()
+                && stage
+                    .original_executions
+                    .iter()
+                    .all(|fill| fill.commission.is_none()),
+            "calculated fee correction requires original deferred executions"
+        );
         let mut account = AccountAny::from_events(&stage.account_history)?;
         // A recovered account does not retain runtime calculation policy.
         // This disposable projection still requires every original durable
@@ -3250,21 +3531,33 @@ impl DatabaseQueries {
         account.set_calculate_account_state(true);
         let receipt = account.prepare_execution_fee_correction_event(draft, ts_init)?;
         let plan = account.validate_execution_fee_correction_event(&receipt)?;
-        anyhow::ensure!(plan.draft == stage.draft
-            && plan.previous_event_id == stage.account_predecessor.event_id,
-            "fee correction receipt differs from staged evidence");
+        anyhow::ensure!(
+            plan.draft == stage.draft
+                && plan.previous_event_id == stage.account_predecessor.event_id,
+            "fee correction receipt differs from staged evidence"
+        );
 
         let correction_facts = ExecutionFeeCorrectionFact::prepare_batch(
-            draft, &stage.original_facts, receipt.event_id, ts_init,
+            draft,
+            &stage.original_facts,
+            receipt.event_id,
+            ts_init,
         )?;
         // Never replace an existing correction or rewrite original facts.
         // Overlapping evidence on the same trade requires explicit reconciliation.
         for record in &correction_facts {
             let key = Self::fee_correction_fact_key(trader_id, &record.original);
-            let inserted = sqlx::query("INSERT INTO general (id, value) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING")
-                .bind(&key).bind(serde_json::to_vec(record)?)
-                .execute(&mut **transaction).await?;
-            anyhow::ensure!(inserted.rows_affected() == 1, "execution already has a fee correction record");
+            let inserted = sqlx::query(
+                "INSERT INTO general (id, value) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(&key)
+            .bind(serde_json::to_vec(record)?)
+            .execute(&mut **transaction)
+            .await?;
+            anyhow::ensure!(
+                inserted.rows_affected() == 1,
+                "execution already has a fee correction record"
+            );
         }
         Self::insert_account_event(transaction, receipt.clone(), &trader_id, true).await?;
         for position in &stage.corrected_positions {
@@ -3275,13 +3568,20 @@ impl DatabaseQueries {
             .await?
             .context("missing written fee correction batch")?;
         anyhow::ensure!(
-            serde_json::to_value(recovered.account.last_event().context("missing correction receipt")?)?
-                == serde_json::to_value(&receipt)?,
+            serde_json::to_value(
+                recovered
+                    .account
+                    .last_event()
+                    .context("missing correction receipt")?
+            )? == serde_json::to_value(&receipt)?,
             "fee correction account readback differs from written receipt",
         );
+
         for change in &plan.balances {
             anyhow::ensure!(
-                recovered.account.balance(Some(change.corrected_balance.currency))
+                recovered
+                    .account
+                    .balance(Some(change.corrected_balance.currency))
                     == Some(&change.corrected_balance),
                 "fee correction balance recovery mismatch",
             );
@@ -3289,6 +3589,10 @@ impl DatabaseQueries {
         Ok(receipt)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "decode and verify one complete persisted fee correction"
+    )]
     async fn read_committed_fee_correction(
         transaction: &mut Transaction<'_, Postgres>,
         trader_id: TraderId,
@@ -3362,6 +3666,7 @@ impl DatabaseQueries {
         );
 
         let mut expected = std::collections::BTreeMap::new();
+
         for position in &stage.position_inventory {
             anyhow::ensure!(
                 expected
@@ -3429,8 +3734,10 @@ impl DatabaseQueries {
         let fresh = Self::prepare_fee_correction_cut(transaction, trader_id, draft).await?;
         // Position and order equality can compare only identifiers. Compare
         // their complete serialized financial and replay representations.
-        anyhow::ensure!(serde_json::to_value(&retained)? == serde_json::to_value(&fresh)?,
-            "stale or inconsistent staged fee correction; explicit reconciliation required");
+        anyhow::ensure!(
+            serde_json::to_value(&retained)? == serde_json::to_value(&fresh)?,
+            "stale or inconsistent staged fee correction; explicit reconciliation required"
+        );
         Ok(retained)
     }
 
@@ -3453,46 +3760,68 @@ impl DatabaseQueries {
         Ok(retained)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "preflight all account, trade, order, and position predecessors under one SQL lock"
+    )]
     async fn prepare_fee_correction_cut(
         transaction: &mut Transaction<'_, Postgres>,
         trader_id: TraderId,
         draft: &ExecutionFeeCorrectionDraft,
     ) -> anyhow::Result<StagedExecutionFeeCorrection> {
-        let account: String = sqlx::query_scalar(
-            r#"SELECT id FROM "account" WHERE id = $1 FOR UPDATE"#,
-        ).bind(draft.account_id.to_string()).fetch_one(&mut **transaction).await?;
-        anyhow::ensure!(account == draft.account_id.to_string(), "fee correction account mismatch");
-        let account_events = Self::load_account_events_on(
-            transaction, &draft.account_id, &trader_id,
-        ).await?;
-        let account_predecessor = account_events.last().context("missing fee correction account history")?.clone();
+        let account: String =
+            sqlx::query_scalar(r#"SELECT id FROM "account" WHERE id = $1 FOR UPDATE"#)
+                .bind(draft.account_id.to_string())
+                .fetch_one(&mut **transaction)
+                .await?;
+        anyhow::ensure!(
+            account == draft.account_id.to_string(),
+            "fee correction account mismatch"
+        );
+        let account_events =
+            Self::load_account_events_on(transaction, &draft.account_id, &trader_id).await?;
+        let account_predecessor = account_events
+            .last()
+            .context("missing fee correction account history")?
+            .clone();
         // A tied creation timestamp cannot establish one latest account event.
         let latest: Vec<String> = sqlx::query_scalar(
             r#"SELECT id FROM "account_event"
                 WHERE account_id = $1 AND trader_id = $2
                   AND created_at = (SELECT MAX(created_at) FROM "account_event"
                                     WHERE account_id = $1 AND trader_id = $2)"#,
-        ).bind(draft.account_id.to_string()).bind(trader_id.to_string())
-            .fetch_all(&mut **transaction).await?;
-        anyhow::ensure!(latest.len() == 1 && latest[0] == account_predecessor.event_id.to_string(),
-            "ambiguous fee correction account predecessor");
+        )
+        .bind(draft.account_id.to_string())
+        .bind(trader_id.to_string())
+        .fetch_all(&mut **transaction)
+        .await?;
+        anyhow::ensure!(
+            latest.len() == 1 && latest[0] == account_predecessor.event_id.to_string(),
+            "ambiguous fee correction account predecessor"
+        );
         let _ = AccountAny::from_events(&account_events)?;
-        let order_events = Self::load_order_events_on(
-            transaction, &draft.client_order_id, &trader_id,
-        ).await?;
+        let order_events =
+            Self::load_order_events_on(transaction, &draft.client_order_id, &trader_id).await?;
         let order = Self::replay_order(order_events.clone())?
             .context("missing fee correction native order")?;
-        anyhow::ensure!(order.is_closed()
-            && order.account_id() == Some(draft.account_id)
-            && order.instrument_id() == draft.instrument_id,
-            "fee correction requires a matching terminal native order");
+        anyhow::ensure!(
+            order.is_closed()
+                && order.account_id() == Some(draft.account_id)
+                && order.instrument_id() == draft.instrument_id,
+            "fee correction requires a matching terminal native order"
+        );
         let clients: Vec<String> = sqlx::query_scalar(
             r#"SELECT DISTINCT client_id FROM "order_event"
                WHERE trader_id = $1 AND client_order_id = $2 AND client_id IS NOT NULL"#,
-        ).bind(trader_id.to_string()).bind(draft.client_order_id.to_string())
-            .fetch_all(&mut **transaction).await?;
-        anyhow::ensure!(clients.len() == 1 && clients[0] == draft.client_id.to_string(),
-            "fee correction native order client mismatch");
+        )
+        .bind(trader_id.to_string())
+        .bind(draft.client_order_id.to_string())
+        .fetch_all(&mut **transaction)
+        .await?;
+        anyhow::ensure!(
+            clients.len() == 1 && clients[0] == draft.client_id.to_string(),
+            "fee correction native order client mismatch"
+        );
 
         // Discover all durable positions in the account/instrument, rather
         // than trusting an incomplete list of affected position IDs.
@@ -3500,24 +3829,38 @@ impl DatabaseQueries {
             r#"SELECT id, replay_state FROM "position"
                WHERE trader_id = $1 AND account_id = $2 AND instrument_id = $3
                ORDER BY id FOR UPDATE"#,
-        ).bind(trader_id.to_string()).bind(draft.account_id.to_string())
-            .bind(draft.instrument_id.to_string()).fetch_all(&mut **transaction).await?;
+        )
+        .bind(trader_id.to_string())
+        .bind(draft.account_id.to_string())
+        .bind(draft.instrument_id.to_string())
+        .fetch_all(&mut **transaction)
+        .await?;
         let mut positions = Vec::<Position>::new();
         for (id, replay) in rows {
             let position: Position = serde_json::from_value(
                 replay.context("fee correction requires complete position replay inventory")?,
             )?;
-            anyhow::ensure!(position.id.to_string() == id && position.trader_id == trader_id
-                && position.account_id == draft.account_id && position.instrument_id == draft.instrument_id,
-                "fee correction position row identity mismatch");
+            anyhow::ensure!(
+                position.id.to_string() == id
+                    && position.trader_id == trader_id
+                    && position.account_id == draft.account_id
+                    && position.instrument_id == draft.instrument_id,
+                "fee correction position row identity mismatch"
+            );
             positions.push(position);
         }
         let originals = positions.clone();
-        let position_inventory = originals.iter().map(|position| {
-            let snapshot = PositionSnapshot::from_replay_state(position, None);
-            anyhow::ensure!(snapshot.replay_state.is_some(), "fee correction inventory serialization failed");
-            Ok(snapshot)
-        }).collect::<anyhow::Result<Vec<_>>>()?;
+        let position_inventory = originals
+            .iter()
+            .map(|position| {
+                let snapshot = PositionSnapshot::from_replay_state(position, None);
+                anyhow::ensure!(
+                    snapshot.replay_state.is_some(),
+                    "fee correction inventory serialization failed"
+                );
+                Ok(snapshot)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let mut affected = std::collections::BTreeMap::<String, (usize, Option<Money>)>::new();
         let mut original_executions = Vec::with_capacity(draft.changes.len());
         let mut original_facts = Vec::with_capacity(draft.changes.len());
@@ -3527,41 +3870,73 @@ impl DatabaseQueries {
                 OrderEventAny::Filled(fill) if fill.trade_id == change.trade_id => Some(fill),
                 _ => None,
             });
-            let source = matching.next().context("missing original fee correction execution")?;
-            anyhow::ensure!(matching.next().is_none()
-                && !order_events.iter().any(|event| matches!(event, OrderEventAny::FillVoided(voided)
+            let source = matching
+                .next()
+                .context("missing original fee correction execution")?;
+            anyhow::ensure!(
+                matching.next().is_none()
+                    && !order_events
+                        .iter()
+                        .any(|event| matches!(event, OrderEventAny::FillVoided(voided)
                     if voided.trade_id == change.trade_id)),
-                "ambiguous or voided fee correction execution");
-            anyhow::ensure!(source.account_id == draft.account_id && source.instrument_id == draft.instrument_id
-                && source.client_order_id == draft.client_order_id && source.trader_id == trader_id,
-                "fee correction execution scope mismatch");
-            let logical = execution_fact_storage_key_for(draft.account_id, draft.instrument_id, change.trade_id);
+                "ambiguous or voided fee correction execution"
+            );
+            anyhow::ensure!(
+                source.account_id == draft.account_id
+                    && source.instrument_id == draft.instrument_id
+                    && source.client_order_id == draft.client_order_id
+                    && source.trader_id == trader_id,
+                "fee correction execution scope mismatch"
+            );
+            let logical = execution_fact_storage_key_for(
+                draft.account_id,
+                draft.instrument_id,
+                change.trade_id,
+            );
             let fact_key = format!("{}{logical}", trader_general_key_prefix(trader_id));
-            let bytes: Vec<u8> = sqlx::query_scalar(
-                "SELECT value FROM general WHERE id = $1 FOR UPDATE",
-            ).bind(fact_key).fetch_one(&mut **transaction).await
-                .context("missing original durable final execution fact")?;
+            let bytes: Vec<u8> =
+                sqlx::query_scalar("SELECT value FROM general WHERE id = $1 FOR UPDATE")
+                    .bind(fact_key)
+                    .fetch_one(&mut **transaction)
+                    .await
+                    .context("missing original durable final execution fact")?;
             let (client, fact): (ClientId, ExecutionFillFact) = serde_json::from_slice(&bytes)?;
             fact.validate()?;
-            anyhow::ensure!(client == draft.client_id
-                && fact.account_id == source.account_id && fact.instrument_id == source.instrument_id
-                && fact.trade_id == source.trade_id && fact.venue_order_id == source.venue_order_id
-                && fact.client_order_id.is_none_or(|id| id == source.client_order_id)
-                && fact.order_side == source.order_side && fact.last_qty == source.last_qty
-                && fact.last_px == source.last_px && fact.ts_event == source.ts_event
-                && fact.liquidity_side == source.liquidity_side && fact.ts_init <= draft.verified_at
-                && fact.commission == FillCommission::Final(change.previous),
-                "fee correction contradicts original durable execution authority");
+            anyhow::ensure!(
+                client == draft.client_id
+                    && fact.account_id == source.account_id
+                    && fact.instrument_id == source.instrument_id
+                    && fact.trade_id == source.trade_id
+                    && fact.venue_order_id == source.venue_order_id
+                    && fact
+                        .client_order_id
+                        .is_none_or(|id| id == source.client_order_id)
+                    && fact.order_side == source.order_side
+                    && fact.last_qty == source.last_qty
+                    && fact.last_px == source.last_px
+                    && fact.ts_event == source.ts_event
+                    && fact.liquidity_side == source.liquidity_side
+                    && fact.ts_init <= draft.verified_at
+                    && fact.commission == FillCommission::Final(change.previous),
+                "fee correction contradicts original durable execution authority"
+            );
             let indexes: Vec<_> = positions.iter().enumerate().filter_map(|(index, position)|
                 position.replay_events.iter().any(|event| matches!(event,
                     PositionReplayEvent::Filled(fill) if fill.client_order_id == source.client_order_id
                         && fill.trade_id == source.trade_id)).then_some(index)).collect();
             let refs: Vec<_> = indexes.iter().map(|index| &positions[*index]).collect();
             let replacements = Position::prepare_execution_fee_correction(
-                source, change.previous, change.corrected, &refs,
+                source,
+                change.previous,
+                change.corrected,
+                &refs,
             )?;
+
             for (index, replacement) in indexes.into_iter().zip(replacements) {
-                affected.insert(replacement.replacement.id.to_string(), (index, replacement.prior_cycles_pnl));
+                affected.insert(
+                    replacement.replacement.id.to_string(),
+                    (index, replacement.prior_cycles_pnl),
+                );
                 positions[index] = replacement.replacement;
             }
             original_executions.push(source.clone());
@@ -3573,16 +3948,25 @@ impl DatabaseQueries {
         for (_, (index, pnl)) in affected {
             let before = PositionSnapshot::from_replay_state(&originals[index], None);
             let after = PositionSnapshot::from_replay_state(&positions[index], None);
-            anyhow::ensure!(before.replay_state.is_some() && after.replay_state.is_some(),
-                "fee correction snapshot serialization failed");
+            anyhow::ensure!(
+                before.replay_state.is_some() && after.replay_state.is_some(),
+                "fee correction snapshot serialization failed"
+            );
             previous_positions.push(before);
             corrected_positions.push(after);
             prior_cycles_pnl.push(pnl);
         }
         Ok(StagedExecutionFeeCorrection {
-            draft: draft.clone(), account_predecessor,
-            account_history: account_events, order_history: order_events, position_inventory,
-            original_executions, original_facts, previous_positions, corrected_positions, prior_cycles_pnl,
+            draft: draft.clone(),
+            account_predecessor,
+            account_history: account_events,
+            order_history: order_events,
+            position_inventory,
+            original_executions,
+            original_facts,
+            previous_positions,
+            corrected_positions,
+            prior_cycles_pnl,
         })
     }
 
@@ -3597,15 +3981,29 @@ impl DatabaseQueries {
         previous_positions: Vec<PositionSnapshot>,
     ) -> anyhow::Result<()> {
         let mut transaction = pool.begin().await?;
-        Self::validate_fee_position_predecessors(&mut transaction, trader_id, &positions, &previous_positions).await?;
+        Self::validate_fee_position_predecessors(
+            &mut transaction,
+            trader_id,
+            &positions,
+            &previous_positions,
+        )
+        .await?;
         Self::validate_position_only_fee_execution(
-            &mut transaction, trader_id, &positions, &previous_positions,
-        ).await?;
+            &mut transaction,
+            trader_id,
+            &positions,
+            &previous_positions,
+        )
+        .await?;
+
         for position in positions {
             Self::insert_position_snapshot(&mut transaction, position).await?;
         }
+
         if let Err(error) = transaction.commit().await {
-            anyhow::bail!("position fee settlement COMMIT failed: {error}; reload canonical positions before retry");
+            anyhow::bail!(
+                "position fee settlement COMMIT failed: {error}; reload canonical positions before retry"
+            );
         }
         Ok(())
     }
