@@ -500,6 +500,40 @@ mod tests {
         assert!(verify_portfolio_blocked_units(true, Some(&ten), 10).is_err());
         assert!(verify_portfolio_blocked_units(false, None, 0).is_ok());
     }
+    #[rstest::rstest]
+    fn funded_inventory_requires_exact_native_positions() {
+        let mut observation = decode(
+            "a",
+            json!({"accountId":"a","money":[{"currency":"rub","units":"100"}]}),
+            json!({"accountId":"a"}),
+            &[],
+            (window(1, 2), window(2, 3)),
+        )
+        .unwrap();
+        let instrument = InstrumentId::from("SBER.MOEX");
+        observation.holdings.push(Holding {
+            instrument,
+            uid: "instrument".to_owned(),
+            position_uid: "position".to_owned(),
+            terms_id: "terms".to_owned(),
+            unblocked: 10,
+            blocked: 0,
+            quantity: 10,
+        });
+
+        assert!(observation.verify_positions(&HashMap::new()).is_err());
+        assert!(
+            observation
+                .verify_positions(&HashMap::from([(instrument, Decimal::from(9))]))
+                .is_err()
+        );
+        assert!(
+            observation
+                .verify_positions(&HashMap::from([(instrument, Decimal::from(10))]))
+                .is_ok()
+        );
+    }
+
     #[test]
     fn missing_scope_and_loading_never_admit_empty_inventory() {
         let p=json!({"accountId":"a","limitsLoadingInProgress":true});

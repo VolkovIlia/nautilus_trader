@@ -106,6 +106,24 @@ impl TBankReconciliationClient {
         }
     }
 
+    fn native_positions(&self, mode: &SandboxMode) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
+        let cache = mode.cache.try_borrow()?;
+        let mut positions = HashMap::new();
+        for position in cache.positions(None, None, None, Some(&self.account), None) {
+            ensure!(
+                position.trader_id == mode.trader && position.account_id == self.account,
+                "foreign native position in sandbox account"
+            );
+            if !position.signed_qty.is_zero() {
+                ensure!(
+                    positions.insert(position.instrument_id, position.signed_qty).is_none(),
+                    "split native position ownership not admitted"
+                );
+            }
+        }
+        Ok(positions)
+    }
+
     fn ready(&self)->anyhow::Result<()>{
         ensure!(self.connected,"sandbox reconciliation client disconnected");
         Ok(())
@@ -181,6 +199,12 @@ impl ExecutionClient for TBankReconciliationClient {
         let access=self.inner.lock().await.account_access().await?;
         if let Some(mode)=&self.sandbox{
             ensure!(access.full_access,"sandbox account lacks full access");
+            let local_positions = self.native_positions(mode)?;
+            let broker = self.inner.lock().await.account_observation(&self.instruments).await
+                .inspect_err(|_| log::warn!("T-Bank sandbox REST inventory could not be verified against instrument manifests"))?;
+            broker.verify_positions(&local_positions)
+                .inspect_err(|_| log::warn!("T-Bank sandbox startup requires recovery of existing broker positions into native state"))?;
+
             if !self.private_tasks.is_open(){
                 self.private_tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
                 self.private_tasks.start_generation()?;
@@ -218,7 +242,11 @@ impl ExecutionClient for TBankReconciliationClient {
                 let mut owner = self.inner.lock().await;
                 owner.retain_financial(initial_positions)?;
                 owner.retain_financial(initial_portfolio)?;
-                owner.journal().verify_financial_membership(financial_sessions.0, financial_sessions.1)?;
+                let broker = owner.account_observation(&self.instruments).await?;
+                broker.verify_positions(&self.native_positions(mode)?)?;
+                owner.journal().verify_financial_recovery_inventory(
+                    financial_sessions.0, financial_sessions.1, &broker,
+                ).inspect_err(|_| log::warn!("T-Bank sandbox private and REST inventories disagree at startup"))?;
             }
             // Bootstrap only when no native account is present, never overwrite
             // a recovered account or invent existing acquisition history.
@@ -317,15 +345,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 &&order.time_in_force()==cmd.order_init.time_in_force
                 &&!order.is_post_only()&&!order.is_reduce_only()&&!order.is_quote_quantity(),
                 "native cached order differs from command");
-            let mut positions=HashMap::<InstrumentId,Decimal>::new();
-            for position in cache.positions(None,None,None,Some(&self.account),None){
-                ensure!(position.trader_id==mode.trader&&position.account_id==self.account,
-                    "foreign native position in sandbox account");
-                if !position.signed_qty.is_zero(){
-                    ensure!(positions.insert(position.instrument_id,position.signed_qty).is_none(),
-                        "split native position ownership not admitted");
-                }
-            }
+            let positions = self.native_positions(mode)?;
             let prior_orders=crate::recovery::capture_retained_orders(
                 owner.journal(),&cache,self.account,mode.trader,self.id,Some(cmd.client_order_id))?;
             owner.journal().verify_financial_membership(positions_session,portfolio_session)?;
