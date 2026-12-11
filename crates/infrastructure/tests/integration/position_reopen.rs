@@ -34,6 +34,7 @@ use nautilus_model::{
 pub(super) enum ReplayMode {
     Fresh,
     Carry,
+    CarryPlain,
     Corrected,
 }
 
@@ -71,14 +72,17 @@ pub(super) async fn check_netting_position_reopen(
     cache
         .add_position_without_order(&prior, OmsType::Netting)
         .unwrap();
-    apply_partial_void(&mut prior, &opening);
-    cache.update_position(&prior).unwrap();
+    let carry_plain = mode == ReplayMode::CarryPlain;
+    if !carry_plain {
+        apply_partial_void(&mut prior, &opening);
+        cache.update_position(&prior).unwrap();
+    }
 
     let closing = OrderFilled {
         client_order_id: ClientOrderId::from("O-PRIOR-CLOSE"),
         trade_id: TradeId::from("T-PRIOR-CLOSE"),
         order_side: OrderSide::Sell,
-        last_qty: Quantity::from("1.000"),
+        last_qty: Quantity::from(if carry_plain { "2.000" } else { "1.000" }),
         event_id: UUID4::new(),
         ..opening
     };
@@ -100,8 +104,9 @@ pub(super) async fn check_netting_position_reopen(
         apply_partial_void(&mut current, &reopening);
     }
 
+    let carry = matches!(mode, ReplayMode::Carry | ReplayMode::CarryPlain);
     cache
-        .replace_position(&current, OmsType::Netting, false, mode == ReplayMode::Carry)
+        .replace_position(&current, OmsType::Netting, false, carry)
         .unwrap();
     cache.dispose();
 
@@ -114,7 +119,7 @@ pub(super) async fn check_netting_position_reopen(
 
     let (quantity, expected_voids) = match mode {
         ReplayMode::Fresh => ("4.000", &current.fill_voids),
-        ReplayMode::Carry => ("4.000", &prior.fill_voids),
+        ReplayMode::Carry | ReplayMode::CarryPlain => ("4.000", &prior.fill_voids),
         ReplayMode::Corrected => ("3.000", &current.fill_voids),
     };
 
@@ -129,7 +134,7 @@ pub(super) async fn check_netting_position_reopen(
         serde_json::to_value(expected_voids).unwrap(),
     );
 
-    let prior_events = if mode == ReplayMode::Carry {
+    let prior_events = if carry {
         prior.replay_events.as_slice()
     } else {
         &[]

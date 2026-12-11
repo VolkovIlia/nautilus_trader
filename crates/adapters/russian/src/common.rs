@@ -91,7 +91,10 @@ pub(crate) fn retry_delay(headers: &std::collections::HashMap<String, String>,
     let server = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case("retry-after"))
         .and_then(|(_, value)| nautilus_network::http::parse_retry_after(value.trim(), now))
         .unwrap_or(Duration::ZERO);
-    let delay = fallback.max(server);
+    let reset = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case("x-ratelimit-reset"))
+        .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+        .map_or(Duration::ZERO, Duration::from_secs);
+    let delay = fallback.max(server).max(reset);
     (delay.min(Duration::from_secs(3600)), delay <= Duration::from_secs(60))
 }
 
@@ -99,7 +102,7 @@ pub(crate) fn transport(timeout_secs: u64) -> anyhow::Result<HttpClient> {
     ensure!((1..=120).contains(&timeout_secs), "timeout outside 1..=120 seconds");
     Ok(HttpClient::builder()
         .headers(create_standard_nautilus_headers().into_iter().collect())
-        .header_keys(vec!["retry-after".to_owned()])
+        .header_keys(vec!["retry-after".to_owned(), "x-ratelimit-reset".to_owned()])
         .timeout_secs(timeout_secs)
         .redirect_policy(HttpRedirectPolicy::Reject)
         .redact_url(true)
@@ -135,5 +138,7 @@ mod tests {
         assert_eq!(retry_delay(&headers("120"), now, 0), (Duration::from_secs(120), false));
         assert_eq!(retry_delay(&headers("999999"), now, 0), (Duration::from_secs(3600), false));
         assert_eq!(retry_delay(&headers("invalid"), now, 2), (Duration::from_secs(8), true));
+        let server_reset = HashMap::from([("X-RateLimit-Reset".into(), "45".into())]);
+        assert_eq!(retry_delay(&server_reset, now, 0), (Duration::from_secs(45), true));
     }
 }

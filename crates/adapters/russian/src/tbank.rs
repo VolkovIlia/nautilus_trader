@@ -49,6 +49,8 @@ pub struct CandleHistory {
 }
 
 const MAX_HISTORY_BYTES: usize = 128 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CATALOG_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 fn evidence_digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -569,6 +571,17 @@ impl TradingScheduleEvidence {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct TBankHttpStatus(pub u16);
+
+impl std::fmt::Display for TBankHttpStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "T-Bank HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for TBankHttpStatus {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestClass { Market, Reference, Execution }
 
@@ -578,15 +591,17 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
     match (service, method) {
         ("MarketDataService", "GetCandles" | "GetOrderBook" | "GetLastPrices" | "GetTradingStatus") =>
             (RequestClass::Market, true),
-        ("InstrumentsService", "TradingSchedules" | "Shares" | "Bonds" | "Etfs" | "Futures"
-            | "Currencies" | "ShareBy" | "BondBy" | "EtfBy" | "FutureBy" | "CurrencyBy") =>
+        ("InstrumentsService", "TradingSchedules"
+            | "ShareBy" | "BondBy" | "EtfBy" | "FutureBy" | "CurrencyBy" | "OptionBy") =>
+            (RequestClass::Reference, true),
+        ("InstrumentsService", method) if InstrumentKind::ALL.iter().any(|kind| kind.method() == method) =>
             (RequestClass::Reference, true),
         // Reconciliation is read-only even though Invest REST uses POST.
         // Keep mutations excluded; an unknown method is never retried.
         ("SandboxService", "GetSandboxOrderState" | "GetSandboxOrders"
             | "GetSandboxOperationsByCursor" | "GetSandboxPortfolio"
             | "GetSandboxPositions" | "GetSandboxWithdrawLimits"
-            | "GetSandboxAccounts" | "GetSandboxStopOrders") =>
+            | "GetSandboxAccounts" | "GetSandboxStopOrders" | "GetSandboxMaxLots") =>
             (RequestClass::Execution, true),
         ("MarketDataService", _) => (RequestClass::Market, false),
         ("InstrumentsService", _) => (RequestClass::Reference, false),
@@ -602,7 +617,8 @@ impl TBankClient {
         Ok(Self { http: transport(timeout_secs)?, environment, token, timeout_secs,
             market_pacer: crate::common::RequestPacer::new(std::time::Duration::from_millis(250)),
             reference_pacer: crate::common::RequestPacer::new(std::time::Duration::from_millis(500)),
-            execution_pacer: crate::common::RequestPacer::new(std::time::Duration::from_millis(250)) })
+            // Leave headroom under the sandbox service-wide limit of 200/min.
+            execution_pacer: crate::common::RequestPacer::new(std::time::Duration::from_millis(350)) })
     }
 
     /// Opens a fixed-depth acknowledged exchange book session on the same environment.
@@ -676,8 +692,22 @@ impl TBankClient {
     /// Mapping into native instruments requires verified board, currency, lot
     /// and instrument terms; this method does not invent missing metadata.
     pub async fn instruments(&self, kind: InstrumentKind) -> anyhow::Result<Value> {
-        self.post("InstrumentsService", kind.method(),
-            json!({"instrumentStatus":"INSTRUMENT_STATUS_BASE"})).await
+        self.post("InstrumentsService", kind.method(), kind.request(false)).await
+    }
+
+    /// Fetches the full reference catalog for one asset class, including
+    /// instruments outside the broker's base list. Indicatives have no status filter.
+    ///
+    /// # Errors
+    /// Returns an error on request failure or if the response exceeds the catalog budget.
+    pub async fn instrument_catalog(&self, kind: InstrumentKind) -> anyhow::Result<Value> {
+        let response = self.post_bytes_with_limit(
+            "InstrumentsService",
+            kind.method(),
+            kind.request(true),
+            MAX_CATALOG_RESPONSE_BYTES,
+        ).await?;
+        serde_json::from_slice(&response).context("invalid T-Bank catalog response JSON")
     }
 
     /// Retrieves complete exchange candles for an explicitly identified
@@ -858,6 +888,12 @@ impl TBankClient {
     }
 
     async fn post_bytes(&self, service: &str, method: &str, body: Value) -> anyhow::Result<Vec<u8>> {
+        self.post_bytes_with_limit(service, method, body, MAX_RESPONSE_BYTES).await
+    }
+
+    async fn post_bytes_with_limit(
+        &self, service: &str, method: &str, body: Value, max_response_bytes: usize,
+    ) -> anyhow::Result<Vec<u8>> {
         let url = format!("{}tinkoff.public.invest.api.contract.v1.{service}/{method}", self.environment.base());
         let headers = HashMap::from([
             ("authorization".to_owned(), format!("Bearer {}", self.token.expose_secret())),
@@ -888,8 +924,10 @@ impl TBankClient {
             }
             break response;
         };
-        ensure!(response.status.is_success(), "T-Bank HTTP {}", response.status.as_u16());
-        ensure!(response.body.len() <= 32 * 1024 * 1024, "T-Bank response exceeds byte budget");
+        if !response.status.is_success() {
+            return Err(TBankHttpStatus(response.status.as_u16()).into());
+        }
+        ensure!(response.body.len() <= max_response_bytes, "T-Bank response exceeds byte budget");
         Ok(response.body.to_vec())
     }
 }
@@ -901,23 +939,65 @@ pub enum InstrumentKind {
     Etfs,
     Futures,
     Currencies,
+    Options,
+    StructuredNotes,
+    Dfas,
+    Indicatives,
 }
 
 impl InstrumentKind {
-    const fn method(self) -> &'static str {
+    /// Instrument list methods exposed by the reference service.
+    pub const ALL: [Self; 9] = [
+        Self::Shares, Self::Bonds, Self::Etfs, Self::Currencies, Self::Futures,
+        Self::Options, Self::StructuredNotes, Self::Dfas, Self::Indicatives,
+    ];
+
+    /// Provider RPC method and stable name for captured catalog snapshots.
+    #[must_use]
+    pub const fn method(self) -> &'static str {
         match self {
             Self::Shares => "Shares",
             Self::Bonds => "Bonds",
             Self::Etfs => "Etfs",
             Self::Futures => "Futures",
             Self::Currencies => "Currencies",
+            Self::Options => "Options",
+            Self::StructuredNotes => "StructuredNotes",
+            Self::Dfas => "Dfas",
+            Self::Indicatives => "Indicatives",
         }
+    }
+
+    fn request(self, entire_catalog: bool) -> Value {
+        if matches!(self, Self::Indicatives) {
+            return json!({});
+        }
+        let status = if entire_catalog { "INSTRUMENT_STATUS_ALL" } else { "INSTRUMENT_STATUS_BASE" };
+        json!({"instrumentStatus": status})
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case(InstrumentKind::Bonds, "Bonds", true, json!({"instrumentStatus":"INSTRUMENT_STATUS_ALL"}))]
+    #[case(InstrumentKind::Options, "Options", true, json!({"instrumentStatus":"INSTRUMENT_STATUS_ALL"}))]
+    #[case(InstrumentKind::Dfas, "Dfas", true, json!({"instrumentStatus":"INSTRUMENT_STATUS_ALL"}))]
+    #[case(InstrumentKind::StructuredNotes, "StructuredNotes", true, json!({"instrumentStatus":"INSTRUMENT_STATUS_ALL"}))]
+    #[case(InstrumentKind::Indicatives, "Indicatives", true, json!({}))]
+    #[case(InstrumentKind::Shares, "Shares", false, json!({"instrumentStatus":"INSTRUMENT_STATUS_BASE"}))]
+    fn catalog_request(
+        #[case] kind: InstrumentKind,
+        #[case] method: &str,
+        #[case] all: bool,
+        #[case] body: Value,
+    ) {
+        assert_eq!(kind.method(), method);
+        assert_eq!(kind.request(all), body);
+        assert_eq!(request_policy("InstrumentsService", method), (RequestClass::Reference, true));
+    }
 
     fn mapping() -> BarMapping {
         BarMapping {

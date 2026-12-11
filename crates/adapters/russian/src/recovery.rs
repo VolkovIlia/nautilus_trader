@@ -19,24 +19,31 @@ use crate::{order_journal::OrderJournal,reports::{order_report,fill_reports}};
 
 // Do not apply an absolute broker cash observation to a locally calculated
 // account: that would mix authorities and could double-count cash deltas.
-pub(crate) fn verify_reported_cash_account(account:&AccountAny)->anyhow::Result<()>{
-    ensure!(matches!(account,AccountAny::Cash(_))&&!Account::calculated_account_state(account),
+pub(crate) fn reported_rub_balance(account: &AccountAny) -> anyhow::Result<AccountBalance> {
+    ensure!(matches!(account, AccountAny::Cash(_)) && !Account::calculated_account_state(account),
         "broker refresh requires a reported-only native cash account");
-    let balances=account.balances();
-    ensure!(balances.len()==1&&balances.values().all(|b|
-        b.currency.code.as_str()=="RUB"&&b.locked.as_decimal().is_zero()&&b.total==b.free),
+    let balances = account.balances();
+    ensure!(balances.len() == 1, "one native RUB wallet required");
+    let balance = balances.into_values().next().context("missing native RUB wallet")?;
+    ensure!(balance.currency.code.as_str() == "RUB" && account.base_currency() == Some(balance.currency),
+        "native cash account currency mismatch");
+    Ok(balance)
+}
+
+pub(crate) fn verify_reported_cash_account(account:&AccountAny)->anyhow::Result<()>{
+    let balance = reported_rub_balance(account)?;
+    ensure!(balance.locked.as_decimal().is_zero() && balance.total == balance.free,
         "native cash account is not an unencumbered RUB wallet");
     Ok(())
 }
+
 pub(crate) fn cash_refresh_event(account:&AccountAny,balance:AccountBalance,at:UnixNanos)
     ->anyhow::Result<Option<AccountState>>{
-    verify_reported_cash_account(account)?;
+    let current = reported_rub_balance(account)?;
     let prior=account.last_event().context("native account has no state event")?;
     ensure!(at>=prior.ts_event&&at>=prior.ts_init,"broker cash observation predates native account state");
-    ensure!(account.base_currency()==Some(balance.currency)&&balance.currency.code.as_str()=="RUB"
-        &&balance.locked.as_decimal().is_zero()&&balance.total==balance.free,
-        "cash refresh changes account currency or encumbrance policy");
-    if account.balance(Some(balance.currency))==Some(&balance){return Ok(None);}
+    ensure!(current.currency == balance.currency, "cash refresh changes account currency");
+    if current == balance { return Ok(None); }
     let currency=balance.currency;
     Ok(Some(AccountState::new(Account::id(account),AccountType::Cash,vec![balance],vec![],
         true,UUID4::new(),at,at,Some(currency))))
@@ -51,6 +58,43 @@ pub(crate) struct NativeRecoveryInventory {
     pub positions: HashMap<InstrumentId, rust_decimal::Decimal>,
 }
 
+pub(crate) fn sandbox_position_quantities(
+    journal: &OrderJournal,
+    cache: &Cache,
+    account_id: AccountId,
+    trader: TraderId,
+) -> anyhow::Result<HashMap<InstrumentId, rust_decimal::Decimal>> {
+    let mut positions = HashMap::new();
+    let mut unverified = HashSet::new();
+    for position in cache.positions(None, None, None, Some(&account_id), None) {
+        ensure!(position.trader_id == trader && position.account_id == account_id,
+            "foreign position in sandbox account");
+        if position.signed_qty.is_zero() {
+            continue;
+        }
+        ensure!(position.signed_qty > rust_decimal::Decimal::ZERO, "short spot position unsupported");
+        let instrument = position.instrument_id;
+        let scoped = position.id == nautilus_common::cache::external_netting_position_id(instrument, account_id)
+            || journal.request_for_client(position.opening_order_id)
+                .and_then(|id| journal.order(id))
+                .is_some_and(|order| order.instrument() == instrument);
+        match positions.entry(instrument) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                if !scoped {
+                    unverified.insert(instrument);
+                }
+                entry.insert(position.signed_qty);
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                ensure!(scoped && !unverified.contains(&instrument), "split position lacks native ownership evidence");
+                let total = entry.get().checked_add(position.signed_qty).context("sandbox position quantity overflow")?;
+                entry.insert(total);
+            }
+        }
+    }
+    Ok(positions)
+}
+
 pub(crate) fn native_recovery_inventory(
     journal: &OrderJournal,
     cache: &Cache,
@@ -59,24 +103,14 @@ pub(crate) fn native_recovery_inventory(
     client_id: ClientId,
 ) -> anyhow::Result<NativeRecoveryInventory> {
     let account = cache.account(&account_id).context("native recovery account unavailable")?;
-    verify_reported_cash_account(&account)?;
-    let cash = account.balances().values().next().copied()
-        .context("native recovery wallet unavailable")?;
-    ensure!(account.base_currency() == Some(cash.currency),
-        "native recovery account currency mismatch");
+    // A restart can load a previously verified reservation even though the
+    // broker already closed the order. The caller verifies the released funds
+    // before comparing the native and broker cash cuts.
+    let cash = reported_rub_balance(&account)?;
     let account_event_id = account.last_event()
         .context("native recovery account has no state event")?.event_id;
 
-    let mut positions = HashMap::new();
-    for position in cache.positions(None, None, None, Some(&account_id), None) {
-        ensure!(position.trader_id == trader && position.account_id == account_id,
-            "foreign position in native recovery account");
-        if !position.signed_qty.is_zero() {
-            ensure!(positions.insert(position.instrument_id, position.signed_qty).is_none(),
-                "split native position ownership in recovery");
-        }
-    }
-
+    let positions = sandbox_position_quantities(journal, cache, account_id, trader)?;
     let snapshots=capture_retained_orders(journal,cache,account_id,trader,client_id,None)?;
     journal.verify_private_inventory()?;
     for (id,order) in &snapshots {
@@ -138,21 +172,6 @@ pub(crate) fn verify_native_active_recovery(
 )->anyhow::Result<()>{
     let journal=owner.journal();
     ensure!(broker.account==journal.account(),"active recovery broker account mismatch");
-    let account=cache.account(&account_id).context("native recovery account unavailable")?;
-    ensure!(matches!(&*account,AccountAny::Cash(_))&&!account.calculated_account_state(),
-        "active recovery requires reported-only native cash account");
-    let balances=account.balances();
-    ensure!(balances.len()==1,"one native recovery wallet required");
-    let cash=balances.values().next().context("missing native recovery wallet")?;
-    ensure!(cash.currency.code.as_str()=="RUB"&&account.base_currency()==Some(cash.currency),
-        "native recovery currency mismatch");
-    let blocked=broker.blocked_money.iter().try_fold(0_i128,|sum,m|{
-        ensure!(m.currency==cash.currency&&m.amount_nanos>=0,"invalid broker monetary reservation");
-        sum.checked_add(m.amount_nanos).context("broker monetary reservation overflow")
-    })?;
-    let blocked=rust_decimal::Decimal::try_from_i128_with_scale(blocked,9)?;
-    ensure!(cash.locked.as_decimal()==blocked,"native and broker cash reservations disagree");
-
     // Active and terminal recovery must inspect exactly the same owned
     // account scope. Validate ownership even when a broker order has no fills.
     let snapshots=capture_retained_orders(journal,cache,account_id,trader,client_id,None)?;
@@ -172,15 +191,7 @@ pub(crate) fn verify_native_active_recovery(
                 "active broker order {} is not fully reflected in native cache",order_id);
         }
     }
-    let mut positions=HashMap::new();
-    for position in cache.positions(None,None,None,Some(&account_id),None){
-        ensure!(position.trader_id==trader&&position.account_id==account_id,
-            "foreign position in active recovery");
-        if !position.signed_qty.is_zero(){
-            ensure!(positions.insert(position.instrument_id,position.signed_qty).is_none(),
-                "split native position ownership in active recovery");
-        }
-    }
+    let positions = sandbox_position_quantities(journal, cache, account_id, trader)?;
     broker.verify_positions(&positions)?;
     Ok(())
 }

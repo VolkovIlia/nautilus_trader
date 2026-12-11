@@ -28,7 +28,7 @@ use std::{
 
 pub use data::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions};
 pub use execution::{
-    DEFAULT_POSITION_RECONCILIATION_TOLERANCE, ExecutionClient, ExecutionReportTask,
+    DEFAULT_POSITION_RECONCILIATION_TOLERANCE, ExecutionClient, ExecutionStartupAccount, ExecutionReportTask,
     RetainedExecutionRecovery, generate_mass_status,
 };
 use nautilus_model::identifiers::ClientId;

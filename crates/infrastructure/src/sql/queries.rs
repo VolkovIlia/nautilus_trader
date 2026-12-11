@@ -2106,23 +2106,23 @@ impl DatabaseQueries {
         position_id: PositionId,
         event: &OrderFilled,
     ) -> anyhow::Result<()> {
-        Self::replace_position(pool, position_id, event, None, None).await
+        Self::replace_position(pool, position_id, std::slice::from_ref(event), None, None).await
     }
 
     pub(super) async fn replace_position(
         pool: &PgPool,
         position_id: PositionId,
-        event: &OrderFilled,
+        events: &[OrderFilled],
         snapshot: Option<PositionSnapshot>,
         oms_type: Option<OmsType>,
     ) -> anyhow::Result<()> {
-        let event_position_id = Self::event_position_id(event)?;
-        if event_position_id != position_id {
-            anyhow::bail!(
-                "Cannot persist position event {} for mismatched position_id: expected {}, was {}",
+        let last = events.last().context("missing replacement position fill")?;
+        for event in events {
+            anyhow::ensure!(
+                Self::event_position_id(event)? == position_id && event.trader_id == last.trader_id,
+                "position fill {} is outside replacement scope for {}",
                 event.event_id,
                 position_id,
-                event_position_id
             );
         }
 
@@ -2132,13 +2132,15 @@ impl DatabaseQueries {
         // so the replaced event log is the fill trader's alone
         sqlx::query(r#"DELETE FROM "position_event" WHERE position_id = $1 AND trader_id = $2"#)
             .bind(position_id.to_string())
-            .bind(event.trader_id.to_string())
+            .bind(last.trader_id.to_string())
             .execute(&mut *transaction)
             .await
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!("Failed to delete position_event rows: {e}"))?;
 
-        Self::insert_position_event(&mut transaction, event).await?;
+        for event in events {
+            Self::insert_position_event(&mut transaction, event).await?;
+        }
         if let Some(snapshot) = snapshot {
             Self::insert_position_snapshot(&mut transaction, snapshot).await?;
         } else {
@@ -2147,14 +2149,14 @@ impl DatabaseQueries {
                    WHERE id = $1 AND trader_id = $2 AND replay_state IS NOT NULL"#,
             )
             .bind(position_id.to_string())
-            .bind(event.trader_id.to_string())
+            .bind(last.trader_id.to_string())
             .execute(&mut *transaction)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to clear position replay state: {e}"))?;
         }
 
         if let Some(oms_type) = oms_type {
-            let key = position_oms_key(event.trader_id, position_id);
+            let key = position_oms_key(last.trader_id, position_id);
             let value = serde_json::to_vec(&oms_type)?;
             Self::upsert_general(&mut *transaction, &key, &value).await?;
         }

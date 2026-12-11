@@ -2,19 +2,18 @@
 //! The callback reads CacheView only on the core thread. Owned workers receive
 //! cloned snapshots and perform read-only broker queries, never resubmission.
 
-use std::{cell::{Cell,RefCell},collections::HashMap,rc::Rc,
+use std::{cell::{Cell,RefCell},rc::Rc,
     sync::{Arc,Mutex as StdMutex,atomic::{AtomicBool,Ordering}},time::Duration};
 use anyhow::{Context,ensure};
 use nautilus_common::{cache::CacheView,clock::Clock,live::sender::EventSender,
     messages::{ExecutionEvent,execution::ExecutionReport},timer::{TimeEvent,TimeEventCallback}};
 use nautilus_core::UUID4;
 use nautilus_live::task::TaskSpawner;
-use nautilus_model::{enums::OrderStatus,identifiers::{AccountId,InstrumentId,TraderId},orders::Order,
+use nautilus_model::{enums::OrderStatus,identifiers::{AccountId,TraderId},orders::Order,
     types::AccountBalance};
-use rust_decimal::Decimal;
 use tokio::sync::Mutex;
 use crate::{execution::SandboxOrderClient,private_supervisor::PrivateHealth,
-    provider::VerifiedInstrument,recovery};
+    provider::VerifiedInstrument,order_journal::FinancialSource,recovery};
 
 const MAX_ORDERS:usize=128;
 const INTERVAL:Duration=Duration::from_secs(15);
@@ -54,7 +53,8 @@ pub(crate) struct AutoRecovery{
     pub client_id:nautilus_model::identifiers::ClientId,
     pub trader:TraderId,
     pub health:PrivateHealth,
-    pub sessions:(UUID4,UUID4),
+    pub financial_source:FinancialSource,
+    pub startup_verified:Arc<AtomicBool>,
     pub instruments:Vec<VerifiedInstrument>,
     pub max_age:u64,
     pub max_pages:usize,
@@ -69,7 +69,8 @@ impl AutoRecovery{
         let cursor=Cell::new(0_usize);
         let cancel=self.spawner.cancellation_token();
         let callback:Rc<dyn Fn(TimeEvent)>=Rc::new(move |_|{
-            if cancel.is_cancelled()||!self.health.is_healthy(){return;}
+            if cancel.is_cancelled() || !self.startup_verified.load(Ordering::Acquire)
+                || !self.health.is_healthy() { return; }
             let Some(lease)=acquire(&busy) else{return;};
             if let Err(error)=self.tick(lease,&cash,&cursor){
                 log::debug!("T-Bank automatic recovery deferred: {error:#}");
@@ -87,21 +88,52 @@ impl AutoRecovery{
         let (native,positions,snapshots,evidence)={
             let cache=self.cache.try_borrow()?;
             let native=cache.account(&self.account).context("native cash account unavailable")?.cloned();
-            recovery::verify_reported_cash_account(&native)?;
-            let mut positions=HashMap::<InstrumentId,Decimal>::new();
-            for position in cache.positions(None,None,None,Some(&self.account),None){
-                ensure!(position.trader_id==self.trader&&position.account_id==self.account,
-                    "foreign native position in automatic recovery");
-                if !position.signed_qty.is_zero(){
-                    ensure!(positions.insert(position.instrument_id,position.signed_qty).is_none(),
-                        "split native position ownership");
-                }
-            }
+            recovery::reported_rub_balance(&native)?;
+            let positions = recovery::sandbox_position_quantities(
+                owner.journal(), &cache, self.account, self.trader,
+            )?;
             let snapshots=recovery::capture_retained_orders(
                 owner.journal(),&cache,self.account,self.trader,self.client_id,None)?;
             let evidence=recovery::RecoveryFeeEvidence::capture(&cache,self.account,&snapshots)?;
             (native,positions,snapshots,evidence)
         };
+        if let Some(request) = owner.journal().unconfirmed_replacement() {
+            let original = owner.journal().replacement_target(request).context("replacement target missing")?;
+            let cached = snapshots.iter().find(|(id, _)| *id == original)
+                .context("native replacement target missing")?.1.clone();
+            let inner = Arc::clone(&self.owner);
+            let sender = self.sender.clone();
+            let health = self.health.clone();
+            let cancel = self.spawner.cancellation_token();
+            self.spawner.spawn_named("tbank-replacement-recovery", async move {
+                let _lease = lease;
+                let result = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    result = async {
+                        let mut owner = inner.try_lock().context("sandbox command lane busy")?;
+                        ensure!(health.is_healthy() && owner.journal().unconfirmed_replacement() == Some(request),
+                            "replacement generation or intent changed");
+                        ensure!(owner.reconcile_replacement().await? == Some(request),
+                            "replacement outcome unresolved");
+                        if let Some(update) = crate::execution_client::retained_replacement_update(&owner, request, &cached)? {
+                            sender.send(ExecutionEvent::Order(update))
+                                .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    } => result,
+                };
+                if let Err(error) = result { log::debug!("Sandbox replacement recovery deferred: {error:#}"); }
+            })?;
+            return Ok(());
+        }
+        for (request, cached) in &snapshots {
+            if let Some(update) = crate::execution_client::retained_replacement_update(&owner, *request, cached)? {
+                self.sender.send(ExecutionEvent::Order(update))
+                    .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+                return Ok(());
+            }
+        }
         let target=next_recovery_target(snapshots.len(),cursor,|index|{
             let (id,order)=&snapshots[index];
             evidence.verify_order_applied(owner.journal(),self.account,self.trader,*id,order).is_err()
@@ -120,7 +152,7 @@ impl AutoRecovery{
         let account=self.account;
         let client_id=self.client_id;
         let trader=self.trader;
-        let sessions=self.sessions;
+        let financial_source=self.financial_source;
         let max_age=self.max_age;
         let pages=self.max_pages;
         let sender=self.sender.clone();
@@ -181,7 +213,7 @@ impl AutoRecovery{
                         }
                     }else{
                         evidence.verify_applied(owner.journal(),account,trader,&snapshots)?;
-                        let (balance,at)=owner.refresh_cash(&instruments,sessions,&positions,max_age).await?;
+                        let (balance,at)=owner.refresh_cash(&instruments,financial_source,&positions,max_age).await?;
                         ensure!(health.is_healthy(),"private generation changed during cash refresh");
                         if let Some(event)=recovery::cash_refresh_event(&native,balance.clone(),at)?{
                             sender.send(ExecutionEvent::Account(event))

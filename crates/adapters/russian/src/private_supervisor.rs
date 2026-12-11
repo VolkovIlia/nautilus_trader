@@ -1,17 +1,19 @@
-//! Own four private streams as one fail-closed observation generation.
+//! Own the private streams as one fail-closed observation generation.
 //! No broker RPC is performed while waiting for the journal lock. Each reader
-//! has a bounded persistence wait; losing either reader invalidates both.
+//! has a bounded persistence wait. Losing any required reader invalidates the generation.
 
 use std::{sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}},time::Duration};
-use anyhow::Context;
+use anyhow::{Context, ensure};
+use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_model::identifiers::AccountId;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use crate::{execution::SandboxOrderClient,private_stream::{PrivateOrderStream,PrivateTradeStream},financial_stream::FinancialStream};
+use crate::{execution::SandboxOrderClient,private_stream::{PrivateOrderStream,PrivateTradeStream},financial_stream::FinancialStream, provider::VerifiedInstrument};
 
 const MAX_PERSISTENCE_WAIT:Duration=Duration::from_secs(15);
 
 #[derive(Debug,Default)]
-struct HealthState{active:AtomicBool,pending:AtomicUsize}
+struct HealthState{active:AtomicBool,reconciled:AtomicBool,pending:AtomicUsize}
 #[derive(Clone,Debug,Default)]
 pub(crate) struct PrivateHealth(Arc<HealthState>);
 impl PrivateHealth{
@@ -20,10 +22,18 @@ impl PrivateHealth{
     }
 
     pub(crate) fn is_healthy(&self) -> bool {
-        self.is_active() && self.0.pending.load(Ordering::Acquire) == 0
+        self.is_active() && self.0.reconciled.load(Ordering::Acquire)
+            && self.0.pending.load(Ordering::Acquire) == 0
     }
-    pub(crate) fn clear(&self){self.0.active.store(false,Ordering::Release);}
-    fn activate(&self){self.0.active.store(true,Ordering::Release);}
+    pub(crate) fn clear(&self) {
+        self.0.active.store(false, Ordering::Release);
+        self.0.reconciled.store(false, Ordering::Release);
+    }
+
+    fn activate(&self, reconciled: bool) {
+        self.0.reconciled.store(reconciled, Ordering::Release);
+        self.0.active.store(true, Ordering::Release);
+    }
     fn pending(&self)->Pending{
         self.0.pending.fetch_add(1,Ordering::AcqRel);
         Pending(self.clone())
@@ -43,9 +53,9 @@ impl Drop for Lease{
 
 pub(crate) fn supervise(owner:Arc<Mutex<SandboxOrderClient>>,
     mut trades:PrivateTradeStream,mut orders:PrivateOrderStream,
-    mut positions:FinancialStream,mut portfolio:FinancialStream,
-    health:PrivateHealth,cancel:CancellationToken)->impl Future<Output=()>+Send{
-    health.activate();
+    financial_streams: Option<(FinancialStream, FinancialStream)>,
+    health:PrivateHealth,cancel:CancellationToken,reconciled:bool)->impl Future<Output=()>+Send{
+    health.activate(reconciled);
     let lease=Lease(health.clone());
     async move{
         let _lease=lease;
@@ -75,41 +85,124 @@ pub(crate) fn supervise(owner:Arc<Mutex<SandboxOrderClient>>,
             #[allow(unreachable_code)]
             Ok::<(),anyhow::Error>(())
         };
-        let position_owner=Arc::clone(&owner);
-        let position_health=health.clone();
-        let position_reader=async move{
-            loop{
-                let observation=positions.next_observation().await?;
-                let _pending=position_health.pending();
-                let mut journal=tokio::time::timeout(MAX_PERSISTENCE_WAIT,position_owner.lock()).await
-                    .context("private positions journal backpressure exceeded")?;
-                journal.retain_financial(observation)?;
+        let financial_reader = async {
+            let Some((positions, portfolio)) = financial_streams else {
+                return std::future::pending::<anyhow::Result<()>>().await;
+            };
+            tokio::select! {
+                result = retain_financial(&owner, &health, positions) => result,
+                result = retain_financial(&owner, &health, portfolio) => result,
             }
-            #[allow(unreachable_code)]
-            Ok::<(),anyhow::Error>(())
-        };
-        let portfolio_reader=async move{
-            loop{
-                let observation=portfolio.next_observation().await?;
-                let _pending=health.pending();
-                let mut journal=tokio::time::timeout(MAX_PERSISTENCE_WAIT,owner.lock()).await
-                    .context("private portfolio journal backpressure exceeded")?;
-                journal.retain_financial(observation)?;
-            }
-            #[allow(unreachable_code)]
-            Ok::<(),anyhow::Error>(())
         };
         let result=tokio::select!{
             biased;
             ()=cancel.cancelled()=>return,
             result=trade_reader=>result,
             result=order_reader=>result,
-            result=position_reader=>result,
-            result=portfolio_reader=>result,
+            result=financial_reader=>result,
         };
         if let Err(error)=result{
             log::warn!("T-Bank private observation generation invalidated: {error:#}");
         }
+    }
+}
+
+pub(crate) struct RestPrivateRecovery {
+    pub owner: Arc<Mutex<SandboxOrderClient>>,
+    pub health: PrivateHealth,
+    pub cancel: CancellationToken,
+    pub account: AccountId,
+    pub instruments: Vec<VerifiedInstrument>,
+    pub max_age: u64,
+    pub max_pages: usize,
+}
+
+impl RestPrivateRecovery {
+    pub(crate) async fn run(self, trades: PrivateTradeStream, orders: PrivateOrderStream) {
+        supervise(self.owner.clone(), trades, orders, None, self.health.clone(), self.cancel.clone(), true).await;
+        loop {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(10)) => {}
+            }
+            let result = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return,
+                result = self.reconnect() => result,
+            };
+            if let Err(error) = result {
+                log::warn!("T-Bank sandbox private reconnection deferred: {error:#}");
+            }
+        }
+    }
+
+    async fn reconnect(&self) -> anyhow::Result<()> {
+        let (mut trades, mut orders) = {
+            let owner = self.owner.lock().await;
+            tokio::try_join!(owner.private_stream(), owner.private_order_stream())?
+        };
+        orders.acknowledge().await?;
+        trades.acknowledge(&orders).await?;
+        let mut reader = std::pin::pin!(supervise(
+            self.owner.clone(), trades, orders, None, self.health.clone(), self.cancel.clone(), false,
+        ));
+        tokio::select! {
+            biased;
+            () = &mut reader => anyhow::bail!("new private streams ended during REST reconciliation"),
+            result = self.verify_inventory() => result?,
+        }
+        self.health.0.reconciled.store(true, Ordering::Release);
+        log::info!("Restored T-Bank sandbox private streams after REST reconciliation");
+        reader.await;
+        Ok(())
+    }
+
+    async fn verify_inventory(&self) -> anyhow::Result<()> {
+        let mut owner = self.owner.lock().await;
+        ensure!(owner.account_access().await?.full_access, "sandbox full access required");
+        owner.verify_delayed_market_acknowledgement(&self.instruments, self.max_pages).await?;
+        owner.reconcile_replacement().await?;
+        owner.verify_no_stops().await?;
+        let before = owner.account_observation(&self.instruments).await?;
+        let active = owner.active_requests().await?;
+        let mut retained = std::collections::HashSet::new();
+        for id in owner.journal().requests() {
+            let observation = owner.recover(id).await?;
+            if !observation.status.is_terminal() {
+                retained.insert(id.to_string());
+            } else if observation.lots_executed > 0 {
+                let intent = owner.journal().order(id).context("missing retained order")?;
+                let verified = self.instruments.iter()
+                    .find(|i| i.manifest.mapping.instrument == intent.instrument())
+                    .context("missing retained order instrument")?;
+                owner.fills_for_observation(self.account, id, &observation, verified, self.max_pages).await?;
+            }
+        }
+        let after = owner.account_observation(&self.instruments).await?;
+        ensure!(active == retained && owner.active_requests().await? == active,
+            "broker active inventory changed during reconnection");
+        owner.verify_no_stops().await?;
+        before.verify_convergence(
+            &after, get_atomic_clock_realtime().get_time_ns(), self.max_age, self.max_age,
+        )?;
+        owner.journal().verify_private_recovery_inventory()?;
+        Ok(())
+    }
+}
+
+async fn retain_financial(
+    owner: &Mutex<SandboxOrderClient>,
+    health: &PrivateHealth,
+    mut stream: FinancialStream,
+) -> anyhow::Result<()> {
+    loop {
+        let observation = stream.next_observation().await?;
+        let _pending = health.pending();
+        let mut journal = tokio::time::timeout(MAX_PERSISTENCE_WAIT, owner.lock())
+            .await
+            .context("private financial journal backpressure exceeded")?;
+        journal.retain_financial(observation)?;
     }
 }
 
@@ -120,7 +213,7 @@ mod tests{
     fn generation_lease_clears_health_on_drop(){
         let health=PrivateHealth::default();
         assert!(!health.is_healthy());
-        health.activate();
+        health.activate(true);
         let lease=Lease(health.clone());
         assert!(health.is_healthy());
         let pending=health.pending();

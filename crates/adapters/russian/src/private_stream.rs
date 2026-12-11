@@ -62,10 +62,10 @@ mod wire {
         pub(super) requested:i64,
         #[prost(int64,tag="28")]
         pub(super) executed:i64,
-        #[prost(int64,tag="29")]
-        pub(super) left:i64,
-        #[prost(int64,tag="30")]
-        pub(super) cancelled:i64,
+        #[prost(int64,optional,tag="29")]
+        pub(super) left:Option<i64>,
+        #[prost(int64,optional,tag="30")]
+        pub(super) cancelled:Option<i64>,
         #[prost(message,repeated,tag="33")]
         pub(super) trades:Vec<Trade>,
         #[prost(message,optional,tag="35")]
@@ -289,37 +289,42 @@ impl PrivateTradeStream {
         self.gate.stream_id=None;
     }
 
-    pub(crate) async fn acknowledge(&mut self, orders: &PrivateOrderStream) -> anyhow::Result<()> {
-        ensure!(
-            !self.gate.failed && self.gate.stream_id.is_none(),
-            "invalid acknowledgement state"
-        );
-        let result = async {
-            let response = tokio::time::timeout(self.heartbeat_timeout, self.stream.message())
-                .await
-                .context("private trade acknowledgement timeout")?
-                .map_err(|status| anyhow::anyhow!("private trade stream error: {:?}", status.code()))?
-                .context("private trade stream ended before acknowledgement")?;
-            let received = get_atomic_clock_realtime().get_time_ns();
+    pub(crate) fn acknowledge<'a>(
+        &'a mut self, orders: &'a PrivateOrderStream,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'a {
+        let orders_gate = &orders.gate;
+        async move {
+            ensure!(
+                !self.gate.failed && self.gate.stream_id.is_none(),
+                "invalid acknowledgement state"
+            );
+            let result = async {
+                let response = tokio::time::timeout(self.heartbeat_timeout, self.stream.message())
+                    .await
+                    .context("private trade acknowledgement timeout")?
+                    .map_err(|status| anyhow::anyhow!("private trade stream error: {:?}", status.code()))?
+                    .context("private trade stream ended before acknowledgement")?;
+                let received = get_atomic_clock_realtime().get_time_ns();
 
-            if response.ack.is_some() {
-                self.gate.accept(response, received)?;
-            } else {
-                ensure!(response.trades.is_none(), "private trade arrived before acknowledgement");
-                self.gate.accept_first_heartbeat(
-                    response.ping.context("missing first private trades heartbeat")?,
-                    &orders.gate,
-                    received,
-                )?;
+                if response.ack.is_some() {
+                    self.gate.accept(response, received)?;
+                } else {
+                    ensure!(response.trades.is_none(), "private trade arrived before acknowledgement");
+                    self.gate.accept_first_heartbeat(
+                        response.ping.context("missing first private trades heartbeat")?,
+                        orders_gate,
+                        received,
+                    )?;
+                }
+                ensure!(self.gate.stream_id.is_some(), "private trade acknowledgement missing");
+                Ok(())
+            }.await;
+
+            if result.is_err() {
+                self.invalidate();
             }
-            ensure!(self.gate.stream_id.is_some(), "private trade acknowledgement missing");
-            Ok(())
-        }.await;
-
-        if result.is_err() {
-            self.invalidate();
+            result
         }
-        result
     }
 
     /// Read a trade observation, with valid heartbeats allowed during idle periods.
@@ -365,13 +370,24 @@ pub struct PrivateOrderState {
     pub executed:i64,
     pub left:i64,
     pub cancelled:i64,
-    pub created_at:UnixNanos,
+    pub created_at:Option<UnixNanos>,
     pub completion_at:Option<UnixNanos>,
     pub received_at:UnixNanos,
     pub trades:Vec<PrivateTrade>,
+    /// A sparse sandbox NEW envelope before the exchange order is assigned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
 }
 
 impl PrivateOrderState {
+    fn trade_follows_creation(&self, trade: UnixNanos, created: UnixNanos) -> bool {
+        trade >= created
+            // Immediate sandbox market fills may reuse the latest exchange trade time.
+            || (self.order_type == 2 && self.status == BrokerOrderStatus::Filled
+                && self.request_id.is_some()
+                && crate::orders::broker_timestamp_since_intent(trade, created))
+    }
+
     pub(crate) fn validate(&self)->anyhow::Result<()>{
         for value in [&self.stream_id,&self.account,&self.venue_order_id,&self.instrument_uid]{id(value)?;}
         if let Some(request)=&self.request_id { id(request)?; }
@@ -389,16 +405,33 @@ impl PrivateOrderState {
         },"private order status inconsistent with lots");
         ensure!(matches!(self.order_type,1..=3)&&matches!(self.time_in_force,0..=3),
             "unsupported private order type or time in force");
-        ensure!(self.created_at.as_u64()>0&&self.created_at<=self.received_at
-            &&self.completion_at.is_none_or(|at|at>=self.created_at&&at<=self.received_at),
+        ensure!(self.created_at.is_none_or(|at| at.as_u64()>0 && at<=self.received_at)
+            &&self.completion_at.is_none_or(|at| at.as_u64()>0
+                &&self.created_at.is_none_or(|created| at>=created)&&at<=self.received_at),
             "invalid private order timestamps");
+        ensure!(!self.provisional || (self.status == BrokerOrderStatus::New
+            && self.request_id.is_some() && self.executed == 0 && self.cancelled == 0
+            && self.left == self.requested && self.trades.is_empty() && self.completion_at.is_none()),
+            "invalid provisional sandbox order notification");
         let mut seen=HashSet::new();
         let mut units=0_i64;
         for trade in &self.trades{
             id(&trade.trade_id)?;
-            ensure!(seen.insert(&trade.trade_id)&&trade.quantity>0
-                &&trade.execution_at>=self.created_at&&trade.execution_at<=self.received_at
-                &&i64::try_from(trade.quote_nanos/1_000_000_000).is_ok(),"invalid private state trade");
+            ensure!(seen.insert(&trade.trade_id), "duplicate private state trade ID");
+            ensure!(trade.quantity > 0, "non-positive private state trade quantity");
+            ensure!(!trade.execution_at.is_zero(), "missing private state trade time");
+            ensure!(
+                self.created_at.is_none_or(|at| self.trade_follows_creation(trade.execution_at, at)),
+                "private state trade precedes order creation",
+            );
+            ensure!(
+                trade.execution_at <= self.received_at,
+                "private state trade follows receipt",
+            );
+            ensure!(
+                i64::try_from(trade.quote_nanos / 1_000_000_000).is_ok(),
+                "private state trade quote out of range",
+            );
             units=units.checked_add(trade.quantity).context("private trade quantity overflow")?;
         }
         ensure!(units<=self.executed.checked_mul(i64::from(self.lot_size)).context("executed units overflow")?,
@@ -410,9 +443,12 @@ impl PrivateOrderState {
         ensure!(self.account==order.account()&&self.instrument_uid==order.uid()
             &&self.side==order.side()&&self.requested==order.lots()
             &&order.native_units(1)?==i64::from(self.lot_size)
-            &&self.created_at>=order.prepared_at(),"private state conflicts with order intent");
+            &&self.created_at.is_none_or(|at| crate::orders::broker_timestamp_since_intent(at, order.prepared_at())),"private state conflicts with order intent");
         ensure!(self.request_id.as_ref().is_none_or(|id|id==&order.request_id().to_string()),
             "private request identity mismatch");
+        ensure!(self.trades.iter().all(|trade|
+            crate::orders::broker_timestamp_since_intent(trade.execution_at, order.prepared_at())),
+            "private state execution predates sandbox intent window");
         let (kind,tif)=match order.instruction(){
             OrderInstruction::Market=>(2,0),
             OrderInstruction::LimitDay=>(1,1),
@@ -425,18 +461,33 @@ impl PrivateOrderState {
         Ok(())
     }
 
-    pub(crate) fn follows(&self,prior:&Self)->anyhow::Result<()>{
+    pub(crate) fn creation_matches(&self, prior: &Self, broker_order_date: Option<UnixNanos>) -> bool {
+        self.created_at.zip(prior.created_at).is_none_or(|(a, b)| a == b)
+            || (self.status == BrokerOrderStatus::Cancelled
+                && self.request_id.is_some() && self.request_id == prior.request_id
+                && broker_order_date.is_some() && self.created_at == broker_order_date)
+    }
+
+    pub(crate) fn follows(&self,prior:&Self, broker_order_date: Option<UnixNanos>)->anyhow::Result<()>{
         ensure!(self.account==prior.account&&self.venue_order_id==prior.venue_order_id
             &&self.instrument_uid==prior.instrument_uid&&self.side==prior.side
             &&self.requested==prior.requested&&self.lot_size==prior.lot_size
-            &&self.order_type==prior.order_type&&self.time_in_force==prior.time_in_force
-            &&self.created_at==prior.created_at&&self.received_at>=prior.received_at
-            &&self.executed>=prior.executed&&self.cancelled>=prior.cancelled,
-            "private cumulative state regressed or changed identity");
+            &&self.order_type==prior.order_type,
+            "private cumulative order scope changed");
+        ensure!(self.time_in_force == prior.time_in_force, "private order time in force changed");
+        ensure!(self.creation_matches(prior, broker_order_date), "private order creation time changed");
+        ensure!(self.received_at >= prior.received_at
+            && self.executed >= prior.executed && self.cancelled >= prior.cancelled,
+            "private cumulative order state regressed");
         ensure!(prior.request_id.is_none()||self.request_id.is_none()||self.request_id==prior.request_id,
             "private request identity changed");
         ensure!(!prior.status.is_terminal()||(self.status==prior.status&&self.executed==prior.executed),
             "private terminal state changed");
+        if let Some(created) = prior.created_at {
+            ensure!(self.trades.iter().all(|trade| self.trade_follows_creation(trade.execution_at, created))
+                && self.completion_at.is_none_or(|at| at >= created),
+                "private update predates known order creation");
+        }
         ensure!(prior.completion_at.is_none()||self.completion_at.is_none()||self.completion_at==prior.completion_at,
             "private completion timestamp changed");
         Ok(())
@@ -459,14 +510,25 @@ fn decode_state(row:wire::OrderState,gate:&Gate,received:UnixNanos)->anyhow::Res
             quote_nanos:i128::from(q.units)*1_000_000_000+i128::from(q.nano),
             execution_at:timestamp(trade.time.context("missing execution time")?)?});
     }
+    // The sandbox emits a sparse NEW acknowledgement with a transient
+    // order ID, then a NEW with the exchange ID and the remaining lots.
+    let provisional = status == BrokerOrderStatus::New && row.request_id.is_some()
+        && row.left.is_none() && row.completion_time.is_none();
+    let remaining = row.requested.checked_sub(row.executed).context("invalid private order quantities")?;
+    let cancelled = row.cancelled.unwrap_or_else(|| {
+        if status == BrokerOrderStatus::Cancelled { remaining } else { 0 }
+    });
+    let left = row.left.unwrap_or_else(|| {
+        if status.is_terminal() { 0 } else { remaining.saturating_sub(cancelled) }
+    });
     let state=PrivateOrderState{session:gate.session,ordinal:gate.ordinal,
         stream_id:gate.stream_id.clone().context("private state before acknowledgement")?,
         account:row.account_id,venue_order_id:row.order_id,request_id:row.request_id,
         instrument_uid:row.instrument_uid,side,status,order_type:row.order_type,
         time_in_force:row.time_in_force,lot_size:row.lot_size,requested:row.requested,
-        executed:row.executed,left:row.left,cancelled:row.cancelled,
-        created_at:timestamp(row.created_at.context("missing order creation")?)?,
-        completion_at:row.completion_time.map(timestamp).transpose()?,received_at:received,trades};
+        executed:row.executed,left,cancelled,
+        created_at:row.created_at.map(timestamp).transpose()?,
+        completion_at:row.completion_time.map(timestamp).transpose()?,received_at:received,trades,provisional};
     state.validate()?;
     Ok(state)
 }
@@ -602,16 +664,49 @@ mod tests {
         gate.accept(ack(),now).unwrap();
         let row=wire::OrderState{order_id:"venue".into(),request_id:Some("request".into()),
             created_at:ts(10),status:1,lot_size:10,direction:1,time_in_force:1,order_type:1,
-            account_id:"a".into(),requested:2,executed:2,left:0,cancelled:0,
+            account_id:"a".into(),requested:2,executed:2,left:None,cancelled:None,
             completion_time:ts(12),instrument_uid:"uid".into(),trades:vec![wire::Trade{
                 time:ts(12),price:Some(wire::Quotation{units:100,nano:0}),quantity:20,trade_id:"trade".into()}]};
         let state=decode_state(row.clone(),&gate,now).unwrap();
-        assert_eq!(state.created_at.as_u64(),10_000_000_000);
+        assert_eq!(state.created_at, Some(10_000_000_000_u64.into()));
         assert_eq!(state.completion_at.unwrap().as_u64(),12_000_000_000);
         assert_eq!(state.trades[0].quantity,20);
+        let mut sparse = row.clone();
+        sparse.created_at = None;
+        let sparse = decode_state(sparse, &gate, now).unwrap();
+        assert_eq!(sparse.created_at, None);
+        assert!(sparse.follows(&state, None).is_ok());
         let mut wrong=row;
-        wrong.left=1;
+        wrong.left=Some(1);
         assert!(decode_state(wrong,&gate,now).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(2, 19, true)]
+    #[case(2, 9, false)]
+    #[case(1, 19, false)]
+    #[case(2, 24, false)]
+    fn sandbox_market_trade_time_has_bounded_exchange_lag(
+        #[case] order_type: i32,
+        #[case] trade_time: i64,
+        #[case] expected: bool,
+    ) {
+        let mut gate = Gate::new("a".into());
+        let received = 23_000_000_000_u64.into();
+        gate.accept(ack(), received).unwrap();
+        let state = decode_state(wire::OrderState {
+            order_id: "venue".into(), request_id: Some("request".into()),
+            created_at: ts(20), status: 1, lot_size: 1, direction: 1, time_in_force: 1,
+            order_type, account_id: "a".into(), requested: 1, executed: 1,
+            left: Some(0), cancelled: Some(0), completion_time: ts(21),
+            instrument_uid: "uid".into(),
+            trades: vec![wire::Trade {
+                time: ts(trade_time),
+                price: Some(wire::Quotation { units: 215, nano: 220_000_000 }),
+                quantity: 1, trade_id: "trade".into(),
+            }],
+        }, &gate, received);
+        assert_eq!(state.is_ok(), expected);
     }
 
     #[test]

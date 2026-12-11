@@ -127,6 +127,8 @@ struct PortfolioRow {
     instrument_uid: String,
     position_uid: String,
     instrument_type: String,
+    #[serde(default)]
+    ticker: String,
     quantity: Quotation,
     #[serde(default)] blocked:bool,
     blocked_lots:Option<Quotation>,
@@ -184,6 +186,7 @@ fn family_name(family: InstrumentFamily) -> &'static str {
         InstrumentFamily::Currency => "currency",
         InstrumentFamily::Bond => "bond",
         InstrumentFamily::Future => "futures",
+        InstrumentFamily::Option => "option",
     }
 }
 
@@ -208,7 +211,6 @@ fn decode(account: &str, positions: Value, portfolio: Value, verified: &[Verifie
     ensure!(p.account_id == account && f.account_id == account, "broker account echo mismatch");
     ensure!(!p.limits_loading_in_progress && f.virtual_positions.is_empty(),
         "incomplete limits or virtual positions");
-    ensure!(p.options.is_empty(), "option holdings lack verified instrument authority");
     let mut by_uid = HashMap::new();
     let mut native_ids = HashSet::new();
     let mut position_ids = HashSet::new();
@@ -217,15 +219,24 @@ fn decode(account: &str, positions: Value, portfolio: Value, verified: &[Verifie
             native_ids.insert(item.manifest.mapping.instrument) &&
             position_ids.insert(item.manifest.position_uid.as_str()), "duplicate verified identity");
     }
+    let money = cash(p.money, false)?;
+    let blocked_money = cash(p.blocked, true)?;
     let mut holdings = Vec::new();
     let mut seen_uid = HashSet::new();
     let mut seen_position = HashSet::new();
-    for (future, rows) in [(false, p.securities), (true, p.futures)] {
+    for (derivative_family, rows) in [
+        (None, p.securities),
+        (Some(InstrumentFamily::Future), p.futures),
+        (Some(InstrumentFamily::Option), p.options),
+    ] {
         for row in rows {
             let item = by_uid.get(row.instrument_uid.as_str()).context("unmapped broker holding")?;
+            let family = item.manifest.family;
+            let expected = matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
+                .then_some(family);
             ensure!(item.manifest.position_uid == row.position_uid &&
-                (item.manifest.family == InstrumentFamily::Future) == future &&
-                (row.instrument_type.is_empty() || row.instrument_type == family_name(item.manifest.family)),
+                expected == derivative_family &&
+                (row.instrument_type.is_empty() || row.instrument_type == family_name(family)),
                 "holding identity or family mismatch");
             ensure!(!row.exchange_blocked, "exchange-blocked holding requires explicit handling");
             ensure!(seen_uid.insert(row.instrument_uid.clone()) &&
@@ -243,13 +254,33 @@ fn decode(account: &str, positions: Value, portfolio: Value, verified: &[Verifie
     let mut portfolio_uids = HashSet::new();
     let mut portfolio_positions = HashSet::new();
     let mut currency_rows = Vec::new();
+    let mut rub_reservation_matched = false;
     for row in f.positions {
         ensure!(!row.instrument_uid.is_empty() && !row.position_uid.is_empty() &&
             portfolio_uids.insert(row.instrument_uid.clone()) &&
             portfolio_positions.insert(row.position_uid.clone()), "duplicate or missing portfolio identity");
         let quantity = row.quantity.decimal()?;
         if row.instrument_type == "currency" {
-            verify_portfolio_blocked_units(row.blocked, row.blocked_lots.as_ref(), 0)?;
+            let blocked = row.blocked_lots.as_ref().map(Quotation::decimal).transpose()?.unwrap_or_default();
+            if blocked.is_zero() {
+                verify_portfolio_blocked_units(row.blocked, row.blocked_lots.as_ref(), 0)?;
+            } else {
+                // In the sandbox the synthetic RUB position reports monetary
+                // reservation in blockedLots and total cash in quantity.
+                let ([free], [reserve]) = (money.as_slice(), blocked_money.as_slice()) else {
+                    anyhow::bail!("blocked portfolio currency lacks one scoped RUB wallet");
+                };
+                let total = free.amount_nanos.checked_add(reserve.amount_nanos)
+                    .context("broker recovery wallet total overflow")?;
+                ensure!(
+                    !row.blocked && !rub_reservation_matched && row.ticker == "RUB000UTSTOM"
+                        && free.currency == reserve.currency && free.currency.code.as_str() == "RUB"
+                        && blocked == Decimal::try_from_i128_with_scale(reserve.amount_nanos, 9)?
+                        && quantity == Decimal::try_from_i128_with_scale(total, 9)?,
+                    "portfolio RUB reservation differs from Positions"
+                );
+                rub_reservation_matched = true;
+            }
             ensure!(!seen_uid.contains(&row.instrument_uid) && !seen_position.contains(&row.position_uid),
                 "portfolio currency conflicts with security inventory");
             currency_rows.push(ReportedCurrency { uid: row.instrument_uid, position_uid: row.position_uid, quantity });
@@ -269,7 +300,7 @@ fn decode(account: &str, positions: Value, portfolio: Value, verified: &[Verifie
     holdings.sort_unstable_by(|a,b| a.uid.cmp(&b.uid));
     currency_rows.sort_unstable_by(|a,b| a.uid.cmp(&b.uid));
     Ok(AccountObservation { account: account.into(), positions_window: windows.0, portfolio_window: windows.1,
-        holdings, money: cash(p.money,false)?, blocked_money: cash(p.blocked,true)?,
+        holdings, money, blocked_money,
         currency_rows, reported_portfolio_value: f.total_amount_portfolio.map(WireMoney::exact).transpose()? })
 }
 
@@ -302,6 +333,29 @@ impl AccountObservation {
         ensure!(observed == local, "native and broker position quantities disagree");
         Ok(())
     }
+
+    fn recovery_cash_components(&self) -> anyhow::Result<(ExactMoney, i128)> {
+        let [free] = self.money.as_slice() else {
+            anyhow::bail!("one explicit RUB recovery wallet required");
+        };
+        ensure!(free.currency.code.as_str() == "RUB" && free.amount_nanos >= 0,
+            "invalid free recovery wallet");
+        ensure!(self.blocked_money.len() <= 1 && self.blocked_money.iter().all(|row|
+            row.currency == free.currency && row.amount_nanos >= 0),
+            "invalid blocked recovery wallet");
+        Ok((*free, self.blocked_money.first().map_or(0, |row| row.amount_nanos)))
+    }
+
+    pub(crate) fn recovery_cash_balance(&self, history_total: i128) -> anyhow::Result<AccountBalance> {
+        let (free, locked) = self.recovery_cash_components()?;
+        ensure!(free.amount_nanos.checked_add(locked) == Some(history_total),
+            "historical cash disagrees with broker balance");
+        let money = |nanos| -> anyhow::Result<Money> {
+            Ok(Money::from_decimal_exact(Decimal::try_from_i128_with_scale(nanos, 9)?, free.currency)?)
+        };
+        Ok(AccountBalance::new_checked(money(history_total)?, money(locked)?, money(free.amount_nanos)?)?)
+    }
+
 }
 
 
@@ -342,17 +396,19 @@ pub(crate) fn verify_recovery_wallet_components(
         &&left.window.received_at<=after.positions_window.started_at
         &&after.portfolio_window.received_at<=right.window.started_at,
         "recovery wallet observations out of order");
-    ensure!(after.money.len()==1&&after.money[0].currency.code.as_str()=="RUB"
-        &&after.money[0].amount_nanos>=0,"one explicit nonnegative RUB recovery wallet required");
-    ensure!(left.money==after.money&&right.money==after.money,
-        "Positions and WithdrawLimits recovery money disagree");
-    let currency=after.money[0].currency;
+    let (free, expected) = after.recovery_cash_components()?;
+    // In the sandbox Positions reports the free part of the wallet,
+    // while WithdrawLimits reports its total alongside the same block.
+    let currency = free.currency;
+    let total = ExactMoney { currency, amount_nanos: free.amount_nanos.checked_add(expected)
+        .context("broker recovery wallet total overflow")? };
+    ensure!(left.money == [total] && right.money == [total],
+        "Positions and WithdrawLimits recovery totals disagree");
     let blocked=|rows:&[ExactMoney]|->anyhow::Result<i128>{
         ensure!(rows.len()<=1&&rows.iter().all(|m|m.currency==currency&&m.amount_nanos>=0),
             "invalid recovery blocked wallet");
         Ok(rows.first().map_or(0,|m|m.amount_nanos))
     };
-    let expected=blocked(&after.blocked_money)?;
     ensure!(blocked(&left.blocked)?==expected&&blocked(&right.blocked)?==expected,
         "Positions and WithdrawLimits blocked money disagree");
     ensure!(blocked(&left.guarantee)?==0&&blocked(&right.guarantee)?==0,
@@ -469,15 +525,34 @@ mod tests {
         let f=json!({"accountId":"a"});
         let before=decode("a",p.clone(),f.clone(),&[],(window(1,2),window(2,3))).unwrap();
         let after=decode("a",p,f,&[],(window(5,6),window(6,7))).unwrap();
-        let w=json!({"money":[{"currency":"rub","units":"100"}],
+        let w=json!({"money":[{"currency":"rub","units":"125"}],
             "blocked":[{"currency":"rub","units":"25"}]});
         let left=WithdrawalObservation::decode(w.clone(),window(3,4)).unwrap();
         let right=WithdrawalObservation::decode(w,window(7,8)).unwrap();
         assert!(verify_recovery_wallet_components(&before,&left,&after,&right,8_u64.into(),10).is_ok());
+        let balance = after.recovery_cash_balance(125_000_000_000).unwrap();
+        assert_eq!(balance.free.as_decimal(), Decimal::from(100));
+        assert_eq!(balance.locked.as_decimal(), Decimal::from(25));
+        assert!(after.recovery_cash_balance(100_000_000_000).is_err());
         assert!(unencumbered_cash_balance(&before,&left,&after,&right,8_u64.into(),10).is_err());
-        let mismatch=WithdrawalObservation::decode(json!({"money":[{"currency":"rub","units":"100"}],
+        let mismatch=WithdrawalObservation::decode(json!({"money":[{"currency":"rub","units":"125"}],
             "blocked":[{"currency":"rub","units":"24"}]}),window(7,8)).unwrap();
         assert!(verify_recovery_wallet_components(&before,&left,&after,&mismatch,8_u64.into(),10).is_err());
+    }
+
+    #[test]
+    fn sandbox_rub_portfolio_reservation_is_monetary() {
+        let positions = json!({"accountId":"a","money":[{"currency":"rub","units":"100"}],
+            "blocked":[{"currency":"rub","units":"25","nano":500000000}]});
+        let mut portfolio = json!({"accountId":"a","positions":[{
+            "instrumentUid":"rub-uid","positionUid":"rub-pos","instrumentType":"currency",
+            "ticker":"RUB000UTSTOM","quantity":{"units":"125","nano":500000000},
+            "blockedLots":{"units":"25","nano":500000000}
+        }]});
+        let windows = (window(1,2),window(2,3));
+        assert!(decode("a", positions.clone(), portfolio.clone(), &[], windows).is_ok());
+        portfolio["positions"][0]["blockedLots"]["nano"] = json!(0);
+        assert!(decode("a", positions, portfolio, &[], windows).is_err());
     }
 
     #[test]

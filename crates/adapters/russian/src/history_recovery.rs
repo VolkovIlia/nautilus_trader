@@ -1,6 +1,6 @@
 //! Reconstruct sandbox spot inventory from broker executions and cash movements.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, ensure};
 use jiff::Timestamp;
@@ -17,7 +17,7 @@ use nautilus_model::{
     types::{Money as NativeMoney, Price, Quantity},
 };
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -28,7 +28,8 @@ use crate::{
 };
 
 /// A broker-reported spot execution. Costs are retained at operation scope.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HistoricalSpotTrade {
     pub id: TradeId,
     pub at: UnixNanos,
@@ -37,7 +38,8 @@ pub struct HistoricalSpotTrade {
 }
 
 /// An executed operation and its actual aggregate commission in RUB nanounits.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HistoricalSpotExecution {
     pub operation_id: String,
     pub instrument_id: InstrumentId,
@@ -47,7 +49,8 @@ pub struct HistoricalSpotExecution {
 }
 
 /// Independently queried broker order identity and order terms.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HistoricalSpotOrder {
     pub venue_order_id: VenueOrderId,
     pub request_id: String,
@@ -56,18 +59,107 @@ pub struct HistoricalSpotOrder {
 }
 
 /// Reconstructed and independently reconciled inventory at a broker observation cut.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReconciledSpotHistory {
     pub account: String,
     pub opened_at: UnixNanos,
     pub as_of: UnixNanos,
     pub cash_nanos: i128,
+    #[serde(serialize_with = "serialize_sorted_map")]
     pub positions: HashMap<InstrumentId, Decimal>,
     pub executions: Vec<HistoricalSpotExecution>,
+    #[serde(serialize_with = "serialize_sorted_map")]
     pub orders: HashMap<String, HistoricalSpotOrder>,
 }
 
+fn serialize_sorted_map<K: Ord + Serialize, V: Serialize, S: serde::Serializer>(
+    map: &HashMap<K, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    map.iter().collect::<BTreeMap<_, _>>().serialize(serializer)
+}
+
 impl ReconciledSpotHistory {
+    pub(crate) fn verify_replay(&self, next: &Self) -> anyhow::Result<()> {
+        ensure!(
+            self.account == next.account
+                && self.opened_at == next.opened_at
+                && self.as_of <= next.as_of
+                && self.cash_nanos == next.cash_nanos
+                && self.positions == next.positions
+                && self.executions == next.executions,
+            "sandbox execution history changed between reconciliation cuts"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_retained_extension(
+        &self,
+        next: &Self,
+        facts: &[nautilus_model::reports::ExecutionFillFact],
+    ) -> anyhow::Result<()> {
+        use nautilus_model::reports::FillCommission;
+
+        ensure!(
+            self.account == next.account && self.opened_at == next.opened_at && self.as_of <= next.as_of,
+            "sandbox opening history scope changed"
+        );
+        let mut baseline: HashMap<_, _> = self.executions.iter()
+            .map(|execution| (execution.operation_id.as_str(), execution))
+            .collect();
+        let mut retained: HashMap<_, _> = facts.iter().map(|fact| (fact.trade_id, fact)).collect();
+        ensure!(retained.len() == facts.len(), "duplicate retained trade identity");
+        let mut cash = self.cash_nanos;
+        for execution in &next.executions {
+            if let Some(prior) = baseline.remove(execution.operation_id.as_str()) {
+                ensure!(
+                    execution == prior && self.orders.get(&execution.operation_id) == next.orders.get(&execution.operation_id),
+                    "confirmed opening execution changed"
+                );
+                continue;
+            }
+
+            let order = next.orders.get(&execution.operation_id).context("missing retained historical order")?;
+            let mut fees = Decimal::ZERO;
+            for trade in &execution.trades {
+                let fact = retained.remove(&trade.id).context("new broker execution is not in the native journal")?;
+                let notional = trade.price_nanos.checked_mul(i128::from(trade.units))
+                    .context("retained trade notional overflow")?;
+                cash = match execution.side {
+                    OrderSide::Buy => cash.checked_sub(notional),
+                    OrderSide::Sell => cash.checked_add(notional),
+                }.context("retained cash overflow")?;
+                let price = Decimal::try_from_i128_with_scale(trade.price_nanos, 9)?;
+                ensure!(
+                    trade.at >= self.as_of
+                        && fact.account_id.as_str().strip_prefix("TBANK_SANDBOX-") == Some(self.account.as_str())
+                        && fact.instrument_id == execution.instrument_id
+                        && fact.venue_order_id == order.venue_order_id
+                        && fact.order_side == execution.side
+                        && fact.last_qty.as_decimal() == Decimal::from(trade.units)
+                        && fact.last_px.as_decimal() == price
+                        && fact.ts_event == trade.at,
+                    "retained execution disagrees with broker history"
+                );
+                let FillCommission::Final(fee) = fact.commission else {
+                    anyhow::bail!("retained execution has no confirmed final fee");
+                };
+                ensure!(fee.currency.code.as_str() == "RUB", "retained fee currency mismatch");
+                fees = fees.checked_add(fee.as_decimal()).context("retained fee total overflow")?;
+            }
+            ensure!(
+                fees == Decimal::try_from_i128_with_scale(execution.commission_nanos, 9)?,
+                "retained fees disagree with broker operation"
+            );
+            cash = cash.checked_sub(execution.commission_nanos)
+                .context("retained cash after commission overflow")?;
+        }
+        ensure!(cash == next.cash_nanos, "cash changed outside confirmed retained trades");
+        ensure!(baseline.is_empty() && retained.is_empty(), "broker history omitted confirmed trades");
+        Ok(())
+    }
+
     /// Materialize account-scoped Nautilus positions using confirmed fills.
     ///
     /// Position objects include the original broker trade IDs, event times,
@@ -459,6 +551,7 @@ pub(crate) fn replay(
         *position = position
             .checked_add(Decimal::from(if sell { -units } else { units }))
             .context("historical position overflow")?;
+        trades.sort_unstable_by_key(|trade| (trade.at, trade.id));
         executions.push(HistoricalSpotExecution {
             operation_id: operation.id,
             instrument_id,
@@ -477,12 +570,8 @@ pub(crate) fn replay(
     ensure!(fees.is_empty(), "historical fee has no matching execution");
     positions.retain(|_, units| !units.is_zero());
     inventory.verify_positions(&positions)?;
-    ensure!(
-        inventory.money.len() == 1
-            && inventory.money[0].currency.code.as_str() == "RUB"
-            && inventory.money[0].amount_nanos == cash_nanos,
-        "historical cash disagrees with broker balance"
-    );
+    inventory.recovery_cash_balance(cash_nanos)?;
+    executions.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
     Ok(ReconciledSpotHistory {
         account: account.to_owned(),
         opened_at,
@@ -592,6 +681,19 @@ mod tests {
         assert_eq!(result.positions[&instrument], Decimal::from(10));
         assert_eq!(result.cash_nanos, 897_000_000_000);
         assert_eq!(result.executions[0].commission_nanos, 3_000_000_000);
+        let mut next = replay(
+            "account",
+            start,
+            end,
+            operations.iter().rev().cloned().collect(),
+            &inventory,
+            &instruments,
+        )
+        .unwrap();
+        assert!(result.verify_replay(&next).is_ok());
+        // Equal cash and holdings cannot establish that the same trades occurred
+        next.executions[0].trades[0].id = TradeId::from("different-trade");
+        assert!(result.verify_replay(&next).is_err());
         let order = json!({
             "orderId": "buy", "orderRequestId": "request", "orderType": "ORDER_TYPE_MARKET",
             "instrumentUid": "share", "direction": "ORDER_DIRECTION_BUY",
@@ -603,6 +705,23 @@ mod tests {
         let confirmed =
             verify_order(&result.executions[0], &instruments[0], order.clone()).unwrap();
         result.orders.insert("buy".into(), confirmed);
+        assert!(result.verify_retained_extension(&result, &[]).is_ok());
+        let mut changed_history = result.clone();
+        changed_history.executions[0].trades[0].id = TradeId::from("changed-trade");
+        assert!(result.verify_retained_extension(&changed_history, &[]).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        let mut journal = crate::order_journal::OrderJournal::create(&path, "account").unwrap();
+        journal.retain_rest_spot_baseline(result.clone()).unwrap();
+        drop(journal);
+        let len = path.metadata().unwrap().len();
+        let mut journal = crate::order_journal::OrderJournal::reopen(&path, "account").unwrap();
+        journal.retain_rest_spot_baseline(result.clone()).unwrap();
+        assert_eq!(path.metadata().unwrap().len(), len);
+        let mut conflict = result.clone();
+        conflict.executions[0].trades[0].id = TradeId::from("different-trade");
+        assert!(journal.retain_rest_spot_baseline(conflict).is_err());
         let equity = Equity::builder()
             .instrument_id(instrument)
             .raw_symbol(Symbol::from("SBER"))

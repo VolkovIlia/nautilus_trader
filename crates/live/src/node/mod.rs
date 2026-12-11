@@ -986,6 +986,36 @@ impl LiveNode {
             let client = Box::new(client);
             let client = ExecutionClientAdapter::new(client);
 
+            if let Some(opening) = client.startup_account() {
+                let account_id = client.account_id();
+                anyhow::ensure!(opening.account.id() == account_id, "opening account scope mismatch");
+                let cache = self.kernel.cache();
+                let mut cache = cache.try_borrow_mut()?;
+                anyhow::ensure!(
+                    cache.account(&account_id).is_none()
+                        && cache.positions(None, None, None, Some(&account_id), None).is_empty(),
+                    "opening state requires an uninitialized native account"
+                );
+                for position in &opening.positions {
+                    anyhow::ensure!(
+                        position.account_id == account_id
+                            && position.instrument_id.venue == client.venue()
+                            && cache.position(&position.id).is_none(),
+                        "opening position scope or identity conflict"
+                    );
+                }
+                for instrument in opening.instruments {
+                    use nautilus_model::instruments::Instrument;
+                    if cache.instrument(&instrument.id()).is_none() {
+                        cache.add_instrument(instrument)?;
+                    }
+                }
+                for position in &opening.positions {
+                    cache.add_position_without_order(position, client.oms_type())?;
+                }
+                cache.add_account(opening.account)?;
+            }
+
             // A refreshed retained-order journal is useful evidence, but
             // cannot replace complete broker account reconciliation.
             let remaining = if self.config.exec_engine.load_cache {
@@ -1023,6 +1053,22 @@ impl LiveNode {
                     }
                     log::info!("Recovered {count} retained journal executions for {client_id}");
 
+                    let remaining = timeout.checked_sub(start.elapsed())
+                        .filter(|duration| !duration.is_zero())
+                        .ok_or_else(|| anyhow::anyhow!("Startup reconciliation timeout reached"))?;
+                    let cash = dst::time::timeout(remaining, client.generate_startup_cash_state())
+                        .await
+                        .with_context(|| format!("Startup cash reconciliation timed out for {client_id}"))?
+                        .with_context(|| format!("Failed to reconcile opening cash for {client_id}"))?;
+                    if let Some(state) = cash {
+                        anyhow::ensure!(
+                            state.account_id == client.account_id() && state.is_reported,
+                            "startup cash update is outside the broker account scope"
+                        );
+                        self.kernel.portfolio.borrow_mut().update_account(&state);
+                        while drain_callback_batch()? {}
+                        Self::check_startup_callbacks()?;
+                    }
                     let remaining = timeout.checked_sub(start.elapsed())
                         .filter(|duration| !duration.is_zero())
                         .ok_or_else(|| anyhow::anyhow!("Startup reconciliation timeout reached"))?;

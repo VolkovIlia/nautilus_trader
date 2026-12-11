@@ -6554,7 +6554,8 @@ mod tests {
         for _ in 0..2 {
             let result = engine.run(Some(1_u64.into()), Some(end.into()), None, false);
             if payment_at != 0 && expected_cash == 0 {
-                assert!(format!("{:#}", result.unwrap_err()).contains("insufficient cash or option margin"));
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(error.contains("insufficient cash after financial reserves"), "{error}");
                 let cache = engine.kernel.cache.borrow();
                 let account = cache.account_for_venue(&venue).unwrap();
                 let balance = account.balance(Some(currency)).unwrap();

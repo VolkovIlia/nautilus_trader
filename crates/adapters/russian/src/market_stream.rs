@@ -179,6 +179,20 @@ fn decimal(q: Option<wire::Quotation>) -> anyhow::Result<Decimal> {
 #[derive(Clone, Debug)]
 enum Selection { Candles(BarMapping, String), Trades(MarketMapping) }
 impl Selection {
+    fn observation_timeout(&self, grace: Duration) -> anyhow::Result<Duration> {
+        match self {
+            Self::Candles(mapping, _) => {
+                let seconds = u64::try_from(mapping.minutes()?)?
+                    .checked_mul(60)
+                    .context("candle interval overflow")?;
+                Duration::from_secs(seconds)
+                    .checked_add(grace)
+                    .context("candle observation timeout overflow")
+            }
+            Self::Trades(_) => Ok(grace),
+        }
+    }
+
     fn request(&self) -> anyhow::Result<wire::Request> {
         match self {
             Self::Candles(mapping, uid) => {
@@ -318,27 +332,47 @@ impl MarketStream {
     /// Read the next observation; pings do not extend the wait.
     pub async fn next_observation(&mut self) -> anyhow::Result<MarketObservation> {
         ensure!(!self.gate.failed, "stream already invalidated");
-        let result = tokio::time::timeout(self.timeout, async {
+        let result = self.read_observation().await;
+        if result.is_err() {
+            self.gate.failed = true;
+            self.gate.identity = None;
+        }
+        result
+    }
+
+    async fn read_observation(&mut self) -> anyhow::Result<MarketObservation> {
+        if self.gate.identity.is_none() {
+            tokio::time::timeout(self.timeout, async {
+                while self.gate.identity.is_none() {
+                    self.receive().await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+            .context("T-Bank subscription acknowledgement timeout")??;
+        }
+
+        // The venue publishes closed candles at the end of their bar interval
+        let timeout = self.gate.selection.observation_timeout(self.timeout)?;
+        tokio::time::timeout(timeout, async {
             loop {
-                let response = self.stream.message().await
-                    .map_err(|status| anyhow::anyhow!("T-Bank stream failure: {:?}", status.code()))?
-                    .context("T-Bank stream ended")?;
-                if let Some(value) = self.gate.accept(response, get_atomic_clock_realtime().get_time_ns())? {
+                if let Some(value) = self.receive().await? {
                     return Ok(value);
                 }
             }
-        }).await;
-        match result {
-            Ok(Ok(value)) => Ok(value),
-            failure => {
-                self.gate.failed = true; self.gate.identity = None;
-                match failure {
-                    Ok(Err(error)) => Err(error),
-                    Err(_) => anyhow::bail!("T-Bank observation timeout"),
-                    Ok(Ok(_)) => unreachable!(),
-                }
-            }
-        }
+        })
+        .await
+        .context("T-Bank observation timeout")?
+    }
+
+    async fn receive(&mut self) -> anyhow::Result<Option<MarketObservation>> {
+        let response = self
+            .stream
+            .message()
+            .await
+            .map_err(|status| anyhow::anyhow!("T-Bank stream failure: {:?}", status.code()))?
+            .context("T-Bank stream ended")?;
+        self.gate.accept(response, get_atomic_clock_realtime().get_time_ns())
     }
 }
 #[cfg(test)]
@@ -403,6 +437,14 @@ mod tests {
         gate.accept(candle_ack(), received).unwrap();
         assert!(gate.accept(candle(), 119_000_000_000_u64.into()).is_err());
     }
+    #[rstest::rstest]
+    fn closed_candle_deadline_includes_the_bar_interval() {
+        let grace = Duration::from_secs(12);
+        let candles = Selection::Candles(bar_mapping(), "uid".into());
+        assert_eq!(candles.observation_timeout(grace).unwrap(), Duration::from_secs(72));
+        assert_eq!(Selection::Trades(mapping()).observation_timeout(grace).unwrap(), grace);
+    }
+
     #[test]
     fn subscription_wire_tags_pin_exchange_and_closed_candles() {
         let req = Selection::Candles(bar_mapping(), "uid".into()).request().unwrap();

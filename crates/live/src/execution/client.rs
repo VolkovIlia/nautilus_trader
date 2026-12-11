@@ -537,6 +537,19 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().generate_retained_execution_recovery().await
     }
 
+    fn order_clock_lag_tolerance_ns(&self) -> u64 {
+        self.client.borrow().order_clock_lag_tolerance_ns()
+    }
+
+    fn startup_account(&self) -> Option<nautilus_common::clients::ExecutionStartupAccount> {
+        self.client.borrow().startup_account()
+    }
+
+    async fn generate_startup_cash_state(&self) -> anyhow::Result<Option<nautilus_model::events::AccountState>> {
+        let _guard = self.reserve_report_task().await?;
+        self.client.borrow().generate_startup_cash_state().await
+    }
+
     async fn verify_retained_financial_state(&self) -> anyhow::Result<bool> {
         let _guard = self.reserve_report_task().await?;
         self.client.borrow().verify_retained_financial_state().await

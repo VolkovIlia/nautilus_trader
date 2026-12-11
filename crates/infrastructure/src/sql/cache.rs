@@ -766,7 +766,7 @@ enum WriteCommand {
     OrderUpdate(OrderEventAny, UUID4),
     Position {
         id: PositionId,
-        event: OrderFilled,
+        events: Vec<OrderFilled>,
         snapshot: Option<Box<PositionSnapshot>>,
         oms_type: OmsType,
     },
@@ -1737,10 +1737,16 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
             );
         }
 
+        let snapshot = position_replay_snapshot(position);
+        let events = if snapshot.is_some() {
+            vec![event]
+        } else {
+            position.events.clone()
+        };
         self.tx.send(WriteCommand::Position {
             id: position.id,
-            event,
-            snapshot: position_replay_snapshot(position),
+            events,
+            snapshot,
             oms_type,
         })?;
 
@@ -2146,7 +2152,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn update_position(&self, position: &Position) -> anyhow::Result<()> {
-        let query = if position.requires_replay_state() {
+        let query = if requires_persisted_position_replay(position) {
             DatabaseQuery::AddPositionSnapshot(PositionSnapshot::from_replay_state(position, None))
         } else {
             DatabaseQuery::UpdatePosition(position_last_event(position)?)
@@ -2167,7 +2173,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         ts_snapshot: UnixNanos,
         unrealized_pnl: Option<Money>,
     ) -> anyhow::Result<()> {
-        let mut snapshot = if position.requires_replay_state() {
+        let mut snapshot = if requires_persisted_position_replay(position) {
             PositionSnapshot::from_replay_state(position, unrealized_pnl)
         } else {
             PositionSnapshot::from(position, unrealized_pnl)
@@ -2209,9 +2215,12 @@ fn position_last_event(position: &Position) -> anyhow::Result<OrderFilled> {
         .ok_or_else(|| anyhow::anyhow!("Cannot persist position with no events: {}", position.id))
 }
 
+fn requires_persisted_position_replay(position: &Position) -> bool {
+    position.requires_replay_state() || position.replay_events.len() > position.events.len()
+}
+
 fn position_replay_snapshot(position: &Position) -> Option<Box<PositionSnapshot>> {
-    position
-        .requires_replay_state()
+    requires_persisted_position_replay(position)
         .then(|| Box::new(PositionSnapshot::from_replay_state(position, None)))
 }
 
@@ -2239,14 +2248,14 @@ async fn drain_buffer(pool: &PgPool, trader_id: &TraderId, buffer: &mut WriteBuf
             }
             WriteCommand::Position {
                 id,
-                event,
+                events,
                 snapshot,
                 oms_type,
             } => {
                 DatabaseQueries::replace_position(
                     pool,
                     id,
-                    &event,
+                    &events,
                     snapshot.map(|snapshot| *snapshot),
                     Some(oms_type),
                 )
@@ -2306,7 +2315,7 @@ async fn execute_query(
             DatabaseQueries::add_position(pool, position_id, &event).await
         }
         DatabaseQuery::AddPositionWithSnapshot(position_id, event, snapshot) => {
-            DatabaseQueries::replace_position(pool, position_id, &event, Some(*snapshot), None)
+            DatabaseQueries::replace_position(pool, position_id, std::slice::from_ref(&event), Some(*snapshot), None)
                 .await
         }
         DatabaseQuery::AddPositionSnapshot(snapshot) => {

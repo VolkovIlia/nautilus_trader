@@ -5,13 +5,13 @@ Python broker SDK, subprocess, or external trading engine is required.
 
 | Capability | Status |
 |---|---|
-| MOEX ISS board-specific intraday historical bars | Initial implementation |
-| T-Bank REST instrument lists and intraday historical bars | Initial implementation |
-| Rust historical DataClient factories | Initial implementation, explicit preloaded instruments |
-| Python bindings | Initial standalone async history clients (not Python TradingNode factories) |
-| T-Bank gRPC market and private streams | Not implemented |
-| Order execution, account reconciliation, sandbox admission | Not implemented |
-| MOEX direct FIX/FAST/TWIME or Algopack | Not implemented |
+| MOEX ISS board-specific intraday bars | Native history and archived replay with explicit board and volume mapping |
+| T-Bank reference catalog and intraday bars | REST capture, exact native grid audit and archived candle replay |
+| T-Bank market data | Native DataClient for quotes, depth snapshots and closed candles with explicit instrument mappings |
+| Python bindings | Async history clients and native LiveNode data and sandbox execution factories |
+| T-Bank account and order reconciliation | Sandbox journal, retained fills and commissions, and native startup recovery for RUB shares and funds |
+| T-Bank order execution | Opt-in RUB share and fund sandbox routing with bounded risk admission. Sandbox execution tested on SBER |
+| Direct MOEX FIX/FAST/TWIME | Requires a separate exchange UAT profile and protocol acceptance |
 
 Use explicit instrument IDs and dated instrument terms to construct BarMapping.
 No assumption that MOEX ticker alone is unique. T-Bank volume is in lots and
@@ -344,11 +344,19 @@ funds. It requires independently reconciled cash, positions and retained
 order history before admitting new orders. Receiving a private heartbeat
 alone gives no authority over the account or its positions.
 
-In the authenticated smoke run, a fresh funded sandbox account acknowledged
-the private subscriptions but sent no initial Positions snapshot before the
-startup deadline. LiveNode stopped before order admission. The run verified
-factory registration and the private handshake. Sandbox order placement,
-fills, and restart reconciliation still require external acceptance.
+The sandbox execution client handles single market and limit orders, scoped
+order and account queries, and cancellation of retained orders. It can replace
+an unfilled DAY limit once without changing its quantity, with the new price
+farther from the market. The journal stores the new idempotency key before the
+broker call and checks both broker identities before emitting a native update.
+Inconclusive mutations keep new admissions paused. Bulk orders, bulk historical
+fill reports, and stop orders are outside this cash execution profile.
+
+If the acknowledged financial streams send no initial snapshot, the client
+uses repeated REST observations while retaining the private order and trade
+streams. A sandbox wallet can report free cash in Positions and total cash in
+WithdrawLimits. The portfolio RUB row and confirmed operation history provide
+additional checks of the money blocked by an active order.
 
 ### Restoring an existing sandbox inventory
 
@@ -361,13 +369,104 @@ account-scoped positions with deterministic event IDs from the confirmed trades.
 The native position builder accepts single-stage RUB equity executions without
 ambiguous commission allocation. The resulting objects are staged in memory.
 
-An authenticated Rust smoke run populated a temporary LiveNode with the
-reconstructed balance and positions of an existing sandbox account. The node
-passed the startup inventory comparison. The private position stream then
-acknowledged its subscription without sending the requested initial snapshot,
-so execution startup stopped before the node could admit orders.
+The standard LiveNode startup restores the account before strategy activation
+and verifies the exact fees, retained order lifecycle and position quantities
+against the broker. Use the same durable journal and native cache on restart
+so recovery can tell which native events have already been applied.
 
 ## External acceptance
+
+### Reproduce the catalog and market-data checks
+
+Run the examples from the repository root with a file containing a T-Bank
+sandbox token. If the machine requires an additional trusted root, set
+`SSL_CERT_FILE` for the capture process. Both examples issue read-only requests.
+Use a fresh output directory for each capture.
+
+```bash
+cargo run -p nautilus-russian --example catalog_audit -- \
+  capture /tmp/tbank-catalog /path/to/sandbox-token
+cargo run -p nautilus-russian --example catalog_audit -- \
+  replay /tmp/tbank-catalog
+
+cargo run -p nautilus-russian --example market_audit -- \
+  capture /tmp/moex-market \
+  crates/adapters/russian/examples/market_audit_moex_2026_12_11.json \
+  /path/to/sandbox-token --books
+cargo run -p nautilus-russian --example market_audit -- \
+  replay /tmp/moex-market
+```
+
+`catalog_audit` captures the nine reference lists exposed by the adapter.
+The `Options` list endpoint is deprecated by T-Bank. The catalog audit records
+each source UID, board, lot, tick and the result of exact native conversion.
+`catalog-summary.json` counts the rows by family. `catalog-grid.jsonl` records
+rejections and collisions. A row passing the grid audit has a representable
+ID, price increment and lot. Order admission has additional requirements.
+
+`market_audit` uses the Unix history archives to retain broker candles and
+ISS pages with their request identity and digests. The bundled manifest pins a
+specific UTC interval and explicit board mappings. Use a new manifest with
+current contract UIDs and precision for later sessions. Preserve the manifest,
+the report with its digests and the archive objects together. Replay loads the
+successful historical captures, validates the archives and rebuilds native bars
+without a token or network access. The report retains empty series and capture
+errors. With `--books`, it also records current REST and gRPC snapshots. The book
+results refer to the capture time, and can vary with exchange activity.
+
+The manifest gives IMOEX an explicit T-Bank observation precision of nine
+decimal places. Its volume multiplier keeps the provider's raw units.
+The manifest does not supply a tradable lot or tick for the index.
+
+[T-Bank reference methods](https://developer.tbank.ru/invest/api/instruments-service)
+
+### MOEX UAT and T-Bank sandbox execution
+
+The sandbox examples use dedicated simulated accounts and one lot per order.
+The reference script retains broker order state, executed operations, actual fees
+and account snapshots. The Rust example sends both orders through
+`SandboxOrderClient`, reopens its journal between orders and emits native
+`FillReport` values. It reconciles one complete trade per order. Use the same
+capture directories for offline replay.
+
+```bash
+python/.venv/bin/python examples/live/russian/sandbox_reference_cycle.py \
+  capture bond /tmp/tbank-bond-reference /path/to/sandbox-token
+python/.venv/bin/python examples/live/russian/sandbox_reference_cycle.py \
+  native-input bond /tmp/tbank-bond-reference /tmp/tbank-bond-input /path/to/sandbox-token
+cargo run -p nautilus-russian --example sandbox_class_cycle -- \
+  /tmp/tbank-bond-input /tmp/tbank-bond-native /path/to/sandbox-token
+python/.venv/bin/python examples/live/russian/sandbox_reference_cycle.py \
+  native-checkpoint /tmp/tbank-bond-input /tmp/tbank-bond-native /path/to/sandbox-token
+cargo run -p nautilus-russian --example sandbox_class_cycle -- \
+  /tmp/tbank-bond-input /tmp/tbank-bond-native --replay
+python/.venv/bin/python examples/live/russian/sandbox_reference_cycle.py \
+  native-replay /tmp/tbank-bond-input /tmp/tbank-bond-native
+```
+
+The other scenarios use `fund`, `currency`, `metal`, `future` and `option`.
+Use `--ticker` on capture or native input to select a current contract on the
+same board. The samples cover upfront-premium cash-settled options. The futures
+operation payment is notional. The example verifies the booked fee and the
+observed wallet movement for the short test window. It does not model settlement
+across a clearing boundary.
+
+The fund example exercises the full `LiveNode` path. Supply a dedicated,
+initialized PostgreSQL cache database through a JSON file with
+`host`, `port`, `username`, `password` and `database`.
+
+```bash
+python/.venv/bin/python examples/live/russian/sandbox_fund_cycle.py \
+  trade /tmp/tbank-fund-live --token-file /path/to/sandbox-token --postgres /path/to/postgres.json
+python/.venv/bin/python examples/live/russian/sandbox_fund_cycle.py \
+  restart /tmp/tbank-fund-live --token-file /path/to/sandbox-token --postgres /path/to/postgres.json
+python/.venv/bin/python examples/live/russian/sandbox_fund_cycle.py \
+  replay /tmp/tbank-fund-live
+```
+
+The `resume` phase can close one retained fund buy with confirmed costs after a
+restart. The full `LiveNode` execution factory admits RUB shares and funds.
+The other classes use the standalone Rust execution and reconciliation boundary.
 
 The direct MOEX scenarios below require the exchange-assigned UAT profile.
 The profile owner should supply the approved network path, FAST templates and

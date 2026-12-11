@@ -3197,9 +3197,13 @@ mod serial_tests {
         pg_cache.close().unwrap();
     }
 
+    #[rstest]
+    #[case::incremental(false)]
+    #[case::reconstructed(true)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_add_and_update_position_round_trip() {
-        let mut pg_cache = get_test_pg_cache_database().await.unwrap();
+    async fn test_add_and_update_position_round_trip(#[case] reconstructed: bool) {
+        let trader = TraderId::from(format!("POSITION-ROUND-TRIP-{}", UUID4::new()));
+        let mut pg_cache = get_test_pg_cache_database_for_trader(trader).await.unwrap();
 
         let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
         pg_cache
@@ -3209,18 +3213,21 @@ mod serial_tests {
         pg_cache.add_instrument(&instrument).unwrap();
 
         let open_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(trader)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
             .client_order_id(ClientOrderId::new("O-PG-POSITION-001"))
             .build();
         let increase_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(trader)
             .instrument_id(instrument.id())
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.0"))
             .client_order_id(ClientOrderId::new("O-PG-POSITION-002"))
             .build();
         let close_order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(trader)
             .instrument_id(instrument.id())
             .side(OrderSide::Sell)
             .quantity(Quantity::from("2.0"))
@@ -3243,7 +3250,9 @@ mod serial_tests {
             unreachable!();
         };
         let mut position = Position::new(&instrument, open_fill);
-        pg_cache.add_position(&position).unwrap();
+        if !reconstructed {
+            pg_cache.add_position(&position).unwrap();
+        }
 
         let OrderEventAny::Filled(increase_fill) = TestOrderEventStubs::filled(
             &increase_order,
@@ -3260,7 +3269,11 @@ mod serial_tests {
             unreachable!();
         };
         position.apply(&increase_fill);
-        pg_cache.update_position(&position).unwrap();
+        if reconstructed {
+            pg_cache.add_position_with_oms(&position, OmsType::Netting).unwrap();
+        } else {
+            pg_cache.update_position(&position).unwrap();
+        }
 
         let OrderEventAny::Filled(close_fill) = TestOrderEventStubs::filled(
             &close_order,
@@ -3290,7 +3303,7 @@ mod serial_tests {
                     && DatabaseQueries::load_position_events(
                         &pg_cache.pool,
                         &position.id,
-                        &TraderId::default(),
+                        &trader,
                     )
                     .await
                     .unwrap()
@@ -3305,7 +3318,7 @@ mod serial_tests {
         let events = DatabaseQueries::load_position_events(
             &pg_cache.pool,
             &position.id,
-            &TraderId::default(),
+            &trader,
         )
         .await
         .unwrap();
@@ -5638,7 +5651,10 @@ mod serial_tests {
     #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_netting_position_reopen_survives_cache_restart(
-        #[values(ReplayMode::Fresh, ReplayMode::Carry, ReplayMode::Corrected)] mode: ReplayMode,
+        #[values(
+            ReplayMode::Fresh, ReplayMode::Carry, ReplayMode::CarryPlain, ReplayMode::Corrected
+        )]
+        mode: ReplayMode,
     ) {
         let trader_id = TraderId::from(format!("reopen-{}", UUID4::new()));
         let adapter = get_test_pg_cache_database_for_trader(trader_id)

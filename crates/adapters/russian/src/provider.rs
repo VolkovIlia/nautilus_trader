@@ -22,6 +22,7 @@ pub enum InstrumentFamily {
     Currency,
     Bond,
     Future,
+    Option,
 }
 
 impl InstrumentFamily {
@@ -32,6 +33,7 @@ impl InstrumentFamily {
             Self::Currency => "CurrencyBy",
             Self::Bond => "BondBy",
             Self::Future => "FutureBy",
+            Self::Option => "OptionBy",
         }
     }
 }
@@ -91,6 +93,9 @@ struct WireInstrument {
     basic_asset_size: Option<Quotation>,
     expiration_date: Option<Timestamp>,
     first_trade_date: Option<Timestamp>,
+    payment_type: Option<String>,
+    settlement_type: Option<String>,
+    settlement_currency: Option<String>,
     #[serde(default)]
     api_trade_available_flag: bool,
     #[serde(default)]
@@ -114,17 +119,51 @@ impl InstrumentManifest {
         if let Some(isin) = &self.isin {
             segment(isin)?;
         }
-        if self.family == InstrumentFamily::Future {
-            let expiry = self.expected_expiry.context("missing futures expiry")?;
-            let activation = self.expected_activation.context("missing futures activation")?;
+        if matches!(self.family, InstrumentFamily::Future | InstrumentFamily::Option) {
+            let expiry = self.expected_expiry.context("missing derivative expiry")?;
+            let activation = self.expected_activation.context("missing derivative activation")?;
             ensure!(activation < expiry && self.expected_underlying_units
-                .is_some_and(|units| units > Decimal::ZERO), "invalid futures manifest economics");
+                .is_some_and(|units| units > Decimal::ZERO), "invalid derivative manifest economics");
         } else {
             ensure!(self.expected_expiry.is_none() && self.expected_activation.is_none() &&
                 self.expected_underlying_units.is_none(), "unexpected derivative fields");
         }
         Ok(())
     }
+
+    /// Validate retained broker reference data against the published terms at
+    /// the specified observation time, using the same checks as a fresh query.
+    ///
+    /// # Errors
+    /// Rejects inconsistent manifest mappings, instrument economics and stale terms.
+    pub fn verify_reference(
+        &self,
+        source: Value,
+        book: &TermsBook,
+        observed: UnixNanos,
+    ) -> anyhow::Result<VerifiedInstrument> {
+        let terms = book.resolve(self.mapping.instrument, observed, observed)?;
+        verify(source, self, terms, observed)
+    }
+}
+
+fn check_derivative(
+    row: &WireInstrument,
+    manifest: &InstrumentManifest,
+) -> anyhow::Result<()> {
+    ensure!(
+        row.basic_asset_size.as_ref().context("missing derivative underlying size")?.decimal()? ==
+            manifest.expected_underlying_units.context("missing expected underlying size")?,
+        "derivative underlying size mismatch",
+    );
+    ensure!(
+        try_datetime_to_unix_nanos(row.expiration_date.context("missing derivative expiry")?)? ==
+            manifest.expected_expiry.context("missing expected expiry")? &&
+        try_datetime_to_unix_nanos(row.first_trade_date.context("missing derivative activation")?)? ==
+            manifest.expected_activation.context("missing expected activation")?,
+        "derivative lifecycle dates mismatch",
+    );
+    Ok(())
 }
 
 fn check_money(value: Option<&WireMoney>, expected: Decimal, currency: Currency)
@@ -172,16 +211,19 @@ fn verify(value: Value, manifest: &InstrumentManifest, terms: &DatedTerms, obser
             check_money(row.nominal.as_ref(), nominal, nominal_currency)?;
         }
         (InstrumentFamily::Future, QuoteConvention::Points { tick_value }) => {
-            ensure!(row.min_price_increment_amount.context("missing futures monetary tick")?
+            ensure!(row.min_price_increment_amount.as_ref().context("missing futures monetary tick")?
                 .decimal()? == tick_value, "futures monetary tick mismatch");
-            ensure!(row.basic_asset_size.context("missing futures underlying size")?.decimal()? ==
-                manifest.expected_underlying_units.context("missing expected underlying size")?,
-                "futures underlying size mismatch");
-            ensure!(try_datetime_to_unix_nanos(row.expiration_date.context("missing futures expiry")?)? ==
-                manifest.expected_expiry.context("missing expected expiry")? &&
-                try_datetime_to_unix_nanos(row.first_trade_date.context("missing futures activation")?)? ==
-                manifest.expected_activation.context("missing expected activation")?,
-                "futures lifecycle dates mismatch");
+            check_derivative(&row, manifest)?;
+        }
+        (InstrumentFamily::Option, QuoteConvention::CurrencyPerUnit) => {
+            ensure!(
+                row.payment_type.as_deref() == Some("OPTION_PAYMENT_TYPE_PREMIUM")
+                    && row.settlement_type.as_deref() == Some("OPTION_EXECUTION_TYPE_CASH_SETTLEMENT")
+                    && row.settlement_currency.as_deref().is_some_and(|currency|
+                        currency.eq_ignore_ascii_case(terms.money.currency.code.as_str())),
+                "unsupported option premium or settlement terms",
+            );
+            check_derivative(&row, manifest)?;
         }
         _ => anyhow::bail!("instrument family and quote convention mismatch"),
     }
@@ -231,9 +273,7 @@ impl TBankClient {
         manifest.validate()?;
         let source = self.post("InstrumentsService", manifest.family.method(),
             json!({"idType":"INSTRUMENT_ID_TYPE_UID", "id":manifest.mapping.uid})).await?;
-        let observed = get_atomic_clock_realtime().get_time_ns();
-        let terms = book.resolve(manifest.mapping.instrument, observed, observed)?;
-        verify(source, manifest, terms, observed)
+        manifest.verify_reference(source, book, get_atomic_clock_realtime().get_time_ns())
     }
 }
 

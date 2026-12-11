@@ -26,13 +26,21 @@ const MAX_LINE: usize = 2 * 1024 * 1024;
 enum Record {
     Header { version: u32, environment: String, account: String },
     Submit(PreparedOrder),
+    Replace { target: UUID4, order: PreparedOrder },
+    ConfirmReplace { request_id: UUID4 },
+    AbandonReplace { request_id: UUID4 },
     Observe(BrokerOrderObservation),
     PrivateTrades(PrivateTradeBatch),
     PrivateState(PrivateOrderState),
     PrivateFinancial(FinancialObservation),
+    RestSpotBaseline(Box<crate::history_recovery::ReconciledSpotHistory>),
     Costs { request_id:UUID4, matched:MatchedCosts },
     // Additive v2 record: old readers fail closed on this unknown variant.
     ExecutionConflict(ExecutionConflictEvidence),
+    RecheckedMarketAcknowledgement {
+        observations: Box<[BrokerOrderObservation; 2]>,
+        matched: MatchedCosts,
+    },
     VerifiedFeeCorrection(crate::corrections::FeeCorrectionEvidence),
     Cancel { request_id: UUID4, target: UUID4, at: UnixNanos },
     CancelAck { request_id: UUID4, at: UnixNanos },
@@ -88,6 +96,48 @@ struct CancelEntry {
     acknowledged_at: Option<UnixNanos>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FinancialSource {
+    Private(UUID4, UUID4),
+    Rest,
+}
+
+impl FinancialSource {
+    pub(crate) fn verify_membership(self, journal: &OrderJournal) -> anyhow::Result<()> {
+        match self {
+            Self::Private(positions, portfolio) => {
+                journal.verify_financial_membership(positions, portfolio)
+            }
+            Self::Rest => {
+                journal.require_consistent_executions()?;
+                ensure!(journal.rest_spot_baseline.is_some(), "sandbox REST baseline missing");
+                Ok(())
+            }
+        }
+    }
+
+    // REST callers additionally reconcile consecutive fresh wallet and inventory reads
+    pub(crate) fn verify_inventory(
+        self,
+        journal: &OrderJournal,
+        rest: &crate::accounts::AccountObservation,
+        recovery: bool,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Private(positions, portfolio) if recovery => {
+                journal.verify_financial_recovery_inventory(positions, portfolio, rest)
+            }
+            Self::Private(positions, portfolio) => {
+                journal.verify_financial_inventory(positions, portfolio, rest)
+            }
+            Self::Rest => {
+                ensure!(rest.account == journal.account(), "financial REST scope mismatch");
+                self.verify_membership(journal)
+            }
+        }
+    }
+}
+
 /// Durable intents for one explicit sandbox account, locked for the owner's lifetime.
 /// The file must reside in an existing, trusted, private local directory.
 pub struct OrderJournal {
@@ -97,8 +147,12 @@ pub struct OrderJournal {
     poisoned: bool,
     execution_conflict: Option<ExecutionConflictEvidence>,
     verified_fee_correction: Option<crate::corrections::FeeCorrectionEvidence>,
+    rest_spot_baseline: Option<Box<crate::history_recovery::ReconciledSpotHistory>>,
     entries: HashMap<UUID4, Entry>,
     clients: HashMap<ClientOrderId, UUID4>,
+    replacements: HashMap<UUID4, UUID4>,
+    unconfirmed_replacement: Option<UUID4>,
+    abandoned_replacements: HashSet<UUID4>,
     aliases: HashMap<String, UUID4>,
     cancellations: HashMap<UUID4, CancelEntry>,
     cancelled_targets: HashSet<UUID4>,
@@ -136,7 +190,8 @@ impl OrderJournal {
         Self { file, account: account.to_owned(), bytes: 0, poisoned: false,
             execution_conflict: None,
             verified_fee_correction: None,
-            entries: HashMap::new(), clients: HashMap::new(), aliases: HashMap::new(),
+            rest_spot_baseline: None,
+            entries: HashMap::new(), clients: HashMap::new(), replacements: HashMap::new(), unconfirmed_replacement: None, abandoned_replacements: HashSet::new(), aliases: HashMap::new(),
             cancellations: HashMap::new(), cancelled_targets: HashSet::new(),
             private_sessions:HashMap::new(),private_trades:HashMap::new(),private_states:HashMap::new(),private_request_aliases:HashMap::new(),financial_latest:HashMap::new(),financial_initial:HashSet::new(),financial_inventory:HashMap::new() }
     }
@@ -199,6 +254,24 @@ impl OrderJournal {
 
     #[must_use]
     pub fn account(&self) -> &str { &self.account }
+
+    pub(crate) fn rest_spot_baseline(&self) -> Option<&crate::history_recovery::ReconciledSpotHistory> {
+        self.rest_spot_baseline.as_deref()
+    }
+
+    pub(crate) fn retain_rest_spot_baseline(
+        &mut self,
+        history: crate::history_recovery::ReconciledSpotHistory,
+    ) -> anyhow::Result<()> {
+        self.require_consistent_executions()?;
+        ensure!(self.entries.is_empty(), "baseline requires a journal without native orders");
+        if let Some(prior) = &self.rest_spot_baseline {
+            prior.verify_replay(&history)?;
+            ensure!(prior.orders == history.orders, "baseline broker order identities changed");
+            return Ok(());
+        }
+        self.commit(Record::RestSpotBaseline(Box::new(history)))
+    }
 
     /// The original contradictory candidate survives journal replay. Reading
     /// it never adopts the candidate as a broker correction.
@@ -290,6 +363,16 @@ impl OrderJournal {
         })
     }
 
+    pub(crate) fn has_complete_execution_prefix(&self, id: UUID4) -> anyhow::Result<bool> {
+        let observation = self.latest(id).context("missing retained observation")?;
+        let stages = self.stages(id).context("missing execution stage inventory")?;
+        let quantity = stages.iter().try_fold(0_i64, |sum, stage| {
+            sum.checked_add(stage.lots).context("execution prefix quantity overflow")
+        })?;
+        ensure!(quantity <= observation.lots_executed, "retained trades exceed observed execution");
+        Ok(quantity == observation.lots_executed)
+    }
+
     /// Return complete cumulative execution facts even for a still-active
     /// order. Sparse unary observations are merged by the durable journal;
     /// missing trade detail is an error, not an invented fill.
@@ -359,7 +442,7 @@ impl OrderJournal {
         let Some(request) = self.request_for_venue(&batch.venue_order_id) else { return Ok(false); };
         let entry = self.entries.get(&request).context("missing aliased order")?;
         ensure!(entry.order.uid() == batch.instrument_uid && entry.order.side() == batch.side
-            && batch.trades.iter().all(|trade| trade.execution_at >= entry.order.prepared_at()),
+            && batch.trades.iter().all(|trade| crate::orders::broker_timestamp_in_window(trade.execution_at, entry.order.prepared_at(), batch.received_at)),
             "private trade order identity mismatch");
         if entry.latest.as_ref().is_some_and(|prior| batch.received_at < prior.observed_at) {
             return Ok(false);
@@ -380,12 +463,101 @@ impl OrderJournal {
         Ok(false)
     }
 
+    fn is_confirmed_market_stream_observation(&self, state: &PrivateOrderState) -> bool {
+        use crate::orders::{BrokerOrderStatus, OrderInstruction};
+
+        let Some(request) = self.request_for_venue(&state.venue_order_id) else { return false; };
+        let Some(entry) = self.entries.get(&request) else { return false; };
+        let Some(latest) = &entry.latest else { return false; };
+        let Some(costs) = &entry.costs else { return false; };
+        let [cost] = costs.costs.as_slice() else { return false; };
+
+        if entry.order.instruction() != OrderInstruction::Market
+            || entry.order.lots() != 1
+            || state.request_id.as_deref() != Some(request.as_str())
+            || state.account != self.account
+            || state.matches_order(&entry.order).is_err()
+            || state.validate().is_err()
+            || latest.status != BrokerOrderStatus::Filled
+            || latest.lots_executed != 1 || cost.stage.lots != 1
+        {
+            return false;
+        }
+        match (state.status, state.trades.as_slice()) {
+            // A pre-execution acknowledgement can arrive after the REST fill.
+            (BrokerOrderStatus::New, []) => state.executed == 0
+                && state.created_at.is_some_and(|at| at <= cost.stage.execution_at),
+            // The sandbox Operations API can identify its single trade by the
+            // order ID and truncate its timestamp to microseconds. Preserve an
+            // equivalent stream fact without issuing a second fill under an alias.
+            (BrokerOrderStatus::Filled, [trade]) =>
+                Self::matches_operation_trade_alias(entry, latest, costs, trade),
+            _ => false,
+        }
+    }
+
+    fn matches_operation_trade_alias(
+        entry: &Entry,
+        observation: &BrokerOrderObservation,
+        matched: &MatchedCosts,
+        trade: &PrivateTrade,
+    ) -> bool {
+        use crate::orders::{BrokerOrderStatus, OrderInstruction};
+
+        let [cost] = matched.costs.as_slice() else { return false; };
+        entry.order.instruction() == OrderInstruction::Market
+            && entry.order.lots() == 1
+            && observation.status == BrokerOrderStatus::Filled
+            && observation.lots_executed == 1 && cost.stage.lots == 1
+            && observation.stages.iter().all(|stage| stage == &cost.stage)
+            && cost.stage.trade_id == observation.venue_order_id
+            && matched.operation_id == observation.venue_order_id
+            && trade.trade_id != cost.stage.trade_id
+            && entry.order.native_units(1).is_ok_and(|units| trade.quantity == units)
+            && trade.quote_nanos == cost.stage.price.amount_nanos
+            && trade.execution_at.as_u64() / 1_000 == cost.stage.execution_at.as_u64() / 1_000
+    }
+
+    pub(crate) fn delayed_market_acknowledgement_review(&self)
+        -> anyhow::Result<Option<ExecutionConflictReview>>
+    {
+        if let Some(ExecutionConflictEvidence::PrivateState(state)) = self.execution_conflict.as_ref()
+            && self.is_confirmed_market_stream_observation(state)
+        {
+            return self.execution_conflict_review();
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn retain_rechecked_market_acknowledgement(
+        &mut self,
+        observations: [BrokerOrderObservation; 2],
+        matched: MatchedCosts,
+    ) -> anyhow::Result<()> {
+        self.commit(Record::RecheckedMarketAcknowledgement {
+            observations: Box::new(observations),
+            matched,
+        })
+    }
+
+    fn confirmed_private_cancellation_date(&self, state: &PrivateOrderState) -> Option<UnixNanos> {
+        let request = self.request_for_venue(&state.venue_order_id)?;
+        let observation = self.latest(request)?;
+        // The sandbox cancellation notification may use the unary creation
+        // clock. Permit the second clock only when the exact terminal order
+        // and cumulative executions are already authenticated over REST.
+        (state.status == crate::orders::BrokerOrderStatus::Cancelled
+            && observation.status == state.status && observation.lots_executed == state.executed)
+            .then_some(observation.order_date).flatten()
+    }
+
     fn contradicts_private_state(&self, state: &PrivateOrderState) -> anyhow::Result<bool> {
         state.validate()?;
         ensure!(state.account == self.account, "private state account mismatch");
         if !self.private_observation_is_new(state.session, &state.stream_id, state.ordinal, state.received_at) {
             return Ok(false);
         }
+        if state.provisional { return Ok(false); }
         let Some(request) = self.request_for_venue(&state.venue_order_id) else { return Ok(false); };
         let entry = self.entries.get(&request).context("missing aliased order")?;
         state.matches_order(&entry.order)?;
@@ -394,7 +566,7 @@ impl OrderJournal {
             return Ok(false);
         }
         if let Some(previous) = self.private_states.get(&state.venue_order_id) {
-            if state.received_at < previous.received_at || state.created_at != previous.created_at
+            if state.received_at < previous.received_at || !state.creation_matches(previous, self.confirmed_private_cancellation_date(state))
                 || state.order_type != previous.order_type || state.time_in_force != previous.time_in_force
             {
                 return Ok(false);
@@ -458,12 +630,32 @@ impl OrderJournal {
         anyhow::bail!("retained execution conflict requires explicit reconciliation")
     }
 
-    /// Immutable original request IDs, in deterministic order.
+    /// Current request for each native order, in deterministic order.
     #[must_use]
     pub fn requests(&self) -> Vec<UUID4> {
-        let mut ids: Vec<_> = self.entries.keys().copied().collect();
+        let mut ids: Vec<_> = self.clients.values().copied().collect();
         ids.sort_unstable_by_key(|id| id.to_string());
         ids
+    }
+
+    pub(crate) fn unconfirmed_replacement(&self) -> Option<UUID4> {
+        self.unconfirmed_replacement
+    }
+
+    pub(crate) fn replacement_target(&self, request_id: UUID4) -> Option<UUID4> {
+        self.replacements.get(&request_id).copied()
+    }
+
+    pub(crate) fn admit_replace(&mut self, target: UUID4, order: PreparedOrder) -> anyhow::Result<()> {
+        self.commit(Record::Replace { target, order })
+    }
+
+    pub(crate) fn confirm_replace(&mut self, request_id: UUID4) -> anyhow::Result<()> {
+        self.commit(Record::ConfirmReplace { request_id })
+    }
+
+    pub(crate) fn abandon_replace(&mut self, request_id: UUID4) -> anyhow::Result<()> {
+        self.commit(Record::AbandonReplace { request_id })
     }
 
     /// Find a retained request by client order ID.
@@ -491,7 +683,7 @@ impl OrderJournal {
     /// Retain private cumulative state without granting an alias or trading readiness.
     pub fn observe_private_state(&mut self,state:PrivateOrderState)->anyhow::Result<()>{
         self.require_consistent_executions()?;
-        if self.contradicts_private_state(&state)? {
+        if !self.is_confirmed_market_stream_observation(&state) && self.contradicts_private_state(&state)? {
             return self.quarantine_execution_conflict(ExecutionConflictEvidence::PrivateState(state));
         }
         self.commit(Record::PrivateState(state))
@@ -510,7 +702,7 @@ impl OrderJournal {
         for ((uid,_),trade) in &self.private_trades{
             if trade.venue_order_id==obs.venue_order_id{
                 ensure!(uid==entry.order.uid()&&trade.side==entry.order.side()
-                    &&trade.fact.execution_at>=entry.order.prepared_at(),
+                    &&crate::orders::broker_timestamp_since_intent(trade.fact.execution_at, entry.order.prepared_at()),
                     "retained private trade identity conflicts with order");
                 result.push(trade.fact.clone());
             }
@@ -576,6 +768,7 @@ impl OrderJournal {
         ensure!(self.private_trades.values().all(|trade|self.aliases.contains_key(&trade.venue_order_id)),
             "unresolved private trade inventory");
         for (id,entry) in &self.entries{
+            if self.abandoned_replacements.contains(id) { continue; }
             let obs=entry.latest.as_ref().context("unknown retained order outcome")?;
             if let Some(state)=self.private_states.get(&obs.venue_order_id){
                 state.matches_order(&entry.order)?;
@@ -601,6 +794,11 @@ impl OrderJournal {
             }
             if !trades.is_empty(){
                 let costs=entry.costs.as_ref().context("private trades lack matched costs")?;
+                if let [trade] = trades.as_slice()
+                    && Self::matches_operation_trade_alias(entry, obs, costs, trade)
+                {
+                    continue;
+                }
                 ensure!(trades.len()==costs.costs.len(),"incomplete retained private trade coverage");
                 let mut by_id:HashMap<_,_>=costs.costs.iter().map(|cost|(&cost.stage.trade_id,&cost.stage)).collect();
                 for trade in &trades{
@@ -618,7 +816,7 @@ impl OrderJournal {
     #[must_use]
     pub fn pending(&self) -> Vec<UUID4> {
         let mut result: Vec<_> = self.entries.iter().filter_map(|(id, e)|
-            e.latest.as_ref().is_none_or(|o| !o.status.is_terminal()).then_some(*id)).collect();
+            (!self.abandoned_replacements.contains(id) && e.latest.as_ref().is_none_or(|o| !o.status.is_terminal())).then_some(*id)).collect();
         result.sort_unstable_by_key(|id| id.to_string());
         result
     }
@@ -626,6 +824,20 @@ impl OrderJournal {
     fn validate(&self, record: &Record) -> anyhow::Result<()> {
         match record {
             Record::Header { .. } => anyhow::bail!("unexpected second journal header"),
+            Record::RestSpotBaseline(history) => {
+                self.require_consistent_executions()?;
+                ensure!(
+                    self.rest_spot_baseline.is_none()
+                        && self.entries.is_empty()
+                        && history.account == self.account
+                        && history.opened_at < history.as_of
+                        && history.executions.len() == history.orders.len()
+                        && history.executions.iter().all(|execution| {
+                            history.orders.contains_key(&execution.operation_id)
+                        }),
+                    "invalid sandbox history baseline"
+                );
+            }
             Record::Submit(order) => {
                 self.require_consistent_executions()?;
                 order.validate()?;
@@ -633,11 +845,52 @@ impl OrderJournal {
                 ensure!(!self.entries.contains_key(&order.request_id()) &&
                     !self.cancellations.contains_key(&order.request_id()),
                     "request identity already retained; recover instead of resending");
+                ensure!(self.unconfirmed_replacement.is_none(), "replacement outcome unresolved");
                 ensure!(!self.clients.contains_key(&order.client_order_id()), "client order already has an intent");
+            }
+            Record::Replace { target, order } => {
+                self.require_consistent_executions()?;
+                ensure!(self.unconfirmed_replacement.is_none() && !self.replacements.contains_key(target),
+                    "active or previously replaced request cannot be replaced again");
+                let original = self.entries.get(target).context("unknown replacement target")?;
+                order.validate_replacement(&original.order)?;
+                ensure!(self.clients.get(&order.client_order_id()) == Some(target)
+                    && self.pending() == [*target]
+                    && !self.entries.contains_key(&order.request_id())
+                    && !self.cancellations.contains_key(&order.request_id())
+                    && !self.cancelled_targets.contains(target),
+                    "replacement is outside the current owned order scope");
+                let observed = original.latest.as_ref().context("missing original order observation")?;
+                ensure!(observed.status == crate::orders::BrokerOrderStatus::New
+                    && observed.lots_executed == 0, "replacement requires an unfilled active order");
+            }
+            Record::ConfirmReplace { request_id } => {
+                self.require_consistent_executions()?;
+                ensure!(self.unconfirmed_replacement == Some(*request_id), "unknown replacement intent");
+                let target = self.replacement_target(*request_id).context("missing replacement target")?;
+                let prior = self.latest(target).context("missing original observation")?;
+                let next = self.latest(*request_id).context("missing replacement observation")?;
+                ensure!(prior.status == crate::orders::BrokerOrderStatus::Cancelled
+                    && prior.lots_executed == 0
+                    && next.status != crate::orders::BrokerOrderStatus::Rejected
+                    && next.venue_order_id != prior.venue_order_id,
+                    "broker has not confirmed replacement of the unfilled original");
+            }
+            Record::AbandonReplace { request_id } => {
+                self.require_consistent_executions()?;
+                ensure!(self.unconfirmed_replacement == Some(*request_id)
+                    && self.latest(*request_id).is_none()
+                    && !self.private_request_aliases.contains_key(request_id.as_str()),
+                    "replacement has broker evidence or is no longer pending");
+                let target = self.replacement_target(*request_id).context("missing replacement target")?;
+                let prior = self.latest(target).context("missing original observation")?;
+                ensure!(prior.status == crate::orders::BrokerOrderStatus::Cancelled && prior.lots_executed == 0,
+                    "cannot abandon replacement while original is unresolved");
             }
             Record::Observe(obs) => {
                 self.require_consistent_executions()?;
                 let entry = self.entries.get(&obs.request_id).context("unknown order observation")?;
+                ensure!(!self.abandoned_replacements.contains(&obs.request_id), "abandoned replace appeared at broker");
                 obs.validate_retained(&entry.order)?;
                 if entry.costs.is_some(){
                     let prior=entry.latest.as_ref().context("missing prior cost observation")?;
@@ -672,6 +925,21 @@ impl OrderJournal {
             }
             Record::ExecutionConflict(evidence) => {
                 self.validate_execution_conflict(evidence)?;
+            }
+            Record::RecheckedMarketAcknowledgement { observations, matched } => {
+                let review = self.delayed_market_acknowledgement_review()?
+                    .context("missing delayed market acknowledgement to recheck")?;
+                let [first, second] = observations.as_ref();
+                for observation in [first, second] {
+                    observation.validate_retained(&review.original_order)?;
+                    observation.follows(&review.retained_observation)?;
+                    ensure!(observation.order_date == review.retained_observation.order_date
+                        && observation.actual_commission == review.retained_observation.actual_commission,
+                        "terminal market order date or costs changed");
+                }
+                second.follows(first)?;
+                ensure!(review.retained_costs.as_ref() == Some(matched),
+                    "independent market cost evidence differs from retained execution");
             }
             Record::VerifiedFeeCorrection(evidence) => {
                 ensure!(self.verified_fee_correction.is_none(), "duplicate verified fee correction record");
@@ -731,7 +999,20 @@ impl OrderJournal {
                     ensure!(stream==&state.stream_id&&state.ordinal>*ordinal&&state.received_at>=*received,
                         "private state session chronology mismatch");
                 }
-                if let Some(prior)=self.private_states.get(&state.venue_order_id){state.follows(prior)?;}
+                if self.is_confirmed_market_stream_observation(state) { return Ok(()); }
+                if state.provisional {
+                    let request = state.request_id.as_deref().context("missing provisional request")?;
+                    let (owner, entry) = self.entries.iter()
+                        .find(|(id, _)| id.as_str() == request)
+                        .context("unresolved provisional private request")?;
+                    state.matches_order(&entry.order)?;
+                    ensure!(self.aliases.get(&state.venue_order_id).is_none_or(|id| id == owner),
+                        "provisional private notification conflicts with an owned venue identity");
+                    return Ok(());
+                }
+                if let Some(prior)=self.private_states.get(&state.venue_order_id) {
+                    state.follows(prior, self.confirmed_private_cancellation_date(state))?;
+                }
                 if let Some(request)=&state.request_id{
                     ensure!(self.private_request_aliases.get(request)
                         .is_none_or(|venue|venue==&state.venue_order_id),
@@ -773,7 +1054,7 @@ impl OrderJournal {
                     let entry=self.entries.get(request).context("missing aliased order")?;
                     ensure!(entry.order.uid()==batch.instrument_uid&&entry.order.side()==batch.side,
                         "private trade order identity mismatch");
-                    ensure!(batch.trades.iter().all(|t|t.execution_at>=entry.order.prepared_at()),
+                    ensure!(batch.trades.iter().all(|t|crate::orders::broker_timestamp_in_window(t.execution_at, entry.order.prepared_at(), batch.received_at)),
                         "private trade predates intent");
                 }
                 for fact in &batch.trades{
@@ -785,6 +1066,7 @@ impl OrderJournal {
                 }
             }
             Record::Cancel { request_id, target, at } => {
+                ensure!(self.unconfirmed_replacement.is_none(), "replacement outcome unresolved");
                 let entry = self.entries.get(target).context("unknown cancellation target")?;
                 ensure!(*at >= entry.order.prepared_at(), "cancel predates submission");
                 ensure!(entry.latest.as_ref().is_some_and(|o| !o.status.is_terminal() && *at >= o.observed_at),
@@ -805,9 +1087,27 @@ impl OrderJournal {
     fn install(&mut self, record: Record) {
         match record {
             Record::Header { .. } => {}
+            Record::RestSpotBaseline(history) => {
+                self.rest_spot_baseline = Some(history);
+            }
             Record::Submit(order) => {
                 self.clients.insert(order.client_order_id(), order.request_id());
                 self.entries.insert(order.request_id(), Entry { order, latest: None, stages: HashMap::new(), costs:None });
+            }
+            Record::Replace { target, order } => {
+                let request = order.request_id();
+                self.replacements.insert(request, target);
+                self.unconfirmed_replacement = Some(request);
+                self.entries.insert(request, Entry { order, latest: None, stages: HashMap::new(), costs: None });
+            }
+            Record::ConfirmReplace { request_id } => {
+                let entry = self.entries.get(&request_id).expect("validated replacement");
+                self.clients.insert(entry.order.client_order_id(), request_id);
+                self.unconfirmed_replacement = None;
+            }
+            Record::AbandonReplace { request_id } => {
+                self.abandoned_replacements.insert(request_id);
+                self.unconfirmed_replacement = None;
             }
             Record::Observe(obs) => {
                 self.aliases.insert(obs.venue_order_id.clone(), obs.request_id);
@@ -820,6 +1120,9 @@ impl OrderJournal {
             }
             Record::ExecutionConflict(evidence) => {
                 self.execution_conflict = Some(evidence);
+            }
+            Record::RecheckedMarketAcknowledgement { .. } => {
+                self.execution_conflict = None;
             }
             Record::VerifiedFeeCorrection(evidence) => {
                 self.verified_fee_correction = Some(evidence);
@@ -837,8 +1140,9 @@ impl OrderJournal {
                 }
                 self.financial_latest.insert(observation.session,observation);
             }
-            Record::PrivateState(state)=>{
+            Record::PrivateState(mut state)=>{
                 self.private_sessions.insert(state.session,(state.stream_id.clone(),state.ordinal,state.received_at));
+                if state.provisional || self.is_confirmed_market_stream_observation(&state) { return; }
                 for fact in &state.trades{
                     self.private_trades.entry((state.instrument_uid.clone(),fact.trade_id.clone()))
                         .or_insert_with(||RetainedTrade{venue_order_id:state.venue_order_id.clone(),
@@ -847,6 +1151,8 @@ impl OrderJournal {
                 if let Some(request)=&state.request_id{
                     self.private_request_aliases.insert(request.clone(),state.venue_order_id.clone());
                 }
+                state.created_at = self.private_states.get(&state.venue_order_id)
+                    .and_then(|prior| prior.created_at).or(state.created_at);
                 self.private_states.insert(state.venue_order_id.clone(),state);
             }
             Record::PrivateTrades(batch) => {
@@ -924,6 +1230,175 @@ impl OrderJournal {
 mod tests {
     use super::*;
     use crate::orders::tests::prepared;
+
+    #[test]
+    fn delayed_market_acknowledgement_keeps_confirmed_fill_and_fee() {
+        use crate::{orders::{BrokerOrderStatus, OrderInstruction, tests::fixture}, reports::AllocatedTradeCost};
+        use nautilus_model::{enums::OrderSide, financial::ExactMoney};
+        use rust_decimal::Decimal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("market.jsonl");
+        let (instrument, terms) = fixture();
+        let request = UUID4::new();
+        let order = PreparedOrder::prepare(
+            "account", request, ClientOrderId::from("market"), &instrument, &terms,
+            OrderSide::Buy, OrderInstruction::Market, Decimal::from(10), None, 12_u64.into(), 5,
+        ).unwrap();
+        let cash = |amount_nanos| ExactMoney { currency: "RUB".parse().unwrap(), amount_nanos };
+        let fee = cash(5_000_000);
+        let stage = BrokerFillStage {
+            trade_id: "venue".into(), lots: 1, price: cash(100_000_000_000), execution_at: 14_u64.into(),
+        };
+        let filled = BrokerOrderObservation {
+            request_id: request, venue_order_id: "venue".into(), status: BrokerOrderStatus::Filled,
+            lots_requested: 1, lots_executed: 1, actual_commission: Some(fee),
+            stages: vec![stage.clone()], observed_at: 15_u64.into(), order_date: Some(13_u64.into()),
+        };
+        let matched = MatchedCosts {
+            operation_id: "venue".into(), costs: vec![AllocatedTradeCost { stage, commission: fee }],
+        };
+        let ack = PrivateOrderState {
+            session: UUID4::new(), ordinal: 1, stream_id: "orders".into(), account: "account".into(),
+            venue_order_id: filled.venue_order_id.clone(), request_id: Some(request.to_string()),
+            instrument_uid: order.uid().into(), side: OrderSide::Buy, status: BrokerOrderStatus::New,
+            order_type: 2, time_in_force: 1, lot_size: 10, requested: 1, executed: 0, left: 1,
+            cancelled: 0, created_at: Some(13_u64.into()), completion_at: None,
+            received_at: 16_u64.into(), trades: vec![], provisional: false,
+        };
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(order).unwrap();
+        journal.observe(filled.clone()).unwrap();
+        journal.retain_costs(request, matched.clone()).unwrap();
+        journal.observe_private_state(ack.clone()).unwrap();
+        assert!(journal.private_state("venue").is_none());
+        assert_eq!(journal.latest(request), Some(&filled));
+        let trade = PrivateTrade {
+            trade_id: "exchange-trade".into(), quantity: 10,
+            quote_nanos: 100_000_000_000, execution_at: 14_u64.into(),
+        };
+        let confirmation = PrivateOrderState {
+            ordinal: 2, status: BrokerOrderStatus::Filled, executed: 1, left: 0,
+            trades: vec![trade.clone()], ..ack.clone()
+        };
+        assert!(journal.is_confirmed_market_stream_observation(&confirmation));
+        let mut wrong_price = confirmation.clone();
+        wrong_price.trades[0].quote_nanos += 1;
+        assert!(!journal.is_confirmed_market_stream_observation(&wrong_price));
+        journal.observe_private_state(confirmation).unwrap();
+        journal.observe_private(PrivateTradeBatch {
+            session: UUID4::new(), stream_id: "trades".into(), ordinal: 1,
+            account: "account".into(), venue_order_id: "venue".into(), instrument_uid: "uid".into(),
+            side: OrderSide::Buy, created_at: 14_u64.into(), received_at: 16_u64.into(),
+            trades: vec![trade],
+        }).unwrap();
+        assert!(journal.verify_private_inventory().is_ok());
+
+        // Recreate a journal frame written by an older reader before this
+        // specific out-of-order acknowledgement was recognized.
+        let prior_reader = PrivateOrderState { ordinal: 3, ..ack };
+        assert!(journal.quarantine_execution_conflict(
+            ExecutionConflictEvidence::PrivateState(prior_reader),
+        ).is_err());
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        assert!(journal.delayed_market_acknowledgement_review().unwrap().is_some());
+        let next = BrokerOrderObservation { observed_at: 18_u64.into(), ..filled.clone() };
+        let repeated = BrokerOrderObservation { observed_at: 19_u64.into(), ..next.clone() };
+        let mut wrong = matched.clone();
+        wrong.costs[0].commission.amount_nanos += 1;
+        assert!(journal.retain_rechecked_market_acknowledgement([next.clone(), repeated.clone()], wrong).is_err());
+        journal.retain_rechecked_market_acknowledgement([next, repeated], matched.clone()).unwrap();
+        drop(journal);
+
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        assert!(journal.require_consistent_executions().is_ok());
+        assert_eq!(journal.latest(request), Some(&filled));
+        assert_eq!(journal.matched_costs(request), Some(&matched));
+    }
+
+    #[test]
+    fn replacement_identity_survives_lost_reply_and_reopen() {
+        use crate::orders::{BrokerOrderStatus, OrderInstruction, tests::fixture};
+        use nautilus_model::enums::OrderSide;
+        use rust_decimal::Decimal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replace.jsonl");
+        let original = prepared();
+        let (instrument, terms) = fixture();
+        let replacement = PreparedOrder::prepare(
+            original.account(), UUID4::new(), original.client_order_id(), &instrument, &terms,
+            OrderSide::Buy, OrderInstruction::LimitDay, Decimal::from(20),
+            Some(Decimal::from(100)), 15_u64.into(), 5,
+        ).unwrap();
+        let a = original.request_id();
+        let b = replacement.request_id();
+        let original_new = BrokerOrderObservation {
+            request_id: a, venue_order_id: "original".into(), status: BrokerOrderStatus::New,
+            lots_requested: 2, lots_executed: 0, actual_commission: None, stages: vec![],
+            observed_at: 13_u64.into(), order_date: Some(12_u64.into()),
+        };
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(original.clone()).unwrap();
+        journal.observe(original_new.clone()).unwrap();
+        let private = PrivateOrderState {
+            session: UUID4::new(), ordinal: 1, stream_id: "orders".into(),
+            account: original.account().into(), venue_order_id: original_new.venue_order_id.clone(),
+            request_id: Some(a.to_string()), instrument_uid: original.uid().into(),
+            side: OrderSide::Buy, status: BrokerOrderStatus::New, order_type: 1,
+            time_in_force: 1, lot_size: 10, requested: 2, executed: 0, left: 2,
+            cancelled: 0, created_at: Some(13_u64.into()), completion_at: None,
+            received_at: 14_u64.into(), trades: vec![], provisional: false,
+        };
+        journal.observe_private_state(private.clone()).unwrap();
+        let wire = replacement.replace_body(&original, &original_new.venue_order_id).unwrap();
+        assert_eq!(wire["idempotencyKey"], b.to_string());
+        assert_eq!(wire["orderId"], original_new.venue_order_id);
+        assert_eq!(wire["orderIdType"], "ORDER_ID_TYPE_EXCHANGE");
+        journal.admit_replace(a, replacement.clone()).unwrap();
+        assert!(journal.admit_replace(a, replacement).is_err());
+        assert!(journal.confirm_replace(b).is_err());
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        assert_eq!(journal.unconfirmed_replacement(), Some(b));
+        assert_eq!(journal.request_for_client(original.client_order_id()), Some(a));
+        assert_eq!(journal.requests(), vec![a]);
+        assert_eq!(journal.pending().len(), 2);
+        let mut original_cancelled = original_new.clone();
+        original_cancelled.status = BrokerOrderStatus::Cancelled;
+        original_cancelled.observed_at = 17_u64.into();
+        let new = BrokerOrderObservation {
+            request_id: b, venue_order_id: "replacement".into(), order_date: Some(16_u64.into()),
+            observed_at: 17_u64.into(), ..original_new
+        };
+        journal.observe(new).unwrap();
+        assert!(journal.confirm_replace(b).is_err());
+        let mut private_cancel = PrivateOrderState {
+            ordinal: 2, status: BrokerOrderStatus::Cancelled, left: 0, cancelled: 2,
+            created_at: original_cancelled.order_date, completion_at: Some(17_u64.into()),
+            received_at: 18_u64.into(), ..private
+        };
+        assert!(journal.observe_private_state(private_cancel.clone()).is_err());
+        journal.observe(original_cancelled).unwrap();
+        private_cancel.created_at = Some(11_u64.into());
+        assert!(journal.observe_private_state(private_cancel.clone()).is_err());
+        private_cancel.created_at = Some(12_u64.into());
+        journal.observe_private_state(private_cancel).unwrap();
+        journal.confirm_replace(b).unwrap();
+        drop(journal);
+
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        assert_eq!(journal.unconfirmed_replacement(), None);
+        assert_eq!(journal.requests(), vec![b]);
+        assert_eq!(journal.pending(), vec![b]);
+        assert_eq!(journal.request_for_client(original.client_order_id()), Some(b));
+        assert_eq!(journal.request_for_venue("original"), Some(a));
+        assert_eq!(journal.request_for_venue("replacement"), Some(b));
+        assert!(journal.verify_private_inventory().is_ok());
+    }
 
     #[test]
     fn financial_membership_survives_replay_and_rejects_missing_initial(){
@@ -1087,7 +1562,13 @@ mod tests {
             request_id:Some(order.request_id().to_string()),instrument_uid:order.uid().into(),
             side:OrderSide::Buy,status:BrokerOrderStatus::New,order_type:1,time_in_force:1,
             lot_size:10,requested:2,executed:0,left:2,cancelled:0,
-            created_at:12_u64.into(),completion_at:None,received_at:13_u64.into(),trades:vec![]};
+            created_at:Some(12_u64.into()),completion_at:None,received_at:13_u64.into(),trades:vec![],provisional:false};
+        let mut provisional = state.clone();
+        provisional.ordinal = 1;
+        provisional.venue_order_id = "transient".into();
+        provisional.provisional = true;
+        journal.observe_private_state(provisional).unwrap();
+        assert!(journal.private_state("transient").is_none());
         journal.observe_private_state(state.clone()).unwrap();
         assert!(journal.request_for_venue("venue").is_none());
         let mut conflict=state.clone();
@@ -1184,9 +1665,9 @@ mod tests {
             request_id: Some(id.to_string()), instrument_uid: order.uid().into(),
             side: OrderSide::Buy, status: BrokerOrderStatus::Partial, order_type: 1, time_in_force: 1,
             lot_size: 10, requested: 2, executed: 1, left: 1, cancelled: 0,
-            created_at: 12_u64.into(), completion_at: None, received_at: 16_u64.into(),
+            created_at: Some(12_u64.into()), completion_at: None, received_at: 16_u64.into(),
             trades: vec![PrivateTrade { trade_id: "trade".into(), quantity: 10,
-                quote_nanos: 100_250_000_000, execution_at: 13_u64.into() }] };
+                quote_nanos: 100_250_000_000, execution_at: 13_u64.into() }], provisional: false };
         journal.observe_private_state(state.clone()).unwrap();
         let mut candidate = state.clone();
         candidate.ordinal = 2;

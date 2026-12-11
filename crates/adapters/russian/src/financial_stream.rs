@@ -341,11 +341,22 @@ async fn receive<T: 'static>(stream:&mut Streaming<T>)->anyhow::Result<T>{
         .context("financial stream ended")
 }
 
+#[derive(Debug)]
+pub(crate) struct MissingInitialSnapshot;
+
+impl std::fmt::Display for MissingInitialSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("acknowledged sandbox financial stream sent heartbeats without an initial snapshot")
+    }
+}
+
+impl std::error::Error for MissingInitialSnapshot {}
+
 /// Explicit single-use positions or portfolio stream. No automatic reconnect.
 pub struct FinancialStream {
     positions: Option<Streaming<wire::PositionsResponse>>,
     portfolio: Option<Streaming<wire::PortfolioResponse>>,
-    initial_positions_deadline: Option<tokio::time::Instant>,
+    initial_snapshot_deadline: Option<tokio::time::Instant>,
     gate: Gate,
 }
 impl std::fmt::Debug for FinancialStream{
@@ -365,7 +376,6 @@ impl FinancialStream {
         let req=wire::Request{accounts:vec![account.clone()],initial:positions,
             ping:Some(wire::PingSettings{delay:Some(5000)})};
         let timeout=Duration::from_secs(timeout_secs);
-        let with_initial_positions = positions;
         let (positions,portfolio)=if positions{
             (Some(open_rpc_stream(Environment::Sandbox,token,req,timeout,StreamRpc::PrivatePositions).await?),None)
         }else{
@@ -374,8 +384,7 @@ impl FinancialStream {
         Ok(Self {
             positions,
             portfolio,
-            initial_positions_deadline: with_initial_positions
-                .then(|| tokio::time::Instant::now() + timeout),
+            initial_snapshot_deadline: Some(tokio::time::Instant::now() + timeout),
             gate: Gate::new(account),
         })
     }
@@ -403,21 +412,23 @@ impl FinancialStream {
     /// Dropping the pending read requires discarding the stream.
     pub async fn next_observation(&mut self) -> anyhow::Result<FinancialObservation> {
         ensure!(!self.gate.failed,"financial stream invalidated");
-        let result = if let Some(deadline) = self.initial_positions_deadline {
+        let result = if let Some(deadline) = self.initial_snapshot_deadline {
             match tokio::time::timeout_at(deadline, self.read_observation()).await {
                 Ok(Ok(observation))
-                    if matches!(observation.payload, FinancialPayload::Initial { .. }) =>
+                    if matches!(
+                        observation.payload,
+                        FinancialPayload::Initial { .. } | FinancialPayload::Portfolio { .. }
+                    ) =>
                 {
-                    self.initial_positions_deadline = None;
+                    self.initial_snapshot_deadline = None;
                     Ok(observation)
                 }
                 Ok(Ok(_)) => Err(anyhow::anyhow!(
                     "position update arrived before initial positions"
                 )),
                 Ok(Err(e)) => Err(e),
-                Err(e) => {
-                    Err(anyhow::Error::new(e).context("initial positions snapshot timed out"))
-                }
+                Err(_) if self.gate.ordinal > 1 => Err(MissingInitialSnapshot.into()),
+                Err(e) => Err(anyhow::Error::new(e).context("initial financial snapshot timed out")),
             }
         } else {
             self.read_observation().await

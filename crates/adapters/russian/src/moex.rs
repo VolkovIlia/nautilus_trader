@@ -129,8 +129,9 @@ fn decode(body: &[u8], mapping: BarMapping, from: Timestamp, to: Timestamp,
         if start < from || end > to || end.as_nanosecond() > i128::from(received.as_u64()) {
             continue;
         }
+        let volume = decimal(&row[v]).context("ISS candle volume unavailable or invalid")?;
         out.push(mapping.convert([decimal(&row[o])?,decimal(&row[h])?,
-            decimal(&row[l])?,decimal(&row[c])?], decimal(&row[v])?, end, received)?);
+            decimal(&row[l])?,decimal(&row[c])?], volume, end, received)?);
     }
     Ok((table.data.len(), out))
 }
@@ -606,6 +607,15 @@ mod tests {
         assert_eq!(bars[0].volume.as_decimal(), Decimal::from(30));
         assert_eq!(bars[0].ts_event.as_u64(), received.as_u64() - 60_000_000_000);
         assert_eq!(bars[0].ts_init, received);
+    }
+
+    #[test]
+    fn rejects_price_only_iss_candles_without_fabricating_volume() {
+        let body = br#"{"candles":{"columns":["open","close","high","low","value","volume","begin","end"],
+            "data":[[12.3355,12.3395,12.34,12.3335,null,null,"2025-02-03 10:00:00","2025-02-03 10:00:59"]]}}"#;
+        let (from, to, received) = window();
+        let error = decode(body, mapping(), from, to, received).unwrap_err();
+        assert_eq!(error.to_string(), "ISS candle volume unavailable or invalid");
     }
 
     #[test]

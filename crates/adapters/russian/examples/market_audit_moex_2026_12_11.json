@@ -1,0 +1,174 @@
+{
+  "start": "2026-12-11T07:20:00Z",
+  "end": "2026-12-11T10:20:00Z",
+  "samples": {
+    "SBER-TQBR.MOEX": {
+      "tbank_uid": "e6123145-9665-43e0-8413-cd61b8aa9b13",
+      "tbank_price_precision": 2,
+      "tbank_volume_multiplier": 1,
+      "tbank_book": true,
+      "iss": {
+        "engine": "stock",
+        "market": "shares",
+        "board": "TQBR",
+        "ticker": "SBER",
+        "price_precision": 2,
+        "volume_multiplier": 1
+      }
+    },
+    "GAZP-TQBR.MOEX": {
+      "tbank_uid": "962e2a95-02a9-4171-abd7-aa198dbe643a",
+      "tbank_price_precision": 2,
+      "tbank_volume_multiplier": 10,
+      "tbank_book": true,
+      "iss": {
+        "engine": "stock",
+        "market": "shares",
+        "board": "TQBR",
+        "ticker": "GAZP",
+        "price_precision": 2,
+        "volume_multiplier": 1
+      }
+    },
+    "SU26238RMFS4-TQOB.MOEX": {
+      "tbank_uid": "92b9e913-d7df-4164-bd83-1013c819bf44",
+      "tbank_price_precision": 3,
+      "tbank_volume_multiplier": 1,
+      "tbank_book": true,
+      "iss": {
+        "engine": "stock",
+        "market": "bonds",
+        "board": "TQOB",
+        "ticker": "SU26238RMFS4",
+        "price_precision": 4,
+        "volume_multiplier": 1
+      }
+    },
+    "RU000A101RZ3-TQCB.MOEX": {
+      "tbank_uid": "2dd3b003-aca2-4920-89ce-8d827c637372",
+      "tbank_price_precision": 2,
+      "tbank_volume_multiplier": 1,
+      "tbank_book": true,
+      "iss": {
+        "engine": "stock",
+        "market": "bonds",
+        "board": "TQCB",
+        "ticker": "RU000A101RZ3",
+        "price_precision": 2,
+        "volume_multiplier": 1
+      }
+    },
+    "SBMX-TQBR.MOEX": {
+      "tbank_uid": "f4f153b0-a730-44e7-b1f5-9c5229536df7",
+      "tbank_price_precision": 3,
+      "tbank_volume_multiplier": 1,
+      "tbank_book": true,
+      "iss": {
+        "engine": "stock",
+        "market": "shares",
+        "board": "TQBR",
+        "ticker": "SBMX",
+        "price_precision": 3,
+        "volume_multiplier": 1
+      }
+    },
+    "CNYRUB_TOM-CETS.MOEX": {
+      "tbank_uid": "4587ab1d-a9c9-4910-a0d6-86c7b9c42510",
+      "tbank_price_precision": 4,
+      "tbank_volume_multiplier": 1000,
+      "tbank_book": true,
+      "iss": {
+        "engine": "currency",
+        "market": "selt",
+        "board": "CETS",
+        "ticker": "CNYRUB_TOM",
+        "price_precision": 5,
+        "volume_multiplier": 1
+      }
+    },
+    "GLDRUB_TOM-CETS.MOEX": {
+      "tbank_uid": "258e2b93-54e8-4f2d-ba3d-a507c47e3ae2",
+      "tbank_price_precision": 1,
+      "tbank_volume_multiplier": 1,
+      "tbank_book": true,
+      "iss": {
+        "engine": "currency",
+        "market": "selt",
+        "board": "CETS",
+        "ticker": "GLDRUB_TOM",
+        "price_precision": 4,
+        "volume_multiplier": 1
+      }
+    },
+    "SiZ6-SPBFUT.MOEX": {
+      "tbank_uid": "2dd5eb6b-7a52-4186-a0ec-9f7f6ed6fbd7",
+      "tbank_price_precision": 0,
+      "tbank_volume_multiplier": 1,
+      "tbank_book": true,
+      "iss": {
+        "engine": "futures",
+        "market": "forts",
+        "board": "RFUD",
+        "ticker": "SiZ6",
+        "price_precision": 0,
+        "volume_multiplier": 1
+      }
+    },
+    "MXZ6-SPBFUT.MOEX": {
+      "tbank_uid": "3d96c0f8-9e6e-4c0a-bac8-44a5a1db8050",
+      "tbank_price_precision": 0,
+      "tbank_volume_multiplier": 1,
+      "tbank_book": true,
+      "iss": {
+        "engine": "futures",
+        "market": "forts",
+        "board": "RFUD",
+        "ticker": "MXZ6",
+        "price_precision": 0,
+        "volume_multiplier": 1
+      }
+    },
+    "SR280CX6-SPBOPT.MOEX": {
+      "tbank_uid": "464332d2-dc07-48d1-848d-1efe3b1ce42d",
+      "tbank_price_precision": 2,
+      "tbank_volume_multiplier": 1,
+      "tbank_book": true,
+      "iss": {
+        "engine": "futures",
+        "market": "options",
+        "board": "ROPD",
+        "ticker": "SR280CX6",
+        "price_precision": 2,
+        "volume_multiplier": 1
+      }
+    },
+    "SR280CL6-SPBOPT.MOEX": {
+      "tbank_uid": "eeab40a2-fc47-45e2-8286-4cc2374e3cd4",
+      "tbank_price_precision": 2,
+      "tbank_volume_multiplier": 1,
+      "tbank_book": true,
+      "iss": {
+        "engine": "futures",
+        "market": "options",
+        "board": "ROPD",
+        "ticker": "SR280CL6",
+        "price_precision": 2,
+        "volume_multiplier": 1
+      }
+    },
+    "IMOEX-TQBR.MOEX": {
+      "tbank_uid": "4821c9aa-36e8-4743-b37c-861e58581b25",
+      "tbank_price_precision": 9,
+      "tbank_volume_multiplier": 1,
+      "tbank_book": false,
+      "iss": {
+        "engine": "stock",
+        "market": "index",
+        "board": "SNDX",
+        "ticker": "IMOEX",
+        "price_precision": 2,
+        "volume_multiplier": 1
+      }
+    }
+  }
+}

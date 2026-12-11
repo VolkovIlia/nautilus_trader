@@ -17,7 +17,7 @@ use nautilus_common::{
     messages::{DataEvent, DataResponse, data::*},
 };
 use nautilus_core::{
-    datetime::datetime_to_unix_nanos, string::secret::SecretString, time::get_atomic_clock_realtime,
+    Params, datetime::datetime_to_unix_nanos, string::secret::SecretString, time::get_atomic_clock_realtime,
 };
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{data::BarType, enums::BookType, orderbook::OrderBook, identifiers::{ClientId, InstrumentId, Venue}};
@@ -29,6 +29,15 @@ use crate::{
     moex::{MoexIssClient, Security},
     tbank::{Environment, TBankClient},
 };
+
+// The data engine supplies a null start_ns when no catalog resume point exists
+fn is_live_subscription(params: Option<&Params>) -> bool {
+    params.is_none_or(|values| {
+        values
+            .iter()
+            .all(|(key, value)| key == "start_ns" && value.is_null())
+    })
+}
 
 /// Historical MOEX ISS source for explicit board-specific instruments.
 #[derive(Clone, Debug)]
@@ -321,6 +330,15 @@ impl DataClient for RussianHistoryDataClient {
             Selection::Moex(_, security) => Some(security.board.clone()),
             Selection::TBank(_, _) => calendar.as_ref().map(|policy| policy.calendar.board.clone()),
         };
+        // T-Bank enforces the requested window on candle time. Its bars retain
+        // their receipt time, so applying the same bounds to ts_init drops them.
+        let response_bounds = match &selection {
+            Selection::TBank(..) => (None, None),
+            Selection::Moex(..) => (
+                datetime_to_unix_nanos(Some(from)),
+                datetime_to_unix_nanos(Some(to)),
+            ),
+        };
         let mapping = selection.mapping();
         let start_ns = nautilus_core::datetime::try_datetime_to_unix_nanos(from)?;
         let end_ns = nautilus_core::datetime::try_datetime_to_unix_nanos(to)?;
@@ -399,7 +417,7 @@ impl DataClient for RussianHistoryDataClient {
                 Ok(bars) if !cancel.is_cancelled() => {
                     let response = DataResponse::Bars(BarsResponse::new(
                         request.request_id, client_id, bar_type, bars,
-                        datetime_to_unix_nanos(Some(from)), datetime_to_unix_nanos(Some(to)),
+                        response_bounds.0, response_bounds.1,
                         get_atomic_clock_realtime().get_time_ns(), request.params,
                     ));
                     if sender.send(DataEvent::Response(response)).is_err() {
@@ -489,7 +507,10 @@ impl DataClient for RussianHistoryDataClient {
     }
 
     fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> anyhow::Result<()> {
-        ensure!(cmd.params.is_none(), "provider-specific quote params are unsupported");
+        ensure!(
+            is_live_subscription(cmd.params.as_ref()),
+            "quote resume offsets and provider-specific params are unsupported"
+        );
         execute_instrument_subscriptions(&cmd.instrument_ids, |id| self.subscribe_stream(id, Consumer::Quote, 1))
     }
 
@@ -510,7 +531,11 @@ impl DataClient for RussianHistoryDataClient {
     }
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
-        ensure!(self.connected && cmd.params.is_none(), "invalid candle subscription");
+        ensure!(self.connected, "market client is disconnected");
+        ensure!(
+            is_live_subscription(cmd.params.as_ref()),
+            "candle resume offsets and provider-specific params are unsupported"
+        );
         let Provider::TBank(client) = &self.provider else {
             anyhow::bail!("MOEX ISS streaming is unsupported");
         };
@@ -669,5 +694,22 @@ impl DataClientFactory for TBankDataClientFactory {
         client.install_calendars(calendars)?;
         client.history_cache = history_cache;
         Ok(Box::new(client))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[rstest::rstest]
+    fn native_live_subscriptions_accept_an_unset_engine_start_offset() {
+        assert!(is_live_subscription(None));
+        let params = |key: &str, value| Params::new([(key.to_owned(), value)].into_iter().collect());
+        assert!(is_live_subscription(Some(&params("start_ns", json!(null)))));
+        assert!(!is_live_subscription(Some(&params("start_ns", json!(42)))));
+        assert!(!is_live_subscription(Some(&params("provider", json!(null)))));
     }
 }

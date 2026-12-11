@@ -43,6 +43,14 @@ use crate::messages::execution::{
     SubmitOrderList,
 };
 
+/// Broker-verified opening state for a previously uninitialized native account.
+#[derive(Clone, Debug)]
+pub struct ExecutionStartupAccount {
+    pub account: AccountAny,
+    pub instruments: Vec<InstrumentAny>,
+    pub positions: Vec<nautilus_model::position::Position>,
+}
+
 /// Journal-scoped recovery from one broker observation pass. It never asserts
 /// complete account history. Legacy clients may return facts without order reports.
 #[derive(Clone, Debug)]
@@ -518,6 +526,24 @@ pub trait ExecutionClient {
             orders: None,
             facts,
         }))
+    }
+
+    /// Returns the maximum lag of broker order timestamps behind local submission receipts.
+    fn order_clock_lag_tolerance_ns(&self) -> u64 {
+        0
+    }
+
+    /// Returns a broker-verified opening state staged during connection, if supported.
+    fn startup_account(&self) -> Option<ExecutionStartupAccount> {
+        None
+    }
+
+    /// Returns an authoritative cash update after retained startup executions have been applied.
+    ///
+    /// # Errors
+    /// Returns an error when the account scope or cash reconciliation fails.
+    async fn generate_startup_cash_state(&self) -> anyhow::Result<Option<nautilus_model::events::AccountState>> {
+        Ok(None)
     }
 
     /// Verify the native financial state against independent broker observations

@@ -18,6 +18,55 @@ struct Page {
     #[serde(default)] items:Vec<Value>,
 }
 
+fn operation_start(order: &PreparedOrder) -> nautilus_core::UnixNanos {
+    order.prepared_at().as_u64().saturating_sub(crate::orders::MAX_BROKER_CLOCK_LAG_NS).into()
+}
+
+pub(crate) async fn terminal_operation_stages(
+    client: &TBankClient,
+    order: &PreparedOrder,
+    observation: &BrokerOrderObservation,
+    verified: &VerifiedInstrument,
+    max_pages: usize,
+) -> anyhow::Result<Vec<BrokerFillStage>> {
+    let (operation, fee_debit) = sandbox_operation_and_fee(client, order, observation, max_pages).await?;
+    let expected_fee = observation.actual_commission.context("executed fee unavailable")?;
+    if let Some(debit) = fee_debit.as_ref() {
+        crate::reports::verify_sandbox_fee_debit(debit, expected_fee)?;
+    } else {
+        ensure!(expected_fee.amount_nanos == 0, "sandbox fee debit not found");
+    }
+    crate::reports::sandbox_operation_stages(order, observation, verified, operation)
+}
+
+pub(crate) async fn sandbox_operation_and_fee(
+    client: &TBankClient,
+    order: &PreparedOrder,
+    observation: &BrokerOrderObservation,
+    max_pages: usize,
+) -> anyhow::Result<(Value, Option<Value>)> {
+    let rows = account_operations(
+        client, order.account(), operation_start(order), observation.observed_at, max_pages,
+    ).await?;
+    let mut matching = None;
+    let mut fee_debit = None;
+    let mut ids = HashSet::new();
+    for row in rows {
+        let id = row.get("id").and_then(Value::as_str).context("operation ID missing")?;
+        ensure!(!id.is_empty() && ids.insert(id.to_owned()), "invalid or duplicate operation ID");
+        ensure!(row.get("brokerAccountId").and_then(Value::as_str) == Some(order.account()),
+            "operation account mismatch");
+        if id == observation.venue_order_id {
+            matching = Some(row);
+        } else if row.get("parentOperationId").and_then(Value::as_str) == Some(observation.venue_order_id.as_str())
+            && row.get("type").and_then(Value::as_str) == Some("OPERATION_TYPE_BROKER_FEE")
+        {
+            ensure!(fee_debit.replace(row).is_none(), "multiple sandbox fee debits for order");
+        }
+    }
+    Ok((matching.context("executed sandbox order operation missing")?, fee_debit))
+}
+
 /// Collect all pages within an explicit budget. Cursor repetition, duplicate
 /// operation IDs, account or instrument mismatch are hard failures.
 pub(crate) async fn terminal_costs(client:&TBankClient,order:&PreparedOrder,
@@ -32,7 +81,7 @@ pub(crate) async fn terminal_costs(client:&TBankClient,order:&PreparedOrder,
     let mut matching=None;
     for _ in 0..max_pages {
         let mut body=json!({"accountId":order.account(),"instrumentId":order.uid(),
-            "from":order.prepared_at().to_datetime_utc().to_string(),
+            "from":operation_start(order).to_datetime_utc().to_string(),
             "to":observation.observed_at.to_datetime_utc().to_string(),
             "limit":PAGE_SIZE,"state":"OPERATION_STATE_EXECUTED",
             "withoutCommissions":false,"withoutTrades":false});

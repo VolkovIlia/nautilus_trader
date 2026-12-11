@@ -2,11 +2,11 @@
 //! Explicitly read-only until account/risk authority and durable fill application
 //! are integrated. Incomplete venue coverage is an error, not a flat inventory.
 
-use std::{any::Any,cell::RefCell,rc::Rc,path::PathBuf,collections::{HashMap,HashSet},sync::Arc,time::Duration};
+use std::{any::Any,cell::RefCell,rc::Rc,path::PathBuf,collections::{HashMap,HashSet},sync::{Arc, atomic::{AtomicBool, Ordering}},time::Duration};
 use anyhow::{Context,ensure};
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::CacheView,clock::Clock,clients::{ExecutionClient,RetainedExecutionRecovery},
+    cache::CacheView,clock::Clock,clients::{ExecutionClient,ExecutionStartupAccount,RetainedExecutionRecovery},
     factories::{ClientConfig,ExecutionClientFactory},
     live::runner::try_get_exec_event_sender,
     messages::{ExecutionEvent,execution::ExecutionReport},
@@ -17,8 +17,8 @@ use nautilus_common::{
 use nautilus_core::{Params,UUID4,UnixNanos,string::secret::SecretString,time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::AccountAny,enums::{AccountType,OmsType,OrderStatus},
-    events::{AccountState,OrderDenied,OrderEventAny,OrderSubmitted},
-    financial::{DatedTerms,TermsBook},orders::Order,
+    events::{AccountState,OrderDenied,OrderEventAny,OrderModifyRejected,OrderSubmitted,OrderUpdated},
+    financial::{DatedTerms,TermsBook},orders::{Order,OrderAny},
     identifiers::{AccountId,ClientId,InstrumentId,TraderId,Venue,ClientOrderId,VenueOrderId},
     reports::{OrderStatusReport,FillReport,PositionStatusReport,ExecutionMassStatus,ExecutionFillFact},
     types::{AccountBalance,MarginBalance},
@@ -26,7 +26,7 @@ use nautilus_model::{
 use tokio::sync::Mutex;
 use rust_decimal::Decimal;
 use nautilus_live::task::TaskGroup;
-use crate::{execution::SandboxOrderClient,provider::VerifiedInstrument};
+use crate::{execution::SandboxOrderClient,provider::{InstrumentFamily,VerifiedInstrument},order_journal::FinancialSource,financial_stream::MissingInitialSnapshot};
 
 /// Publish journal-backed execution facts independently of terminal fee
 /// reconciliation. Unknown fees stay unknown on the observation channel.
@@ -41,6 +41,52 @@ pub(crate) fn publish_execution_facts(
     sender.send(ExecutionEvent::Report(ExecutionReport::Facts(Box::new(batch))))
         .map_err(|_|anyhow::anyhow!("execution fact receiver closed"))?;
     Ok(())
+}
+
+pub(crate) fn retained_replacement_update(
+    owner: &SandboxOrderClient,
+    request: UUID4,
+    cached: &OrderAny,
+) -> anyhow::Result<Option<OrderEventAny>> {
+    let journal = owner.journal();
+    let Some(target) = journal.replacement_target(request) else { return Ok(None); };
+    let id = cached.client_order_id();
+    ensure!(journal.request_for_client(id) == Some(request), "replacement is not confirmed");
+    let account = cached.account_id().context("missing native replacement account")?;
+    let old = journal.order(target).context("missing original replacement order")?;
+    let revised = journal.order(request).context("missing replacement order")?;
+    let prior = crate::reports::order_report(
+        account, old, journal.latest(target).context("missing original observation")?,
+    )?;
+    let next = crate::reports::order_report(
+        account, revised, journal.latest(request).context("missing replacement observation")?,
+    )?;
+    ensure!(
+        prior.client_order_id == Some(id)
+            && next.client_order_id == Some(id)
+            && cached.instrument_id() == next.instrument_id
+            && cached.order_type() == next.order_type
+            && cached.time_in_force() == next.time_in_force
+            && Some(cached.order_side()) == next.order_side
+            && cached.quantity() == next.quantity,
+        "replacement native order identity differs"
+    );
+    if cached.venue_order_id() == Some(next.venue_order_id) && cached.price() == next.price {
+        return Ok(None);
+    }
+    ensure!(matches!(cached.status(), OrderStatus::Accepted | OrderStatus::PendingUpdate)
+        && cached.filled_qty().is_zero()
+        && cached.venue_order_id() == Some(prior.venue_order_id) && cached.price() == prior.price,
+        "native order does not match the superseded unfilled limit");
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let event = OrderEventAny::Updated(OrderUpdated::new(
+        cached.trader_id(), cached.strategy_id(), cached.instrument_id(), id,
+        next.quantity, request, next.ts_last.max(cached.ts_last()), now, true,
+        Some(next.venue_order_id), Some(account), next.price, None, None, false,
+    ));
+    // Validate the native transition before publishing or processing its executions.
+    cached.clone().apply(event.clone())?;
+    Ok(Some(event))
 }
 
 /// Read-only sandbox reconciliation configuration; the journal must already exist.
@@ -67,12 +113,14 @@ pub struct TBankReconciliationClient {
     tasks:TaskGroup,
     private_tasks:TaskGroup,
     private_health:crate::private_supervisor::PrivateHealth,
-    financial_sessions:Option<(UUID4,UUID4)>,
+    financial_source:Option<FinancialSource>,
+    opening_account: Option<ExecutionStartupAccount>,
     instruments:Vec<VerifiedInstrument>,
     max_pages:usize,
     connected:bool,
     sandbox:Option<SandboxMode>,
     recovery_timer:Option<String>,
+    startup_verified: Arc<AtomicBool>,
 }
 impl TBankReconciliationClient {
     /// Construct without network calls, and exclusively lock the existing journal.
@@ -87,8 +135,8 @@ impl TBankReconciliationClient {
         let account=AccountId::new_checked(format!("TBANK_SANDBOX-{}",config.broker_account))?;
         let inner=SandboxOrderClient::reopen(&config.journal_path,&config.broker_account,
             config.token.clone(),config.timeout_secs)?;
-        Ok(Self{id,account,inner:Arc::new(Mutex::new(inner)),tasks:TaskGroup::new(),private_tasks:TaskGroup::new(),private_health:Default::default(),financial_sessions:None,instruments:config.instruments.clone(),
-            max_pages:config.max_operation_pages,connected:false,sandbox:None,recovery_timer:None})
+        Ok(Self{id,account,inner:Arc::new(Mutex::new(inner)),tasks:TaskGroup::new(),private_tasks:TaskGroup::new(),private_health:Default::default(),financial_source:None,opening_account:None,instruments:config.instruments.clone(),
+            max_pages:config.max_operation_pages,connected:false,sandbox:None,recovery_timer:None,startup_verified:Default::default()})
     }
     fn with_sandbox(mut self,config:&TBankSandboxExecutionConfig,trader:TraderId,cache:CacheView,clock:Rc<RefCell<dyn Clock>>)
         ->anyhow::Result<Self>{
@@ -106,22 +154,54 @@ impl TBankReconciliationClient {
         }
     }
 
-    fn native_positions(&self, mode: &SandboxMode) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
-        let cache = mode.cache.try_borrow()?;
-        let mut positions = HashMap::new();
-        for position in cache.positions(None, None, None, Some(&self.account), None) {
-            ensure!(
-                position.trader_id == mode.trader && position.account_id == self.account,
-                "foreign native position in sandbox account"
-            );
-            if !position.signed_qty.is_zero() {
-                ensure!(
-                    positions.insert(position.instrument_id, position.signed_qty).is_none(),
-                    "split native position ownership not admitted"
-                );
+    fn stage_opening_account(
+        &self,
+        trader: TraderId,
+        history: &crate::history_recovery::ReconciledSpotHistory,
+        balance: AccountBalance,
+        at: UnixNanos,
+    ) -> anyhow::Result<ExecutionStartupAccount> {
+        use nautilus_model::{
+            accounts::CashAccount,
+            identifiers::Symbol,
+            instruments::{Equity, InstrumentAny},
+            types::{Price, Quantity},
+        };
+
+        let currency = balance.currency;
+        let mut instruments = HashMap::new();
+        for verified in &self.instruments {
+            let manifest = &verified.manifest;
+            let mapping = &manifest.mapping;
+            if !matches!(manifest.family, InstrumentFamily::Share | InstrumentFamily::Fund) {
+                continue;
             }
+            let equity = Equity::builder()
+                .instrument_id(mapping.instrument)
+                .raw_symbol(Symbol::from(manifest.ticker.as_str()))
+                .currency(currency)
+                .price_precision(mapping.price_precision)
+                .price_increment(Price::from_decimal_dp(
+                    verified.min_price_increment, mapping.price_precision,
+                )?)
+                .lot_size(Quantity::from(u64::from(mapping.lot_size)))
+                .ts_event(verified.observed_at)
+                .ts_init(verified.observed_at)
+                .build()?;
+            instruments.insert(mapping.instrument, InstrumentAny::Equity(equity));
         }
-        Ok(positions)
+        let positions = history.native_positions(trader, &instruments)?;
+        let account = AccountState::new(
+            self.account, AccountType::Cash, vec![balance], vec![], true,
+            UUID4::new(), at, at, Some(currency),
+        );
+        let mut definitions: Vec<_> = instruments.into_iter().collect();
+        definitions.sort_unstable_by_key(|(id, _)| *id);
+        Ok(ExecutionStartupAccount {
+            account: AccountAny::Cash(CashAccount::new(account, false, false)),
+            instruments: definitions.into_iter().map(|(_, instrument)| instrument).collect(),
+            positions,
+        })
     }
 
     fn ready(&self)->anyhow::Result<()>{
@@ -140,6 +220,7 @@ impl TBankReconciliationClient {
     // GetOrders covers active orders only. Query it both before and after
     // recovering retained orders; unknown or changing inventory is an error.
     async fn collect_orders(&self,inner:&mut SandboxOrderClient)->anyhow::Result<Vec<OrderStatusReport>>{
+        inner.reconcile_replacement().await?;
         let before=inner.active_requests().await?;
         let mut active=HashSet::new();
         let mut reports=Vec::new();
@@ -152,6 +233,29 @@ impl TBankReconciliationClient {
         ensure!(before==after&&after==active,"active broker inventory incomplete or changed");
         Ok(reports)
     }
+
+    async fn verified_active_cash(
+        &self,
+        owner: &mut SandboxOrderClient,
+        mode: &SandboxMode,
+        financial_source: FinancialSource,
+        history: &crate::history_recovery::ReconciledSpotHistory,
+    ) -> anyhow::Result<(AccountBalance, UnixNanos)> {
+        let broker = owner.verify_active_recovery_inventory(
+            &self.instruments, financial_source, mode.max_age_ns,
+        ).await?;
+        broker.verify_positions(&history.positions)?;
+        {
+            let cache = mode.cache.try_borrow()?;
+            crate::recovery::verify_native_active_recovery(
+                owner, &cache, self.account, mode.trader, self.id, &self.instruments, &broker,
+            )?;
+        }
+        let balance = broker.recovery_cash_balance(history.cash_nanos)?;
+        ensure!(self.private_health.is_healthy(), "private generation changed during active recovery");
+        Ok((balance, broker.portfolio_window.received_at))
+    }
+
 }
 
 fn blocked()->anyhow::Result<()>{
@@ -181,8 +285,10 @@ impl ExecutionClient for TBankReconciliationClient {
     fn stop(&mut self)->anyhow::Result<()>{
         self.connected=false;
         self.cancel_recovery_timer();
+        self.startup_verified.store(false, Ordering::Release);
         self.private_health.clear();
-        self.financial_sessions=None;
+        self.financial_source=None;
+        self.opening_account=None;
         self.private_tasks.abort();
         self.tasks.abort();
         Ok(())
@@ -191,6 +297,7 @@ impl ExecutionClient for TBankReconciliationClient {
     fn dispose(&mut self)->anyhow::Result<()>{self.stop()}
     async fn connect(&mut self) -> anyhow::Result<()> {
         ensure!(!self.connected,"disconnect before opening a new private generation");
+        self.startup_verified.store(false, Ordering::Release);
         self.private_health.clear();
         if !self.tasks.is_open(){
             self.tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
@@ -199,12 +306,8 @@ impl ExecutionClient for TBankReconciliationClient {
         let access=self.inner.lock().await.account_access().await?;
         if let Some(mode)=&self.sandbox{
             ensure!(access.full_access,"sandbox account lacks full access");
-            let local_positions = self.native_positions(mode)?;
-            let broker = self.inner.lock().await.account_observation(&self.instruments).await
-                .inspect_err(|_| log::warn!("T-Bank sandbox REST inventory could not be verified against instrument manifests"))?;
-            broker.verify_positions(&local_positions)
-                .inspect_err(|_| log::warn!("T-Bank sandbox startup requires recovery of existing broker positions into native state"))?;
-
+            self.inner.lock().await
+                .verify_delayed_market_acknowledgement(&self.instruments, self.max_pages).await?;
             if !self.private_tasks.is_open(){
                 self.private_tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
                 self.private_tasks.start_generation()?;
@@ -222,72 +325,130 @@ impl ExecutionClient for TBankReconciliationClient {
                 log::warn!("T-Bank sandbox TradesStream handshake failed");
             })?;
 
-            // Do not race startup reconciliation against the first financial
-            // messages. Both sessions must supply broker evidence before a
-            // generation can be installed or its account projected into cache.
-            let (initial_positions, initial_portfolio) = tokio::try_join!(
-                async {
-                    positions.next_observation().await.inspect_err(|_| {
-                        log::warn!("T-Bank sandbox initial positions unavailable");
-                    })
-                },
-                async {
-                    tokio::time::timeout(Duration::from_secs(15), portfolio.next_observation())
-                        .await
-                        .context("T-Bank sandbox initial portfolio snapshot timed out")?
-                },
-            )?;
-            let financial_sessions = (positions.session(), portfolio.session());
-            {
-                let mut owner = self.inner.lock().await;
-                owner.retain_financial(initial_positions)?;
-                owner.retain_financial(initial_portfolio)?;
-                let broker = owner.account_observation(&self.instruments).await?;
-                broker.verify_positions(&self.native_positions(mode)?)?;
-                owner.journal().verify_financial_recovery_inventory(
-                    financial_sessions.0, financial_sessions.1, &broker,
-                ).inspect_err(|_| log::warn!("T-Bank sandbox private and REST inventories disagree at startup"))?;
-            }
-            // Bootstrap only when no native account is present, never overwrite
-            // a recovered account or invent existing acquisition history.
-            let needs_bootstrap={
-                let cache=mode.cache.try_borrow()?;
-                ensure!(cache.account(&self.account).is_none()||
-                    cache.account(&self.account).is_some_and(|a|matches!(&*a,AccountAny::Cash(_))),
-                    "native sandbox account must be cash");
-                if cache.account(&self.account).is_none(){
-                    ensure!(cache.positions(None,None,None,Some(&self.account),None).is_empty(),
-                        "existing native positions require explicit recovery");
-                    true
-                }else{false}
+            let (initial_positions, initial_portfolio) = tokio::join!(
+                positions.next_observation(),
+                portfolio.next_observation(),
+            );
+            let (financial_source, financial_streams) = match (initial_positions, initial_portfolio) {
+                    (Ok(initial_positions), Ok(initial_portfolio)) => {
+                        let mut owner = self.inner.lock().await;
+                        owner.retain_financial(initial_positions)?;
+                        owner.retain_financial(initial_portfolio)?;
+                        (
+                            FinancialSource::Private(positions.session(), portfolio.session()),
+                            Some((positions, portfolio)),
+                        )
+                    }
+                    (Err(positions_error), Err(portfolio_error))
+                        if positions_error.is::<MissingInitialSnapshot>()
+                            && portfolio_error.is::<MissingInitialSnapshot>() =>
+                    {
+                        log::warn!("T-Bank sandbox financial streams sent no initial snapshots; reconciling REST inventory");
+                        (FinancialSource::Rest, None)
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        return Err(e.context("T-Bank sandbox initial financial inventory unavailable"));
+                    }
             };
-            let bootstrap=if needs_bootstrap{
-                let sender=try_get_exec_event_sender().context("execution event sender unavailable")?;
-                let (balance,at)=self.inner.lock().await.bootstrap_cash(&self.instruments,mode.max_age_ns).await?;
-                let currency=balance.currency;
-                Some((sender,AccountState::new(self.account,AccountType::Cash,vec![balance],vec![],
-                    true,UUID4::new(),at,at,Some(currency))))
-            }else{None};
             // Do not reuse health across generations: a delayed old task drop
             // must never clear a new generation.
             self.private_health=Default::default();
-            self.financial_sessions = Some(financial_sessions);
-            self.private_tasks.spawn_named("tbank-private-supervisor",
-                crate::private_supervisor::supervise(Arc::clone(&self.inner),trades,orders,positions,portfolio,
-                    self.private_health.clone(),self.private_tasks.cancellation_token()))?;
-            if let Some((sender,event))=bootstrap{
-                if sender.send(ExecutionEvent::Account(event)).is_err(){
+            let private_cancel = self.private_tasks.cancellation_token();
+            if matches!(financial_source, FinancialSource::Rest) {
+                let recovery = crate::private_supervisor::RestPrivateRecovery {
+                    owner: Arc::clone(&self.inner), health: self.private_health.clone(),
+                    cancel: private_cancel, account: self.account, instruments: self.instruments.clone(),
+                    max_age: mode.max_age_ns, max_pages: self.max_pages,
+                };
+                self.private_tasks.spawn_named("tbank-private-supervisor", recovery.run(trades, orders))?;
+            } else {
+                self.private_tasks.spawn_named("tbank-private-supervisor",
+                    crate::private_supervisor::supervise(Arc::clone(&self.inner), trades, orders,
+                        financial_streams, self.private_health.clone(), private_cancel, true))?;
+            }
+            let reconciled = async {
+                let mut owner = self.inner.lock().await;
+                let broker = owner.account_observation(&self.instruments).await?;
+                if matches!(financial_source, FinancialSource::Private(..)) {
+                    financial_source.verify_inventory(owner.journal(), &broker, true)?;
+                }
+                let history = if owner.journal().requests().is_empty() {
+                    Some(owner.retain_rest_spot_baseline(
+                        &self.instruments,
+                        &broker,
+                        self.max_pages,
+                        mode.max_age_ns,
+                    ).await?)
+                } else {
+                    if matches!(financial_source, FinancialSource::Rest) {
+                        self.collect_orders(&mut owner).await?;
+                        let next = owner.account_observation(&self.instruments).await?;
+                        broker.verify_convergence(
+                            &next,
+                            get_atomic_clock_realtime().get_time_ns(),
+                            mode.max_age_ns,
+                            mode.max_age_ns,
+                        )?;
+                    }
+                    None
+                };
+                financial_source.verify_membership(owner.journal())?;
+                let has_account = {
+                    let cache = mode.cache.try_borrow()?;
+                    match cache.account(&self.account) {
+                        Some(account) => {
+                            ensure!(matches!(&*account, AccountAny::Cash(_)), "native sandbox account must be cash");
+                            true
+                        }
+                        None => {
+                            ensure!(cache.positions(None, None, None, Some(&self.account), None).is_empty(),
+                                "existing native positions require explicit recovery");
+                            false
+                        }
+                    }
+                };
+                let opening_account = if has_account {
+                    // The engine must replay retained fills before comparing
+                    // quantities which may have changed during the outage.
+                    if history.is_some() {
+                        broker.verify_positions(&crate::recovery::sandbox_position_quantities(owner.journal(), &*mode.cache.try_borrow()?, self.account, mode.trader)?)?;
+                    }
+                    None
+                } else {
+                    let history = history.context("opening recovery requires a journal without native orders")?;
+                    let (balance, at) = if history.executions.is_empty() {
+                        owner.bootstrap_cash(&self.instruments, mode.max_age_ns).await?
+                    } else {
+                        owner.refresh_cash(
+                            &self.instruments, financial_source, &history.positions, mode.max_age_ns,
+                        ).await?
+                    };
+                    let cash = Decimal::try_from_i128_with_scale(history.cash_nanos, 9)?;
+                    ensure!(balance.total.as_decimal() == cash, "opening cash differs from confirmed history");
+                    Some(self.stage_opening_account(mode.trader, &history, balance, at)?)
+                };
+                drop(owner);
+                ensure!(self.private_health.is_healthy(), "private streams changed during sandbox startup reconciliation");
+                Ok::<_, anyhow::Error>(opening_account)
+            }.await;
+            let opening_account = match reconciled {
+                Ok(opening_account) => opening_account,
+                Err(e) => {
                     self.private_health.clear();
                     self.private_tasks.abort();
-                    anyhow::bail!("account state receiver closed");
+                    log::warn!("T-Bank sandbox startup reconciliation failed: {e:#}");
+                    return Err(e);
                 }
-            }
+            };
+            self.financial_source = Some(financial_source);
+            self.opening_account = opening_account;
             let install=(||->anyhow::Result<String>{
                 let name=format!("tbank-recovery-{}",self.id);
                 crate::automatic_recovery::AutoRecovery{
                     owner:Arc::clone(&self.inner),cache:mode.cache.clone(),account:self.account,trader:mode.trader,
                     client_id:self.id,
-                    health:self.private_health.clone(),sessions:self.financial_sessions.context("financial sessions absent")?,
+                    health:self.private_health.clone(),financial_source,
+                    startup_verified: self.startup_verified.clone(),
                     instruments:self.instruments.clone(),max_age:mode.max_age_ns,max_pages:self.max_pages,
                     sender:try_get_exec_event_sender().context("execution event sender unavailable")?,
                     spawner:self.tasks.spawner()?,
@@ -309,23 +470,26 @@ impl ExecutionClient for TBankReconciliationClient {
     }
     async fn disconnect(&mut self)->anyhow::Result<()>{
         self.connected=false;
+        self.startup_verified.store(false, Ordering::Release);
         self.private_health.clear();
-        self.financial_sessions=None;
+        self.financial_source=None;
+        self.opening_account=None;
         self.private_tasks.begin_shutdown();
         self.tasks.begin_shutdown();
         self.private_tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
         self.tasks.finish_shutdown(Duration::from_secs(1),Duration::from_secs(2)).await?;
         Ok(())
     }
-    fn submit_order(&self,cmd:SubmitOrder)->anyhow::Result<()>{
+    fn submit_order(&self,mut cmd:SubmitOrder)->anyhow::Result<()>{
         self.ready()?;
         let mode=self.sandbox.as_ref().context("read-only reconciliation mode")?;
         ensure!(cmd.trader_id==mode.trader&&cmd.client_id.is_none_or(|id|id==self.id),
             "sandbox command routing mismatch");
-        ensure!(self.private_health.is_healthy(),"private stream generation unavailable");
+        ensure!(self.startup_verified.load(Ordering::Acquire) && self.private_health.is_healthy(),
+            "sandbox startup or private stream generation unavailable");
         ensure!(self.tasks.len()==0,"sandbox command already in progress");
         let health=self.private_health.clone();
-        let (positions_session,portfolio_session)=self.financial_sessions.context("financial sessions unavailable")?;
+        let financial_source=self.financial_source.context("financial source unavailable")?;
         let (local_positions,prior_orders,local_cash,fee_evidence)={
             let owner=self.inner.try_lock().context("another reconciliation in progress")?;
             let cache=mode.cache.try_borrow()?;
@@ -345,10 +509,29 @@ impl ExecutionClient for TBankReconciliationClient {
                 &&order.time_in_force()==cmd.order_init.time_in_force
                 &&!order.is_post_only()&&!order.is_reduce_only()&&!order.is_quote_quantity(),
                 "native cached order differs from command");
-            let positions = self.native_positions(mode)?;
+            if let Some(position_id) = cmd.position_id {
+                let position = cache.position(&position_id).context("target position missing")?;
+                let opening = owner.journal().request_for_client(position.opening_order_id)
+                    .and_then(|request| owner.journal().order(request))
+                    .context("target position was not opened by a retained sandbox order")?;
+                ensure!(
+                    cmd.order_init.order_side == nautilus_model::enums::OrderSide::Sell
+                        && position.trader_id == cmd.trader_id
+                        && position.strategy_id == cmd.strategy_id
+                        && position.account_id == self.account
+                        && position.instrument_id == cmd.instrument_id
+                        && opening.instrument() == cmd.instrument_id
+                        && position.signed_qty >= cmd.order_init.quantity.as_decimal(),
+                    "targeted sandbox sale exceeds the owned native position"
+                );
+                // The engine retains the native position routing. The broker
+                // request operates on fungible holdings in this cash account.
+                cmd.position_id = None;
+            }
+            let positions = crate::recovery::sandbox_position_quantities(owner.journal(), &cache, self.account, mode.trader)?;
             let prior_orders=crate::recovery::capture_retained_orders(
                 owner.journal(),&cache,self.account,mode.trader,self.id,Some(cmd.client_order_id))?;
-            owner.journal().verify_financial_membership(positions_session,portfolio_session)?;
+            financial_source.verify_membership(owner.journal())?;
             let fee_evidence=crate::recovery::RecoveryFeeEvidence::capture(&cache,self.account,&prior_orders)?;
             fee_evidence.verify_applied(owner.journal(),self.account,mode.trader,&prior_orders)?;
             (positions,prior_orders,local_cash,fee_evidence)
@@ -376,7 +559,7 @@ impl ExecutionClient for TBankReconciliationClient {
                         "retained order requires recovery");
                     let prepared=async{
                         ensure!(health.is_healthy(),"private stream generation unavailable");
-                        owner.journal().verify_financial_membership(positions_session,portfolio_session)?;
+                        financial_source.verify_membership(owner.journal())?;
                         fee_evidence.verify_applied(owner.journal(),account,trader,&prior_orders)?;
                         owner.verify_no_stops().await?;
                         let before=owner.account_observation(&instruments).await?;
@@ -390,7 +573,7 @@ impl ExecutionClient for TBankReconciliationClient {
                         let broker_cash=crate::accounts::unencumbered_cash_balance(
                             &before,&left,&after,&right,now,max_age)?;
                         ensure!(local_cash==broker_cash,"native and broker cash balances disagree");
-                        owner.journal().verify_financial_inventory(positions_session,portfolio_session,&after)?;
+                        financial_source.verify_inventory(owner.journal(), &after, false)?;
                         after.verify_positions(&local_positions)?;
                         ensure!(health.is_healthy(),"private stream generation lost during admission");
                         Ok::<_,anyhow::Error>(order)
@@ -448,7 +631,94 @@ impl ExecutionClient for TBankReconciliationClient {
         Ok(())
     }
     fn submit_order_list(&self,_:SubmitOrderList)->anyhow::Result<()>{blocked()}
-    fn modify_order(&self,_:ModifyOrder)->anyhow::Result<()>{blocked()}
+    fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
+        self.ready()?;
+        let mode = self.sandbox.as_ref().context("read-only reconciliation mode")?;
+        ensure!(cmd.trader_id == mode.trader && cmd.client_id.is_none_or(|id| id == self.id)
+            && cmd.trigger_price.is_none() && cmd.params.is_none(), "unsupported replacement routing");
+        ensure!(self.startup_verified.load(Ordering::Acquire)
+            && self.private_health.is_healthy() && self.tasks.is_empty(),
+            "replacement startup, command lane or private streams unavailable");
+        let price = cmd.price.context("sandbox replacement requires a new limit price")?;
+        let (target, cached, native_positions) = {
+            let owner = self.inner.try_lock().context("sandbox command lane busy")?;
+            let cache = mode.cache.try_borrow()?;
+            let order = cache.try_order_owned(&cmd.client_order_id)?;
+            ensure!(order.trader_id() == cmd.trader_id && order.strategy_id() == cmd.strategy_id
+                && order.instrument_id() == cmd.instrument_id && order.account_id() == Some(self.account)
+                && cache.client_id(&cmd.client_order_id) == Some(&self.id)
+                && order.venue_order_id() == cmd.venue_order_id
+                && cmd.quantity.is_none_or(|quantity| quantity == order.quantity())
+                && order.filled_qty().is_zero()
+                && matches!(order.status(), OrderStatus::Accepted | OrderStatus::PendingUpdate),
+                "sandbox replacement scope differs from native order");
+            let id = self.find(&owner, Some(cmd.client_order_id), cmd.venue_order_id)?;
+            let positions = crate::recovery::sandbox_position_quantities(
+                owner.journal(), &cache, self.account, mode.trader,
+            )?;
+            (id, order, positions)
+        };
+        let manifest = self.instruments.iter().find(|i| i.manifest.mapping.instrument == cmd.instrument_id)
+            .context("missing replacement instrument")?.manifest.clone();
+        let financial_source = self.financial_source.context("financial source unavailable")?;
+        let inner = Arc::clone(&self.inner);
+        let health = self.private_health.clone();
+        let instruments = self.instruments.clone();
+        let book = Arc::clone(&mode.book);
+        let max_age = mode.max_age_ns;
+        let account = self.account;
+        let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
+        let cancel = self.tasks.cancellation_token();
+        self.tasks.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                result = async {
+                    let mut owner = inner.lock().await;
+                    let verified = async {
+                        ensure!(owner.journal().pending() == [target], "replacement requires one active order");
+                        let broker = owner.verify_active_recovery_inventory(
+                            &instruments, financial_source, max_age,
+                        ).await?;
+                        broker.verify_positions(&native_positions)?;
+                        owner.replace(
+                            target, cmd.command_id, price.as_decimal(), &manifest, &book, max_age,
+                            || {
+                                ensure!(health.is_healthy(), "private streams changed before replacement");
+                                Ok(())
+                            },
+                        ).await
+                    }.await;
+                    match verified {
+                        Ok(request) => {
+                            if let Some(update) = retained_replacement_update(&owner, request, &cached)? {
+                                sender.send(ExecutionEvent::Order(update))
+                                    .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+                            }
+                        }
+                        Err(error) => {
+                            // A retained intent may already be live at the broker.
+                            // Keep the native pending state until both outcomes have been checked.
+                            if owner.journal().replacement_target(cmd.command_id).is_none() {
+                                let at = get_atomic_clock_realtime().get_time_ns();
+                                let rejected = OrderModifyRejected::new(
+                                    cmd.trader_id, cmd.strategy_id, cmd.instrument_id, cmd.client_order_id,
+                                    format!("{error:#}").as_str().into(), UUID4::new(), at, at,
+                                    false, cmd.venue_order_id, Some(account),
+                                );
+                                sender.send(ExecutionEvent::Order(OrderEventAny::ModifyRejected(rejected)))
+                                    .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+                            }
+                            return Err(error);
+                        }
+                    }
+                    Ok::<(), anyhow::Error>(())
+                } => result,
+            };
+            if let Err(error) = result { log::warn!("T-Bank sandbox replacement withheld: {error:#}"); }
+        })?;
+        Ok(())
+    }
     fn batch_modify_orders(&self,_:BatchModifyOrders)->anyhow::Result<()>{blocked()}
     fn cancel_order(&self,cmd:CancelOrder)->anyhow::Result<()>{
         self.ready()?;
@@ -515,26 +785,20 @@ impl ExecutionClient for TBankReconciliationClient {
             &&cmd.client_id.is_none_or(|id|id==self.id)&&cmd.params.is_none(),
             "account query scope mismatch");
         ensure!(self.tasks.is_empty()&&self.private_health.is_healthy(),"account refresh unavailable");
-        let sessions=self.financial_sessions.context("financial sessions unavailable")?;
+        let financial_source=self.financial_source.context("financial source unavailable")?;
         let (native,positions,orders,evidence)={
             let owner=self.inner.try_lock().context("another reconciliation in progress")?;
             let cache=mode.cache.try_borrow()?;
             let native=cache.account(&self.account).context("native account not initialized")?.cloned();
-            crate::recovery::verify_reported_cash_account(&native)?;
-            let mut positions=HashMap::<InstrumentId,Decimal>::new();
-            for position in cache.positions(None,None,None,Some(&self.account),None){
-                ensure!(position.trader_id==mode.trader&&position.account_id==self.account,
-                    "foreign native position in sandbox account");
-                if !position.signed_qty.is_zero(){
-                    ensure!(positions.insert(position.instrument_id,position.signed_qty).is_none(),
-                        "split native position ownership not admitted");
-                }
-            }
+            crate::recovery::reported_rub_balance(&native)?;
+            let positions = crate::recovery::sandbox_position_quantities(
+                owner.journal(), &cache, self.account, mode.trader,
+            )?;
             let orders=crate::recovery::capture_retained_orders(
                 owner.journal(),&cache,self.account,mode.trader,self.id,None)?;
             let evidence=crate::recovery::RecoveryFeeEvidence::capture(&cache,self.account,&orders)?;
             evidence.verify_applied(owner.journal(),self.account,mode.trader,&orders)?;
-            owner.journal().verify_financial_membership(sessions.0,sessions.1)?;
+            financial_source.verify_membership(owner.journal())?;
             (native,positions,orders,evidence)
         };
         let inner=Arc::clone(&self.inner);
@@ -553,7 +817,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     let owner=inner.lock().await;
                     ensure!(health.is_healthy(),"private stream generation unavailable");
                     evidence.verify_applied(owner.journal(),account,trader,&orders)?;
-                    let (balance,at)=owner.refresh_cash(&instruments,sessions,&positions,max_age).await?;
+                    let (balance,at)=owner.refresh_cash(&instruments,financial_source,&positions,max_age).await?;
                     ensure!(health.is_healthy(),"private stream generation changed during refresh");
                     if let Some(event)=crate::recovery::cash_refresh_event(&native,balance,at)?{
                         sender.send(ExecutionEvent::Account(event))
@@ -683,6 +947,7 @@ impl ExecutionClient for TBankReconciliationClient {
         ->anyhow::Result<Option<RetainedExecutionRecovery>>{
         self.ready()?;
         let mut inner=self.inner.lock().await;
+        inner.reconcile_replacement().await?;
         let before=inner.active_requests().await?;
         let mut active=HashSet::new();
         let mut seen=HashSet::new();
@@ -721,29 +986,111 @@ impl ExecutionClient for TBankReconciliationClient {
         let after=inner.active_requests().await?;
         ensure!(before==after&&after==active,"active broker inventory incomplete or changed");
         inner.journal().verify_private_recovery_inventory()?;
+        if let Some(mode) = &self.sandbox {
+            let cache = mode.cache.try_borrow()?;
+            let mut updates = Vec::new();
+            for id in inner.journal().requests() {
+                if inner.journal().replacement_target(id).is_none() { continue; }
+                let intent = inner.journal().order(id).context("missing replacement intent")?;
+                let order_id = intent.client_order_id();
+                ensure!(cache.client_id(&order_id) == Some(&self.id), "replacement recovery routing mismatch");
+                let cached = cache.try_order_owned(&order_id)?;
+                ensure!(cached.trader_id() == mode.trader && cached.account_id() == Some(self.account),
+                    "replacement recovery account mismatch");
+                if let Some(update) = retained_replacement_update(&inner, id, &cached)? {
+                    updates.push(update);
+                }
+            }
+            if !updates.is_empty() {
+                let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
+                for update in updates {
+                    sender.send(ExecutionEvent::Order(update))
+                        .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+                }
+            }
+        }
         facts.sort_by_cached_key(|fact|(fact.ts_event,fact.instrument_id.to_string(),fact.trade_id.to_string()));
         Ok(Some(RetainedExecutionRecovery{orders:Some(orders),facts}))
     }
+    fn order_clock_lag_tolerance_ns(&self) -> u64 {
+        crate::orders::MAX_BROKER_CLOCK_LAG_NS
+    }
+
+    fn startup_account(&self) -> Option<ExecutionStartupAccount> {
+        self.opening_account.clone()
+    }
+
+    async fn generate_startup_cash_state(&self) -> anyhow::Result<Option<AccountState>> {
+        self.ready()?;
+        let Some(mode) = &self.sandbox else { return Ok(None); };
+        let mut owner = self.inner.lock().await;
+        let requests = owner.journal().requests();
+        if requests.is_empty() {
+            return Ok(None);
+        }
+        let financial_source = self.financial_source.context("financial source unavailable")?;
+        if !owner.journal().pending().is_empty() {
+            let mut facts = Vec::new();
+            for request in &requests {
+                let retained = owner.journal().order(*request).context("missing retained order")?;
+                let verified = self.instruments.iter()
+                    .find(|instrument| instrument.manifest.mapping.instrument == retained.instrument())
+                    .context("missing verified instrument for retained cash")?;
+                facts.extend(owner.retained_execution_facts(*request, verified)?);
+            }
+            let history = owner.reconcile_spot_history(&self.instruments, self.max_pages, mode.max_age_ns).await?;
+            owner.journal().rest_spot_baseline().context("missing confirmed opening cash")?
+                .verify_retained_extension(&history, &facts)?;
+            let (balance, at) = self.verified_active_cash(&mut owner, mode, financial_source, &history).await?;
+            let cache = mode.cache.try_borrow()?;
+            let account = cache.account(&self.account).context("native cash account unavailable")?;
+            return crate::recovery::cash_refresh_event(&account, balance, at);
+        }
+
+        let native = {
+            let cache = mode.cache.try_borrow()?;
+            crate::recovery::native_recovery_inventory(owner.journal(), &cache, self.account, mode.trader, self.id)?
+        };
+        let (cash, _) = owner.refresh_cash(
+            &self.instruments, financial_source, &native.positions, mode.max_age_ns,
+        ).await?;
+        if native.cash == cash {
+            return Ok(None);
+        }
+
+        let mut facts = Vec::new();
+        for request in requests {
+            let retained = owner.journal().order(request).context("missing retained order")?;
+            let verified = self.instruments.iter()
+                .find(|instrument| instrument.manifest.mapping.instrument == retained.instrument())
+                .context("missing verified instrument for retained cash")?;
+            facts.extend(owner.retained_execution_facts(request, verified)?);
+        }
+        let history = owner.reconcile_spot_history(&self.instruments, self.max_pages, mode.max_age_ns).await?;
+        owner.journal().rest_spot_baseline().context("missing confirmed opening cash")?
+            .verify_retained_extension(&history, &facts)?;
+        ensure!(history.positions == native.positions
+            && Decimal::try_from_i128_with_scale(history.cash_nanos, 9)? == cash.total.as_decimal(),
+            "confirmed history diverges from recovered native holdings or brokerage cash");
+        ensure!(self.private_health.is_healthy(), "private streams changed during cash reconciliation");
+
+        let cache = mode.cache.try_borrow()?;
+        ensure!(crate::recovery::native_recovery_inventory(owner.journal(), &cache, self.account, mode.trader, self.id)? == native,
+            "native cash changed during startup reconciliation");
+        let account = cache.account(&self.account).context("native cash account unavailable")?;
+        crate::recovery::cash_refresh_event(&account, cash, history.as_of)
+    }
+
     async fn verify_retained_financial_state(&self)->anyhow::Result<bool>{
         self.ready()?;
         let Some(mode)=&self.sandbox else{return Ok(false);};
         ensure!(self.tasks.is_empty()&&self.private_health.is_healthy(),
             "private recovery generation or command lane unavailable");
-        let sessions=self.financial_sessions.context("financial sessions unavailable")?;
-        let mut owner=self.inner.lock().await;
+        let financial_source=self.financial_source.context("financial source unavailable")?;
+        let owner=self.inner.lock().await;
         if !owner.journal().pending().is_empty(){
-            let broker=owner.verify_active_recovery_inventory(&self.instruments,sessions,mode.max_age_ns).await?;
-            ensure!(self.private_health.is_healthy(),"private generation changed during active recovery");
-            {
-                let cache=mode.cache.try_borrow()?;
-                crate::recovery::verify_native_active_recovery(
-                    &owner,&cache,self.account,mode.trader,self.id,&self.instruments,&broker)?;
-            }
-            // Native order prefixes, exposure and locked cash now agree.
-            // The single-buy reserve is now scoped to its retained order,
-            // but its unexplained component, full cash authority and
-            // complete account history remain unproven.
-            log::info!("Verified native active order inventory and locked cash; complete recovery remains unavailable");
+            // The final mass-status pass checks the restored wallet against
+            // complete history and a second verified active-order cut.
             return Ok(false);
         }
         let before={
@@ -751,7 +1098,7 @@ impl ExecutionClient for TBankReconciliationClient {
             crate::recovery::native_recovery_inventory(
                 owner.journal(),&cache,self.account,mode.trader,self.id)?
         };
-        let (broker,_)=owner.refresh_cash(&self.instruments,sessions,&before.positions,mode.max_age_ns).await?;
+        let (broker,_)=owner.refresh_cash(&self.instruments,financial_source,&before.positions,mode.max_age_ns).await?;
         let after={
             let cache=mode.cache.try_borrow()?;
             crate::recovery::native_recovery_inventory(
@@ -762,9 +1109,69 @@ impl ExecutionClient for TBankReconciliationClient {
         crate::recovery::verify_native_cash_cut(&before,&after,&broker)?;
         Ok(true)
     }
-    async fn generate_mass_status(&self,_:Option<u64>)->anyhow::Result<Option<ExecutionMassStatus>>{
-        anyhow::bail!("complete account and execution history authority unavailable")
+    async fn generate_mass_status(&self, _: Option<u64>) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        use nautilus_model::{enums::PositionSide, types::Quantity};
+
+        self.ready()?;
+        let Some(mode) = &self.sandbox else {
+            anyhow::bail!("complete account and execution history authority unavailable");
+        };
+        let financial_source = self.financial_source.context("financial source unavailable")?;
+        let retained = self.generate_retained_execution_recovery().await?
+            .context("broker recovery reports unavailable")?;
+        let mut owner = self.inner.lock().await;
+        let active = !owner.journal().pending().is_empty();
+        let history = owner.reconcile_spot_history(
+            &self.instruments, self.max_pages, mode.max_age_ns,
+        ).await?;
+        let baseline = owner.journal().rest_spot_baseline().context("verified opening history missing")?;
+        baseline.verify_retained_extension(&history, &retained.facts)?;
+        let baseline_at = baseline.as_of;
+        let cash = if active {
+            self.verified_active_cash(&mut owner, mode, financial_source, &history).await?.0
+        } else {
+            let local_positions = crate::recovery::sandbox_position_quantities(
+                owner.journal(), &*mode.cache.try_borrow()?, self.account, mode.trader,
+            )?;
+            let (cash, _) = owner.refresh_cash(
+                &self.instruments, financial_source, &local_positions, mode.max_age_ns,
+            ).await?;
+            owner.journal().verify_private_inventory()?;
+            cash
+        };
+        {
+            let cache = mode.cache.try_borrow()?;
+            let account = cache.account(&self.account).context("native opening account missing")?;
+            ensure!(account.balance(Some(cash.currency)) == Some(&cash),
+                "native opening cash differs from brokerage cash");
+        }
+        ensure!(
+            cash.total.as_decimal() == Decimal::try_from_i128_with_scale(history.cash_nanos, 9)?,
+            "broker balance changed after history reconciliation"
+        );
+        ensure!(self.private_health.is_healthy(), "private streams changed during mass status");
+
+        let mut status = ExecutionMassStatus::new(self.id, self.account, self.venue(), history.as_of, None);
+        // Earlier executions are already represented by the journal-backed opening positions
+        status.set_report_window(Some(baseline_at), true);
+        let mut positions = Vec::new();
+        for verified in &self.instruments {
+            let mapping = &verified.manifest.mapping;
+            let units = history.positions.get(&mapping.instrument).copied().unwrap_or_default();
+            let quantity = Quantity::from_decimal_dp(units, mapping.size_precision)?;
+            let side = if units.is_zero() { PositionSide::Flat } else { PositionSide::Long };
+            positions.push(PositionStatusReport::new(
+                self.account, mapping.instrument, side, quantity, history.as_of,
+                history.as_of, None, None, None,
+            ));
+        }
+        status.add_position_reports(positions);
+        status.set_execution_facts(retained.facts);
+        status.add_order_reports(retained.orders.context("broker order recovery unavailable")?);
+        self.startup_verified.store(true, Ordering::Release);
+        Ok(Some(status))
     }
+
 }
 
 /// Opt-in registry entry. It must not be used as a trading client.
@@ -817,4 +1224,110 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory{
     fn name(&self)->&str{"TBANK_SANDBOX_EXECUTION"}
     fn config_type(&self)->&str{"TBankSandboxExecutionConfig"}
     fn requires_order_retention_on_command_timeout(&self)->bool{true}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        history_recovery::{
+            HistoricalSpotExecution, HistoricalSpotOrder, HistoricalSpotTrade,
+            ReconciledSpotHistory,
+        },
+        order_journal::OrderJournal,
+    };
+    use nautilus_model::{
+        enums::{OrderSide, OrderType},
+        instruments::Instrument,
+        types::{Currency, Money},
+    };
+    use rstest::rstest;
+    use serde_json::json;
+
+    #[rstest]
+    #[case("share", "SBER-TQBR.MOEX", "SBER")]
+    #[case("fund", "SBMX-TQBR.MOEX", "SBMX")]
+    fn stages_spot_position_at_startup(
+        #[case] family: &str,
+        #[case] symbol: &str,
+        #[case] ticker: &str,
+    ) {
+        let instrument_id = InstrumentId::from(symbol);
+        let at = 30_u64.into();
+        let broker_account = "test-account";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        drop(OrderJournal::create(&path, broker_account).unwrap());
+        let client = TBankReconciliationClient::new(
+            ClientId::from("TBANK"),
+            &TBankReconciliationConfig {
+                broker_account: broker_account.to_owned(),
+                token: "test-token".to_owned().into(),
+                journal_path: path,
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![VerifiedInstrument {
+                    manifest: serde_json::from_value(json!({
+                        "mapping": {
+                            "instrument": symbol, "uid": "uid",
+                            "lot_size": 5, "price_precision": 2, "size_precision": 0
+                        },
+                        "family": family, "position_uid": "position",
+                        "ticker": ticker, "class_code": "TQBR", "exchange": "MOEX"
+                    }))
+                    .unwrap(),
+                    terms_id: "terms".to_owned(),
+                    min_price_increment: Decimal::new(1, 2),
+                    observed_at: at,
+                    api_trade_available: true,
+                    buy_available: true,
+                    sell_available: true,
+                    source: serde_json::Value::Null,
+                }],
+            },
+        )
+        .unwrap();
+        let history = ReconciledSpotHistory {
+            account: broker_account.to_owned(),
+            opened_at: 1_u64.into(),
+            as_of: at,
+            cash_nanos: 100_000_000_000,
+            positions: HashMap::from([(instrument_id, Decimal::from(5))]),
+            executions: vec![HistoricalSpotExecution {
+                operation_id: "operation".to_owned(),
+                instrument_id,
+                side: OrderSide::Buy,
+                commission_nanos: 125_000_000,
+                trades: vec![HistoricalSpotTrade {
+                    id: "trade".into(),
+                    at: 20_u64.into(),
+                    units: 5,
+                    price_nanos: 10_000_000_000,
+                }],
+            }],
+            orders: HashMap::from([(
+                "operation".to_owned(),
+                HistoricalSpotOrder {
+                    venue_order_id: "order".into(),
+                    request_id: "request".to_owned(),
+                    order_type: OrderType::Limit,
+                    placed_at: 10_u64.into(),
+                },
+            )]),
+        };
+        let currency = Currency::from("RUB");
+        let total = Money::from_decimal_exact(Decimal::from(100), currency).unwrap();
+        let locked = Money::from_decimal_exact(Decimal::ZERO, currency).unwrap();
+        let balance = AccountBalance::new(total, locked, total);
+        let startup = client
+            .stage_opening_account(TraderId::from("TEST-001"), &history, balance, at)
+            .unwrap();
+
+        assert_eq!(startup.instruments.len(), 1);
+        assert_eq!(startup.instruments[0].id(), instrument_id);
+        assert_eq!(startup.instruments[0].lot_size().unwrap().as_decimal(), Decimal::from(5));
+        assert_eq!(startup.positions.len(), 1);
+        assert_eq!(startup.positions[0].signed_qty, Decimal::from(5));
+        assert_eq!(startup.positions[0].commissions()[0].as_decimal(), Decimal::new(125, 3));
+    }
 }

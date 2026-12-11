@@ -1312,12 +1312,13 @@ impl ExecutionEngine {
                     "closed native order {id} conflicts with retained broker lifecycle");
 
                 if order.status() == OrderStatus::Submitted && report.order_status != OrderStatus::Rejected {
-                    anyhow::ensure!(report.ts_accepted >= order.ts_last(),
+                    let lag = order.ts_last().as_u64().saturating_sub(report.ts_accepted.as_u64());
+                    anyhow::ensure!(lag <= client.client.order_clock_lag_tolerance_ns(),
                         "broker acceptance predates native submission for {id}");
                     let event = OrderEventAny::Accepted(OrderAccepted::new(
                         order.trader_id(), order.strategy_id(), order.instrument_id(), id,
                         report.venue_order_id, report.account_id, UUID4::new(),
-                        report.ts_accepted, ts_now, true,
+                        report.ts_accepted.max(order.ts_last()), ts_now, true,
                     ));
                     let mut trial = order.cloned();
                     trial.apply(event.clone())?;
@@ -1444,6 +1445,8 @@ impl ExecutionEngine {
                 }
             }
         }
+
+        self.restore_archived_equity_fills(client_id, &facts)?;
 
         // Stable ordering retains broker order for equal timestamps. The
         // full-source validation precedes all bounded observation batches.
@@ -1593,7 +1596,7 @@ impl ExecutionEngine {
                     "retained terminal observation predates native order state for {id}");
                 let event = match report.order_status {
                     OrderStatus::Canceled if matches!(order.status(), OrderStatus::Accepted
-                        | OrderStatus::PartiallyFilled | OrderStatus::PendingCancel) =>
+                        | OrderStatus::PartiallyFilled | OrderStatus::PendingCancel | OrderStatus::PendingUpdate) =>
                         OrderEventAny::Canceled(OrderCanceled::new(
                             order.trader_id(), order.strategy_id(), order.instrument_id(), id,
                             UUID4::new(), report.ts_last, ts_now, true,
@@ -1627,6 +1630,106 @@ impl ExecutionEngine {
             anyhow::ensure!(order.status() == status
                 && order.events().into_iter().any(|applied| applied == &event),
                 "retained terminal event was not applied for {id}");
+        }
+        Ok(())
+    }
+
+    // Older cache writers could retain only the current netting cycle on a
+    // reopened position. Recover a discarded, strictly closed prefix using
+    // native order events whose economics were checked against this source
+    // by recover_retained_execution_source.
+    fn restore_archived_equity_fills(
+        &self,
+        client_id: ClientId,
+        facts: &[nautilus_model::reports::ExecutionFillFact],
+    ) -> anyhow::Result<()> {
+        use nautilus_model::reports::FillCommission;
+
+        if !self.config.carry_replay_events_on_reopen
+            || !self.clients.get(&client_id).is_some_and(|client| client.client.requires_authoritative_fills())
+        {
+            return Ok(());
+        }
+        let rebuilt = {
+            let cache = self.cache.borrow();
+            let mut by_position = HashMap::<PositionId, Vec<OrderFilled>>::new();
+            for fact in facts {
+                let (Some(order_id), FillCommission::Final(fee)) = (fact.client_order_id, fact.commission)
+                else { continue; };
+                let Some(order) = cache.order(&order_id) else { continue; };
+                let Some(source) = order.events().into_iter().find_map(|event| match event {
+                    OrderEventAny::Filled(fill) if fill.trade_id == fact.trade_id => Some(fill),
+                    _ => None,
+                }) else { continue; };
+                let Some(position_id) = source.position_id else { continue; };
+                if source.commission == Some(fee) && source.causation_id.is_none()
+                    && cache.position_id(&order_id) == Some(&position_id)
+                {
+                    by_position.entry(position_id).or_default().push(source.clone());
+                }
+            }
+
+            let mut rebuilt = Vec::new();
+            for (position_id, mut fills) in by_position {
+                let Some(position) = cache.position(&position_id) else { continue; };
+                if cache.oms_type(&position_id) != Some(OmsType::Netting)
+                    || position.requires_replay_state() || !position.adjustments.is_empty()
+                    || position.replay_events.len() != position.events.len()
+                    || fills.len() <= position.events.len()
+                    || !cache.account(&position.account_id).is_some_and(|account| {
+                        matches!(&*account, nautilus_model::accounts::AccountAny::Cash(_))
+                            && !account.calculated_account_state()
+                    })
+                {
+                    continue;
+                }
+                let Some(instrument) = cache.instrument(&position.instrument_id) else { continue; };
+                if !matches!(&*instrument, InstrumentAny::Equity(_))
+                    || fills.iter().any(|fill| {
+                        fill.account_id != position.account_id || fill.instrument_id != position.instrument_id
+                            || fill.trader_id != position.trader_id || fill.strategy_id != position.strategy_id
+                    })
+                {
+                    continue;
+                }
+
+                fills.sort_by_key(|fill| fill.ts_event);
+                let prefix_len = fills.len() - position.events.len();
+                let (prefix, current) = fills.split_at(prefix_len);
+                if current.is_empty() || current != position.events.as_slice()
+                    || fills.windows(2).any(|pair| pair[0].ts_event >= pair[1].ts_event)
+                {
+                    continue;
+                }
+                let mut archive: Option<Position> = None;
+                for fill in prefix {
+                    match archive.take() {
+                        Some(mut prior) if prior.is_open() => {
+                            anyhow::ensure!(!prior.is_opposite_side(fill.order_side)
+                                || fill.last_qty <= prior.quantity,
+                                "archived equity fill would flip {position_id}");
+                            prior.try_apply(fill)?;
+                            archive = Some(prior);
+                        }
+                        prior => {
+                            let mut next = Position::new_checked(&instrument, fill.clone())?;
+                            if let Some(mut prior) = prior {
+                                next.transfer_replay_state_from(&mut prior);
+                            }
+                            archive = Some(next);
+                        }
+                    }
+                }
+                let Some(mut archive) = archive.filter(Position::is_closed) else { continue; };
+                let mut restored = position.cloned();
+                restored.transfer_replay_state_from(&mut archive);
+                rebuilt.push(restored);
+            }
+            rebuilt
+        };
+        for position in rebuilt {
+            self.cache.borrow_mut().replace_position(&position, OmsType::Netting, false, false)?;
+            log::info!("Restored archived equity fills for {}", position.id);
         }
         Ok(())
     }
@@ -8408,11 +8511,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unfilled(0, false)]
-    #[case::partial(40, false)]
-    #[case::pending_cancel_with_missing_final_fill(40, true)]
+    #[case::unfilled(0, OrderStatus::Accepted)]
+    #[case::partial(40, OrderStatus::Accepted)]
+    #[case::pending_cancel_with_missing_final_fill(40, OrderStatus::PendingCancel)]
+    #[case::pending_update(0, OrderStatus::PendingUpdate)]
     fn retained_terminal_cancel_requires_verified_fills_and_is_idempotent(
-        #[case] qty: u64, #[case] pending_cancel: bool,
+        #[case] qty: u64, #[case] initial: OrderStatus,
     ) {
         use nautilus_model::reports::{ExecutionFillFact, FillCommission};
 
@@ -8427,11 +8531,22 @@ mod tests {
         engine.cache.borrow_mut().claim_order_clients(&[(order_id, client_id)]).unwrap();
         let order = engine.cache.borrow().order(&order_id).unwrap().cloned();
         let at = order.ts_last();
-        if pending_cancel {
-            let event = OrderEventAny::PendingCancel(nautilus_model::events::OrderPendingCancel::new(
-                order.trader_id(), order.strategy_id(), order.instrument_id(), order_id,
-                Some(account_id), UUID4::new(), at, at, false, Some(venue_order_id),
-            ));
+        let pending = match initial {
+            OrderStatus::PendingCancel => Some(OrderEventAny::PendingCancel(
+                nautilus_model::events::OrderPendingCancel::new(
+                    order.trader_id(), order.strategy_id(), order.instrument_id(), order_id,
+                    Some(account_id), UUID4::new(), at, at, false, Some(venue_order_id),
+                ),
+            )),
+            OrderStatus::PendingUpdate => Some(OrderEventAny::PendingUpdate(
+                nautilus_model::events::OrderPendingUpdate::new(
+                    order.trader_id(), order.strategy_id(), order.instrument_id(), order_id,
+                    Some(account_id), UUID4::new(), at, at, false, Some(venue_order_id),
+                ),
+            )),
+            _ => None,
+        };
+        if let Some(event) = pending {
             engine.cache.borrow_mut().update_order(&event).unwrap();
         }
         let report = OrderStatusReport::new(
@@ -8443,8 +8558,7 @@ mod tests {
 
         if qty > 0 {
             assert!(engine.recover_retained_order_terminal(client_id, std::slice::from_ref(&report)).is_err());
-            let expected = if pending_cancel { OrderStatus::PendingCancel } else { OrderStatus::Accepted };
-            assert_eq!(engine.cache.borrow().order(&order_id).unwrap().status(), expected);
+            assert_eq!(engine.cache.borrow().order(&order_id).unwrap().status(), initial);
             let fee = Money::zero(instrument.quote_currency());
             let fact = ExecutionFillFact {
                 account_id, instrument_id: instrument.id(), venue_order_id,
