@@ -1,0 +1,124 @@
+# Weekly MOEX strategy research and paper execution
+
+This example uses Nautilus `ParquetDataCatalog`, `BacktestNode`, indicators,
+order factory, fill and fee models, reports, and `LiveNode`. It shares the
+signal and cash sizing in `WeeklyCash` between historical and forward runs.
+See the [official backtest example](https://nautilustrader.io/docs/latest/getting_started/backtest_high_level/)
+and the [LiveNode documentation](https://nautilustrader.io/docs/latest/concepts/live/).
+
+## Historical research
+
+Run the commands from the repository root in the installed Python project
+environment. Save the `instruments` array from the T-Bank `Shares` response as
+`Shares.json`. The capture reads the instrument UIDs, lot sizes, and minimum
+price increments from this file. The native MOEX client
+reads one-hour ISS candles for 13 TQBR stocks. The catalog records each completed
+bar at the exclusive close and plays it back one second later. The reference
+universe is fixed using the available snapshot, which introduces selection bias.
+
+```bash
+python/.venv/bin/python examples/live/russian/weekly_catalog.py \
+  /path/to/Shares.json /path/to/capture
+python/.venv/bin/python examples/live/russian/weekly_backtest.py \
+  /path/to/capture /path/to/research
+```
+
+The comparison covers two EMA trend settings, two Donchian breakout settings,
+two RSI mean reversion settings, and buy-and-hold over the same trading window.
+Twelve independent training weeks start with 300,000 virtual RUB apiece. The
+ranking uses mean net weekly RUB PnL at a stressed 0.10% fee per side, followed
+by median and worst net PnL. The most highly ranked instrument and parameters
+are written to `frozen.json` before the seven out-of-sample comparisons. The
+last comparison ends on 10 December, one session short of a full week.
+
+Each replay models one adverse tick, one second of simulated order latency, and
+0.05% base or 0.10% stressed fees per fill. OHLC simulation does not reconstruct
+historical bid and ask queues. Holdout results include the same-instrument
+buy-and-hold and a flat cash benchmark, with native fills, positions, account
+history, and HTML tearsheets for active runs. The HTML reports require the
+optional Plotly dependency. Weekly totals are independent observations from
+equal starting balances.
+
+## Forward paper run
+
+`weekly_live.py` uses the T-Bank Rust data client for bid/ask quotes and requests
+completed hourly candles through Nautilus `request_bars`. Native simulation
+matches market orders against quoted liquidity inside the local Nautilus
+`SandboxExecutionClient`. It holds 300,000 virtual RUB, limits buys to 80% of
+free cash with a buffer and a volume cap, and pauses entries when marked equity
+drops below 92% of initial cash. Orders use integral lots. It starts to exit at
+16:00 Moscow time on Friday. The risk engine stays enabled.
+
+```bash
+python/.venv/bin/python examples/live/russian/weekly_live.py \
+  /path/to/capture /path/to/research/frozen.json /path/to/one-lot-check \
+  --token-file /path/to/sandbox-token --monday 2026-12-14 --smoke
+python/.venv/bin/python examples/live/russian/weekly_live.py \
+  /path/to/capture /path/to/research/frozen.json /path/to/paper-week \
+  --token-file /path/to/sandbox-token --monday 2026-12-14
+```
+
+Start the weekly process before the selected Monday and keep it running through
+Friday. This mode keeps the simulated account in memory. A process restart
+requires a fresh run directory and starting balance. Quotes and history require
+market data access with the token. All executions belong to the local virtual
+account. `--smoke` tests a single virtual lot during trading hours. The weekly
+report requires fresh observations on all five days and verifies that the final
+cash matches the signed fill cash flows and commissions, with a flat position
+and no working orders. The T-Bank sandbox execution and restart procedures are
+documented in the [adapter guide](../../../crates/adapters/russian/README.md).
+
+## T-Bank sandbox execution and restart checks
+
+`weekly_tbank.py` runs the same frozen strategy against the T-Bank sandbox using
+its native Rust execution client. Prepare the following files in a private
+state directory.
+
+- `account.json` contains the sandbox `accountId` from `OpenSandboxAccount`.
+  Fund the account with 300,000 virtual RUB through `SandboxPayIn` before the
+  opening audit.
+- `manifests.json` is an array of instrument manifests. For OZON, use the
+  T-Bank `ShareBy` response for ticker `OZON` on `TQBR` to obtain the instrument
+  UID, position UID, exchange, and ISIN. Use `OZON-TQBR.MOEX` as the native
+  instrument ID and `share` as the family. Include instruments from an existing
+  account's trade history when reusing that account.
+- `terms.json` is an array of dated terms. Source the lot size, price precision,
+  minimum price increment, and currency from the MOEX `TQBR` listing. Use
+  `CurrencyPerUnit` quotation for the share. The [fund example](sandbox_fund_cycle.py)
+  shows how to assemble the manifest and dated terms from the broker and listing.
+- `postgres.json` contains the connection settings for a dedicated PostgreSQL
+  cache initialized with [`nautilus database init`](../../../docs/developer_guide/environment_setup.md#database-commands).
+
+Supply the sandbox token in a separate file. The adapter verifies the manifest
+against the broker before building the node. To repeat the forward run with the
+selected parameters without running the historical search again, use this
+`frozen.json`.
+
+```json
+{"instrument":"OZON-TQBR.MOEX","signal":"trend","fast":8,"slow":32}
+```
+
+```bash
+python/.venv/bin/python examples/live/russian/weekly_tbank.py \
+  audit /path/to/state /path/to/research/frozen.json \
+  --token-file /path/to/sandbox-token --monday 2026-12-14 --label opening
+python/.venv/bin/python examples/live/russian/weekly_tbank.py \
+  week /path/to/state /path/to/research/frozen.json \
+  --token-file /path/to/sandbox-token --monday 2026-12-14
+```
+
+The audit phase creates the journal and waits for native startup
+reconciliation. It does not submit orders. A control cycle takes `buy`,
+`audit`, `sell`, and `audit` in separate processes on a verification account.
+Choose a different `--label` per process. Each trade phase waits for the
+native position, terminal order and reported cash to settle. The cash is
+checked against the fill price and actual fee.
+
+The weekly supervisor restarts the node on Wednesday at 18:15 Moscow time and
+again after Friday's close. It keeps the original PostgreSQL cache, journal,
+frozen candidate and trader ID. Both trading processes warm up from the same
+historical start time. The audit compares the cash, position, order
+identity, executions and fees before and after each restart. It also compares
+the restored state with the broker's independent account, order and operation
+responses. The final result is `week-result.json` and requires no position or
+working orders and market observations on all five days.
