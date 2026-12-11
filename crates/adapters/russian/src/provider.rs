@@ -233,6 +233,33 @@ fn verify(value: Value, manifest: &InstrumentManifest, terms: &DatedTerms, obser
 }
 
 impl VerifiedInstrument {
+    pub(crate) fn production_bond_nominal(&self) -> anyhow::Result<Decimal> {
+        ensure!(
+            self.manifest.family == InstrumentFamily::Bond,
+            "bond reference required"
+        );
+        let row = &self.source["instrument"];
+        for field in ["floatingCouponFlag", "perpetualFlag", "amortizationFlag"] {
+            ensure!(row[field] == false, "production bond requires fixed terms");
+        }
+        let currency = Currency::RUB();
+        let nominal = crate::live_instruments::money(&row["nominal"], currency)?;
+        let initial = crate::live_instruments::money(&row["initialNominal"], currency)?;
+        ensure!(
+            nominal > Decimal::ZERO && nominal == initial,
+            "production bond requires unchanged RUB nominal"
+        );
+        ensure!(
+            self.manifest.mapping.lot_size == 1,
+            "production bonds require one security per lot"
+        );
+        Ok(nominal)
+    }
+
+    pub(crate) fn bond_accrued(&self) -> anyhow::Result<Decimal> {
+        crate::live_instruments::money(&self.source["instrument"]["aciValue"], Currency::RUB())
+    }
+
     /// Constructs a checked bond definition from retained broker metadata and
     /// independently sourced activation and maturity dates. This does not admit
     /// orders or register an InstrumentAny in the engine.

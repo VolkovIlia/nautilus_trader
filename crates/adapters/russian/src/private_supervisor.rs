@@ -161,7 +161,9 @@ impl RestPrivateRecovery {
     async fn verify_inventory(&self) -> anyhow::Result<()> {
         let mut owner = self.owner.lock().await;
         ensure!(owner.account_access().await?.full_access, "sandbox full access required");
-        owner.verify_delayed_market_acknowledgement(&self.instruments, self.max_pages).await?;
+        owner
+            .verify_delayed_order_acknowledgement(&self.instruments, self.max_pages)
+            .await?;
         owner.reconcile_replacement().await?;
         owner.verify_no_stops().await?;
         let before = owner.account_observation(&self.instruments).await?;

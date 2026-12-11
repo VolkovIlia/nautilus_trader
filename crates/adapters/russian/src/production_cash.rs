@@ -1,0 +1,941 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+//! Read-only production account reconciliation and limit order previews.
+
+use anyhow::{Context, ensure};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_model::{
+    enums::OrderSide,
+    financial::TermsBook,
+    identifiers::{ClientOrderId, InstrumentId},
+    types::{AccountBalance, Currency, MarginBalance, Money},
+};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub use crate::risk::OrderFunding;
+use crate::{
+    accounts::{
+        self, AccountAccess, AccountObservation, ObservationWindow, WireMoney,
+        WithdrawalObservation,
+    },
+    broker_report::{BrokerReportCoverage, BrokerReportTask},
+    common::segment,
+    financial_inventory::PositionInventory,
+    financial_stream::{FinancialObservation, MissingInitialSnapshot},
+    history_recovery,
+    orders::{OrderInstruction, PreparedOrder},
+    provider::{InstrumentFamily, InstrumentManifest, VerifiedInstrument},
+    reconciliation, risk,
+    tbank::{BusinessError, Environment, TBankClient, TBankHttpStatus, integer},
+};
+
+/// A reconciled production cash inventory. Holdings retain the reported quantity,
+/// without deriving an acquisition basis or creating native execution events.
+#[derive(Debug)]
+pub struct ProductionCashAudit {
+    pub access: AccountAccess,
+    pub balance: AccountBalance,
+    pub inventory: AccountObservation,
+}
+
+/// Production operations whose exact cash and security movements agree with current inventory.
+#[derive(Debug)]
+pub struct ProductionCashHistoryAudit {
+    pub account: ProductionCashAudit,
+    pub operations: usize,
+    pub spot_executions: usize,
+    pub trades: usize,
+    pub bond_coupon_postings: usize,
+}
+
+/// A checked private-stream startup cut and the provenance of its portfolio snapshot.
+#[derive(Debug)]
+pub struct ProductionPrivateStreamAudit {
+    pub account: ProductionCashAudit,
+    pub portfolio_snapshot_from_stream: bool,
+}
+
+/// Parameters of a production limit order preview.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProductionOrderPreviewRequest {
+    pub instrument_id: InstrumentId,
+    pub side: OrderSide,
+    pub lots: i64,
+    pub price: Decimal,
+    #[serde(default)]
+    pub funding: OrderFunding,
+}
+
+/// Broker estimate checked against the selected funding limit.
+#[derive(Debug)]
+pub struct ProductionOrderPreview {
+    pub lots: i64,
+    pub max_lots: i64,
+    pub funding: OrderFunding,
+    pub principal: Money,
+    pub accrued_interest: Option<Money>,
+    pub commission: Money,
+    pub estimated_cash_movement: Money,
+}
+
+/// Margin availability reported by the production broker account endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductionMarginStatus {
+    Available,
+    Disabled,
+}
+
+/// Production margin components reported by T-Bank for the account.
+#[derive(Debug)]
+pub struct ProductionMarginAudit {
+    pub liquid_portfolio: Money,
+    pub margin: MarginBalance,
+    pub margin_with_orders: Money,
+    pub funds_shortfall: Money,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MarginAttributes {
+    liquid_portfolio: WireMoney,
+    starting_margin: WireMoney,
+    minimal_margin: WireMoney,
+    corrected_margin: WireMoney,
+    amount_of_missing_funds: WireMoney,
+}
+
+impl MarginAttributes {
+    fn into_audit(self) -> anyhow::Result<ProductionMarginAudit> {
+        let rub = Currency::RUB();
+        let as_money = |field: WireMoney| -> anyhow::Result<Money> {
+            let amount = field.exact()?;
+            ensure!(
+                amount.currency == rub,
+                "unexpected production margin currency"
+            );
+            let decimal = Decimal::try_from_i128_with_scale(amount.amount_nanos, 9)?;
+            Money::from_decimal_exact(decimal, rub).map_err(Into::into)
+        };
+        let liquid_portfolio = as_money(self.liquid_portfolio)?;
+        let initial = as_money(self.starting_margin)?;
+        let maintenance = as_money(self.minimal_margin)?;
+        let margin_with_orders = as_money(self.corrected_margin)?;
+        let zero = Money::zero(rub);
+        ensure!(
+            initial >= zero && maintenance >= zero && margin_with_orders >= zero,
+            "broker margin requirements contain a negative amount"
+        );
+        Ok(ProductionMarginAudit {
+            liquid_portfolio,
+            margin: MarginBalance::new_checked(initial, maintenance, None)?,
+            margin_with_orders,
+            funds_shortfall: as_money(self.amount_of_missing_funds)?,
+        })
+    }
+}
+
+fn now() -> UnixNanos {
+    get_atomic_clock_realtime().get_time_ns()
+}
+
+fn require_empty(response: &Value, field: &str) -> anyhow::Result<()> {
+    ensure!(
+        response
+            .get(field)
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty),
+        "active or incomplete production order inventory"
+    );
+    Ok(())
+}
+
+fn verify_portfolio_cash(portfolio: &Value) -> anyhow::Result<()> {
+    let rows = portfolio["positions"]
+        .as_array()
+        .context("missing portfolio positions")?;
+    ensure!(
+        rows.iter()
+            .filter(|row| row["instrumentType"] == "currency")
+            .all(|row| {
+                row["ticker"] == "RUB000UTSTOM" && row["currentPrice"]["currency"] == "rub"
+            }),
+        "production cash route requires a RUB portfolio currency row"
+    );
+    Ok(())
+}
+
+impl TBankClient {
+    /// Reads the production account margin status without requesting a trade.
+    /// A transport or authorization failure cannot establish that margin is disabled.
+    ///
+    /// # Errors
+    /// Returns an error when the account or the broker's margin response cannot be verified.
+    pub async fn production_margin_status(
+        &self,
+        account: &str,
+    ) -> anyhow::Result<ProductionMarginStatus> {
+        Ok(if self.audit_production_margin(account).await?.is_some() {
+            ProductionMarginStatus::Available
+        } else {
+            ProductionMarginStatus::Disabled
+        })
+    }
+
+    /// Returns exact broker margin components, or `None` when the broker reports disabled margin.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid account, a malformed response, or transport failure.
+    pub async fn audit_production_margin(
+        &self,
+        account: &str,
+    ) -> anyhow::Result<Option<ProductionMarginAudit>> {
+        ensure!(
+            self.environment() == Environment::Production,
+            "production endpoint required"
+        );
+        segment(account)?;
+        let response = self
+            .post(
+                "UsersService",
+                "GetMarginAttributes",
+                json!({"accountId": account}),
+            )
+            .await;
+        match response {
+            Ok(value) => {
+                let attributes: MarginAttributes = serde_json::from_value(value)?;
+                Ok(Some(attributes.into_audit()?))
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<TBankHttpStatus>()
+                    .is_some_and(|status| status.1 == Some(BusinessError::MarginDisabled)) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Read and reconcile an unencumbered production RUB account twice.
+    ///
+    /// Every existing holding needs a matching verified share or fund manifest.
+    /// The returned cut is point-in-time evidence for the configured account.
+    ///
+    /// # Errors
+    /// Rejects inconsistent, encumbered, unsupported, or stale account state.
+    pub async fn audit_production_cash(
+        &self,
+        account: &str,
+        manifests: &[InstrumentManifest],
+        book: &TermsBook,
+        max_age_ns: u64,
+    ) -> anyhow::Result<ProductionCashAudit> {
+        let verified = self
+            .verify_production_cash_instruments(manifests, book)
+            .await?;
+        self.production_cash_cut(account, &verified, max_age_ns)
+            .await
+    }
+
+    /// Checks the four private stream subscriptions and reconciles initial positions against
+    /// stable production REST inventory. An idle portfolio stream can use the REST snapshot
+    /// for the startup cut after the broker acknowledges the subscription and sends a heartbeat.
+    ///
+    /// # Errors
+    /// Rejects unavailable or unacknowledged streams and mismatched or stale inventory.
+    pub async fn audit_production_private_streams(
+        &self,
+        account: &str,
+        manifests: &[InstrumentManifest],
+        book: &TermsBook,
+        max_age_ns: u64,
+    ) -> anyhow::Result<ProductionPrivateStreamAudit> {
+        let verified = self
+            .verify_production_cash_instruments(manifests, book)
+            .await?;
+        let before = self
+            .production_cash_cut(account, &verified, max_age_ns)
+            .await?;
+        let started_at = now();
+        let (mut orders, mut trades, mut positions, mut portfolio) = tokio::try_join!(
+            self.private_orders(account.to_owned()),
+            self.private_trades(account.to_owned()),
+            self.financial_stream(account.to_owned(), true),
+            self.financial_stream(account.to_owned(), false),
+        )?;
+        let order_and_trade_acknowledgement = async {
+            orders
+                .acknowledge()
+                .await
+                .context("production order stream acknowledgement")?;
+            trades
+                .acknowledge(&orders)
+                .await
+                .context("production trade stream acknowledgement")
+        };
+        let positions_snapshot = async {
+            positions
+                .next_observation()
+                .await
+                .context("production positions stream snapshot")
+        };
+        let portfolio_snapshot = async {
+            match portfolio.next_observation().await {
+                Ok(snapshot) => Ok(Some(snapshot)),
+                Err(error) if error.is::<MissingInitialSnapshot>() => Ok(None),
+                Err(error) => Err(error.context("production portfolio stream snapshot")),
+            }
+        };
+        let ((), positions, portfolio) = tokio::try_join!(
+            order_and_trade_acknowledgement,
+            positions_snapshot,
+            portfolio_snapshot,
+        )?;
+        let after = self
+            .production_cash_cut(account, &verified, max_age_ns)
+            .await?;
+        let as_of = now();
+        before
+            .inventory
+            .verify_convergence(&after.inventory, as_of, max_age_ns, max_age_ns)?;
+        let valid_observation = |observation: &FinancialObservation| {
+            observation.account == account
+                && (started_at..=as_of).contains(&observation.received_at)
+        };
+        ensure!(
+            as_of.as_u64().saturating_sub(started_at.as_u64()) <= max_age_ns
+                && valid_observation(&positions)
+                && portfolio.as_ref().is_none_or(valid_observation),
+            "production private stream observations do not share the verified account cut"
+        );
+        let positions = PositionInventory::initial(&positions.payload)?;
+        if let Some(snapshot) = &portfolio {
+            positions.verify(&after.inventory, &snapshot.payload)?;
+        } else {
+            positions.verify_positions(&after.inventory)?;
+        }
+        Ok(ProductionPrivateStreamAudit {
+            account: after,
+            portfolio_snapshot_from_stream: portfolio.is_some(),
+        })
+    }
+
+    /// Reconcile production operations from account opening with current cash and holdings.
+    ///
+    /// Supply verified manifests for closed holdings as well as current positions.
+    /// Operation rows attest payments and quantities. A broker trade report is a separate source of
+    /// historical order identities.
+    ///
+    /// # Errors
+    /// Rejects missing or unsupported operations, an unstable account, and any accounting difference.
+    pub async fn audit_production_cash_history(
+        &self,
+        account: &str,
+        manifests: &[InstrumentManifest],
+        book: &TermsBook,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<ProductionCashHistoryAudit> {
+        let (audit, _, _) = self
+            .production_cash_history(account, manifests, book, max_age_ns, max_pages)
+            .await?;
+        Ok(audit)
+    }
+
+    /// Compares the cash history with independently generated broker report tasks.
+    ///
+    /// # Errors
+    /// Rejects inconsistent report identities, trade details, fees, or cash history.
+    pub async fn audit_production_broker_reports(
+        &self,
+        account: &str,
+        manifests: &[InstrumentManifest],
+        book: &TermsBook,
+        max_age_ns: u64,
+        max_pages: usize,
+        tasks: &[BrokerReportTask],
+    ) -> anyhow::Result<(ProductionCashHistoryAudit, BrokerReportCoverage)> {
+        let (audit, history, instruments) = self
+            .production_cash_history(account, manifests, book, max_age_ns, max_pages)
+            .await?;
+        let coverage = self
+            .verify_broker_reports(tasks, &history, &instruments)
+            .await?;
+        Ok((audit, coverage))
+    }
+
+    async fn production_cash_history(
+        &self,
+        account: &str,
+        manifests: &[InstrumentManifest],
+        book: &TermsBook,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<(
+        ProductionCashHistoryAudit,
+        history_recovery::ReconciledSpotHistory,
+        Vec<VerifiedInstrument>,
+    )> {
+        let verified = self
+            .verify_production_cash_instruments(manifests, book)
+            .await?;
+        let before = self
+            .production_cash_cut(account, &verified, max_age_ns)
+            .await?;
+        let opened_at = before
+            .access
+            .opened_at
+            .context("production account opening time missing")?;
+        let cut = now();
+        let operations =
+            reconciliation::account_operations(self, account, opened_at, cut, max_pages).await?;
+        let operations_count = operations.len();
+        let after = self
+            .production_cash_cut(account, &verified, max_age_ns)
+            .await?;
+        before
+            .inventory
+            .verify_convergence(&after.inventory, now(), max_age_ns, max_age_ns)?;
+        let history = history_recovery::replay_production(
+            account,
+            opened_at,
+            cut,
+            operations,
+            &after.inventory,
+            &verified,
+        )?;
+        let audit = ProductionCashHistoryAudit {
+            account: after,
+            operations: operations_count,
+            spot_executions: history.executions.len(),
+            trades: history
+                .executions
+                .iter()
+                .map(|execution| execution.trades.len())
+                .sum(),
+            bond_coupon_postings: history.bond_coupons.len(),
+        };
+        Ok((audit, history, verified))
+    }
+
+    /// Checks the selected funding limits and gets a production broker estimate for a limit order.
+    ///
+    /// The check is read-only and does not reserve balance or authorize a later submission.
+    ///
+    /// # Errors
+    /// Rejects unavailable trading, insufficient lot limits, and invalid estimates.
+    pub async fn preview_production_order(
+        &self,
+        account: &str,
+        manifests: &[InstrumentManifest],
+        book: &TermsBook,
+        request: &ProductionOrderPreviewRequest,
+        max_age_ns: u64,
+    ) -> anyhow::Result<ProductionOrderPreview> {
+        let verified = self
+            .verify_production_cash_instruments(manifests, book)
+            .await?;
+        let instrument = verified
+            .iter()
+            .find(|item| item.manifest.mapping.instrument == request.instrument_id)
+            .context("order instrument absent from verified production scope")?;
+        ensure!(
+            request.lots > 0,
+            "order preview requires positive integral lots"
+        );
+        let started_at = now();
+        let cut = match request.funding {
+            OrderFunding::OwnFunds => Some(
+                self.production_cash_cut(account, &verified, max_age_ns)
+                    .await?,
+            ),
+            OrderFunding::Margin => {
+                ensure!(
+                    self.production_account_access(account).await?.full_access,
+                    "production account lacks full access"
+                );
+                ensure!(
+                    self.production_margin_status(account).await?
+                        == ProductionMarginStatus::Available,
+                    "broker margin facility is disabled for this account"
+                );
+                None
+            }
+        };
+        let status = self.trading_status(&instrument.manifest.mapping).await?;
+        ensure!(
+            status.api_trading && status.limit_orders,
+            "production limit orders unavailable"
+        );
+        let at = now();
+        let terms = book.resolve(request.instrument_id, at, at)?;
+        let mut order = PreparedOrder::prepare(
+            account,
+            UUID4::new(),
+            ClientOrderId::from("ORDER-PREVIEW"),
+            instrument,
+            terms,
+            request.side,
+            OrderInstruction::LimitDay,
+            Decimal::from(request.lots) * Decimal::from(instrument.manifest.mapping.lot_size),
+            Some(request.price),
+            at,
+            max_age_ns,
+        )?;
+        if instrument.manifest.family == InstrumentFamily::Bond {
+            order = order.with_production_bond_nominal(instrument.production_bond_nominal()?)?;
+        }
+        let order_params = json!({"accountId": account, "instrumentId": order.uid(), "price": order.cash_limit()?});
+        let limits = self
+            .post("OrdersService", "GetMaxLots", order_params.clone())
+            .await?;
+        let max_lots = risk::verify(&order, limits, Currency::RUB(), request.funding)?;
+        let preview = self
+            .production_order_estimate(&order, request.funding, max_lots)
+            .await?;
+        if let Some(cut) = &cut {
+            verify_cash_coverage(cut, &order, &preview)?;
+            self.production_no_orders(account).await?;
+        }
+        ensure!(
+            now().as_u64().saturating_sub(started_at.as_u64()) <= max_age_ns,
+            "production order preview exceeded the freshness budget"
+        );
+        Ok(preview)
+    }
+
+    pub(crate) async fn production_order_estimate(
+        &self,
+        order: &PreparedOrder,
+        funding: OrderFunding,
+        max_lots: i64,
+    ) -> anyhow::Result<ProductionOrderPreview> {
+        ensure!(
+            self.environment() == Environment::Production,
+            "production endpoint required"
+        );
+        let body = order.request_body()?;
+        let quoted = self.post("OrdersService", "GetOrderPrice", json!({
+            "accountId": order.account(), "instrumentId": order.uid(),
+            "price": order.cash_limit()?, "direction": body["direction"], "quantity": order.lots().to_string(),
+        })).await?;
+        verify_estimate(order, quoted, funding, max_lots)
+    }
+
+    async fn verify_production_cash_instruments(
+        &self,
+        manifests: &[InstrumentManifest],
+        book: &TermsBook,
+    ) -> anyhow::Result<Vec<VerifiedInstrument>> {
+        ensure!(
+            self.environment() == Environment::Production,
+            "production endpoint required"
+        );
+        let mut verified = Vec::with_capacity(manifests.len());
+        for manifest in manifests {
+            ensure!(
+                matches!(
+                    manifest.family,
+                    InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
+                ),
+                "unsupported production cash instrument"
+            );
+            let instrument = self.verify_instrument(manifest, book).await?;
+            if manifest.family == InstrumentFamily::Bond {
+                instrument.production_bond_nominal()?;
+            }
+            let at = now();
+            let terms = book.resolve(manifest.mapping.instrument, at, at)?;
+            ensure!(
+                terms.money.currency == Currency::RUB(),
+                "production cash scope requires RUB settlement"
+            );
+            verified.push(instrument);
+        }
+        Ok(verified)
+    }
+
+    async fn production_no_orders(&self, account: &str) -> anyhow::Result<()> {
+        let request = json!({"accountId": account});
+        let orders = self
+            .post("OrdersService", "GetOrders", request.clone())
+            .await?;
+        require_empty(&orders, "orders")?;
+        let mut stop_request = request;
+        stop_request["status"] = json!("STOP_ORDER_STATUS_ACTIVE");
+        let stops = self
+            .post("StopOrdersService", "GetStopOrders", stop_request)
+            .await?;
+        require_empty(&stops, "stopOrders")
+    }
+
+    async fn production_cash_cut(
+        &self,
+        account: &str,
+        verified: &[VerifiedInstrument],
+        max_age_ns: u64,
+    ) -> anyhow::Result<ProductionCashAudit> {
+        let started_at = now();
+        let access = self.production_account_access(account).await?;
+        self.production_no_orders(account).await?;
+        let (before, left) = self.production_cash_observation(account, verified).await?;
+        let (inventory, right) = self.production_cash_observation(account, verified).await?;
+        self.production_no_orders(account).await?;
+        let at = now();
+        ensure!(
+            at.as_u64().saturating_sub(started_at.as_u64()) <= max_age_ns,
+            "production account and orders cut exceeded the freshness budget"
+        );
+        let balance = accounts::unencumbered_cash_balance(
+            &before, &left, &inventory, &right, at, max_age_ns,
+        )?;
+        let [portfolio_rub] = inventory.currency_rows.as_slice() else {
+            anyhow::bail!("expected one RUB cash row in the production portfolio");
+        };
+        ensure!(
+            portfolio_rub.quantity == balance.total.as_decimal(),
+            "production portfolio cash differs from Positions"
+        );
+        Ok(ProductionCashAudit {
+            access,
+            balance,
+            inventory,
+        })
+    }
+
+    async fn production_account_access(&self, account: &str) -> anyhow::Result<AccountAccess> {
+        segment(account)?;
+        let started_at = now();
+        let raw_access = self
+            .post(
+                "UsersService",
+                "GetAccounts",
+                json!({"status": "ACCOUNT_STATUS_OPEN"}),
+            )
+            .await?;
+        accounts::access(
+            account,
+            raw_access,
+            ObservationWindow {
+                started_at,
+                received_at: now(),
+            },
+        )
+    }
+
+    async fn production_cash_observation(
+        &self,
+        account: &str,
+        verified: &[VerifiedInstrument],
+    ) -> anyhow::Result<(AccountObservation, WithdrawalObservation)> {
+        let request = json!({"accountId": account});
+        let started_at = now();
+        let positions = self
+            .post("OperationsService", "GetPositions", request.clone())
+            .await?;
+        let positions_window = ObservationWindow {
+            started_at,
+            received_at: now(),
+        };
+        let started_at = now();
+        let portfolio = self
+            .post("OperationsService", "GetPortfolio", request.clone())
+            .await?;
+        let portfolio_window = ObservationWindow {
+            started_at,
+            received_at: now(),
+        };
+        verify_portfolio_cash(&portfolio)?;
+        let inventory = accounts::decode(
+            account,
+            positions,
+            portfolio,
+            verified,
+            (positions_window, portfolio_window),
+        )?;
+        let started_at = now();
+        let limits = self
+            .post("OperationsService", "GetWithdrawLimits", request)
+            .await?;
+        let withdrawal = WithdrawalObservation::decode(
+            limits,
+            ObservationWindow {
+                started_at,
+                received_at: now(),
+            },
+        )?;
+        Ok((inventory, withdrawal))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Estimate {
+    total_order_amount: WireMoney,
+    initial_order_amount: WireMoney,
+    executed_commission: WireMoney,
+    lots_requested: Value,
+    extra_bond: Option<BondEstimate>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BondEstimate {
+    aci_value: WireMoney,
+}
+
+fn verify_estimate(
+    order: &PreparedOrder,
+    response: Value,
+    funding: OrderFunding,
+    max_lots: i64,
+) -> anyhow::Result<ProductionOrderPreview> {
+    let estimate: Estimate = serde_json::from_value(response)?;
+    let principal = estimate.initial_order_amount.exact()?;
+    let commission = estimate.executed_commission.exact()?;
+    let total = estimate.total_order_amount.exact()?;
+    let rub = Currency::RUB();
+    ensure!(
+        [principal, commission, total]
+            .iter()
+            .all(|amount| amount.currency == rub && amount.amount_nanos >= 0),
+        "production price estimate requires nonnegative RUB amounts"
+    );
+    let units = order.native_units(order.lots())?;
+    let mut principal_amount = order
+        .native_price()
+        .context("limit price required")?
+        .checked_mul(Decimal::from(units))
+        .context("production order notional overflow")?;
+    let mut accrued = Decimal::ZERO;
+    if let Some(nominal) = order.production_bond_nominal() {
+        principal_amount = principal_amount
+            .checked_mul(nominal)
+            .and_then(|amount| amount.checked_div(Decimal::from(100)))
+            .context("production bond clean notional overflow")?;
+        let value = estimate
+            .extra_bond
+            .context("production estimate omitted bond accrued interest")?
+            .aci_value
+            .exact()?;
+        ensure!(
+            value.currency == rub && value.amount_nanos >= 0,
+            "invalid estimated bond accrued interest"
+        );
+        accrued = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?
+            .checked_mul(Decimal::from(order.lots()))
+            .context("estimated accrued interest overflow")?;
+    }
+    ensure!(
+        integer(&estimate.lots_requested)? == order.lots()
+            && Decimal::try_from_i128_with_scale(principal.amount_nanos, 9)? == principal_amount,
+        "broker order estimate disagrees with requested price or lots"
+    );
+    let amount = |value| Decimal::try_from_i128_with_scale(value, 9);
+    let fee = amount(commission.amount_nanos)?;
+    let estimated_total = amount(total.amount_nanos)?;
+    let dirty = principal_amount
+        .checked_add(accrued)
+        .context("production dirty notional overflow")?;
+    let calculated_total = match order.side() {
+        OrderSide::Buy => dirty.checked_add(fee),
+        OrderSide::Sell => dirty.checked_sub(fee),
+    };
+    ensure!(
+        calculated_total == Some(estimated_total),
+        "production order estimate disagrees with fees"
+    );
+    Ok(ProductionOrderPreview {
+        lots: order.lots(),
+        funding,
+        max_lots,
+        principal: Money::from_decimal_exact(principal_amount, rub)?,
+        accrued_interest: order
+            .production_bond_nominal()
+            .map(|_| Money::from_decimal_exact(accrued, rub))
+            .transpose()?,
+        commission: Money::from_decimal_exact(fee, rub)?,
+        estimated_cash_movement: Money::from_decimal_exact(estimated_total, rub)?,
+    })
+}
+
+fn verify_cash_coverage(
+    cut: &ProductionCashAudit,
+    order: &PreparedOrder,
+    preview: &ProductionOrderPreview,
+) -> anyhow::Result<()> {
+    match order.side() {
+        OrderSide::Buy => ensure!(
+            preview.estimated_cash_movement <= cut.balance.free,
+            "purchase including commission exceeds own cash"
+        ),
+        OrderSide::Sell => {
+            let held = cut
+                .inventory
+                .holdings
+                .iter()
+                .find(|row| row.uid == order.uid())
+                .map_or(0, |row| row.unblocked);
+            ensure!(
+                held >= order.native_units(order.lots())?,
+                "sale exceeds own unblocked position"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::orders::tests::prepared;
+
+    #[test]
+    fn bond_preview_verifies_clean_amount_accrued_interest_and_fee() {
+        use nautilus_model::financial::QuoteConvention;
+
+        let (mut verified, mut terms) = crate::orders::tests::fixture();
+        verified.manifest.family = InstrumentFamily::Bond;
+        verified.manifest.mapping.lot_size = 1;
+        verified.manifest.mapping.price_precision = 3;
+        verified.min_price_increment = Decimal::new(1, 3);
+        terms.money.lot_size = Decimal::ONE;
+        terms.money.price_increment = Decimal::new(1, 3);
+        let nominal = Decimal::from(1000);
+        terms.money.quotation = QuoteConvention::CleanPercent {
+            nominal,
+            nominal_currency: Currency::RUB(),
+            nominal_fx: None,
+        };
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("BOND"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::ONE,
+            Some(Decimal::new(49_954, 3)),
+            11_u64.into(),
+            5,
+        )
+        .unwrap()
+        .with_production_bond_nominal(nominal)
+        .unwrap();
+        assert_eq!(
+            order.cash_limit().unwrap(),
+            Some(json!({"units":"499","nano":540_000_000}))
+        );
+        assert_eq!(
+            order.request_body().unwrap()["price"],
+            json!({"units":"49","nano":954_000_000})
+        );
+        let money = |units, nano| json!({"currency":"rub","units":units,"nano":nano});
+        let mut response = json!({
+            "lotsRequested":"1", "initialOrderAmount":money("499", 540_000_000),
+            "executedCommission":money("1", 500_000_000), "totalOrderAmount":money("503", 370_000_000),
+            "extraBond":{"aciValue":money("2", 330_000_000)}
+        });
+        let checked = verify_estimate(&order, response.clone(), OrderFunding::OwnFunds, 9).unwrap();
+        assert_eq!(
+            checked.accrued_interest.unwrap().as_decimal(),
+            Decimal::new(233, 2)
+        );
+        response["extraBond"]["aciValue"]["nano"] = json!(340_000_000);
+        assert!(verify_estimate(&order, response, OrderFunding::OwnFunds, 9).is_err());
+    }
+
+    #[test]
+    fn margin_components_preserve_signed_equity_and_separate_order_reserves() {
+        let money = |units| json!({"currency": "rub", "units": units});
+        let mut response = json!({
+            "liquidPortfolio": money(-10), "startingMargin": money(45),
+            "minimalMargin": money(30), "correctedMargin": money(52),
+            "amountOfMissingFunds": money(55),
+        });
+        let audit = serde_json::from_value::<MarginAttributes>(response.clone())
+            .unwrap()
+            .into_audit()
+            .unwrap();
+        assert_eq!(audit.liquid_portfolio.as_decimal(), Decimal::from(-10));
+        assert_eq!(audit.margin.initial.as_decimal(), Decimal::from(45));
+        assert_eq!(audit.margin.maintenance.as_decimal(), Decimal::from(30));
+        assert_eq!(audit.margin_with_orders.as_decimal(), Decimal::from(52));
+        assert_eq!(audit.funds_shortfall.as_decimal(), Decimal::from(55));
+        assert!(audit.margin.instrument_id.is_none());
+
+        response["correctedMargin"]["currency"] = json!("usd");
+        assert!(
+            serde_json::from_value::<MarginAttributes>(response)
+                .unwrap()
+                .into_audit()
+                .is_err()
+        );
+    }
+
+    #[rstest]
+    #[case(2_011, 2_011, true)]
+    #[case(2_010, 2_011, false)]
+    #[case(3_000, 2_010, false)]
+    fn cash_preview_requires_own_cash_for_fees(
+        #[case] available: i64,
+        #[case] total: i64,
+        #[case] allowed: bool,
+    ) {
+        let order = prepared();
+        let rub = Currency::RUB();
+        let available = Money::from_decimal_exact(Decimal::from(available), rub).unwrap();
+        let window = ObservationWindow {
+            started_at: 1_u64.into(),
+            received_at: 2_u64.into(),
+        };
+        let cut = ProductionCashAudit {
+            access: AccountAccess {
+                account: "account".to_owned(),
+                full_access: true,
+                opened_at: None,
+                window,
+            },
+            balance: AccountBalance::new_checked(available, Money::zero(rub), available).unwrap(),
+            inventory: AccountObservation {
+                account: "account".to_owned(),
+                positions_window: window,
+                portfolio_window: window,
+                holdings: vec![],
+                money: vec![],
+                blocked_money: vec![],
+                currency_rows: vec![],
+                reported_portfolio_value: None,
+                futures_margin: None,
+            },
+        };
+        let money = |units| json!({"currency": "rub", "units": units, "nano": 0});
+        let response = json!({
+            "lotsRequested": "2", "initialOrderAmount": money(2_005),
+            "executedCommission": money(6), "totalOrderAmount": money(total),
+        });
+        let result = verify_estimate(&order, response, OrderFunding::OwnFunds, 2)
+            .and_then(|preview| verify_cash_coverage(&cut, &order, &preview));
+        assert_eq!(result.is_ok(), allowed);
+    }
+}

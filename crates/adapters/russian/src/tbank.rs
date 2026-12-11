@@ -52,7 +52,7 @@ const MAX_HISTORY_BYTES: usize = 128 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CATALOG_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
-fn evidence_digest(bytes: &[u8]) -> String {
+pub(crate) fn evidence_digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -572,7 +572,28 @@ impl TradingScheduleEvidence {
 }
 
 #[derive(Debug)]
-pub(crate) struct TBankHttpStatus(pub u16);
+pub(crate) struct TBankHttpStatus(pub u16, pub Option<BusinessError>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BusinessError {
+    MarginDisabled,
+    ReportPending,
+}
+
+fn business_error(service: &str, method: &str, status: u16, bytes: &[u8]) -> Option<BusinessError> {
+    if status != 400 || bytes.len() > 4096 {
+        return None;
+    }
+    let response: Value = serde_json::from_slice(bytes).ok()?;
+    if response["code"] != 3 {
+        return None;
+    }
+    match (service, method, response["description"].as_str()?) {
+        ("UsersService", "GetMarginAttributes", "30051") => Some(BusinessError::MarginDisabled),
+        ("OperationsService", "GetBrokerReport", "30058") => Some(BusinessError::ReportPending),
+        _ => None,
+    }
+}
 
 impl std::fmt::Display for TBankHttpStatus {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -585,11 +606,18 @@ impl std::error::Error for TBankHttpStatus {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestClass { Market, Reference, Execution }
 
+#[derive(Clone, Copy)]
+pub(crate) enum OrderRequest {
+    Submit,
+    Cancel,
+    Replace,
+}
+
 // Fail closed: only explicitly known read-only methods may be retried.
 // REST uses POST for both reads and mutations.
 fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
     match (service, method) {
-        ("MarketDataService", "GetCandles" | "GetOrderBook" | "GetLastPrices" | "GetTradingStatus") =>
+        ("MarketDataService", "GetCandles" | "GetOrderBook" | "GetLastPrices" | "GetLastTrades" | "GetTradingStatus") =>
             (RequestClass::Market, true),
         ("InstrumentsService", "TradingSchedules"
             | "ShareBy" | "BondBy" | "EtfBy" | "FutureBy" | "CurrencyBy" | "OptionBy") =>
@@ -603,6 +631,11 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
             | "GetSandboxPositions" | "GetSandboxWithdrawLimits"
             | "GetSandboxAccounts" | "GetSandboxStopOrders" | "GetSandboxMaxLots") =>
             (RequestClass::Execution, true),
+        ("UsersService", "GetAccounts" | "GetMarginAttributes")
+        | ("OperationsService", "GetPositions" | "GetPortfolio" | "GetWithdrawLimits"
+            | "GetOperationsByCursor" | "GetBrokerReport")
+        | ("OrdersService", "GetOrders" | "GetOrderState" | "GetMaxLots" | "GetOrderPrice")
+        | ("StopOrdersService", "GetStopOrders") => (RequestClass::Execution, true),
         ("MarketDataService", _) => (RequestClass::Market, false),
         ("InstrumentsService", _) => (RequestClass::Reference, false),
         _ => (RequestClass::Execution, false),
@@ -610,6 +643,55 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
 }
 
 impl TBankClient {
+    pub(crate) const fn environment(&self) -> Environment {
+        self.environment
+    }
+
+    pub(crate) fn scoped_account(
+        &self,
+        account: &str,
+    ) -> anyhow::Result<nautilus_model::identifiers::AccountId> {
+        let issuer = match self.environment {
+            Environment::Sandbox => "TBANK_SANDBOX",
+            Environment::Production => "TBANK_PRODUCTION",
+        };
+        Ok(nautilus_model::identifiers::AccountId::new_checked(
+            format!("{issuer}-{account}"),
+        )?)
+    }
+
+    /// Routes a durable order intent. Production mutations are separate from the generic REST client.
+    pub(crate) async fn apply_order_intent(
+        &self,
+        operation: OrderRequest,
+        body: Value,
+    ) -> anyhow::Result<Value> {
+        let (service, method) = match (self.environment, operation) {
+            (Environment::Sandbox, OrderRequest::Submit) => ("SandboxService", "PostSandboxOrder"),
+            (Environment::Sandbox, OrderRequest::Cancel) => {
+                ("SandboxService", "CancelSandboxOrder")
+            }
+            (Environment::Sandbox, OrderRequest::Replace) => {
+                ("SandboxService", "ReplaceSandboxOrder")
+            }
+            (Environment::Production, OrderRequest::Submit) => ("OrdersService", "PostOrder"),
+            (Environment::Production, OrderRequest::Cancel) => ("OrdersService", "CancelOrder"),
+            (Environment::Production, OrderRequest::Replace) => ("OrdersService", "ReplaceOrder"),
+        };
+        let response = self
+            .post_bytes_with_limit(service, method, body, MAX_RESPONSE_BYTES, true)
+            .await?;
+        serde_json::from_slice(&response).context("invalid T-Bank order response JSON")
+    }
+
+    pub(crate) async fn order_state(&self, body: Value) -> anyhow::Result<Value> {
+        let (service, method) = match self.environment {
+            Environment::Sandbox => ("SandboxService", "GetSandboxOrderState"),
+            Environment::Production => ("OrdersService", "GetOrderState"),
+        };
+        self.post(service, method, body).await
+    }
+
     /// Creates a direct client. Token is never part of the URL or Debug output.
     pub fn new(environment: Environment, token: SecretString, timeout_secs: u64) -> anyhow::Result<Self> {
         let raw = token.expose_secret();
@@ -645,22 +727,45 @@ impl TBankClient {
             mapping, self.timeout_secs).await
     }
 
-    pub(crate) async fn sandbox_private_trades(&self, account: String)
-        -> anyhow::Result<crate::private_stream::PrivateTradeStream> {
-        ensure!(matches!(self.environment, Environment::Sandbox), "sandbox private stream only");
-        crate::private_stream::PrivateTradeStream::connect(account,self.token.clone(),self.timeout_secs).await
+    pub(crate) async fn private_trades(
+        &self,
+        account: String,
+    ) -> anyhow::Result<crate::private_stream::PrivateTradeStream> {
+        crate::private_stream::PrivateTradeStream::connect(
+            self.environment,
+            account,
+            self.token.clone(),
+            self.timeout_secs,
+        )
+        .await
     }
 
-    pub(crate) async fn sandbox_private_orders(&self,account:String)
-        ->anyhow::Result<crate::private_stream::PrivateOrderStream>{
-        ensure!(matches!(self.environment,Environment::Sandbox),"sandbox private orders only");
-        crate::private_stream::PrivateOrderStream::connect(account,self.token.clone(),self.timeout_secs).await
+    pub(crate) async fn private_orders(
+        &self,
+        account: String,
+    ) -> anyhow::Result<crate::private_stream::PrivateOrderStream> {
+        crate::private_stream::PrivateOrderStream::connect(
+            self.environment,
+            account,
+            self.token.clone(),
+            self.timeout_secs,
+        )
+        .await
     }
 
-    pub(crate) async fn sandbox_financial_stream(&self,account:String,positions:bool)
-        ->anyhow::Result<crate::financial_stream::FinancialStream>{
-        ensure!(matches!(self.environment,Environment::Sandbox),"sandbox financial stream only");
-        crate::financial_stream::FinancialStream::connect(account,self.token.clone(),self.timeout_secs,positions).await
+    pub(crate) async fn financial_stream(
+        &self,
+        account: String,
+        positions: bool,
+    ) -> anyhow::Result<crate::financial_stream::FinancialStream> {
+        crate::financial_stream::FinancialStream::connect(
+            self.environment,
+            account,
+            self.token.clone(),
+            self.timeout_secs,
+            positions,
+        )
+        .await
     }
 
     /// Fetch the official prospective trading schedule for one exchange.
@@ -705,7 +810,7 @@ impl TBankClient {
             "InstrumentsService",
             kind.method(),
             kind.request(true),
-            MAX_CATALOG_RESPONSE_BYTES,
+            MAX_CATALOG_RESPONSE_BYTES, false,
         ).await?;
         serde_json::from_slice(&response).context("invalid T-Bank catalog response JSON")
     }
@@ -887,20 +992,40 @@ impl TBankClient {
         serde_json::from_slice(&response).map_err(|_| anyhow::anyhow!("invalid T-Bank response JSON"))
     }
 
-    async fn post_bytes(&self, service: &str, method: &str, body: Value) -> anyhow::Result<Vec<u8>> {
-        self.post_bytes_with_limit(service, method, body, MAX_RESPONSE_BYTES).await
+    async fn post_bytes(
+        &self,
+        service: &str,
+        method: &str,
+        body: Value,
+    ) -> anyhow::Result<Vec<u8>> {
+        self.post_bytes_with_limit(service, method, body, MAX_RESPONSE_BYTES, false)
+            .await
     }
 
     async fn post_bytes_with_limit(
-        &self, service: &str, method: &str, body: Value, max_response_bytes: usize,
+        &self,
+        service: &str,
+        method: &str,
+        body: Value,
+        max_response_bytes: usize,
+        order_intent: bool,
     ) -> anyhow::Result<Vec<u8>> {
+        let (class, read_only) = request_policy(service, method);
+        ensure!(
+            self.environment != Environment::Production
+                || order_intent
+                || (read_only && service != "SandboxService"),
+            "T-Bank production transport allows only explicitly supported read operations"
+        );
+        let retryable = !order_intent
+            && read_only
+            && (method != "GetBrokerReport" || body.get("getBrokerReportRequest").is_some());
         let url = format!("{}tinkoff.public.invest.api.contract.v1.{service}/{method}", self.environment.base());
         let headers = HashMap::from([
             ("authorization".to_owned(), format!("Bearer {}", self.token.expose_secret())),
             ("content-type".to_owned(), "application/json".to_owned()),
         ]);
         // Do not propagate provider bodies or potentially sensitive transport errors.
-        let (class, retryable) = request_policy(service, method);
         let pacer = match class {
             RequestClass::Market => &self.market_pacer,
             RequestClass::Reference => &self.reference_pacer,
@@ -925,7 +1050,8 @@ impl TBankClient {
             break response;
         };
         if !response.status.is_success() {
-            return Err(TBankHttpStatus(response.status.as_u16()).into());
+            let status = response.status.as_u16();
+            return Err(TBankHttpStatus(status, business_error(service, method, status, &response.body)).into());
         }
         ensure!(response.body.len() <= max_response_bytes, "T-Bank response exceeds byte budget");
         Ok(response.body.to_vec())
@@ -1154,6 +1280,55 @@ mod tests {
         assert_eq!(request_policy("SandboxService", "CancelSandboxOrder"), (RequestClass::Execution, false));
         assert_eq!(request_policy("SandboxService", "UnknownMethod"), (RequestClass::Execution, false));
         assert_eq!(request_policy("MarketDataService", "UnknownMethod"), (RequestClass::Market, false));
+    }
+
+    #[tokio::test]
+    async fn production_transport_refuses_mutations_before_http() {
+        let client = TBankClient::new(
+            Environment::Production,
+            "unused-fixture-token".to_owned().into(),
+            1,
+        )
+        .unwrap();
+        for (service, method) in [
+            ("OrdersService", "PostOrder"),
+            ("OrdersService", "CancelOrder"),
+            ("OrdersService", "ReplaceOrder"),
+            ("SandboxService", "GetSandboxOrders"),
+        ] {
+            let error = client.post(service, method, json!({})).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("allows only explicitly supported read operations")
+            );
+        }
+    }
+
+    #[test]
+    fn business_status_requires_exact_endpoint_and_provider_code() {
+        let disabled = br#"{"code":3,"description":"30051"}"#;
+        let pending = br#"{"code":3,"description":"30058"}"#;
+        assert_eq!(
+            business_error("UsersService", "GetMarginAttributes", 400, disabled),
+            Some(BusinessError::MarginDisabled)
+        );
+        assert_eq!(
+            business_error("OperationsService", "GetBrokerReport", 400, pending),
+            Some(BusinessError::ReportPending)
+        );
+        assert_eq!(
+            business_error("UsersService", "GetMarginAttributes", 403, disabled),
+            None
+        );
+        assert_eq!(
+            business_error("OrdersService", "PostOrder", 400, disabled),
+            None
+        );
+        assert_eq!(
+            business_error("UsersService", "GetMarginAttributes", 400, pending),
+            None
+        );
     }
 
     #[test]

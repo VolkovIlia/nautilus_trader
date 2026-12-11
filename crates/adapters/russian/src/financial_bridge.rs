@@ -216,10 +216,14 @@ mod tests {
         let terminal = BrokerOrderObservation { status: BrokerOrderStatus::Filled,
             lots_executed: 2, actual_commission: Some(money(30_000_000)),
             stages: vec![b.clone()], observed_at: 15_u64.into(), ..partial };
-        let costs = MatchedCosts { operation_id: "operation".into(), costs: vec![
+        let costs = MatchedCosts {
+            bond_cash: None,
+            operation_id: "operation".into(),
+            costs: vec![
             AllocatedTradeCost { stage: a.clone(), commission: money(10_000_000) },
             AllocatedTradeCost { stage: b.clone(), commission: money(20_000_000) },
-        ] };
+        ],
+        };
         let stages = vec![a,b];
         let mut invalid = costs.clone();
         invalid.costs[0].commission = money(40_000_000);
@@ -237,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_costs_replay_exactly_once(){
+    fn retained_costs_replay_exactly_once() {
         let order=prepared();
         let (_,terms)=fixture();
         let currency=terms.money.currency;
@@ -245,10 +249,14 @@ mod tests {
         let scope=FinancialScope{dataset:"fixture".into(),environment:"research".into(),account:order.account().into()};
         let mut p=FinancialProjection::new(scope.clone(),CashAuthority::Calculated,
             vec![ExactMoney{currency,amount_nanos:10_000_000_000_000}]).unwrap();
-        let costs=MatchedCosts{operation_id:"operation".into(),costs:vec![AllocatedTradeCost{
+        let costs = MatchedCosts {
+            bond_cash: None,
+            operation_id: "operation".into(),
+            costs: vec![AllocatedTradeCost{
             stage:BrokerFillStage{trade_id:"actual".into(),lots:2,
                 price:ExactMoney{currency,amount_nanos:100_250_000_000},execution_at:12_u64.into()},
-            commission:ExactMoney{currency,amount_nanos:7}}]};
+            commission:ExactMoney{currency,amount_nanos:7}}],
+        };
         let context=SpotReplayContext{scope,position_id:"p".into(),source_sha256:"a".repeat(64),
             available_at:13_u64.into(),first_sequence:1,expected_revision:0};
         let receipts=replay_spot_order(&mut p,&book,&order,&costs,&context).unwrap();

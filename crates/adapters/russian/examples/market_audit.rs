@@ -34,9 +34,15 @@ mod audit {
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Manifest {
+        #[serde(default = "sandbox_environment")]
+        tbank_environment: Environment,
         start: String,
         end: String,
         samples: BTreeMap<InstrumentId, Sample>,
+    }
+
+    const fn sandbox_environment() -> Environment {
+        Environment::Sandbox
     }
 
     #[derive(Deserialize, Serialize)]
@@ -151,7 +157,7 @@ mod audit {
                     bars: history.bars.len(),
                     digest: history.persist(
                         directory,
-                        Environment::Sandbox,
+                        manifest.tbank_environment,
                         uid,
                         tbank_mapping,
                         from,
@@ -226,7 +232,7 @@ mod audit {
                 let history = CandleHistory::load(
                     directory,
                     &expected.digest,
-                    Environment::Sandbox,
+                    manifest.tbank_environment,
                     &sample.tbank_uid,
                     mapping,
                     from,
@@ -270,7 +276,7 @@ mod audit {
         let directory = PathBuf::from(args.next().context("expected the capture directory")?);
         if command == "capture" {
             let manifest_file = PathBuf::from(args.next().context("expected sample manifest")?);
-            let token_file = PathBuf::from(args.next().context("expected sandbox token file")?);
+            let token_file = PathBuf::from(args.next().context("expected T-Bank token file")?);
             let books = match args.next() {
                 None => false,
                 Some(flag) if flag == "--books" => true,
@@ -281,8 +287,12 @@ mod audit {
                 "usage: market_audit capture NEW_DIRECTORY MANIFEST TOKEN_FILE [--books]"
             );
             let manifest: Manifest = serde_json::from_slice(&fs::read(manifest_file)?)?;
-            let token = fs::read_to_string(token_file).context("read sandbox token file")?;
-            let tbank = TBankClient::new(Environment::Sandbox, token.trim().to_owned().into(), 25)?;
+            let token = fs::read_to_string(token_file).context("read T-Bank token file")?;
+            let tbank = TBankClient::new(
+                manifest.tbank_environment,
+                token.trim().to_owned().into(),
+                25,
+            )?;
             let iss = MoexIssClient::new(25)?;
             fs::create_dir(&directory).context("create a new capture directory")?;
             let results = observe(&directory, &tbank, &iss, &manifest, books).await?;

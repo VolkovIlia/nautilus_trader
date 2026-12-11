@@ -344,7 +344,12 @@ mod tests {
         orders::{BrokerFillStage, BrokerOrderStatus, tests::{fixture, prepared}},
         reports::AllocatedTradeCost};
 
-    fn evidence() -> (ExecutionConflictReview, BrokerOrderObservation, MatchedCosts, TermsBook) {
+    fn evidence() -> (
+        ExecutionConflictReview,
+        BrokerOrderObservation,
+        MatchedCosts,
+        TermsBook,
+    ) {
         let order = prepared();
         let (_, terms) = fixture();
         let money = |n| ExactMoney { currency: terms.money.currency, amount_nanos: n };
@@ -356,16 +361,24 @@ mod tests {
             status: BrokerOrderStatus::Filled, lots_requested: 2, lots_executed: 2,
             actual_commission: Some(money(20_000_000)), stages: vec![a.clone(), b.clone()],
             observed_at: 14_u64.into(), order_date: Some(11_u64.into()) };
-        let original = MatchedCosts { operation_id: "operation".into(), costs: vec![
+        let original = MatchedCosts {
+            bond_cash: None,
+            operation_id: "operation".into(),
+            costs: vec![
             AllocatedTradeCost { stage: a.clone(), commission: money(10_000_000) },
             AllocatedTradeCost { stage: b.clone(), commission: money(10_000_000) },
-        ] };
+        ],
+        };
         let next = BrokerOrderObservation { actual_commission: Some(money(40_000_000)),
             observed_at: 16_u64.into(), ..prior.clone() };
-        let costs = MatchedCosts { operation_id: "operation".into(), costs: vec![
+        let costs = MatchedCosts {
+            bond_cash: None,
+            operation_id: "operation".into(),
+            costs: vec![
             AllocatedTradeCost { stage: a.clone(), commission: money(20_000_000) },
             AllocatedTradeCost { stage: b.clone(), commission: money(20_000_000) },
-        ] };
+        ],
+        };
         let review = ExecutionConflictReview {
             account: order.account().into(), request_id: order.request_id(), original_order: order,
             retained_observation: prior, retained_stages: vec![a,b], retained_costs: Some(original),

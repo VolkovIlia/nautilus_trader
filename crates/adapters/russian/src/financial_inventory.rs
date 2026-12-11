@@ -13,7 +13,7 @@ pub(crate) struct PositionInventory{
     blocked:HashMap<Currency,ExactMoney>,
     holdings:HashMap<String,StreamHolding>,
 }
-impl PositionInventory{
+impl PositionInventory {
     pub(crate) fn initial(payload:&FinancialPayload)->anyhow::Result<Self>{
         let FinancialPayload::Initial{money,blocked,holdings,loading}=payload else{
             anyhow::bail!("initial private positions required");
@@ -60,8 +60,32 @@ impl PositionInventory{
         self.verify_components(rest,portfolio,true)
     }
 
-    fn verify_components(&self,rest:&AccountObservation,portfolio:&FinancialPayload,
-        allow_order_blocks:bool)->anyhow::Result<()>{
+    fn verify_components(
+        &self,
+        rest: &AccountObservation,
+        portfolio: &FinancialPayload,
+        allow_order_blocks: bool,
+    ) -> anyhow::Result<()> {
+        self.verify_position_components(rest, allow_order_blocks)?;
+        self.verify_portfolio_components(rest, portfolio, allow_order_blocks)
+    }
+
+    pub(crate) fn verify_positions(&self, rest: &AccountObservation) -> anyhow::Result<()> {
+        self.verify_position_components(rest, false)
+    }
+
+    pub(crate) fn verify_recovery_positions(
+        &self,
+        rest: &AccountObservation,
+    ) -> anyhow::Result<()> {
+        self.verify_position_components(rest, true)
+    }
+
+    fn verify_position_components(
+        &self,
+        rest: &AccountObservation,
+        allow_order_blocks: bool,
+    ) -> anyhow::Result<()> {
         let rest_money:HashMap<_,_>=rest.money.iter().map(|m|(m.currency,*m)).collect();
         ensure!(rest_money.len()==1&&self.money==rest_money,
             "private and REST cash inventories disagree");
@@ -78,7 +102,7 @@ impl PositionInventory{
         }
         let rest_rows:HashMap<_,_>=rest.holdings.iter().map(|h|(h.uid.as_str(),h)).collect();
         for h in self.holdings.values(){
-            ensure!(h.kind==HoldingKind::Security&&matches!(h.instrument_type.as_str(),"share"|"etf")
+            ensure!(h.kind==HoldingKind::Security&&matches!(h.instrument_type.as_str(),"share"|"etf"|"bond")
                 &&!h.exchange_blocked&&h.blocked>=0&&(allow_order_blocks||h.blocked==0)
                 &&h.balance>=0,"unsupported private holding");
             let quantity=h.balance.checked_add(h.blocked).context("private holding quantity overflow")?;
@@ -93,6 +117,16 @@ impl PositionInventory{
             ensure!(row.quantity==0||self.holdings.contains_key(&row.uid),
                 "nonzero REST holding absent from private inventory");
         }
+        Ok(())
+    }
+
+    fn verify_portfolio_components(
+        &self,
+        rest: &AccountObservation,
+        portfolio: &FinancialPayload,
+        allow_order_blocks: bool,
+    ) -> anyhow::Result<()> {
+        let rest_rows: HashMap<_, _> = rest.holdings.iter().map(|h| (h.uid.as_str(), h)).collect();
         let FinancialPayload::Portfolio{rows,virtual_count,..}=portfolio else{
             anyhow::bail!("private portfolio observation required");
         };
@@ -109,7 +143,7 @@ impl PositionInventory{
                 ensure!(expected.position_uid==row.position&&expected.quantity==
                     Decimal::try_from_i128_with_scale(row.quantity_nanos,9)?,"private currency quantity differs");
             }else{
-                ensure!(matches!(row.instrument_type.as_str(),"share"|"etf"),"unsupported private portfolio family");
+                ensure!(matches!(row.instrument_type.as_str(),"share"|"etf"|"bond"),"unsupported private portfolio family");
                 if let Some(expected)=rest_rows.get(row.instrument.as_str()){
                     ensure!(expected.position_uid==row.position&&i128::from(expected.quantity)*1_000_000_000==row.quantity_nanos
                         &&i128::from(expected.blocked)*1_000_000_000==blocked_units,
@@ -130,18 +164,20 @@ impl PositionInventory{
 }
 
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
     use crate::accounts::{Holding,ObservationWindow};
     use crate::financial_stream::StreamPortfolioRow;
     use nautilus_core::UnixNanos;
-    #[test]
-    fn recovery_checks_blocked_units_and_cash_but_admission_remains_strict(){
+    #[rstest::rstest]
+    #[case::share("share")]
+    #[case::bond("bond")]
+    fn recovery_checks_blocked_units_and_cash_but_admission_remains_strict(#[case] family: &str) {
         let rub:Currency="RUB".parse().unwrap();
         let cash=ExactMoney{currency:rub,amount_nanos:100_000_000_000};
         let blocked=ExactMoney{currency:rub,amount_nanos:25_000_000_000};
         let holding=StreamHolding{kind:HoldingKind::Security,instrument:"uid".into(),position:"pos".into(),
-            instrument_type:"share".into(),balance:7,blocked:3,exchange_blocked:false};
+            instrument_type:family.into(),balance:7,blocked:3,exchange_blocked:false};
         let initial=FinancialPayload::Initial{money:vec![cash],blocked:vec![blocked],
             holdings:vec![holding],loading:false};
         let inventory=PositionInventory::initial(&initial).unwrap();
@@ -151,12 +187,15 @@ mod tests{
                 terms_id:"t".into(),unblocked:7,blocked:3,quantity:10}],money:vec![cash],
             blocked_money:vec![blocked],currency_rows:vec![],reported_portfolio_value:None,futures_margin:None};
         let mut portfolio=FinancialPayload::Portfolio{rows:vec![StreamPortfolioRow{instrument:"uid".into(),
-            position:"pos".into(),instrument_type:"share".into(),quantity_nanos:10_000_000_000,
+            position:"pos".into(),instrument_type:family.into(),quantity_nanos:10_000_000_000,
             blocked:false,blocked_lots_nanos:Some(3_000_000_000)}],total:None,virtual_count:0};
         assert!(inventory.verify_recovery(&rest,&portfolio).is_ok());
         assert!(inventory.verify(&rest,&portfolio).is_err());
+        assert!(inventory.verify_positions(&rest).is_err());
+        assert!(inventory.verify_recovery_positions(&rest).is_ok());
         rest.blocked_money.clear();
         assert!(inventory.verify_recovery(&rest,&portfolio).is_err());
+        assert!(inventory.verify_recovery_positions(&rest).is_err());
         rest.blocked_money.push(blocked);
         if let FinancialPayload::Portfolio{rows,..}=&mut portfolio{
             rows[0].blocked_lots_nanos=Some(2_000_000_000);
@@ -165,7 +204,7 @@ mod tests{
     }
 
     #[test]
-    fn updates_preserve_omitted_rows_and_detect_cash_and_quantity_drift(){
+    fn updates_preserve_omitted_rows_and_detect_cash_and_quantity_drift() {
         let rub:Currency="RUB".parse().unwrap();
         let cash=ExactMoney{currency:rub,amount_nanos:100_000_000_000};
         let zero=ExactMoney{currency:rub,amount_nanos:0};
@@ -182,10 +221,12 @@ mod tests{
             position:"pos".into(),instrument_type:"share".into(),quantity_nanos:10_000_000_000,
             blocked:false,blocked_lots_nanos:None}],total:None,virtual_count:0};
         assert!(inventory.verify(&rest,&portfolio).is_ok());
+        assert!(inventory.verify_positions(&rest).is_ok());
         let updated=inventory.updated(&[StreamWallet{available:cash,blocked:zero}],&[]).unwrap();
         assert!(updated.verify(&rest,&portfolio).is_ok());
         let wrong=updated.updated(&[],&[StreamHolding{balance:11,..holding}]).unwrap();
         assert!(wrong.verify(&rest,&portfolio).is_err());
+        assert!(wrong.verify_positions(&rest).is_err());
         let wrong=updated.updated(&[StreamWallet{available:zero,blocked:zero}],&[]).unwrap();
         assert!(wrong.verify(&rest,&portfolio).is_err());
     }

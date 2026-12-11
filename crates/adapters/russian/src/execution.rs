@@ -1,15 +1,20 @@
-//! Explicit sandbox-only native order RPC boundary.
-//! No production order submission, automatic retry, synthetic fill, or risk
-//! authorization is provided. A caller must apply its own risk and account policy.
+//! Journaled T-Bank order RPCs for sandbox and scoped production execution.
 
 use std::path::Path;
+
 use anyhow::{Context, ensure};
 use jiff::Timestamp;
-use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos,
-    string::secret::SecretString, time::get_atomic_clock_realtime};
+use nautilus_core::{
+    UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos, string::secret::SecretString,
+    time::get_atomic_clock_realtime,
+};
 use serde::Deserialize;
-use crate::{orders::{BrokerOrderObservation, PreparedOrder}, order_journal::{FinancialSource, OrderJournal},
-    tbank::{Environment, TBankClient}};
+
+use crate::{
+    order_journal::{FinancialSource, OrderJournal},
+    orders::{BrokerOrderObservation, PreparedOrder},
+    tbank::{Environment, OrderRequest, TBankClient},
+};
 
 /// A local durable owner and sandbox transport. Never falls back to production.
 #[derive(Debug)]
@@ -22,6 +27,21 @@ pub struct SandboxOrderClient {
 struct CancelResponse { time: Timestamp }
 
 fn now() -> UnixNanos { get_atomic_clock_realtime().get_time_ns() }
+
+fn production_order_query_date(
+    broker_date: Option<UnixNanos>,
+    prepared_at: UnixNanos,
+    received_at: UnixNanos,
+) -> Option<UnixNanos> {
+    const NANOS_PER_UTC_DAY: u64 = 86_400_000_000_000;
+    // A just-accepted order may still lack its broker timestamp. Sending the local
+    // intent timestamp can look like a future date to the broker.
+    let day = prepared_at.as_u64() / NANOS_PER_UTC_DAY;
+    broker_date.or_else(|| {
+        (day < received_at.as_u64() / NANOS_PER_UTC_DAY)
+            .then(|| UnixNanos::from(day * NANOS_PER_UTC_DAY))
+    })
+}
 
 fn sandbox_order_missing(error: &anyhow::Error) -> bool {
     error.downcast_ref::<crate::tbank::TBankHttpStatus>().is_some_and(|status| status.0 == 404)
@@ -48,14 +68,42 @@ impl SandboxOrderClient {
         Ok(Self { journal: OrderJournal::reopen(path, account)?, client })
     }
 
+    pub(crate) fn reopen_production(
+        path: &Path,
+        account: &str,
+        token: SecretString,
+        timeout_secs: u64,
+        instrument: nautilus_model::identifiers::InstrumentId,
+    ) -> anyhow::Result<Self> {
+        let client = TBankClient::new(Environment::Production, token, timeout_secs)?;
+        let journal = OrderJournal::reopen_scoped(path, account, Some(instrument))?;
+        Ok(Self { journal, client })
+    }
+
     #[must_use]
     pub const fn journal(&self) -> &OrderJournal { &self.journal }
 
-    pub(crate) async fn verify_delayed_market_acknowledgement(
+    pub(crate) fn extend_production_scope(
+        &mut self,
+        instruments: &std::collections::HashSet<nautilus_model::identifiers::InstrumentId>,
+    ) -> anyhow::Result<()> {
+        self.journal.extend_production_scope(instruments)
+    }
+
+    pub(crate) fn account_id(&self) -> anyhow::Result<nautilus_model::identifiers::AccountId> {
+        self.client.scoped_account(self.journal.account())
+    }
+
+    pub(crate) async fn verify_delayed_order_acknowledgement(
         &mut self,
         instruments: &[crate::provider::VerifiedInstrument],
         max_pages: usize,
     ) -> anyhow::Result<()> {
+        if self.client.environment() == Environment::Production {
+            return self
+                .verify_delayed_production_acknowledgement(instruments, max_pages)
+                .await;
+        }
         let Some(review) = self.journal.delayed_market_acknowledgement_review()? else {
             return Ok(());
         };
@@ -65,7 +113,7 @@ impl SandboxOrderClient {
                 && i.manifest.mapping.uid == order.uid())
             .context("missing verified market execution instrument")?;
         let read = || async {
-            let raw = self.client.post("SandboxService", "GetSandboxOrderState", order.query_body()).await?;
+            let raw = self.client.order_state(order.query_body()).await?;
             let observation = BrokerOrderObservation::decode(order, raw, now())?;
             let costs = crate::reconciliation::terminal_costs(
                 &self.client, order, &observation, &review.retained_stages, instrument, max_pages,
@@ -76,6 +124,79 @@ impl SandboxOrderClient {
         let (second, repeated) = read().await?;
         ensure!(costs == repeated, "market execution costs changed during recheck");
         self.journal.retain_rechecked_market_acknowledgement([first, second], costs)
+    }
+
+    async fn verify_delayed_production_acknowledgement(
+        &mut self,
+        instruments: &[crate::provider::VerifiedInstrument],
+        max_pages: usize,
+    ) -> anyhow::Result<()> {
+        let Some(review) = self.journal.delayed_production_acknowledgement_review()? else {
+            return Ok(());
+        };
+        let order = &review.original_order;
+        let verified = instruments
+            .iter()
+            .find(|row| {
+                row.manifest.mapping.instrument == order.instrument()
+                    && row.manifest.mapping.uid == order.uid()
+            })
+            .context("missing verified production execution instrument")?;
+        let order_date = review
+            .retained_observation
+            .order_date
+            .context("missing retained production order date")?;
+        let mut query = order.query_body();
+        query["orderDate"] = serde_json::json!(order_date.to_datetime_utc().to_string());
+        let read = || async {
+            let raw = self.client.order_state(query.clone()).await?;
+            let observation = BrokerOrderObservation::decode(order, raw.clone(), now())?;
+            let (operation, debit) = crate::reconciliation::sandbox_operation_and_fee(
+                &self.client,
+                order,
+                &observation,
+                max_pages,
+            )
+            .await?;
+            let commission = observation
+                .actual_commission
+                .context("executed fee unavailable")?;
+            if let Some(debit) = &debit {
+                crate::reports::verify_sandbox_fee_debit(debit, commission)?;
+            } else {
+                ensure!(
+                    commission.amount_nanos == 0,
+                    "production fee debit not posted"
+                );
+            }
+            let waived_fund_commission = verified.manifest.family
+                == crate::provider::InstrumentFamily::Fund
+                && debit.is_none()
+                && operation
+                    .get("commission")
+                    .is_none_or(serde_json::Value::is_null);
+            if waived_fund_commission {
+                crate::reports::verify_production_fund_commission_waiver(&raw)?;
+            }
+            let costs = crate::reports::match_terminal_costs_at_precision(
+                order,
+                &observation,
+                &review.retained_stages,
+                verified,
+                operation,
+                true,
+                waived_fund_commission,
+            )?;
+            Ok::<_, anyhow::Error>((observation, costs))
+        };
+        let (first, costs) = read().await?;
+        let (second, repeated) = read().await?;
+        ensure!(
+            costs == repeated,
+            "production execution costs changed during recheck"
+        );
+        self.journal
+            .retain_rechecked_production_acknowledgement([first, second], costs)
     }
 
     /// Restore the retained correction proof, or independently reread terminal
@@ -98,14 +219,14 @@ impl SandboxOrderClient {
             .context("no quarantined execution conflict")?;
         let order = &review.original_order;
         let first = BrokerOrderObservation::decode(order,
-            self.client.post("SandboxService", "GetSandboxOrderState", order.query_body()).await?,
+            self.client.order_state(order.query_body()).await?,
             now())?;
         crate::corrections::validate_fee_only_cut(&review, &first)?;
         let first_costs = crate::reconciliation::terminal_costs(
             &self.client, order, &first, &first.stages, verified, max_pages,
         ).await?;
         let second = BrokerOrderObservation::decode(order,
-            self.client.post("SandboxService", "GetSandboxOrderState", order.query_body()).await?,
+            self.client.order_state(order.query_body()).await?,
             now())?;
         crate::corrections::validate_fee_only_cut(&review, &second)?;
         let second_costs = crate::reconciliation::terminal_costs(
@@ -137,14 +258,14 @@ impl SandboxOrderClient {
             .context("missing original correction conflict")?;
         let order = &review.original_order;
         let first = BrokerOrderObservation::decode(order,
-            self.client.post("SandboxService", "GetSandboxOrderState", order.query_body()).await?,
+            self.client.order_state(order.query_body()).await?,
             now())?;
         let first_costs = crate::reconciliation::terminal_costs(
             &self.client, order, &first, &first.stages, verified, max_pages,
         ).await?;
         proof.reconfirm_cut(&first, first_costs)?;
         let second = BrokerOrderObservation::decode(order,
-            self.client.post("SandboxService", "GetSandboxOrderState", order.query_body()).await?,
+            self.client.order_state(order.query_body()).await?,
             now())?;
         second.follows(&first)?;
         let second_costs = crate::reconciliation::terminal_costs(
@@ -188,21 +309,26 @@ impl SandboxOrderClient {
 
     /// Read genuine retained spot facts without network access or dispatch.
     /// Unknown individual fees remain unknown until matched costs are durable.
-    pub fn retained_execution_facts(&self, request_id: UUID4,
-        verified: &crate::provider::VerifiedInstrument)
-        -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
+    pub fn retained_execution_facts(
+        &self,
+        request_id: UUID4,
+        verified: &crate::provider::VerifiedInstrument,
+    ) -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
         let order = self.journal.order(request_id).context("unknown retained order")?;
         let observation = self.journal.latest(request_id).context("missing retained observation")?;
         let stages = self.journal.complete_execution_prefix(request_id)?;
-        let account = nautilus_model::identifiers::AccountId::new_checked(
-            format!("TBANK_SANDBOX-{}", self.journal.account()))?;
+        let account = self.client.scoped_account(self.journal.account())?;
         crate::reports::execution_fill_facts(account, order, observation, &stages,
             verified, self.journal.matched_costs(request_id))
     }
 
     /// Open one private trades session bound to this journal's account.
-    pub async fn private_stream(&self)->anyhow::Result<crate::private_stream::PrivateTradeStream>{
-        self.client.sandbox_private_trades(self.journal.account().to_owned()).await
+    pub async fn private_stream(
+        &self,
+    ) -> anyhow::Result<crate::private_stream::PrivateTradeStream> {
+        self.client
+            .private_trades(self.journal.account().to_owned())
+            .await
     }
 
     /// Durably retain the next normalized private observation before returning it.
@@ -218,8 +344,12 @@ impl SandboxOrderClient {
     }
 
     /// Open a private OrderStateStream for this sandbox journal.
-    pub async fn private_order_stream(&self)->anyhow::Result<crate::private_stream::PrivateOrderStream>{
-        self.client.sandbox_private_orders(self.journal.account().to_owned()).await
+    pub async fn private_order_stream(
+        &self,
+    ) -> anyhow::Result<crate::private_stream::PrivateOrderStream> {
+        self.client
+            .private_orders(self.journal.account().to_owned())
+            .await
     }
 
     /// Retain the next cumulative private state before returning it to a consumer.
@@ -245,27 +375,41 @@ impl SandboxOrderClient {
 
     /// Fresh, empty sandbox account bootstrap only. Existing order history
     /// requires explicit recovery; no historical positions are synthesized.
-    pub(crate) async fn bootstrap_cash(&self,verified:&[crate::provider::VerifiedInstrument],
-        max_age_ns:u64)->anyhow::Result<(nautilus_model::types::AccountBalance,UnixNanos)>{
+    pub(crate) async fn bootstrap_cash(
+        &self,
+        verified: &[crate::provider::VerifiedInstrument],
+        max_age_ns: u64,
+    ) -> anyhow::Result<(nautilus_model::types::AccountBalance, UnixNanos)> {
         ensure!(self.journal.requests().is_empty(),"nonempty journal requires recovery, not bootstrap");
         ensure!(self.account_access().await?.full_access,"sandbox full access required");
         ensure!(self.active_requests().await?.is_empty(),"active orders prevent cash bootstrap");
-        self.client.sandbox_no_stops(self.journal.account()).await?;
+        self.client.account_no_stops(self.journal.account()).await?;
         let before=self.account_observation(verified).await?;
-        let left=self.client.sandbox_withdrawal(self.journal.account()).await?;
+        let left = self
+            .client
+            .account_withdrawal(self.journal.account())
+            .await?;
         let after=self.account_observation(verified).await?;
-        let right=self.client.sandbox_withdrawal(self.journal.account()).await?;
+        let right = self
+            .client
+            .account_withdrawal(self.journal.account())
+            .await?;
         ensure!(self.active_requests().await?.is_empty(),"active orders changed during bootstrap");
-        self.client.sandbox_no_stops(self.journal.account()).await?;
+        self.client.account_no_stops(self.journal.account()).await?;
         let at=now();
         let balance=crate::accounts::empty_cash_balance(&before,&left,&after,&right,at,max_age_ns)?;
         Ok((balance,at))
     }
 
     /// Open and acknowledge a private financial stream for this account.
-    pub async fn financial_stream(&self,positions:bool)
-        ->anyhow::Result<crate::financial_stream::FinancialStream>{
-        let mut stream=self.client.sandbox_financial_stream(self.journal.account().to_owned(),positions).await?;
+    pub async fn financial_stream(
+        &self,
+        positions: bool,
+    ) -> anyhow::Result<crate::financial_stream::FinancialStream> {
+        let mut stream = self
+            .client
+            .financial_stream(self.journal.account().to_owned(), positions)
+            .await?;
         stream.acknowledge().await?;
         Ok(stream)
     }
@@ -288,13 +432,17 @@ impl SandboxOrderClient {
 
     /// Read access for the configured sandbox account, without changing account state.
     pub async fn account_access(&self) -> anyhow::Result<crate::accounts::AccountAccess> {
-        self.client.sandbox_access(self.journal.account()).await
+        self.client.account_access(self.journal.account()).await
     }
 
     /// Collect two explicit broker inventory sources for reconciliation.
-    pub async fn account_observation(&self, verified: &[crate::provider::VerifiedInstrument])
-        -> anyhow::Result<crate::accounts::AccountObservation> {
-        self.client.sandbox_observation(self.journal.account(), verified).await
+    pub async fn account_observation(
+        &self,
+        verified: &[crate::provider::VerifiedInstrument],
+    ) -> anyhow::Result<crate::accounts::AccountObservation> {
+        self.client
+            .account_observation(self.journal.account(), verified)
+            .await
     }
 
     /// Read and reconcile exact sandbox spot executions from the broker's
@@ -319,21 +467,49 @@ impl SandboxOrderClient {
         ).await?;
         let after = self.account_observation(verified).await?;
         before.verify_convergence(&after, now(), max_age_ns, max_age_ns)?;
-        let mut history = crate::history_recovery::replay(
-            self.journal.account(), opened_at, cut, operations, &after, verified,
+        let replay = match self.client.environment() {
+            Environment::Sandbox => crate::history_recovery::replay,
+            Environment::Production => crate::history_recovery::replay_production,
+        };
+        let mut history = replay(
+            self.journal.account(),
+            opened_at,
+            cut,
+            operations,
+            &after,
+            verified,
         )?;
         let by_id: std::collections::HashMap<_, _> = verified.iter()
             .map(|instrument| (instrument.manifest.mapping.instrument, instrument))
             .collect();
         let mut requests = std::collections::HashSet::new();
         for execution in &history.executions {
-            let raw = self.client.post("SandboxService", "GetSandboxOrderState", serde_json::json!({
+            let mut query = serde_json::json!({
                 "accountId": self.journal.account(),
                 "orderId": execution.operation_id,
                 "orderIdType": "ORDER_ID_TYPE_EXCHANGE",
-            })).await?;
+            });
+            if self.client.environment() == Environment::Production {
+                let trade = execution.trades.first().context("missing historical trade timestamp")?;
+                query["orderDate"] = serde_json::json!(trade.at.to_datetime_utc().to_string());
+                if execution.bond_cash.is_some() {
+                    query["priceType"] = serde_json::json!("PRICE_TYPE_CURRENCY");
+                    if let Some(request) = self.journal.request_for_venue(&execution.operation_id)
+                        && let Some(matched) = self.journal.matched_costs(request)
+                    {
+                        ensure!(matched.bond_cash == execution.bond_cash,
+                            "bond cash and accrued interest changed after execution");
+                    }
+                }
+            }
+            let raw = self.client.order_state(query).await?;
             let instrument = by_id.get(&execution.instrument_id).context("history instrument missing")?;
-            let order = crate::history_recovery::verify_order(execution, instrument, raw)?;
+            let production = self.client.environment() == Environment::Production;
+            let retained_active = production && raw["orderRequestId"].as_str().is_some_and(|request| {
+                active.contains(request) && self.journal.request_for_venue(&execution.operation_id)
+                    .is_some_and(|id| id.to_string() == request)
+            });
+            let order = crate::history_recovery::verify_order(execution, instrument, raw, production, retained_active)?;
             ensure!(requests.insert(order.request_id.clone()), "duplicate historical order request");
             history.orders.insert(execution.operation_id.clone(), order);
         }
@@ -347,7 +523,7 @@ impl SandboxOrderClient {
             "active sandbox requests changed during history reconciliation"
         );
         before.verify_convergence(&final_inventory, now(), max_age_ns, max_age_ns)?;
-        let next = crate::history_recovery::replay(
+        let next = replay(
             self.journal.account(), opened_at, next_cut, next_operations, &final_inventory, verified,
         )?;
         history.verify_replay(&next)?;
@@ -384,11 +560,13 @@ impl SandboxOrderClient {
         Ok(history)
     }
 
-    pub(crate) async fn withdrawal_observation(&self)->anyhow::Result<crate::accounts::WithdrawalObservation>{
-        self.client.sandbox_withdrawal(self.journal.account()).await
+    pub(crate) async fn withdrawal_observation(
+        &self,
+    ) -> anyhow::Result<crate::accounts::WithdrawalObservation> {
+        self.client.account_withdrawal(self.journal.account()).await
     }
-    pub(crate) async fn verify_no_stops(&self)->anyhow::Result<()>{
-        self.client.sandbox_no_stops(self.journal.account()).await
+    pub(crate) async fn verify_no_stops(&self) -> anyhow::Result<()> {
+        self.client.account_no_stops(self.journal.account()).await
     }
 
     // A fresh unencumbered cash cut for account refresh, with the same strict
@@ -413,13 +591,130 @@ impl SandboxOrderClient {
         Ok((balance,at))
     }
 
+    pub(crate) async fn refresh_production_active_cash(
+        &mut self,
+        verified: &[crate::provider::VerifiedInstrument],
+        financial_source: FinancialSource,
+        local_positions: &std::collections::HashMap<
+            nautilus_model::identifiers::InstrumentId,
+            rust_decimal::Decimal,
+        >,
+        native_balance: nautilus_model::types::AccountBalance,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<(nautilus_model::types::AccountBalance, UnixNanos)> {
+        use rust_decimal::{Decimal, prelude::ToPrimitive};
+
+        ensure!(
+            self.client.environment() == Environment::Production,
+            "production account required"
+        );
+        let active = self.journal.active_execution_venues()?;
+        ensure!(
+            active.len() == 1,
+            "production cash refresh requires one known active order"
+        );
+        let partial = self.journal.pending().iter().any(|id| {
+            self.journal
+                .latest(*id)
+                .is_some_and(|observation| observation.lots_executed > 0)
+        });
+        let expected = if partial {
+            let mut facts = Vec::new();
+            for id in self.journal.requests() {
+                let order = self.journal.order(id).context("missing retained order")?;
+                let instrument = verified
+                    .iter()
+                    .find(|row| row.manifest.mapping.instrument == order.instrument())
+                    .context("missing verified instrument for active cash")?;
+                facts.extend(self.retained_execution_facts(id, instrument)?);
+            }
+            let history = self
+                .reconcile_spot_history(verified, max_pages, max_age_ns)
+                .await?;
+            self.journal
+                .rest_spot_baseline()
+                .context("missing opening cash history")?
+                .verify_retained_extension(&history, &facts, &active)?;
+            ensure!(
+                &history.positions == local_positions,
+                "historical positions differ from native active cash scope"
+            );
+            history.cash_nanos
+        } else {
+            let nanos = native_balance
+                .total
+                .as_decimal()
+                .checked_mul(Decimal::from(1_000_000_000))
+                .context("native balance exceeds nanounit range")?;
+            ensure!(
+                nanos.fract().is_zero(),
+                "native balance has sub-nanounit precision"
+            );
+            nanos
+                .to_i128()
+                .context("native balance cannot be expressed as nanounits")?
+        };
+        let observation = self
+            .verify_active_recovery_inventory(verified, financial_source, max_age_ns)
+            .await?;
+        observation.verify_positions(local_positions)?;
+        Ok((
+            observation.recovery_cash_balance(expected)?,
+            observation.portfolio_window.received_at,
+        ))
+    }
+
+    pub(crate) async fn verify_production_cash_history(
+        &self,
+        instruments: &[crate::provider::VerifiedInstrument],
+        local_positions: &std::collections::HashMap<
+            nautilus_model::identifiers::InstrumentId,
+            rust_decimal::Decimal,
+        >,
+        balance: nautilus_model::types::AccountBalance,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<UnixNanos> {
+        ensure!(
+            self.client.environment() == Environment::Production
+                && self.journal.pending().is_empty(),
+            "production cash history requires a reconciled account without active orders"
+        );
+        let mut facts = Vec::new();
+        for id in self.journal.requests() {
+            let order = self.journal.order(id).context("missing retained order")?;
+            let instrument = instruments
+                .iter()
+                .find(|row| row.manifest.mapping.instrument == order.instrument())
+                .context("missing verified cash history instrument")?;
+            facts.extend(self.retained_execution_facts(id, instrument)?);
+        }
+        let history = self
+            .reconcile_spot_history(instruments, max_pages, max_age_ns)
+            .await?;
+        self.journal
+            .rest_spot_baseline()
+            .context("missing opening cash history")?
+            .verify_retained_extension(&history, &facts, &std::collections::HashSet::new())?;
+        ensure!(
+            &history.positions == local_positions
+                && balance.total.as_decimal()
+                    == rust_decimal::Decimal::try_from_i128_with_scale(history.cash_nanos, 9)?,
+            "production cash or holdings changed during history verification"
+        );
+        Ok(history.as_of)
+    }
+
     /// Verify the broker-side inventory of a retained account with active
     /// spot orders, including independent blocked balances. This does not
     /// establish native account ownership or permission to place orders.
     pub(crate) async fn verify_active_recovery_inventory(
-        &mut self,verified:&[crate::provider::VerifiedInstrument],financial_source:FinancialSource,
-        max_age_ns:u64,
-    )->anyhow::Result<crate::accounts::AccountObservation>{
+        &mut self,
+        verified: &[crate::provider::VerifiedInstrument],
+        financial_source: FinancialSource,
+        max_age_ns: u64,
+    ) -> anyhow::Result<crate::accounts::AccountObservation> {
         use nautilus_model::enums::OrderSide;
         ensure!(self.account_access().await?.full_access,"sandbox full access required");
         let mut active=std::collections::HashSet::new();
@@ -438,7 +733,8 @@ impl SandboxOrderClient {
             let instrument=verified.iter().find(|v|v.manifest.mapping.instrument==order.instrument()
                 &&v.manifest.mapping.uid==order.uid()).context("unverified active instrument")?;
             ensure!(matches!(instrument.manifest.family,
-                crate::provider::InstrumentFamily::Share|crate::provider::InstrumentFamily::Fund),
+                crate::provider::InstrumentFamily::Share|crate::provider::InstrumentFamily::Fund)
+                || order.production_bond_nominal().is_some() && self.client.environment() == Environment::Production,
                 "active non-spot recovery unsupported");
             ensure!(active.insert(id.to_string()),"duplicate active recovery request");
             active_cuts.push((id,obs.clone(),self.journal.complete_execution_prefix(id)?));
@@ -504,9 +800,13 @@ impl SandboxOrderClient {
         self.submit(order,max_age_ns).await
     }
 
-    pub(crate) async fn prepare_cash_command(&self,command:&nautilus_common::messages::execution::SubmitOrder,
-        manifest:&crate::provider::InstrumentManifest,book:&nautilus_model::financial::TermsBook,
-        max_age_ns:u64)->anyhow::Result<PreparedOrder>{
+    pub(crate) async fn prepare_cash_command(
+        &self,
+        command: &nautilus_common::messages::execution::SubmitOrder,
+        manifest: &crate::provider::InstrumentManifest,
+        book: &nautilus_model::financial::TermsBook,
+        max_age_ns: u64,
+    ) -> anyhow::Result<PreparedOrder> {
         use crate::provider::InstrumentFamily;
         use nautilus_model::financial::QuoteConvention;
         self.journal.require_consistent_executions()?;
@@ -515,8 +815,15 @@ impl SandboxOrderClient {
         ensure!(self.journal.requests().iter().all(|id|self.journal.latest(*id).is_some_and(|o|
             o.status.is_terminal()&&(o.lots_executed==0||self.journal.matched_costs(*id).is_some()))),
             "unresolved execution costs block new admission");
-        ensure!(matches!(manifest.family,InstrumentFamily::Share|InstrumentFamily::Fund),
-            "cash sandbox admission supports only shares and funds");
+        let production_bond = self.client.environment() == Environment::Production
+            && manifest.family == InstrumentFamily::Bond;
+        ensure!(
+            matches!(
+                manifest.family,
+                InstrumentFamily::Share | InstrumentFamily::Fund
+            ) || production_bond,
+            "unsupported cash order instrument"
+        );
         ensure!(self.journal.pending().is_empty(),"unresolved retained order blocks new admission");
         ensure!(self.active_requests().await?.is_empty(),"active broker orders block new admission");
         let access=self.account_access().await?;
@@ -524,12 +831,55 @@ impl SandboxOrderClient {
         let verified=self.client.verify_instrument(manifest,book).await?;
         let at=now();
         let terms=book.resolve(manifest.mapping.instrument,at,at)?;
-        ensure!(matches!(terms.money.quotation,QuoteConvention::CurrencyPerUnit)
-            &&terms.money.currency.code.as_str()=="RUB","only RUB spot cash orders admitted");
-        let order=PreparedOrder::from_command(self.journal.account(),command,&verified,terms,at,max_age_ns)?;
+        ensure!(
+            (matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
+                || production_bond
+                    && matches!(terms.money.quotation,
+                QuoteConvention::CleanPercent { nominal_currency, nominal_fx: None, .. }
+                    if nominal_currency == nautilus_model::types::Currency::RUB()))
+                && terms.money.currency.code.as_str() == "RUB",
+            "only RUB cash orders admitted"
+        );
+        let mut order = PreparedOrder::from_command(
+            self.journal.account(),
+            command,
+            &verified,
+            terms,
+            at,
+            max_age_ns,
+        )?;
+        if production_bond {
+            order = order.with_production_bond_nominal(verified.production_bond_nominal()?)?;
+        }
+        if self.client.environment() == Environment::Production {
+            ensure!(
+                order.instruction() == crate::orders::OrderInstruction::LimitDay,
+                "production requires a day limit order"
+            );
+        }
         crate::risk::check_own_lots(&self.client,&order,terms.money.currency).await?;
         ensure!(self.active_requests().await?.is_empty(),"active broker inventory changed during admission");
         Ok(order)
+    }
+
+    pub(crate) async fn verify_production_buy_cost(
+        &self,
+        order: &PreparedOrder,
+        available: nautilus_model::types::Money,
+    ) -> anyhow::Result<()> {
+        if self.client.environment() == Environment::Production
+            && order.side() == nautilus_model::enums::OrderSide::Buy
+        {
+            let estimate = self
+                .client
+                .production_order_estimate(order, crate::risk::OrderFunding::OwnFunds, order.lots())
+                .await?;
+            ensure!(
+                estimate.estimated_cash_movement <= available,
+                "purchase including commission exceeds own cash"
+            );
+        }
+        Ok(())
     }
 
     /// Durably admit a prepared, externally risk-authorized sandbox order, then
@@ -561,9 +911,7 @@ impl SandboxOrderClient {
         let (operation, fee_debit) = crate::reconciliation::sandbox_operation_and_fee(
             &self.client, order, &observation, max_pages,
         ).await?;
-        let account = nautilus_model::identifiers::AccountId::new_checked(format!(
-            "TBANK_SANDBOX-{}", order.account(),
-        ))?;
+        let account = self.account_id()?;
         crate::reports::sandbox_execution(
             account, order, &observation, verified, terms, operation, fee_debit.as_ref(),
         )
@@ -571,19 +919,32 @@ impl SandboxOrderClient {
 
     // The callback may dispatch a native Submitted event only after durable
     // intent admission. Failure leaves the intent unresolved and sends no RPC.
-    pub(crate) async fn submit_after_admission<F>(&mut self,order:PreparedOrder,max_age_ns:u64,
-        admitted:F)->anyhow::Result<BrokerOrderObservation>
-    where F:FnOnce(UnixNanos)->anyhow::Result<()>+Send {
+    pub(crate) async fn submit_after_admission<F>(
+        &mut self,
+        order: PreparedOrder,
+        max_age_ns: u64,
+        admitted: F,
+    ) -> anyhow::Result<BrokerOrderObservation>
+    where
+        F: FnOnce(UnixNanos) -> anyhow::Result<()> + Send,
+    {
         let at = now();
         ensure!(max_age_ns > 0 && order.prepared_at() <= at &&
             at.as_u64() - order.prepared_at().as_u64() <= max_age_ns, "stale prepared order");
         let body = order.request_body()?;
         self.journal.admit_submit(order.clone())?;
         admitted(at)?;
-        let raw = self.client.post("SandboxService", "PostSandboxOrder", body).await
-            .context("sandbox submission outcome unknown; recover original request")?;
+        let raw = self
+            .client
+            .apply_order_intent(OrderRequest::Submit, body)
+            .await
+            .context("T-Bank submission outcome unknown; recover original request")?;
+        if order.production_bond_nominal().is_some() {
+            // PostOrder uses a different bond quotation dialect
+            return self.recover(order.request_id()).await;
+        }
         let obs = BrokerOrderObservation::decode(&order, raw, now())
-            .context("sandbox submission observation unresolved; recover original request")?;
+            .context("T-Bank submission observation unresolved; recover original request")?;
         self.journal.observe(obs.clone())?;
         Ok(obs)
     }
@@ -597,13 +958,19 @@ impl SandboxOrderClient {
         manifest: &crate::provider::InstrumentManifest,
         book: &nautilus_model::financial::TermsBook,
         max_age_ns: u64,
+        broker: &crate::accounts::AccountObservation,
         admit: F,
     ) -> anyhow::Result<UUID4>
-    where F: FnOnce() -> anyhow::Result<()> + Send,
+    where
+        F: FnOnce() -> anyhow::Result<()> + Send,
     {
         use nautilus_model::financial::QuoteConvention;
 
         let original = self.journal.order(target).context("unknown replacement target")?.clone();
+        ensure!(
+            original.production_bond_nominal().is_none(),
+            "bond replacement is unsupported"
+        );
         ensure!(original.instrument() == manifest.mapping.instrument && original.uid() == manifest.mapping.uid,
             "replacement instrument mismatch");
         let verified = self.client.verify_instrument(manifest, book).await?;
@@ -616,13 +983,55 @@ impl SandboxOrderClient {
             original.side(), original.instruction(),
             original.native_units(original.lots())?.into(), Some(price), at, max_age_ns,
         )?;
+        if self.client.environment() == Environment::Production {
+            use nautilus_model::{
+                enums::OrderSide,
+                types::{Currency, Money},
+            };
+            use rust_decimal::Decimal;
+
+            revised.validate_replacement(&original)?;
+            // A replacement may reuse the reservation of the only retained order.
+            if revised.side() == OrderSide::Buy {
+                let total_nanos = broker.money.iter().chain(&broker.blocked_money).try_fold(
+                    0_i128,
+                    |sum, money| {
+                        ensure!(
+                            money.currency == Currency::RUB(),
+                            "non-RUB replacement wallet"
+                        );
+                        sum.checked_add(money.amount_nanos)
+                            .context("replacement wallet overflow")
+                    },
+                )?;
+                let total = Money::from_decimal_exact(
+                    Decimal::try_from_i128_with_scale(total_nanos, 9)?,
+                    Currency::RUB(),
+                )?;
+                self.verify_production_buy_cost(&revised, total).await?;
+            }
+            self.recover(target).await?;
+            ensure!(
+                self.active_requests().await?
+                    == std::collections::HashSet::from([target.to_string()]),
+                "broker inventory changed before production replacement"
+            );
+            let now = now();
+            ensure!(
+                now >= at && now.as_u64() - at.as_u64() <= max_age_ns,
+                "stale replacement preparation"
+            );
+        }
         let observed = self.journal.latest(target).context("missing original replacement observation")?;
         let body = revised.replace_body(&original, &observed.venue_order_id)?;
         admit()?;
         self.journal.admit_replace(target, revised)?;
         // The reply can be lost after the mutation. Recovery reads both retained
         // identities and never repeats this RPC.
-        let reply = self.client.post("SandboxService", "ReplaceSandboxOrder", body).await;
+        let reply = self
+            .client
+            .apply_order_intent(OrderRequest::Replace, body)
+            .await;
         match self.reconcile_replacement().await {
             Ok(Some(confirmed)) => Ok(confirmed),
             Ok(None) => anyhow::bail!("durable replacement missing after submission"),
@@ -639,10 +1048,11 @@ impl SandboxOrderClient {
         let Some(request) = self.journal.unconfirmed_replacement() else { return Ok(None); };
         let target = self.journal.replacement_target(request).context("replacement target missing")?;
         let before = self.active_requests().await?;
-        let old = self.recover(target).await?;
+        let production = self.client.environment() == Environment::Production;
+        let old = self.recover_order(target, production).await?;
         let new = match self.recover(request).await {
             Ok(observation) => observation,
-            Err(error) if sandbox_order_missing(&error)
+            Err(error) if !production && sandbox_order_missing(&error)
                 && old.status == BrokerOrderStatus::Cancelled && old.lots_executed == 0
                 && before.is_empty() =>
             {
@@ -673,8 +1083,38 @@ impl SandboxOrderClient {
     /// # Errors
     /// Leaves the original intent unresolved if the response is absent or inconsistent.
     pub async fn recover(&mut self, request_id: UUID4) -> anyhow::Result<BrokerOrderObservation> {
+        self.recover_order(request_id, false).await
+    }
+
+    async fn recover_order(
+        &mut self,
+        request_id: UUID4,
+        by_exchange: bool,
+    ) -> anyhow::Result<BrokerOrderObservation> {
         let order = self.journal.order(request_id).context("unknown original request")?.clone();
-        let raw = self.client.post("SandboxService", "GetSandboxOrderState", order.query_body()).await?;
+        let mut query = order.query_body();
+        let previous = self.journal.latest(request_id);
+        if by_exchange {
+            // ReplaceOrder can retire the original request key. Keep the known
+            // exchange identity and exact order date for the superseded order.
+            let retained = previous.context("missing original broker identity for replacement")?;
+            ensure!(
+                retained.order_date.is_some(),
+                "missing original broker date for replacement"
+            );
+            query["orderId"] = serde_json::json!(retained.venue_order_id);
+            query["orderIdType"] = serde_json::json!("ORDER_ID_TYPE_EXCHANGE");
+        }
+        if self.client.environment() == Environment::Production
+            && let Some(at) = production_order_query_date(
+                previous.and_then(|observation| observation.order_date),
+                order.prepared_at(),
+                now(),
+            )
+        {
+            query["orderDate"] = serde_json::json!(at.to_datetime_utc().to_string());
+        }
+        let raw = self.client.order_state(query).await?;
         if self.journal.replacement_target(request_id).is_some() {
             order.verify_replacement_price(&raw)?;
         }
@@ -725,9 +1165,14 @@ impl SandboxOrderClient {
 
     // Build reports from exactly the same cumulative observation as the order
     // report; do not perform a second state read between order and fill reports.
-    pub(crate) async fn fills_for_observation(&mut self,account:nautilus_model::identifiers::AccountId,
-        request_id:UUID4,obs:&BrokerOrderObservation,verified:&crate::provider::VerifiedInstrument,
-        max_pages:usize)->anyhow::Result<Vec<nautilus_model::reports::FillReport>>{
+    pub(crate) async fn fills_for_observation(
+        &mut self,
+        account: nautilus_model::identifiers::AccountId,
+        request_id: UUID4,
+        obs: &BrokerOrderObservation,
+        verified: &crate::provider::VerifiedInstrument,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<nautilus_model::reports::FillReport>> {
         let order=self.journal.order(request_id).context("unknown original request")?.clone();
         ensure!(obs.request_id==request_id,"execution observation request mismatch");
         let latest=self.journal.latest(request_id).context("missing retained observation")?;
@@ -737,6 +1182,8 @@ impl SandboxOrderClient {
         if observation.status.is_terminal() {
             let retained = self.journal.stages(request_id).context("missing execution stage inventory")?;
             if !self.journal.has_complete_execution_prefix(request_id)? {
+                ensure!(order.production_bond_nominal().is_none(),
+                    "production bond awaiting complete authenticated order stages");
                 let recovered = crate::reconciliation::terminal_operation_stages(
                     &self.client, &order, &observation, verified, max_pages,
                 ).await?;
@@ -790,13 +1237,40 @@ impl SandboxOrderClient {
         let order = self.journal.order(target).context("unknown cancel target")?.clone();
         let at = now();
         self.journal.admit_cancel(request_id, target, at)?;
-        let raw = self.client.post("SandboxService", "CancelSandboxOrder", order.cancel_body()).await
-            .context("sandbox cancel outcome unknown; recover original request")?;
+        let raw = self
+            .client
+            .apply_order_intent(OrderRequest::Cancel, order.cancel_body())
+            .await
+            .context("T-Bank cancel outcome unknown; recover original request")?;
         let response: CancelResponse = serde_json::from_value(raw)?;
         let timestamp = try_datetime_to_unix_nanos(response.time)?;
         let received = now();
         ensure!(crate::orders::broker_timestamp_in_window(timestamp, at, received), "invalid cancel timestamp");
         self.journal.acknowledge_cancel(request_id, received)?;
         Ok(timestamp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_order_query_uses_the_broker_date_or_an_archived_utc_day() {
+        let day = 86_400_000_000_000_u64;
+        let prepared = UnixNanos::from(day + 100);
+        let broker = UnixNanos::from(day + 20);
+        assert_eq!(
+            production_order_query_date(None, prepared, (day + 200).into()),
+            None
+        );
+        assert_eq!(
+            production_order_query_date(Some(broker), prepared, (day + 200).into()),
+            Some(broker)
+        );
+        assert_eq!(
+            production_order_query_date(None, prepared, (2 * day).into()),
+            Some(day.into())
+        );
     }
 }

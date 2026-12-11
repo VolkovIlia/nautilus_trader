@@ -84,12 +84,13 @@ pub(crate) struct FuturesMarginObservation {
 }
 
 #[derive(Deserialize)]
-struct WireMoney {
+pub(crate) struct WireMoney {
     currency: String,
-    #[serde(flatten)] value: Quotation,
+    #[serde(flatten)]
+    value: Quotation,
 }
 impl WireMoney {
-    fn exact(self) -> anyhow::Result<ExactMoney> {
+    pub(crate) fn exact(self) -> anyhow::Result<ExactMoney> {
         let d = self.value.decimal()?;
         // Quotation decoding is exactly scale 9, not floating point.
         ensure!(d.scale() == 9, "unexpected money precision");
@@ -170,7 +171,11 @@ fn cash(rows: Vec<WireMoney>, blocked: bool) -> anyhow::Result<Vec<ExactMoney>> 
     Ok(result)
 }
 
-fn access(account: &str, value: Value, window: ObservationWindow) -> anyhow::Result<AccountAccess> {
+pub(crate) fn access(
+    account: &str,
+    value: Value,
+    window: ObservationWindow,
+) -> anyhow::Result<AccountAccess> {
     let response: Accounts = serde_json::from_value(value)?;
     let mut seen = HashSet::new();
     let mut result = None;
@@ -189,7 +194,7 @@ fn access(account: &str, value: Value, window: ObservationWindow) -> anyhow::Res
             result = Some(AccountAccess { account: account.to_owned(), full_access, opened_at, window });
         }
     }
-    result.context("configured sandbox account absent")
+    result.context("configured broker account absent")
 }
 
 fn family_name(family: InstrumentFamily) -> &'static str {
@@ -217,8 +222,13 @@ fn verify_portfolio_blocked_units(
     Ok(())
 }
 
-fn decode(account: &str, positions: Value, portfolio: Value, verified: &[VerifiedInstrument],
-    windows: (ObservationWindow, ObservationWindow)) -> anyhow::Result<AccountObservation> {
+pub(crate) fn decode(
+    account: &str,
+    positions: Value,
+    portfolio: Value,
+    verified: &[VerifiedInstrument],
+    windows: (ObservationWindow, ObservationWindow),
+) -> anyhow::Result<AccountObservation> {
     let p: Positions = serde_json::from_value(positions)?;
     let f: Portfolio = serde_json::from_value(portfolio)?;
     ensure!(p.account_id == account && f.account_id == account, "broker account echo mismatch");
@@ -324,7 +334,7 @@ fn decode(account: &str, positions: Value, portfolio: Value, verified: &[Verifie
         } else {
             let h = holdings_by_uid.get(row.instrument_uid.as_str()).context("portfolio holding lacks Positions authority")?;
             let item = by_uid.get(row.instrument_uid.as_str()).context("unmapped portfolio row")?;
-            ensure!(h.blocked == 0 || matches!(item.manifest.family, InstrumentFamily::Share | InstrumentFamily::Fund),
+            ensure!(h.blocked == 0 || matches!(item.manifest.family, InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond),
                 "encumbered non-spot holdings unsupported");
             verify_portfolio_blocked_units(row.blocked, row.blocked_lots.as_ref(), h.blocked)?;
             ensure!(row.position_uid == h.position_uid && quantity == Decimal::from(h.quantity) &&
@@ -418,7 +428,7 @@ struct Withdrawal {
     #[serde(default)] blocked_guarantee:Vec<WireMoney>,
 }
 impl WithdrawalObservation {
-    fn decode(value:Value,window:ObservationWindow)->anyhow::Result<Self>{
+    pub(crate) fn decode(value: Value, window: ObservationWindow) -> anyhow::Result<Self> {
         let w:Withdrawal=serde_json::from_value(value)?;
         Ok(Self{window,money:cash(w.money,false)?,blocked:cash(w.blocked,true)?,
             guarantee:cash(w.blocked_guarantee,true)?})
@@ -519,37 +529,80 @@ pub(crate) fn unencumbered_cash_balance(before:&AccountObservation,left:&Withdra
 }
 
 impl TBankClient {
-    pub(crate) async fn sandbox_access(&self, account: &str) -> anyhow::Result<AccountAccess> {
+    pub(crate) async fn account_access(&self, account: &str) -> anyhow::Result<AccountAccess> {
         segment(account)?;
         let started_at = now();
-        let raw = self.post("SandboxService","GetSandboxAccounts",json!({})).await?;
+        let raw = match self.environment() {
+            crate::tbank::Environment::Sandbox => {
+                self.post("SandboxService", "GetSandboxAccounts", json!({}))
+                    .await?
+            }
+            crate::tbank::Environment::Production => {
+                self.post(
+                    "UsersService",
+                    "GetAccounts",
+                    json!({"status": "ACCOUNT_STATUS_OPEN"}),
+                )
+                .await?
+            }
+        };
         access(account,raw,ObservationWindow { started_at, received_at: now() })
     }
 
-    pub(crate) async fn sandbox_withdrawal(&self,account:&str)->anyhow::Result<WithdrawalObservation>{
+    pub(crate) async fn account_withdrawal(
+        &self,
+        account: &str,
+    ) -> anyhow::Result<WithdrawalObservation> {
         segment(account)?;
         let started_at=now();
-        let raw=self.post("SandboxService","GetSandboxWithdrawLimits",json!({"accountId":account})).await?;
+        let (service, method) = match self.environment() {
+            crate::tbank::Environment::Sandbox => ("SandboxService", "GetSandboxWithdrawLimits"),
+            crate::tbank::Environment::Production => ("OperationsService", "GetWithdrawLimits"),
+        };
+        let raw = self
+            .post(service, method, json!({"accountId":account}))
+            .await?;
         WithdrawalObservation::decode(raw,ObservationWindow{started_at,received_at:now()})
     }
 
-    pub(crate) async fn sandbox_no_stops(&self,account:&str)->anyhow::Result<()>{
+    pub(crate) async fn account_no_stops(&self, account: &str) -> anyhow::Result<()> {
         segment(account)?;
-        let raw=self.post("SandboxService","GetSandboxStopOrders",
+        let (service, method) = match self.environment() {
+            crate::tbank::Environment::Sandbox => ("SandboxService", "GetSandboxStopOrders"),
+            crate::tbank::Environment::Production => ("StopOrdersService", "GetStopOrders"),
+        };
+        let raw=self.post(service,method,
             json!({"accountId":account,"status":"STOP_ORDER_STATUS_ACTIVE"})).await?;
         ensure!(raw.is_object()&&raw.get("stopOrders").is_none_or(|v|
             v.as_array().is_some_and(Vec::is_empty)),"active or malformed stop inventory");
         Ok(())
     }
 
-    pub(crate) async fn sandbox_observation(&self, account: &str, verified: &[VerifiedInstrument])
-        -> anyhow::Result<AccountObservation> {
+    pub(crate) async fn account_observation(
+        &self,
+        account: &str,
+        verified: &[VerifiedInstrument],
+    ) -> anyhow::Result<AccountObservation> {
         segment(account)?;
+        let (service, positions_method, portfolio_method) = match self.environment() {
+            crate::tbank::Environment::Sandbox => (
+                "SandboxService",
+                "GetSandboxPositions",
+                "GetSandboxPortfolio",
+            ),
+            crate::tbank::Environment::Production => {
+                ("OperationsService", "GetPositions", "GetPortfolio")
+            }
+        };
         let started_at = now();
-        let positions = self.post("SandboxService","GetSandboxPositions",json!({"accountId":account})).await?;
+        let positions = self
+            .post(service, positions_method, json!({"accountId":account}))
+            .await?;
         let positions_window = ObservationWindow { started_at, received_at: now() };
         let started_at = now();
-        let portfolio = self.post("SandboxService","GetSandboxPortfolio",json!({"accountId":account})).await?;
+        let portfolio = self
+            .post(service, portfolio_method, json!({"accountId":account}))
+            .await?;
         let portfolio_window = ObservationWindow { started_at, received_at: now() };
         decode(account,positions,portfolio,verified,(positions_window,portfolio_window))
     }

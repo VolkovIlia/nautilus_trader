@@ -20,6 +20,7 @@ default = ["high-precision"]
 high-precision = ["nautilus-model/high-precision"]
 python = ["dep:pyo3", "dep:pyo3-async-runtimes", "dep:pyo3-stub-gen", "nautilus-system/python", "nautilus-model/python", "nautilus-core/python"]
 extension-module = ["python", "pyo3/extension-module"]
+production-node = ["dep:nautilus-infrastructure", "dep:nautilus-trading", "nautilus-live/node"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -27,6 +28,8 @@ async-trait = { workspace = true }
 log = { workspace = true }
 nautilus-common = { workspace = true, features = ["live"] }
 nautilus-live = { workspace = true }
+nautilus-infrastructure = { workspace = true, features = ["postgres"], optional = true }
+nautilus-trading = { workspace = true, optional = true }
 nautilus-system = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
@@ -52,3 +55,7 @@ pyo3-stub-gen = { workspace = true, optional = true }
 nautilus-model = { workspace = true, features = ["test-support"] }
 rstest = { workspace = true }
 tempfile = { workspace = true }
+
+[[example]]
+name = "production_spot_cycle"
+required-features = ["production-node"]

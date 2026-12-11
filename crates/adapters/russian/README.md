@@ -374,6 +374,182 @@ and verifies the exact fees, retained order lifecycle and position quantities
 against the broker. Use the same durable journal and native cache on restart
 so recovery can tell which native events have already been applied.
 
+### Production account inspection
+
+Run the native example with a private JSON config containing `account`,
+`manifests`, and `terms`. Each current holding needs a matching verified
+manifest for a RUB share, fund, or fixed-nominal bond within the production
+scope below. Set `audit_history` to `true` to replay the operations ledger
+from account opening, with manifests for closed holdings as well.
+
+```bash
+cargo run -p nautilus-russian --example production_cash_audit -- \
+  /path/to/private-config.json /path/to/production-token
+```
+
+An optional `preview` object contains an `instrument_id`, `side` (`BUY` or
+`SELL`), an integer `lots`, an exact decimal string `price`, and optional
+`funding` (`own_funds` by default, or `margin`). The preview verifies the
+instrument and trading status and checks exact price, quantity, and fees
+against the broker estimate. The own-funds mode checks spendable cash or
+available units. The margin mode reads the account's margin availability and
+the corresponding T-Bank buy or sell limit. Margin availability does not
+prevent an own-funds preview. Both modes use read-only production endpoints.
+For a bond, enter `price` as a clean percentage of nominal. The preview
+reports the accrued interest separately in RUB.
+
+A history audit proves the recorded RUB movements and instrument quantities against
+current broker balances and custody. Production operations include dividends
+and dividend tax alongside deposits, spot executions, their broker fees,
+and verified coupon credits.
+
+To verify historical executions independently, set `request_broker_report`
+to an object with UTC `from` and `to` timestamps. Run the same command and
+save its JSON output to private storage. In a separate audit config, set
+`broker_report_tasks` to an array of the saved descriptors. The cash audit
+loads each report page and matches the trade ID, instrument, side, execution
+second and exact quantity, price, and broker commission against the
+reconciled operations. A pending report or missing trade produces a nonzero
+exit status. Rerunning the same descriptors compares the same report scopes.
+The audit prints counts and a digest of the matched evidence.
+
+Set `inspect_margin` to `true` to check the account with `GetMarginAttributes`.
+The audit reports liquid portfolio value, initial and maintenance margin,
+margin including active orders, and the reported funds shortfall in exact RUB.
+Only the broker's specific account-margin-disabled response counts as
+disabled. Authentication and transport failures fail the check.
+
+Set `audit_private_streams` to `true` to check the private order and trade
+subscriptions and compare the initial positions stream payload with stable
+production REST inventory. The portfolio stream publishes trade-driven updates.
+For an acknowledged idle session the audit uses the REST portfolio snapshot and
+records its source. If a streamed portfolio arrives, it must agree with REST.
+
+The account inspection transport is read-only. Another client can change the
+account after a preview.
+
+### Production spot execution in LiveNode
+
+The native production factory uses a journal bound to one account and an
+explicit order scope. It accepts RUB share, fund and fixed-nominal bond day
+limit orders using own funds or owned units, with one active order across
+the account. Margin can remain enabled on the account. A share or fund
+replacement keeps the original quantity and moves the price away from the
+market. The order must be the sole active order, with zero fills. Stop-order
+submission is outside this factory's supported scope.
+
+The reported bond route admits one production bond instrument per node and
+one security per order. The selected bond requires fixed coupons, a fixed
+RUB nominal and no amortization. Nautilus uses clean percentage prices for
+orders and positions, including `max_price` and `min_sell_price` in the
+production cycle. The adapter sends the clean RUB equivalent to the
+broker cost and capacity endpoints, and verifies clean consideration,
+accrued interest, dirty payment and commission from executed operations.
+The history cut stores verified coupon postings separately from trades.
+The running node checks for coupon credits and refreshes the reported cash
+balance after verifying the operation history. A calendar entry supplies
+reference data, while an executed broker operation supplies cash authority.
+
+Startup reconciles the complete cash history and portfolios before running the
+strategy. It requests historical order state with `orderDate` and verifies
+each trade identity, quantity, price, timestamp, and aggregate commission.
+If the broker has yet to supply the timestamp for a new order, same-day
+recovery queries the original request ID without a local clock timestamp.
+When Operations truncates a timestamp to milliseconds, its value must equal
+the corresponding truncated `OrderState` timestamp. Multi-stage orders use
+quantity-weighted allocation of the reported aggregate commission.
+When the private stream delivers a delayed new-order acknowledgement for an
+already filled order, the adapter preserves the executed stages. Recovery
+of a retained conflict requires two fresh broker snapshots with the same
+stages and posted commission. A fee shown before posting does not settle
+the trade in Nautilus.
+When a production fund operation omits the commission field, the adapter
+requires explicit zero initial, executed, and service commissions in broker
+order state and checks the operations feed for a linked debit. History replay
+also verifies exact cash and positions.
+
+The `production_spot_cycle` example takes a private JSON config with `account`,
+`trader`, `instrument`, `client_order_id`, `max_price`, `manifests`, `terms`,
+`journal_path`, `postgres`, and `report_path`. Include all current and historical
+holdings in the verified manifests. Use a PostgreSQL cache initialized with
+this repository's schema and a private report directory. `verify` performs
+startup reconciliation and records the native snapshot. `submit` uses the
+existing journal and sends at most one one-lot buy at a fresh executable ask
+within the price cap. Market data can come from the quote stream or a native
+book snapshot. Use `verify` again with the same journal and cache to
+check terminal state, trade IDs, positions, and cash after restart.
+To close the position opened by this cycle, use `sell` with a fresh
+`client_order_id`, the original `opening_order_id`, and `min_sell_price`.
+The strategy requires the exact one-lot native position and enough volume
+at a fresh bid at or above the price floor. It routes the sale to that
+position through the execution client.
+
+After a bond fills, `submit` and `sell` wait for the node to reconcile the
+cash ledger with the broker's executed operations, including accrued interest
+and posted fees. The report sets `cash_reconciled` to `true` after the native
+account receives that confirmation. If the check times out, run `verify` with
+the same client order ID and recover the original outcome before any new order.
+
+#### Pending production coupon acceptance
+
+The December 11, 2026 production round trip in `SU26238RMFS4-TQOB.MOEX`
+confirmed both executions, accrued interest, commissions and balance after
+restart. That position was closed. T-Bank's coupon calendar listed June 2,
+2027 at RUB 35.40 per bond as the next payment for this issue.
+
+- [ ] Select an eligible held production bond and capture the broker position,
+  coupon schedule and baseline cash before the record date. For OFZ 26238, the
+  calendar observed on December 11 listed a June 1, 2027 record date.
+- [ ] Capture the executed `OPERATION_TYPE_COUPON` with its unique operation ID,
+  bond UID, RUB amount and posting time. Compare the posted amount with the
+  entitled position and reconcile other cash movements in the same interval.
+- [ ] Confirm the running production `LiveNode` updates reported cash and
+  preserves position and order quantities. Run `verify` twice with the same
+  journal and PostgreSQL cache and confirm the coupon is credited once.
+- [ ] Cross-check the settled cash and coupon count with `production_cash_audit`
+  in `audit_history` mode. Save the private evidence and record the redacted
+  acceptance result here. A calendar date or accrued interest alone is
+  insufficient evidence of payment.
+
+To extend an existing journal, set `journal_instrument` to the instrument
+in its header and list the added instruments in `additional_order_instruments`.
+Set `instrument` to the instrument the example will trade. Run `verify`
+with the same journal, cache and trader. The client registers missing native
+instrument definitions from verified broker metadata. Once the account
+history, wallet and positions reconcile with no active orders, it appends the
+new scope to the journal. Keep the authorized instruments in the verification
+manifests for later runs, including runs that trade only the original symbol.
+
+For open-order recovery, use a fresh `client_order_id` and set `passive_price`
+below the current bid and within the configured maximum. `park` opens a
+one-lot order and records its native cash reservation before stopping.
+`hold` also writes the `.open.json` snapshot and keeps the node running
+for the interruption test. Its watchdog cancels the order if the process
+continues running. `cancel` reopens the same journal and cache, records
+the restored state in `.startup.json`, and sends the single retained order
+cancellation. Verify the terminal journal record and released funds with a
+separate `verify` process.
+
+To check a replacement, set `replacement_price` below the price of the
+unfilled buy created by `park`. Run `replace` with the same client order ID,
+journal and cache. The example records the prior and replacement exchange
+IDs in `.startup.json` and `.open.json`, along with the updated wallet reserve.
+Run `cancel` on the same client order ID and run `verify` once more. The adapter
+retains a separate broker request key for the replacement and requires stable
+broker evidence for both orders before applying the native update. Recovery
+reads the retained keys without resending the replacement.
+
+The production spot route refreshes the wallet against independent broker
+positions and withdrawal balances when a live order changes its reservation.
+For a partially filled order, executed operations can establish the posted
+aggregate cash movement while individual trade commissions remain unknown
+until terminal reconciliation.
+
+```bash
+cargo run -p nautilus-russian --features production-node --example production_spot_cycle -- \
+  /path/to/private-config.json /path/to/production-token verify
+```
+
 ## External acceptance
 
 ### Reproduce the catalog and market-data checks
@@ -413,6 +589,9 @@ successful historical captures, validates the archives and rebuilds native bars
 without a token or network access. The report retains empty series and capture
 errors. With `--books`, it also records current REST and gRPC snapshots. The book
 results refer to the capture time, and can vary with exchange activity.
+For a read-only production capture, set `"tbank_environment": "Production"` in
+a copy of the market manifest and use a production token. Replay uses the
+environment saved in the capture manifest.
 
 The manifest gives IMOEX an explicit T-Bank observation precision of nine
 decimal places. Its volume multiplier keeps the provider's raw units.
@@ -539,6 +718,37 @@ insufficient evidence that the broker settled it.
 
 [T-Bank Sandbox](https://developer.tbank.ru/invest/intro/developer/sandbox) ·
 [Broker operation types](https://developer.tbank.ru/invest/api/operations-service-get-operations-by-cursor)
+
+#### Pending settlement acceptance
+
+The sandbox settlement check is waiting for broker postings. Adapter development
+can continue while the local monitor watches the existing accounts.
+
+- [ ] Confirm an executed variation margin debit for `MXZ6-SPBFUT.MOEX` in the
+  unfiltered sandbox operation history. The December 11 restart confirmed
+  a flat account, a RUB 299,778.4125 cash balance and RUB −25 of scheduled
+  variation margin. The exchange settlement window is December 14, 2026,
+  20:00–20:30 Moscow time.
+- [ ] Confirm a positive execution payout for the retained one-lot
+  `SR330CX6-SPBOPT.MOEX` position. The December 11 restart confirmed the
+  open lot and a RUB 299,946.323175 cash balance. Expiration is December 16
+  at 19:00 Moscow time. The exchange settlement window is December 17,
+  20:00–20:30 Moscow time if the put finishes in the money.
+- [ ] Run `reconcile` twice per account in fresh LiveNode processes using the
+  original journal and PostgreSQL database. Check the broker posting IDs and
+  exact RUB changes, zero positions, and no open orders or cash blocks. Replay
+  the snapshots offline and publish the redacted acceptance result. If the
+  integration branch has advanced, use the saved evidence to prepare the
+  acceptance update against its current head.
+
+The exchange windows are reference dates. Sandbox acceptance requires an
+executed debit and a positive payout in the broker's operation history.
+The host run is recorded under
+`~/.local/state/nautilus-tbank-settlement-20261211/`. See `status.json`,
+`run.md`, `future-before-clearing.log`, and `option-held-restart.log`.
+
+[MOEX clearing schedule](https://www.moex.com/ru/derivatives/unified-trading-session) ·
+[MOEX option settlement](https://www.moex.com/msn/ru-stock-options-faq)
 
 The direct MOEX scenarios below require the exchange-assigned UAT profile.
 The profile owner should supply the approved network path, FAST templates and

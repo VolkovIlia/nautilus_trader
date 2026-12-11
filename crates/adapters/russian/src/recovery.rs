@@ -2,20 +2,28 @@
 //! order events. Enqueueing a report is not evidence of application.
 //! A missing or divergent cache is an explicit recovery blocker.
 
-use std::collections::{HashMap,HashSet};
-use anyhow::{Context,ensure};
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context, ensure};
 use nautilus_common::cache::Cache;
-use nautilus_core::{UUID4,UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
-    accounts::{Account,AccountAny},
+    accounts::{Account, AccountAny},
     enums::AccountType,
-    events::{AccountState,OrderEventAny,OrderFilled},
-    identifiers::{AccountId,ClientId,ClientOrderId,InstrumentId,TradeId,TraderId},
-    orders::{Order,OrderAny},
+    events::{AccountState, OrderEventAny, OrderFilled},
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, TraderId,
+    },
+    orders::{Order, OrderAny},
+    position::Position,
     reports::{ExecutionFillFact, FillCommission, FillReport, OrderStatusReport},
-    types::{AccountBalance,Money,Quantity},
+    types::{AccountBalance, Money, Quantity},
 };
-use crate::{order_journal::OrderJournal,reports::{order_report,fill_reports}};
+
+use crate::{
+    order_journal::OrderJournal,
+    reports::{fill_reports, order_report},
+};
 
 // Do not apply an absolute broker cash observation to a locally calculated
 // account: that would mix authorities and could double-count cash deltas.
@@ -37,16 +45,46 @@ pub(crate) fn verify_reported_cash_account(account:&AccountAny)->anyhow::Result<
     Ok(())
 }
 
-pub(crate) fn cash_refresh_event(account:&AccountAny,balance:AccountBalance,at:UnixNanos)
-    ->anyhow::Result<Option<AccountState>>{
+pub(crate) fn cash_refresh_event(
+    account: &AccountAny,
+    balance: AccountBalance,
+    at: UnixNanos,
+) -> anyhow::Result<Option<AccountState>> {
+    reported_cash_event(account, balance, at, false)
+}
+
+pub(crate) fn reported_cash_event(
+    account: &AccountAny,
+    balance: AccountBalance,
+    at: UnixNanos,
+    history_verified: bool,
+) -> anyhow::Result<Option<AccountState>> {
     let current = reported_rub_balance(account)?;
-    let prior=account.last_event().context("native account has no state event")?;
-    ensure!(at>=prior.ts_event&&at>=prior.ts_init,"broker cash observation predates native account state");
+    let prior = account.last_event().context("native account has no state event")?;
+    ensure!(at >= prior.ts_event && at >= prior.ts_init,
+        "broker cash observation predates native account state");
     ensure!(current.currency == balance.currency, "cash refresh changes account currency");
-    if current == balance { return Ok(None); }
-    let currency=balance.currency;
-    Ok(Some(AccountState::new(Account::id(account),AccountType::Cash,vec![balance],vec![],
-        true,UUID4::new(),at,at,Some(currency))))
+    if current == balance && !history_verified {
+        return Ok(None);
+    }
+    let currency = balance.currency;
+    let info = history_verified.then(|| {
+        Params::new(
+            [(
+                "tbank_cash_history_verified".to_owned(),
+                serde_json::Value::Bool(true),
+            )]
+            .into_iter()
+            .collect(),
+        )
+    });
+    Ok(Some(
+        AccountState::new(
+            Account::id(account), AccountType::Cash, vec![balance], vec![], true,
+            UUID4::new(), at, at, Some(currency),
+        )
+        .with_info(info),
+    ))
 }
 
 /// A read-only native financial cut for the supported unencumbered spot
@@ -58,15 +96,54 @@ pub(crate) struct NativeRecoveryInventory {
     pub positions: HashMap<InstrumentId, rust_decimal::Decimal>,
 }
 
+pub(crate) struct SpotPosition {
+    id: PositionId,
+    opening_order_id: ClientOrderId,
+    instrument_id: InstrumentId,
+    account_id: AccountId,
+    trader_id: TraderId,
+    signed_qty: rust_decimal::Decimal,
+}
+
+impl From<&Position> for SpotPosition {
+    fn from(position: &Position) -> Self {
+        Self {
+            id: position.id,
+            opening_order_id: position.opening_order_id,
+            instrument_id: position.instrument_id,
+            account_id: position.account_id,
+            trader_id: position.trader_id,
+            signed_qty: position.signed_qty,
+        }
+    }
+}
+
 pub(crate) fn sandbox_position_quantities(
     journal: &OrderJournal,
     cache: &Cache,
     account_id: AccountId,
     trader: TraderId,
 ) -> anyhow::Result<HashMap<InstrumentId, rust_decimal::Decimal>> {
+    spot_position_quantities(
+        journal,
+        cache
+            .positions(None, None, None, Some(&account_id), None)
+            .into_iter()
+            .map(|position| SpotPosition::from(&*position)),
+        account_id,
+        trader,
+    )
+}
+
+pub(crate) fn spot_position_quantities(
+    journal: &OrderJournal,
+    rows: impl IntoIterator<Item = SpotPosition>,
+    account_id: AccountId,
+    trader: TraderId,
+) -> anyhow::Result<HashMap<InstrumentId, rust_decimal::Decimal>> {
     let mut positions = HashMap::new();
     let mut unverified = HashSet::new();
-    for position in cache.positions(None, None, None, Some(&account_id), None) {
+    for position in rows {
         ensure!(position.trader_id == trader && position.account_id == account_id,
             "foreign position in sandbox account");
         if position.signed_qty.is_zero() {
@@ -573,7 +650,7 @@ fn verify_order_applied_with(journal:&OrderJournal,account:AccountId,
 }
 
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
     use nautilus_model::{enums::{LiquiditySide,OrderSide,OrderType},
         identifiers::{ClientOrderId,InstrumentId,StrategyId,VenueOrderId},
@@ -624,7 +701,7 @@ mod tests{
     }
 
     #[test]
-    fn cash_refresh_never_mixes_authority_or_reapplies_unchanged_cash(){
+    fn cash_refresh_never_mixes_authority_or_reapplies_unchanged_cash() {
         let rub:Currency="RUB".parse().unwrap();
         let make_balance=|amount:&str|{
             let money=Money::from_decimal_exact(amount.parse().unwrap(),rub).unwrap();
@@ -639,6 +716,19 @@ mod tests{
         let event=cash_refresh_event(&account,make_balance("90"),11_u64.into()).unwrap().unwrap();
         assert_eq!(event.balances,vec![make_balance("90")]);
         assert!(event.is_reported);
+        assert!(event.info.is_none());
+        let checkpoint = reported_cash_event(&account, make_balance("100"), 11_u64.into(), true)
+            .unwrap()
+            .unwrap();
+        assert!(checkpoint.is_reported);
+        assert_eq!(checkpoint.balances, vec![make_balance("100")]);
+        assert_eq!(
+            checkpoint
+                .info
+                .unwrap()
+                .get_bool("tbank_cash_history_verified"),
+            Some(true)
+        );
         account.set_calculate_account_state(true);
         assert!(cash_refresh_event(&account,make_balance("90"),11_u64.into()).is_err());
     }

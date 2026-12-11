@@ -346,7 +346,7 @@ pub(crate) struct MissingInitialSnapshot;
 
 impl std::fmt::Display for MissingInitialSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("acknowledged sandbox financial stream sent heartbeats without an initial snapshot")
+        f.write_str("acknowledged financial stream sent heartbeats without an initial snapshot")
     }
 }
 
@@ -366,6 +366,7 @@ impl std::fmt::Debug for FinancialStream{
 }
 impl FinancialStream {
     pub(crate) async fn connect(
+        environment: Environment,
         account: String,
         token: SecretString,
         timeout_secs: u64,
@@ -377,9 +378,9 @@ impl FinancialStream {
             ping:Some(wire::PingSettings{delay:Some(5000)})};
         let timeout=Duration::from_secs(timeout_secs);
         let (positions,portfolio)=if positions{
-            (Some(open_rpc_stream(Environment::Sandbox,token,req,timeout,StreamRpc::PrivatePositions).await?),None)
+            (Some(open_rpc_stream(environment,token,req,timeout,StreamRpc::PrivatePositions).await?),None)
         }else{
-            (None,Some(open_rpc_stream(Environment::Sandbox,token,req,timeout,StreamRpc::PrivatePortfolio).await?))
+            (None,Some(open_rpc_stream(environment,token,req,timeout,StreamRpc::PrivatePortfolio).await?))
         };
         Ok(Self {
             positions,

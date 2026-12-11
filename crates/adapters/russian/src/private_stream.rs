@@ -293,7 +293,7 @@ impl Gate {
     }
 }
 
-/// Sandbox-only private TradesStream session. Heartbeat timeout applies to
+/// Private `TradesStream` session. Heartbeat timeout applies to
 /// each read, including periods with no trades. ACK is not trading readiness.
 pub struct PrivateTradeStream {
     stream:Streaming<wire::Response>,
@@ -307,10 +307,15 @@ impl std::fmt::Debug for PrivateTradeStream{
     }
 }
 impl PrivateTradeStream {
-    pub(crate) async fn connect(account:String,token:SecretString,timeout_secs:u64)->anyhow::Result<Self>{
+    pub(crate) async fn connect(
+        environment: Environment,
+        account: String,
+        token: SecretString,
+        timeout_secs: u64,
+    ) -> anyhow::Result<Self> {
         segment(&account)?;
         ensure!((1..=120).contains(&timeout_secs),"invalid connection timeout");
-        let stream=open_rpc_stream(Environment::Sandbox,token,wire::Request{
+        let stream=open_rpc_stream(environment,token,wire::Request{
             accounts:vec![account.clone()],ping_delay_ms:Some(5000)},
             Duration::from_secs(timeout_secs),StreamRpc::PrivateTrades).await?;
         Ok(Self{stream,gate:Gate::new(account),heartbeat_timeout:Duration::from_secs(15)})
@@ -575,11 +580,16 @@ impl std::fmt::Debug for PrivateOrderStream{
         f.debug_struct("PrivateOrderStream").field("failed",&self.gate.failed).finish_non_exhaustive()
     }
 }
-impl PrivateOrderStream{
-    pub(crate) async fn connect(account:String,token:SecretString,timeout_secs:u64)->anyhow::Result<Self>{
+impl PrivateOrderStream {
+    pub(crate) async fn connect(
+        environment: Environment,
+        account: String,
+        token: SecretString,
+        timeout_secs: u64,
+    ) -> anyhow::Result<Self> {
         segment(&account)?;
         ensure!((1..=120).contains(&timeout_secs),"invalid connection timeout");
-        let stream=open_rpc_stream(Environment::Sandbox,token,wire::Request{
+        let stream=open_rpc_stream(environment,token,wire::Request{
             accounts:vec![account.clone()],ping_delay_ms:Some(5000)},
             Duration::from_secs(timeout_secs),StreamRpc::PrivateOrders).await?;
         Ok(Self{stream,gate:Gate::new(account)})

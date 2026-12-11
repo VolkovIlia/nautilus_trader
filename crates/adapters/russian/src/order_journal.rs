@@ -1,4 +1,4 @@
-//! Single-writer, append-only sandbox execution intent journal.
+//! Single-writer, append-only broker execution intent journal.
 //! The broker RPC is never attempted until its immutable intent has been fsynced.
 //! An incomplete tail is an explicit recovery error, not automatically discarded.
 //! The journal is local trusted storage; this is not a distributed transaction.
@@ -12,10 +12,16 @@ use std::{
 
 use anyhow::{Context, ensure};
 use nautilus_core::{UUID4, UnixNanos};
-use nautilus_model::identifiers::ClientOrderId;
+use nautilus_model::identifiers::{ClientOrderId, InstrumentId, VenueOrderId};
 use serde::{Deserialize, Serialize};
 
-use crate::{financial_stream::{FinancialObservation,FinancialPayload},reports::MatchedCosts,private_stream::{PrivateTrade,PrivateTradeBatch,PrivateOrderState,execution_time_matches}, common::segment, orders::{BrokerOrderObservation, PreparedOrder, BrokerFillStage}};
+use crate::{
+    common::segment,
+    financial_stream::{FinancialObservation, FinancialPayload},
+    orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
+    private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch, execution_time_matches},
+    reports::MatchedCosts,
+};
 
 const VERSION: u32 = 2;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -25,6 +31,7 @@ const MAX_LINE: usize = 2 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 enum Record {
     Header { version: u32, environment: String, account: String },
+    ExtendProductionScope { instruments: Vec<InstrumentId> },
     Submit(PreparedOrder),
     Replace { target: UUID4, order: PreparedOrder },
     ConfirmReplace { request_id: UUID4 },
@@ -38,6 +45,10 @@ enum Record {
     // Additive v2 record: old readers fail closed on this unknown variant.
     ExecutionConflict(ExecutionConflictEvidence),
     RecheckedMarketAcknowledgement {
+        observations: Box<[BrokerOrderObservation; 2]>,
+        matched: MatchedCosts,
+    },
+    RecheckedProductionAcknowledgement {
         observations: Box<[BrokerOrderObservation; 2]>,
         matched: MatchedCosts,
     },
@@ -138,11 +149,13 @@ impl FinancialSource {
     }
 }
 
-/// Durable intents for one explicit sandbox account, locked for the owner's lifetime.
+/// Durable intents for one explicit broker scope, locked for the owner's lifetime.
 /// The file must reside in an existing, trusted, private local directory.
 pub struct OrderJournal {
     file: File,
     account: String,
+    production_instrument: Option<InstrumentId>,
+    production_scope: HashSet<InstrumentId>,
     bytes: u64,
     poisoned: bool,
     execution_conflict: Option<ExecutionConflictEvidence>,
@@ -156,13 +169,13 @@ pub struct OrderJournal {
     aliases: HashMap<String, UUID4>,
     cancellations: HashMap<UUID4, CancelEntry>,
     cancelled_targets: HashSet<UUID4>,
-    private_sessions: HashMap<UUID4,(String,u64,UnixNanos)>,
-    private_trades: HashMap<(String,String),RetainedTrade>,
-    private_states:HashMap<String,PrivateOrderState>,
-    private_request_aliases:HashMap<String,String>,
-    financial_latest:HashMap<UUID4,FinancialObservation>,
-    financial_initial:HashSet<UUID4>,
-    financial_inventory:HashMap<UUID4,crate::financial_inventory::PositionInventory>,
+    private_sessions: HashMap<UUID4, (String, u64, UnixNanos)>,
+    private_trades: HashMap<(String, String), RetainedTrade>,
+    private_states: HashMap<String, PrivateOrderState>,
+    private_request_aliases: HashMap<String, String>,
+    financial_latest: HashMap<UUID4, FinancialObservation>,
+    financial_initial: HashSet<UUID4>,
+    financial_inventory: HashMap<UUID4, crate::financial_inventory::PositionInventory>,
 }
 
 impl std::fmt::Debug for OrderJournal {
@@ -186,8 +199,9 @@ fn open_options() -> OpenOptions {
 }
 
 impl OrderJournal {
-    fn empty(file: File, account: &str) -> Self {
-        Self { file, account: account.to_owned(), bytes: 0, poisoned: false,
+    fn empty(file: File, account: &str, production_instrument: Option<InstrumentId>) -> Self {
+        Self { file, account: account.to_owned(), production_instrument,
+            production_scope: production_instrument.into_iter().collect(), bytes: 0, poisoned: false,
             execution_conflict: None,
             verified_fee_correction: None,
             rest_spot_baseline: None,
@@ -201,11 +215,23 @@ impl OrderJournal {
     /// # Errors
     /// Fails on an existing file, lock conflict or durability failure.
     pub fn create(path: &Path, account: &str) -> anyhow::Result<Self> {
+        Self::create_scoped(path, account, None)
+    }
+
+    pub(crate) fn create_scoped(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+    ) -> anyhow::Result<Self> {
         segment(account)?;
         let file = open_options().create_new(true).open(path)?;
         file.try_lock().context("journal already owned")?;
-        let mut journal = Self::empty(file, account);
-        journal.append(&Record::Header { version: VERSION, environment: "sandbox".into(), account: account.into() })?;
+        let mut journal = Self::empty(file, account, production_instrument);
+        journal.append(&Record::Header {
+            version: VERSION,
+            environment: Self::scope(production_instrument),
+            account: account.into(),
+        })?;
         #[cfg(unix)]
         {
             let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -219,13 +245,22 @@ impl OrderJournal {
     /// # Errors
     /// Rejects malformed/truncated records, incorrect scope, conflicting history or lock conflicts.
     pub fn reopen(path: &Path, account: &str) -> anyhow::Result<Self> {
+        Self::reopen_scoped(path, account, None)
+    }
+
+    pub(crate) fn reopen_scoped(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+    ) -> anyhow::Result<Self> {
         segment(account)?;
         let file = open_options().open(path)?;
         file.try_lock().context("journal already owned")?;
         let size = file.metadata()?.len();
         ensure!(size > 0 && size <= MAX_BYTES, "invalid journal size");
         let reader = BufReader::new(file.try_clone()?);
-        let mut journal = Self::empty(file, account);
+        let mut journal = Self::empty(file, account, production_instrument);
+        let scope = Self::scope(production_instrument);
         let mut first = true;
         let mut total = 0_u64;
         for line in reader.split(b'\n') {
@@ -239,7 +274,7 @@ impl OrderJournal {
             ensure!(serde_json::to_vec(&record)? == line, "noncanonical journal record");
             if first {
                 ensure!(matches!(&record, Record::Header { version, environment, account: a }
-                    if *version == VERSION && environment == "sandbox" && a == account),
+                    if *version == VERSION && environment == &scope && a == account),
                     "journal scope/version mismatch");
                 first = false;
             } else {
@@ -250,6 +285,36 @@ impl OrderJournal {
         ensure!(!first && total == size, "incomplete journal");
         journal.bytes = size;
         Ok(journal)
+    }
+
+    fn scope(production_instrument: Option<InstrumentId>) -> String {
+        production_instrument.map_or_else(
+            || "sandbox".into(),
+            |instrument| format!("production:{instrument}"),
+        )
+    }
+
+    pub(crate) const fn production_instrument(&self) -> Option<InstrumentId> {
+        self.production_instrument
+    }
+
+    pub(crate) const fn production_scope(&self) -> &HashSet<InstrumentId> {
+        &self.production_scope
+    }
+
+    pub(crate) fn extend_production_scope(
+        &mut self,
+        configured: &HashSet<InstrumentId>,
+    ) -> anyhow::Result<()> {
+        let mut instruments: Vec<_> = configured
+            .difference(&self.production_scope)
+            .copied()
+            .collect();
+        if instruments.is_empty() {
+            return Ok(());
+        }
+        instruments.sort_unstable();
+        self.commit(Record::ExtendProductionScope { instruments })
     }
 
     #[must_use]
@@ -433,7 +498,11 @@ impl OrderJournal {
     // Only contradictions within a verified retained order are quarantined.
     // Unknown aliases, stale packets, and unrelated identities do not gain
     // authority by being recorded as a correction candidate.
-    fn contradicts_private_trades(&self, batch: &PrivateTradeBatch, exact_time: bool) -> anyhow::Result<bool> {
+    fn contradicts_private_trades(
+        &self,
+        batch: &PrivateTradeBatch,
+        exact_time: bool,
+    ) -> anyhow::Result<bool> {
         batch.validate()?;
         ensure!(batch.account == self.account, "private trade journal scope mismatch");
         if !self.private_observation_is_new(batch.session, &batch.stream_id, batch.ordinal, batch.received_at) {
@@ -457,7 +526,7 @@ impl OrderJournal {
             }
             if let Some(stage) = entry.stages.get(&trade.trade_id)
                 && (trade.quantity != entry.order.native_units(stage.lots)?
-                    || trade.quote_nanos != stage.price.amount_nanos
+                    || !entry.order.private_stage_price_matches(trade.quote_nanos, stage)
                     || !execution_time_matches(trade.execution_at, stage.execution_at)
                     || (exact_time && trade.execution_at != stage.execution_at))
             {
@@ -543,6 +612,71 @@ impl OrderJournal {
         })
     }
 
+    fn is_delayed_production_acknowledgement(&self, state: &PrivateOrderState) -> bool {
+        use crate::orders::{BrokerOrderStatus, OrderInstruction};
+        let Some(request) = self.request_for_venue(&state.venue_order_id) else {
+            return false;
+        };
+        let Some(entry) = self.entries.get(&request) else {
+            return false;
+        };
+        let Some(observation) = &entry.latest else {
+            return false;
+        };
+        self.production_scope.contains(&entry.order.instrument())
+            && entry.order.instruction() == OrderInstruction::LimitDay
+            && state.account == self.account
+            && !state.provisional
+            && state.request_id.as_deref() == Some(request.as_str())
+            && state.matches_order(&entry.order).is_ok()
+            && state.validate().is_ok()
+            && state.status == BrokerOrderStatus::New
+            && state.executed == 0
+            && state.left == state.requested
+            && state.cancelled == 0
+            && state.completion_at.is_none()
+            && state.trades.is_empty()
+            && state.received_at >= observation.observed_at
+            && state.created_at.is_some()
+            && state.created_at == observation.order_date
+            && observation.status == BrokerOrderStatus::Filled
+            && self
+                .has_complete_execution_prefix(request)
+                .is_ok_and(|complete| complete)
+            && entry
+                .stages
+                .values()
+                .all(|stage| Some(stage.execution_at) >= state.created_at)
+    }
+
+    fn is_obsolete_private_state(&self, state: &PrivateOrderState) -> bool {
+        self.is_confirmed_market_stream_observation(state)
+            || self.is_delayed_production_acknowledgement(state)
+    }
+
+    pub(crate) fn delayed_production_acknowledgement_review(
+        &self,
+    ) -> anyhow::Result<Option<ExecutionConflictReview>> {
+        if let Some(ExecutionConflictEvidence::PrivateState(state)) =
+            self.execution_conflict.as_ref()
+            && self.is_delayed_production_acknowledgement(state)
+        {
+            return self.execution_conflict_review();
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn retain_rechecked_production_acknowledgement(
+        &mut self,
+        observations: [BrokerOrderObservation; 2],
+        matched: MatchedCosts,
+    ) -> anyhow::Result<()> {
+        self.commit(Record::RecheckedProductionAcknowledgement {
+            observations: Box::new(observations),
+            matched,
+        })
+    }
+
     fn confirmed_private_cancellation_date(&self, state: &PrivateOrderState) -> Option<UnixNanos> {
         let request = self.request_for_venue(&state.venue_order_id)?;
         let observation = self.latest(request)?;
@@ -554,7 +688,11 @@ impl OrderJournal {
             .then_some(observation.order_date).flatten()
     }
 
-    fn contradicts_private_state(&self, state: &PrivateOrderState, exact_time: bool) -> anyhow::Result<bool> {
+    fn contradicts_private_state(
+        &self,
+        state: &PrivateOrderState,
+        exact_time: bool,
+    ) -> anyhow::Result<bool> {
         state.validate()?;
         ensure!(state.account == self.account, "private state account mismatch");
         if !self.private_observation_is_new(state.session, &state.stream_id, state.ordinal, state.received_at) {
@@ -595,7 +733,7 @@ impl OrderJournal {
             }
             if let Some(stage) = entry.stages.get(&trade.trade_id)
                 && (trade.quantity != entry.order.native_units(stage.lots)?
-                    || trade.quote_nanos != stage.price.amount_nanos
+                    || !entry.order.private_stage_price_matches(trade.quote_nanos, stage)
                     || !execution_time_matches(trade.execution_at, stage.execution_at)
                     || (exact_time && trade.execution_at != stage.execution_at))
             {
@@ -689,9 +827,11 @@ impl OrderJournal {
     }
 
     /// Retain private cumulative state without granting an alias or trading readiness.
-    pub fn observe_private_state(&mut self,state:PrivateOrderState)->anyhow::Result<()>{
+    pub fn observe_private_state(&mut self, state: PrivateOrderState) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
-        if !self.is_confirmed_market_stream_observation(&state) && self.contradicts_private_state(&state, false)? {
+        if !self.is_obsolete_private_state(&state)
+            && self.contradicts_private_state(&state, false)?
+        {
             return self.quarantine_execution_conflict(ExecutionConflictEvidence::PrivateState(state));
         }
         self.commit(Record::PrivateState(state))
@@ -769,7 +909,7 @@ impl OrderJournal {
         self.verify_private_inventory_inner(true)
     }
 
-    fn verify_private_inventory_inner(&self,allow_partial:bool)->anyhow::Result<()>{
+    fn verify_private_inventory_inner(&self, allow_partial: bool) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
         ensure!(self.private_states.keys().all(|venue|self.aliases.contains_key(venue)),
             "unresolved private order inventory");
@@ -792,7 +932,7 @@ impl OrderJournal {
                     for trade in &trades{
                         let stage=by_id.remove(&trade.trade_id).context("unmatched private partial trade")?;
                         ensure!(trade.quantity==entry.order.native_units(stage.lots)?
-                            &&trade.quote_nanos==stage.price.amount_nanos
+                            &&entry.order.private_stage_price_matches(trade.quote_nanos, stage)
                             &&execution_time_matches(trade.execution_at,stage.execution_at),
                             "private partial trade differs from retained execution stage");
                     }
@@ -812,7 +952,7 @@ impl OrderJournal {
                 for trade in &trades{
                     let stage=by_id.remove(&trade.trade_id).context("unmatched private trade")?;
                     ensure!(trade.quantity==entry.order.native_units(stage.lots)?
-                        &&trade.quote_nanos==stage.price.amount_nanos
+                        &&entry.order.private_stage_price_matches(trade.quote_nanos, stage)
                         &&execution_time_matches(trade.execution_at,stage.execution_at),
                         "private trade differs from retained actual cost stage");
                 }
@@ -830,9 +970,94 @@ impl OrderJournal {
         result
     }
 
+    pub(crate) fn active_execution_venues(&self) -> anyhow::Result<HashSet<VenueOrderId>> {
+        if self.production_instrument.is_none() {
+            return Ok(HashSet::new());
+        }
+        self.pending()
+            .into_iter()
+            .map(|request| {
+                let observation = self
+                    .latest(request)
+                    .context("unknown production order outcome")?;
+                Ok(VenueOrderId::new_checked(&observation.venue_order_id)?)
+            })
+            .collect()
+    }
+
+    fn verify_cost_coverage(
+        entry: &Entry,
+        observation: &BrokerOrderObservation,
+        matched: &MatchedCosts,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            observation.status.is_terminal()
+                && observation.lots_executed > 0
+                && !matched.operation_id.is_empty(),
+            "terminal cost evidence required"
+        );
+        ensure!(
+            matched.bond_cash.is_some() == entry.order.production_bond_nominal().is_some(),
+            "retained cost evidence has an invalid bond cash scope"
+        );
+        if let Some(bond) = matched.bond_cash {
+            bond.dirty()?;
+            let clean = matched.costs.iter().try_fold(0_i128, |sum, cost| {
+                let amount = cost
+                    .stage
+                    .price
+                    .amount_nanos
+                    .checked_mul(i128::from(entry.order.native_units(cost.stage.lots)?))
+                    .context("retained bond clean amount overflow")?;
+                sum.checked_add(amount)
+                    .context("retained bond clean amount overflow")
+            })?;
+            ensure!(
+                clean == bond.clean_nanos,
+                "bond cash disagrees with retained stages"
+            );
+        }
+        let actual = observation
+            .actual_commission
+            .context("actual commission unavailable")?;
+        ensure!(
+            matched.costs.len() == entry.stages.len(),
+            "incomplete cost stage coverage"
+        );
+        let mut seen = HashSet::new();
+        let mut sum = 0_i128;
+        let mut lots = 0_i64;
+        for cost in &matched.costs {
+            ensure!(
+                seen.insert(&cost.stage.trade_id)
+                    && entry.stages.get(&cost.stage.trade_id) == Some(&cost.stage)
+                    && cost.commission.currency == actual.currency,
+                "cost stage identity mismatch"
+            );
+            sum = sum
+                .checked_add(cost.commission.amount_nanos)
+                .context("cost overflow")?;
+            lots = lots.checked_add(cost.stage.lots).context("lot overflow")?;
+        }
+        ensure!(
+            sum == actual.amount_nanos && lots == observation.lots_executed,
+            "cost totals mismatch"
+        );
+        Ok(())
+    }
+
     fn validate(&self, record: &Record) -> anyhow::Result<()> {
         match record {
             Record::Header { .. } => anyhow::bail!("unexpected second journal header"),
+            Record::ExtendProductionScope { instruments } => {
+                self.require_consistent_executions()?;
+                ensure!(self.production_instrument.is_some() && self.rest_spot_baseline.is_some()
+                    && self.pending().is_empty() && self.unconfirmed_replacement.is_none(),
+                    "production scope extension requires a reconciled journal with no active orders");
+                ensure!(!instruments.is_empty() && instruments.windows(2).all(|pair| pair[0] < pair[1])
+                    && instruments.iter().all(|id| !self.production_scope.contains(id)),
+                    "invalid production instrument scope extension");
+            }
             Record::RestSpotBaseline(history) => {
                 self.require_consistent_executions()?;
                 ensure!(
@@ -844,13 +1069,18 @@ impl OrderJournal {
                         && history.executions.iter().all(|execution| {
                             history.orders.contains_key(&execution.operation_id)
                         }),
-                    "invalid sandbox history baseline"
+                    "invalid broker history baseline"
                 );
             }
             Record::Submit(order) => {
                 self.require_consistent_executions()?;
                 order.validate()?;
                 ensure!(order.account() == self.account, "order account mismatch");
+                if self.production_instrument.is_some() {
+                    ensure!(self.rest_spot_baseline.is_some() && self.production_scope.contains(&order.instrument())
+                        && order.instruction() == crate::orders::OrderInstruction::LimitDay,
+                        "production order falls outside the verified journal scope");
+                }
                 ensure!(!self.entries.contains_key(&order.request_id()) &&
                     !self.cancellations.contains_key(&order.request_id()),
                     "request identity already retained; recover instead of resending");
@@ -859,6 +1089,10 @@ impl OrderJournal {
             }
             Record::Replace { target, order } => {
                 self.require_consistent_executions()?;
+                if self.production_instrument.is_some() {
+                    ensure!(self.rest_spot_baseline.is_some() && self.production_scope.contains(&order.instrument()),
+                        "production replacement falls outside the verified journal scope");
+                }
                 ensure!(self.unconfirmed_replacement.is_none() && !self.replacements.contains_key(target),
                     "active or previously replaced request cannot be replaced again");
                 let original = self.entries.get(target).context("unknown replacement target")?;
@@ -887,6 +1121,8 @@ impl OrderJournal {
             }
             Record::AbandonReplace { request_id } => {
                 self.require_consistent_executions()?;
+                ensure!(self.production_instrument.is_none(),
+                    "production order absence does not establish a replacement outcome");
                 ensure!(self.unconfirmed_replacement == Some(*request_id)
                     && self.latest(*request_id).is_none()
                     && !self.private_request_aliases.contains_key(request_id.as_str()),
@@ -950,6 +1186,33 @@ impl OrderJournal {
                 ensure!(review.retained_costs.as_ref() == Some(matched),
                     "independent market cost evidence differs from retained execution");
             }
+            Record::RecheckedProductionAcknowledgement { observations, matched } => {
+                let review = self.delayed_production_acknowledgement_review()?
+                    .context("missing delayed production acknowledgement to recheck")?;
+                let original = &review.retained_observation;
+                let entry = self.entries.get(&review.request_id).context("missing production order")?;
+                let [first, second] = observations.as_ref();
+                for observation in [first, second] {
+                    observation.validate_retained(&review.original_order)?;
+                    observation.follows(original)?;
+                    ensure!(observation.order_date == original.order_date
+                        && observation.stages_complete()
+                        && observation.stages.len() == entry.stages.len()
+                        && observation.stages.iter().all(|stage| entry.stages.get(&stage.trade_id) == Some(stage)),
+                        "independent production execution differs from retained execution");
+                    Self::verify_cost_coverage(entry, observation, matched)?;
+                }
+                ensure!(original.actual_commission.is_none_or(|prior| first.actual_commission
+                    .is_some_and(|verified| prior.currency == verified.currency
+                        && (prior.amount_nanos == 0 || prior == verified))),
+                    "nonzero original commission differs from independent verification");
+                ensure!(first.observed_at > original.observed_at && second.observed_at > first.observed_at,
+                    "production acknowledgement needs two fresh broker observations");
+                ensure!(matched.operation_id == original.venue_order_id, "production fee refers to another order");
+                if let Some(costs) = &review.retained_costs {
+                    ensure!(costs == matched, "independent production cost differs from retained costs");
+                }
+            }
             Record::VerifiedFeeCorrection(evidence) => {
                 ensure!(self.verified_fee_correction.is_none(), "duplicate verified fee correction record");
                 let review = self.execution_conflict_review()?.context("missing original execution conflict")?;
@@ -959,21 +1222,8 @@ impl OrderJournal {
                 self.require_consistent_executions()?;
                 let entry=self.entries.get(request_id).context("unknown cost request")?;
                 let obs=entry.latest.as_ref().context("missing cost observation")?;
-                ensure!(obs.status.is_terminal()&&obs.lots_executed>0&&!matched.operation_id.is_empty(),
-                    "terminal cost evidence required");
-                let actual=obs.actual_commission.context("actual commission unavailable")?;
                 ensure!(entry.costs.is_none(),"cost evidence already retained");
-                ensure!(matched.costs.len()==entry.stages.len(),"incomplete cost stage coverage");
-                let mut seen=HashSet::new();
-                let mut sum=0_i128;
-                let mut lots=0_i64;
-                for cost in &matched.costs{
-                    ensure!(seen.insert(&cost.stage.trade_id)&&entry.stages.get(&cost.stage.trade_id)==Some(&cost.stage)
-                        &&cost.commission.currency==actual.currency,"cost stage identity mismatch");
-                    sum=sum.checked_add(cost.commission.amount_nanos).context("cost overflow")?;
-                    lots=lots.checked_add(cost.stage.lots).context("lot overflow")?;
-                }
-                ensure!(sum==actual.amount_nanos&&lots==obs.lots_executed,"cost totals mismatch");
+                Self::verify_cost_coverage(entry, obs, matched)?;
             }
             Record::PrivateFinancial(observation)=>{
                 observation.validate()?;
@@ -1008,7 +1258,7 @@ impl OrderJournal {
                     ensure!(stream==&state.stream_id&&state.ordinal>*ordinal&&state.received_at>=*received,
                         "private state session chronology mismatch");
                 }
-                if self.is_confirmed_market_stream_observation(state) { return Ok(()); }
+                if self.is_obsolete_private_state(state) { return Ok(()); }
                 if state.provisional {
                     let request = state.request_id.as_deref().context("missing provisional request")?;
                     let (owner, entry) = self.entries.iter()
@@ -1096,6 +1346,9 @@ impl OrderJournal {
     fn install(&mut self, record: Record) {
         match record {
             Record::Header { .. } => {}
+            Record::ExtendProductionScope { instruments } => {
+                self.production_scope.extend(instruments);
+            }
             Record::RestSpotBaseline(history) => {
                 self.rest_spot_baseline = Some(history);
             }
@@ -1133,6 +1386,13 @@ impl OrderJournal {
             Record::RecheckedMarketAcknowledgement { .. } => {
                 self.execution_conflict = None;
             }
+            Record::RecheckedProductionAcknowledgement { observations, matched } => {
+                let [_, latest] = *observations;
+                let entry = self.entries.get_mut(&latest.request_id).expect("validated production order");
+                entry.latest = Some(latest);
+                entry.costs = Some(matched);
+                self.execution_conflict = None;
+            }
             Record::VerifiedFeeCorrection(evidence) => {
                 self.verified_fee_correction = Some(evidence);
             }
@@ -1151,7 +1411,7 @@ impl OrderJournal {
             }
             Record::PrivateState(mut state)=>{
                 self.private_sessions.insert(state.session,(state.stream_id.clone(),state.ordinal,state.received_at));
-                if state.provisional || self.is_confirmed_market_stream_observation(&state) { return; }
+                if state.provisional || self.is_obsolete_private_state(&state) { return; }
                 for fact in &state.trades{
                     self.private_trades.entry((state.instrument_uid.clone(),fact.trade_id.clone()))
                         .or_insert_with(||RetainedTrade{venue_order_id:state.venue_order_id.clone(),
@@ -1241,6 +1501,23 @@ mod tests {
     use crate::orders::tests::prepared;
 
     #[test]
+    fn production_journal_rejects_sandbox_and_out_of_scope_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("production.jsonl");
+        let order = prepared();
+        let symbol = order.instrument();
+        let mut journal = OrderJournal::create_scoped(&path, "account", Some(symbol)).unwrap();
+        assert!(journal.admit_submit(order).is_err());
+        drop(journal);
+        assert!(OrderJournal::reopen(&path, "account").is_err());
+        assert!(
+            OrderJournal::reopen_scoped(&path, "account", Some("OTHER.MOEX".parse().unwrap()))
+                .is_err()
+        );
+        assert!(OrderJournal::reopen_scoped(&path, "account", Some(symbol)).is_ok());
+    }
+
+    #[test]
     fn delayed_market_acknowledgement_keeps_confirmed_fill_and_fee() {
         use crate::{orders::{BrokerOrderStatus, OrderInstruction, tests::fixture}, reports::AllocatedTradeCost};
         use nautilus_model::{enums::OrderSide, financial::ExactMoney};
@@ -1265,7 +1542,12 @@ mod tests {
             stages: vec![stage.clone()], observed_at: 15_u64.into(), order_date: Some(13_u64.into()),
         };
         let matched = MatchedCosts {
-            operation_id: "venue".into(), costs: vec![AllocatedTradeCost { stage, commission: fee }],
+            bond_cash: None,
+            operation_id: "venue".into(),
+            costs: vec![AllocatedTradeCost {
+                stage,
+                commission: fee,
+            }],
         };
         let ack = PrivateOrderState {
             session: UUID4::new(), ordinal: 1, stream_id: "orders".into(), account: "account".into(),
@@ -1328,7 +1610,255 @@ mod tests {
     }
 
     #[test]
-    fn replacement_identity_survives_lost_reply_and_reopen() {
+    fn production_scope_extends_an_existing_journal_without_replacing_its_history() {
+        use nautilus_model::enums::OrderSide;
+        use rust_decimal::Decimal;
+
+        use crate::orders::{BrokerOrderStatus, OrderInstruction, tests::fixture};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("expand.jsonl");
+        let original = prepared();
+        let first = original.instrument();
+        let (mut verified, mut terms) = fixture();
+        let fund: InstrumentId = "FUND.MOEX".parse().unwrap();
+        verified.manifest.mapping.instrument = fund;
+        verified.manifest.mapping.uid = "fund-uid".into();
+        verified.manifest.family = crate::provider::InstrumentFamily::Fund;
+        terms.instrument = fund;
+        let additional = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("additional"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(10),
+            Some(Decimal::from(100)),
+            15_u64.into(),
+            5,
+        )
+        .unwrap();
+        let scope = HashSet::from([first, fund]);
+        let mut journal = OrderJournal::create_scoped(&path, "account", Some(first)).unwrap();
+        assert!(journal.extend_production_scope(&scope).is_err());
+        journal
+            .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                bond_coupons: vec![],
+                account: "account".into(),
+                opened_at: 1_u64.into(),
+                as_of: 10_u64.into(),
+                cash_nanos: 100_000_000_000,
+                positions: HashMap::new(),
+                executions: vec![],
+                orders: HashMap::new(),
+            })
+            .unwrap();
+        assert!(journal.admit_submit(additional.clone()).is_err());
+        journal.admit_submit(original.clone()).unwrap();
+        assert!(journal.extend_production_scope(&scope).is_err());
+        journal
+            .observe(BrokerOrderObservation {
+                request_id: original.request_id(),
+                venue_order_id: "original-venue".into(),
+                status: BrokerOrderStatus::Cancelled,
+                lots_requested: original.lots(),
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 13_u64.into(),
+                order_date: Some(12_u64.into()),
+            })
+            .unwrap();
+        drop(journal);
+        let original_bytes = std::fs::read(&path).unwrap();
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", Some(first)).unwrap();
+        journal.extend_production_scope(&scope).unwrap();
+        assert_eq!(journal.production_scope(), &scope);
+        let extended = std::fs::read(&path).unwrap();
+        assert!(extended.starts_with(&original_bytes));
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", Some(first)).unwrap();
+        journal.extend_production_scope(&scope).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), extended);
+        journal.admit_submit(additional.clone()).unwrap();
+        assert_eq!(
+            journal.request_for_client(original.client_order_id()),
+            Some(original.request_id())
+        );
+        assert_eq!(journal.pending(), vec![additional.request_id()]);
+        assert!(OrderJournal::reopen_scoped(&path, "account", Some(fund)).is_err());
+        drop(journal);
+        assert!(OrderJournal::reopen_scoped(&path, "account", Some(fund)).is_err());
+    }
+
+    #[test]
+    fn delayed_production_acknowledgement_reconciles_exact_sale_and_posted_fee() {
+        use nautilus_model::{enums::OrderSide, financial::ExactMoney};
+        use rust_decimal::Decimal;
+
+        use crate::{
+            orders::{BrokerOrderStatus, OrderInstruction, tests::fixture},
+            reports::AllocatedTradeCost,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("production-ack.jsonl");
+        let (instrument, terms) = fixture();
+        let request = UUID4::new();
+        let order = PreparedOrder::prepare(
+            "account",
+            request,
+            ClientOrderId::from("production-sale"),
+            &instrument,
+            &terms,
+            OrderSide::Sell,
+            OrderInstruction::LimitDay,
+            Decimal::from(10),
+            Some("100.25".parse().unwrap()),
+            12_u64.into(),
+            5,
+        )
+        .unwrap();
+        let scope = Some(order.instrument());
+        let cash = |amount_nanos| ExactMoney {
+            currency: "RUB".parse().unwrap(),
+            amount_nanos,
+        };
+        let stage = BrokerFillStage {
+            trade_id: "trade".into(),
+            lots: 1,
+            price: cash(100_250_000_000),
+            execution_at: 13_u64.into(),
+        };
+        let filled = BrokerOrderObservation {
+            request_id: request,
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Filled,
+            lots_requested: 1,
+            lots_executed: 1,
+            actual_commission: Some(cash(0)),
+            stages: vec![stage.clone()],
+            observed_at: 15_u64.into(),
+            order_date: Some(13_u64.into()),
+        };
+        let ack = PrivateOrderState {
+            session: UUID4::new(),
+            ordinal: 1,
+            stream_id: "orders".into(),
+            account: "account".into(),
+            venue_order_id: "venue".into(),
+            request_id: Some(request.to_string()),
+            instrument_uid: order.uid().into(),
+            side: OrderSide::Sell,
+            status: BrokerOrderStatus::New,
+            order_type: 1,
+            time_in_force: 1,
+            lot_size: 10,
+            requested: 1,
+            executed: 0,
+            left: 1,
+            cancelled: 0,
+            created_at: filled.order_date,
+            completion_at: None,
+            received_at: 16_u64.into(),
+            trades: vec![],
+            provisional: false,
+        };
+        let mut journal = OrderJournal::create_scoped(&path, "account", scope).unwrap();
+        journal
+            .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                bond_coupons: vec![],
+                account: "account".into(),
+                opened_at: 1_u64.into(),
+                as_of: 11_u64.into(),
+                cash_nanos: 100_000_000_000,
+                positions: HashMap::from([(order.instrument(), Decimal::from(10))]),
+                executions: vec![],
+                orders: HashMap::new(),
+            })
+            .unwrap();
+        journal.admit_submit(order).unwrap();
+        journal.observe(filled.clone()).unwrap();
+        journal.observe_private_state(ack.clone()).unwrap();
+        assert_eq!(journal.latest(request), Some(&filled));
+        assert!(journal.private_state("venue").is_none());
+        let wrong_date = PrivateOrderState {
+            created_at: Some(12_u64.into()),
+            ..ack.clone()
+        };
+        assert!(!journal.is_delayed_production_acknowledgement(&wrong_date));
+        assert!(
+            journal
+                .quarantine_execution_conflict(ExecutionConflictEvidence::PrivateState(
+                    PrivateOrderState { ordinal: 2, ..ack }
+                ),)
+                .is_err()
+        );
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+        assert!(
+            journal
+                .delayed_production_acknowledgement_review()
+                .unwrap()
+                .is_some()
+        );
+        let fee = cash(160_000_000);
+        let first = BrokerOrderObservation {
+            observed_at: 18_u64.into(),
+            actual_commission: Some(fee),
+            ..filled
+        };
+        let second = BrokerOrderObservation {
+            observed_at: 19_u64.into(),
+            ..first.clone()
+        };
+        let matched = MatchedCosts {
+            bond_cash: None,
+            operation_id: "venue".into(),
+            costs: vec![AllocatedTradeCost {
+                stage,
+                commission: fee,
+            }],
+        };
+        let mut wrong_stage = second.clone();
+        wrong_stage.stages[0].price.amount_nanos += 1;
+        assert!(
+            journal
+                .retain_rechecked_production_acknowledgement(
+                    [first.clone(), wrong_stage],
+                    matched.clone()
+                )
+                .is_err()
+        );
+        assert!(
+            journal
+                .retain_rechecked_production_acknowledgement(
+                    [first.clone(), second.clone()],
+                    MatchedCosts {
+                        operation_id: "other".into(),
+                        ..matched.clone()
+                    }
+                )
+                .is_err()
+        );
+        journal
+            .retain_rechecked_production_acknowledgement([first, second.clone()], matched.clone())
+            .unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+        assert!(journal.require_consistent_executions().is_ok());
+        assert_eq!(journal.latest(request), Some(&second));
+        assert_eq!(journal.matched_costs(request), Some(&matched));
+    }
+
+    #[rstest::rstest]
+    #[case::sandbox(false)]
+    #[case::production(true)]
+    fn replacement_identity_survives_lost_reply_and_reopen(#[case] production: bool) {
         use crate::orders::{BrokerOrderStatus, OrderInstruction, tests::fixture};
         use nautilus_model::enums::OrderSide;
         use rust_decimal::Decimal;
@@ -1349,7 +1879,22 @@ mod tests {
             lots_requested: 2, lots_executed: 0, actual_commission: None, stages: vec![],
             observed_at: 13_u64.into(), order_date: Some(12_u64.into()),
         };
-        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let scope = production.then(|| original.instrument());
+        let mut journal = OrderJournal::create_scoped(&path, "account", scope).unwrap();
+        if production {
+            journal
+                .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                    bond_coupons: vec![],
+                    account: "account".into(),
+                    opened_at: 1_u64.into(),
+                    as_of: 10_u64.into(),
+                    cash_nanos: 100_000_000_000,
+                    positions: HashMap::new(),
+                    executions: vec![],
+                    orders: HashMap::new(),
+                })
+                .unwrap();
+        }
         journal.admit_submit(original.clone()).unwrap();
         journal.observe(original_new.clone()).unwrap();
         let private = PrivateOrderState {
@@ -1366,16 +1911,26 @@ mod tests {
         assert_eq!(wire["idempotencyKey"], b.to_string());
         assert_eq!(wire["orderId"], original_new.venue_order_id);
         assert_eq!(wire["orderIdType"], "ORDER_ID_TYPE_EXCHANGE");
+        assert_eq!(wire["confirmMarginTrade"], false);
         journal.admit_replace(a, replacement.clone()).unwrap();
         assert!(journal.admit_replace(a, replacement).is_err());
         assert!(journal.confirm_replace(b).is_err());
         drop(journal);
 
-        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
         assert_eq!(journal.unconfirmed_replacement(), Some(b));
         assert_eq!(journal.request_for_client(original.client_order_id()), Some(a));
         assert_eq!(journal.requests(), vec![a]);
         assert_eq!(journal.pending().len(), 2);
+        if production {
+            assert!(
+                journal
+                    .abandon_replace(b)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("absence")
+            );
+        }
         let mut original_cancelled = original_new.clone();
         original_cancelled.status = BrokerOrderStatus::Cancelled;
         original_cancelled.observed_at = 17_u64.into();
@@ -1399,7 +1954,7 @@ mod tests {
         journal.confirm_replace(b).unwrap();
         drop(journal);
 
-        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        let journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
         assert_eq!(journal.unconfirmed_replacement(), None);
         assert_eq!(journal.requests(), vec![b]);
         assert_eq!(journal.pending(), vec![b]);
@@ -1467,7 +2022,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_actual_costs_are_idempotent_and_immutable_after_restart(){
+    fn retained_actual_costs_are_idempotent_and_immutable_after_restart() {
         use crate::orders::BrokerOrderStatus;
         use crate::reports::AllocatedTradeCost;
         use nautilus_model::financial::ExactMoney;
@@ -1484,7 +2039,7 @@ mod tests {
             actual_commission:Some(money(7)),stages:vec![stage.clone()],
             observed_at:13_u64.into(),order_date:Some(11_u64.into())};
         journal.observe(obs.clone()).unwrap();
-        let matched=MatchedCosts{operation_id:"operation".into(),
+        let matched=MatchedCosts{bond_cash: None, operation_id:"operation".into(),
             costs:vec![AllocatedTradeCost{stage,commission:money(7)}]};
         journal.retain_costs(order.request_id(),matched.clone()).unwrap();
         journal.retain_costs(order.request_id(),matched.clone()).unwrap();

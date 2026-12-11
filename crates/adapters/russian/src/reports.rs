@@ -85,18 +85,19 @@ struct Trades {
     #[serde(default)] trades: Vec<Trade>,
 }
 #[derive(Deserialize)]
-#[serde(rename_all="camelCase")]
+#[serde(rename_all = "camelCase")]
 struct Operation {
     id: String,
     broker_account_id: String,
     instrument_uid: String,
     position_uid: String,
-    #[serde(rename="type")] operation_type: String,
+    #[serde(rename = "type")]
+    operation_type: String,
     state: String,
     quantity: Value,
     quantity_done: Value,
     quantity_rest: Option<Value>,
-    commission: WireMoney,
+    commission: Option<WireMoney>,
     payment: Option<WireMoney>,
     accrued_int: Option<WireMoney>,
     trades_info: Trades,
@@ -173,7 +174,10 @@ pub fn sandbox_execution(
         "sandbox operation trade chronology or quantity mismatch",
     );
     let fee = observation.actual_commission.context("order commission missing")?;
-    let reported_fee = op.commission.exact()?;
+    let reported_fee = op
+        .commission
+        .context("operation commission missing")?
+        .exact()?;
     ensure!(
         fee.currency == terms.money.currency && fee.amount_nanos >= 0
             && fee.currency == reported_fee.currency && fee.amount_nanos == -reported_fee.amount_nanos,
@@ -274,25 +278,62 @@ pub struct AllocatedTradeCost {
 pub struct MatchedCosts {
     pub operation_id: String,
     pub costs: Vec<AllocatedTradeCost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bond_cash: Option<BondTradeCash>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct BondTradeCash {
+    pub clean_nanos: i128,
+    pub accrued_nanos: i128,
+}
+
+impl BondTradeCash {
+    pub(crate) fn dirty(self) -> anyhow::Result<i128> {
+        ensure!(
+            self.clean_nanos > 0 && self.accrued_nanos >= 0,
+            "invalid bond cash components"
+        );
+        self.clean_nanos
+            .checked_add(self.accrued_nanos)
+            .context("dirty bond cash overflow")
+    }
 }
 
 fn allocate(total: i128, stages: &[BrokerFillStage]) -> anyhow::Result<Vec<i128>> {
+    let weights: Vec<_> = stages
+        .iter()
+        .map(|stage| (stage.trade_id.as_str(), stage.lots))
+        .collect();
+    allocate_execution_commission(total, &weights)
+}
+
+pub(crate) fn allocate_execution_commission(
+    total: i128,
+    stages: &[(&str, i64)],
+) -> anyhow::Result<Vec<i128>> {
     ensure!(!stages.is_empty(),"no actual execution stages");
-    let weight = stages.iter().try_fold(0_u128, |a,s|
-        a.checked_add(u128::try_from(s.lots)?).context("lot total overflow"))?;
+    let weight = stages.iter().try_fold(0_u128, |a, (_, units)| {
+        a.checked_add(u128::try_from(*units)?)
+            .context("execution weight overflow")
+    })?;
     ensure!(weight>0,"zero allocation weight");
     let magnitude=total.unsigned_abs();
     let mut result=Vec::with_capacity(stages.len());
     let mut ranking=Vec::with_capacity(stages.len());
     let mut allocated=0_u128;
-    for (i,s) in stages.iter().enumerate() {
-        let numerator=magnitude.checked_mul(u128::try_from(s.lots)?).context("allocation overflow")?;
+    for (i, (_, units)) in stages.iter().enumerate() {
+        let numerator = magnitude
+            .checked_mul(u128::try_from(*units)?)
+            .context("allocation overflow")?;
         let floor=numerator/weight;
         allocated=allocated.checked_add(floor).context("allocation overflow")?;
         result.push(floor);
         ranking.push((i,numerator%weight));
     }
-    ranking.sort_unstable_by(|(a,ar),(b,br)| br.cmp(ar).then_with(||stages[*a].trade_id.cmp(&stages[*b].trade_id)));
+    ranking.sort_unstable_by(|(a, ar), (b, br)| {
+        br.cmp(ar).then_with(|| stages[*a].0.cmp(stages[*b].0))
+    });
     let residual=usize::try_from(magnitude.checked_sub(allocated).context("allocation exceeds total")?)?;
     ensure!(residual<=ranking.len(),"invalid allocation remainder");
     for (i,_) in ranking.into_iter().take(residual) { result[i]+=1; }
@@ -362,16 +403,57 @@ pub(crate) fn verify_sandbox_fee_debit(row: &Value, expected: ExactMoney) -> any
 /// in an operation is native units, while OrderState stages are documented lots.
 /// Any sandbox dialect mismatch is refused, never guessed. Aggregate costs must
 /// agree exactly with actual executed_commission from order state.
-pub fn match_terminal_costs(order: &PreparedOrder, obs: &BrokerOrderObservation,
-    stages: &[BrokerFillStage], verified: &VerifiedInstrument, operation: Value)
-    -> anyhow::Result<MatchedCosts> {
+pub fn match_terminal_costs(
+    order: &PreparedOrder,
+    obs: &BrokerOrderObservation,
+    stages: &[BrokerFillStage],
+    verified: &VerifiedInstrument,
+    operation: Value,
+) -> anyhow::Result<MatchedCosts> {
+    match_terminal_costs_at_precision(order, obs, stages, verified, operation, false, false)
+}
+
+pub(crate) fn verify_production_fund_commission_waiver(order_state: &Value) -> anyhow::Result<()> {
+    for field in [
+        "initialCommission",
+        "executedCommission",
+        "serviceCommission",
+    ] {
+        let money: WireMoney = serde_json::from_value(
+            order_state
+                .get(field)
+                .with_context(|| format!("broker did not report {field}"))?
+                .clone(),
+        )?;
+        let exact = money.exact()?;
+        ensure!(
+            exact.currency == nautilus_model::types::Currency::RUB() && exact.amount_nanos == 0,
+            "broker did not confirm a zero fund commission"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn match_terminal_costs_at_precision(
+    order: &PreparedOrder,
+    obs: &BrokerOrderObservation,
+    stages: &[BrokerFillStage],
+    verified: &VerifiedInstrument,
+    operation: Value,
+    production: bool,
+    waived_fund_commission: bool,
+) -> anyhow::Result<MatchedCosts> {
     obs.validate_retained(order)?;
     ensure!(obs.status.is_terminal() && obs.lots_executed>0,"terminal filled prefix required");
-    ensure!(matches!(verified.manifest.family,InstrumentFamily::Share|InstrumentFamily::Fund)
+    let bond = production
+        && order.production_bond_nominal().is_some()
+        && verified.manifest.family == InstrumentFamily::Bond;
+    ensure!((matches!(verified.manifest.family,InstrumentFamily::Share|InstrumentFamily::Fund) || bond)
         && verified.manifest.mapping.instrument==order.instrument()
         && verified.manifest.mapping.uid==order.uid(),"spot instrument authority required");
     let op:Operation=serde_json::from_value(operation)?;
-    ensure!(!op.id.is_empty() && op.broker_account_id==order.account() && op.instrument_uid==order.uid()
+    ensure!(!op.id.is_empty() && (!bond || op.id == obs.venue_order_id)
+        && op.broker_account_id==order.account() && op.instrument_uid==order.uid()
         && op.position_uid==verified.manifest.position_uid
         && op.state=="OPERATION_STATE_EXECUTED"
         && op.operation_type==match order.side() {OrderSide::Buy=>"OPERATION_TYPE_BUY",OrderSide::Sell=>"OPERATION_TYPE_SELL"},
@@ -392,12 +474,67 @@ pub fn match_terminal_costs(order: &PreparedOrder, obs: &BrokerOrderObservation,
     for row in op.trades_info.trades {
         let stage=indexed.get(row.num.as_str()).context("operation trade not retained")?;
         ensure!(matched.insert(row.num.clone()) && integer(&row.quantity)?==order.native_units(stage.lots)?
-            && row.price.exact()?==stage.price && try_datetime_to_unix_nanos(row.date)?==stage.execution_at,
+            && row.price.exact()?==stage.price && crate::orders::operation_trade_time_matches(
+                try_datetime_to_unix_nanos(row.date)?, stage.execution_at, production),
             "operation trade identity, quantity, price or timestamp mismatch");
     }
     ensure!(matched.len()==indexed.len(),"operation trades incomplete");
-    let reported = op.commission.exact()?;
+    let bond_cash = if bond {
+        let rub = nautilus_model::types::Currency::RUB();
+        let clean_nanos = stages.iter().try_fold(0_i128, |sum, stage| {
+            ensure!(
+                stage.price.currency == rub,
+                "non-RUB bond execution consideration"
+            );
+            let amount = stage
+                .price
+                .amount_nanos
+                .checked_mul(i128::from(order.native_units(stage.lots)?))
+                .context("bond clean consideration overflow")?;
+            sum.checked_add(amount)
+                .context("bond clean consideration overflow")
+        })?;
+        let accrued = op
+            .accrued_int
+            .context("bond operation omitted accrued interest")?
+            .exact()?;
+        let payment = op
+            .payment
+            .context("bond operation omitted total payment")?
+            .exact()?;
+        let cash = BondTradeCash {
+            clean_nanos,
+            accrued_nanos: accrued.amount_nanos,
+        };
+        let dirty = cash.dirty()?;
+        ensure!(
+            accrued.currency == rub
+                && payment.currency == rub
+                && payment.amount_nanos
+                    == if order.side() == OrderSide::Buy {
+                        -dirty
+                    } else {
+                        dirty
+                    },
+            "bond operation payment disagrees with clean price and accrued interest"
+        );
+        Some(cash)
+    } else {
+        None
+    };
     let actual = obs.actual_commission.context("actual aggregate commission unavailable")?;
+    let reported = match op.commission {
+        Some(commission) => commission.exact()?,
+        None if production
+            && waived_fund_commission
+            && verified.manifest.family == InstrumentFamily::Fund
+            && actual.currency == nautilus_model::types::Currency::RUB()
+            && actual.amount_nanos == 0 =>
+        {
+            actual
+        }
+        None => anyhow::bail!("operation commission missing"),
+    };
     ensure!(
         reported.currency == actual.currency
             && (reported.amount_nanos == actual.amount_nanos
@@ -405,7 +542,7 @@ pub fn match_terminal_costs(order: &PreparedOrder, obs: &BrokerOrderObservation,
         "actual aggregate commission mismatch"
     );
     let allocations=allocate(actual.amount_nanos,stages)?;
-    Ok(MatchedCosts { operation_id:op.id, costs:stages.iter().cloned().zip(allocations)
+    Ok(MatchedCosts { operation_id:op.id, bond_cash, costs:stages.iter().cloned().zip(allocations)
         .map(|(stage,amount_nanos)|AllocatedTradeCost{stage,commission:ExactMoney{currency:actual.currency,amount_nanos}}).collect() })
 }
 
@@ -460,10 +597,14 @@ pub fn verify_execution_prefix_extension(previous: &[BrokerFillStage],
 ///
 /// # Errors
 /// Rejects missing or extra trades, inconsistent quantity, quote or timestamp.
-pub fn verify_private_spot(order:&PreparedOrder, stages:&[BrokerFillStage],
-    private:&[crate::private_stream::PrivateTrade], verified:&VerifiedInstrument)
-    ->anyhow::Result<()>{
-    ensure!(matches!(verified.manifest.family,InstrumentFamily::Share|InstrumentFamily::Fund)
+pub fn verify_private_spot(
+    order: &PreparedOrder,
+    stages: &[BrokerFillStage],
+    private: &[crate::private_stream::PrivateTrade],
+    verified: &VerifiedInstrument,
+) -> anyhow::Result<()> {
+    ensure!((matches!(verified.manifest.family,InstrumentFamily::Share|InstrumentFamily::Fund)
+        || verified.manifest.family == InstrumentFamily::Bond && order.production_bond_nominal().is_some())
         &&verified.manifest.mapping.instrument==order.instrument()
         &&verified.manifest.mapping.uid==order.uid(),"private spot comparison requires verified spot identity");
     ensure!(private.len()==stages.len()&&!private.is_empty(),"private execution coverage incomplete");
@@ -474,7 +615,7 @@ pub fn verify_private_spot(order:&PreparedOrder, stages:&[BrokerFillStage],
     for trade in private{
         let stage=by_id.remove(trade.trade_id.as_str()).context("private trade missing from unary stages")?;
         ensure!(trade.quantity==order.native_units(stage.lots)?
-            &&trade.quote_nanos==stage.price.amount_nanos
+            &&order.private_stage_price_matches(trade.quote_nanos, stage)
             &&crate::private_stream::execution_time_matches(trade.execution_at,stage.execution_at),
             "private and unary execution facts disagree");
     }
@@ -488,13 +629,18 @@ pub fn verify_private_spot(order:&PreparedOrder, stages:&[BrokerFillStage],
 ///
 /// # Errors
 /// Rejects unverified instrument identity, incomplete stages or fee conflicts.
-pub fn execution_fill_facts(account: AccountId, order: &PreparedOrder,
-    obs: &BrokerOrderObservation, stages: &[BrokerFillStage],
-    verified: &VerifiedInstrument, matched: Option<&MatchedCosts>)
-    -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
+pub fn execution_fill_facts(
+    account: AccountId,
+    order: &PreparedOrder,
+    obs: &BrokerOrderObservation,
+    stages: &[BrokerFillStage],
+    verified: &VerifiedInstrument,
+    matched: Option<&MatchedCosts>,
+) -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
     use nautilus_model::reports::{ExecutionFillFact, FillCommission};
     verify_execution_prefix(order, obs, stages)?;
-    ensure!(matches!(verified.manifest.family, InstrumentFamily::Share | InstrumentFamily::Fund)
+    ensure!((matches!(verified.manifest.family, InstrumentFamily::Share | InstrumentFamily::Fund)
+        || verified.manifest.family == InstrumentFamily::Bond && order.production_bond_nominal().is_some())
         && verified.manifest.mapping.instrument == order.instrument()
         && verified.manifest.mapping.uid == order.uid(), "spot execution identity mismatch");
     let mut final_fees = HashMap::new();
@@ -511,7 +657,7 @@ pub fn execution_fill_facts(account: AccountId, order: &PreparedOrder,
     let mut facts = Vec::with_capacity(stages.len());
     for stage in stages {
         let trade_id = TradeId::new_checked(&stage.trade_id)?;
-        let px = Decimal::try_from_i128_with_scale(stage.price.amount_nanos, 9)?;
+        let px = order.native_stage_quote(stage.price)?;
         let commission = final_fees.get(&trade_id).copied()
             .map_or(FillCommission::Unknown, FillCommission::Final);
         let fact = ExecutionFillFact {
@@ -532,8 +678,12 @@ pub fn execution_fill_facts(account: AccountId, order: &PreparedOrder,
 
 /// Convert matched spot trade facts into native FillReports without silently
 /// rounding the allocated fees or assigning a guessed maker/taker side.
-pub fn fill_reports(account: AccountId, order:&PreparedOrder, obs:&BrokerOrderObservation,
-    matched:&MatchedCosts) -> anyhow::Result<Vec<FillReport>> {
+pub fn fill_reports(
+    account: AccountId,
+    order: &PreparedOrder,
+    obs: &BrokerOrderObservation,
+    matched: &MatchedCosts,
+) -> anyhow::Result<Vec<FillReport>> {
     obs.validate_retained(order)?;
     ensure!(obs.status.is_terminal() && !matched.operation_id.is_empty(),"terminal cost proof required");
     let actual=obs.actual_commission.context("actual fee unavailable")?;
@@ -548,7 +698,7 @@ pub fn fill_reports(account: AccountId, order:&PreparedOrder, obs:&BrokerOrderOb
             && cost.commission.currency==actual.currency,"invalid matched cost");
         lots=lots.checked_add(stage.lots).context("lot overflow")?;
         fee=fee.checked_add(cost.commission.amount_nanos).context("fee overflow")?;
-        let px=Decimal::try_from_i128_with_scale(stage.price.amount_nanos,9)?;
+        let px=order.native_stage_quote(stage.price)?;
         let fee_decimal=Decimal::try_from_i128_with_scale(cost.commission.amount_nanos,9)?;
         reports.push(FillReport::new(account,order.instrument(),VenueOrderId::new_checked(&obs.venue_order_id)?,
             TradeId::new_checked(&stage.trade_id)?,order.side(),quantity(order,stage.lots)?,
@@ -609,6 +759,78 @@ mod tests {
         let fee = observation.actual_commission.unwrap();
         assert!(verify_sandbox_fee_debit(&json!({"payment":{"currency":"rub","units":"-1"}}), fee).is_ok());
         assert!(verify_sandbox_fee_debit(&json!({"payment":{"currency":"rub","units":"-2"}}), fee).is_err());
+    }
+
+    #[test]
+    fn production_fund_zero_commission_needs_independent_order_evidence() {
+        use serde_json::json;
+
+        let order = crate::orders::tests::prepared();
+        let (mut verified, _) = crate::orders::tests::fixture();
+        verified.manifest.family = InstrumentFamily::Fund;
+        let zero = json!({"currency": "rub", "units": "0", "nano": 0});
+        let state = json!({
+            "orderId": "venue", "orderRequestId": order.request_id().to_string(),
+            "instrumentUid": "uid", "executionReportStatus": "EXECUTION_REPORT_STATUS_FILL",
+            "lotsRequested": "2", "lotsExecuted": "2", "direction": "ORDER_DIRECTION_BUY",
+            "orderType": "ORDER_TYPE_LIMIT", "initialCommission": zero.clone(),
+            "executedCommission": zero.clone(), "serviceCommission": zero.clone(),
+            "stages": [{"tradeId": "trade", "quantity": "2", "price": {"currency": "rub", "units": "100"},
+                "executionTime": "1970-01-01T00:00:00.000000012Z"}],
+        });
+        let obs = BrokerOrderObservation::decode(&order, state.clone(), 20_u64.into()).unwrap();
+        let operation = json!({
+            "id": "venue", "brokerAccountId": "account", "instrumentUid": "uid",
+            "positionUid": "pos", "state": "OPERATION_STATE_EXECUTED", "type": "OPERATION_TYPE_BUY",
+            "quantity": "20", "quantityDone": "20",
+            "tradesInfo": {"trades": [{
+                "num": "trade", "date": "1970-01-01T00:00:00.000000012Z",
+                "quantity": "20", "price": {"currency": "rub", "units": "100"}
+            }]}
+        });
+        verify_production_fund_commission_waiver(&state).unwrap();
+        let mut pending = state;
+        pending["initialCommission"]["nano"] = json!(160_000_000);
+        assert!(verify_production_fund_commission_waiver(&pending).is_err());
+        pending.as_object_mut().unwrap().remove("serviceCommission");
+        pending["initialCommission"] = zero;
+        assert!(verify_production_fund_commission_waiver(&pending).is_err());
+        assert!(
+            match_terminal_costs_at_precision(
+                &order,
+                &obs,
+                &obs.stages,
+                &verified,
+                operation.clone(),
+                true,
+                false,
+            )
+            .is_err()
+        );
+        let costs = match_terminal_costs_at_precision(
+            &order,
+            &obs,
+            &obs.stages,
+            &verified,
+            operation.clone(),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(costs.costs[0].commission.amount_nanos, 0);
+        verified.manifest.family = InstrumentFamily::Share;
+        assert!(
+            match_terminal_costs_at_precision(
+                &order,
+                &obs,
+                &obs.stages,
+                &verified,
+                operation,
+                true,
+                true,
+            )
+            .is_err()
+        );
     }
 
     #[test]
