@@ -198,6 +198,23 @@ impl Position {
             instrument.instrument_class() != InstrumentClass::Bond,
             "bond position requires dated clean/accrued settlement basis",
         )?;
+        Self::new_from_fill(instrument, fill)
+    }
+
+    /// Create a bond quantity and fee mirror for an independently settled broker fill.
+    /// Monetary valuation remains with the reported cash and dated bond ledger.
+    ///
+    /// # Errors
+    /// Rejects a non-bond, a short opening or invalid fill identity.
+    pub fn from_reported_bond_fill(instrument: &InstrumentAny, fill: OrderFilled) -> CorrectnessResult<Self> {
+        check_predicate_true(
+            instrument.instrument_class() == InstrumentClass::Bond && fill.order_side == OrderSide::Buy,
+            "reported bond position must open long",
+        )?;
+        Self::new_from_fill(instrument, fill)
+    }
+
+    fn new_from_fill(instrument: &InstrumentAny, fill: OrderFilled) -> CorrectnessResult<Self> {
         Self::check_fill_instrument(instrument.id(), "instrument.id()", &fill)?;
         let position_id = Self::fill_position_id(&fill)?;
 
@@ -1125,6 +1142,9 @@ impl Position {
         last_qty: Decimal,
     ) -> CorrectnessResult<()> {
         check_predicate_true(last_qty > Decimal::ZERO, "fill quantity must be positive")?;
+        if self.instrument_class == InstrumentClass::Bond {
+            return self.apply_reported_bond_quantity(fill, last_px, last_qty);
+        }
         let prior_qty = self.signed_qty.abs();
         let increases = self.signed_qty.is_zero()
             || (self.signed_qty > Decimal::ZERO) == (fill.order_side == OrderSide::Buy);
@@ -1172,6 +1192,33 @@ impl Position {
 
         *cumulative = quantity_add(*cumulative, qty, self.size_precision)?;
 
+        Ok(())
+    }
+
+    fn apply_reported_bond_quantity(
+        &mut self, fill: &OrderFilled, clean_quote: Decimal, native_qty: Decimal,
+    ) -> CorrectnessResult<()> {
+        let quote_quantity = mul_rounded(clean_quote, native_qty)?;
+        match fill.order_side {
+            OrderSide::Buy => {
+                self.buy_qty = quantity_add(self.buy_qty, fill.last_qty, self.size_precision)?;
+                self.signed_qty = add(self.signed_qty, native_qty)?;
+                self.cost_open = add(self.cost_open, quote_quantity)?;
+                self.avg_px_open = div(self.cost_open, self.signed_qty)?;
+            }
+            OrderSide::Sell => {
+                check_predicate_true(native_qty <= self.signed_qty, "reported bond sale would open a short")?;
+                let remaining_cost = if native_qty == self.signed_qty { Decimal::ZERO } else {
+                    mul_rounded(self.avg_px_open, sub(self.signed_qty, native_qty)?)?
+                };
+                self.cost_open = remaining_cost;
+                self.sell_qty = quantity_add(self.sell_qty, fill.last_qty, self.size_precision)?;
+                self.signed_qty = sub(self.signed_qty, native_qty)?;
+                self.qty_closed = add(self.qty_closed, native_qty)?;
+                self.cost_close = add(self.cost_close, quote_quantity)?;
+                self.avg_px_close = Some(div(self.cost_close, self.qty_closed)?);
+            }
+        }
         Ok(())
     }
 
@@ -2466,6 +2513,7 @@ impl Position {
     ///
     /// Returns an error if inverse prices are invalid, precision is unsupported, or arithmetic overflows.
     pub fn try_realized_pnl(&self, last: Price, quantity: Quantity) -> CorrectnessResult<Money> {
+        check_predicate_true(self.instrument_class != InstrumentClass::Bond, "bond PnL requires dated settlement terms")?;
         let qty = qty(quantity)?.min(self.signed_qty.abs());
         if qty.is_zero() {
             return Ok(Money::zero(self.settlement_currency));
@@ -2506,6 +2554,7 @@ impl Position {
         avg_px_close: Decimal,
         quantity: Quantity,
     ) -> CorrectnessResult<Money> {
+        check_predicate_true(self.instrument_class != InstrumentClass::Bond, "bond PnL requires dated settlement terms")?;
         let qty = qty(quantity)?.min(self.signed_qty.abs());
         if qty.is_zero() {
             return Ok(Money::zero(self.settlement_currency));
@@ -2563,6 +2612,7 @@ impl Position {
     }
 
     fn unrealized_decimal(&self, last: Price) -> CorrectnessResult<Decimal> {
+        check_predicate_true(self.instrument_class != InstrumentClass::Bond, "bond PnL requires dated settlement terms")?;
         if self.side == PositionSide::Flat {
             return Ok(Decimal::ZERO);
         }

@@ -983,6 +983,7 @@ impl LiveNode {
                 .find(|client| client.client_id() == client_id)
                 .ok_or_else(|| anyhow::anyhow!("Execution client {client_id} has no live handle"))?
                 .clone();
+            let bond_client = client.clone();
             let client = Box::new(client);
             let client = ExecutionClientAdapter::new(client);
 
@@ -1014,6 +1015,16 @@ impl LiveNode {
                     cache.add_position_without_order(position, client.oms_type())?;
                 }
                 cache.add_account(opening.account)?;
+            }
+
+            if let Some(instrument) = bond_client.reported_bond_instrument() {
+                let mut risk = self.kernel.risk_engine.borrow_mut();
+                if !risk.has_bond_submit_route(instrument) {
+                    risk.register_bond_submit_route(instrument, std::rc::Rc::new(move |risk, cmd| {
+                        let economics = bond_client.reported_bond_order_economics(cmd)?;
+                        risk.submit_reported_bond(cmd, bond_client.client_id(), bond_client.account_id(), economics)
+                    }))?;
+                }
             }
 
             // A refreshed retained-order journal is useful evidence, but

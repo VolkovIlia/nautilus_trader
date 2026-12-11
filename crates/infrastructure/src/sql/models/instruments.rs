@@ -128,6 +128,14 @@ impl<'r> FromRow<'r, PgRow> for InstrumentAnyRow {
                 CurrencyPairRow::from_row(row)?.0,
             ))),
             "EQUITY" => Ok(Self(InstrumentAny::Equity(EquityRow::from_row(row)?.0))),
+            "BOND" => {
+                let sqlx::types::Json(bond): sqlx::types::Json<nautilus_model::instruments::Bond> =
+                    row.try_get("info")?;
+                if bond.id() != read_parsed(row, "id")? {
+                    return Err(sqlx::Error::Decode("Persistent bond identity mismatch".into()));
+                }
+                Ok(Self(InstrumentAny::Bond(bond)))
+            }
             "FUTURES_CONTRACT" => Ok(Self(InstrumentAny::FuturesContract(
                 FuturesContractRow::from_row(row)?.0,
             ))),

@@ -10,7 +10,7 @@ Python broker SDK, subprocess, or external trading engine is required.
 | T-Bank market data | Native DataClient for quotes, depth snapshots and closed candles with explicit instrument mappings |
 | Python bindings | Async history clients and native LiveNode data and sandbox execution factories |
 | T-Bank account and order reconciliation | Sandbox journal, retained fills and commissions, and native startup recovery for RUB shares and funds |
-| T-Bank order execution | Opt-in RUB share and fund sandbox routing with bounded risk admission. Sandbox execution tested on SBER |
+| T-Bank order execution | Sandbox routing in `LiveNode` for RUB shares and funds, and a dedicated account for each verified bond, currency pair, gold instrument, future or premium option |
 | Direct MOEX FIX/FAST/TWIME | Requires a separate exchange UAT profile and protocol acceptance |
 
 Use explicit instrument IDs and dated instrument terms to construct BarMapping.
@@ -465,8 +465,41 @@ python/.venv/bin/python examples/live/russian/sandbox_fund_cycle.py \
 ```
 
 The `resume` phase can close one retained fund buy with confirmed costs after a
-restart. The full `LiveNode` execution factory admits RUB shares and funds.
-The other classes use the standalone Rust execution and reconciliation boundary.
+restart.
+
+For a bond, currency pair, gold instrument, future or upfront-premium cash-settled
+option, the same execution factory selects a scoped client for one verified
+instrument on a dedicated sandbox account. The starting account must be flat
+with reconciled RUB deposits. The client admits one-lot limit orders, checks sales
+against owned quantities, and recovers order facts from the original durable
+journal. It reconciles the complete broker operation window, positions, fees
+and reported wallets before admitting further commands. The futures route also
+checks the collateral block against WithdrawLimits. Reported-only accounts use
+broker cash as authority. A native bond position tracks quantity, clean quotes
+and fees, while monetary bond valuation requires dated dirty prices.
+
+```bash
+python/.venv/bin/python examples/live/russian/sandbox_class_live.py \
+  init /tmp/tbank-live-bond --kind bond --token-file /path/to/sandbox-token
+for phase in buy sell restart; do
+  python/.venv/bin/python examples/live/russian/sandbox_class_live.py \
+    "$phase" /tmp/tbank-live-bond --token-file /path/to/sandbox-token --postgres /path/to/postgres.json
+done
+python/.venv/bin/python examples/live/russian/sandbox_class_live.py \
+  replay /tmp/tbank-live-bond
+```
+
+Use the same PostgreSQL database and journal for all three phases of one
+scenario, and a separate empty database for each new account. Other values of
+`--kind` are `currency`, `metal`, `future` and `option`. Set `--ticker` during
+`init` to select an active contract on the same board when the default future
+or option expires. The `sell` phase starts
+a new node and verifies the open lot before closing it. The `restart` phase
+reopens the flat account and compares actual fills and fees without submitting
+orders. With `--observe`, a buy or sell phase can recover a previously filled
+leg without submitting another request. The scoped ledger rejects unexplained
+postings, including clearing transfers, coupons and exercises outside the
+verified round-trip scope.
 
 The direct MOEX scenarios below require the exchange-assigned UAT profile.
 The profile owner should supply the approved network path, FAST templates and

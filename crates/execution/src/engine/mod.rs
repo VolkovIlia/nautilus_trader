@@ -1712,7 +1712,7 @@ impl ExecutionEngine {
                             archive = Some(prior);
                         }
                         prior => {
-                            let mut next = Position::new_checked(&instrument, fill.clone())?;
+                            let mut next = self.position_from_execution(&instrument, fill.clone())?;
                             if let Some(mut prior) = prior {
                                 next.transfer_replay_state_from(&mut prior);
                             }
@@ -3717,6 +3717,22 @@ impl ExecutionEngine {
         self.bond_cancel_routes.contains_key(&instrument)
     }
 
+    fn is_reported_bond(&self, instrument: InstrumentId, account: Option<AccountId>) -> bool {
+        account.is_some_and(|account| self.clients.values().any(|adapter|
+            adapter.client.account_id() == account
+                && adapter.client.reported_bond_instrument() == Some(instrument)))
+    }
+
+    fn position_from_execution(
+        &self, instrument: &InstrumentAny, fill: OrderFilled,
+    ) -> anyhow::Result<Position> {
+        if self.is_reported_bond(fill.instrument_id, Some(fill.account_id)) {
+            Ok(Position::from_reported_bond_fill(instrument, fill)?)
+        } else {
+            Ok(Position::new_checked(instrument, fill)?)
+        }
+    }
+
     /// Register the dedicated financial owner for cancellations of one futures contract.
     pub fn register_futures_cancel_route(&mut self, instrument: InstrumentId, route: BondCancelRoute)
         -> anyhow::Result<()> {
@@ -3834,6 +3850,8 @@ impl ExecutionEngine {
         };
         if let TradingCommand::CancelOrder(cmd) = &command
             && is_bond_cancel
+            && !self.is_reported_bond(cmd.instrument_id,
+                self.cache.borrow().order(&cmd.client_order_id).and_then(|order| order.account_id()))
         {
             let result = self.bond_cancel_routes.get(&cmd.instrument_id)
                 .ok_or_else(|| anyhow::anyhow!("No dated bond cancel route"))
@@ -5045,7 +5063,8 @@ impl ExecutionEngine {
         if (self.has_mixed_cancel_route(event.instrument_id())
             || self.has_futures_cancel_route(event.instrument_id())
             || self.cache.borrow().instrument(&event.instrument_id()).is_some_and(|instrument|
-                instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond))
+                instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond
+                    && !self.is_reported_bond(event.instrument_id(), event.account_id())))
             && !matches!(event, OrderEventAny::Denied(_) | OrderEventAny::Rejected(_)
                 | OrderEventAny::CancelDenied(_) | OrderEventAny::ModifyDenied(_)
                 | OrderEventAny::CancelRejected(_) | OrderEventAny::ModifyRejected(_))
@@ -6829,7 +6848,7 @@ impl ExecutionEngine {
         fill: OrderFilled,
         oms_type: OmsType,
     ) -> anyhow::Result<Vec<PositionEvent>> {
-        let position = Position::new_checked(instrument, fill.clone())?;
+        let position = self.position_from_execution(instrument, fill.clone())?;
         let carry_replay = self.config.carry_replay_events_on_reopen
             || (oms_type == OmsType::Hedging
                 && prior_position_id.is_some_and(|id| id.is_virtual()));

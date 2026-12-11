@@ -538,6 +538,21 @@ pub trait ExecutionClient {
         None
     }
 
+    /// Identifies a bond whose dated order economics and financial state are supplied by the broker client.
+    fn reported_bond_instrument(&self) -> Option<InstrumentId> {
+        None
+    }
+
+    /// Returns dated clean and accrued consideration for the client's configured bond.
+    ///
+    /// # Errors
+    /// Rejects missing or stale broker terms or an out-of-scope order.
+    fn reported_bond_order_economics(
+        &self, _: &SubmitOrder,
+    ) -> anyhow::Result<nautilus_model::instruments::bond::BondOrderEconomics> {
+        anyhow::bail!("broker-reported bond admission unavailable")
+    }
+
     /// Returns an authoritative cash update after retained startup executions have been applied.
     ///
     /// # Errors

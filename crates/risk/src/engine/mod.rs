@@ -713,6 +713,54 @@ impl RiskEngine {
         Ok(())
     }
 
+    /// Validate and route an order with independently supplied broker bond consideration.
+    ///
+    /// # Errors
+    /// Rejects stale clocks, unowned orders, unsupported account state, insufficient
+    /// dated cash or title, and exceeded configured order or rate limits.
+    pub fn submit_reported_bond(
+        &mut self,
+        command: &SubmitOrder,
+        client_id: ClientId,
+        account_id: AccountId,
+        economics: nautilus_model::instruments::bond::BondOrderEconomics,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.trading_state == TradingState::Active
+            && command.ts_init <= self.clock.borrow().timestamp_ns()
+            && command.client_id.is_none_or(|id| id == client_id)
+            && self.is_bond_instrument(command.instrument_id), "reported bond order out of risk scope");
+        let value = economics.consideration.dirty()?;
+        anyhow::ensure!(value.amount_nanos > 0, "nonpositive reported bond consideration");
+        if let Some(maximum) = self.max_notional_per_order.get(&command.instrument_id) {
+            let notional = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
+            anyhow::ensure!(*maximum > Decimal::ZERO && notional <= *maximum, "bond order exceeds maximum monetary notional");
+        }
+        {
+            let cache = self.cache.borrow();
+            let account = cache.try_account(&account_id)?;
+            anyhow::ensure!(matches!(&*account, AccountAny::Cash(cash) if !cash.allow_borrowing
+                && !cash.calculate_account_state), "reported bond requires a broker-owned cash wallet");
+            let order = cache.try_order_owned(&command.client_order_id)?;
+            anyhow::ensure!(order.instrument_id() == command.instrument_id
+                && cache.client_id(&command.client_order_id) == Some(&client_id)
+                && order.account_id().is_none_or(|account| account == account_id),
+                "reported bond order ownership mismatch");
+            let free = account.balance(Some(value.currency))
+                .ok_or_else(|| anyhow::anyhow!("missing reported bond wallet"))?.free;
+            let mut nanos = free.as_decimal();
+            nanos.rescale(9);
+            anyhow::ensure!(nanos.scale() == 9 && nanos == free.as_decimal(), "inexact reported bond wallet");
+            let title: Decimal = cache.positions_open(None, Some(&command.instrument_id), None, Some(&account_id), None)
+                .iter().map(|position| position.signed_qty).sum();
+            economics.check_available(nautilus_model::financial::ExactMoney {
+                currency: value.currency, amount_nanos: nanos.mantissa(),
+            }, title)?;
+        }
+        anyhow::ensure!(self.throttler_submit.try_reserve(1), "exceeded bond order submission rate");
+        Self::send_to_execution(TradingCommand::SubmitOrder(command.clone()));
+        Ok(())
+    }
+
     /// Explicit admission for an isolated futures reservation owner.
     /// No generic SubmitOrder is dispatched, and the caller must mirror
     /// the returned collateral into its dedicated account before trading.

@@ -270,8 +270,15 @@ fn decode(account: &str, positions: Value, portfolio: Value, verified: &[Verifie
                 let ([free], [reserve]) = (money.as_slice(), blocked_money.as_slice()) else {
                     anyhow::bail!("blocked portfolio currency lacks one scoped RUB wallet");
                 };
-                let total = free.amount_nanos.checked_add(reserve.amount_nanos)
-                    .context("broker recovery wallet total overflow")?;
+                let future_guarantee_scope = matches!(verified, [instrument]
+                    if instrument.manifest.family == InstrumentFamily::Future)
+                    && holdings.iter().any(|holding| holding.quantity != 0);
+                // Futures Positions already reports total RUB alongside the
+                // guarantee block. Class recovery independently checks WithdrawLimits.
+                let total = if future_guarantee_scope { free.amount_nanos } else {
+                    free.amount_nanos.checked_add(reserve.amount_nanos)
+                        .context("broker recovery wallet total overflow")?
+                };
                 ensure!(
                     !row.blocked && !rub_reservation_matched && row.ticker == "RUB000UTSTOM"
                         && free.currency == reserve.currency && free.currency.code.as_str() == "RUB"
@@ -380,6 +387,25 @@ impl WithdrawalObservation {
         let w:Withdrawal=serde_json::from_value(value)?;
         Ok(Self{window,money:cash(w.money,false)?,blocked:cash(w.blocked,true)?,
             guarantee:cash(w.blocked_guarantee,true)?})
+    }
+
+    pub(crate) fn verify_futures_guarantee(
+        &self, inventory: &AccountObservation, at: UnixNanos, max_age_ns: u64,
+    ) -> anyhow::Result<i128> {
+        self.window.validate(at, max_age_ns, max_age_ns)?;
+        ensure!(inventory.portfolio_window.received_at <= self.window.started_at,
+            "futures guarantee observation predates portfolio");
+        let rub = Currency::RUB();
+        let blocked = |rows: &[ExactMoney]| -> anyhow::Result<i128> {
+            ensure!(rows.len() <= 1 && rows.iter().all(|row| row.currency == rub && row.amount_nanos >= 0),
+                "invalid futures guarantee wallet");
+            Ok(rows.first().map_or(0, |row| row.amount_nanos))
+        };
+        let amount = blocked(&inventory.blocked_money)?;
+        ensure!(self.money == inventory.money
+            && blocked(&self.blocked)? == amount && blocked(&self.guarantee)? == amount,
+            "futures Positions and WithdrawLimits guarantee mismatch");
+        Ok(amount)
     }
 }
 
@@ -553,6 +579,35 @@ mod tests {
         assert!(decode("a", positions.clone(), portfolio.clone(), &[], windows).is_ok());
         portfolio["positions"][0]["blockedLots"]["nano"] = json!(0);
         assert!(decode("a", positions, portfolio, &[], windows).is_err());
+    }
+
+    #[rstest::rstest]
+    fn futures_guarantee_is_a_block_within_reported_total_cash() {
+        let (mut verified, _) = crate::orders::tests::fixture();
+        verified.manifest.family = InstrumentFamily::Future;
+        let positions = json!({
+            "accountId": "a",
+            "money": [{"currency": "rub", "units": "299889", "nano": 200000000}],
+            "blocked": [{"currency": "rub", "units": "39910", "nano": 160000000}],
+            "futures": [{"instrumentUid": "uid", "positionUid": "pos", "balance": "1"}]
+        });
+        let portfolio = json!({"accountId": "a", "positions": [
+            {"instrumentUid": "rub", "positionUid": "rub-pos", "instrumentType": "currency",
+             "ticker": "RUB000UTSTOM", "quantity": {"units": "299889", "nano": 200000000},
+             "blockedLots": {"units": "39910", "nano": 160000000}},
+            {"instrumentUid": "uid", "positionUid": "pos", "instrumentType": "futures",
+             "quantity": {"units": "1"}}
+        ]});
+        let inventory = decode("a", positions.clone(), portfolio, &[verified], (window(1, 2), window(2, 3))).unwrap();
+        assert_eq!(inventory.money[0].amount_nanos, 299_889_200_000_000);
+        assert_eq!(inventory.holdings[0].quantity, 1);
+        let mut withdraw = json!({"money": positions["money"], "blocked": positions["blocked"],
+            "blockedGuarantee": positions["blocked"]});
+        let independent = WithdrawalObservation::decode(withdraw.clone(), window(3, 4)).unwrap();
+        assert_eq!(independent.verify_futures_guarantee(&inventory, 4_u64.into(), 10).unwrap(), 39_910_160_000_000);
+        withdraw["blockedGuarantee"][0]["nano"] = json!(0);
+        let wrong = WithdrawalObservation::decode(withdraw, window(3, 4)).unwrap();
+        assert!(wrong.verify_futures_guarantee(&inventory, 4_u64.into(), 10).is_err());
     }
 
     #[test]

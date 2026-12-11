@@ -20283,8 +20283,10 @@ fn everdeep_bond_definition_roundtrip_in_native_cache() {
     };
     assert_eq!(cached, &bond);
     let mut persistent = Cache::new(None, Some(Box::new(SnapshotBlobTestDatabase::default())));
-    assert!(persistent.add_bond_definition(bond, &book).is_err());
+    assert!(persistent.add_bond_definition(bond.clone(), &wrong).is_err());
     assert!(persistent.instrument(&instrument).is_none());
+    persistent.add_bond_definition(bond.clone(), &book).unwrap();
+    assert_eq!(persistent.instrument(&instrument), Some(&InstrumentAny::Bond(bond)));
 }
 
 

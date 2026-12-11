@@ -1,0 +1,263 @@
+//! Native definitions for the sandbox execution products.
+
+use anyhow::{Context, ensure};
+use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
+use nautilus_model::{
+    enums::{AssetClass, ExerciseStyle, OptionKind, OptionPremiumStyle, SettlementType},
+    financial::{QuoteConvention, TermsBook},
+    identifiers::Symbol,
+    instruments::{Commodity, CurrencyPair, FuturesContract, InstrumentAny, OptionContract},
+    types::{Currency, Price, Quantity},
+};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{
+    provider::{InstrumentFamily, VerifiedInstrument},
+    tbank::Quotation,
+};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Reference {
+    nominal: Option<DenominatedQuote>,
+    strike_price: Option<DenominatedQuote>,
+    basic_asset: Option<String>,
+    asset_type: Option<String>,
+    direction: Option<String>,
+    style: Option<String>,
+    placement_date: Option<jiff::Timestamp>,
+    maturity_date: Option<jiff::Timestamp>,
+}
+
+#[derive(Deserialize)]
+struct DenominatedQuote {
+    currency: String,
+    #[serde(flatten)]
+    quote: Quotation,
+}
+
+fn asset_class(row: &Reference) -> anyhow::Result<AssetClass> {
+    Ok(match row.asset_type.as_deref() {
+        Some("TYPE_SECURITY") => AssetClass::Equity,
+        Some("TYPE_INDEX") => AssetClass::Index,
+        Some("TYPE_CURRENCY") => AssetClass::FX,
+        Some("TYPE_COMMODITY") => AssetClass::Commodity,
+        _ => anyhow::bail!("unsupported broker derivative underlying class"),
+    })
+}
+
+pub(crate) struct MarketDefinition {
+    pub instrument: InstrumentAny,
+    /// A deliverable asset is held in an actual wallet at the sandbox broker.
+    pub asset_wallet: Option<Currency>,
+}
+
+pub(crate) fn definition(
+    verified: &VerifiedInstrument,
+    book: &TermsBook,
+    futures_margin_ratio: Option<Decimal>,
+) -> anyhow::Result<MarketDefinition> {
+    let manifest = &verified.manifest;
+    let mapping = &manifest.mapping;
+    ensure!(
+        mapping.size_precision == 0,
+        "sandbox instruments require integral native quantities"
+    );
+    let at = verified.observed_at;
+    let terms = book.resolve(mapping.instrument, at, at)?;
+    let currency = terms.money.currency;
+    ensure!(
+        currency == Currency::RUB(),
+        "sandbox settlement currency must be RUB"
+    );
+    let row: Reference = serde_json::from_value(
+        verified
+            .source
+            .get("instrument")
+            .context("missing instrument reference")?
+            .clone(),
+    )?;
+    let symbol = Symbol::from(manifest.ticker.as_str());
+    let tick = Price::from_decimal_dp(verified.min_price_increment, mapping.price_precision)?;
+    let lot = Quantity::from(u64::from(mapping.lot_size));
+    let one = Quantity::from(1);
+    let date = |value: Option<jiff::Timestamp>| -> anyhow::Result<UnixNanos> {
+        Ok(try_datetime_to_unix_nanos(
+            value.context("missing lifecycle date")?,
+        )?)
+    };
+    let mut asset_wallet = None;
+    let instrument = match manifest.family {
+        InstrumentFamily::Currency => {
+            let nominal = row.nominal.context("missing deliverable nominal")?;
+            ensure!(
+                nominal.quote.decimal()? == Decimal::ONE,
+                "only unit-quoted deliverable assets supported"
+            );
+            let asset: Currency = nominal.currency.to_ascii_uppercase().parse()?;
+            ensure!(
+                asset != currency,
+                "deliverable asset cannot be its settlement currency"
+            );
+            asset_wallet = Some(asset);
+            if asset == Currency::XAU() {
+                InstrumentAny::Commodity(
+                    Commodity::builder()
+                        .instrument_id(mapping.instrument)
+                        .raw_symbol(symbol)
+                        .asset_class(AssetClass::Commodity)
+                        .quote_currency(currency)
+                        .price_precision(mapping.price_precision)
+                        .size_precision(0)
+                        .price_increment(tick)
+                        .size_increment(one)
+                        .lot_size(lot)
+                        .ts_event(at)
+                        .ts_init(at)
+                        .build()?,
+                )
+            } else {
+                InstrumentAny::CurrencyPair(
+                    CurrencyPair::builder()
+                        .instrument_id(mapping.instrument)
+                        .raw_symbol(symbol)
+                        .base_currency(asset)
+                        .quote_currency(currency)
+                        .price_precision(mapping.price_precision)
+                        .size_precision(0)
+                        .price_increment(tick)
+                        .size_increment(one)
+                        .lot_size(lot)
+                        .ts_event(at)
+                        .ts_init(at)
+                        .build()?,
+                )
+            }
+        }
+        InstrumentFamily::Bond => InstrumentAny::Bond(verified.bond_definition(
+            book,
+            date(row.placement_date)?,
+            date(row.maturity_date)?,
+        )?),
+        InstrumentFamily::Future => {
+            let QuoteConvention::Points { tick_value } = terms.money.quotation else {
+                anyhow::bail!("future requires point-based terms");
+            };
+            let multiplier = tick_value
+                .checked_div(terms.money.price_increment)
+                .context("invalid futures price multiplier")?;
+            let native_multiplier = Quantity::from_decimal(multiplier.normalize())?;
+            ensure!(
+                native_multiplier
+                    .as_decimal()
+                    .checked_mul(terms.money.price_increment)
+                    == Some(tick_value),
+                "inexact futures price multiplier"
+            );
+            InstrumentAny::FuturesContract(
+                FuturesContract::builder()
+                    .instrument_id(mapping.instrument)
+                    .raw_symbol(symbol)
+                    .asset_class(asset_class(&row)?)
+                    .underlying(
+                        row.basic_asset
+                            .context("missing futures underlying")?
+                            .as_str()
+                            .into(),
+                    )
+                    .activation_ns(
+                        manifest
+                            .expected_activation
+                            .context("missing futures activation")?,
+                    )
+                    .expiration_ns(manifest.expected_expiry.context("missing futures expiry")?)
+                    .currency(currency)
+                    .price_precision(mapping.price_precision)
+                    .price_increment(tick)
+                    .multiplier(native_multiplier)
+                    .lot_size(lot)
+                    .margin_init(futures_margin_ratio.context("missing current futures margin")?)
+                    .ts_event(at)
+                    .ts_init(at)
+                    .build()?,
+            )
+        }
+        InstrumentFamily::Option => {
+            let option_kind = match row.direction.as_deref() {
+                Some("OPTION_DIRECTION_CALL") => OptionKind::Call,
+                Some("OPTION_DIRECTION_PUT") => OptionKind::Put,
+                _ => anyhow::bail!("missing option direction"),
+            };
+            let exercise_style = match row.style.as_deref() {
+                Some("OPTION_STYLE_EUROPEAN") => ExerciseStyle::European,
+                Some("OPTION_STYLE_AMERICAN") => ExerciseStyle::American,
+                _ => anyhow::bail!("missing option exercise style"),
+            };
+            let class = asset_class(&row)?;
+            let strike = row.strike_price.context("missing option strike")?;
+            let strike_price = Price::from_decimal(strike.quote.decimal()?.normalize())?;
+            ensure!(
+                strike_price.as_decimal() == strike.quote.decimal()?,
+                "inexact option strike"
+            );
+            let multiplier = manifest
+                .expected_underlying_units
+                .context("missing option multiplier")?;
+            let native_multiplier = Quantity::from_decimal(multiplier.normalize())?;
+            ensure!(
+                native_multiplier.as_decimal() == multiplier,
+                "inexact option multiplier"
+            );
+            InstrumentAny::OptionContract(
+                OptionContract::builder()
+                    .instrument_id(mapping.instrument)
+                    .raw_symbol(symbol)
+                    .asset_class(class)
+                    .underlying(
+                        row.basic_asset
+                            .context("missing option underlying")?
+                            .as_str()
+                            .into(),
+                    )
+                    .option_kind(option_kind)
+                    .strike_price(strike_price)
+                    .strike_currency(strike.currency.to_ascii_uppercase().parse()?)
+                    .quote_currency(currency)
+                    .settlement_currency(currency)
+                    .premium_style(OptionPremiumStyle::Upfront)
+                    .exercise_style(exercise_style)
+                    .settlement_type(SettlementType::Cash)
+                    .activation_ns(
+                        manifest
+                            .expected_activation
+                            .context("missing option activation")?,
+                    )
+                    .expiration_ns(manifest.expected_expiry.context("missing option expiry")?)
+                    .price_precision(mapping.price_precision)
+                    .price_increment(tick)
+                    .multiplier(native_multiplier)
+                    .lot_size(lot)
+                    .ts_event(at)
+                    .ts_init(at)
+                    .build()?,
+            )
+        }
+        _ => anyhow::bail!("unsupported instrument for the scoped sandbox execution client"),
+    };
+    Ok(MarketDefinition {
+        instrument,
+        asset_wallet,
+    })
+}
+
+// Keep the evidence input typed in this module rather than from arbitrary configuration fields.
+pub(crate) fn money(value: &Value, currency: Currency) -> anyhow::Result<Decimal> {
+    let row: DenominatedQuote = serde_json::from_value(value.clone())?;
+    ensure!(
+        row.currency.eq_ignore_ascii_case(currency.code.as_str()),
+        "broker money currency mismatch"
+    );
+    row.quote.decimal()
+}

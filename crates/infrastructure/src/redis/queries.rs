@@ -1804,7 +1804,12 @@ impl DatabaseQueries {
                     )
                 })?;
 
-        let mut position = Position::new_checked(&instrument, first_fill.clone())?;
+        let mut position = match &instrument {
+            InstrumentAny::Bond(_) => {
+                Position::from_reported_bond_fill(&instrument, first_fill.clone())?
+            }
+            _ => Position::new_checked(&instrument, first_fill.clone())?,
+        };
         for fill in remaining_fills {
             if position.trade_ids.contains(&fill.trade_id) {
                 anyhow::bail!(

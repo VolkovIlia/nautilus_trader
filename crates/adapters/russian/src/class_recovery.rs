@@ -1,0 +1,373 @@
+//! Broker-reported, one-instrument sandbox account reconciliation.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
+
+use anyhow::{Context, ensure};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_model::{
+    enums::{AccountType, OrderSide},
+    events::AccountState,
+    financial::TermsBook,
+    identifiers::{AccountId, InstrumentId},
+    reports::{ExecutionFillFact, FillCommission, OrderStatusReport},
+    types::{AccountBalance, Currency, Money},
+};
+use rust_decimal::Decimal;
+use serde_json::Value;
+
+use crate::{
+    accounts::AccountObservation,
+    execution::SandboxOrderClient,
+    provider::{InstrumentFamily, VerifiedInstrument},
+    reports::{self, SandboxExecution},
+    tbank::TBankClient,
+};
+
+pub(crate) struct ClassCut {
+    pub orders: Vec<OrderStatusReport>,
+    pub facts: Vec<ExecutionFillFact>,
+    pub units: Decimal,
+    pub balances: Vec<AccountBalance>,
+    pub at: UnixNanos,
+}
+
+impl ClassCut {
+    pub(crate) fn account_state(&self, account: AccountId, scope: &ClassScope) -> AccountState {
+        AccountState::new(
+            account,
+            scope.account_type(),
+            self.balances.clone(),
+            vec![],
+            true,
+            UUID4::new(),
+            self.at,
+            self.at,
+            scope.base_currency(),
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ClassScope {
+    pub verified: VerifiedInstrument,
+    pub book: Arc<TermsBook>,
+    pub asset_wallet: Option<Currency>,
+    pub max_age_ns: u64,
+    pub max_pages: usize,
+}
+
+impl ClassScope {
+    pub(crate) fn instrument(&self) -> InstrumentId {
+        self.verified.manifest.mapping.instrument
+    }
+
+    pub(crate) fn account_type(&self) -> AccountType {
+        if self.verified.manifest.family == InstrumentFamily::Future {
+            AccountType::Margin
+        } else {
+            AccountType::Cash
+        }
+    }
+
+    pub(crate) fn base_currency(&self) -> Option<Currency> {
+        self.asset_wallet.is_none().then_some(Currency::RUB())
+    }
+
+    pub(crate) async fn reconcile(
+        &self,
+        client: &TBankClient,
+        owner: &mut SandboxOrderClient,
+        account: AccountId,
+    ) -> anyhow::Result<ClassCut> {
+        owner.journal().require_consistent_executions()?;
+        let verified = std::slice::from_ref(&self.verified);
+        ensure!(
+            owner.active_requests().await?.is_empty(),
+            "class reconciliation requires no active broker order"
+        );
+        let before = owner.account_observation(verified).await?;
+        let baseline = owner
+            .journal()
+            .rest_spot_baseline()
+            .context("missing class opening history")?;
+        ensure!(
+            baseline.positions.is_empty() && baseline.executions.is_empty(),
+            "class opening history must be flat"
+        );
+        let opened_at = baseline.opened_at;
+        let initial_cash = baseline.cash_nanos;
+        let baseline_at = baseline.as_of;
+        let requests = owner.journal().requests();
+        let mut orders = Vec::new();
+        let mut executions = Vec::new();
+        let mut operations = BTreeMap::new();
+        for row in crate::reconciliation::account_operations(
+            client,
+            owner.journal().account(),
+            opened_at,
+            clock(),
+            self.max_pages,
+        )
+        .await?
+        {
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .context("missing broker operation ID")?;
+            ensure!(
+                !id.is_empty() && row["brokerAccountId"] == owner.journal().account(),
+                "operation account mismatch"
+            );
+            ensure!(
+                operations.insert(id.to_owned(), row).is_none(),
+                "duplicate account operation"
+            );
+        }
+        let mut matched_ids = HashSet::new();
+        for request in requests {
+            let observation = owner.recover(request).await?;
+            let order = owner
+                .journal()
+                .order(request)
+                .context("missing scoped order intent")?;
+            ensure!(
+                order.instrument() == self.instrument() && observation.status.is_terminal(),
+                "scoped class order is active or belongs to another instrument"
+            );
+            orders.push(reports::order_report(account, order, &observation)?);
+            if observation.lots_executed == 0 {
+                continue;
+            }
+            let id = &observation.venue_order_id;
+            ensure!(
+                matched_ids.insert(id.clone()),
+                "duplicate executed order ID"
+            );
+            let operation = operations
+                .get(id)
+                .context("executed class operation not yet available")?;
+            let fee_debits: Vec<_> = operations
+                .iter()
+                .filter(|(_, row)| {
+                    row["parentOperationId"] == id.as_str()
+                        && row["type"] == "OPERATION_TYPE_BROKER_FEE"
+                })
+                .collect();
+            ensure!(fee_debits.len() <= 1, "duplicate class fee debit");
+            let debit = fee_debits.first().map(|(id, row)| {
+                matched_ids.insert((*id).clone());
+                *row
+            });
+            let terms =
+                self.book
+                    .resolve(order.instrument(), order.prepared_at(), order.prepared_at())?;
+            let settlement = reports::sandbox_execution(
+                account,
+                order,
+                &observation,
+                &self.verified,
+                terms,
+                operation.clone(),
+                debit,
+            )?;
+            executions.push(settlement);
+        }
+        let deposit_cash = deposits(&operations, &matched_ids, baseline_at)?;
+        ensure!(
+            initial_cash == deposit_cash,
+            "opening class cash differs from confirmed deposits"
+        );
+        let after = owner.account_observation(verified).await?;
+        before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
+        ensure!(
+            owner.active_requests().await?.is_empty(),
+            "broker order inventory changed during reconciliation"
+        );
+        let (cash, units) = exact_ledger(initial_cash, &mut executions)?;
+        let locked = if self.verified.manifest.family == InstrumentFamily::Future {
+            owner
+                .withdrawal_observation()
+                .await?
+                .verify_futures_guarantee(&after, clock(), self.max_age_ns)?
+        } else {
+            ensure!(
+                after.blocked_money.iter().all(|row| row.amount_nanos == 0),
+                "unexpected sandbox class cash reservation"
+            );
+            0
+        };
+        let balances = self.verify_inventory(&after, cash, units, locked)?;
+        Ok(ClassCut {
+            orders,
+            facts: executions
+                .into_iter()
+                .map(|execution| fact(execution.fill))
+                .collect(),
+            units,
+            balances,
+            at: after.portfolio_window.received_at,
+        })
+    }
+
+    fn verify_inventory(
+        &self,
+        inventory: &AccountObservation,
+        rub: i128,
+        units: Decimal,
+        locked: i128,
+    ) -> anyhow::Result<Vec<AccountBalance>> {
+        let wallet = |currency| {
+            inventory
+                .money
+                .iter()
+                .find(|row| row.currency == currency)
+                .map_or(0, |row| row.amount_nanos)
+        };
+        let rub_currency = Currency::RUB();
+        ensure!(
+            rub >= locked && wallet(rub_currency) == rub,
+            "class wallet or reservations disagree with executed operations"
+        );
+        ensure!(
+            inventory
+                .money
+                .iter()
+                .all(|row| row.currency == rub_currency || Some(row.currency) == self.asset_wallet),
+            "unscoped broker wallet"
+        );
+        let mut balances = vec![balance(rub_currency, rub, locked)?];
+        if let Some(asset) = self.asset_wallet {
+            inventory.verify_positions(&HashMap::new())?;
+            let mapping = &self.verified.manifest.mapping;
+            let position_uid = &self.verified.manifest.position_uid;
+            let position = inventory
+                .currency_rows
+                .iter()
+                .find(|row| row.uid == mapping.uid);
+            ensure!(
+                position.is_none_or(|row| row.position_uid == *position_uid)
+                    && position.map_or(Decimal::ZERO, |row| row.quantity) == units,
+                "deliverable asset portfolio quantity disagrees with operations"
+            );
+            let amount = wallet(asset);
+            ensure!(
+                Decimal::try_from_i128_with_scale(amount, 9)? == units,
+                "deliverable asset wallet differs from verified position"
+            );
+            balances.push(balance(asset, amount, 0)?);
+        } else {
+            inventory.verify_positions(&HashMap::from([(self.instrument(), units)]))?;
+        }
+        Ok(balances)
+    }
+}
+
+fn deposits(
+    operations: &BTreeMap<String, Value>,
+    matched: &HashSet<String>,
+    baseline_at: UnixNanos,
+) -> anyhow::Result<i128> {
+    let mut total = Decimal::ZERO;
+    for (id, operation) in operations {
+        if matched.contains(id) {
+            continue;
+        }
+        let time: jiff::Timestamp = serde_json::from_value(operation["date"].clone())?;
+        ensure!(
+            operation["type"] == "OPERATION_TYPE_INPUT"
+                && operation["state"] == "OPERATION_STATE_EXECUTED"
+                && nautilus_core::datetime::try_datetime_to_unix_nanos(time)? <= baseline_at,
+            "unexplained account operation {}",
+            operation["type"]
+        );
+        let amount = crate::live_instruments::money(&operation["payment"], Currency::RUB())?;
+        ensure!(amount > Decimal::ZERO, "deposit must be positive");
+        total = total
+            .checked_add(amount)
+            .context("class deposit overflow")?;
+    }
+    ensure!(
+        total.scale() == 9,
+        "opening deposit requires exact nanounits"
+    );
+    Ok(total.mantissa())
+}
+
+fn exact_ledger(
+    initial: i128,
+    executions: &mut [SandboxExecution],
+) -> anyhow::Result<(i128, Decimal)> {
+    executions.sort_unstable_by_key(|row| (row.fill.ts_event, row.fill.trade_id));
+    let mut cash = initial;
+    let mut quantity = Decimal::ZERO;
+    let mut seen = HashSet::new();
+    for execution in executions {
+        let fill = &execution.fill;
+        ensure!(
+            seen.insert(fill.trade_id),
+            "duplicate settlement trade identity"
+        );
+        let amount = fill.last_qty.as_decimal();
+        quantity = quantity
+            .checked_add(if fill.order_side == OrderSide::Buy {
+                amount
+            } else {
+                -amount
+            })
+            .context("class position overflow")?;
+        ensure!(quantity >= Decimal::ZERO, "class inventory became short");
+        let mut fee = fill.commission.as_decimal();
+        fee.rescale(9);
+        ensure!(
+            fee == fill.commission.as_decimal() && fee.scale() == 9,
+            "inexact settlement fee"
+        );
+        let principal = execution
+            .cash_principal
+            .map_or(0, |payment| payment.amount_nanos);
+        cash = cash
+            .checked_add(principal)
+            .and_then(|cash| cash.checked_sub(fee.mantissa()))
+            .context("class settlement cash overflow")?;
+    }
+    Ok((cash, quantity))
+}
+
+pub(crate) fn fact(fill: nautilus_model::reports::FillReport) -> ExecutionFillFact {
+    ExecutionFillFact {
+        account_id: fill.account_id,
+        instrument_id: fill.instrument_id,
+        venue_order_id: fill.venue_order_id,
+        trade_id: fill.trade_id,
+        order_side: fill.order_side,
+        last_qty: fill.last_qty,
+        last_px: fill.last_px,
+        commission: FillCommission::Final(fill.commission),
+        liquidity_side: fill.liquidity_side,
+        client_order_id: fill.client_order_id,
+        venue_position_id: fill.venue_position_id,
+        ts_event: fill.ts_event,
+        ts_init: fill.ts_init,
+    }
+}
+
+fn balance(currency: Currency, amount: i128, locked: i128) -> anyhow::Result<AccountBalance> {
+    let money = |nanos| -> anyhow::Result<Money> {
+        Ok(Money::from_decimal_exact(
+            Decimal::try_from_i128_with_scale(nanos, 9)?,
+            currency,
+        )?)
+    };
+    Ok(AccountBalance::new_checked(
+        money(amount)?,
+        money(locked)?,
+        money(amount - locked)?,
+    )?)
+}
+
+pub(crate) fn clock() -> UnixNanos {
+    get_atomic_clock_realtime().get_time_ns()
+}

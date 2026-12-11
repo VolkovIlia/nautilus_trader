@@ -628,7 +628,13 @@ impl DatabaseQueries {
             Some(InstrumentAny::Betting(betting)) => betting,
             Some(InstrumentAny::OptionContract(option)) => option,
             Some(InstrumentAny::CryptoOption(option)) => option,
+            Some(InstrumentAny::Bond(bond)) => bond,
             _ => instrument_any,
+        };
+        let info = if let Some(bond) = instrument_any.downcast_ref::<nautilus_model::instruments::Bond>() {
+            Some(serde_json::to_string(bond)?)
+        } else {
+            instrument.info().map(serde_json::to_string).transpose()?
         };
 
         let (underlying_instrument_id, premium_style, exercise_style, settlement_type) =
@@ -728,7 +734,7 @@ impl DatabaseQueries {
             .bind(min_price.map(|x| x.to_string()))
             .bind(instrument.ts_init().to_string())
             .bind(instrument.ts_event().to_string())
-            .bind(instrument.info().map(serde_json::to_string).transpose()?)
+            .bind(info)
             .bind(underlying_instrument_id.map(|id| id.to_string()))
             .bind(premium_style.map(|style| style.to_string()))
             .bind(exercise_style.map(|style| style.to_string()))
@@ -1032,7 +1038,9 @@ impl DatabaseQueries {
             InstrumentAny::TokenizedAsset(instrument) => {
                 Self::add_instrument(pool, "TOKENIZED_ASSET", Box::new(instrument)).await
             }
-            InstrumentAny::Bond(_) => anyhow::bail!("PostgreSQL bond instrument storage is not implemented"),
+            InstrumentAny::Bond(instrument) => {
+                Self::add_instrument(pool, "BOND", Box::new(instrument)).await
+            }
         }
     }
 
@@ -2290,7 +2298,10 @@ impl DatabaseQueries {
                 )
             })?;
 
-        let mut position = Position::new_checked(&instrument, first_fill)?;
+        let mut position = match &instrument {
+            InstrumentAny::Bond(_) => Position::from_reported_bond_fill(&instrument, first_fill)?,
+            _ => Position::new_checked(&instrument, first_fill)?,
+        };
 
         for row in remaining {
             let fill = OrderFilledRow::from_row(row)?.0;

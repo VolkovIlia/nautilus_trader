@@ -51,6 +51,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 class BrokerError(RuntimeError):
     def __init__(self, path, status, response):
+        self.status = status
         super().__init__(f"{path} HTTP {status} broker code {response.get('code')}")
 
 
@@ -67,7 +68,18 @@ class Sandbox:
         self.next_request = time.monotonic()
 
     def read(self, service, method, body):
-        return self.call(f"{service}/{method}", body)
+        path = f"{service}/{method}"
+        for attempt in range(4):
+            try:
+                return self.call(path, body)
+            except BrokerError as error:
+                if (
+                    attempt == 3
+                    or not method.startswith("Get")
+                    or error.status not in {429, 503}
+                ):
+                    raise
+                time.sleep(2**attempt)
 
     def call(self, path, body):
         time.sleep(max(0, self.next_request - time.monotonic()))
@@ -334,6 +346,19 @@ def native_input(client, reference, output, kind, ticker):
         if instrument["ticker"] != ticker:
             raise RuntimeError("replacement reference identity differs")
         source = json.dumps(instrument, ensure_ascii=False).encode()
+    manifest, terms = native_metadata(source, kind)
+    output.mkdir(mode=0o700)
+    save(output, "account", account)
+    (output / "instrument.json").write_bytes(source)
+    save(output, "manifest", manifest)
+    save(output, "terms", [terms])
+    snapshot(client, output, account["accountId"], "opening")
+    flat(output, "opening")
+
+
+def native_metadata(source, kind):
+    instrument = json.loads(source)
+    _, board, _, _ = SAMPLES[kind]
     if instrument["classCode"] != board or instrument["currency"].lower() != "rub":
         raise RuntimeError("unexpected reference board or settlement currency")
     tick = exact(instrument["minPriceIncrement"]).normalize()
@@ -397,13 +422,7 @@ def native_input(client, reference, output, kind, ticker):
             "margin": {},
         },
     }
-    output.mkdir(mode=0o700)
-    save(output, "account", account)
-    (output / "instrument.json").write_bytes(source)
-    save(output, "manifest", manifest)
-    save(output, "terms", [terms])
-    snapshot(client, output, account["accountId"], "opening")
-    flat(output, "opening")
+    return manifest, terms
 
 
 def native_checkpoint(client, inputs, output):

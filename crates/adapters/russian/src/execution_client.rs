@@ -1217,6 +1217,13 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory{
         clock:Rc<RefCell<dyn Clock>>)->anyhow::Result<Box<dyn ExecutionClient>>{
         let config=config.as_any().downcast_ref::<TBankSandboxExecutionConfig>()
             .context("expected TBankSandboxExecutionConfig")?;
+        if config.reconciliation.instruments.iter()
+            .any(|instrument| !matches!(instrument.manifest.family, InstrumentFamily::Share | InstrumentFamily::Fund))
+        {
+            return Ok(Box::new(crate::class_execution::ClassExecutionClient::new(
+                ClientId::from(name), trader, cache, config,
+            )?));
+        }
         let client=TBankReconciliationClient::new(ClientId::from(name),&config.reconciliation)?
             .with_sandbox(config,trader,cache,clock)?;
         Ok(Box::new(client))
