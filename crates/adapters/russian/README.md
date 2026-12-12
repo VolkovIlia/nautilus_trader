@@ -357,7 +357,17 @@ order and account queries, and cancellation of retained orders. It can replace
 an unfilled DAY limit once without changing its quantity, with the new price
 farther from the market. The journal stores the new idempotency key before the
 broker call and checks both broker identities before emitting a native update.
-Inconclusive mutations keep new admissions paused. Bulk orders, bulk historical
+Inconclusive mutations keep new admissions paused.
+
+Batch cancellation checks the entire set against cache and journal identities
+before sending the first request. Cancel-all selects only the requesting
+strategy's open or inflight orders for this client, account, instrument and
+side, excluding orders created after the command. Both paths use sequential
+single-order RPCs. Partial success is possible. Reconcile each request after
+a timeout or disconnect before taking further action. Neither path retries
+a recorded cancellation automatically.
+
+Bulk submissions, bulk historical
 fill reports, and stop orders are outside this cash execution profile.
 
 If the acknowledged financial streams send no initial snapshot, the client

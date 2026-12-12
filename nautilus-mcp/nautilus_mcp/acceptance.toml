@@ -179,6 +179,16 @@ sandbox = ["create", "fund", "close", "scenarios"]
   "CancelOrder",
   "CancelSandboxOrder",
 ]
+"orders.cancel_all" = [
+  "ExecutionClient.cancel_all_orders",
+  "CancelOrder",
+  "CancelSandboxOrder",
+]
+"orders.batch_cancel" = [
+  "ExecutionClient.batch_cancel_orders",
+  "CancelOrder",
+  "CancelSandboxOrder",
+]
 "orders.status" = [
   "ExecutionClient.query_order",
   "GetOrderState",

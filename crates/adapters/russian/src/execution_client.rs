@@ -1,6 +1,4 @@
-//! Native `ExecutionClient` reconciliation adapter for an existing sandbox journal.
-//! Explicitly read-only until account/risk authority and durable fill application
-//! are integrated. Incomplete venue coverage is an error, not a flat inventory.
+//! Journal-backed T-Bank reconciliation and explicitly scoped execution clients.
 
 use std::{
     any::Any,
@@ -223,8 +221,8 @@ impl ClientConfig for TBankReconciliationConfig {
     }
 }
 
-/// An opt-in native `ExecutionClient` for querying retained broker orders.
-/// It cannot place/cancel orders or claim complete financial recovery.
+/// Native T-Bank client. The reconciliation factory only permits reads.
+/// Execution factories additionally bind a trader, cache and verified instruments.
 #[derive(Debug)]
 pub struct TBankReconciliationClient {
     id: ClientId,
@@ -244,6 +242,33 @@ pub struct TBankReconciliationClient {
     startup_verified: Arc<AtomicBool>,
     recovery_cash_cut: Arc<std::sync::Mutex<Option<crate::automatic_recovery::CashCut>>>,
 }
+fn validate_cancel_batch(cmd: &BatchCancelOrders, client: ClientId) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !cmd.cancels.is_empty()
+            && cmd.params.is_none()
+            && cmd.client_id.is_none_or(|id| id == client),
+        "invalid cancellation batch"
+    );
+    let mut ids = HashSet::new();
+    let mut commands = HashSet::from([cmd.command_id]);
+    let mut venues = HashSet::new();
+
+    for child in &cmd.cancels {
+        anyhow::ensure!(
+            child.trader_id == cmd.trader_id
+                && child.strategy_id == cmd.strategy_id
+                && child.instrument_id == cmd.instrument_id
+                && child.client_id.is_none_or(|id| id == client)
+                && child.params.is_none()
+                && ids.insert(child.client_order_id)
+                && commands.insert(child.command_id)
+                && child.venue_order_id.is_none_or(|id| venues.insert(id)),
+            "mixed scope or duplicate cancellation target"
+        );
+    }
+    Ok(())
+}
+
 impl TBankReconciliationClient {
     /// Construct without network calls, and exclusively lock the existing journal.
     pub fn new(id: ClientId, config: &TBankReconciliationConfig) -> anyhow::Result<Self> {
@@ -417,6 +442,140 @@ impl TBankReconciliationClient {
                 .collect(),
             positions,
         })
+    }
+
+    fn cancel_plan(
+        owner: &SandboxOrderClient,
+        commands: Vec<CancelOrder>,
+    ) -> anyhow::Result<Vec<(UUID4, UUID4)>> {
+        // Resolve the complete set before the first mutation. A missing or
+        // conflicting journal identity must not cancel a prefix of the batch.
+        let mut targets = HashSet::new();
+        let mut plan = Vec::with_capacity(commands.len());
+
+        for cmd in commands {
+            let id = Self::find(owner, Some(cmd.client_order_id), cmd.venue_order_id)?;
+            let order = owner
+                .journal()
+                .order(id)
+                .context("unknown cancellation target")?;
+            anyhow::ensure!(
+                order.instrument() == cmd.instrument_id
+                    && order.client_order_id() == cmd.client_order_id
+                    && targets.insert(id),
+                "duplicate or mismatched journal target"
+            );
+            plan.push((cmd.command_id, id));
+        }
+        Ok(plan)
+    }
+
+    fn schedule_cancels(&self, commands: Vec<CancelOrder>) -> anyhow::Result<()> {
+        self.ready()?;
+        let mode = self
+            .sandbox
+            .as_ref()
+            .context("read-only reconciliation mode")?;
+        let first = commands.first().context("empty cancellation batch")?;
+        anyhow::ensure!(self.tasks.len() < 2, "T-Bank command lane is full");
+        let verified = self
+            .instruments
+            .iter()
+            .find(|v| v.manifest.mapping.instrument == first.instrument_id)
+            .context("missing cancel instrument")?
+            .clone();
+        {
+            let cache = mode.cache.try_borrow()?;
+
+            for cmd in &commands {
+                anyhow::ensure!(
+                    cmd.trader_id == mode.trader
+                        && cmd.client_id.is_none_or(|id| id == self.id)
+                        && cmd.instrument_id == first.instrument_id
+                        && cmd.params.is_none(),
+                    "unsupported cancel routing"
+                );
+                let order = cache.try_order_owned(&cmd.client_order_id)?;
+                anyhow::ensure!(
+                    cache.client_id(&cmd.client_order_id) == Some(&self.id)
+                        && order.trader_id() == cmd.trader_id
+                        && order.strategy_id() == cmd.strategy_id
+                        && order.instrument_id() == cmd.instrument_id
+                        && order.account_id() == Some(self.account)
+                        && order.venue_order_id() == cmd.venue_order_id
+                        && !order.is_closed(),
+                    "cancel cache identity mismatch"
+                );
+            }
+        }
+        let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
+        let inner = Arc::clone(&self.inner);
+        let account = self.account;
+        let source_client = self.id;
+        let pages = self.max_pages;
+        let cancel = self.tasks.cancellation_token();
+
+        self.tasks.spawn(async move {
+            let work = async {
+                let mut owner = inner.lock().await;
+                let plan = Self::cancel_plan(&owner, commands)?;
+                anyhow::ensure!(
+                    owner.account_access().await?.full_access,
+                    "account lacks cancellation access"
+                );
+
+                for (command_id, id) in plan {
+                    let result = async {
+                        let prior = owner.recover(id).await?;
+                        if !prior.status.is_terminal()
+                            && let Err(e) = owner.cancel(command_id, id).await
+                        {
+                            log::warn!("T-Bank cancellation needs reconciliation: {e:#}");
+                        }
+                        // A timeout or lost acknowledgement is not proof of cancellation.
+                        let obs = owner.recover(id).await?;
+                        let order = owner
+                            .journal()
+                            .order(id)
+                            .context("missing cancellation target")?;
+                        let report = crate::reports::order_report(account, order, &obs)?;
+                        if obs.lots_executed > 0 && !obs.status.is_terminal() {
+                            publish_execution_facts(&owner, id, &verified, source_client, &sender)?;
+                            return Ok::<(), anyhow::Error>(());
+                        }
+                        let fills = owner
+                            .fills_for_observation(account, id, &obs, &verified, pages)
+                            .await?;
+
+                        if obs.lots_executed > 0 {
+                            publish_execution_facts(&owner, id, &verified, source_client, &sender)?;
+                        }
+                        sender
+                            .send(ExecutionEvent::Report(ExecutionReport::OrderWithFills(
+                                Box::new(report),
+                                fills,
+                            )))
+                            .map_err(|_| anyhow::anyhow!("execution receiver closed"))
+                    }
+                    .await;
+
+                    if let Err(e) = result {
+                        log::warn!("T-Bank cancellation target {id} needs recovery: {e:#}");
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {},
+                result = work => {
+                    if let Err(e) = result {
+                        log::warn!("T-Bank cancellation admission stopped: {e:#}");
+                    }
+                }
+            }
+        })?;
+        Ok(())
     }
 
     fn ready(&self) -> anyhow::Result<()> {
@@ -1221,6 +1380,10 @@ impl ExecutionClient for TBankReconciliationClient {
         blocked()
     }
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
+        self.schedule_cancels(vec![cmd])
+    }
+
+    fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
         self.ready()?;
         let mode = self
             .sandbox
@@ -1229,75 +1392,58 @@ impl ExecutionClient for TBankReconciliationClient {
         anyhow::ensure!(
             cmd.trader_id == mode.trader
                 && cmd.client_id.is_none_or(|id| id == self.id)
-                && cmd.params.is_none(),
-            "unsupported cancel routing"
+                && cmd.params.is_none()
+                && self
+                    .instruments
+                    .iter()
+                    .any(|v| v.manifest.mapping.instrument == cmd.instrument_id),
+            "unsupported cancel-all routing"
         );
-        anyhow::ensure!(self.tasks.len() < 2, "T-Bank command lane is full");
-        {
-            let cache = mode.cache.try_borrow()?;
-            let order = cache.try_order_owned(&cmd.client_order_id)?;
-            anyhow::ensure!(
-                order.trader_id() == cmd.trader_id
-                    && order.strategy_id() == cmd.strategy_id
-                    && order.instrument_id() == cmd.instrument_id
-                    && order.account_id() == Some(self.account)
-                    && order.venue_order_id() == cmd.venue_order_id
-                    && !order.is_closed(),
-                "cancel cache identity mismatch"
-            );
-        }
-        let verified = self
-            .instruments
-            .iter()
-            .find(|v| v.manifest.mapping.instrument == cmd.instrument_id)
-            .context("missing cancel instrument")?
-            .clone();
-        let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
-        let inner = Arc::clone(&self.inner);
-        let account = self.account;
-        let source_client = self.id;
-        let pages = self.max_pages;
-        let cancel = self.tasks.cancellation_token();
-        self.tasks.spawn(async move{
-            let result=tokio::select!{
-                biased;
-                ()=cancel.cancelled()=>return,
-                result=async{
-                    let mut owner=inner.lock().await;
-                    let id = Self::find(&owner, Some(cmd.client_order_id), cmd.venue_order_id)?;
-                    anyhow::ensure!(owner.journal().order(id).is_some_and(|order| order.instrument() == cmd.instrument_id),
-                        "cancel instrument mismatch");
-                    anyhow::ensure!(owner.account_access().await?.full_access,"sandbox account lacks full access");
-                    let prior=owner.recover(id).await?;
-                    if !prior.status.is_terminal(){owner.cancel(cmd.command_id,id).await?;}
-                    let obs=owner.recover(id).await?;
-                    let order=owner.journal().order(id).context("missing cancellation target")?;
-                    let report=crate::reports::order_report(account,order,&obs)?;
-                    if obs.lots_executed>0 && !obs.status.is_terminal(){
-                        publish_execution_facts(&owner,id,&verified,source_client,&sender)?;
-                        // Do not fabricate financial fills for active partial orders.
-                        return Ok::<(),anyhow::Error>(());
-                    }
-                    let fills=owner.fills_for_observation(account,id,&obs,&verified,pages).await?;
-                    if obs.lots_executed>0{
-                        publish_execution_facts(&owner,id,&verified,source_client,&sender)?;
-                    }
-                    sender.send(ExecutionEvent::Report(ExecutionReport::OrderWithFills(Box::new(report),fills)))
-                        .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
-                    Ok::<(),anyhow::Error>(())
-                }=>result,
-            };
+        let cache = mode.cache.try_borrow()?;
+        let instrument = Some(&cmd.instrument_id);
+        let strategy = Some(&cmd.strategy_id);
+        let account = Some(&self.account);
+        let mut commands = Vec::new();
+        let mut seen = HashSet::new();
+        let open = cache.orders_open(None, instrument, strategy, account, cmd.order_side);
+        let inflight = cache.orders_inflight(None, instrument, strategy, account, cmd.order_side);
 
-            if let Err(e)=result{log::warn!("T-Bank cancel or reconciliation stopped: {e:#}");}
-        })?;
-        Ok(())
+        for order in open.into_iter().chain(inflight) {
+            let id = order.client_order_id();
+            if cache.client_id(&id) != Some(&self.id)
+                || order.trader_id() != cmd.trader_id
+                || order.ts_init() > cmd.ts_init
+                || !seen.insert(id)
+            {
+                continue;
+            }
+            commands.push(CancelOrder::new(
+                cmd.trader_id,
+                Some(self.id),
+                cmd.strategy_id,
+                cmd.instrument_id,
+                id,
+                order.venue_order_id(),
+                UUID4::new(),
+                cmd.ts_init,
+                None,
+                Some(cmd.command_id),
+            ));
+        }
+        drop(cache);
+
+        if commands.is_empty() {
+            return Ok(());
+        }
+        commands.sort_by_key(|cmd| cmd.client_order_id);
+        self.schedule_cancels(commands)
     }
-    fn cancel_all_orders(&self, _: CancelAllOrders) -> anyhow::Result<()> {
-        blocked()
+
+    fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
+        validate_cancel_batch(&cmd, self.id)?;
+        self.schedule_cancels(cmd.cancels)
     }
-    fn batch_cancel_orders(&self, _: BatchCancelOrders) -> anyhow::Result<()> {
-        blocked()
-    }
+
     fn query_account(&self, cmd: QueryAccount) -> anyhow::Result<()> {
         self.ready()?;
         let mode = self
@@ -2351,6 +2497,7 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
 mod tests {
     use nautilus_model::{
         enums::{OrderSide, OrderType},
+        identifiers::StrategyId,
         instruments::Instrument,
         types::{Currency, Money},
     };
@@ -2365,6 +2512,90 @@ mod tests {
         },
         order_journal::OrderJournal,
     };
+
+    fn cancellation_batch() -> BatchCancelOrders {
+        let client = ClientId::from("TBANK");
+        let strategy = StrategyId::from("TEST-001");
+        let trader = TraderId::from("TRADER-001");
+        let instrument = crate::orders::tests::prepared().instrument();
+        let cancels = ["client", "second"].map(|id| {
+            CancelOrder::new(
+                trader,
+                Some(client),
+                strategy,
+                instrument,
+                ClientOrderId::from(id),
+                None,
+                UUID4::new(),
+                20_u64.into(),
+                None,
+                None,
+            )
+        });
+        BatchCancelOrders::new(
+            trader,
+            Some(client),
+            strategy,
+            instrument,
+            cancels.to_vec(),
+            UUID4::new(),
+            20_u64.into(),
+            None,
+            None,
+        )
+    }
+
+    #[rstest]
+    fn cancellation_batch_rejects_mixed_authority_and_duplicate_targets() {
+        let mut batch = cancellation_batch();
+        let client = batch.client_id.unwrap();
+        validate_cancel_batch(&batch, client).unwrap();
+        assert!(validate_cancel_batch(&batch, ClientId::from("OTHER")).is_err());
+        let original = batch.cancels[1].clone();
+        batch.cancels[1].strategy_id = "OTHER-002".into();
+        assert!(validate_cancel_batch(&batch, client).is_err());
+        batch.cancels[1] = original.clone();
+        batch.cancels[1].instrument_id = "UNRELATED.MOEX".into();
+        assert!(validate_cancel_batch(&batch, client).is_err());
+        batch.cancels[1] = original.clone();
+        batch.cancels[1].client_order_id = batch.cancels[0].client_order_id;
+        assert!(validate_cancel_batch(&batch, client).is_err());
+        batch.cancels[1] = original.clone();
+        batch.cancels[1].command_id = batch.cancels[0].command_id;
+        assert!(validate_cancel_batch(&batch, client).is_err());
+        batch.cancels[1] = original;
+        for child in &mut batch.cancels {
+            child.venue_order_id = Some(VenueOrderId::from("same"));
+        }
+        assert!(validate_cancel_batch(&batch, client).is_err());
+        batch.cancels.clear();
+        assert!(validate_cancel_batch(&batch, client).is_err());
+    }
+
+    #[rstest]
+    fn cancellation_requires_every_target_in_reopened_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        let order = crate::orders::tests::prepared();
+        let request = order.request_id();
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(order).unwrap();
+        drop(journal);
+        let owner = SandboxOrderClient::reopen(&path, "account", "test-token".to_owned().into(), 1)
+            .unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut batch = cancellation_batch();
+        assert!(TBankReconciliationClient::cancel_plan(&owner, batch.cancels.clone()).is_err());
+        batch.cancels.pop();
+        let command = batch.cancels[0].command_id;
+        assert_eq!(
+            TBankReconciliationClient::cancel_plan(&owner, batch.cancels.clone()).unwrap(),
+            vec![(command, request)]
+        );
+        batch.cancels[0].venue_order_id = Some(VenueOrderId::from("unknown"));
+        assert!(TBankReconciliationClient::cancel_plan(&owner, batch.cancels).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
 
     #[rstest]
     #[case("share", "SBER-TQBR.MOEX", "SBER")]
