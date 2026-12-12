@@ -231,7 +231,9 @@ class ClassCycle(Strategy):
         Submit the phase order when a fresh price and expected position are available.
         """
         if (
-            self.intent is not None
+            self.phase not in {"buy", "sell"}
+            or self.observed_order is not None
+            or self.intent is not None
             or bid is None
             or ask is None
             or not 0 <= time.time_ns() - ts_event <= 60_000_000_000
@@ -306,11 +308,19 @@ class ClassCycle(Strategy):
         """
         Record the native position, money and lifecycle evidence before stopping.
         """
+        self.result = self.capture_state()
+        if self.result is not None:
+            self.handle.stop()
+
+    def capture_state(self) -> dict[str, Any] | None:
+        """
+        Capture a detached checkpoint on the node thread.
+        """
         account = self.cache.account(self.account)
         if account is None:
-            return
+            return None
 
-        self.result = {
+        result = {
             "position": str(self.quantity()),
             "money": {
                 currency.code: str(balance.total.as_decimal())
@@ -333,15 +343,24 @@ class ClassCycle(Strategy):
         }
 
         info = account.last_event.info or {}
-        self.result.update(
+        result.update(
             (key, info[key])
             for key in ("tbank.lifecycle.v1", "tbank.futures_margin.v1")
             if key in info
         )
-        self.handle.stop()
+        return result
 
 
-def run_live(out, token, postgres, phase, observe, wait_secs=0) -> dict[str, Any] | None:
+def run_live(
+    out,
+    token,
+    postgres,
+    phase,
+    observe,
+    wait_secs=0,
+    *,
+    strategy: ClassCycle | None = None,
+) -> dict[str, Any] | None:
     """
     Run the sandbox node for one execution or reconciliation phase.
     """
@@ -422,7 +441,9 @@ def run_live(out, token, postgres, phase, observe, wait_secs=0) -> dict[str, Any
         .add_exec_client(None, TBankSandboxExecutionClientFactory(), execution)
         .build()
     )
-    strategy = ClassCycle()
+
+    if strategy is None:
+        strategy = ClassCycle()
     strategy.configure(
         AccountId(f"TBANK_SANDBOX-{account}"),
         InstrumentId.from_str(mapping["instrument"]),

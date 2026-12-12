@@ -810,3 +810,27 @@ requires the exchange's own procedures and acceptance results.
 - [MOEX SPECTRA interfaces](https://www.moex.com/a1558)
 - [MOEX certification procedure](https://www.moex.com/files/4qg0gqtzcxkep68687ah1bwq5e)
 - [T-Bank sandbox service](https://developer.tbank.ru/invest/api/sandbox-service)
+
+## Continuous sandbox observation
+
+Use a dedicated sandbox account after a successful flat `sandbox_class_live.py`
+cycle including restart. Keep its PostgreSQL database running and reserve the
+journal for a single node. From the repository root with the Python development
+environment installed, run the following command using private local paths.
+
+```bash
+python/.venv/bin/python examples/live/russian/sandbox_soak.py "$CYCLE" \
+  --token-file "$SANDBOX_TOKEN_FILE" --postgres "$POSTGRES_CONFIG"
+```
+
+The observation window defaults to seven days. Use `--seconds 65` for a smoke
+test. The observer subscribes to quotes and reports RSS, quote counts and
+maximum receipt delay every 30 seconds. Delay includes local clock skew.
+Every 15 minutes a worker compares the native checkpoint against broker
+cash, positions, open orders, fees and fills. Checkpoints contain private
+account data. Protect stdout, stderr and the cycle directory. Replay a saved
+checkpoint with `sandbox_class_live.py replay "$CYCLE" --label "$LABEL"`.
+
+Review elapsed time, sample gaps, reconnects and audit failures before accepting
+a run. A failed check stops observation. Preserve the journal and snapshots,
+investigate the discrepancy and start a fresh continuous window after recovery.
