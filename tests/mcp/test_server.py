@@ -701,6 +701,11 @@ def test_native_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "ABC",
         [
             {
+                "uid": "share-abc",
+                "positionUid": "position-abc",
+                "exchange": "moex",
+                "realExchange": "REAL_EXCHANGE_MOEX",
+                "shareType": "SHARE_TYPE_COMMON",
                 "ticker": "ABC",
                 "classCode": "TQBR",
                 "currency": "rub",

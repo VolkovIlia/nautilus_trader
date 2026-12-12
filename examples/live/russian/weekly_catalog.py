@@ -19,25 +19,20 @@ Build a native Nautilus catalog for a MOEX cash-equity research universe.
 import argparse
 import asyncio
 import json
+import time
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from sandbox_reference_cycle import exact
-
 from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import MoexSecurity
 from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
-from nautilus_trader.model import Currency
 from nautilus_trader.model import Equity
-from nautilus_trader.model import InstrumentId
-from nautilus_trader.model import Price
-from nautilus_trader.model import Quantity
-from nautilus_trader.model import Symbol
 from nautilus_trader.persistence import ParquetDataCatalog
 
 
@@ -76,23 +71,7 @@ def listing(ticker, rows) -> tuple[Equity, dict[str, Any]]:
         and row["classCode"] == "TQBR"
         and row["currency"].lower() == "rub"
     )
-    tick = exact(row["minPriceIncrement"]).normalize()
-    exponent = tick.as_tuple().exponent
-    if not isinstance(exponent, int) or tick <= 0 or int(row["lot"]) < 1:
-        raise ValueError(f"{ticker} has an invalid reference tick or lot")
-
-    instrument = Equity(
-        InstrumentId.from_str(f"{ticker}-TQBR.MOEX"),
-        Symbol(ticker),
-        Currency.from_str("RUB"),
-        max(0, -exponent),
-        Price.from_str(format(tick, "f")),
-        0,
-        0,
-        isin=row.get("isin"),
-        lot_size=Quantity.from_str(str(row["lot"])),
-    )
-
+    _, (instrument,) = TBankInstrumentProvider.from_shares(json.dumps([row]), time.time_ns())
     return instrument, row
 
 

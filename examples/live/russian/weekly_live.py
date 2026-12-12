@@ -19,10 +19,7 @@ Run the frozen MOEX strategy on T-Bank data with Nautilus paper execution.
 import argparse
 import json
 import threading
-from collections.abc import Callable
-from datetime import UTC
 from datetime import datetime
-from datetime import time
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -41,18 +38,17 @@ from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
 from nautilus_trader.analysis.reporter import ReportProvider
 from nautilus_trader.common import Environment
 from nautilus_trader.execution import DefaultFillModel
 from nautilus_trader.execution import MakerTakerFeeModel
-from nautilus_trader.live import DataClientConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveRiskEngineConfig
-from nautilus_trader.live.clients import DataClientFactory
-from nautilus_trader.live.clients import MarketDataClient
 from nautilus_trader.model import AccountType
+from nautilus_trader.model import BarType
 from nautilus_trader.model import BookType
 from nautilus_trader.model import Equity
 from nautilus_trader.model import Money
@@ -64,207 +60,70 @@ from nautilus_trader.model import Venue
 from nautilus_trader.persistence import ParquetDataCatalog
 
 
-class CatalogInstrumentClient(MarketDataClient):
-    """
-    Publish an instrument definition from the research catalog.
-    """
-
-    instrument: Equity
-
-    async def _connect(self) -> None:
-        self._handle_instrument(self.instrument)
-
-    async def _disconnect(self) -> None:
-        pass
-
-
-class CatalogInstrumentFactory(DataClientFactory):
-    """
-    Construct the data client for the selected catalog instrument.
-    """
-
-    def __init__(self, instrument: Equity) -> None:
-        """
-        Retain the definition to publish at node startup.
-        """
-        self.instrument = instrument
-
-    def create(self, *, name, config, cache, clock) -> CatalogInstrumentClient:
-        """
-        Create the data client with the owning node context.
-        """
-        client = CatalogInstrumentClient(name=name, config=config, cache=cache, clock=clock)
-        client.instrument = self.instrument
-        return client
-
-
 class WeeklyPaper(WeeklyCash):
     """
     Run a weekly strategy with live quotes and simulated execution.
     """
 
     smoke: bool
-    stop_node: Callable[[], None]
 
     def __init__(self, config: WeeklyCashConfig) -> None:
         """
-        Initialize quote, candle and smoke-cycle state.
+        Add smoke-cycle state to the ordinary cash strategy.
         """
         super().__init__(config)
-        self.quotes = 0
-        self.bars = 0
-        self.observed_sessions = set()
-        self.requested = False
-        self.subscribed = False
-        self.quote = None
         self.smoke_buy = False
         self.smoke_sell = False
 
     def on_start(self) -> None:
         """
-        Schedule the recurring market check.
+        Poll more frequently during short smoke trials.
         """
-        self.clock.set_timer(
-            "market-check",
-            timedelta(seconds=5 if self.smoke else 30),
-            callback=self.poll,
-            fire_immediately=True,
-        )
-
-    def on_stop(self) -> None:
-        """
-        Stop polling and release the quote subscription.
-        """
-        self.clock.cancel_timer("market-check")
-
-        if self.subscribed:
-            self.unsubscribe_quotes(self.weekly_config.instrument_id, client_id=TBANK_CLIENT_ID)
-
-    def on_quote(self, quote) -> None:
-        """
-        Retain the latest broker quote.
-        """
-        self.quote = quote
-        self.quotes += 1
-        if self.quotes == 1:
-            print(f"T-Bank quote {quote}", flush=True)
-
-    def quote_fresh(self) -> bool:
-        """
-        Check that the retained quote is within the allowed age.
-        """
-        return self.quote is not None and (
-            0 <= self.clock.timestamp_ns() - self.quote.ts_event <= 15_000_000_000
-        )
-
-    def poll(self, _event) -> None:
-        """
-        Run the market check and stop the node if it fails.
-        """
-        try:
-            self.market_check()
-        except Exception as e:
-            self.failure = e
-            self.stop_node()
-            raise
+        if self.smoke:
+            self.poll_interval = timedelta(seconds=5)
+        super().on_start()
 
     def market_check(self) -> None:
         """
-        Manage subscriptions, liquidation and hourly candle requests.
+        Keep the explicit one-lot smoke cycle separate from signal trading.
         """
-        now = self.clock.utc_now().astimezone(MOSCOW)
-
-        if not self.smoke and (
-            ns(now) < self.weekly_config.first_trade
-            or now.weekday() >= 5
-            or not time(9, 55) <= now.time() < time(18, 5)
-        ):
-            if self.subscribed:
-                self.unsubscribe_quotes(self.weekly_config.instrument_id, client_id=TBANK_CLIENT_ID)
-                self.subscribed = False
+        if not self.smoke:
+            super().market_check()
             return
+
+        now = self.clock.utc_now().astimezone(MOSCOW)
         symbol = self.weekly_config.instrument_id
-
-        if not self.quote_fresh():
-            if self.subscribed:
-                self.unsubscribe_quotes(symbol, client_id=TBANK_CLIENT_ID)
-            self.subscribe_quotes(symbol, client_id=TBANK_CLIENT_ID)
-            self.subscribed = True
-
+        self._refresh_quote()
         instrument = self.cache.instrument(symbol)
-        owned = sum(
-            (position.signed_qty for position in self.cache.positions_open(instrument_id=symbol)),
-            Decimal(0),
-        )
+        owned = self._owned_units()
         working = any(not order.is_closed for order in self.cache.orders(instrument_id=symbol))
         if self.quote_fresh() and not working:
-            if self.smoke and not self.smoke_buy:
+            if not self.smoke_buy:
                 if instrument is None:
                     raise RuntimeError("paper instrument is missing from the native cache")
                 self.place(OrderSide.BUY, instrument.lot_size.as_decimal())
                 self.smoke_buy = True
-            elif owned > 0 and (self.smoke or ns(now) >= self.weekly_config.final_exit):
+            elif owned > 0:
                 self.place(OrderSide.SELL, owned)
-                self.smoke_sell = self.smoke
+                self.smoke_sell = True
 
         if self.smoke_sell and owned == 0 and self.bars and not working:
             self.stop_node()
 
-        self._request_closed_bars(now)
-
-    def _request_closed_bars(self, now: datetime) -> None:
-        close = now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
-        if self.requested or ns(close) <= self.last_bar or (not self.smoke and now.minute >= 2):
-            return
-
-        if self.last_bar:
-            start = datetime.fromtimestamp(self.last_bar // 1_000_000_000, tz=UTC)
-        else:
-            warmup_anchor = (
-                close
-                if self.smoke
-                else datetime.fromtimestamp(self.weekly_config.first_trade // 1_000_000_000, tz=UTC)
-            )
-            start = warmup_anchor - timedelta(days=14)
-        self.requested = True
-        self.request_bars(
-            self.weekly_config.bar_type,
-            start=start,
-            end=close,
-            client_id=TBANK_CLIENT_ID,
-            callback=self.request_complete,
-        )
-
-    def request_complete(self, _request_id) -> None:
-        """
-        Allow the next candle request after the current one completes.
-        """
-        self.requested = False
+        self._request_closed_bars(now, warmup_only=True)
 
     def on_historical_bars(self, bars) -> None:
         """
-        Warm up the indicators or process new closed candles.
+        Disable signal trading throughout the smoke cycle.
         """
-        try:
-            for bar in bars:
-                if bar.ts_event <= self.last_bar:
-                    continue
+        if not self.smoke:
+            super().on_historical_bars(bars)
+            return
+
+        for bar in bars:
+            if bar.ts_event > self.last_bar:
                 self.bars += 1
-
-                if self.smoke or not self.quote_fresh():
-                    self.update_indicators(bar)
-                else:
-                    if 0 <= self.clock.timestamp_ns() - bar.ts_event <= 120_000_000_000:
-                        session = datetime.fromtimestamp(bar.ts_event // 1_000_000_000, tz=MOSCOW)
-                        self.observed_sessions.add(session.date().isoformat())
-                    super().on_bar(bar)
-
-            if bars:
-                print(f"T-Bank candle {bars[-1]}, cumulative {self.bars}", flush=True)
-        except Exception as e:
-            self.failure = e
-            self.stop_node()
-            raise
+                self.update_indicators(bar)
 
 
 def reconcile_cash(orders) -> tuple[Decimal, Decimal]:
@@ -305,6 +164,44 @@ def _paper_execution(venue: Venue) -> SandboxExecutionClientConfig:
     )
 
 
+def _configure_data(args, selection) -> tuple[Equity, BarType, TBankDataClientConfig]:
+    catalog = ParquetDataCatalog(str(args.data / "catalog"))
+    (instrument,) = catalog.instruments([selection["instrument"]])
+    records = json.loads((args.data / "universe.json").read_bytes())["instruments"]
+    (metadata,) = (row for row in records if row["instrument_id"] == str(instrument.id))
+    bars = bar_type(instrument.id)
+
+    mapping = RussianBarMapping(
+        bars,
+        instrument.price_precision,
+        instrument.size_precision,
+        str(instrument.lot_size),
+    )
+
+    provider, (listing,) = TBankInstrumentProvider.from_shares(
+        json.dumps([metadata["broker_reference"]]),
+        instrument.ts_init,
+    )
+
+    if (
+        listing.id != instrument.id
+        or listing.price_increment != instrument.price_increment
+        or listing.lot_size != instrument.lot_size
+        or listing.quote_currency != instrument.quote_currency
+    ):
+        raise ValueError("catalog instrument conflicts with the broker reference")
+
+    data = TBankDataClientConfig(
+        [(mapping, metadata["broker_reference"]["uid"])],
+        "sandbox",
+        args.token_file.read_text().strip(),
+        12,
+        provider=provider,
+    )
+
+    return instrument, bars, data
+
+
 def run(args) -> None:
     """
     Run the paper node and verify the resulting execution reports.
@@ -331,25 +228,7 @@ def run(args) -> None:
             "starting_cash_rub": str(STARTING_CASH),
         },
     )
-    catalog = ParquetDataCatalog(str(args.data / "catalog"))
-    (instrument,) = catalog.instruments([selection["instrument"]])
-    records = json.loads((args.data / "universe.json").read_bytes())["instruments"]
-    (metadata,) = (row for row in records if row["instrument_id"] == str(instrument.id))
-    bars = bar_type(instrument.id)
-
-    mapping = RussianBarMapping(
-        bars,
-        instrument.price_precision,
-        instrument.size_precision,
-        str(instrument.lot_size),
-    )
-
-    data = TBankDataClientConfig(
-        [(mapping, metadata["broker_reference"]["uid"])],
-        "sandbox",
-        args.token_file.read_text().strip(),
-        12,
-    )
+    instrument, bars, data = _configure_data(args, selection)
 
     node = (
         LiveNode.builder("MOEX-WEEKLY-PAPER", TraderId("MOEX-WEEKLY-001"), Environment.SANDBOX)
@@ -363,7 +242,6 @@ def run(args) -> None:
             ),
         )
         .add_data_client(None, TBankDataClientFactory(), data)
-        .add_data_client("CATALOG", CatalogInstrumentFactory(instrument), DataClientConfig())
         .add_simulated_exec_client(
             "MOEX",
             SandboxExecutionClientFactory(),
@@ -373,21 +251,26 @@ def run(args) -> None:
     )
     handle = node.handle()
 
-    strategy = WeeklyPaper(
-        WeeklyCashConfig(
-            instrument_id=instrument.id,
-            bar_type=bars,
-            first_trade=ns(start),
-            final_exit=ns(end),
-            signal=selection["signal"],
-            fast=selection["fast"],
-            slow=selection["slow"],
-            live=True,
-            data_client=TBANK_CLIENT_ID,
-        ),
+    config = WeeklyCashConfig(
+        instrument_id=instrument.id,
+        bar_type=bars,
+        first_trade=ns(start),
+        final_exit=ns(end),
+        signal=selection["signal"],
+        fast=selection["fast"],
+        slow=selection["slow"],
+        live=True,
+        data_client=TBANK_CLIENT_ID,
     )
 
-    strategy.smoke = args.smoke
+    strategy: WeeklyCash
+
+    if args.smoke:
+        probe = WeeklyPaper(config)
+        probe.smoke = True
+        strategy = probe
+    else:
+        strategy = WeeklyCash(config)
     strategy.stop_node = handle.stop
     node.add_strategy(strategy)
     timeout = 150 if args.smoke else (stop_at - now).total_seconds()

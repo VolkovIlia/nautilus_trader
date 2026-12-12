@@ -16,9 +16,11 @@
 Reusable long-only Nautilus strategy for a weekly MOEX sandbox run.
 """
 
+from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
 from datetime import time
+from datetime import timedelta
 from decimal import ROUND_FLOOR
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -40,6 +42,10 @@ from nautilus_trader.trading import Strategy
 
 MOSCOW = ZoneInfo("Europe/Moscow")
 RUB = Currency.from_str("RUB")
+
+
+def _whole_seconds_ns(value: datetime) -> int:
+    return int(value.timestamp()) * 1_000_000_000
 
 
 class WeeklyCashConfig(StrategyConfig):
@@ -114,14 +120,30 @@ class WeeklyCash(Strategy):
         self.failure = None
         self.denied_orders = 0
 
+        self.quotes = 0
+        self.bars = 0
+        self.observed_sessions = set()
+        self.requested = False
+        self.subscribed = False
+        self.quote = None
+        self.stop_node: Callable[[], None] = self.stop
+        self.poll_interval = timedelta(seconds=30)
+
     def on_start(self) -> None:
         """
-        Warm up the indicators and subscribe to replay bars where needed.
+        Use the configured data client for replay or closed live candles.
         """
         for bar in self.weekly_config.warmup:
             self.update_indicators(bar)
 
-        if not self.weekly_config.live:
+        if self.weekly_config.live:
+            self.clock.set_timer(
+                "market-check",
+                self.poll_interval,
+                callback=self.poll,
+                fire_immediately=True,
+            )
+        else:
             self.subscribe_bars(
                 self.weekly_config.bar_type,
                 client_id=self.weekly_config.data_client,
@@ -129,13 +151,149 @@ class WeeklyCash(Strategy):
 
     def on_stop(self) -> None:
         """
-        Release the bar subscription used for replay.
+        Release the configured market data and timer.
         """
-        if not self.weekly_config.live:
+        if self.weekly_config.live:
+            self.clock.cancel_timer("market-check")
+
+            if self.subscribed:
+                self.unsubscribe_quotes(
+                    self.weekly_config.instrument_id,
+                    client_id=self.weekly_config.data_client,
+                )
+        else:
             self.unsubscribe_bars(
                 self.weekly_config.bar_type,
                 client_id=self.weekly_config.data_client,
             )
+
+    def _owned_units(self) -> Decimal:
+        positions = self.cache.positions_open(
+            instrument_id=self.weekly_config.instrument_id,
+            strategy_id=self.strategy_id,
+            account_id=self.weekly_config.account_id,
+        )
+        return sum((position.signed_qty for position in positions), Decimal(0))
+
+    def on_quote(self, quote) -> None:
+        """
+        Retain the latest broker quote.
+        """
+        self.quote = quote
+        self.quotes += 1
+
+    def quote_fresh(self) -> bool:
+        """
+        Check that the retained quote is within the allowed age.
+        """
+        return self.quote is not None and (
+            0 <= self.clock.timestamp_ns() - self.quote.ts_event <= 15_000_000_000
+        )
+
+    def poll(self, _event) -> None:
+        """
+        Run the market check and stop the node if it fails.
+        """
+        try:
+            self.market_check()
+        except Exception as e:
+            self.failure = e
+            self.stop_node()
+            raise
+
+    def market_check(self) -> None:
+        """
+        Manage subscriptions, liquidation and hourly candle requests.
+        """
+        now = self.clock.utc_now().astimezone(MOSCOW)
+
+        if (
+            _whole_seconds_ns(now) < self.weekly_config.first_trade
+            or now.weekday() >= 5
+            or not time(9, 55) <= now.time() < time(18, 5)
+        ):
+            if self.subscribed:
+                self.unsubscribe_quotes(
+                    self.weekly_config.instrument_id,
+                    client_id=self.weekly_config.data_client,
+                )
+                self.subscribed = False
+            return
+        symbol = self.weekly_config.instrument_id
+
+        self._refresh_quote()
+
+        if self.quote_fresh() and _whole_seconds_ns(now) >= self.weekly_config.final_exit:
+            owned = self._owned_units()
+            if owned > 0 and not self._has_working_orders(symbol):
+                self.place(OrderSide.SELL, owned)
+        self._request_closed_bars(now)
+
+    def _refresh_quote(self) -> None:
+        symbol = self.weekly_config.instrument_id
+
+        if not self.quote_fresh():
+            if self.subscribed:
+                self.unsubscribe_quotes(symbol, client_id=self.weekly_config.data_client)
+            self.subscribe_quotes(symbol, client_id=self.weekly_config.data_client)
+            self.subscribed = True
+
+    def _request_closed_bars(self, now: datetime, *, warmup_only: bool = False) -> None:
+        close = now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+
+        if (
+            self.requested
+            or _whole_seconds_ns(close) <= self.last_bar
+            or (not warmup_only and now.minute >= 2)
+        ):
+            return
+
+        if self.last_bar:
+            start = datetime.fromtimestamp(self.last_bar // 1_000_000_000, tz=UTC)
+        else:
+            warmup_anchor = (
+                close
+                if warmup_only
+                else datetime.fromtimestamp(self.weekly_config.first_trade // 1_000_000_000, tz=UTC)
+            )
+            start = warmup_anchor - timedelta(days=14)
+        self.requested = True
+        self.request_bars(
+            self.weekly_config.bar_type,
+            start=start,
+            end=close,
+            client_id=self.weekly_config.data_client,
+            callback=self.request_complete,
+        )
+
+    def request_complete(self, _request_id) -> None:
+        """
+        Allow the next candle request after the current one completes.
+        """
+        self.requested = False
+
+    def on_historical_bars(self, bars) -> None:
+        """
+        Warm up the indicators or process new closed candles.
+        """
+        try:
+            for bar in bars:
+                if bar.ts_event <= self.last_bar:
+                    continue
+                self.bars += 1
+
+                if not self.quote_fresh():
+                    self.update_indicators(bar)
+                else:
+                    if 0 <= self.clock.timestamp_ns() - bar.ts_event <= 120_000_000_000:
+                        session = datetime.fromtimestamp(bar.ts_event // 1_000_000_000, tz=MOSCOW)
+                        self.observed_sessions.add(session.date().isoformat())
+                    self.on_bar(bar)
+
+        except Exception as e:
+            self.failure = e
+            self.stop_node()
+            raise
 
     def update_indicators(self, bar) -> None:
         """
@@ -238,11 +396,7 @@ class WeeklyCash(Strategy):
             self.entry_equity_limit = (
                 equity if initial_cash is None else initial_cash.as_decimal()
             ) * Decimal("0.92")
-        positions = self.cache.positions_open(
-            instrument_id=instrument_id,
-            strategy_id=self.strategy_id,
-        )
-        owned = sum((position.signed_qty for position in positions), Decimal(0))
+        owned = self._owned_units()
         date = datetime.fromtimestamp(bar.ts_event // 1_000_000_000, tz=UTC).astimezone(MOSCOW)
         weekday = date.weekday()
         in_session = weekday < 5 and time(10) <= date.time() <= time(18)
