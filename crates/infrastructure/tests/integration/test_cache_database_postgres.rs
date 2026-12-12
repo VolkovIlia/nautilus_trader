@@ -225,7 +225,7 @@ mod serial_tests {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.env("NAUTILUS_WORKER_THREADS", "1");
         let Ok(role) = std::env::var(CHILD) else {
-            command.env(CHILD, "recover");
+            command.env(CHILD, "after_release");
             run_postgres_test_in_schema(command, test_name)
                 .await
                 .unwrap();
@@ -249,6 +249,38 @@ mod serial_tests {
             .unwrap();
         let cache = node.kernel().cache();
         let emulator = node.kernel().order_emulator.emulator();
+
+        if role == "after_release" {
+            command.env(CHILD, "recover");
+            run_postgres_test_child(command, test_name).await.unwrap();
+            node.start().await.unwrap();
+            let released = cache.borrow().order_owned(&key).unwrap();
+            assert_eq!(released.status(), OrderStatus::Released);
+            assert_eq!(released.account_id(), None);
+            assert_eq!(cache.borrow().client_id(&key), Some(&client));
+            assert!(
+                cache
+                    .borrow()
+                    .client_order_ids_active_local(None, None, None, None)
+                    .contains(&key)
+            );
+            assert!(emulator.borrow().get_submit_order_commands().is_empty());
+            assert!(emulator.borrow().subscribed_quotes().is_empty());
+            let quote = QuoteTick::new(
+                id,
+                Price::from("99.90"),
+                Price::from("100.01"),
+                Quantity::from(20),
+                Quantity::from(20),
+                4.into(),
+                4.into(),
+            );
+            msgbus::publish_quote(get_quotes_topic(id), &quote);
+            assert_entirely_equal(&cache.borrow().order_owned(&key).unwrap(), &released);
+            node.stop().await.unwrap();
+            node.dispose();
+            return;
+        }
 
         if role == "write" {
             node.start().await.unwrap();
@@ -363,8 +395,9 @@ mod serial_tests {
         )
         .await;
         assert_entirely_equal(&reader.load_order(&key).await.unwrap().unwrap(), &released);
-        node.stop().await.unwrap();
-        node.dispose();
+        // A graceful stop would drain the queued risk command. Exit the
+        // isolated child at the durable release, before dispatch can run.
+        std::process::exit(0);
     }
 
     async fn recover_postgres_cache_on_current_thread() {

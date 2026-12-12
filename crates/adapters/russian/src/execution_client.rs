@@ -201,6 +201,7 @@ pub struct TBankReconciliationClient {
     instruments: Vec<VerifiedInstrument>,
     max_pages: usize,
     connected: bool,
+    interrupted_releases: crate::recovery::InterruptedReleases,
     sandbox: Option<SandboxMode>,
     production_order_scope: Option<HashSet<InstrumentId>>,
     recovery_timer: Option<String>,
@@ -281,6 +282,7 @@ impl TBankReconciliationClient {
             instruments: config.instruments.clone(),
             max_pages: config.max_operation_pages,
             connected: false,
+            interrupted_releases: Default::default(),
             sandbox: None,
             production_order_scope,
             recovery_timer: None,
@@ -717,6 +719,14 @@ impl ExecutionClient for TBankReconciliationClient {
         let access = self.inner.lock().await.account_access().await?;
         if let Some(mode) = &self.sandbox {
             anyhow::ensure!(access.full_access, "sandbox account lacks full access");
+            self.interrupted_releases = {
+                let cache = mode.cache.try_borrow()?;
+                crate::recovery::InterruptedReleases::capture(&cache, self.id, mode.trader, |id| {
+                    self.instruments
+                        .iter()
+                        .any(|v| v.manifest.mapping.instrument == id)
+                })
+            };
             self.inner
                 .lock()
                 .await
@@ -993,6 +1003,7 @@ impl ExecutionClient for TBankReconciliationClient {
         Ok(())
     }
     fn submit_order(&self, mut cmd: SubmitOrder) -> anyhow::Result<()> {
+        self.interrupted_releases.require_clear()?;
         self.ready()?;
         anyhow::ensure!(
             self.production_order_scope
@@ -1223,6 +1234,7 @@ impl ExecutionClient for TBankReconciliationClient {
         blocked()
     }
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
+        self.interrupted_releases.require_clear()?;
         self.ready()?;
         anyhow::ensure!(
             self.production_order_scope

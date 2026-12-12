@@ -65,6 +65,7 @@ pub(crate) struct ClassExecutionClient {
     tasks: TaskGroup,
     commands: Arc<tokio::sync::Mutex<()>>,
     connected: bool,
+    interrupted_releases: crate::recovery::InterruptedReleases,
     ready: Arc<AtomicBool>,
     bond_reference: Arc<RwLock<VerifiedInstrument>>,
 }
@@ -114,6 +115,7 @@ impl ClassExecutionClient {
             tasks: TaskGroup::new(),
             commands: Arc::default(),
             connected: false,
+            interrupted_releases: Default::default(),
             ready: Arc::new(AtomicBool::new(false)),
             bond_reference: Arc::new(RwLock::new(verified.clone())),
         })
@@ -534,6 +536,11 @@ impl ExecutionClient for ClassExecutionClient {
             _ => unreachable!("sandbox class account is cash or margin"),
         };
         let cache = self.cache.try_borrow()?;
+        self.interrupted_releases =
+            crate::recovery::InterruptedReleases::capture(&cache, self.id, self.trader, |id| {
+                id == self.scope.instrument()
+            });
+
         if cache.account(&self.account).is_none() {
             anyhow::ensure!(
                 cut.orders.is_empty(),
@@ -663,6 +670,7 @@ impl ExecutionClient for ClassExecutionClient {
         Ok(Some(status))
     }
     fn submit_order(&self, mut cmd: SubmitOrder) -> anyhow::Result<()> {
+        self.interrupted_releases.require_clear()?;
         let command = reserve_command(&self.commands)?;
         anyhow::ensure!(
             self.ready.load(Ordering::Acquire),

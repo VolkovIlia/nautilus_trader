@@ -25,6 +25,55 @@ use crate::{
     reports::{fill_reports, order_report},
 };
 
+/// A released stop has left the emulator but may not yet have an account ID.
+/// Capture it before strategies start. Never infer a broker outcome or resubmit
+/// from the trigger alone. Recheck on the next connection after reconciliation.
+#[derive(Debug, Default)]
+pub(crate) struct InterruptedReleases(Vec<ClientOrderId>);
+
+impl InterruptedReleases {
+    pub(crate) fn capture(
+        cache: &Cache,
+        client: ClientId,
+        trader: TraderId,
+        in_scope: impl Fn(InstrumentId) -> bool,
+    ) -> Self {
+        let mut ids = Vec::new();
+
+        for order in cache.orders_active_local_refs(None, None, None, None, None) {
+            if order.status() != OrderStatus::Released || order.trader_id() != trader {
+                continue;
+            }
+
+            let id = order.client_order_id();
+            // The execution engine may have crashed before claiming a route.
+            // An explicit route takes precedence over overlapping instruments.
+            let owned = match cache.client_id(&id) {
+                Some(route) => *route == client,
+                None => in_scope(order.instrument_id()),
+            };
+
+            if owned {
+                log::warn!(
+                    "T-Bank {client} found interrupted release {id} for {} on connection. Reconcile before submitting or replacing orders",
+                    order.instrument_id()
+                );
+                ids.push(id);
+            }
+        }
+        Self(ids)
+    }
+
+    pub(crate) fn require_clear(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.0.is_empty(),
+            "T-Bank releases require reconciliation and reconnect before new orders or replacements: {:?}",
+            self.0
+        );
+        Ok(())
+    }
+}
+
 // Do not apply an absolute broker cash observation to a locally calculated
 // account: that would mix authorities and could double-count cash deltas.
 pub(crate) fn reported_rub_balance(account: &AccountAny) -> anyhow::Result<AccountBalance> {
@@ -1007,6 +1056,75 @@ mod tests {
     };
 
     use super::*;
+
+    #[rstest::rstest]
+    #[case::explicit(Some("TBANK"), true, true)]
+    #[case::removed_instrument(Some("TBANK"), false, true)]
+    #[case::overlapping_scope(Some("OTHER"), true, false)]
+    #[case::unclaimed(None, true, true)]
+    #[case::unrelated(None, false, false)]
+    fn interrupted_release_uses_client_routing_before_account_assignment(
+        #[case] route: Option<&str>,
+        #[case] in_scope: bool,
+        #[case] blocked: bool,
+    ) {
+        use nautilus_model::{
+            events::OrderReleased,
+            orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs},
+        };
+
+        let client = ClientId::from("TBANK");
+        let trader = TraderId::from("TRADER-001");
+        let instrument = InstrumentId::from("SBER-TQBR.MOEX");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader)
+            .instrument_id(instrument)
+            .side(OrderSide::Buy)
+            .price(Price::from("100.25"))
+            .quantity(Quantity::from(20))
+            .build();
+        let id = order.client_order_id();
+        let mut cache = Cache::default();
+        cache
+            .add_order(order.clone(), None, route.map(ClientId::from), false)
+            .unwrap();
+        let capture = |cache: &Cache| {
+            InterruptedReleases::capture(cache, client, trader, |i| in_scope && i == instrument)
+        };
+        let initial = capture(&cache);
+        initial.require_clear().unwrap();
+        cache
+            .update_order(&OrderEventAny::Released(OrderReleased::new(
+                trader,
+                order.strategy_id(),
+                instrument,
+                id,
+                Price::from("100.00"),
+                UUID4::new(),
+                2.into(),
+                2.into(),
+            )))
+            .unwrap();
+        cache.build_index();
+        let released = cache.order_owned(&id).unwrap();
+        assert_eq!(released.account_id(), None);
+        // A release from this running generation must still pass to the client.
+        initial.require_clear().unwrap();
+        let recovered = capture(&cache);
+        assert_eq!(recovered.require_clear().is_err(), blocked);
+        InterruptedReleases::capture(&cache, client, TraderId::from("OTHER-001"), |_| true)
+            .require_clear()
+            .unwrap();
+        cache
+            .update_order(&TestOrderEventStubs::submitted(
+                &released,
+                AccountId::from("TBANK-account"),
+            ))
+            .unwrap();
+        assert_eq!(recovered.require_clear().is_err(), blocked);
+        capture(&cache).require_clear().unwrap();
+    }
+
     #[rstest::rstest]
     fn retained_scope_rejects_unjournaled_and_foreign_native_orders() {
         use nautilus_model::orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs};

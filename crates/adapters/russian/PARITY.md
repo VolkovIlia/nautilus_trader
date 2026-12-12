@@ -150,9 +150,19 @@ a held order in a fresh cache and check the request after risk admission.
 The [PostgreSQL recovery test](../../infrastructure/tests/integration/test_cache_database_postgres.rs)
 kills the writer after an independent reader observes a held SBER stop-limit.
 A fresh LiveNode reloads the route, subscribes to quotes and persists one
-release at the trigger. This covers a process loss before the trigger.
-It excludes broker submission, reconciliation and the window between release
-and durable broker intent.
+release at the trigger. A second restart loads the accountless release in the
+local order index without rearming the stop. This test excludes broker I/O.
+
+When the execution client connects, it checks locally active orders without
+an account filter. A release can be durable before the first account event.
+An explicit client route takes priority. A release without a route affects
+each configured client covering that instrument for the same trader.
+An unresolved release blocks new submissions and replacements on the affected
+client. Queries and cancellation of known orders retain their usual checks.
+Keep the cache and journal, inspect the logged client order IDs and compare
+them with broker order and trade history. Resolve the discrepancy before
+reconnecting. A restart with the same unresolved release keeps the block.
+Never resubmit a stop based solely on a missing local acknowledgement.
 
 ## Execution boundaries
 
