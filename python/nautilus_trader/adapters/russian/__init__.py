@@ -30,6 +30,7 @@ __all__ = [
     "TBankDataClientConfig",
     "TBankDataClientFactory",
     "TBankHistoryClient",
+    "TBankSandboxAccount",
     "TBankSandboxExecutionClientConfig",
     "TBankSandboxExecutionClientFactory",
     "TBankVerifiedInstrument",

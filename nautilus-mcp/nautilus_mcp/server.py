@@ -22,6 +22,7 @@ import json
 import tomllib
 from collections import Counter
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -33,6 +34,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 from pydantic import Field
 
+from nautilus_mcp.accounts import register_accounts
 from nautilus_mcp.history import register_history
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import register_jobs
@@ -221,13 +223,36 @@ class Catalog:
         ]
 
 
+@dataclass(frozen=True)
+class SandboxReads:
+    """
+    Bind optional market access and account aliases to trusted server inputs.
+    """
+
+    market: TBankHistoryClient | None = None
+    accounts: Path | None = None
+
+
+def _register_sandbox(server: FastMCP, catalog: Catalog, sandbox: SandboxReads) -> list[str]:
+    enabled = []
+
+    if sandbox.accounts is not None:
+        register_accounts(server, sandbox.accounts)
+        enabled.extend(MATRIX["mcp"]["accounts"])
+
+    if sandbox.market is not None:
+        register_snapshots(server, catalog, sandbox.market)
+        enabled.extend(MATRIX["mcp"]["snapshots"])
+    return enabled
+
+
 def register(
     server: FastMCP,
     catalog: Catalog,
     parquet: Path | None = None,
     *,
     queue: Queue | None = None,
-    data_client: TBankHistoryClient | None = None,
+    sandbox: SandboxReads = SandboxReads(),
 ) -> None:
     """
     Register the read surface shared by both transports.
@@ -248,9 +273,7 @@ def register(
         )
         available.extend(MATRIX["mcp"]["parquet"])
 
-    if data_client is not None:
-        register_snapshots(server, catalog, data_client)
-        available.extend(MATRIX["mcp"]["snapshots"])
+    available.extend(_register_sandbox(server, catalog, sandbox))
     research = []
 
     if queue is not None:
@@ -273,7 +296,7 @@ def register(
         Report enabled storage and execution modes without exposing paths or secrets.
         """
         return {
-            "broker_data": "sandbox" if data_client is not None else "disabled",
+            "broker_data": "sandbox" if sandbox.market is not None else "disabled",
             "market_data": "parquet" if parquet else "reference",
             "research": queue.dataset if queue else "disabled",
             "trading": "disabled",
@@ -418,6 +441,7 @@ def main() -> None:
     parser.add_argument("--jobs", type=Path)
     parser.add_argument("--dataset")
     parser.add_argument("--sandbox-data-token-file", type=Path)
+    parser.add_argument("--sandbox-accounts", type=Path)
     args = parser.parse_args()
     if bool(args.jobs) != bool(args.dataset):
         parser.error("--jobs and --dataset must be supplied together")
@@ -428,7 +452,7 @@ def main() -> None:
         Catalog(args.catalog),
         args.parquet,
         queue=queue,
-        data_client=sandbox_data(args.sandbox_data_token_file),
+        sandbox=SandboxReads(sandbox_data(args.sandbox_data_token_file), args.sandbox_accounts),
     )
     server.run(transport="stdio")
 

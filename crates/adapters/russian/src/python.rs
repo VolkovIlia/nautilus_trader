@@ -392,6 +392,117 @@ fn verify_tbank_sandbox_instrument<'py>(
     })
 }
 
+/// Checked, non-atomic positions and portfolio observations from one sandbox account.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankSandboxAccount",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyTBankSandboxAccount {
+    inner: crate::accounts::AccountObservation,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankSandboxAccount {
+    /// Verify account access and reconcile reported holdings against the supplied instruments.
+    #[staticmethod]
+    #[pyo3(signature = (broker_account, token, instruments, timeout_secs=30))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankSandboxAccount]", imports = ("typing",)))]
+    fn read<'py>(
+        py: Python<'py>,
+        broker_account: String,
+        token: String,
+        instruments: Vec<PyTBankVerifiedInstrument>,
+        timeout_secs: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = TBankClient::new(Environment::Sandbox, token.into(), timeout_secs)
+            .map_err(to_pyvalue_err)?;
+        let verified = instruments
+            .into_iter()
+            .map(|item| item.inner)
+            .collect::<Vec<_>>();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .account_access(&broker_account)
+                .await
+                .map_err(to_pyruntime_err)?;
+            let inner = client
+                .account_observation(&broker_account, &verified)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(Self { inner })
+        })
+    }
+
+    /// Request start and receipt times for positions then portfolio in UTC nanoseconds.
+    #[getter]
+    fn windows_ns(&self) -> ((u64, u64), (u64, u64)) {
+        let positions = self.inner.positions_window;
+        let portfolio = self.inner.portfolio_window;
+        (
+            (
+                positions.started_at.as_u64(),
+                positions.received_at.as_u64(),
+            ),
+            (
+                portfolio.started_at.as_u64(),
+                portfolio.received_at.as_u64(),
+            ),
+        )
+    }
+
+    /// Broker-reported money by currency in nanounits, without adding blocked amounts.
+    #[getter]
+    fn money_nanos(&self) -> Vec<(String, i128)> {
+        self.inner
+            .money
+            .iter()
+            .map(|m| (m.currency.to_string(), m.amount_nanos))
+            .collect()
+    }
+
+    /// Broker-reported blocked money by currency in nanounits.
+    #[getter]
+    fn blocked_nanos(&self) -> Vec<(String, i128)> {
+        self.inner
+            .blocked_money
+            .iter()
+            .map(|m| (m.currency.to_string(), m.amount_nanos))
+            .collect()
+    }
+
+    /// Native instrument, broker UID, total units and blocked units for each security.
+    #[getter]
+    fn holdings(&self) -> Vec<(InstrumentId, String, i64, i64)> {
+        self.inner
+            .holdings
+            .iter()
+            .map(|h| (h.instrument, h.uid.clone(), h.quantity, h.blocked))
+            .collect()
+    }
+
+    /// Reported portfolio currency instrument UIDs and exact quantities.
+    #[getter]
+    fn currency_rows(&self) -> Vec<(String, String)> {
+        self.inner
+            .currency_rows
+            .iter()
+            .map(|r| (r.uid.clone(), r.quantity.to_string()))
+            .collect()
+    }
+
+    /// Broker valuation as currency and nanounits when supplied.
+    #[getter]
+    fn portfolio_value_nanos(&self) -> Option<(String, i128)> {
+        self.inner
+            .reported_portfolio_value
+            .as_ref()
+            .map(|m| (m.currency.to_string(), m.amount_nanos))
+    }
+}
+
 /// Configuration for journal-backed T-Bank sandbox execution in `LiveNode`.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -547,6 +658,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TBankSandboxExecutionClientConfig>()?;
     m.add_class::<PyTBankSandboxExecutionClientFactory>()?;
     m.add_class::<PyTBankVerifiedInstrument>()?;
+    m.add_class::<PyTBankSandboxAccount>()?;
     m.add_function(wrap_pyfunction!(verify_tbank_sandbox_instrument, m)?)?;
 
     let registry = get_global_pyo3_registry();

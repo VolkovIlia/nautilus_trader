@@ -18,6 +18,7 @@ __all__ = [
     "TBankDataClientConfig",
     "TBankDataClientFactory",
     "TBankHistoryClient",
+    "TBankSandboxAccount",
     "TBankSandboxExecutionClientConfig",
     "TBankSandboxExecutionClientFactory",
     "TBankVerifiedInstrument",
@@ -93,6 +94,28 @@ class TBankHistoryClient:
         start: datetime.datetime,
         end: datetime.datetime,
     ) -> typing.Awaitable[list[model.Bar]]: ...
+
+@typing.final
+class TBankSandboxAccount:
+    @property
+    def windows_ns(self) -> tuple[tuple[int, int], tuple[int, int]]: ...
+    @property
+    def money_nanos(self) -> list[tuple[str, int]]: ...
+    @property
+    def blocked_nanos(self) -> list[tuple[str, int]]: ...
+    @property
+    def holdings(self) -> list[tuple[model.InstrumentId, str, int, int]]: ...
+    @property
+    def currency_rows(self) -> list[tuple[str, str]]: ...
+    @property
+    def portfolio_value_nanos(self) -> tuple[str, int] | None: ...
+    @staticmethod
+    def read(
+        broker_account: str,
+        token: str,
+        instruments: typing.Sequence[TBankVerifiedInstrument],
+        timeout_secs: int = 30,
+    ) -> typing.Awaitable[TBankSandboxAccount]: ...
 
 @typing.final
 class TBankSandboxExecutionClientConfig:

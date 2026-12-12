@@ -160,3 +160,36 @@ variants. The request starts today in UTC and covers two to seven calendar days
 inclusive. Intervals retain broker type and RFC 3339 times. The schedule and
 its response digest describe a prospective publication. Verify actual session
 coverage separately before using a calendar for historical gap analysis.
+
+## Scoped sandbox account reads
+
+Enable a separate operator-owned TOML file with `--sandbox-accounts PATH`
+or the server setting `sandbox_accounts = "/private/accounts.toml"`. Restrict
+the files and their parent directories to the operator. Example account entry
+for a dedicated sandbox follows.
+
+```toml
+[accounts.paper]
+broker_account = "operator-configured-id"
+token_file = "/private/sandbox-token"
+local = false
+readers = ["analyst-subject"]
+instruments = [
+  { manifest = "/private/manifest.json", terms = "/private/terms.json" },
+]
+```
+
+Set `local = true` only for aliases accessible to the local stdio process.
+Remote callers need the server reader role, membership in the alias reader list
+and both `read` and `accounts` token scopes. Restart the service to rotate the
+configuration. `accounts.list` lists permitted aliases. Broker account IDs
+and credentials stay outside the tool interface.
+
+`accounts.balance`, `positions.list` and `portfolio.value` each read fresh
+sandbox inventory after checking the configured instruments. An empty
+instrument list is suitable for a cash-only account. Missing coverage of a
+security or disagreement between reported holdings fails the read. The broker
+reports positions and portfolio at separate times. Results preserve both UTC
+nanosecond request windows. Currency amounts use signed nanounit strings.
+Reported money and blocked amounts remain separate. Use the broker's own
+valuation where available. These reads cannot authorize order submission.

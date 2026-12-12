@@ -1,0 +1,261 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Read only operator-configured sandbox accounts with caller-specific aliases.
+"""
+
+import asyncio
+import tomllib
+from pathlib import Path
+from typing import Annotated
+
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.fastmcp import FastMCP
+from pydantic import BaseModel
+from pydantic import Field
+from pydantic import SecretStr
+
+from nautilus_mcp.snapshots import READ
+from nautilus_trader.adapters.russian import TBankSandboxAccount
+from nautilus_trader.adapters.russian import verify_tbank_sandbox_instrument
+
+
+Alias = Annotated[str, Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,63}$")]
+
+
+class InstrumentFiles(BaseModel, extra="forbid"):
+    """
+    Read the same manifest and terms used for native sandbox execution.
+    """
+
+    manifest: Path
+    terms: Path
+
+
+class AccountFiles(BaseModel, extra="forbid"):
+    """
+    Keep operator inputs entirely outside the MCP schema.
+    """
+
+    broker_account: SecretStr
+    token_file: Path
+    instruments: list[InstrumentFiles] = Field(max_length=32)
+    readers: set[str]
+    local: bool = False
+
+
+class Accounts(BaseModel, extra="forbid"):
+    """
+    Configure private sandbox account aliases and access lists.
+    """
+
+    accounts: dict[Alias, AccountFiles]
+
+
+class Amount(BaseModel):
+    """
+    Report a broker monetary amount in exact currency nanounits.
+    """
+
+    currency: str
+    nanos: str
+
+
+class Observation(BaseModel):
+    """
+    Preserve both non-atomic broker read windows in UTC nanoseconds.
+    """
+
+    account: Alias
+    positions_start_ns: str
+    positions_end_ns: str
+    portfolio_start_ns: str
+    portfolio_end_ns: str
+
+
+class Wallet(Observation):
+    """
+    Keep reported money separate from the broker's blocked amounts.
+    """
+
+    money: list[Amount]
+    blocked: list[Amount]
+
+
+class Holding(BaseModel):
+    """
+    Report signed security units and blocked units separately from lots.
+    """
+
+    instrument_id: str
+    uid: str
+    quantity: str
+    blocked: str
+
+
+class CurrencyRow(BaseModel):
+    """
+    Retain the reported portfolio currency instrument and quantity.
+    """
+
+    uid: str
+    quantity: str
+
+
+class Inventory(Observation):
+    """
+    Expose native holdings checked against the broker's portfolio.
+    """
+
+    holdings: list[Holding]
+    currencies: list[CurrencyRow]
+
+
+class Valuation(Observation):
+    """
+    Return a broker portfolio value when supplied.
+    """
+
+    value: Amount | None
+
+
+class Source:
+    """
+    Hold an immutable account configuration and serialize its requests.
+    """
+
+    def __init__(self, account: AccountFiles) -> None:
+        """
+        Read secrets once, without including them in configuration errors.
+        """
+        self.account = account
+        self.token = SecretStr(account.token_file.read_text(encoding="utf-8").strip())
+        self.instruments = [
+            (f.manifest.read_text(encoding="utf-8"), f.terms.read_text(encoding="utf-8"))
+            for f in account.instruments
+        ]
+        self.lock = asyncio.Lock()
+
+    async def read(self) -> TBankSandboxAccount:
+        """
+        Reverify instruments before collecting two independent broker observations.
+        """
+        if self.lock.locked():
+            raise ValueError("Account observation in progress")
+        async with self.lock:
+            token = self.token.get_secret_value()
+            try:
+                instruments = [
+                    await verify_tbank_sandbox_instrument(token, manifest, terms, 12)
+                    for manifest, terms in self.instruments
+                ]
+                return await TBankSandboxAccount.read(
+                    self.account.broker_account.get_secret_value(),
+                    token,
+                    instruments,
+                    12,
+                )
+            except (OSError, ValueError, RuntimeError, OverflowError, TypeError):
+                raise ValueError("Sandbox inventory unavailable or inconsistent") from None
+
+
+def _authorized(source: Source, *, remote: bool) -> bool:
+    if not remote:
+        return source.account.local
+    token = get_access_token()
+    return bool(token and "accounts" in token.scopes and token.subject in source.account.readers)
+
+
+def _amount(row: tuple[str, int]) -> Amount:
+    return Amount(currency=row[0], nanos=str(row[1]))
+
+
+def register_accounts(server: FastMCP, path: Path) -> None:
+    """
+    Register sandbox tools only for explicitly configured account sources.
+    """
+    remote = server.settings.auth is not None
+    settings = Accounts.model_validate(tomllib.loads(path.read_text(encoding="utf-8")))
+    sources = {name: Source(account) for name, account in settings.accounts.items()}
+
+    @server.tool(name="accounts.list", annotations=READ)
+    def accounts() -> list[str]:
+        """
+        List sandbox account aliases permitted for this caller.
+        """
+        return sorted(
+            name for name, source in sources.items() if _authorized(source, remote=remote)
+        )
+
+    async def observe(account: str) -> tuple[TBankSandboxAccount, dict[str, str]]:
+        if account not in accounts():
+            raise ValueError("Unknown sandbox account")
+        data = await sources[account].read()
+        (a, b), (c, d) = data.windows_ns
+
+        windows = {
+            "account": account,
+            "positions_start_ns": str(a),
+            "positions_end_ns": str(b),
+            "portfolio_start_ns": str(c),
+            "portfolio_end_ns": str(d),
+        }
+
+        return data, windows
+
+    @server.tool(name="accounts.balance", annotations=READ)
+    async def balance(account: Alias) -> Wallet:
+        """
+        Read sandbox money and blocked amounts in currency nanounits.
+        """
+        data, windows = await observe(account)
+
+        return Wallet(
+            **windows,
+            money=[_amount(row) for row in data.money_nanos],
+            blocked=[_amount(row) for row in data.blocked_nanos],
+        )
+
+    @server.tool(name="positions.list", annotations=READ)
+    async def positions(account: Alias) -> Inventory:
+        """
+        Read sandbox security and currency units from reconciled broker sources.
+        """
+        data, windows = await observe(account)
+
+        return Inventory(
+            **windows,
+            holdings=[
+                Holding(
+                    instrument_id=str(instrument),
+                    uid=uid,
+                    quantity=str(quantity),
+                    blocked=str(blocked),
+                )
+                for instrument, uid, quantity, blocked in data.holdings
+            ],
+            currencies=[
+                CurrencyRow(uid=uid, quantity=quantity) for uid, quantity in data.currency_rows
+            ],
+        )
+
+    @server.tool(name="portfolio.value", annotations=READ)
+    async def value(account: Alias) -> Valuation:
+        """
+        Read the sandbox broker's portfolio value in currency nanounits.
+        """
+        data, windows = await observe(account)
+        raw = data.portfolio_value_nanos
+        return Valuation(**windows, value=_amount(raw) if raw is not None else None)

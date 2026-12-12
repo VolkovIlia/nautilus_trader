@@ -34,6 +34,7 @@ from nautilus_mcp.remote import Settings
 from nautilus_mcp.remote import build_server
 from nautilus_mcp.server import MATRIX
 from nautilus_mcp.server import Catalog
+from nautilus_mcp.server import SandboxReads
 
 
 @pytest.fixture
@@ -119,7 +120,7 @@ async def test_stdio(capture: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_http_authorization(capture: Path) -> None:
+async def test_http_authorization(capture: Path, account_config: Path) -> None:
     """
     Check issuer, audience, expiration, scope and reader restrictions.
     """
@@ -140,6 +141,7 @@ async def test_http_authorization(capture: Path) -> None:
         private_key=public,
         catalog=capture,
         readers={"reader", "analyst"},
+        sandbox_accounts=account_config,
         researchers={"analyst"},
         jobs=capture.with_suffix(".db"),
         dataset="weekly",
@@ -203,6 +205,14 @@ async def test_http_authorization(capture: Path) -> None:
                 headers={"Authorization": f"Bearer {token}"},
             )
             return reply.json()["result"]
+
+        for subject, scope, expected in [
+            ("reader", "read accounts", []),
+            ("analyst", "read", []),
+            ("analyst", "read accounts", ["paper", "remote"]),
+        ]:
+            visible = await research_call("accounts.list", {}, sub=subject, scope=scope)
+            assert visible["structuredContent"]["result"] == expected
 
         args = {"trial": TRIAL, "idempotency_key": "request"}
         granted = {"sub": "analyst", "scope": "read research"}
@@ -750,7 +760,7 @@ async def test_sandbox_snapshots(capture: Path) -> None:
     )
 
     server = FastMCP("sandbox")
-    register(server, Catalog(capture), data_client=data)
+    register(server, Catalog(capture), sandbox=SandboxReads(market=data))
     async with create_connected_server_and_client_session(server) as client:
         tools = (await client.list_tools()).tools
         assert {t.name for t in tools} == set(MATRIX["mcp"]["read"] + MATRIX["mcp"]["snapshots"])
@@ -775,3 +785,81 @@ async def test_sandbox_snapshots(capture: Path) -> None:
         failure = await client.call_tool("market.last_price", {"uid": "0"})
         assert failure.isError
         assert "private diagnostic" not in str(failure.content)
+
+
+@pytest.fixture
+def account_config(tmp_path: Path) -> Path:
+    """
+    Provide private local and remote aliases without live credentials.
+    """
+    secret = tmp_path / "secret"
+    secret.write_text("test-only", encoding="utf-8")
+    config = tmp_path / "scope.toml"
+    content = []
+    for alias, local in [("paper", "true"), ("remote", "false")]:
+        content.append(f"""
+[accounts.{alias}]
+broker_account="private-{alias}"
+token_file={json.dumps(str(secret))}
+local={local}
+readers=["analyst"]
+instruments=[]
+""")
+    config.write_text("".join(content), encoding="utf-8")
+    return config
+
+
+@pytest.mark.asyncio
+async def test_account_tools(
+    capture: Path,
+    account_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Protect account identities, exact amounts and independent observation windows.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp import accounts
+    from nautilus_mcp.server import register
+
+    result = SimpleNamespace(
+        windows_ns=((1, 2), (3, 4)),
+        money_nanos=[("RUB", 2**63 + 1)],
+        blocked_nanos=[("RUB", 1)],
+        holdings=[("ABC-A.MOEX", "0", -20, 0)],
+        currency_rows=[("cash", "1.000000001")],
+        portfolio_value_nanos=None,
+    )
+
+    read = AsyncMock(return_value=result)
+    monkeypatch.setattr(accounts, "TBankSandboxAccount", SimpleNamespace(read=read))
+    server = FastMCP("sandbox")
+    register(server, Catalog(capture), sandbox=SandboxReads(accounts=account_config))
+    async with create_connected_server_and_client_session(server) as client:
+        tools = (await client.list_tools()).tools
+        assert {t.name for t in tools} == set(MATRIX["mcp"]["read"] + MATRIX["mcp"]["accounts"])
+        visible = await client.call_tool("accounts.list", {})
+        assert visible.structuredContent["result"] == ["paper"]
+
+        for alias in ("remote", "unknown"):
+            assert (await client.call_tool("accounts.balance", {"account": alias})).isError
+        read.assert_not_awaited()
+        query = {"account": "paper"}
+        wallet = await client.call_tool("accounts.balance", query)
+        assert wallet.structuredContent["money"][0]["nanos"] == str(2**63 + 1)
+        assert wallet.structuredContent["blocked"][0]["nanos"] == "1"
+        assert wallet.structuredContent["positions_end_ns"] == "2"
+        assert "private-paper" not in str(wallet.content)
+        holdings = await client.call_tool("positions.list", query)
+        assert holdings.structuredContent["holdings"][0]["quantity"] == "-20"
+        assert holdings.structuredContent["currencies"][0]["quantity"] == "1.000000001"
+        value = await client.call_tool("portfolio.value", query)
+        assert value.structuredContent["value"] is None
+        read.side_effect = RuntimeError("test-only private-paper")
+        error = await client.call_tool("positions.list", query)
+        assert error.isError
+        assert "test-only" not in str(error.content)

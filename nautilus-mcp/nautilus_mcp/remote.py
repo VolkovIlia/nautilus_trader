@@ -34,6 +34,7 @@ from pydantic import ConfigDict
 
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.server import Catalog
+from nautilus_mcp.server import SandboxReads
 from nautilus_mcp.server import register
 from nautilus_mcp.snapshots import sandbox_data
 
@@ -52,6 +53,7 @@ class Settings(BaseModel):
     catalog: Path
     parquet: Path | None = None
     sandbox_data_token_file: Path | None = None
+    sandbox_accounts: Path | None = None
     bind: str = "127.0.0.1"
     readers: set[str]
     researchers: set[str] = set()
@@ -99,6 +101,9 @@ class Verifier:
             scopes = ["read"]
             if claims["sub"] in self.settings.researchers and "research" in claims["scope"].split():
                 scopes.append("research")
+
+            if self.settings.sandbox_accounts and "accounts" in claims["scope"].split():
+                scopes.append("accounts")
 
             return AccessToken(
                 token=token,
@@ -164,7 +169,10 @@ def build_server(settings: Settings) -> FastMCP:
         Catalog(settings.catalog),
         settings.parquet,
         queue=queue,
-        data_client=sandbox_data(settings.sandbox_data_token_file),
+        sandbox=SandboxReads(
+            sandbox_data(settings.sandbox_data_token_file),
+            settings.sandbox_accounts,
+        ),
     )
     return server
 
