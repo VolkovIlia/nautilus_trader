@@ -4,7 +4,86 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Context;
 use nautilus_model::identifiers::InstrumentId;
-use serde::Deserialize;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::tbank::Quotation;
+
+/// Current broker specifications. These are not dated execution terms.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all(deserialize = "camelCase"))]
+pub struct CatalogSpecification {
+    pub name: Option<String>,
+    pub instrument_kind: Option<String>,
+    pub position_uid: Option<String>,
+    pub isin: Option<String>,
+    pub currency: Option<String>,
+    pub nominal: Option<CatalogMoney>,
+    pub maturity_date: Option<String>,
+    pub coupon_quantity_per_year: Option<i32>,
+    pub basic_asset: Option<String>,
+    pub basic_asset_position_uid: Option<String>,
+    #[serde(default, deserialize_with = "optional_quotation")]
+    pub basic_asset_size: Option<Decimal>,
+    pub expiration_date: Option<String>,
+    pub direction: Option<String>,
+    pub style: Option<String>,
+    pub payment_type: Option<String>,
+    pub settlement_type: Option<String>,
+    pub strike_price: Option<CatalogMoney>,
+    pub buy_available_flag: Option<bool>,
+    pub sell_available_flag: Option<bool>,
+    #[serde(default)]
+    pub index_composition: Vec<IndexMember>,
+}
+
+/// Amount and denomination as published in the reference catalog.
+#[derive(Clone, Debug, Serialize)]
+pub struct CatalogMoney {
+    pub currency: String,
+    pub amount: Decimal,
+}
+
+impl<'de> Deserialize<'de> for CatalogMoney {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Money {
+            currency: String,
+            #[serde(flatten)]
+            value: Quotation,
+        }
+        let money = Money::deserialize(deserializer)?;
+        Ok(Self {
+            currency: money.currency,
+            amount: money.value.decimal().map_err(serde::de::Error::custom)?,
+        })
+    }
+}
+
+/// One constituent with the exact broker weight, without renormalization.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all(deserialize = "camelCase"))]
+pub struct IndexMember {
+    pub uid: String,
+    pub ticker: String,
+    pub class_code: String,
+    #[serde(deserialize_with = "quotation")]
+    pub weight: Decimal,
+}
+
+fn quotation<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
+    Quotation::deserialize(deserializer)?
+        .decimal()
+        .map_err(serde::de::Error::custom)
+}
+
+fn optional_quotation<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Decimal>, D::Error> {
+    Option::<Quotation>::deserialize(deserializer)?
+        .map(|value| value.decimal().map_err(serde::de::Error::custom))
+        .transpose()
+}
 
 /// Current broker identity. A successful lookup does not grant trading permission.
 #[derive(Clone, Debug, Deserialize)]
@@ -32,6 +111,21 @@ impl CatalogIdentity {
             .or(self.exchange.as_deref())
             .unwrap_or_default();
         let venue = venue.strip_prefix("REAL_EXCHANGE_").unwrap_or(venue);
+        // Broker feed aliases are scoped to the exact board and reference identity
+        let venue = match (
+            self.real_exchange.as_deref(),
+            venue,
+            self.class_code.as_str(),
+            self.ticker.as_str(),
+            self.uid.as_str(),
+        ) {
+            (None, "imoex_index", "TQBR", "IMOEX", "4821c9aa-36e8-4743-b37c-861e58581b25")
+            | (None, "imoex_two_index", "TQBR", "IMOEX2", "83ef5122-e41e-4cf4-bbe4-b11a2b3f953e") => {
+                "MOEX"
+            }
+            _ => venue,
+        };
+
         for field in [self.uid.as_str(), &self.ticker, &self.class_code, venue] {
             anyhow::ensure!(
                 !field.is_empty() && field.trim() == field && !field.chars().any(char::is_control),
@@ -171,5 +265,43 @@ mod tests {
         for uid in ["a", "b", "c"] {
             assert!(catalog.by_uid(uid).is_err());
         }
+    }
+
+    #[rstest::rstest]
+    fn index_alias_requires_exact_reference_identity() {
+        let mut index = row("4821c9aa-36e8-4743-b37c-861e58581b25", "TQBR");
+        index.ticker = "IMOEX".into();
+        index.real_exchange = None;
+        index.exchange = Some("imoex_index".into());
+        assert_eq!(
+            index.instrument_id().unwrap().to_string(),
+            "IMOEX-TQBR.MOEX"
+        );
+        index.uid = "different".into();
+        assert_ne!(
+            index.instrument_id().unwrap().to_string(),
+            "IMOEX-TQBR.MOEX"
+        );
+    }
+
+    #[rstest::rstest]
+    fn preserves_strike_and_rejects_mixed_sign_weights() {
+        let mut value = serde_json::json!({
+            "strikePrice": {"units":"301","nano":1,"currency":"rub"},
+            "basicAssetSize":{"units":"10"},
+            "indexComposition":[{"ticker":"ABC","classCode":"TQBR","uid":"uid","weight":{"units":"1","nano":25}}]
+        });
+        let spec: CatalogSpecification = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            spec.strike_price.unwrap().amount,
+            Decimal::new(301_000_000_001, 9)
+        );
+        assert_eq!(spec.basic_asset_size, Some(Decimal::TEN));
+        assert_eq!(
+            spec.index_composition[0].weight,
+            Decimal::new(1_000_000_025, 9)
+        );
+        value["indexComposition"][0]["weight"]["nano"] = serde_json::json!(-1);
+        assert!(serde_json::from_value::<CatalogSpecification>(value).is_err());
     }
 }

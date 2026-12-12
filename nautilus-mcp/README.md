@@ -70,3 +70,19 @@ and the SHA-256 of a redacted artifact stored under that digest in ARTIFACTS.
 The offline report checks artifact integrity and lists missing operations and
 pending events. The operator must verify the meaning and provenance of each
 artifact. A report grants no execution privileges. Keep manifests private.
+
+## Reference data
+
+Replay the capture with the current Rust example to populate specifications.
+Use `instruments.specification` with a UID for published terms, including
+nominal currency and amount, maturity, contract size, strike and settlement style
+where supplied. Monetary amounts and constituent weights retain decimal strings.
+`market.index` returns the published index composition. An empty composition
+means the capture supplied no constituents. MOEX indices resolve as `data_only`
+and allow historical bar queries without assigning a synthetic lot or tick.
+
+`derivatives.chain` takes an underlying position UID, the family `Options` or
+`Futures`, and an optional UTC expiry date. Use `key=broker_label` for an exact
+basic asset name when the broker omits a position UID. Labels may cover different
+assets. Results include expired contracts and page by offset in groups of 50.
+A reference match never grants trading permission.

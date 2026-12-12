@@ -219,6 +219,9 @@ read = [
   "system.capabilities",
   "instruments.search",
   "instruments.resolve",
+  "instruments.specification",
+  "market.index",
+  "derivatives.chain",
   "catalog.quality",
 ]
 

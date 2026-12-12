@@ -13,7 +13,7 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use nautilus_russian::{
-    catalog::{CatalogIdentity, InstrumentCatalog},
+    catalog::{CatalogIdentity, CatalogSpecification, InstrumentCatalog},
     tbank::{Environment, InstrumentKind, TBankClient},
 };
 use rust_decimal::Decimal;
@@ -30,6 +30,8 @@ struct Catalog {
 struct CatalogRow {
     #[serde(flatten)]
     identity: CatalogIdentity,
+    #[serde(flatten)]
+    specification: CatalogSpecification,
     lot: Option<u32>,
     min_price_increment: Option<Quotation>,
     api_trade_available_flag: Option<bool>,
@@ -96,6 +98,7 @@ struct Counts {
 #[derive(Serialize)]
 struct AuditRow<'a> {
     family: &'a str,
+    specification: &'a CatalogSpecification,
     uid: &'a str,
     figi: Option<&'a str>,
     ticker: &'a str,
@@ -180,6 +183,7 @@ fn audit(directory: &Path) -> anyhow::Result<()> {
                 &mut report,
                 &AuditRow {
                     family,
+                    specification: &row.specification,
                     uid: &row.identity.uid,
                     figi: row.identity.figi.as_deref(),
                     ticker: &row.identity.ticker,

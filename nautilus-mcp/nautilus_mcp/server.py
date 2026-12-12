@@ -21,6 +21,9 @@ import hashlib
 import json
 import tomllib
 from collections import Counter
+from collections import defaultdict
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
 from typing import Literal
@@ -57,12 +60,80 @@ class Instrument(BaseModel, frozen=True, strict=True):
     exact_native_grid: bool
 
 
+class Amount(BaseModel, frozen=True, strict=True):
+    """
+    Preserve the exact broker money representation.
+    """
+
+    currency: str
+    amount: str
+
+
+class Member(BaseModel, frozen=True, strict=True):
+    """
+    Describe one constituent with its original published weight.
+    """
+
+    uid: str
+    ticker: str
+    class_code: str
+    weight: str
+
+
+class Specification(BaseModel, frozen=True, strict=True):
+    """
+    Describe one catalog observation without inferring point-in-time eligibility.
+    """
+
+    name: str | None = None
+    instrument_kind: str | None = None
+    position_uid: str | None = None
+    isin: str | None = None
+    currency: str | None = None
+    nominal: Amount | None = None
+    maturity_date: str | None = None
+    coupon_quantity_per_year: int | None = None
+    basic_asset: str | None = None
+    basic_asset_position_uid: str | None = None
+    basic_asset_size: str | None = None
+    expiration_date: str | None = None
+    direction: str | None = None
+    style: str | None = None
+    payment_type: str | None = None
+    settlement_type: str | None = None
+    strike_price: Amount | None = None
+    buy_available_flag: bool | None = None
+    sell_available_flag: bool | None = None
+    index_composition: tuple[Member, ...] = ()
+
+
+class Reference(Instrument):
+    """
+    Pair a broker identity with its current reference details.
+    """
+
+    specification: Specification | None = None
+
+    @property
+    def is_index(self) -> bool:
+        """
+        Identify MOEX index data without inferring a trading grid.
+        """
+        return (
+            self.family == "Indicatives"
+            and self.specification is not None
+            and self.specification.instrument_kind == "INSTRUMENT_TYPE_INDEX"
+            and bool(self.ticker and self.board)
+            and self.native_id == f"{self.ticker}-{self.board}.MOEX"
+        )
+
+
 class Resolution(BaseModel):
     """
     Explain a unique result or a failed resolution.
     """
 
-    status: Literal["resolved", "unknown", "ambiguous", "invalid_grid"]
+    status: Literal["resolved", "unknown", "ambiguous", "invalid_grid", "data_only"]
     instrument: Instrument | None = None
 
 
@@ -87,11 +158,46 @@ class Catalog:
         Read a native grid audit.
         """
         data = path.read_bytes()
-        rows = [Instrument.model_validate_json(line) for line in data.splitlines()]
+        rows = [Reference.model_validate_json(line) for line in data.splitlines()]
         if not rows or len({row.uid for row in rows}) != len(rows):
             raise ValueError("Empty catalog or duplicate UID")
         self.rows = tuple(sorted(rows, key=lambda row: row.uid))
         self.ids = Counter(row.native_id for row in rows)
+
+        self.by_uid = {row.uid: row for row in rows}
+        self.lookup = {key: defaultdict(list) for key in ("uid", "native_id", "ticker", "figi")}
+        self.chains = defaultdict(list)
+
+        for row in self.rows:
+            for key, index in self.lookup.items():
+                if value := getattr(row, key):
+                    index[value].append(row)
+            spec = row.specification
+            if (
+                row.family in {"Options", "Futures"}
+                and row.native_id
+                and row.native_id.endswith(".MOEX")
+                and spec
+                and spec.expiration_date
+            ):
+                if spec.basic_asset_position_uid:
+                    self.chains["position_uid", spec.basic_asset_position_uid, row.family].append(
+                        row,
+                    )
+
+                if spec.basic_asset:
+                    self.chains["broker_label", spec.basic_asset, row.family].append(row)
+
+        for group in self.chains.values():
+            group.sort(
+                key=lambda r: (
+                    r.specification.expiration_date,
+                    Decimal(r.specification.strike_price.amount)
+                    if r.specification.strike_price
+                    else Decimal(0),
+                    r.uid,
+                ),
+            )
 
         self.quality = Quality(
             rows=len(rows),
@@ -100,14 +206,12 @@ class Catalog:
             sha256=hashlib.sha256(data).hexdigest(),
         )
 
-    def matches(self, key: Key, value: str, board: str | None) -> list[Instrument]:
+    def matches(self, key: Key, value: str, board: str | None) -> list[Reference]:
         """
         Find exact matches, retaining all boards when no board is supplied.
         """
         return [
-            row
-            for row in self.rows
-            if getattr(row, key) == value and (board is None or row.board == board)
+            row for row in self.lookup[key].get(value, ()) if board is None or row.board == board
         ]
 
 
@@ -124,11 +228,14 @@ def register(server: FastMCP, catalog: Catalog, parquet: Path | None = None) -> 
             {
                 r.native_id
                 for r in catalog.rows
-                if r.native_id and r.exact_native_grid and catalog.ids[r.native_id] == 1
+                if r.native_id
+                and (r.exact_native_grid or r.is_index)
+                and catalog.ids[r.native_id] == 1
             },
         )
         available.extend(MATRIX["mcp"]["parquet"])
     _register_instruments(server, catalog)
+    _register_reference(server, catalog)
 
     @server.tool(name="system.version", annotations=READ)
     def version() -> dict[str, str]:
@@ -174,6 +281,49 @@ def register(server: FastMCP, catalog: Catalog, parquet: Path | None = None) -> 
         return f"Resolve UID {json.dumps(uid)} and report board, lot, tick and ambiguity."
 
 
+def _register_reference(server: FastMCP, catalog: Catalog) -> None:
+    @server.tool(name="instruments.specification", annotations=READ)
+    def specification(uid: Identifier) -> Reference:
+        """
+        Return broker terms as captured, including exact monetary strings and UTC dates.
+        """
+        row = catalog.by_uid.get(uid)
+        if row is None or row.specification is None:
+            raise ValueError("Reference specification unavailable")
+        return row
+
+    @server.tool(name="market.index", annotations=READ)
+    def index(uid: Identifier) -> Reference:
+        """
+        Return MOEX index metadata and constituents with unscaled broker weights.
+        """
+        row = specification(uid)
+        if not row.is_index or catalog.ids[row.native_id] != 1:
+            raise ValueError("Expected a unique MOEX index")
+        return row
+
+    @server.tool(name="derivatives.chain", annotations=READ)
+    def chain(
+        underlying: Identifier,
+        key: Literal["position_uid", "broker_label"] = "position_uid",
+        expiry: Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")] | None = None,
+        family: Literal["Options", "Futures"] = "Options",
+        offset: Annotated[int, Field(ge=0)] = 0,
+    ) -> list[Reference]:
+        """
+        Return up to 50 contracts by position UID or label.
+
+        Labels may span multiple assets.
+
+        """
+        rows = catalog.chains.get((key, underlying, family), ())
+
+        if expiry is not None:
+            date.fromisoformat(expiry)
+            rows = [r for r in rows if r.specification.expiration_date[:10] == expiry]
+        return rows[offset : offset + 50]
+
+
 def _register_instruments(server: FastMCP, catalog: Catalog) -> None:
     @server.tool(name="instruments.search", annotations=READ)
     def search(
@@ -194,7 +344,7 @@ def _register_instruments(server: FastMCP, catalog: Catalog) -> None:
     @server.tool(name="instruments.resolve", annotations=READ)
     def resolve(key: Key, value: Identifier, board: Identifier | None = None) -> Resolution:
         """
-        Resolve only a unique, reversible instrument with an exact native grid.
+        Resolve a unique instrument and distinguish data-only indices.
         """
         matches = catalog.matches(key, value, board)
         if not matches:
@@ -202,6 +352,9 @@ def _register_instruments(server: FastMCP, catalog: Catalog) -> None:
         row = matches[0]
         if len(matches) != 1 or (row.native_id and catalog.ids[row.native_id] != 1):
             return Resolution(status="ambiguous")
+
+        if row.is_index:
+            return Resolution(status="data_only", instrument=row)
 
         if not row.native_id or not row.exact_native_grid:
             return Resolution(status="invalid_grid")

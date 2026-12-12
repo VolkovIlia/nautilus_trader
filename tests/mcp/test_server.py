@@ -287,3 +287,99 @@ def test_scoped_evidence(capture: Path) -> None:
     artifact.write_bytes(b"changed")
     with pytest.raises(ValueError, match="digest"):
         scope.report(catalog, capture.parent)
+
+
+@pytest.fixture
+def reference_capture(capture: Path) -> Path:
+    """
+    Add index and derivative samples to the reference fixture.
+    """
+    row = json.loads(capture.read_bytes().splitlines()[0])
+    index = dict(
+        row,
+        family="Indicatives",
+        uid="idx",
+        native_id="IMOEX-TQBR.MOEX",
+        ticker="IMOEX",
+        board="TQBR",
+        exact_native_grid=False,
+        broker_lot=None,
+        broker_tick=None,
+        api_trade_available=None,
+        specification={
+            "instrument_kind": "INSTRUMENT_TYPE_INDEX",
+            "index_composition": [
+                {"uid": "0", "ticker": "ABC", "class_code": "A", "weight": "1.000000001"},
+            ],
+        },
+    )
+    rows = [index]
+    for uid, strike in [("low", "9.000000001"), ("high", "100.000000001")]:
+        rows.append(
+            dict(
+                row,
+                family="Options",
+                uid=uid,
+                native_id=f"{uid}-A.MOEX",
+                ticker=uid,
+                specification={
+                    "basic_asset_position_uid": "underlying",
+                    "basic_asset": "ABC",
+                    "expiration_date": "2026-12-17T00:00:00Z",
+                    "strike_price": {"currency": "rub", "amount": strike},
+                },
+            ),
+        )
+    rows.append(
+        dict(
+            row,
+            family="Futures",
+            uid="future",
+            native_id="MX-A.MOEX",
+            ticker="MX",
+            specification={"basic_asset": "IMOEX", "expiration_date": "2026-12-17T00:00:00Z"},
+        ),
+    )
+    with capture.open("a", encoding="utf-8") as file:
+        for record in rows:
+            file.write(json.dumps(record) + "\n")
+    return capture
+
+
+@pytest.mark.asyncio
+async def test_catalog_reference_data(reference_capture: Path) -> None:
+    """
+    Distinguish index history from the trading grid and resolve exact contract chains.
+    """
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp.server import register
+
+    server = FastMCP("test")
+    register(server, Catalog(reference_capture))
+    async with create_connected_server_and_client_session(server) as client:
+        result = await client.call_tool("instruments.resolve", {"key": "uid", "value": "idx"})
+        assert result.structuredContent["status"] == "data_only"
+        result = await client.call_tool("market.index", {"uid": "idx"})
+        assert (
+            result.structuredContent["specification"]["index_composition"][0]["weight"]
+            == "1.000000001"
+        )
+        assert (await client.call_tool("market.index", {"uid": "0"})).isError
+        result = await client.call_tool("instruments.specification", {"uid": "low"})
+        assert result.structuredContent["specification"]["strike_price"]["amount"] == "9.000000001"
+        result = await client.call_tool(
+            "derivatives.chain",
+            {"underlying": "underlying", "expiry": "2026-12-17"},
+        )
+        assert [x["uid"] for x in result.structuredContent["result"]] == ["low", "high"]
+        result = await client.call_tool(
+            "derivatives.chain",
+            {"underlying": "IMOEX", "key": "broker_label", "family": "Futures"},
+        )
+        assert [x["uid"] for x in result.structuredContent["result"]] == ["future"]
+        result = await client.call_tool(
+            "derivatives.chain",
+            {"underlying": "IMOEX", "family": "Futures"},
+        )
+        assert not result.structuredContent["result"]
