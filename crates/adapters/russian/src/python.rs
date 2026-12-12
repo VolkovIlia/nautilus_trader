@@ -417,6 +417,11 @@ impl TBankDataClientConfig {
     }
 
     #[getter]
+    fn provider(&self) -> Option<PyTBankInstrumentProvider> {
+        self.provider.clone()
+    }
+
+    #[getter]
     fn instruments(&self) -> Vec<(PyRussianBarMapping, String)> {
         self.instruments
             .iter()

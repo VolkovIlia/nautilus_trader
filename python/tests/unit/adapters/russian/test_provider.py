@@ -94,6 +94,8 @@ def test_native_data_provider_factory() -> None:
     """
     provider, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
     config = TBankDataClientConfig([], "sandbox", "test-token", provider=provider)
+    assert isinstance(config.provider, TBankInstrumentProvider)
+    assert TBankDataClientConfig([], "sandbox", "test-token").provider is None
     trader = TraderId.from_str("TESTER-001")
     node = (
         LiveNode.builder("MOEX-PROVIDER", trader, Environment.SANDBOX)
