@@ -1,8 +1,9 @@
 //! Native definitions shared by the instrument provider and execution clients.
 
 use anyhow::Context;
-use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
+use nautilus_core::{Params, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
+    data::QuoteTick,
     enums::{AssetClass, ExerciseStyle, OptionKind, OptionPremiumStyle, SettlementType},
     financial::{QuantityUnit, QuoteConvention, TermsBook},
     identifiers::Symbol,
@@ -14,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
+    market::FuturesMark,
     provider::{InstrumentFamily, VerifiedInstrument},
     tbank::{Quotation, TBankClient},
 };
@@ -80,8 +82,8 @@ pub(crate) fn definition(
     let terms = book.resolve(mapping.instrument, at, at)?;
     let currency = terms.money.currency;
     anyhow::ensure!(
-        currency == Currency::RUB(),
-        "sandbox settlement currency must be RUB"
+        manifest.family == InstrumentFamily::Bond || currency == Currency::RUB(),
+        "unsupported derivative or deliverable settlement currency"
     );
     let row: Reference = serde_json::from_value(
         verified
@@ -101,9 +103,21 @@ pub(crate) fn definition(
     let instrument = match manifest.family {
         InstrumentFamily::Currency => {
             let nominal = row.nominal.context("missing deliverable nominal")?;
+            let units = nominal.quote.decimal()?;
             anyhow::ensure!(
-                nominal.quote.decimal()? == Decimal::ONE,
-                "only unit-quoted deliverable assets supported"
+                units.is_integer() && units > Decimal::ZERO,
+                "invalid quote nominal"
+            );
+            let quote_units = u64::try_from(units)?;
+            let multiplier = Quantity::from_decimal(
+                Decimal::ONE
+                    .checked_div(units)
+                    .context("invalid quote nominal")?
+                    .normalize(),
+            )?;
+            anyhow::ensure!(
+                multiplier.as_decimal().checked_mul(units) == Some(Decimal::ONE),
+                "inexact deliverable multiplier"
             );
             let asset: Currency = nominal.currency.to_ascii_uppercase().parse()?;
             anyhow::ensure!(
@@ -111,7 +125,8 @@ pub(crate) fn definition(
                 "deliverable asset cannot be its settlement currency"
             );
             asset_wallet = Some(asset);
-            if asset == Currency::XAU() {
+            if matches!(asset.code.as_str(), "XAG" | "XAU" | "XPT" | "XPD") {
+                anyhow::ensure!(units == Decimal::ONE, "non-unit metal quote");
                 InstrumentAny::Commodity(
                     Commodity::builder()
                         .instrument_id(mapping.instrument)
@@ -133,6 +148,14 @@ pub(crate) fn definition(
                         .instrument_id(mapping.instrument)
                         .raw_symbol(symbol)
                         .base_currency(asset)
+                        .maybe_info((quote_units != 1).then(|| {
+                            Params::new(
+                                [(CurrencyPair::QUOTE_NOMINAL.to_owned(), json!(quote_units))]
+                                    .into_iter()
+                                    .collect(),
+                            )
+                        }))
+                        .multiplier(multiplier)
                         .quote_currency(currency)
                         .price_precision(mapping.price_precision)
                         .size_precision(0)
@@ -284,9 +307,17 @@ pub(crate) fn spot_instrument(
 
     let manifest = &verified.manifest;
     if manifest.family == InstrumentFamily::Bond {
-        return Ok(
-            definition(verified, book.context("missing native bond terms")?, None)?.instrument,
+        let book = book.context("missing native bond terms")?;
+        let terms = book.resolve(
+            manifest.mapping.instrument,
+            verified.observed_at,
+            verified.observed_at,
+        )?;
+        anyhow::ensure!(
+            terms.money.currency == currency,
+            "bond execution currency mismatch"
         );
+        return Ok(definition(verified, book, None)?.instrument);
     }
     let mapping = &manifest.mapping;
     let equity = Equity::builder()
@@ -319,6 +350,10 @@ pub(crate) async fn futures_margin(
             }),
         )
         .await?;
+    margin_amounts(&raw)
+}
+
+fn margin_amounts(raw: &Value) -> anyhow::Result<(Decimal, Decimal)> {
     let row = |key| money(&raw[key], Currency::RUB());
     let buy = row("initialMarginOnBuy")?;
     let sell = row("initialMarginOnSell")?;
@@ -329,35 +364,152 @@ pub(crate) async fn futures_margin(
     Ok((buy, sell))
 }
 
+pub(crate) fn archived_future(
+    verified: &VerifiedInstrument,
+    book: &TermsBook,
+    quote: &QuoteTick,
+) -> anyhow::Result<InstrumentAny> {
+    anyhow::ensure!(
+        verified.manifest.family == InstrumentFamily::Future
+            && quote.instrument_id == verified.manifest.mapping.instrument
+            && quote.ts_event <= quote.ts_init
+            && quote.ts_init <= verified.observed_at,
+        "expected a matching futures quote available at observation"
+    );
+    let amounts = margin_amounts(&verified.source["instrument"])?;
+    let ratio = margin_ratio(
+        verified,
+        book,
+        amounts,
+        quote.bid_price,
+        verified.observed_at,
+    )?;
+    Ok(definition(verified, book, Some(ratio))?.instrument)
+}
+
+fn margin_ratio(
+    verified: &VerifiedInstrument,
+    book: &TermsBook,
+    (buy, sell): (Decimal, Decimal),
+    price: Price,
+    at: UnixNanos,
+) -> anyhow::Result<Decimal> {
+    let mapping = &verified.manifest.mapping;
+    let terms = book.resolve(mapping.instrument, at, at)?;
+    anyhow::ensure!(
+        terms.id == verified.terms_id
+            && price.as_decimal().checked_rem(terms.money.price_increment) == Some(Decimal::ZERO),
+        "futures terms or quote grid mismatch"
+    );
+    let notional = terms.money.consideration(
+        price.as_decimal().abs(),
+        Decimal::from(mapping.lot_size),
+        QuantityUnit::Native,
+    )?;
+    let notional = Decimal::try_from_i128_with_scale(notional.amount_nanos, 9)?;
+    Ok(buy
+        .max(sell)
+        .checked_div(notional)
+        .context("invalid futures margin ratio")?
+        .round_dp_with_strategy(9, RoundingStrategy::ToPositiveInfinity))
+}
+
+pub(crate) enum DefinitionPurpose {
+    Data,
+    Execution { max_age_ns: u64 },
+}
+
+impl DefinitionPurpose {
+    fn reference(
+        self,
+        mark: FuturesMark,
+        now: UnixNanos,
+    ) -> anyhow::Result<(&'static str, Price, UnixNanos)> {
+        match (self, mark) {
+            (Self::Data, FuturesMark::Close(price, at)) => Ok(("close", price, at)),
+            (Self::Data, FuturesMark::Bid(price, at)) => Ok(("bid", price, at)),
+            (Self::Execution { max_age_ns }, FuturesMark::Bid(price, at)) => {
+                anyhow::ensure!(
+                    at <= now && now.as_u64() - at.as_u64() <= max_age_ns,
+                    "stale futures quote for margin"
+                );
+                Ok(("bid", price, at))
+            }
+            (Self::Execution { .. }, FuturesMark::Close(..)) => {
+                anyhow::bail!("no executable futures quote for margin")
+            }
+        }
+    }
+}
+
 pub(crate) async fn current_definition(
     client: &TBankClient,
     verified: &VerifiedInstrument,
     book: &TermsBook,
+    purpose: DefinitionPurpose,
 ) -> anyhow::Result<MarketDefinition> {
-    let margin_ratio = if verified.manifest.family == InstrumentFamily::Future {
-        let (buy, sell) = futures_margin(client, verified).await?;
-        let mapping = &verified.manifest.mapping;
-        let quote = client
-            .order_book(mapping, 1)
-            .await?
-            .quote
-            .context("no futures quote for margin")?;
-        let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
-        let terms = book.resolve(mapping.instrument, now, now)?;
-        let notional = terms.money.consideration(
-            quote.bid_price.as_decimal().abs(),
-            Decimal::from(mapping.lot_size),
-            QuantityUnit::Native,
-        )?;
-        let notional = Decimal::try_from_i128_with_scale(notional.amount_nanos, 9)?;
-        Some(
-            buy.max(sell)
-                .checked_div(notional)
-                .context("invalid futures margin ratio")?
-                .round_dp_with_strategy(9, RoundingStrategy::ToPositiveInfinity),
-        )
-    } else {
-        None
-    };
-    definition(verified, book, margin_ratio)
+    if verified.manifest.family != InstrumentFamily::Future {
+        return definition(verified, book, None);
+    }
+    let amounts = futures_margin(client, verified).await?;
+    let mark = client.futures_mark(&verified.manifest.mapping).await?;
+    let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+    let (source, price, at) = purpose.reference(mark, now)?;
+    anyhow::ensure!(
+        verified
+            .manifest
+            .expected_activation
+            .is_some_and(|start| start <= at)
+            && verified
+                .manifest
+                .expected_expiry
+                .is_some_and(|end| now < end),
+        "futures reference outside contract lifecycle"
+    );
+    let ratio = margin_ratio(verified, book, amounts, price, now)?;
+    let mut result = definition(verified, book, Some(ratio))?;
+    if let InstrumentAny::FuturesContract(future) = &mut result.instrument {
+        future.info = Some(Params::new(
+            [
+                ("margin_price_source".to_owned(), json!(source)),
+                ("margin_price".to_owned(), json!(price.to_string())),
+                ("margin_price_ts_event".to_owned(), json!(at.as_u64())),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    fn execution_requires_a_fresh_bid_even_when_data_has_a_close() {
+        let now = UnixNanos::from(100_u64);
+        let price = Price::from("12.34");
+        let execution = || DefinitionPurpose::Execution { max_age_ns: 10 };
+        assert!(
+            DefinitionPurpose::Data
+                .reference(FuturesMark::Close(price, now), now)
+                .is_ok()
+        );
+        assert!(
+            execution()
+                .reference(FuturesMark::Close(price, now), now)
+                .is_err()
+        );
+        assert!(
+            execution()
+                .reference(FuturesMark::Bid(price, 89_u64.into()), now)
+                .is_err()
+        );
+        assert!(
+            execution()
+                .reference(FuturesMark::Bid(price, 90_u64.into()), now)
+                .is_ok()
+        );
+    }
 }

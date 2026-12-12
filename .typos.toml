@@ -3,7 +3,11 @@
 [default]
 locale = "en-us"
 # Preserve accepted identifier spellings, external values, and file references
-extend-ignore-re = ['"[^"\s]*\.(?:json|csv|txt|xml)"', '`licence`']
+extend-ignore-re = [
+  '"[^"\s]*\.(?:json|csv|txt|xml)"',
+  '`licence`',
+  'Kyrgyzstani som',
+]
 
 [default.extend-identifiers]
 # Regex prefix and established diagnostic spelling

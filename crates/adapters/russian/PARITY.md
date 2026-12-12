@@ -12,7 +12,7 @@ Venue-specific products and order semantics require their own broker evidence.
 
 | Component          | Current native path                                                                                                                                                                       | Remaining acceptance work                                                                                                                                                                                |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| InstrumentProvider | [TBankInstrumentProvider](src/provider.rs) implements ordered load, load by ID and full configured refresh using InstrumentStore. Shares support discovery by ticker, board and venue.    | Extend discovery to the remaining families. Detect corporate-action revisions and test refresh across listing changes.                                                                                   |
+| InstrumentProvider | [TBankInstrumentProvider](src/provider.rs) implements ordered load, load by ID and full configured refresh using InstrumentStore. Mixed selections cover six MOEX families.               | Detect corporate-action revisions, source dated nominal FX for cross-currency bonds and test refresh across listing changes.                                                                             |
 | DataClient         | [TBankDataClientFactory](src/data.rs) publishes verified instruments at connect and answers current instrument requests. Bars, L2 snapshots and quotes use the native data channel.       | Add definition updates, push status, trades with source identity semantics, index streams and continuous candle repair. The public trade feed lacks stable venue trade IDs.                              |
 | ExecutionClient    | [Cash client](src/execution_client.rs) supports scoped submission, limited replacement, cancellation and recovery. [Other products](src/class_execution.rs) have narrower sandbox routes. | Exercise partial fills and command timeouts with multiple open instruments. Complete standard lists, amendments and independent historical reports. Prove simultaneous account recovery across families. |
 | BacktestEngine     | [Engine](../../backtest/src/engine.rs) hosts settlement, clearing and mixed strategy routes. Equity replay uses the ordinary simulated exchange.                                          | Make dated instruments selectable through the normal venue setup. Verify partials, matching, clearing, expiry and corrections without caller-managed cash writers.                                       |
@@ -35,14 +35,20 @@ from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.model import InstrumentId
 
 client = TBankHistoryClient("sandbox", token)
-provider, equities = await client.moex_shares([InstrumentId.from_str("SBER-TQBR.MOEX")])
+provider = await client.moex_instruments(
+    [
+        ("share", InstrumentId.from_str("SBER-TQBR.MOEX")),
+        ("currency", InstrumentId.from_str("KZTRUB_TOM-CETS.MOEX")),
+    ],
+)
+instruments = await provider.load("sandbox", token)
 data = TBankDataClientConfig([], "sandbox", token, provider=provider)
 builder = builder.add_data_client(None, TBankDataClientFactory(), data)
 ```
 
 The empty bar mapping list above is sufficient for instrument, depth and
-quote requests. Add explicit bar mappings for candles. Use the same equities
-with the ordinary Parquet catalog and backtest engine. A selected Shares row
+quote requests. Add explicit bar mappings for candles. Use the same instruments
+with the ordinary Parquet catalog and backtest engine. A selected catalog row
 supplies a current grid. A fixed grid can introduce historical bias. For
 dated history, supply independent publications and manifests to
 `TBankInstrumentProvider(manifests, terms_json)`. Each manifest is a JSON
@@ -54,8 +60,36 @@ The provider returns a complete selection or fails before publishing a
 partial refresh. Data requests read the last successful connection snapshot.
 A reconnect fetches new references. Archived definitions can be rebuilt with
 `provider.load_reference(id, response_json, observed_at_ns)` at the recorded
-observation time. Futures require a current margin observation and cannot be
-reconstructed through this archived method.
+observation time. Use `provider.load_futures_reference(response_json, observed_at_ns, quote)`
+for a future. Retain the broker's buy and sell margins in the instrument
+response and supply a matching QuoteTick available at the observation time.
+The initial margin ratio uses the larger of the two margins and the bid.
+The connected provider requests margins and a book independently. Only
+when both sides are explicitly empty can a dated broker close supply the
+reference price for a data definition. Inspect `margin_price_source`,
+`margin_price` and `margin_price_ts_event` in the future's info.
+The execution client requires a two-sided snapshot within its configured
+age limit. It rejects a close as an executable reference. A one-sided or
+malformed snapshot never becomes a synthetic quote.
+
+`TBankClient::moex_instruments` and the Python history client accept ordered
+pairs of family and board-qualified ID. Python family names are `share`,
+`fund`, `currency`, `bond`, `future` and `option`. The provider exposes
+`mappings` in selection order with ID, UID, price precision, size precision
+and lot size. For retained snapshots, use
+`TBankInstrumentProvider.from_listings(listings_json, observed_at_ns)`
+with a JSON array of pairs of family name and raw catalog row.
+The Rust equivalent is `TBankInstrumentUniverse::from_listings`.
+
+For a currency quoted per 100 base units, a native quantity of 10,000
+at a displayed price of 18.4525 costs 1,845.25 RUB before fees.
+The native multiplier is 0.01. The currency pair's
+`nautilus_quote_nominal` metadata also tells the cache to use a per-unit
+exchange rate. Precious metals retain the broker's delivery unit as
+commodities. Currency identifiers follow the
+[ISO 4217 list](https://www.six-group.com/dam/download/financial-information/data-center/iso-currrency/lists/list-one.xml).
+A catalog listing alone grants no permission to submit orders.
+A last price may predate the current trading session.
 
 ## Scheduled financial backtests
 

@@ -85,8 +85,10 @@ macro_rules! currency_constants {
 
 currency_constants! {
     // Fiat currencies
+    AMD => "AMD", 2, 51, "Armenian dram", Fiat;
     AUD => "AUD", 2, 36, "Australian dollar", Fiat;
     BRL => "BRL", 2, 986, "Brazilian real", Fiat;
+    BYN => "BYN", 2, 933, "Belarusian ruble", Fiat;
     CAD => "CAD", 2, 124, "Canadian dollar", Fiat;
     CHF => "CHF", 2, 756, "Swiss franc", Fiat;
     CNY => "CNY", 2, 156, "Chinese yuan", Fiat;
@@ -100,7 +102,9 @@ currency_constants! {
     ILS => "ILS", 2, 376, "Israeli new shekel", Fiat;
     INR => "INR", 2, 356, "Indian rupee", Fiat;
     JPY => "JPY", 0, 392, "Japanese yen", Fiat;
+    KGS => "KGS", 2, 417, "Kyrgyzstani som", Fiat;
     KRW => "KRW", 0, 410, "South Korean won", Fiat;
+    KZT => "KZT", 2, 398, "Kazakhstani tenge", Fiat;
     MXN => "MXN", 2, 484, "Mexican peso", Fiat;
     NOK => "NOK", 2, 578, "Norwegian krone", Fiat;
     NZD => "NZD", 2, 554, "New Zealand dollar", Fiat;
@@ -110,9 +114,12 @@ currency_constants! {
     SEK => "SEK", 2, 752, "Swedish krona", Fiat;
     SGD => "SGD", 2, 702, "Singapore dollar", Fiat;
     THB => "THB", 2, 764, "Thai baht", Fiat;
+    TJS => "TJS", 2, 972, "Tajikistani somoni", Fiat;
     TRY => "TRY", 2, 949, "Turkish lira", Fiat;
     TWD => "TWD", 2, 901, "New Taiwan dollar", Fiat;
     USD => "USD", 2, 840, "United States dollar", Fiat;
+    UZS => "UZS", 2, 860, "Uzbekistani sum", Fiat;
+    XPD => "XPD", 2, 964, "Palladium (one troy ounce)", CommodityBacked;
     ZAR => "ZAR", 2, 710, "South African rand", Fiat;
 
     // Commodity backed currencies
@@ -225,6 +232,7 @@ mod tests {
         "AAVE|8|0|Aave|Crypto",
         "ACA|8|0|Acala Token|Crypto",
         "ADA|6|0|Cardano|Crypto",
+        "AMD|2|51|Armenian dram|Fiat",
         "APT|8|0|Aptos|Crypto",
         "ARB|8|0|Arbitrum|Crypto",
         "AUD|2|36|Australian dollar|Fiat",
@@ -238,6 +246,7 @@ mod tests {
         "BTC|8|0|Bitcoin|Crypto",
         "BTTC|8|0|BitTorrent|Crypto",
         "BUSD|8|0|Binance USD|Crypto",
+        "BYN|2|933|Belarusian ruble|Fiat",
         "CAD|2|124|Canadian dollar|Fiat",
         "CAKE|8|0|PancakeSwap|Crypto",
         "CHF|2|756|Swiss franc|Fiat",
@@ -264,7 +273,9 @@ mod tests {
         "INR|2|356|Indian rupee|Fiat",
         "JOE|8|0|JOE|Crypto",
         "JPY|0|392|Japanese yen|Fiat",
+        "KGS|2|417|Kyrgyzstani som|Fiat",
         "KRW|0|410|South Korean won|Fiat",
+        "KZT|2|398|Kazakhstani tenge|Fiat",
         "LINK|8|0|Chainlink|Crypto",
         "LTC|8|0|Litecoin|Crypto",
         "LUNA|8|0|Terra|Crypto",
@@ -285,6 +296,7 @@ mod tests {
         "SOL|8|0|Solana|Crypto",
         "SUI|8|0|Sui|Crypto",
         "THB|2|764|Thai baht|Fiat",
+        "TJS|2|972|Tajikistani somoni|Fiat",
         "TON|8|0|Toncoin|Crypto",
         "TRX|8|0|TRON|Crypto",
         "TRYB|8|0|BiLira|Crypto",
@@ -298,6 +310,7 @@ mod tests {
         "USDP|8|0|Pax Dollar|Crypto",
         "USDT|8|0|Tether|Crypto",
         "USD|2|840|United States dollar|Fiat",
+        "UZS|2|860|Uzbekistani sum|Fiat",
         "VTC|8|0|Vertcoin|Crypto",
         "WBTC|8|0|Wrapped Bitcoin|Crypto",
         "WSB|8|0|WallStreetBets DApp|Crypto",
@@ -307,6 +320,7 @@ mod tests {
         "XEC|8|0|eCash|Crypto",
         "XLM|8|0|Stellar Lumen|Crypto",
         "XMR|8|0|Monero|Crypto",
+        "XPD|2|964|Palladium (one troy ounce)|CommodityBacked",
         "XPT|2|962|Platinum (one troy ounce)|CommodityBacked",
         "XRP|6|0|XRP|Crypto",
         "XTZ|6|0|Tezos|Crypto",

@@ -14,7 +14,7 @@ use nautilus_core::{
     string::secret::SecretString,
 };
 use nautilus_model::{
-    data::BarType,
+    data::{BarType, QuoteTick},
     financial::{DatedTerms, TermsBook},
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::Equity,
@@ -182,6 +182,31 @@ impl PyTBankHistoryClient {
         "TBankHistoryClient"
     }
 
+    /// Discover a mixed MOEX provider from ordered pairs of family and board-qualified ID.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
+    fn moex_instruments<'py>(
+        &self,
+        py: Python<'py>,
+        selections: Vec<(String, InstrumentId)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let selections = selections
+            .into_iter()
+            .map(|(family, id)| {
+                let family = serde_json::from_value(serde_json::Value::String(family))
+                    .map_err(to_pyvalue_err)?;
+                Ok((family, id))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let universe = client
+                .moex_instruments(&selections)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankInstrumentProvider { universe })
+        })
+    }
+
     /// Resolve board-qualified MOEX shares and return their data provider and native equities.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[TBankInstrumentProvider, list[nautilus_trader.model.Equity]]]", imports = ("typing","nautilus_trader.model")))]
     fn moex_shares<'py>(
@@ -310,6 +335,32 @@ impl PyTBankInstrumentProvider {
         Ok(Self { universe })
     }
 
+    /// Build a data provider from JSON pairs of family and raw MOEX listing.
+    #[staticmethod]
+    fn from_listings(listings_json: &str, observed_at_ns: u64) -> PyResult<Self> {
+        let rows: Vec<_> = serde_json::from_str(listings_json).map_err(to_pyvalue_err)?;
+        let universe = TBankInstrumentUniverse::from_listings(&rows, observed_at_ns.into())
+            .map_err(to_pyvalue_err)?;
+        Ok(Self { universe })
+    }
+
+    /// Native ID, broker UID, price precision, size precision and lot size in selection order.
+    #[getter]
+    fn mappings(&self) -> Vec<(InstrumentId, String, u8, u8, u32)> {
+        self.universe
+            .mappings()
+            .map(|m| {
+                (
+                    m.instrument,
+                    m.uid.clone(),
+                    m.price_precision,
+                    m.size_precision,
+                    m.lot_size,
+                )
+            })
+            .collect()
+    }
+
     /// Build a data provider and equities from selected raw Shares rows at capture time.
     /// History retains the explicit fixed bar grid unless independent terms are configured.
     #[staticmethod]
@@ -335,6 +386,23 @@ impl PyTBankInstrumentProvider {
         let item = self
             .universe
             .load_reference(instrument_id, source, observed_at_ns.into())
+            .map_err(to_pyvalue_err)?;
+        instrument_any_to_pyobject(py, item)
+    }
+
+    /// Rebuild a future from retained broker margins and a quote available at capture time.
+    #[gen_stub(override_return_type(type_repr = "nautilus_trader.model.FuturesContract", imports = ("nautilus_trader.model",)))]
+    fn load_futures_reference(
+        &self,
+        py: Python<'_>,
+        source_json: &str,
+        observed_at_ns: u64,
+        quote: QuoteTick,
+    ) -> PyResult<Py<PyAny>> {
+        let source = serde_json::from_str(source_json).map_err(to_pyvalue_err)?;
+        let item = self
+            .universe
+            .load_futures_reference(source, observed_at_ns.into(), &quote)
             .map_err(to_pyvalue_err)?;
         instrument_any_to_pyobject(py, item)
     }

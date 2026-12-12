@@ -16,6 +16,7 @@ use nautilus_core::{
     UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
+    data::QuoteTick,
     financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
     identifiers::{InstrumentId, Symbol},
     instruments::{Bond, Equity, InstrumentAny},
@@ -46,6 +47,46 @@ pub enum InstrumentFamily {
 }
 
 impl InstrumentFamily {
+    const fn catalog(self) -> InstrumentKind {
+        match self {
+            Self::Share => InstrumentKind::Shares,
+            Self::Fund => InstrumentKind::Etfs,
+            Self::Currency => InstrumentKind::Currencies,
+            Self::Bond => InstrumentKind::Bonds,
+            Self::Future => InstrumentKind::Futures,
+            Self::Option => InstrumentKind::Options,
+        }
+    }
+
+    fn validate_listing(self, row: &Value) -> anyhow::Result<()> {
+        let markers = [
+            (Self::Share, "shareType"),
+            (Self::Fund, "focusType"),
+            (Self::Currency, "isoCurrencyName"),
+            (Self::Bond, "bondType"),
+            (Self::Future, "futuresType"),
+            (Self::Option, "direction"),
+        ];
+        anyhow::ensure!(
+            markers.iter().all(|(family, key)| if *family == self {
+                row[*key].is_string()
+            } else {
+                row.get(*key).is_none()
+            }),
+            "missing or conflicting listing family"
+        );
+
+        if self == Self::Share {
+            anyhow::ensure!(
+                row["shareType"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("SHARE_TYPE_")),
+                "expected a MOEX share listing"
+            );
+        }
+        Ok(())
+    }
+
     const fn method(self) -> &'static str {
         match self {
             Self::Share => "ShareBy",
@@ -349,6 +390,29 @@ fn verify(
 }
 
 impl VerifiedInstrument {
+    // Reverify the typed broker identity and terms, retaining the original
+    // deliverable and contract details for the lifetime of an execution scope.
+    pub(crate) async fn refreshed(
+        &self,
+        client: &TBankClient,
+        book: &TermsBook,
+    ) -> anyhow::Result<Self> {
+        let current = client.verify_instrument(&self.manifest, book).await?;
+        current.check_details(&listing_details(
+            self.manifest.family,
+            &self.source["instrument"],
+        ))?;
+        Ok(current)
+    }
+
+    fn check_details(&self, expected: &Value) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            *expected == listing_details(self.manifest.family, &self.source["instrument"]),
+            "broker definition conflicts with catalog listing"
+        );
+        Ok(())
+    }
+
     pub(crate) fn production_bond_nominal(&self) -> anyhow::Result<Decimal> {
         anyhow::ensure!(
             self.manifest.family == InstrumentFamily::Bond,
@@ -421,6 +485,51 @@ impl VerifiedInstrument {
 }
 
 impl TBankClient {
+    /// Discover a mixed data universe in caller order, fetching each catalog once.
+    ///
+    /// # Errors
+    /// Returns an error if a listing is duplicated, ambiguous, unsupported or inexact.
+    pub async fn moex_instruments(
+        &self,
+        selections: &[(InstrumentFamily, InstrumentId)],
+    ) -> anyhow::Result<TBankInstrumentUniverse> {
+        let mut ids = HashSet::new();
+        anyhow::ensure!(!selections.is_empty(), "empty instrument selection");
+        for (_, id) in selections {
+            anyhow::ensure!(
+                id.venue.as_str() == "MOEX" && ids.insert(*id),
+                "invalid or duplicate MOEX instrument"
+            );
+        }
+        let mut rows = HashMap::new();
+
+        for (family, id) in selections {
+            if rows.contains_key(id) {
+                continue;
+            }
+            let requested = selections
+                .iter()
+                .filter_map(|(kind, id)| (kind == family).then_some(*id))
+                .collect::<Vec<_>>();
+            let catalog = self.instrument_catalog(family.catalog()).await?;
+            let listings = catalog["instruments"]
+                .as_array()
+                .context("missing instrument rows")?;
+            let selected = select_listings(listings, &requested)?;
+            rows.extend(requested.into_iter().zip(selected));
+        }
+        let ordered = selections
+            .iter()
+            .map(|(family, id)| {
+                Ok((
+                    *family,
+                    rows.remove(id).context("missing selected listing")?,
+                ))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        TBankInstrumentUniverse::from_listings(&ordered, get_atomic_clock_realtime().get_time_ns())
+    }
+
     /// Resolve board-qualified MOEX shares from one complete Shares response.
     /// The resulting universe can be reused by the native data client.
     ///
@@ -436,7 +545,7 @@ impl TBankClient {
         let rows = catalog["instruments"]
             .as_array()
             .context("missing Shares rows")?;
-        let selections = select_shares(rows, ids)?;
+        let selections = select_listings(rows, ids)?;
         TBankInstrumentUniverse::from_shares(selections, observed_at)
     }
 
@@ -463,7 +572,7 @@ impl TBankClient {
     }
 }
 
-fn select_shares(rows: &[Value], ids: &[InstrumentId]) -> anyhow::Result<Vec<Value>> {
+fn select_listings(rows: &[Value], ids: &[InstrumentId]) -> anyhow::Result<Vec<Value>> {
     let identities = rows
         .iter()
         .map(|row| serde_json::from_value::<CatalogIdentity>(row.clone()))
@@ -480,9 +589,26 @@ fn select_shares(rows: &[Value], ids: &[InstrumentId]) -> anyhow::Result<Vec<Val
                 .get(listing.uid.as_str())
                 .copied()
                 .cloned()
-                .context("missing share listing")
+                .context("missing instrument listing")
         })
         .collect()
+}
+
+// These fields affect the native definition but are absent from MoneyTerms.
+fn listing_details(family: InstrumentFamily, row: &Value) -> Value {
+    match family {
+        InstrumentFamily::Currency => row["nominal"]["currency"].clone(),
+        InstrumentFamily::Bond => json!([row["placementDate"], row["maturityDate"]]),
+        InstrumentFamily::Future => json!([row["basicAsset"], row["assetType"]]),
+        InstrumentFamily::Option => json!([
+            row["basicAsset"],
+            row["assetType"],
+            row["direction"],
+            row["style"],
+            row["strikePrice"]
+        ]),
+        InstrumentFamily::Share | InstrumentFamily::Fund => Value::Null,
+    }
 }
 
 /// Ordered, explicit T-Bank instrument selection and independent dated terms.
@@ -493,7 +619,8 @@ fn select_shares(rows: &[Value], ids: &[InstrumentId]) -> anyhow::Result<Vec<Val
 pub struct TBankInstrumentUniverse {
     manifests: Vec<InstrumentManifest>,
     book: Arc<TermsBook>,
-    dated_history: bool,
+    positions: HashMap<InstrumentId, usize>,
+    listing_details: HashMap<InstrumentId, Value>,
 }
 
 impl TBankInstrumentUniverse {
@@ -503,16 +630,16 @@ impl TBankInstrumentUniverse {
     /// Returns an error if it encounters empty selections, repeated IDs or UIDs, or mismatched symbols.
     pub fn new(manifests: Vec<InstrumentManifest>, book: Arc<TermsBook>) -> anyhow::Result<Self> {
         anyhow::ensure!(!manifests.is_empty(), "empty T-Bank instrument selection");
-        let mut ids = HashSet::new();
+        let mut positions = HashMap::new();
         let mut uids = HashSet::new();
 
-        for manifest in &manifests {
+        for (index, manifest) in manifests.iter().enumerate() {
             manifest.validate()?;
             let mapping = &manifest.mapping;
             let id = mapping.instrument;
             let symbol = id.symbol.as_str();
             anyhow::ensure!(
-                ids.insert(id) && uids.insert(&mapping.uid),
+                positions.insert(id, index).is_none() && uids.insert(&mapping.uid),
                 "duplicate T-Bank instrument identity"
             );
             anyhow::ensure!(
@@ -529,7 +656,8 @@ impl TBankInstrumentUniverse {
         Ok(Self {
             manifests,
             book,
-            dated_history: true,
+            positions,
+            listing_details: HashMap::new(),
         })
     }
 
@@ -542,69 +670,14 @@ impl TBankInstrumentUniverse {
         rows: Vec<Value>,
         observed_at: UnixNanos,
     ) -> anyhow::Result<(Self, Vec<Equity>)> {
-        let mut selections = Vec::with_capacity(rows.len());
-        let mut publications = Vec::with_capacity(rows.len());
-
-        for row in &rows {
-            let identity: CatalogIdentity = serde_json::from_value(row.clone())?;
-            let instrument = identity.instrument_id()?;
-            anyhow::ensure!(
-                instrument.venue.as_str() == "MOEX"
-                    && row["shareType"]
-                        .as_str()
-                        .is_some_and(|kind| kind.starts_with("SHARE_TYPE_")),
-                "expected a MOEX share listing"
-            );
-            let reference: WireInstrument = serde_json::from_value(row.clone())?;
-            let tick = reference.min_price_increment.decimal()?.normalize();
-            let price_precision = u8::try_from(tick.scale())?;
-            let price = Price::from_decimal_dp(tick, price_precision)?;
-            anyhow::ensure!(
-                tick > Decimal::ZERO && price.as_decimal() == tick,
-                "invalid share tick"
-            );
-            let mapping = MarketMapping {
-                instrument,
-                uid: reference.uid.clone(),
-                price_precision,
-                size_precision: 0,
-                lot_size: reference.lot,
-            };
-            publications.push(DatedTerms {
-                id: reference.uid,
-                instrument,
-                effective_from: observed_at,
-                effective_to: None,
-                available_at: observed_at,
-                source_sha256: evidence_digest(&serde_json::to_vec(row)?),
-                supersedes: None,
-                money: MoneyTerms {
-                    currency: reference.currency.to_ascii_uppercase().parse()?,
-                    lot_size: Decimal::from(reference.lot),
-                    quantity_increment: Decimal::ONE,
-                    price_increment: tick,
-                    quotation: QuoteConvention::CurrencyPerUnit,
-                    margin: MarginRates::default(),
-                },
-            });
-            selections.push(InstrumentManifest {
-                mapping,
-                family: InstrumentFamily::Share,
-                position_uid: reference.position_uid,
-                ticker: reference.ticker,
-                class_code: reference.class_code,
-                exchange: reference.exchange,
-                isin: reference.isin,
-                expected_expiry: None,
-                expected_activation: None,
-                expected_underlying_units: None,
-            });
-        }
-        let mut universe = Self::new(selections, Arc::new(TermsBook::new(publications)?))?;
-        universe.dated_history = false;
+        let rows = rows
+            .into_iter()
+            .map(|row| (InstrumentFamily::Share, row))
+            .collect::<Vec<_>>();
+        let universe = Self::from_listings(&rows, observed_at)?;
         let mut equities = Vec::with_capacity(rows.len());
 
-        for (manifest, row) in universe.manifests.iter().zip(rows) {
+        for (manifest, (_, row)) in universe.manifests.iter().zip(rows) {
             let verified = manifest.verify_reference(
                 json!({"instrument":row}),
                 &universe.book,
@@ -620,6 +693,144 @@ impl TBankInstrumentUniverse {
         Ok((universe, equities))
     }
 
+    /// Build a current data selection from retained typed MOEX catalog rows.
+    /// No historical grid or trading authority is inferred from this snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if identities are ambiguous or economic terms are unsupported.
+    pub fn from_listings(
+        rows: &[(InstrumentFamily, Value)],
+        observed_at: UnixNanos,
+    ) -> anyhow::Result<Self> {
+        let mut selections = Vec::with_capacity(rows.len());
+        let mut publications = Vec::with_capacity(rows.len());
+
+        for (family, row) in rows {
+            family.validate_listing(row)?;
+            let identity: CatalogIdentity = serde_json::from_value(row.clone())?;
+            let instrument = identity.instrument_id()?;
+            anyhow::ensure!(
+                instrument.venue.as_str() == "MOEX",
+                if *family == InstrumentFamily::Share {
+                    "expected a MOEX share listing"
+                } else {
+                    "expected MOEX listing"
+                }
+            );
+            let reference: WireInstrument = serde_json::from_value(row.clone())?;
+            let tick = reference.min_price_increment.decimal()?.normalize();
+            let price_precision = u8::try_from(tick.scale())?;
+            let price = Price::from_decimal_dp(tick, price_precision)?;
+            anyhow::ensure!(
+                tick > Decimal::ZERO && price.as_decimal() == tick,
+                if *family == InstrumentFamily::Share {
+                    "invalid share tick"
+                } else {
+                    "invalid instrument tick"
+                }
+            );
+            let mapping = MarketMapping {
+                instrument,
+                uid: reference.uid.clone(),
+                price_precision,
+                size_precision: 0,
+                lot_size: reference.lot,
+            };
+            let quotation = match family {
+                InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Option => {
+                    QuoteConvention::CurrencyPerUnit
+                }
+                InstrumentFamily::Currency => {
+                    let nominal = reference
+                        .nominal
+                        .as_ref()
+                        .context("missing currency nominal")?;
+                    anyhow::ensure!(
+                        row["isoCurrencyName"]
+                            .as_str()
+                            .is_some_and(|code| code.eq_ignore_ascii_case(&nominal.currency)),
+                        "currency identity mismatch"
+                    );
+                    QuoteConvention::CurrencyPerQuoteNominal {
+                        quote_nominal: nominal.value.decimal()?,
+                    }
+                }
+                InstrumentFamily::Bond => {
+                    let nominal = reference.nominal.as_ref().context("missing bond nominal")?;
+                    QuoteConvention::CleanPercent {
+                        nominal: nominal.value.decimal()?,
+                        nominal_currency: nominal.currency.to_ascii_uppercase().parse()?,
+                        nominal_fx: None,
+                    }
+                }
+                InstrumentFamily::Future => QuoteConvention::Points {
+                    tick_value: reference
+                        .min_price_increment_amount
+                        .as_ref()
+                        .context("missing monetary tick")?
+                        .decimal()?,
+                },
+            };
+            publications.push(DatedTerms {
+                id: reference.uid,
+                instrument,
+                effective_from: observed_at,
+                effective_to: None,
+                available_at: observed_at,
+                source_sha256: evidence_digest(&serde_json::to_vec(row)?),
+                supersedes: None,
+                money: MoneyTerms {
+                    currency: reference.currency.to_ascii_uppercase().parse()?,
+                    lot_size: Decimal::from(reference.lot),
+                    quantity_increment: Decimal::ONE,
+                    price_increment: tick,
+                    quotation,
+                    margin: MarginRates::default(),
+                },
+            });
+            selections.push(InstrumentManifest {
+                mapping,
+                family: *family,
+                position_uid: reference.position_uid,
+                ticker: reference.ticker,
+                class_code: reference.class_code,
+                exchange: reference.exchange,
+                isin: reference.isin.filter(|isin| !isin.is_empty()),
+                expected_expiry: reference
+                    .expiration_date
+                    .map(try_datetime_to_unix_nanos)
+                    .transpose()?,
+                expected_activation: reference
+                    .first_trade_date
+                    .map(try_datetime_to_unix_nanos)
+                    .transpose()?,
+                expected_underlying_units: reference
+                    .basic_asset_size
+                    .as_ref()
+                    .map(Quotation::decimal)
+                    .transpose()?,
+            });
+        }
+        let mut universe = Self::new(selections, Arc::new(TermsBook::new(publications)?))?;
+
+        for (manifest, (_, row)) in universe.manifests.iter().zip(rows) {
+            manifest.verify_reference(json!({"instrument":row}), &universe.book, observed_at)?;
+            universe.listing_details.insert(
+                manifest.mapping.instrument,
+                listing_details(manifest.family, row),
+            );
+        }
+        Ok(universe)
+    }
+
+    fn check_listing(&self, verified: &VerifiedInstrument) -> anyhow::Result<()> {
+        let manifest = &verified.manifest;
+        if let Some(expected) = self.listing_details.get(&manifest.mapping.instrument) {
+            verified.check_details(expected)?;
+        }
+        Ok(())
+    }
+
     /// Reconstructs one instrument from a retained broker response at its observation time.
     /// No current broker information is introduced into historical replay.
     ///
@@ -632,13 +843,34 @@ impl TBankInstrumentUniverse {
         source: Value,
         observed_at: UnixNanos,
     ) -> anyhow::Result<InstrumentAny> {
-        let manifest = self
-            .manifests
-            .iter()
-            .find(|m| m.mapping.instrument == id)
-            .context("unconfigured T-Bank instrument")?;
-        let verified = manifest.verify_reference(source, &self.book, observed_at)?;
+        let verified = self.archived_reference(id, source, observed_at)?;
         Ok(live_instruments::definition(&verified, &self.book, None)?.instrument)
+    }
+
+    /// Rebuild a future using the retained listing margins and contemporaneous bid.
+    ///
+    /// # Errors
+    /// Returns an error if margins are missing, identities differ or the quote is unavailable.
+    pub fn load_futures_reference(
+        &self,
+        source: Value,
+        observed_at: UnixNanos,
+        quote: &QuoteTick,
+    ) -> anyhow::Result<InstrumentAny> {
+        let verified = self.archived_reference(quote.instrument_id, source, observed_at)?;
+        live_instruments::archived_future(&verified, &self.book, quote)
+    }
+
+    fn archived_reference(
+        &self,
+        id: InstrumentId,
+        source: Value,
+        observed_at: UnixNanos,
+    ) -> anyhow::Result<VerifiedInstrument> {
+        let manifest = self.manifest(&id)?;
+        let verified = manifest.verify_reference(source, &self.book, observed_at)?;
+        self.check_listing(&verified)?;
+        Ok(verified)
     }
 
     /// Reverify every configured manifest against the selected broker environment.
@@ -652,17 +884,29 @@ impl TBankInstrumentUniverse {
         let mut verified = Vec::with_capacity(self.manifests.len());
 
         for manifest in &self.manifests {
-            verified.push(client.verify_instrument(manifest, &self.book).await?);
+            let item = client.verify_instrument(manifest, &self.book).await?;
+            self.check_listing(&item)?;
+            verified.push(item);
         }
         Ok(verified)
     }
 
-    pub(crate) fn mappings(&self) -> impl Iterator<Item = &MarketMapping> {
+    /// Native identity, broker UID, precision and lot size in selection order.
+    pub fn mappings(&self) -> impl Iterator<Item = &MarketMapping> {
         self.manifests.iter().map(|m| &m.mapping)
     }
 
     pub(crate) fn historical_terms(&self) -> Option<Arc<TermsBook>> {
-        self.dated_history.then(|| Arc::clone(&self.book))
+        self.listing_details
+            .is_empty()
+            .then(|| Arc::clone(&self.book))
+    }
+
+    fn manifest(&self, id: &InstrumentId) -> anyhow::Result<&InstrumentManifest> {
+        self.positions
+            .get(id)
+            .map(|index| &self.manifests[*index])
+            .with_context(|| format!("unconfigured T-Bank instrument {id}"))
     }
 
     fn select(&self, ids: &[InstrumentId]) -> anyhow::Result<Vec<&InstrumentManifest>> {
@@ -671,10 +915,7 @@ impl TBankInstrumentUniverse {
         ids.iter()
             .map(|id| {
                 anyhow::ensure!(seen.insert(id), "duplicate requested instrument {id}");
-                self.manifests
-                    .iter()
-                    .find(|item| item.mapping.instrument == *id)
-                    .with_context(|| format!("unconfigured T-Bank instrument {id}"))
+                self.manifest(id)
             })
             .collect()
     }
@@ -712,9 +953,14 @@ impl TBankInstrumentProvider {
                 .client
                 .verify_instrument(manifest, &self.universe.book)
                 .await?;
-            let definition =
-                live_instruments::current_definition(&self.client, &verified, &self.universe.book)
-                    .await?;
+            self.universe.check_listing(&verified)?;
+            let definition = live_instruments::current_definition(
+                &self.client,
+                &verified,
+                &self.universe.book,
+                live_instruments::DefinitionPurpose::Data,
+            )
+            .await?;
             staged.push((verified, definition.instrument));
         }
         let now = get_atomic_clock_realtime().get_time_ns();
@@ -868,18 +1114,95 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
+    fn mixed_snapshot_pins_deliverable_and_prices_native_units() {
+        use nautilus_model::{instruments::Instrument, types::Quantity};
+
+        let at = UnixNanos::from(20_u64);
+        let mut row = json!({
+            "uid":"kzt", "positionUid":"kzt-position", "ticker":"KZTRUB_TOM",
+            "classCode":"CETS", "realExchange":"REAL_EXCHANGE_MOEX", "exchange":"FX",
+            "currency":"rub", "lot":1000, "isoCurrencyName":"kzt",
+            "nominal":{"currency":"kzt","units":"100"}, "minPriceIncrement":{"nano":2_500_000}
+        });
+        let rows = [
+            (InstrumentFamily::Share, listing()),
+            (InstrumentFamily::Currency, row.clone()),
+        ];
+        let universe = TBankInstrumentUniverse::from_listings(&rows, at).unwrap();
+        let id = InstrumentId::from("KZTRUB_TOM-CETS.MOEX");
+        assert_eq!(universe.mappings().nth(1).unwrap().instrument, id);
+        let pair = universe
+            .load_reference(id, json!({"instrument":row}), at)
+            .unwrap();
+        assert_eq!(pair.base_currency(), Some(Currency::KZT()));
+        assert_eq!(pair.multiplier().as_decimal(), Decimal::new(1, 2));
+        let amount = pair
+            .try_calculate_notional_value(Quantity::from(10_000), Price::from("18.4525"), None)
+            .unwrap();
+        assert_eq!(amount.as_decimal(), Decimal::new(184_525, 2));
+        row["nominal"]["currency"] = json!("amd");
+        assert!(
+            universe
+                .load_reference(id, json!({"instrument":row}), at)
+                .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    fn contract_refresh_rejects_strike_and_direction_changes() {
+        let row = json!({
+            "basicAsset":"SBER", "assetType":"TYPE_SECURITY", "direction":"OPTION_DIRECTION_CALL",
+            "style":"OPTION_STYLE_EUROPEAN", "strikePrice":{"currency":"rub","units":"300"}
+        });
+        let expected = listing_details(InstrumentFamily::Option, &row);
+        let mut current = verify(share(), &manifest(), &terms(), 20_u64.into()).unwrap();
+        current.manifest.family = InstrumentFamily::Option;
+        current.source["instrument"] = row.clone();
+        current.source["instrument"]["buyAvailableFlag"] = json!(false);
+        current.check_details(&expected).unwrap();
+        current.source["instrument"]["strikePrice"]["units"] = json!("301");
+        assert!(current.check_details(&expected).is_err());
+        current.source["instrument"] = row;
+        current.source["instrument"]["direction"] = json!("OPTION_DIRECTION_PUT");
+        assert!(current.check_details(&expected).is_err());
+    }
+
+    #[tokio::test]
+    async fn mixed_discovery_validates_the_entire_selection_before_io() {
+        let client =
+            TBankClient::new(Environment::Sandbox, "test-token".to_owned().into(), 1).unwrap();
+        let share = InstrumentId::from("SBER-TQBR.MOEX");
+        let other = InstrumentId::from("SBER-TQBR.OTHER");
+
+        for id in [share, other] {
+            let error = client
+                .moex_instruments(&[
+                    (InstrumentFamily::Share, share),
+                    (InstrumentFamily::Fund, id),
+                ])
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid or duplicate MOEX instrument")
+            );
+        }
+    }
+
+    #[rstest::rstest]
     fn share_selection_is_ordered_and_rejects_ambiguous_listings() {
         let first = InstrumentId::from("SBER-TQBR.MOEX");
         let second = InstrumentId::from("SBER-TQTF.MOEX");
         let mut other = listing();
         other["classCode"] = json!("TQTF");
         other["uid"] = json!("another");
-        let selected = select_shares(&[listing(), other.clone()], &[second, first]).unwrap();
+        let selected = select_listings(&[listing(), other.clone()], &[second, first]).unwrap();
         assert_eq!(selected[0]["uid"], "another");
         assert_eq!(selected[1]["uid"], "uid");
         other["classCode"] = json!("TQBR");
-        assert!(select_shares(&[listing(), other.clone()], &[first]).is_err());
-        assert!(select_shares(&[listing()], &[second]).is_err());
+        assert!(select_listings(&[listing(), other.clone()], &[first]).is_err());
+        assert!(select_listings(&[listing()], &[second]).is_err());
         assert!(
             TBankInstrumentUniverse::from_shares(vec![listing(), other], 20_u64.into()).is_err()
         );
@@ -909,6 +1232,36 @@ pub(crate) mod tests {
         assert_eq!(provider.store().count(), 1);
         assert!(provider.store().contains(&id));
         assert!(!provider.store().is_initialized());
+    }
+
+    #[rstest::rstest]
+    fn dollar_bond_catalog_does_not_authorize_ruble_execution() {
+        let mut row = listing();
+        row.as_object_mut().unwrap().remove("shareType");
+        row["bondType"] = json!("BOND_TYPE_UNSPECIFIED");
+        row["currency"] = json!("usd");
+        row["nominal"] = json!({"currency":"usd","units":"1000"});
+        row["placementDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        row["maturityDate"] = json!("1971-01-01T00:00:00Z");
+        let at = UnixNanos::from(20_u64);
+        let id = InstrumentId::from("SBER-TQBR.MOEX");
+        let universe =
+            TBankInstrumentUniverse::from_listings(&[(InstrumentFamily::Bond, row.clone())], at)
+                .unwrap();
+        let verified = universe
+            .archived_reference(id, json!({"instrument":row}), at)
+            .unwrap();
+        let InstrumentAny::Bond(bond) = universe
+            .load_reference(id, json!({"instrument":row}), at)
+            .unwrap()
+        else {
+            panic!("expected a bond");
+        };
+        assert_eq!(bond.currency(), Currency::USD());
+        assert!(
+            live_instruments::spot_instrument(&verified, Currency::RUB(), Some(&universe.book))
+                .is_err()
+        );
     }
 
     #[rstest::rstest]

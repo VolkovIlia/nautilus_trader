@@ -455,6 +455,7 @@ pub struct DatedTerms {
 #[derive(Debug)]
 pub struct TermsBook {
     versions: HashMap<String, DatedTerms>,
+    by_instrument: HashMap<InstrumentId, Vec<String>>,
 }
 
 impl TermsBook {
@@ -504,7 +505,25 @@ impl TermsBook {
                 current = prior;
             }
         }
-        Ok(Self { versions: index })
+        let mut by_instrument = HashMap::<InstrumentId, Vec<String>>::new();
+        for version in index.values() {
+            by_instrument
+                .entry(version.instrument)
+                .or_default()
+                .push(version.id.clone());
+        }
+        Ok(Self {
+            versions: index,
+            by_instrument,
+        })
+    }
+
+    fn publications(&self, instrument: InstrumentId) -> impl Iterator<Item = &DatedTerms> {
+        self.by_instrument
+            .get(&instrument)
+            .into_iter()
+            .flatten()
+            .map(|id| &self.versions[id])
     }
 
     // Deterministic ordering for replay archives; no hash-map iteration leaks into the wire.
@@ -532,11 +551,9 @@ impl TermsBook {
         available: UnixNanos,
     ) -> anyhow::Result<&DatedTerms> {
         let candidates: Vec<_> = self
-            .versions
-            .values()
+            .publications(instrument)
             .filter(|v| {
-                v.instrument == instrument
-                    && v.available_at <= available
+                v.available_at <= available
                     && v.effective_from <= effective
                     && v.effective_to.is_none_or(|end| effective < end)
             })
@@ -577,9 +594,8 @@ impl TermsBook {
         anyhow::ensure!(start < end, "empty coverage window");
         let mut boundaries = vec![start];
         for v in self
-            .versions
-            .values()
-            .filter(|v| v.instrument == instrument && v.available_at <= available)
+            .publications(instrument)
+            .filter(|v| v.available_at <= available)
         {
             if start < v.effective_from && v.effective_from < end {
                 boundaries.push(v.effective_from);

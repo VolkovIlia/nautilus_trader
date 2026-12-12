@@ -282,6 +282,41 @@ fn levels(
     Ok(result)
 }
 
+pub(crate) enum FuturesMark {
+    Bid(Price, UnixNanos),
+    Close(Price, UnixNanos),
+}
+
+// A closed session can have a dated close and no book timestamp. Never turn
+// this price into a quote, or use it to repair a malformed or one-sided book.
+fn futures_mark(
+    value: Value,
+    mapping: &MarketMapping,
+    received: UnixNanos,
+) -> anyhow::Result<FuturesMark> {
+    if value["bids"].as_array().is_some_and(Vec::is_empty)
+        && value["asks"].as_array().is_some_and(Vec::is_empty)
+    {
+        mapping.identity(
+            value["instrumentUid"]
+                .as_str()
+                .context("missing futures UID")?,
+        )?;
+        anyhow::ensure!(value["depth"] == 1, "unexpected futures book depth");
+        let at = timestamp(
+            serde_json::from_value(value["closePriceTs"].clone())?,
+            received,
+        )?;
+        let price = mapping.price(&serde_json::from_value(value["closePrice"].clone())?)?;
+        anyhow::ensure!(!price.is_zero(), "missing futures close");
+        return Ok(FuturesMark::Close(price, at));
+    }
+    let quote = decode_book(value, mapping, 1, received)?
+        .quote
+        .context("no futures quote for margin")?;
+    Ok(FuturesMark::Bid(quote.bid_price, quote.ts_event))
+}
+
 fn decode_book(
     value: Value,
     mapping: &MarketMapping,
@@ -421,21 +456,32 @@ impl TBankClient {
         mapping: &MarketMapping,
         depth: usize,
     ) -> anyhow::Result<MarketSnapshot> {
-        mapping.validate()?;
-        anyhow::ensure!((1..=50).contains(&depth), "snapshot depth must be 1..=50");
-        let value = self
-            .post(
-                "MarketDataService",
-                "GetOrderBook",
-                json!({"instrumentId": mapping.uid, "depth": depth}),
-            )
-            .await?;
+        let value = self.book_response(mapping, depth).await?;
         decode_book(
             value,
             mapping,
             depth,
             get_atomic_clock_realtime().get_time_ns(),
         )
+    }
+
+    pub(crate) async fn futures_mark(
+        &self,
+        mapping: &MarketMapping,
+    ) -> anyhow::Result<FuturesMark> {
+        let value = self.book_response(mapping, 1).await?;
+        futures_mark(value, mapping, get_atomic_clock_realtime().get_time_ns())
+    }
+
+    async fn book_response(&self, mapping: &MarketMapping, depth: usize) -> anyhow::Result<Value> {
+        mapping.validate()?;
+        anyhow::ensure!((1..=50).contains(&depth), "snapshot depth must be 1..=50");
+        self.post(
+            "MarketDataService",
+            "GetOrderBook",
+            json!({"instrumentId": mapping.uid, "depth": depth}),
+        )
+        .await
     }
 
     /// Read the latest explicitly exchange-sourced price.
@@ -584,6 +630,30 @@ mod tests {
             "bids": [{"price":{"units":"100","nano":250_000_000},"quantity":"3"},
                 {"price":{"units":"100"},"quantity":"1"}],
             "asks": [{"price":{"units":"101"},"quantity":"2"}]})
+    }
+
+    #[rstest::rstest]
+    fn empty_futures_book_exposes_only_a_dated_reference_price() {
+        let mut row = json!({
+            "instrumentUid":"verified-uid", "depth":1, "bids":[], "asks":[],
+            "closePrice":{"units":"100"}, "closePriceTs":"2025-02-03T07:00:00Z"
+        });
+        let FuturesMark::Close(price, at) =
+            futures_mark(row.clone(), &mapping(), received()).unwrap()
+        else {
+            panic!("expected close");
+        };
+        assert_eq!(price.as_decimal(), Decimal::from(100));
+        assert_eq!(at.as_u64(), received().as_u64() - 1_000_000_000);
+        assert!(decode_book(row.clone(), &mapping(), 1, received()).is_err());
+        row["instrumentUid"] = json!("other");
+        assert!(futures_mark(row.clone(), &mapping(), received()).is_err());
+        row["instrumentUid"] = json!("verified-uid");
+        row["closePriceTs"] = json!("2025-02-03T07:01:00Z");
+        assert!(futures_mark(row.clone(), &mapping(), received()).is_err());
+        row["closePriceTs"] = json!("2025-02-03T07:00:00Z");
+        row["asks"] = book()["asks"].clone();
+        assert!(futures_mark(row, &mapping(), received()).is_err());
     }
 
     #[rstest::rstest]

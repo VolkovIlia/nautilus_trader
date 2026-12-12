@@ -4,3 +4,5 @@
 [codespell]
 # Comma-separated list of words to ignore
 ignore-words-list = ACI,ACN,ALO,Alo,allTime,amountIn,BadAloPx,CapTable,arange,crate,datas,deques,disjointness,FO,hearbeat,HIGHTER,Implementors,intoto,ot,pre,ser,socio-economic,Superseed,SUPERSEED,te,ThirdParty,trough,usIn,zar,zars
+# ISO 4217 currency name for KGS
+ignore-regex = Kyrgyzstani som

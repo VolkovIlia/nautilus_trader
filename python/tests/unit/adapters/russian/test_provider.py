@@ -31,8 +31,11 @@ from nautilus_trader.common import Environment
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import AccountType
+from nautilus_trader.model import Commodity
 from nautilus_trader.model import Currency
+from nautilus_trader.model import CurrencyPair
 from nautilus_trader.model import Equity
+from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import OrderEmulated
@@ -40,6 +43,7 @@ from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderReleased
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
+from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import TimeInForce
@@ -63,6 +67,121 @@ SHARE = {
     "lot": 10,
     "minPriceIncrement": {"nano": 10_000_000},
 }
+
+
+def currency_listing(code: str, nominal: int) -> dict:
+    """
+    Build a typed CETS listing with an integral delivery quantity.
+    """
+    row: dict = SHARE.copy()
+    del row["shareType"]
+    return row | {
+        "ticker": f"{code.upper()}RUB_TOM",
+        "uid": code,
+        "positionUid": f"position-{code}",
+        "classCode": "CETS",
+        "isin": "",
+        "isoCurrencyName": code,
+        "lot": 1000,
+        "nominal": {"currency": code, "units": str(nominal), "nano": 0},
+        "minPriceIncrement": {"nano": 2_500_000},
+    }
+
+
+def test_mixed_provider_preserves_quote_nominal_and_selection_order() -> None:
+    """
+    Price a multi-unit quote in RUB and reject changes to the deliverable.
+    """
+    fx = currency_listing("kzt", 100)
+    provider = TBankInstrumentProvider.from_listings(
+        json.dumps([["currency", fx], ["share", SHARE]]),
+        100,
+    )
+    first, second = provider.mappings
+    assert first[1:] == ("kzt", 4, 0, 1000)
+    assert second[1:] == ("share-uid", 2, 0, 10)
+    pair = provider.load_reference(first[0], json.dumps({"instrument": fx}), 101)
+    assert isinstance(pair, CurrencyPair)
+    assert pair.multiplier.as_decimal() == Decimal("0.01")
+    amount = pair.notional_value(Quantity.from_int(10_000), Price.from_str("18.4525"))
+    assert amount.as_decimal() == Decimal("1845.25")
+    assert amount.currency == Currency.from_str("RUB")
+    fx["nominal"]["currency"] = "amd"
+    with pytest.raises(ValueError, match="conflicts with catalog"):
+        provider.load_reference(first[0], json.dumps({"instrument": fx}), 101)
+
+
+@pytest.mark.parametrize("code", ["xau", "xag", "xpt", "xpd"])
+def test_metal_is_native_commodity(code: str) -> None:
+    """
+    Preserve the broker metal unit without FX or ounce conversions.
+    """
+    row = currency_listing(code, 1)
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+    item = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 100)
+    assert isinstance(item, Commodity)
+    assert item.multiplier.as_decimal() == Decimal(1)
+
+
+def test_mixed_provider_rejects_ambiguous_family() -> None:
+    """
+    Reject a mislabeled or ambiguous listing before client registration.
+    """
+    with pytest.raises(ValueError, match="listing family"):
+        TBankInstrumentProvider.from_listings(json.dumps([["fund", SHARE]]), 100)
+    with pytest.raises(ValueError, match="listing family"):
+        TBankInstrumentProvider.from_listings(
+            json.dumps([["share", SHARE | {"focusType": "equity"}]]),
+            100,
+        )
+
+
+def test_archived_future_requires_matching_quote_and_both_margin_sides() -> None:
+    """
+    Reconstruct a futures definition without introducing current prices or margin.
+    """
+    row: dict = SHARE.copy()
+    del row["shareType"]
+    row.update(
+        ticker="TESTF",
+        classCode="SPBFUT",
+        lot=1,
+        isin="",
+        assetType="TYPE_SECURITY",
+        basicAsset="SBER",
+        basicAssetSize={"units": "100"},
+        futuresType="DELIVERY_TYPE_PHYSICAL_DELIVERY",
+        firstTradeDate="1970-01-01T00:00:00.000000001Z",
+        expirationDate="1971-01-01T00:00:00Z",
+        minPriceIncrementAmount={"nano": 10_000_000},
+        initialMarginOnBuy={"currency": "rub", "units": "10"},
+        initialMarginOnSell={"currency": "rub", "units": "15"},
+    )
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["future", row]]), 100)
+    instrument_id = provider.mappings[0][0]
+    size = Quantity.from_int(1)
+
+    quote = QuoteTick(
+        instrument_id,
+        Price.from_str("100.00"),
+        Price.from_str("100.01"),
+        size,
+        size,
+        100,
+        101,
+    )
+
+    raw = json.dumps({"instrument": row})
+    future = provider.load_futures_reference(raw, 101, quote)
+    assert isinstance(future, FuturesContract)
+    assert future.margin_init == Decimal("0.15")
+    with pytest.raises(ValueError, match="available at observation"):
+        provider.load_futures_reference(raw, 100, quote)
+    with pytest.raises(ValueError, match="missing current futures margin"):
+        provider.load_reference(instrument_id, raw, 101)
+    row["initialMarginOnSell"] = {"currency": "usd", "units": "15"}
+    with pytest.raises(ValueError, match="currency mismatch"):
+        provider.load_futures_reference(json.dumps({"instrument": row}), 101, quote)
 
 
 def test_provider_round_trip(tmp_path: Path) -> None:
@@ -231,5 +350,75 @@ def test_provider_equity_emulated_stop_limit(at_start: bool) -> None:
             (OrderFilled, 2000),
         ]
         assert engine.get_result().total_orders == 1
+    finally:
+        engine.dispose()
+
+
+class _BuyBaseUnits(Strategy):
+    pair: CurrencyPair
+    submitted = False
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.pair.id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        if not self.submitted:
+            self.submitted = True
+            self.submit_order(
+                self.order_factory.market(
+                    quote.instrument_id,
+                    OrderSide.BUY,
+                    Quantity.from_int(10_000),
+                ),
+            )
+
+
+def test_currency_pair_cash_and_xrate_in_native_backtest() -> None:
+    """
+    Settle delivered units and RUB through the ordinary strategy and cash account.
+    """
+    row = currency_listing("kzt", 100)
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+    pair = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 100)
+    assert isinstance(pair, CurrencyPair)
+    rub = Currency.from_str("RUB")
+    kzt = Currency.from_str("KZT")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=pair.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[
+                Money.from_decimal_exact(Decimal(2000), rub),
+                Money.from_decimal_exact(Decimal(0), kzt),
+            ],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(pair)
+        strategy = _BuyBaseUnits(StrategyConfig())
+        strategy.pair = pair
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(10_000)
+        ticks = [
+            QuoteTick(
+                pair.id,
+                Price.from_str("18.4500"),
+                Price.from_str("18.4525"),
+                size,
+                size,
+                ts,
+                ts,
+            )
+            for ts in (1000, 2000)
+        ]
+        engine.add_data(ticks)
+        engine.run()
+        account = engine.cache.account_for_venue(pair.id.venue)
+        assert account is not None
+        assert account.balance_total(kzt).as_decimal() == Decimal(10_000)
+        assert account.balance_total(rub).as_decimal() == Decimal("154.75")
+        rate = engine.cache.get_xrate(pair.id.venue, kzt, rub, PriceType.ASK)
+        assert Decimal(str(rate)) == Decimal("0.184525")
     finally:
         engine.dispose()

@@ -3692,6 +3692,47 @@ fn test_get_xrate_from_bars_keeps_instruments_and_sides_separate(#[case] reverse
 }
 
 #[rstest]
+#[case(None, Some(Decimal::new(184_525, 4)))]
+#[case(Some(100), Some(Decimal::new(184_525, 6)))]
+#[case(Some(10), None)]
+fn test_currency_pair_quote_nominal_for_xrate(
+    #[case] nominal: Option<u64>,
+    #[case] expected: Option<Decimal>,
+) {
+    let mut cache = Cache::default();
+    let mut pair = audusd_sim();
+    pair.id = InstrumentId::from("KZTRUB_TOM-CETS.MOEX");
+    pair.base_currency = Currency::KZT();
+    pair.quote_currency = Currency::RUB();
+    pair.multiplier = Quantity::from("0.01");
+    pair.info = nominal.map(|units| {
+        nautilus_core::Params::new(
+            [(CurrencyPair::QUOTE_NOMINAL.to_owned(), json!(units))]
+                .into_iter()
+                .collect(),
+        )
+    });
+    let id = pair.id;
+    cache
+        .add_instrument(InstrumentAny::CurrencyPair(pair))
+        .unwrap();
+    cache
+        .add_quote(QuoteTick {
+            instrument_id: id,
+            bid_price: Price::from("18.4525"),
+            ask_price: Price::from("18.4550"),
+            bid_size: Quantity::from(1000),
+            ask_size: Quantity::from(1000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        cache.get_xrate(id.venue, Currency::KZT(), Currency::RUB(), PriceType::Bid),
+        expected
+    );
+}
+
+#[rstest]
 #[case((0, 0, 0, 0))]
 #[case((1, 2, 3, 4))]
 #[case((5, 6, 7, 8))]

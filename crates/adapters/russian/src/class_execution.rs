@@ -31,7 +31,7 @@ use nautilus_model::{
     events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted},
     financial::{DatedTerms, QuantityUnit, TermsBook},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue},
-    instruments::bond::BondOrderEconomics,
+    instruments::{Instrument, bond::BondOrderEconomics},
     orders::Order,
     position::PositionReplayEvent,
     reports::{ExecutionMassStatus, FillCommission, OrderStatusReport, PositionStatusReport},
@@ -330,9 +330,7 @@ impl LifecyclePoll {
                     let mut owner = owner.try_lock().context("sandbox order lane busy")?;
 
                     if scope.verified.manifest.family == InstrumentFamily::Bond {
-                        scope.verified = client
-                            .verify_instrument(&scope.verified.manifest, &scope.book)
-                            .await?;
+                        scope.verified = scope.verified.refreshed(&client, &scope.book).await?;
                         *bond_reference
                             .write()
                             .map_err(|_| anyhow::anyhow!("bond reference lock poisoned"))? =
@@ -490,8 +488,9 @@ impl ExecutionClient for ClassExecutionClient {
             self.tasks.start_generation()?;
         }
         self.scope.verified = self
-            .client
-            .verify_instrument(&self.scope.verified.manifest, &self.scope.book)
+            .scope
+            .verified
+            .refreshed(&self.client, &self.scope.book)
             .await?;
         *self
             .bond_reference
@@ -502,8 +501,15 @@ impl ExecutionClient for ClassExecutionClient {
             &self.client,
             &self.scope.verified,
             &self.scope.book,
+            live_instruments::DefinitionPurpose::Execution {
+                max_age_ns: self.scope.max_age_ns,
+            },
         )
         .await?;
+        anyhow::ensure!(
+            definition.instrument.quote_currency() == Currency::RUB(),
+            "sandbox settlement currency must be RUB"
+        );
         self.scope.asset_wallet = definition.asset_wallet;
         let mut owner = self.owner.lock().await;
         let access = owner.account_access().await?;
@@ -881,9 +887,7 @@ async fn prepare(
         "retained submission must be recovered"
     );
     owner.verify_no_stops().await?;
-    let verified = client
-        .verify_instrument(&scope.verified.manifest, &scope.book)
-        .await?;
+    let verified = scope.verified.refreshed(client, &scope.book).await?;
     let mapping = &verified.manifest.mapping;
     let at = clock();
     let terms = scope.book.resolve(mapping.instrument, at, at)?;

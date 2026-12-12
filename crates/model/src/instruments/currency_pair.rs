@@ -97,6 +97,10 @@ pub struct CurrencyPair {
 
 #[bon::bon]
 impl CurrencyPair {
+    /// Optional integer number of base units per displayed price in instrument info.
+    /// The reciprocal must equal the notional multiplier for native base quantities.
+    pub const QUOTE_NOMINAL: &'static str = "nautilus_quote_nominal";
+
     #[expect(clippy::too_many_arguments)]
     fn new_checked(
         instrument_id: InstrumentId,

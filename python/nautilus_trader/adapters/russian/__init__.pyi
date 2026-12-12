@@ -87,6 +87,9 @@ class TBankHistoryClient:
     def __new__(
         cls, environment: str, token: str, timeout_secs: int = 30
     ) -> TBankHistoryClient: ...
+    def moex_instruments(
+        self, selections: typing.Sequence[tuple[str, model.InstrumentId]]
+    ) -> typing.Awaitable[TBankInstrumentProvider]: ...
     def moex_shares(
         self, instrument_ids: typing.Sequence[model.InstrumentId]
     ) -> typing.Awaitable[tuple[TBankInstrumentProvider, list[model.Equity]]]: ...
@@ -106,9 +109,13 @@ class TBankHistoryClient:
 
 @typing.final
 class TBankInstrumentProvider:
+    @property
+    def mappings(self) -> list[tuple[model.InstrumentId, str, int, int, int]]: ...
     def __new__(
         cls, manifests: typing.Sequence[str], terms_json: str
     ) -> TBankInstrumentProvider: ...
+    @staticmethod
+    def from_listings(listings_json: str, observed_at_ns: int) -> TBankInstrumentProvider: ...
     @staticmethod
     def from_shares(
         shares_json: str, observed_at_ns: int
@@ -123,6 +130,9 @@ class TBankInstrumentProvider:
         | model.FuturesContract
         | model.OptionContract
     ): ...
+    def load_futures_reference(
+        self, source_json: str, observed_at_ns: int, quote: model.QuoteTick
+    ) -> model.FuturesContract: ...
     def load(
         self,
         environment: str,

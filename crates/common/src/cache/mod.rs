@@ -103,7 +103,7 @@ use nautilus_model::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId,
         PositionId, StrategyId, TradeId, Venue, VenueOrderId,
     },
-    instruments::{Bond, Instrument, InstrumentAny, SyntheticInstrument},
+    instruments::{Bond, CurrencyPair, Instrument, InstrumentAny, SyntheticInstrument},
     orderbook::{
         OrderBook,
         own::{OwnOrderBook, should_handle_own_book_order},
@@ -9167,24 +9167,45 @@ impl Cache {
                 Reverse(*instrument_id),
             );
 
+            let mut bid = bid_price.as_decimal();
+            let mut ask = ask_price.as_decimal();
+            // FX conversion needs a price per base unit. A contract multiplier
+            // alone does not imply a multi-unit quote.
+            if let InstrumentAny::CurrencyPair(pair) = instrument
+                && let Some(nominal) = pair
+                    .info
+                    .as_ref()
+                    .and_then(|info| info.get(CurrencyPair::QUOTE_NOMINAL))
+            {
+                let Some(units) = nominal.as_u64().map(Decimal::from) else {
+                    continue;
+                };
+                let factor = pair.multiplier.as_decimal();
+                if units.checked_mul(factor) != Some(Decimal::ONE) {
+                    continue;
+                }
+                let (Some(unit_bid), Some(unit_ask)) =
+                    (bid.checked_mul(factor), ask.checked_mul(factor))
+                else {
+                    continue;
+                };
+                bid = unit_bid;
+                ask = unit_ask;
+            }
+
             if quote_sources
                 .get(&pair)
                 .is_some_and(|current| current >= &preference)
             {
-                alternates.push((
-                    preference,
-                    pair,
-                    bid_price.as_decimal(),
-                    ask_price.as_decimal(),
-                ));
+                alternates.push((preference, pair, bid, ask));
                 continue;
             }
 
             let previous = quote_sources.insert(pair, preference);
             if let (Some(preference), Some(bid), Some(ask)) = (
                 previous,
-                bid_quotes.insert(pair, bid_price.as_decimal()),
-                ask_quotes.insert(pair, ask_price.as_decimal()),
+                bid_quotes.insert(pair, bid),
+                ask_quotes.insert(pair, ask),
             ) {
                 alternates.push((preference, pair, bid, ask));
             }
