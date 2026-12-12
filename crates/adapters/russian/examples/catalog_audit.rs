@@ -1,7 +1,7 @@
 //! Read-only T-Bank catalog capture and deterministic native price/quantity audit.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::{self, File},
     io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
@@ -12,7 +12,10 @@ use nautilus_model::{
     identifiers::InstrumentId,
     types::{Price, Quantity},
 };
-use nautilus_russian::tbank::{Environment, InstrumentKind, TBankClient};
+use nautilus_russian::{
+    catalog::{CatalogIdentity, InstrumentCatalog},
+    tbank::{Environment, InstrumentKind, TBankClient},
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,14 +28,8 @@ struct Catalog {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CatalogRow {
-    #[serde(default)]
-    uid: String,
-    #[serde(default)]
-    ticker: String,
-    #[serde(default)]
-    class_code: String,
-    real_exchange: Option<String>,
-    exchange: Option<String>,
+    #[serde(flatten)]
+    identity: CatalogIdentity,
     lot: Option<u32>,
     min_price_increment: Option<Quotation>,
     api_trade_available_flag: Option<bool>,
@@ -66,29 +63,6 @@ impl Quotation {
 }
 
 impl CatalogRow {
-    fn instrument_id(&self) -> anyhow::Result<InstrumentId> {
-        anyhow::ensure!(
-            !self.uid.is_empty()
-                && !self.ticker.is_empty()
-                && !self.class_code.is_empty()
-                && !self.class_code.contains('.'),
-            "missing or invalid UID, ticker or board",
-        );
-        let venue = self
-            .real_exchange
-            .as_deref()
-            .or(self.exchange.as_deref())
-            .unwrap_or_default();
-        let venue = venue.strip_prefix("REAL_EXCHANGE_").unwrap_or(venue);
-        let venue = if venue.is_empty() {
-            "UNSPECIFIED"
-        } else {
-            venue
-        };
-        let instrument = format!("{}-{}.{venue}", self.ticker, self.class_code);
-        Ok(instrument.parse()?)
-    }
-
     fn verify_grid(&self) -> anyhow::Result<(Price, Quantity)> {
         let lot = self
             .lot
@@ -123,6 +97,7 @@ struct Counts {
 struct AuditRow<'a> {
     family: &'a str,
     uid: &'a str,
+    figi: Option<&'a str>,
     ticker: &'a str,
     board: &'a str,
     real_exchange: Option<&'a str>,
@@ -172,15 +147,11 @@ fn audit(directory: &Path) -> anyhow::Result<()> {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut identities = BTreeMap::<InstrumentId, BTreeSet<&str>>::new();
-
-    for (_, rows) in &catalogs {
-        for row in rows {
-            if let Ok(id) = row.instrument_id() {
-                identities.entry(id).or_default().insert(&row.uid);
-            }
-        }
-    }
+    let identities = InstrumentCatalog::new(
+        catalogs
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|row| row.identity.clone())),
+    )?;
 
     let mut report = BufWriter::new(File::create(directory.join("catalog-grid.jsonl"))?);
     let mut summary = BTreeMap::new();
@@ -189,19 +160,16 @@ fn audit(directory: &Path) -> anyhow::Result<()> {
         let mut counts = Counts::default();
 
         for row in rows {
-            let id = row.instrument_id();
+            let id = row.identity.instrument_id();
             let grid = id
                 .as_ref()
                 .map_err(|e| anyhow::anyhow!("{e}"))
                 .and_then(|id| {
-                    anyhow::ensure!(
-                        identities[id].len() == 1,
-                        "board-qualified instrument ID collision"
-                    );
+                    identities.by_id(*id)?;
                     row.verify_grid()
                 });
             let exact = grid.is_ok();
-            let moex = row.real_exchange.as_deref() == Some("REAL_EXCHANGE_MOEX");
+            let moex = row.identity.real_exchange.as_deref() == Some("REAL_EXCHANGE_MOEX");
             let moex_api = moex && row.api_trade_available_flag == Some(true);
             counts.rows += 1;
             counts.exact_native_grid += usize::from(exact);
@@ -212,11 +180,12 @@ fn audit(directory: &Path) -> anyhow::Result<()> {
                 &mut report,
                 &AuditRow {
                     family,
-                    uid: &row.uid,
-                    ticker: &row.ticker,
-                    board: &row.class_code,
-                    real_exchange: row.real_exchange.as_deref(),
-                    exchange: row.exchange.as_deref(),
+                    uid: &row.identity.uid,
+                    figi: row.identity.figi.as_deref(),
+                    ticker: &row.identity.ticker,
+                    board: &row.identity.class_code,
+                    real_exchange: row.identity.real_exchange.as_deref(),
+                    exchange: row.identity.exchange.as_deref(),
                     api_trade_available: row.api_trade_available_flag,
                     native_id: id.ok(),
                     broker_lot: row.lot,

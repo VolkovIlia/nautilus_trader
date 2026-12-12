@@ -11,6 +11,7 @@
 pub mod accounts;
 pub mod broker_report;
 pub mod calendar;
+pub mod catalog;
 pub mod corrections;
 pub mod data;
 pub mod execution;
