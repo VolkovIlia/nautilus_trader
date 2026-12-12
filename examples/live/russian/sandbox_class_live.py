@@ -32,6 +32,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from sandbox_fund_cycle import journal_cash
 from sandbox_reference_cycle import SAMPLES
 from sandbox_reference_cycle import Sandbox
 from sandbox_reference_cycle import exact
@@ -40,9 +41,9 @@ from sandbox_reference_cycle import native_metadata
 from sandbox_reference_cycle import save
 from sandbox_reference_cycle import snapshot
 
-from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
 from nautilus_trader.adapters.russian import TBankVerifiedInstrument
@@ -51,7 +52,6 @@ from nautilus_trader.common import Environment
 from nautilus_trader.infrastructure import PostgresCacheConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import AccountId
-from nautilus_trader.model import BarType
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import InstrumentId
@@ -351,6 +351,14 @@ class ClassCycle(Strategy):
         return result
 
 
+def _cycle_kind(out: Path, manifest: dict[str, Any], phase: str, observe: bool) -> str:
+    if manifest["family"] == "fund":
+        if phase != "reconcile" or observe:
+            raise RuntimeError("retained fund cycles support read-only reconciliation")
+        return "fund"
+    return load(out, "scenario")["kind"]
+
+
 def run_live(
     out,
     token,
@@ -368,7 +376,7 @@ def run_live(
     mapping = manifest["mapping"]
     terms = json.dumps(load(out, "terms"))
     account = load(out, "account")["accountId"]
-    scenario = load(out, "scenario")
+    kind = _cycle_kind(out, manifest, phase, observe)
 
     async def verify() -> TBankVerifiedInstrument:
         """
@@ -420,18 +428,12 @@ def run_live(
     if actual not in permitted:
         raise RuntimeError("existing journal requires investigation before this phase")
 
-    bars = RussianBarMapping(
-        BarType.from_str(f"{mapping['instrument']}-1-MINUTE-LAST-EXTERNAL"),
-        mapping["price_precision"],
-        mapping["size_precision"],
-        str(mapping["lot_size"]),
-    )
-
-    data = TBankDataClientConfig([(bars, mapping["uid"])], "sandbox", token, 12)
+    provider = TBankInstrumentProvider([json.dumps(manifest)], terms)
+    data = TBankDataClientConfig([], "sandbox", token, 12, provider=provider)
     node = (
         LiveNode.builder(
             "TBANK-CLASS",
-            TraderId(f"TBANK-{scenario['kind'].upper()}-001"),
+            TraderId(f"TBANK-{kind.upper()}-001"),
             Environment.SANDBOX,
         )
         .with_cache_database_factory(PostgresCacheConfig(**postgres))
@@ -588,16 +590,52 @@ def _audit_fills(
             raise RuntimeError("native fill commission differs from broker debit")
 
 
+def _fund_fills(out: Path) -> list[dict[str, Any]]:
+    if journal_cash(out) is None:
+        raise RuntimeError("incomplete fund journal")
+    records = [json.loads(row) for row in (out / "orders.journal").read_text().splitlines()]
+    orders = {row["Submit"]["request_id"]: row["Submit"] for row in records if "Submit" in row}
+    matched = {
+        row["Costs"]["request_id"]: row["Costs"]["matched"] for row in records if "Costs" in row
+    }
+    fills = []
+
+    for request, order in orders.items():
+        (cost,) = matched[request]["costs"]
+        stage = cost["stage"]
+        fills.append(
+            {
+                "trade": stage["trade_id"],
+                "venue_order": matched[request]["operation_id"],
+                "price": Decimal(stage["price"]["amount_nanos"]).scaleb(-9),
+                "quantity": stage["lots"] * order["lot_size"],
+                "fee": Decimal(cost["commission"]["amount_nanos"]).scaleb(-9),
+            },
+        )
+    return fills
+
+
 def audit(out, phase, native, label=None) -> None:
     """
     Compare the native account, fills and lifecycle evidence to the broker.
     """
     label = label or phase
-    kind = load(out, "scenario")["kind"]
+    fund = load(out, "manifest")["family"] == "fund"
+    kind = "fund" if fund else load(out, "scenario")["kind"]
     if native is None or load(out, f"{label}-orders").get("orders"):
         raise RuntimeError("missing terminal native state or active broker orders")
     _audit_account(out, phase, label, kind, native)
-    if phase in {"restart", "reconcile"}:
+
+    if fund:
+        if (
+            phase != "reconcile"
+            or native["fill"] is not None
+            or Decimal(native["position"])
+            or native["blocked"]
+        ):
+            raise RuntimeError("fund observation requires flat reconciliation")
+        fills = _fund_fills(out)
+    elif phase in {"restart", "reconcile"}:
         if native["fill"] is not None:
             raise RuntimeError("unexpected new fill during restart")
         fills = [load(out, "buy-native")["fill"]]

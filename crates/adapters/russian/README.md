@@ -826,8 +826,8 @@ requires the exchange's own procedures and acceptance results.
 
 ## Continuous sandbox observation
 
-Use a dedicated sandbox account after a successful flat `sandbox_class_live.py`
-cycle including restart. Keep its PostgreSQL database running and reserve the
+Use a dedicated sandbox account after a successful flat cycle with
+`sandbox_class_live.py` or `sandbox_fund_cycle.py`, including restart. Keep its PostgreSQL database running and reserve the
 journal for a single node. From the repository root with the Python development
 environment installed, run the following command using private local paths.
 
@@ -839,8 +839,10 @@ python/.venv/bin/python examples/live/russian/sandbox_soak.py "$CYCLE" \
 The observation window defaults to seven days. Use `--seconds 65` for a smoke
 test. The observer subscribes to quotes and reports RSS, quote counts and
 maximum receipt delay every 30 seconds. Delay includes local clock skew.
-After five minutes without quotes the observer logs the gap and renews its
-subscription, including during market closures. Every 15 minutes a worker compares the native checkpoint against broker
+Samples record the source trading status and seconds without a quote.
+The observer keeps its subscriptions open across exchange breaks so the
+data client must restore the stream itself. Every 15 minutes a worker
+compares the native checkpoint against broker
 cash, positions, open orders, fees and fills. Checkpoints contain private
 account data. Protect stdout, stderr and the cycle directory. Replay a saved
 checkpoint with `sandbox_class_live.py replay "$CYCLE" --label "$LABEL"`.

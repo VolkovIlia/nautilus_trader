@@ -30,13 +30,14 @@ from sandbox_class_live import DATA
 from sandbox_class_live import ClassCycle
 from sandbox_class_live import audit
 from sandbox_class_live import run_live
+from sandbox_fund_cycle import journal_cash
+from sandbox_fund_cycle import verify_checkpoint
 from sandbox_reference_cycle import Sandbox
 from sandbox_reference_cycle import load
 from sandbox_reference_cycle import save
 from sandbox_reference_cycle import snapshot
 
-
-REARM_SECS = 300
+from nautilus_trader.model import InstrumentStatus
 
 
 class Observer(ClassCycle):
@@ -57,6 +58,8 @@ class Observer(ClassCycle):
         self.next_check = 0.0
         self.started = time.monotonic()
         self.last_activity = self.started
+        self.trading_status: str | None = None
+        self.is_trading: bool | None = None
         self.process = psutil.Process()
 
     def on_start(self) -> None:
@@ -67,6 +70,8 @@ class Observer(ClassCycle):
             self.handle.stop()
             return
         super().on_start()
+        self.last_activity = time.monotonic()
+        self.subscribe_instrument_status(self.instrument, client_id=DATA)
         self.subscribe_quotes(self.instrument, client_id=DATA)
         self.clock.set_timer("sample-health", timedelta(seconds=30), callback=self.sample)
         self.sample(None)
@@ -76,6 +81,15 @@ class Observer(ClassCycle):
         Detach the price stream.
         """
         self.unsubscribe_quotes(self.instrument, client_id=DATA)
+        self.unsubscribe_instrument_status(self.instrument, client_id=DATA)
+
+    def on_instrument_status(self, status: InstrumentStatus) -> None:
+        """
+        Record the source state while leaving reconnection to the data client.
+        """
+        if status.instrument_id == self.instrument:
+            self.trading_status = status.reason
+            self.is_trading = status.is_trading
 
     def on_quote(self, quote) -> None:
         """
@@ -98,6 +112,9 @@ class Observer(ClassCycle):
                     "uptime_secs": int(now - self.started),
                     "rss_bytes": self.process.memory_info().rss,
                     "quotes": self.quotes,
+                    "quote_silence_secs": int(now - self.last_activity),
+                    "trading_status": self.trading_status,
+                    "is_trading": self.is_trading,
                     "max_delay_ns": self.max_delay_ns,
                 },
             ),
@@ -105,12 +122,6 @@ class Observer(ClassCycle):
         )
         self.quotes = 0
         self.max_delay_ns = None
-
-        if now - self.last_activity >= REARM_SECS:
-            print(json.dumps({"rearm_ns": time.time_ns()}), flush=True)
-            self.unsubscribe_quotes(self.instrument, client_id=DATA)
-            self.subscribe_quotes(self.instrument, client_id=DATA)
-            self.last_activity = now
 
         if self.pending is not None:
             if not self.pending.done():
@@ -156,7 +167,13 @@ def main() -> None:
     args = parser.parse_args()
     if args.seconds <= 0:
         parser.error("Expected positive observation time")
-    audit(args.directory, "restart", load(args.directory, "restart-native"))
+    restart = load(args.directory, "restart-native")
+    if load(args.directory, "manifest")["family"] == "fund":
+        verify_checkpoint(args.directory, "restart", restart)
+        if journal_cash(args.directory) != Decimal(restart["cash"]):
+            raise RuntimeError("restart cash differs from journaled fund executions")
+    else:
+        audit(args.directory, "restart", restart)
     with ThreadPoolExecutor(max_workers=1) as pool:
         observer = Observer()
         observer.bind(args.directory, Sandbox(args.token_file), pool)
