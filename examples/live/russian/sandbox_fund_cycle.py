@@ -99,7 +99,7 @@ def create_input(client, out, ticker) -> None:
     """
     Create a sandbox account and capture the broker fund reference data.
     """
-    instrument_id = f"{ticker}.MOEX"
+    instrument_id = f"{ticker}-TQBR.MOEX"
     issuer = build_opener(ProxyHandler({}), NoRedirect())
     url = (
         f"https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}.json"
