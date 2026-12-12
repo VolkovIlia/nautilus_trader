@@ -213,7 +213,15 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "derivatives.delivery" = "Real delivery settlement"
 
 [mcp]
-parquet = ["catalog.coverage", "market.bars"]
+parquet = [
+  "catalog.coverage",
+  "market.bars",
+  "market.quotes",
+  "market.trades",
+  "market.depth",
+  "market.status",
+  "derivatives.greeks",
+]
 read = [
   "system.version",
   "system.capabilities",

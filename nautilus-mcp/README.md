@@ -86,3 +86,15 @@ and allow historical bar queries without assigning a synthetic lot or tick.
 basic asset name when the broker omits a position UID. Labels may cover different
 assets. Results include expired contracts and page by offset in groups of 50.
 A reference match never grants trading permission.
+
+## Archived events
+
+With a Parquet catalog configured, use `market.quotes`, `market.trades`,
+`market.depth`, `market.status` and `derivatives.greeks` for native records.
+Supply a unique MOEX instrument ID and UTC nanosecond strings for `start_ns`
+(inclusive) and `end_ns` (exclusive). The range filters `ts_init` and spans at
+most 60 seconds. Read an immutable snapshot when paging by zero-based `offset`
+in increments of 100. Empty results indicate no archived rows in the range.
+Concurrent prints retain their individual trade IDs. Prices, sizes, nanosecond
+times and sequence numbers are decimal strings. Greeks use the native floating
+point convention reported with each observation.

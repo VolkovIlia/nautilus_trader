@@ -383,3 +383,114 @@ async def test_catalog_reference_data(reference_capture: Path) -> None:
             {"underlying": "IMOEX", "family": "Futures"},
         )
         assert not result.structuredContent["result"]
+
+
+@pytest.fixture
+def event_catalog(tmp_path: Path) -> Path:
+    """
+    Write all supported event types to a separate native catalog.
+    """
+    from nautilus_trader.model import AggressorSide
+    from nautilus_trader.model import BookOrder
+    from nautilus_trader.model import InstrumentId
+    from nautilus_trader.model import InstrumentStatus
+    from nautilus_trader.model import MarketStatusAction
+    from nautilus_trader.model import OptionGreeks
+    from nautilus_trader.model import OrderBookDepth
+    from nautilus_trader.model import OrderSide
+    from nautilus_trader.model import Price
+    from nautilus_trader.model import Quantity
+    from nautilus_trader.model import QuoteTick
+    from nautilus_trader.model import TradeId
+    from nautilus_trader.model import TradeTick
+    from nautilus_trader.persistence import ParquetDataCatalog
+
+    directory = tmp_path / "events"
+    directory.mkdir()
+    catalog = ParquetDataCatalog(str(directory))
+    symbol = InstrumentId.from_str("ABC-A.MOEX")
+    start = 1_700_000_000_000_000_001
+    price = Price.from_str("100.01")
+    ask = Price.from_str("100.02")
+    size = Quantity.from_str("10")
+    catalog.write_quotes([QuoteTick(symbol, price, ask, size, size, start, start)])
+    catalog.write_trades(
+        [
+            TradeTick(
+                symbol,
+                price,
+                size,
+                AggressorSide.BUY,
+                TradeId.from_str(str(i)),
+                start,
+                start,
+            )
+            for i in [1, 2]
+        ],
+    )
+    bids = [BookOrder(OrderSide.BUY, Price.from_str(str(100 - i)), size, i + 1) for i in range(10)]
+    asks = [
+        BookOrder(OrderSide.SELL, Price.from_str(str(101 + i)), size, i + 11) for i in range(10)
+    ]
+    catalog.write_order_book_depths(
+        [OrderBookDepth(symbol, bids, asks, [1] * 10, [2] * 10, 9, 2**53 + 1, start, start)],
+    )
+    catalog.write_instrument_statuses(
+        [
+            InstrumentStatus(
+                symbol,
+                MarketStatusAction.HALT,
+                start,
+                start,
+                reason="halt",
+                is_trading=False,
+            ),
+        ],
+    )
+    catalog.write_option_greeks(
+        [OptionGreeks(symbol, 0.5, 0.25, 0.75, -0.5, ts_event=start, ts_init=start)],
+    )
+    return directory
+
+
+@pytest.mark.asyncio
+async def test_events(capture: Path, event_catalog: Path) -> None:
+    """
+    Check exact archived events, concurrent prints, paging and request bounds.
+    """
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp.server import register
+
+    server = FastMCP("test")
+    register(server, Catalog(capture), event_catalog)
+    start = 1_700_000_000_000_000_001
+    query = {"instrument_id": "ABC-A.MOEX", "start_ns": str(start), "end_ns": str(start + 1)}
+
+    async with create_connected_server_and_client_session(server) as client:
+        for tool, field, expected in [
+            ("market.quotes", "bid_price", "100.01"),
+            ("market.trades", "price", "100.01"),
+            ("market.depth", "sequence", str(2**53 + 1)),
+            ("market.status", "is_trading", False),
+            ("derivatives.greeks", "delta", 0.5),
+        ]:
+            response = await client.call_tool(tool, query)
+            assert not response.isError, response.content
+            rows = response.structuredContent["result"]
+            assert rows[0][field] == expected
+            assert rows[0]["ts_init"] == str(start)
+            if tool == "market.depth":
+                assert rows[0]["asks"][0]["count"] == 2
+
+            if tool == "market.trades":
+                assert {r["trade_id"] for r in rows} == {"1", "2"}
+                second = await client.call_tool(tool, query | {"offset": 1})
+                assert second.structuredContent["result"] == rows[1:]
+
+        for override in [
+            {"instrument_id": "../escape"},
+            {"end_ns": str(start + 60_000_000_001)},
+            {"offset": -1},
+        ]:
+            assert (await client.call_tool("market.quotes", query | override)).isError
