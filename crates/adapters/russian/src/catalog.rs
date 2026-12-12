@@ -24,7 +24,7 @@ impl CatalogIdentity {
     /// Returns a board-qualified native identifier.
     ///
     /// # Errors
-    /// Returns an error for missing or malformed identity fields.
+    /// Returns an error if identity fields are missing or malformed.
     pub fn instrument_id(&self) -> anyhow::Result<InstrumentId> {
         let venue = self
             .real_exchange
@@ -58,18 +58,21 @@ impl InstrumentCatalog {
     /// Indexes one complete capture, retaining rows without a native mapping for audit.
     ///
     /// # Errors
-    /// Returns an error for duplicate or invalid broker UIDs.
+    /// Returns an error if broker UIDs repeat or are invalid.
     pub fn new(rows: impl IntoIterator<Item = CatalogIdentity>) -> anyhow::Result<Self> {
         let mut catalog = Self::default();
+
         for row in rows {
             let uid = &row.uid;
             anyhow::ensure!(
                 !uid.is_empty() && !uid.chars().any(|c| c.is_whitespace() || c.is_control()),
                 "invalid catalog UID"
             );
+
             if let Ok(id) = row.instrument_id() {
                 catalog.native.entry(id).or_default().insert(uid.clone());
             }
+
             if let Some(figi) = &row.figi
                 && !figi.trim().is_empty()
             {
@@ -90,7 +93,7 @@ impl InstrumentCatalog {
     /// Resolves a UID and checks that its native mapping is reversible.
     ///
     /// # Errors
-    /// Returns an error on an unknown UID, incomplete reference or identity collision.
+    /// Returns an error if the UID lacks a unique native mapping.
     pub fn by_uid(&self, uid: &str) -> anyhow::Result<&CatalogIdentity> {
         let row = self.rows.get(uid).context("unknown broker UID")?;
         self.by_id(row.instrument_id()?)
@@ -99,7 +102,7 @@ impl InstrumentCatalog {
     /// Resolves a board-qualified identifier.
     ///
     /// # Errors
-    /// Returns an error for missing or ambiguous mappings.
+    /// Returns an error if the mapping is missing or ambiguous.
     pub fn by_id(&self, id: InstrumentId) -> anyhow::Result<&CatalogIdentity> {
         let candidates = self.native.get(&id).context("unknown instrument")?;
         anyhow::ensure!(
@@ -114,7 +117,7 @@ impl InstrumentCatalog {
     /// Resolves a FIGI with optional broker board disambiguation.
     ///
     /// # Errors
-    /// Returns an error for missing or ambiguous mappings.
+    /// Returns an error if the mapping is missing or ambiguous.
     pub fn by_figi(&self, figi: &str, board: Option<&str>) -> anyhow::Result<&CatalogIdentity> {
         let mut matches = self
             .figis
@@ -143,7 +146,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[rstest::rstest]
     fn resolves_only_unique_reversible_identities() {
         let catalog = InstrumentCatalog::new([row("a", "TQBR"), row("b", "TQTF")]).unwrap();
         assert!(catalog.by_figi("FIGI", None).is_err());
@@ -161,7 +164,7 @@ mod tests {
         assert!(catalog.by_uid("c").is_err());
     }
 
-    #[test]
+    #[rstest::rstest]
     fn rejects_collisions_even_for_uid_lookups() {
         assert!(InstrumentCatalog::new([row("a", "A"), row("a", "B")]).is_err());
         let catalog = InstrumentCatalog::new([row("a", "A"), row("b", "A"), row("c", "")]).unwrap();

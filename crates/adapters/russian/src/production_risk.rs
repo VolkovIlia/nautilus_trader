@@ -1,6 +1,6 @@
 //! Operator-supplied admission limits for the unleveraged production cash route.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Display};
 
 use anyhow::Context;
 use nautilus_core::UnixNanos;
@@ -16,7 +16,7 @@ use crate::{accounts::AccountObservation, orders::PreparedOrder};
 #[derive(Debug)]
 pub(crate) struct AdmissionDenied;
 
-impl std::fmt::Display for AdmissionDenied {
+impl Display for AdmissionDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("production cash risk denied before journal admission")
     }
@@ -72,6 +72,7 @@ impl ProductionCashRisk {
                 && snapshot.account == self.broker_account,
             "production risk profile routing mismatch"
         );
+
         for window in [snapshot.positions_window, snapshot.portfolio_window] {
             self.check_day(window.started_at)?;
             anyhow::ensure!(
@@ -99,6 +100,7 @@ impl ProductionCashRisk {
             held >= 0 && positions.next().is_none(),
             "invalid production cash holding"
         );
+
         match order.side() {
             OrderSide::Sell => anyhow::ensure!(units <= held, "short sale outside cash profile"),
             OrderSide::Buy => {

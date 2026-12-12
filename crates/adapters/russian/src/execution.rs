@@ -1267,6 +1267,7 @@ impl SandboxOrderClient {
                 && at.as_u64() - order.prepared_at().as_u64() <= max_age_ns,
             "stale prepared order"
         );
+
         if self.client.environment() == Environment::Production {
             let (strategy, snapshot) =
                 admission.context("missing production admission snapshot")?;

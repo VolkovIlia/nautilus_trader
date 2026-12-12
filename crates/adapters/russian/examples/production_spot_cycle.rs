@@ -46,6 +46,7 @@ use nautilus_russian::{
     execution_client::{
         TBankProductionExecutionConfig, TBankProductionExecutionFactory, TBankReconciliationConfig,
     },
+    production_risk::ProductionCashRisk,
     provider::{InstrumentFamily, InstrumentManifest},
     tbank::{Environment::Production, TBankClient},
 };
@@ -97,7 +98,7 @@ struct Config {
     additional_order_instruments: Vec<InstrumentId>,
     client_order_id: ClientOrderId,
     max_price: Decimal,
-    risk: Option<nautilus_russian::production_risk::ProductionCashRisk>,
+    risk: Option<ProductionCashRisk>,
     passive_price: Option<Decimal>,
     replacement_price: Option<Decimal>,
     min_sell_price: Option<Decimal>,
