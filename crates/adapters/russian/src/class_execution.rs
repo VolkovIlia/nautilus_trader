@@ -27,14 +27,14 @@ use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_live::task::{TaskGroup, TaskSpawner};
 use nautilus_model::{
     accounts::{Account, AccountAny, CashAccount, MarginAccount},
-    enums::{AccountType, OmsType, OrderSide, OrderStatus, PositionSide},
+    enums::{AccountType, OmsType, OrderSide, PositionSide},
     events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted},
     financial::{DatedTerms, QuantityUnit, TermsBook},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue},
     instruments::bond::BondOrderEconomics,
     orders::Order,
     position::PositionReplayEvent,
-    reports::{ExecutionMassStatus, FillCommission, PositionStatusReport},
+    reports::{ExecutionMassStatus, FillCommission, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Quantity},
 };
 use rust_decimal::Decimal;
@@ -115,7 +115,7 @@ impl ClassExecutionClient {
             tasks: TaskGroup::new(),
             commands: Arc::default(),
             connected: false,
-            interrupted_releases: Default::default(),
+            interrupted_releases: crate::recovery::InterruptedReleases::default(),
             ready: Arc::new(AtomicBool::new(false)),
             bond_reference: Arc::new(RwLock::new(verified.clone())),
         })
@@ -448,6 +448,13 @@ impl ExecutionClient for ClassExecutionClient {
     fn settles_contract_expirations(&self) -> bool {
         true
     }
+    fn retained_release_submission(
+        &self,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        self.owner.try_lock()?.retained_release_submission(report)
+    }
+
     fn order_clock_lag_tolerance_ns(&self) -> u64 {
         crate::orders::MAX_BROKER_CLOCK_LAG_NS
     }
@@ -670,7 +677,6 @@ impl ExecutionClient for ClassExecutionClient {
         Ok(Some(status))
     }
     fn submit_order(&self, mut cmd: SubmitOrder) -> anyhow::Result<()> {
-        self.interrupted_releases.require_clear()?;
         let command = reserve_command(&self.commands)?;
         anyhow::ensure!(
             self.ready.load(Ordering::Acquire),
@@ -683,12 +689,13 @@ impl ExecutionClient for ClassExecutionClient {
             "class command scope mismatch"
         );
         let cache = self.cache.try_borrow()?;
+        self.interrupted_releases
+            .require_clear(&cache, self.account)?;
         let account = cache
             .account(&self.account)
             .context("native class account missing")?;
         let order = cache.try_order_owned(&cmd.client_order_id)?;
-        crate::orders::resolve_local_release(&mut cmd, &order)?;
-        let released = order.status() == OrderStatus::Released;
+        let release_id = crate::orders::resolve_local_release(&mut cmd, &order)?;
         anyhow::ensure!(
             cache.client_id(&cmd.client_order_id) == Some(&self.id)
                 && order.instrument_id() == cmd.instrument_id
@@ -739,7 +746,7 @@ impl ExecutionClient for ClassExecutionClient {
                             .all(|balance| native_cash.get(&balance.currency) == Some(balance)),
                     "native custody or wallets changed before class submission"
                 );
-                prepare(&client, &owner, &scope, &cmd, &cut, released).await
+                prepare(&client, &owner, &scope, &cmd, &cut, release_id.is_some()).await
             }
             .await;
             let deny = || {
@@ -756,7 +763,7 @@ impl ExecutionClient for ClassExecutionClient {
                 );
                 send(&sender, ExecutionEvent::Order(OrderEventAny::Denied(event)))
             };
-            let order = match prepared {
+            let mut order = match prepared {
                 Ok(order) => order,
                 Err(e) => {
                     log::warn!("T-Bank class admission withheld: {e:#}");
@@ -769,19 +776,10 @@ impl ExecutionClient for ClassExecutionClient {
                 }
             };
             let request = order.request_id();
+            let submitted = order.submission_event(&cmd, account, release_id, clock());
             let result = async {
                 if let Err(e) = owner
-                    .submit_after_admission(order, scope.max_age_ns, None, |at| {
-                        let submitted = OrderSubmitted::new(
-                            cmd.trader_id,
-                            cmd.strategy_id,
-                            cmd.instrument_id,
-                            cmd.client_order_id,
-                            account,
-                            UUID4::new(),
-                            at,
-                            at,
-                        );
+                    .submit_after_admission(order, scope.max_age_ns, None, || {
                         send(
                             &sender,
                             ExecutionEvent::Order(OrderEventAny::Submitted(submitted)),

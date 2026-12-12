@@ -157,6 +157,14 @@ When the execution client connects, it checks locally active orders without
 an account filter. A release can be durable before the first account event.
 An explicit client route takes priority. A release without a route affects
 each configured client covering that instrument for the same trader.
+For a new local release the T-Bank journal stores the exact `OrderSubmitted`
+event with the release UUID as its cause. The broker request body is unchanged.
+On startup, `ExecutionEngine` checks the original event, the client route,
+the native order, the refreshed broker report and cumulative trade coverage
+before replay. A rejected order gets no inferred acceptance. Replay makes
+no submission RPC. Other adapters opt out by default. Older journal records
+remain readable but cannot supply a missing submission event.
+
 An unresolved release blocks new submissions and replacements on the affected
 client. Queries and cancellation of known orders retain their usual checks.
 Keep the cache and journal, inspect the logged client order IDs and compare

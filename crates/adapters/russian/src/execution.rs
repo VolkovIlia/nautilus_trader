@@ -11,6 +11,7 @@ use nautilus_core::{
 };
 use nautilus_model::{
     enums::OrderSide,
+    events::OrderSubmitted,
     financial::{DatedTerms, FinancialProjection, FinancialReceipt, TermsBook},
     identifiers::{AccountId, InstrumentId, StrategyId},
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
@@ -1177,6 +1178,35 @@ impl SandboxOrderClient {
         Ok(())
     }
 
+    pub(crate) fn retained_release_submission(
+        &self,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        let journal = self.journal();
+        journal.require_consistent_executions()?;
+        let request = report
+            .client_order_id
+            .and_then(|id| journal.request_for_client(id))
+            .context("missing retained release identity")?;
+        let order = journal
+            .order(request)
+            .context("missing retained release intent")?;
+        let Some(event) = order.release_submission() else {
+            return Ok(None);
+        };
+        let observed = journal
+            .latest(request)
+            .context("missing broker observation for release")?;
+        let mut expected = crate::reports::order_report(self.account_id()?, order, observed)?;
+        // A report gets a fresh UUID on each projection of the same observation.
+        expected.report_id = report.report_id;
+        anyhow::ensure!(
+            &expected == report && event.account_id == report.account_id,
+            "release submission differs from broker report"
+        );
+        Ok(Some(event))
+    }
+
     pub(crate) async fn verify_cash_session(
         &self,
         mapping: &crate::market::MarketMapping,
@@ -1226,7 +1256,7 @@ impl SandboxOrderClient {
         order: PreparedOrder,
         max_age_ns: u64,
     ) -> anyhow::Result<BrokerOrderObservation> {
-        self.submit_after_admission(order, max_age_ns, None, |_| Ok(()))
+        self.submit_after_admission(order, max_age_ns, None, || Ok(()))
             .await
     }
 
@@ -1277,7 +1307,7 @@ impl SandboxOrderClient {
         admitted: F,
     ) -> anyhow::Result<BrokerOrderObservation>
     where
-        F: FnOnce(UnixNanos) -> anyhow::Result<()> + Send,
+        F: FnOnce() -> anyhow::Result<()> + Send,
     {
         let at = now();
         (max_age_ns > 0
@@ -1294,7 +1324,7 @@ impl SandboxOrderClient {
         }
         let body = order.request_body()?;
         self.journal.admit_submit(order.clone())?;
-        admitted(at)?;
+        admitted()?;
         let raw = self
             .client
             .apply_order_intent(OrderRequest::Submit, body)
@@ -1743,7 +1773,7 @@ mod tests {
             SandboxOrderClient::create(&path, order.account(), "fixture".to_owned().into(), 10)
                 .unwrap();
         let err = owner
-            .submit_after_admission(order, 1, None, |_| panic!("unexpected admission"))
+            .submit_after_admission(order, 1, None, || panic!("unexpected admission"))
             .await
             .unwrap_err();
         assert!(matches!(

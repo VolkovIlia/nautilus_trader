@@ -27,9 +27,9 @@ use crate::{
 
 /// A released stop has left the emulator but may not yet have an account ID.
 /// Capture it before strategies start. Never infer a broker outcome or resubmit
-/// from the trigger alone. Recheck on the next connection after reconciliation.
+/// from the trigger alone. Require a matching submission before allowing new risk.
 #[derive(Debug, Default)]
-pub(crate) struct InterruptedReleases(Vec<ClientOrderId>);
+pub(crate) struct InterruptedReleases(Vec<(ClientOrderId, Option<UUID4>)>);
 
 impl InterruptedReleases {
     pub(crate) fn capture(
@@ -58,18 +58,30 @@ impl InterruptedReleases {
                     "T-Bank {client} found interrupted release {id} for {} on connection. Reconcile before submitting or replacing orders",
                     order.instrument_id()
                 );
-                ids.push(id);
+                let release = match order.last_event() {
+                    OrderEventAny::Released(event) => Some(event.event_id),
+                    _ => None,
+                };
+                ids.push((id, release));
             }
         }
         Self(ids)
     }
 
-    pub(crate) fn require_clear(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.0.is_empty(),
-            "T-Bank releases require reconciliation and reconnect before new orders or replacements: {:?}",
-            self.0
-        );
+    pub(crate) fn require_clear(&self, cache: &Cache, account: AccountId) -> anyhow::Result<()> {
+        for (id, release) in &self.0 {
+            let order = cache.try_order_ref(id)?;
+            anyhow::ensure!(
+                release.is_some()
+                    && order.account_id() == Some(account)
+                    && !order.is_active_local()
+                    && order.events_ref().iter().any(|e| matches!(
+                        e, OrderEventAny::Submitted(event)
+                            if event.causation_id == *release && event.account_id == account
+                    )),
+                "T-Bank release {id} requires reconciliation before new orders or replacements"
+            );
+        }
         Ok(())
     }
 }
@@ -1091,8 +1103,9 @@ mod tests {
         let capture = |cache: &Cache| {
             InterruptedReleases::capture(cache, client, trader, |i| in_scope && i == instrument)
         };
+        let account = AccountId::from("TBANK-account");
         let initial = capture(&cache);
-        initial.require_clear().unwrap();
+        initial.require_clear(&cache, account).unwrap();
         cache
             .update_order(&OrderEventAny::Released(OrderReleased::new(
                 trader,
@@ -1109,20 +1122,17 @@ mod tests {
         let released = cache.order_owned(&id).unwrap();
         assert_eq!(released.account_id(), None);
         // A release from this running generation must still pass to the client.
-        initial.require_clear().unwrap();
+        initial.require_clear(&cache, account).unwrap();
         let recovered = capture(&cache);
-        assert_eq!(recovered.require_clear().is_err(), blocked);
+        assert_eq!(recovered.require_clear(&cache, account).is_err(), blocked);
         InterruptedReleases::capture(&cache, client, TraderId::from("OTHER-001"), |_| true)
-            .require_clear()
+            .require_clear(&cache, account)
             .unwrap();
         cache
-            .update_order(&TestOrderEventStubs::submitted(
-                &released,
-                AccountId::from("TBANK-account"),
-            ))
+            .update_order(&TestOrderEventStubs::submitted(&released, account))
             .unwrap();
-        assert_eq!(recovered.require_clear().is_err(), blocked);
-        capture(&cache).require_clear().unwrap();
+        assert_eq!(recovered.require_clear(&cache, account).is_err(), blocked);
+        capture(&cache).require_clear(&cache, account).unwrap();
     }
 
     #[rstest::rstest]

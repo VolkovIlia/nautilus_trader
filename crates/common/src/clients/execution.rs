@@ -24,7 +24,7 @@ use nautilus_core::{DurationNanos, Params, UnixNanos, time::get_atomic_clock_rea
 use nautilus_model::{
     accounts::AccountAny,
     enums::{LiquiditySide, OmsType},
-    events::AccountState,
+    events::{AccountState, OrderSubmitted},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
     },
@@ -537,6 +537,18 @@ pub trait ExecutionClient {
                 facts,
                 option_deliveries: Vec::new(),
             }))
+    }
+
+    /// Returns the exact journaled submission caused by a local release.
+    /// Only consulted alongside a refreshed retained broker report.
+    ///
+    /// # Errors
+    /// Returns an error if the submission and report cannot be verified together.
+    fn retained_release_submission(
+        &self,
+        _report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        Ok(None)
     }
 
     /// Returns the maximum lag of broker order timestamps behind local submission receipts.

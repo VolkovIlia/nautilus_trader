@@ -13,9 +13,9 @@ use nautilus_common::messages::execution::SubmitOrder;
 use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
-    events::OrderEventAny,
+    events::{OrderEventAny, OrderSubmitted},
     financial::{DatedTerms, ExactMoney, QuoteConvention},
-    identifiers::{ClientOrderId, InstrumentId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId},
     orders::{Order, OrderAny},
     types::Currency,
 };
@@ -35,7 +35,7 @@ use crate::{
 pub(crate) fn resolve_local_release(
     command: &mut SubmitOrder,
     cached: &OrderAny,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<UUID4>> {
     anyhow::ensure!(
         cached.emulation_trigger().is_none()
             && cached.venue_order_id().is_none()
@@ -50,7 +50,7 @@ pub(crate) fn resolve_local_release(
                 && command.order_init.trigger_instrument_id.is_none(),
             "unreleased trigger instrument"
         );
-        return Ok(());
+        return Ok(None);
     }
 
     let [
@@ -92,7 +92,7 @@ pub(crate) fn resolve_local_release(
         );
         command.order_init.trigger_instrument_id = None;
     }
-    Ok(())
+    Ok(Some(release.event_id))
 }
 
 /// Explicit broker order policy; no implicit GTC-to-DAY translation.
@@ -140,6 +140,8 @@ pub struct PreparedOrder {
     prepared_at: UnixNanos,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     production_bond_nominal: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_submission: Option<Box<OrderSubmitted>>,
 }
 
 fn pow(n: u32) -> anyhow::Result<i128> {
@@ -313,6 +315,7 @@ impl PreparedOrder {
             price_nanos: nanos,
             prepared_at: at,
             production_bond_nominal: None,
+            release_submission: None,
         };
         result.validate()?;
         Ok(result)
@@ -403,6 +406,18 @@ impl PreparedOrder {
             wire_price(nanos)?;
         }
 
+        if let Some(event) = &self.release_submission {
+            anyhow::ensure!(
+                event.client_order_id == self.client_order_id
+                    && event.instrument_id == self.instrument
+                    && event.account_id.get_issuers_id() == self.account
+                    && event.ts_event == event.ts_init
+                    && event.ts_event >= self.prepared_at
+                    && event.causation_id.is_some_and(|id| id != event.event_id),
+                "invalid retained release submission"
+            );
+        }
+
         if let Some(nominal) = self.production_bond_nominal {
             anyhow::ensure!(
                 nominal > Decimal::ZERO
@@ -414,6 +429,34 @@ impl PreparedOrder {
             );
         }
         Ok(())
+    }
+
+    // Construct the exact event once. Journal admission precedes both its
+    // publication and the broker RPC, so a failed callback cannot imply a fill.
+    pub(crate) fn submission_event(
+        &mut self,
+        command: &SubmitOrder,
+        account: AccountId,
+        release_id: Option<UUID4>,
+        at: UnixNanos,
+    ) -> OrderSubmitted {
+        let mut event = OrderSubmitted::new(
+            command.trader_id,
+            command.strategy_id,
+            command.instrument_id,
+            command.client_order_id,
+            account,
+            UUID4::new(),
+            at,
+            at,
+        );
+        event.causation_id = release_id;
+        self.release_submission = release_id.map(|_| Box::new(event));
+        event
+    }
+
+    pub(crate) fn release_submission(&self) -> Option<OrderSubmitted> {
+        self.release_submission.as_deref().copied()
     }
 
     pub(crate) fn with_production_bond_nominal(mut self, nominal: Decimal) -> anyhow::Result<Self> {
@@ -1318,14 +1361,26 @@ pub(crate) mod tests {
         altered.order_init.quantity = Quantity::from(10);
         assert!(resolve_local_release(&mut altered, &cached).is_err());
         assert!(resolve_local_release(&mut wire, &held).is_err());
-        resolve_local_release(&mut wire, &cached).unwrap();
-        let prepared =
+        let release_id = resolve_local_release(&mut wire, &cached).unwrap();
+        let OrderEventAny::Released(release) = cached.last_event() else {
+            panic!("missing emulator release");
+        };
+        assert_eq!(release_id, Some(release.event_id));
+        let mut prepared =
             PreparedOrder::from_command("account", &wire, &verified, &terms, 11.into(), 10)
                 .unwrap();
         let body = prepared.request_body().unwrap();
         assert_eq!(body["quantity"], "2");
         assert_eq!(body["confirmMarginTrade"], false);
         assert_eq!(body["orderId"], released.command_id.to_string());
+        let submitted = prepared.submission_event(
+            &wire,
+            AccountId::from("TBANK_SANDBOX-account"),
+            release_id,
+            12.into(),
+        );
+        assert_eq!(submitted.causation_id, release_id);
+        assert_eq!(prepared.request_body().unwrap(), body);
 
         if matches!(kind, OrderType::StopLimit | OrderType::LimitIfTouched) {
             assert_eq!(cached.trigger_instrument_id(), Some(id));
@@ -1341,6 +1396,209 @@ pub(crate) mod tests {
             assert_eq!(body["orderType"], "ORDER_TYPE_MARKET");
             assert!(body.get("price").is_none());
         }
+    }
+
+    #[rstest::rstest]
+    #[case::accepted(BrokerOrderStatus::New, true, true)]
+    #[case::partial(BrokerOrderStatus::Partial, true, true)]
+    #[case::rejected(BrokerOrderStatus::Rejected, true, true)]
+    #[case::no_event(BrokerOrderStatus::New, false, false)]
+    #[case::different_release(BrokerOrderStatus::New, true, false)]
+    fn recover_release_submission_from_reopened_journal(
+        #[case] status: BrokerOrderStatus,
+        #[case] persist_event: bool,
+        #[case] matching: bool,
+    ) {
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::events::OrderReleased;
+
+        use crate::{
+            execution_client::{TBankReconciliationClient, TBankReconciliationConfig},
+            order_journal::OrderJournal,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("release.jsonl");
+        let (verified, _) = fixture();
+        let mut intent = prepared();
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let client = ClientId::from("TBANK");
+        let cache = moex_cache(&verified, client);
+        let id = intent.client_order_id();
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(intent.instrument())
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(20))
+            .price(Price::from("100.25"))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        let release_id = UUID4::new();
+        order
+            .apply(OrderEventAny::Released(OrderReleased::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                id,
+                Price::from("100.00"),
+                release_id,
+                10.into(),
+                10.into(),
+            )))
+            .unwrap();
+        let command = SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(client),
+            None,
+            intent.request_id(),
+            10.into(),
+        );
+        let cause = if matching { release_id } else { UUID4::new() };
+        let submitted =
+            intent.submission_event(&command, account, persist_event.then_some(cause), 12.into());
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(client), false)
+            .unwrap();
+        let interrupted = crate::recovery::InterruptedReleases::capture(
+            &cache.borrow(),
+            client,
+            submitted.trader_id,
+            |_| true,
+        );
+        assert!(interrupted.require_clear(&cache.borrow(), account).is_err());
+        let partial = status == BrokerOrderStatus::Partial;
+        let observation = BrokerOrderObservation {
+            request_id: intent.request_id(),
+            venue_order_id: "venue".into(),
+            status,
+            lots_requested: 2,
+            lots_executed: i64::from(partial),
+            actual_commission: None,
+            stages: if partial {
+                vec![BrokerFillStage {
+                    trade_id: "TRADE-1".into(),
+                    lots: 1,
+                    price: ExactMoney {
+                        currency: Currency::RUB(),
+                        amount_nanos: 100_250_000_000,
+                    },
+                    execution_at: 14.into(),
+                }]
+            } else {
+                vec![]
+            },
+            observed_at: 15.into(),
+            order_date: Some(13.into()),
+        };
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(intent.clone()).unwrap();
+        journal.observe(observation.clone()).unwrap();
+        drop(journal);
+
+        let facts = crate::reports::execution_fill_facts(
+            account,
+            &intent,
+            &observation,
+            &observation.stages,
+            &verified,
+            None,
+        )
+        .unwrap();
+        let config = TBankReconciliationConfig {
+            broker_account: "account".to_owned(),
+            token: "fixture".to_owned().into(),
+            journal_path: path.clone(),
+            timeout_secs: 1,
+            max_operation_pages: 1,
+            instruments: vec![verified],
+        };
+        let original = std::fs::read(&path).unwrap();
+        let adapter = TBankReconciliationClient::new(client, &config).unwrap();
+        let mut engine = ExecutionEngine::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            cache.clone(),
+            None,
+        );
+        engine.register_client(Box::new(adapter)).unwrap();
+        let report = crate::reports::order_report(account, &intent, &observation).unwrap();
+        let mut altered = report.clone();
+        altered.quantity = Quantity::from(10);
+        assert!(
+            engine
+                .recover_retained_order_acceptance(client, &[altered], &[])
+                .is_err()
+        );
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().status(),
+            OrderStatus::Released
+        );
+        let reports = std::slice::from_ref(&report);
+
+        if partial {
+            assert!(
+                engine
+                    .recover_retained_order_acceptance(client, reports, &[])
+                    .is_err()
+            );
+            assert_eq!(
+                cache.borrow().order(&id).unwrap().status(),
+                OrderStatus::Released
+            );
+        }
+        let result = engine.recover_retained_order_acceptance(client, reports, &facts);
+
+        if matching {
+            result.unwrap();
+
+            if status == BrokerOrderStatus::Rejected {
+                assert_eq!(
+                    cache.borrow().order(&id).unwrap().status(),
+                    OrderStatus::Submitted
+                );
+                engine
+                    .recover_retained_order_terminal(client, reports)
+                    .unwrap();
+            }
+            engine
+                .recover_retained_order_acceptance(client, reports, &facts)
+                .unwrap();
+            let recovered = cache.borrow().order_owned(&id).unwrap();
+            // Acceptance recovery must not synthesize fills from cumulative quantity.
+            assert_eq!(
+                recovered.status(),
+                if partial {
+                    OrderStatus::Accepted
+                } else {
+                    report.order_status
+                }
+            );
+            assert!(recovered.filled_qty().is_zero());
+            assert_eq!(recovered.account_id(), Some(account));
+            assert_eq!(
+                recovered
+                    .events_ref()
+                    .iter()
+                    .filter_map(|event| match event {
+                        OrderEventAny::Submitted(s) => Some(*s),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                vec![submitted]
+            );
+        } else {
+            assert!(result.is_err());
+            assert_eq!(
+                cache.borrow().order(&id).unwrap().status(),
+                OrderStatus::Released
+            );
+        }
+        assert_eq!(
+            interrupted.require_clear(&cache.borrow(), account).is_ok(),
+            matching
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     pub(crate) fn prepared() -> PreparedOrder {

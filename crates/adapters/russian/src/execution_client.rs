@@ -282,7 +282,7 @@ impl TBankReconciliationClient {
             instruments: config.instruments.clone(),
             max_pages: config.max_operation_pages,
             connected: false,
-            interrupted_releases: Default::default(),
+            interrupted_releases: crate::recovery::InterruptedReleases::default(),
             sandbox: None,
             production_order_scope,
             recovery_timer: None,
@@ -1003,7 +1003,6 @@ impl ExecutionClient for TBankReconciliationClient {
         Ok(())
     }
     fn submit_order(&self, mut cmd: SubmitOrder) -> anyhow::Result<()> {
-        self.interrupted_releases.require_clear()?;
         self.ready()?;
         anyhow::ensure!(
             self.production_order_scope
@@ -1028,12 +1027,14 @@ impl ExecutionClient for TBankReconciliationClient {
         let financial_source = self
             .financial_source
             .context("financial source unavailable")?;
-        let (local_positions, prior_orders, local_cash, fee_evidence, released) = {
+        let (local_positions, prior_orders, local_cash, fee_evidence, release_id) = {
             let owner = self
                 .inner
                 .try_lock()
                 .context("another reconciliation in progress")?;
             let cache = mode.cache.try_borrow()?;
+            self.interrupted_releases
+                .require_clear(&cache, self.account)?;
             let native = cache
                 .account(&self.account)
                 .context("native account not initialized")?;
@@ -1042,7 +1043,7 @@ impl ExecutionClient for TBankReconciliationClient {
             anyhow::ensure!(balances.len() == 1, "one native RUB wallet required");
             let local_cash = *balances.values().next().context("native balance absent")?;
             let order = cache.try_order_owned(&cmd.client_order_id)?;
-            crate::orders::resolve_local_release(&mut cmd, &order)?;
+            let release_id = crate::orders::resolve_local_release(&mut cmd, &order)?;
             anyhow::ensure!(
                 matches!(
                     order.status(),
@@ -1114,7 +1115,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 prior_orders,
                 local_cash,
                 fee_evidence,
-                order.status() == OrderStatus::Released,
+                release_id,
             )
         };
         let trader = mode.trader;
@@ -1162,11 +1163,11 @@ impl ExecutionClient for TBankReconciliationClient {
                         owner.verify_production_buy_cost(&order, broker_cash.free).await?;
                         financial_source.verify_inventory(owner.journal(), &after, false)?;
                         after.verify_positions(&local_positions)?;
-                        owner.verify_cash_session(&manifest.mapping,&order,released).await?;
+                        owner.verify_cash_session(&manifest.mapping,&order,release_id.is_some()).await?;
                         anyhow::ensure!(health.is_healthy(),"private stream generation lost during admission");
                         Ok::<_,anyhow::Error>((order,after))
                     }.await;
-                    let (order,after)=match prepared{
+                    let (mut order,after)=match prepared{
                         Ok(order)=>order,
                         Err(e)=>{
                             let at=get_atomic_clock_realtime().get_time_ns();
@@ -1179,10 +1180,9 @@ impl ExecutionClient for TBankReconciliationClient {
                         }
                     };
                     let id=order.request_id();
-                    let result=owner.submit_after_admission(order,max_age,Some((cmd.strategy_id,&after)),|at|{
+                    let event=order.submission_event(&cmd,account,release_id,get_atomic_clock_realtime().get_time_ns());
+                    let result=owner.submit_after_admission(order,max_age,Some((cmd.strategy_id,&after)),||{
                         anyhow::ensure!(health.is_healthy(),"private stream generation lost before RPC");
-                        let event=OrderSubmitted::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,
-                            cmd.client_order_id,account,UUID4::new(),at,at);
                         sender.send(ExecutionEvent::Order(OrderEventAny::Submitted(event)))
                             .map_err(|_|anyhow::anyhow!("execution receiver closed"))
                     }).await;
@@ -1234,7 +1234,6 @@ impl ExecutionClient for TBankReconciliationClient {
         blocked()
     }
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        self.interrupted_releases.require_clear()?;
         self.ready()?;
         anyhow::ensure!(
             self.production_order_scope
@@ -1262,6 +1261,8 @@ impl ExecutionClient for TBankReconciliationClient {
             .context("replacement requires a new limit price")?;
         let (cached, positions) = {
             let cache = mode.cache.try_borrow()?;
+            self.interrupted_releases
+                .require_clear(&cache, self.account)?;
             let order = cache.try_order_owned(&cmd.client_order_id)?;
             anyhow::ensure!(
                 order.trader_id() == cmd.trader_id
@@ -1817,6 +1818,13 @@ impl ExecutionClient for TBankReconciliationClient {
             option_deliveries: Vec::new(),
         }))
     }
+    fn retained_release_submission(
+        &self,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        self.inner.try_lock()?.retained_release_submission(report)
+    }
+
     fn order_clock_lag_tolerance_ns(&self) -> u64 {
         crate::orders::MAX_BROKER_CLOCK_LAG_NS
     }

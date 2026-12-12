@@ -1290,8 +1290,9 @@ impl ExecutionEngine {
             .verify_retained_source(client_id, facts)
     }
 
-    /// Recover missing venue acceptance only for explicitly owned submitted
-    /// orders. Order reports and executions must describe the same broker cut.
+    /// Recover missing venue acceptance for explicitly owned submitted orders.
+    /// A locally released order first requires its original journaled submission.
+    /// Order reports and executions must describe the same broker cut.
     /// No new orders, inferred fills, or order amendments are admitted here.
     ///
     /// # Errors
@@ -1325,6 +1326,45 @@ impl ExecutionEngine {
                 let order = cache
                     .order(&id)
                     .ok_or_else(|| anyhow::anyhow!("missing native retained order {id}"))?;
+                let mut restored;
+                let order = if order.status() == OrderStatus::Released {
+                    let OrderEventAny::Released(release) = order.last_event() else {
+                        anyhow::bail!("missing local release for {id}");
+                    };
+                    let submission = client
+                        .client
+                        .retained_release_submission(report)?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("missing retained release submission for {id}")
+                        })?;
+                    anyhow::ensure!(
+                        order.account_id().is_none()
+                            && order.venue_order_id().is_none()
+                            && order.filled_qty().is_zero()
+                            && order.emulation_trigger().is_none()
+                            && submission.causation_id == Some(release.event_id)
+                            && submission.trader_id == order.trader_id()
+                            && submission.strategy_id == order.strategy_id()
+                            && submission.instrument_id == order.instrument_id()
+                            && submission.client_order_id == id
+                            && submission.account_id == report.account_id
+                            && submission.ts_event >= order.ts_last()
+                            && submission.ts_event <= report.ts_init
+                            && submission
+                                .ts_event
+                                .as_u64()
+                                .saturating_sub(report.ts_accepted.as_u64())
+                                <= client.client.order_clock_lag_tolerance_ns(),
+                        "invalid retained release submission for {id}"
+                    );
+                    let event = OrderEventAny::Submitted(submission);
+                    restored = order.cloned();
+                    restored.apply(event.clone())?;
+                    planned.push((id, event, OrderStatus::Submitted));
+                    &restored
+                } else {
+                    &*order
+                };
                 anyhow::ensure!(
                     client.account_id == report.account_id
                         && client.handles_order_venue(report.instrument_id.venue)
@@ -1404,9 +1444,9 @@ impl ExecutionEngine {
                         ts_now,
                         true,
                     ));
-                    let mut trial = order.cloned();
+                    let mut trial = order.clone();
                     trial.apply(event.clone())?;
-                    planned.push((id, event));
+                    planned.push((id, event, OrderStatus::Accepted));
                 } else if !order.is_closed() && report.order_status != OrderStatus::Rejected {
                     anyhow::ensure!(
                         order.venue_order_id() == Some(report.venue_order_id),
@@ -1454,14 +1494,14 @@ impl ExecutionEngine {
             }
         }
 
-        for (id, event) in planned {
+        for (id, event, expected_status) in planned {
             self.handle_event(&event);
             let cache = self.cache.borrow();
             let order = cache.order(&id).ok_or_else(|| {
                 anyhow::anyhow!("native order {id} disappeared during acceptance recovery")
             })?;
             anyhow::ensure!(
-                order.status() == OrderStatus::Accepted
+                order.status() == expected_status
                     && order.events().into_iter().any(|applied| applied == &event),
                 "retained acceptance was not applied for {id}"
             );
