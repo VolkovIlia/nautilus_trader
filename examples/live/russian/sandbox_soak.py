@@ -36,6 +36,9 @@ from sandbox_reference_cycle import save
 from sandbox_reference_cycle import snapshot
 
 
+REARM_SECS = 300
+
+
 class Observer(ClassCycle):
     """
     Observe quote latency and inspect cash without issuing any orders.
@@ -53,6 +56,7 @@ class Observer(ClassCycle):
         self.max_delay_ns: int | None = None
         self.next_check = 0.0
         self.started = time.monotonic()
+        self.last_activity = self.started
         self.process = psutil.Process()
 
     def on_start(self) -> None:
@@ -80,6 +84,7 @@ class Observer(ClassCycle):
         delay = time.time_ns() - quote.ts_event
         self.max_delay_ns = delay if self.max_delay_ns is None else max(self.max_delay_ns, delay)
         self.quotes += 1
+        self.last_activity = time.monotonic()
 
     def sample(self, _) -> None:
         """
@@ -100,6 +105,12 @@ class Observer(ClassCycle):
         )
         self.quotes = 0
         self.max_delay_ns = None
+
+        if now - self.last_activity >= REARM_SECS:
+            print(json.dumps({"rearm_ns": time.time_ns()}), flush=True)
+            self.unsubscribe_quotes(self.instrument, client_id=DATA)
+            self.subscribe_quotes(self.instrument, client_id=DATA)
+            self.last_activity = now
 
         if self.pending is not None:
             if not self.pending.done():
@@ -161,6 +172,9 @@ def main() -> None:
 
         if observer.pending is not None:
             observer.pending.result()
+
+        if final is None:
+            raise RuntimeError("Observation stopped before the final checkpoint")
         observer.check(final)
 
 

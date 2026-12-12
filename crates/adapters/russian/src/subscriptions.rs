@@ -48,6 +48,7 @@ enum Readiness {
 struct Publication {
     state: Readiness,
     last_event: Option<UnixNanos>,
+    reconnects: u32,
 }
 
 impl Publication {
@@ -55,13 +56,22 @@ impl Publication {
         Self {
             state: Readiness::AwaitingSnapshot,
             last_event: None,
+            reconnects: 0,
         }
     }
 
-    fn gap(&mut self) {
-        if self.state != Readiness::Released {
-            self.state = Readiness::AwaitingSnapshot;
+    fn gap(&mut self) -> Option<Duration> {
+        if matches!(self.state, Readiness::Released | Readiness::Failed) {
+            return None;
         }
+        if self.reconnects == MAX_RECONNECTS {
+            self.state = Readiness::Failed;
+            return None;
+        }
+        self.state = Readiness::AwaitingSnapshot;
+        let delay = Duration::from_secs(1_u64 << self.reconnects);
+        self.reconnects += 1;
+        Some(delay)
     }
 
     fn admit(&mut self, snapshot: &MarketSnapshot, consumer: Consumer) -> anyhow::Result<bool> {
@@ -74,8 +84,16 @@ impl Publication {
             self.last_event.is_none_or(|last| event >= last),
             "snapshot regressed across sessions"
         );
-        self.last_event = Some(event);
         let ready = consumer == Consumer::Depth || snapshot.quote.is_some();
+        // One initial snapshot may repeat the last book on every reconnect. Require
+        // progress within this acknowledged session before restoring the retry budget.
+        if ready
+            && self.state == Readiness::Ready
+            && self.last_event.is_some_and(|last| event > last)
+        {
+            self.reconnects = 0;
+        }
+        self.last_event = Some(event);
         self.state = if ready {
             Readiness::Ready
         } else {
@@ -364,7 +382,7 @@ async fn run(
     cancel: CancellationToken,
     publication: Arc<Mutex<Publication>>,
 ) {
-    for attempt in 0..=MAX_RECONNECTS {
+    loop {
         let session = tokio::select! {
             biased;
             () = cancel.cancelled() => return,
@@ -395,7 +413,7 @@ async fn run(
             },
             Err(e) => log::warn!("T-Bank subscription connection failed: {e:#}"),
         }
-        {
+        let delay = {
             let Ok(mut state) = publication.lock() else {
                 return;
             };
@@ -403,17 +421,16 @@ async fn run(
             if state.state == Readiness::Released {
                 return;
             }
-            state.gap();
-            if attempt == MAX_RECONNECTS {
-                state.state = Readiness::Failed;
+            let Some(delay) = state.gap() else {
                 log::error!("T-Bank subscription exhausted bounded reconnect attempts");
                 return;
-            }
-        }
+            };
+            delay
+        };
         tokio::select! {
             biased;
             () = cancel.cancelled() => return,
-            () = tokio::time::sleep(Duration::from_secs(1_u64 << attempt)) => {},
+            () = tokio::time::sleep(delay) => {},
         }
     }
 }
@@ -451,11 +468,50 @@ mod tests {
         assert!(!state.admit(&snapshot(10), Consumer::Quote).unwrap());
         assert_eq!(state.state, Readiness::AwaitingSnapshot);
         assert!(state.admit(&snapshot(11), Consumer::Depth).unwrap());
-        state.gap();
+        assert_eq!(state.gap(), Some(Duration::from_secs(1)));
         assert_eq!(state.state, Readiness::AwaitingSnapshot);
         assert!(state.admit(&snapshot(10), Consumer::Depth).is_err());
         assert!(state.admit(&snapshot(12), Consumer::Depth).unwrap());
         state.state = Readiness::Released;
         assert!(state.admit(&snapshot(13), Consumer::Depth).is_err());
+    }
+
+    #[rstest::rstest]
+    fn advancing_books_restore_budget_across_independent_gaps() {
+        let mut state = Publication::new();
+        for session in 1..=u64::from(MAX_RECONNECTS) + 2 {
+            assert!(
+                state
+                    .admit(&snapshot(session * 2), Consumer::Depth)
+                    .unwrap()
+            );
+            assert!(
+                state
+                    .admit(&snapshot(session * 2 + 1), Consumer::Depth)
+                    .unwrap()
+            );
+            assert_eq!(state.gap(), Some(Duration::from_secs(1)));
+        }
+        state.state = Readiness::Released;
+        assert!(state.gap().is_none());
+        assert_eq!(state.state, Readiness::Released);
+    }
+
+    #[rstest::rstest]
+    fn repeated_books_and_unusable_quotes_cannot_extend_reconnects() {
+        let mut state = Publication::new();
+        for delay in [1, 2, 4] {
+            assert_eq!(state.gap(), Some(Duration::from_secs(delay)));
+            assert!(state.admit(&snapshot(10), Consumer::Depth).unwrap());
+            assert!(state.admit(&snapshot(10), Consumer::Depth).unwrap());
+        }
+        assert!(state.gap().is_none());
+        assert!(state.admit(&snapshot(11), Consumer::Depth).is_err());
+        let mut state = Publication::new();
+        for event in 1..=u64::from(MAX_RECONNECTS) {
+            assert!(state.gap().is_some());
+            assert!(!state.admit(&snapshot(event), Consumer::Quote).unwrap());
+        }
+        assert!(state.gap().is_none());
     }
 }

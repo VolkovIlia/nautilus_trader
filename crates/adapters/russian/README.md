@@ -55,7 +55,7 @@ The `provider` module implements the UID/board/currency/lot/tick cross-check pat
 
 ## DataClient live snapshots
 
-The T-Bank factory now admits native SubscribeQuotes and SubscribeBookDepth (L2_MBP) through bounded, independently owned fixed-depth streams. One quote and one depth consumer may coexist without sharing depth settings. Each new session waits for an exact ACK and consistent full book; at most three reconnects use bounded exponential delay. Unsubscribe fences further enqueues (already queued messages can remain). Request failures are reported through DataRequestFailed. This is snapshot recovery, not historical gap repair. The engine's cached quote is not invalidated by this implementation; strategies must enforce freshness. No trade/candle streams, trading readiness, or live execution is claimed.
+The T-Bank factory now admits native SubscribeQuotes and SubscribeBookDepth (L2_MBP) through bounded, independently owned fixed-depth streams. One quote and one depth consumer may coexist without sharing depth settings. Each new session waits for an exact ACK and consistent full book; up to three consecutive reconnects use bounded exponential delay. An advancing usable book after the first usable snapshot in a session restores the retry budget. Unsubscribe fences further enqueues (already queued messages can remain). Request failures are reported through DataRequestFailed. This is snapshot recovery, not historical gap repair. The engine's cached quote is not invalidated by this implementation; strategies must enforce freshness. No trade/candle streams, trading readiness, or live execution is claimed.
 
 ## Exchange candle and trade streams
 
@@ -826,7 +826,8 @@ python/.venv/bin/python examples/live/russian/sandbox_soak.py "$CYCLE" \
 The observation window defaults to seven days. Use `--seconds 65` for a smoke
 test. The observer subscribes to quotes and reports RSS, quote counts and
 maximum receipt delay every 30 seconds. Delay includes local clock skew.
-Every 15 minutes a worker compares the native checkpoint against broker
+After five minutes without quotes the observer logs the gap and renews its
+subscription, including during market closures. Every 15 minutes a worker compares the native checkpoint against broker
 cash, positions, open orders, fees and fills. Checkpoints contain private
 account data. Protect stdout, stderr and the cycle directory. Replay a saved
 checkpoint with `sandbox_class_live.py replay "$CYCLE" --label "$LABEL"`.
