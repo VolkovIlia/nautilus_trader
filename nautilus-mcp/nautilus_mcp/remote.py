@@ -12,7 +12,9 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
-"""Run Streamable HTTP over TLS with an external OAuth authorization server."""
+"""
+Run Streamable HTTP over TLS with an external OAuth authorization server.
+"""
 
 import argparse
 import tomllib
@@ -30,12 +32,14 @@ from pydantic import AnyHttpUrl
 from pydantic import BaseModel
 from pydantic import ConfigDict
 
-from nautilus_mcp import Catalog
-from nautilus_mcp import register
+from nautilus_mcp.server import Catalog
+from nautilus_mcp.server import register
 
 
 class Settings(BaseModel):
-    """Configure HTTPS and a fixed reader allowlist."""
+    """
+    Configure HTTPS and a fixed reader allowlist.
+    """
 
     model_config = ConfigDict(extra="forbid")
     issuer: str
@@ -50,15 +54,21 @@ class Settings(BaseModel):
 
 
 class Verifier:
-    """Verify signed access tokens against a locally pinned issuer key."""
+    """
+    Verify signed access tokens against a locally pinned issuer key.
+    """
 
     def __init__(self, settings: Settings) -> None:
-        """Load the operator-selected verification key."""
+        """
+        Load the operator-selected verification key.
+        """
         self.settings = settings
         self.key = load_pem_public_key(settings.public_key.read_bytes())
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        """Accept only scoped, audience-bound access tokens for configured readers."""
+        """
+        Accept only scoped, audience-bound access tokens for configured readers.
+        """
         try:
             claims = jwt.decode(
                 token,
@@ -68,14 +78,18 @@ class Verifier:
                 audience=self.settings.resource,
                 options={"require": ["exp", "iat", "sub", "client_id", "scope"]},
             )
+
             if jwt.get_unverified_header(token).get("typ") != "at+jwt":
                 return None
+
             if not all(
                 isinstance(claims[k], str) and claims[k] for k in ("scope", "client_id", "sub")
             ):
                 return None
+
             if claims["sub"] not in self.settings.readers or "read" not in claims["scope"].split():
                 return None
+
             return AccessToken(
                 token=token,
                 client_id=claims["client_id"],
@@ -90,7 +104,9 @@ class Verifier:
 
 
 def build_server(settings: Settings) -> FastMCP:
-    """Configure a stateless, read-only MCP resource server."""
+    """
+    Configure a stateless, read-only MCP resource server.
+    """
     resource = urlsplit(settings.resource)
     for url in (resource, urlsplit(settings.issuer)):
         if (
@@ -101,8 +117,10 @@ def build_server(settings: Settings) -> FastMCP:
             or url.fragment
         ):
             raise ValueError("Expected HTTPS issuer and resource URLs")
+
     if resource.path != "/mcp":
         raise ValueError("Resource path must be /mcp")
+
     server = FastMCP(
         "nautilus-mcp",
         stateless_http=True,
@@ -119,12 +137,15 @@ def build_server(settings: Settings) -> FastMCP:
             allowed_origins=[f"https://{resource.netloc}"],
         ),
     )
+
     register(server, Catalog(settings.catalog), settings.parquet)
     return server
 
 
 def main() -> None:
-    """Start TLS with the operator-selected server configuration."""
+    """
+    Start TLS with the operator-selected server configuration.
+    """
     parser = argparse.ArgumentParser()
     parser.add_argument("settings", type=Path)
     settings = Settings.model_validate(tomllib.loads(parser.parse_args().settings.read_text()))

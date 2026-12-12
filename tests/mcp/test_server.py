@@ -12,6 +12,10 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
+"""
+Exercise both MCP transports and the native Parquet integration.
+"""
+
 import json
 import sys
 import time
@@ -26,29 +30,31 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from mcp import ClientSession
 from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
-
-from nautilus_mcp import MATRIX
-from nautilus_mcp import Catalog
-from remote import Settings
-from remote import build_server
+from nautilus_mcp.remote import Settings
+from nautilus_mcp.remote import build_server
+from nautilus_mcp.server import MATRIX
+from nautilus_mcp.server import Catalog
 
 
 @pytest.fixture
 def capture(tmp_path: Path) -> Path:
+    """
+    Write ambiguous catalog rows on three boards.
+    """
     path = tmp_path / "catalog-grid.jsonl"
     rows = [
-        dict(
-            family="Shares",
-            uid=str(i),
-            ticker="ABC",
-            figi="F",
-            board=board,
-            native_id=f"ABC-{board}.MOEX",
-            broker_lot=10,
-            broker_tick="0.000000001",
-            api_trade_available=True,
-            exact_native_grid=i != 2,
-        )
+        {
+            "family": "Shares",
+            "uid": str(i),
+            "ticker": "ABC",
+            "figi": "F",
+            "board": board,
+            "native_id": f"ABC-{board}.MOEX",
+            "broker_lot": 10,
+            "broker_tick": "0.000000001",
+            "api_trade_available": True,
+            "exact_native_grid": i != 2,
+        }
         for i, board in enumerate(["A", "B", "C"])
     ]
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -56,17 +62,24 @@ def capture(tmp_path: Path) -> Path:
 
 
 def test_repeated_uid(capture: Path) -> None:
-    capture.write_text(capture.read_text() * 2)
+    """
+    Reject duplicate identities before serving the catalog.
+    """
+    capture.write_text(capture.read_text(encoding="utf-8") * 2, encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate UID"):
         Catalog(capture)
 
 
 @pytest.mark.asyncio
 async def test_stdio(capture: Path) -> None:
+    """
+    Check all base tools through an independent MCP client.
+    """
     params = StdioServerParameters(
         command=sys.executable,
-        args=[str(Path(__file__).with_name("nautilus_mcp.py")), str(capture)],
+        args=["-m", "nautilus_mcp.server", str(capture)],
     )
+
     async with (
         stdio_client(params) as streams,
         ClientSession(*streams, read_timeout_seconds=timedelta(seconds=15)) as client,
@@ -75,12 +88,14 @@ async def test_stdio(capture: Path) -> None:
         tools = (await client.list_tools()).tools
         assert {tool.name for tool in tools} == set(MATRIX["mcp"]["read"])
         for tool in tools:
-            assert tool.annotations.readOnlyHint and tool.outputSchema
+            assert tool.annotations.readOnlyHint
+            assert tool.outputSchema
         assert (await client.read_resource("nautilus://acceptance/matrix")).contents
         assert (await client.get_prompt("review_instrument", {"uid": "0"})).messages
         for name in ["system.version", "system.capabilities", "catalog.quality"]:
             result = await client.call_tool(name, {})
-            assert result.structuredContent and not result.isError
+            assert result.structuredContent
+            assert not result.isError
         query = {"key": "figi", "value": "F"}
         result = await client.call_tool("instruments.search", query)
         assert len(result.structuredContent["result"]) == 3
@@ -99,13 +114,18 @@ async def test_stdio(capture: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_http_authorization(capture: Path) -> None:
+    """
+    Check issuer, audience, expiration, scope and reader restrictions.
+    """
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public = capture.with_suffix(".pem")
     public.write_bytes(
         key.public_key().public_bytes(
-            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
-        )
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        ),
     )
+
     settings = Settings(
         issuer="https://issuer.example",
         resource="https://api.example/mcp",
@@ -115,23 +135,27 @@ async def test_http_authorization(capture: Path) -> None:
         catalog=capture,
         readers={"reader"},
     )
+
     app = build_server(settings).streamable_http_app()
     now = int(time.time())
-    claims = dict(
-        iss=settings.issuer,
-        aud=settings.resource,
-        exp=now + 120,
-        iat=now,
-        sub="reader",
-        client_id="test",
-        scope="read",
-    )
+
+    claims = {
+        "iss": settings.issuer,
+        "aud": settings.resource,
+        "exp": now + 120,
+        "iat": now,
+        "sub": "reader",
+        "client_id": "test",
+        "scope": "read",
+    }
+
     request = {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {"name": "catalog.quality", "arguments": {}},
     }
+
     async with (
         app.router.lifespan_context(app),
         httpx.AsyncClient(
@@ -140,6 +164,7 @@ async def test_http_authorization(capture: Path) -> None:
         ) as client,
     ):
         assert (await client.post(settings.resource, json=request)).status_code == 401
+
         for override in [
             {"aud": "other"},
             {"iss": "other"},
@@ -154,6 +179,7 @@ async def test_http_authorization(capture: Path) -> None:
                 json=request,
                 headers={"Authorization": f"Bearer {token}"},
             )
+
             if override:
                 assert response.status_code == 401
             else:
@@ -163,10 +189,13 @@ async def test_http_authorization(capture: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_history(capture: Path) -> None:
+    """
+    Check exact values and query boundaries through the native catalog.
+    """
     from mcp.server.fastmcp import FastMCP
     from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp.server import register
 
-    from nautilus_mcp import register
     from nautilus_trader.model import Bar
     from nautilus_trader.model import BarType
     from nautilus_trader.model import Price
@@ -192,7 +221,7 @@ async def test_history(capture: Path) -> None:
                 ts,
             )
             for ts in (start, start + 60000000000)
-        ]
+        ],
     )
     server = FastMCP("test")
     register(server, Catalog(capture), directory)
@@ -209,9 +238,52 @@ async def test_history(capture: Path) -> None:
         assert len(rows) == 1
         assert rows[0]["close"] == "103.27"
         assert rows[0]["ts_init"] == str(start)
+
         for override in [
             {"instrument_id": "../escape"},
             {"end_ns": str(start)},
             {"interval": "bad"},
         ]:
             assert (await client.call_tool("market.bars", params | override)).isError
+
+
+def test_scoped_evidence(capture: Path) -> None:
+    """
+    Reject cross-environment and stale claims and detect modified evidence.
+    """
+    import hashlib
+
+    from nautilus_mcp.evidence import Scope
+
+    catalog = Catalog(capture)
+    data = b"redacted test observation"
+    digest = hashlib.sha256(data).hexdigest()
+    artifact = capture.parent / digest
+    artifact.write_bytes(data)
+    scope = Scope.model_validate(
+        {
+            "account_alias": "fixture",
+            "environment": "sandbox",
+            "uid": "0",
+            "board": "A",
+            "native_id": "ABC-A.MOEX",
+            "instrument_class": "share",
+            "build_sha": "a" * 40,
+            "catalog_sha256": catalog.quality.sha256,
+            "results": {"instruments.resolve": {"status": "tested", "sha256": digest}},
+        },
+    )
+    report = scope.report(catalog, capture.parent)
+    assert "orders.market" in report["missing"]
+    assert "instruments.resolve" not in report["missing"]
+    with pytest.raises(ValueError, match="catalog generation"):
+        scope.model_copy(update={"catalog_sha256": "b" * 64}).report(catalog, capture.parent)
+    with pytest.raises(ValueError, match="identity"):
+        scope.model_copy(update={"board": "B"}).report(catalog, capture.parent)
+    scope.results["instruments.resolve"].status = "production_verified"
+    with pytest.raises(ValueError, match="Status"):
+        scope.report(catalog, capture.parent)
+    scope.results["instruments.resolve"].status = "tested"
+    artifact.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="digest"):
+        scope.report(catalog, capture.parent)

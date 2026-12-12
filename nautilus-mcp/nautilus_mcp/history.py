@@ -12,7 +12,9 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
-"""Expose bounded, read-only native Parquet bar queries."""
+"""
+Expose bounded, read-only native Parquet bar queries.
+"""
 
 import re
 from pathlib import Path
@@ -35,7 +37,9 @@ DAY_NS = 86400 * 10**9
 
 
 class Candle(BaseModel):
-    """Preserve native precision and both timestamps on JSON transports."""
+    """
+    Preserve native precision and both timestamps on JSON transports.
+    """
 
     ts_event: str
     ts_init: str
@@ -53,13 +57,20 @@ def _series(identifiers: set[str], instrument_id: str, interval: Interval) -> st
 
 
 def register_history(server: FastMCP, directory: Path, identifiers: set[str]) -> None:
-    """Limit requests to known native MOEX IDs and a server-owned catalog."""
+    """
+    Limit requests to known native MOEX IDs and a server-owned catalog.
+    """
     if not directory.is_dir():
         raise ValueError("Missing Parquet directory")
 
     @server.tool(name="catalog.coverage", annotations=READ)
     def coverage(instrument_id: str, interval: Interval) -> list[tuple[str, str]]:
-        """Return file intervals as UTC nanoseconds. Intervals may contain gaps."""
+        """
+        Return file intervals as UTC nanoseconds.
+
+        Intervals may contain gaps.
+
+        """
         identifier = _series(identifiers, instrument_id, interval)
         try:
             catalog = ParquetDataCatalog(str(directory))
@@ -70,9 +81,17 @@ def register_history(server: FastMCP, directory: Path, identifiers: set[str]) ->
 
     @server.tool(name="market.bars", annotations=READ)
     def bars(
-        instrument_id: str, interval: Interval, start_ns: Nanos, end_ns: Nanos
+        instrument_id: str,
+        interval: Interval,
+        start_ns: Nanos,
+        end_ns: Nanos,
     ) -> list[Candle]:
-        """Read one day or less by UTC ts_init in [start,end). Return decimal strings."""
+        """
+        Read one day or less by UTC ts_init in [start,end).
+
+        Return decimal strings.
+
+        """
         identifier = _series(identifiers, instrument_id, interval)
         start, end = int(start_ns), int(end_ns)
         if not 0 < end - start <= DAY_NS or end > 2**63 - 1:
@@ -82,10 +101,12 @@ def register_history(server: FastMCP, directory: Path, identifiers: set[str]) ->
             records = catalog.query_bars([identifier], start, end - 1)
         except (OSError, RuntimeError, ValueError):
             raise ValueError("Catalog query failed") from None
+
         if any(
             str(row.bar_type) != identifier or not start <= row.ts_init < end for row in records
         ):
             raise ValueError("Unexpected catalog result")
+
         if len({row.ts_event for row in records}) != len(records):
             raise ValueError("Conflicting or duplicate bar times")
         return [

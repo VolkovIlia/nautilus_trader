@@ -12,6 +12,10 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
+"""
+Check public adapter exports and the native operation inventory.
+"""
+
 import re
 import tomllib
 from pathlib import Path
@@ -19,12 +23,15 @@ from pathlib import Path
 from nautilus_trader.adapters import russian
 
 
-HERE = Path(__file__).parent
-MATRIX = tomllib.loads((HERE / "acceptance.toml").read_text())
-SOURCE = HERE.parent / "crates" / "adapters" / "russian" / "src"
+HERE = Path(__file__).resolve().parents[2]
+MATRIX = tomllib.loads((HERE / "nautilus-mcp" / "nautilus_mcp" / "acceptance.toml").read_text())
+SOURCE = HERE / "crates" / "adapters" / "russian" / "src"
 
 
 def test_public_surface() -> None:
+    """
+    Compare the matrix with installed exports and declared workflow operations.
+    """
     assert sorted(MATRIX["python_exports"]) == sorted(russian.__all__)
     for name in russian.__all__:
         assert hasattr(russian, name)
@@ -37,13 +44,18 @@ def test_public_surface() -> None:
 
 
 def test_native_inventory() -> None:
+    """
+    Detect unmapped adapter RPCs and stale native symbols.
+    """
     sources = "\n".join(
         path.read_text().partition("#[cfg(test)]")[0] for path in SOURCE.glob("*.rs")
     )
     methods = set()
+
     for entry, *rpcs in MATRIX["native"].values():
         for symbol in entry.split("."):
             assert re.search(rf"\b{symbol}\b", sources), symbol
+
         for rpc in rpcs:
             assert re.search(rf'["/]{rpc}"', sources), rpc
         methods.update(rpcs)

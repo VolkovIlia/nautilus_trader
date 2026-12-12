@@ -1,3 +1,0 @@
-mcp==1.30.0
-PyJWT[crypto]>=2.15,<3
-uvicorn>=0.35,<1

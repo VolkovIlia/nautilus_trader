@@ -14,9 +14,9 @@ the adapter's `catalog_audit capture` example. Replay replaces the two audit out
 in that copy. Older exports without a FIGI column need a fresh replay.
 
 ```bash
-uv pip install --python python/.venv/bin/python -r nautilus-mcp/requirements.txt
+uv pip install --python python/.venv/bin/python -e nautilus-mcp
 cargo run --locked -j 2 -p nautilus-russian --example catalog_audit -- replay /path/to/copy
-python/.venv/bin/python nautilus-mcp/nautilus_mcp.py /path/to/copy/catalog-grid.jsonl
+python/.venv/bin/python -m nautilus_mcp.server /path/to/copy/catalog-grid.jsonl
 ```
 
 Append `--parquet /path/to/catalog` to enable native MOEX minute and hourly LAST bars
@@ -28,7 +28,7 @@ historical eligibility.
 
 ## Streamable HTTP
 
-Run `python/.venv/bin/python nautilus-mcp/remote.py /path/to/settings.toml`.
+Run `python/.venv/bin/python -m nautilus_mcp.remote /path/to/settings.toml`.
 Supply an external OAuth issuer, its pinned RSA verification key, a TLS certificate
 and a private key. Use separate files for these keys. Configure the issuer for signed
 RS256 access tokens of type at+jwt with the exact resource audience, expiration,
@@ -52,7 +52,21 @@ or replace a snapshot, stop the server, update the operator configuration and
 restart. Restore the prior configuration and matching audit file to roll back.
 Keep the source capture, grid export and configuration outside the repository.
 
-Run `python/.venv/bin/python -m pytest nautilus-mcp` to check the native inventory,
+Run `python/.venv/bin/python -m pytest tests/mcp` to check the native inventory,
 stdio and HTTP authentication, tool schemas, ambiguous identities and Parquet
 round trips. The HTTP test uses an in-process ASGI client. It does not certify
 a deployed TLS endpoint or an external OAuth server.
+
+## Scoped acceptance reports
+
+Run `python/.venv/bin/python -m nautilus_mcp.evidence GRID MANIFEST ARTIFACTS`
+with a trusted operator-reviewed JSON manifest. Generate its schema with
+`Scope.model_json_schema()` from `nautilus_mcp.evidence`. Use a separate manifest
+per account alias, environment, instrument, board, catalog digest and build SHA.
+Supply the class explicitly since currency and metal listings share a broker family.
+Under `results`, provide the operation name and a record containing its status
+and the SHA-256 of a redacted artifact stored under that digest in ARTIFACTS.
+
+The offline report checks artifact integrity and lists missing operations and
+pending events. The operator must verify the meaning and provenance of each
+artifact. A report grants no execution privileges. Keep manifests private.
