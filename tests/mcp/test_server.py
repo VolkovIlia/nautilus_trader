@@ -958,3 +958,79 @@ async def test_research_grid(capture: Path) -> None:
                 {"job_ids": [ids[1], ids[4]], "parameter": "fee"},
             )
         ).isError
+
+
+@pytest.mark.asyncio
+async def test_sandbox_monitor(capture: Path, account_config: Path) -> None:
+    """
+    Limit logs to complete numeric health events in the caller's account scope.
+    """
+    import asyncio
+    import time
+
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp.monitoring import WINDOW
+    from nautilus_mcp.server import register
+
+    log = account_config.with_name("private.log")
+    source = await asyncio.to_thread(account_config.read_text, encoding="utf-8")
+    config = source.replace("instruments=[]", f"instruments=[]\nsoak_log={json.dumps(str(log))}")
+    await asyncio.to_thread(account_config.write_text, config, encoding="utf-8")
+    now = time.time_ns()
+
+    sample = {
+        "sample_ns": now,
+        "uptime_secs": 1000,
+        "rss_bytes": 100,
+        "quotes": 5,
+        "max_delay_ns": -2,
+        "secret": "private",
+    }
+
+    await asyncio.to_thread(
+        log.write_text,
+        "private" * WINDOW
+        + "\nsubscription gap: private\n"
+        + json.dumps({"checkpoint": f"reconcile-soak-{now}", "audit_ns": 200})
+        + "\n"
+        + json.dumps(sample)
+        + '\n{"sample_ns": "private"}',
+    )
+    server = FastMCP("sandbox")
+    register(server, Catalog(capture), sandbox=SandboxReads(accounts=account_config))
+    async with create_connected_server_and_client_session(server) as client:
+        for tool in MATRIX["mcp"]["monitoring"]:
+            denied = await client.call_tool(tool, {"account": "remote"})
+            assert denied.isError
+            assert "private" not in str(denied.content)
+        query = {"account": "paper"}
+        health = (await client.call_tool("node.diagnostics", query)).structuredContent
+        assert health["truncated"]
+        assert health["warnings"] == ["gap"]
+        assert health["last_checkpoint"]["audit_ns"] == "200"
+        metrics = await client.call_tool("monitoring.metrics", query)
+        assert metrics.structuredContent["max_delay_ns"] == "-2"
+        assert metrics.structuredContent["time_ns"] == str(now)
+        events = await client.call_tool("monitoring.logs", {**query, "limit": 2})
+        assert "private" not in str(events.content)
+        assert len(events.structuredContent["result"]) == 2
+        assert (await client.call_tool("monitoring.logs", {**query, "limit": 101})).isError
+
+        await asyncio.to_thread(
+            log.write_text,
+            json.dumps({**sample, "sample_ns": 1, "quotes": 0})
+            + '\n{"sample_ns": "private"}\n[ERROR] private\n',
+        )
+        warnings = await client.call_tool("monitoring.alerts", query)
+        assert set(warnings.structuredContent["result"]) == {
+            "empty_quote_window",
+            "sample_clock_or_timeout",
+            "missing_checkpoint",
+            "error",
+            "invalid",
+        }
+        await asyncio.to_thread(log.unlink)
+        error = await client.call_tool("monitoring.metrics", query)
+        assert error.isError
+        assert "private" not in str(error.content)

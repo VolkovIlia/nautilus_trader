@@ -220,3 +220,22 @@ Supply completed `job_ids` to the following tools.
 Choose the candidate set and training horizon before inspecting holdout
 outcomes. These tools enforce chronological splits within the requested grid.
 They cannot detect selection bias from earlier experiments.
+
+### Sandbox process monitoring
+
+Set the optional `soak_log` in the matching private account table to the
+absolute path of a dedicated `examples/live/russian/sandbox_soak.py` stdout
+log. Start a fresh log for each run and keep it in an operator-owned directory.
+The account reader permissions apply to all four tools on both transports.
+
+- `monitoring.metrics` returns the last complete sample with its UTC timestamp.
+- `monitoring.logs` returns up to 100 sanitized events in file order.
+- `monitoring.alerts` flags gaps, resubscriptions, errors, invalid records,
+  empty quote windows and clock or freshness problems.
+- `node.diagnostics` combines the latest sample, reconciliation and warnings.
+
+Each call reads the last 256 KiB. Check the truncation flag before interpreting
+missing events. Samples older than 60 seconds and reconciliations older than
+16 minutes trigger warnings. A gap warning stays visible while in the window,
+even after quotes resume. Preserve the complete private log for acceptance
+review. No tool returns raw lines or accepts a file path.

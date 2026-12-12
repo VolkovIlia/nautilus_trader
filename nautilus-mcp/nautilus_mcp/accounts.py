@@ -19,7 +19,6 @@ Read only operator-configured sandbox accounts with caller-specific aliases.
 import asyncio
 import tomllib
 from pathlib import Path
-from typing import Annotated
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
@@ -27,12 +26,11 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import SecretStr
 
+from nautilus_mcp.monitoring import Alias
+from nautilus_mcp.monitoring import register_monitoring
 from nautilus_mcp.snapshots import READ
 from nautilus_trader.adapters.russian import TBankSandboxAccount
 from nautilus_trader.adapters.russian import verify_tbank_sandbox_instrument
-
-
-Alias = Annotated[str, Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,63}$")]
 
 
 class InstrumentFiles(BaseModel, extra="forbid"):
@@ -54,6 +52,7 @@ class AccountFiles(BaseModel, extra="forbid"):
     instruments: list[InstrumentFiles] = Field(max_length=32)
     readers: set[str]
     local: bool = False
+    soak_log: Path | None = None
 
 
 class Accounts(BaseModel, extra="forbid"):
@@ -182,7 +181,7 @@ def _amount(row: tuple[str, int]) -> Amount:
     return Amount(currency=row[0], nanos=str(row[1]))
 
 
-def register_accounts(server: FastMCP, path: Path) -> None:
+def register_accounts(server: FastMCP, path: Path) -> bool:
     """
     Register sandbox tools only for explicitly configured account sources.
     """
@@ -259,3 +258,13 @@ def register_accounts(server: FastMCP, path: Path) -> None:
         data, windows = await observe(account)
         raw = data.portfolio_value_nanos
         return Valuation(**windows, value=_amount(raw) if raw is not None else None)
+
+    def resolve(account: str) -> Path:
+        if account in accounts() and (log := sources[account].account.soak_log) is not None:
+            return log
+        raise ValueError("Unknown sandbox monitor")
+
+    if {s.account.soak_log for s in sources.values()} - {None}:
+        register_monitoring(server, resolve)
+        return True
+    return False

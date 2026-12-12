@@ -224,6 +224,12 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "derivatives.delivery" = "Real delivery settlement"
 
 [mcp]
+monitoring = [
+  "node.diagnostics",
+  "monitoring.metrics",
+  "monitoring.logs",
+  "monitoring.alerts",
+]
 accounts = [
   "accounts.list",
   "accounts.balance",

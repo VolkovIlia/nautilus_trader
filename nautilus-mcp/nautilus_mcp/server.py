@@ -238,7 +238,8 @@ def _register_sandbox(server: FastMCP, catalog: Catalog, sandbox: SandboxReads) 
     enabled = []
 
     if sandbox.accounts is not None:
-        register_accounts(server, sandbox.accounts)
+        if register_accounts(server, sandbox.accounts):
+            enabled.extend(MATRIX["mcp"]["monitoring"])
         enabled.extend(MATRIX["mcp"]["accounts"])
 
     if sandbox.market is not None:
