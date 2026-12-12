@@ -35,8 +35,8 @@ try:
     from nautilus_mcp.jobs import Outcome
     from nautilus_mcp.jobs import Queue
     from nautilus_mcp.jobs import Trial
-except ModuleNotFoundError as exc:
-    raise SystemExit("Install the optional nautilus-mcp package in python/.venv") from exc
+except ModuleNotFoundError as e:
+    raise SystemExit("Install the optional nautilus-mcp package in python/.venv") from e
 
 
 def check_data(catalog: Path, trial: Trial) -> None:

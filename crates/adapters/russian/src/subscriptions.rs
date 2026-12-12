@@ -64,6 +64,7 @@ impl Publication {
         if matches!(self.state, Readiness::Released | Readiness::Failed) {
             return None;
         }
+
         if self.reconnects == MAX_RECONNECTS {
             self.state = Readiness::Failed;
             return None;
@@ -479,6 +480,7 @@ mod tests {
     #[rstest::rstest]
     fn advancing_books_restore_budget_across_independent_gaps() {
         let mut state = Publication::new();
+
         for session in 1..=u64::from(MAX_RECONNECTS) + 2 {
             assert!(
                 state

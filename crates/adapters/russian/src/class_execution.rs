@@ -1133,6 +1133,7 @@ mod tests {
         let reading = owner.lock().await;
         let command = reserve_command(&commands).unwrap();
         let broker = Arc::clone(&owner);
+
         let pending = tokio::spawn(async move {
             let _command = command;
             let _owner = broker.lock().await;
