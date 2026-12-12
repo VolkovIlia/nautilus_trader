@@ -662,7 +662,7 @@ impl ExecutionClient for ClassExecutionClient {
         self.ready.store(true, Ordering::Release);
         Ok(Some(status))
     }
-    fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+    fn submit_order(&self, mut cmd: SubmitOrder) -> anyhow::Result<()> {
         let command = reserve_command(&self.commands)?;
         anyhow::ensure!(
             self.ready.load(Ordering::Acquire),
@@ -679,6 +679,7 @@ impl ExecutionClient for ClassExecutionClient {
             .account(&self.account)
             .context("native class account missing")?;
         let order = cache.try_order_owned(&cmd.client_order_id)?;
+        crate::orders::resolve_local_release(&mut cmd, &order)?;
         anyhow::ensure!(
             cache.client_id(&cmd.client_order_id) == Some(&self.id)
                 && order.instrument_id() == cmd.instrument_id

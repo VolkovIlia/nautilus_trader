@@ -62,8 +62,11 @@ pyo3-async-runtimes = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
 
 [dev-dependencies]
+nautilus-execution = { workspace = true }
 nautilus-infrastructure = { workspace = true }
 nautilus-model = { workspace = true, features = ["test-support"] }
+nautilus-portfolio = { workspace = true }
+nautilus-risk = { workspace = true }
 nautilus-trading = { workspace = true }
 
 rstest = { workspace = true }

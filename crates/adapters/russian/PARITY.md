@@ -20,7 +20,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
 | Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) has dated valuations and isolated financial routes.                                                                                         | Extend the dated bond breakdown from backtest results to live reports. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                         |
 | Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) handles historical and forward bars. The supervised broker example retains lifecycle and probe hooks.                     | Run identical strategy configuration apart from clock, data, account and execution bindings on all three environments. Include open orders and positions across restart.                                 |
-| OrderEmulator      | [Native emulator](../../execution/src/order_emulator/emulator.rs) is available in the platform. [Order admission](src/orders.rs) restricts unsupported flags.                             | Prove local trigger, release, cancellation, OCO and restart through the ordinary risk and execution channels. Never forward a local trigger as a broker market order before release.                     |
+| OrderEmulator      | [Native release checks](src/orders.rs) cover stops and touched orders, local cancellation, replay of held orders and risk denial.                                                         | Verify durable restart and broker acceptance through LiveNode. Linked orders including OCO remain unsupported.                                                                                           |
 | LiveNode           | Native data and execution factories are registered for Rust and Python. Production requires live mode, risk checks and startup reconciliation.                                            | Verify long-running operation on the candidate build, resubscription, shared persistent state and account recovery under real failure conditions.                                                        |
 
 ## Native data configuration
@@ -120,6 +120,26 @@ Dealer liquidity does not count as exchange trading. After an acknowledged
 exchange book times out, a confirmed break, closure or dealer session pauses
 retries until the status changes. Resumption requires a fresh acknowledgement
 and a consistent snapshot. No intervening book history is reconstructed.
+
+## Local conditional orders
+
+Use the standard strategy order factory. For example, submit
+`self.order_factory.stop_limit` with `trigger_type=TriggerType.BID_ASK`,
+`emulation_trigger=TriggerType.BID_ASK`, `time_in_force=TimeInForce.DAY`,
+a trigger price and a limit price. Keep the node and quote feed running.
+The broker has no resting stop while the emulator holds the order.
+
+The native emulator releases a market or limit order through RiskEngine.
+Both T-Bank execution clients check the cached transformation and release
+events before removing trigger provenance from the outgoing limit request.
+All account, instrument and instruction restrictions still apply. In particular,
+production cash admission requires a DAY limit. A locally released market
+order cannot satisfy that constraint.
+
+The [Python backtest](../../../python/tests/unit/adapters/russian/test_provider.py)
+checks one release and one fill across repeated quotes. Rust tests reconstruct
+a held order in a fresh cache and check the request after risk admission.
+These checks do not establish broker acceptance or recovery after a process crash.
 
 ## Execution boundaries
 

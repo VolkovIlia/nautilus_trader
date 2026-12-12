@@ -12,9 +12,11 @@ use jiff::Timestamp;
 use nautilus_common::messages::execution::SubmitOrder;
 use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
-    enums::{OrderSide, OrderType, TimeInForce},
+    enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+    events::OrderEventAny,
     financial::{DatedTerms, ExactMoney, QuoteConvention},
     identifiers::{ClientOrderId, InstrumentId},
+    orders::{Order, OrderAny},
     types::Currency,
 };
 use rust_decimal::Decimal;
@@ -26,6 +28,72 @@ use crate::{
     provider::{InstrumentFamily, VerifiedInstrument},
     tbank::{Quotation, integer},
 };
+
+/// Verify local release on the cache thread before sending the command to a worker.
+/// The emulator preserves the triggering instrument on a transformed limit.
+/// Only the outgoing copy may drop this provenance after the release is proven.
+pub(crate) fn resolve_local_release(
+    command: &mut SubmitOrder,
+    cached: &OrderAny,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cached.emulation_trigger().is_none()
+            && cached.venue_order_id().is_none()
+            && cached.filled_qty().is_zero(),
+        "order still emulated or already dispatched"
+    );
+
+    if cached.status() == OrderStatus::Initialized {
+        anyhow::ensure!(
+            cached.init_event().emulation_trigger.is_none()
+                && cached.trigger_instrument_id().is_none()
+                && command.order_init.trigger_instrument_id.is_none(),
+            "unreleased trigger instrument"
+        );
+        return Ok(());
+    }
+
+    let [
+        OrderEventAny::Initialized(original),
+        ..,
+        OrderEventAny::Initialized(transformed),
+        OrderEventAny::Released(release),
+    ] = cached.events_ref()
+    else {
+        anyhow::bail!("missing local order release history");
+    };
+    anyhow::ensure!(
+        cached.status() == OrderStatus::Released
+            && original.emulation_trigger.is_some()
+            && original.event_id != transformed.event_id
+            && original.trader_id == command.trader_id
+            && original.strategy_id == command.strategy_id
+            && original.instrument_id == command.instrument_id
+            && original.client_order_id == command.client_order_id
+            && original.order_side == transformed.order_side
+            && transformed == &command.order_init
+            && transformed.emulation_trigger.is_none()
+            && release.client_order_id == command.client_order_id
+            && release.instrument_id == command.instrument_id
+            && release.strategy_id == command.strategy_id
+            && release.trader_id == command.trader_id,
+        "cached release differs from command"
+    );
+
+    if let Some(trigger) = transformed.trigger_instrument_id {
+        anyhow::ensure!(
+            transformed.order_type == OrderType::Limit
+                && trigger
+                    == original
+                        .trigger_instrument_id
+                        .unwrap_or(original.instrument_id)
+                && cached.trigger_instrument_id() == Some(trigger),
+            "released trigger instrument mismatch"
+        );
+        command.order_init.trigger_instrument_id = None;
+    }
+    Ok(())
+}
 
 /// Explicit broker order policy; no implicit GTC-to-DAY translation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1009,7 +1077,27 @@ pub(crate) mod tests {
         ));
     }
 
-    use nautilus_model::financial::{MarginRates, MoneyTerms};
+    use std::{cell::RefCell, rc::Rc};
+
+    use nautilus_common::{
+        cache::Cache,
+        clock::{Clock, VirtualClock},
+        messages::execution::TradingCommand,
+        msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
+    };
+    use nautilus_execution::order_emulator::emulator::OrderEmulator;
+    use nautilus_model::{
+        accounts::AccountAny,
+        data::QuoteTick,
+        enums::{AccountType, TriggerType},
+        events::AccountState,
+        financial::{MarginRates, MoneyTerms},
+        identifiers::{AccountId, ClientId},
+        orders::OrderTestBuilder,
+        types::{AccountBalance, Money, Price, Quantity},
+    };
+    use nautilus_portfolio::portfolio::Portfolio;
+    use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
 
     use super::*;
     use crate::{market::MarketMapping, provider::InstrumentManifest};
@@ -1062,6 +1150,199 @@ pub(crate) mod tests {
         };
         (verified, terms)
     }
+    fn moex_cache(verified: &VerifiedInstrument, client: ClientId) -> Rc<RefCell<Cache>> {
+        let rub = Currency::RUB();
+        let cash = Money::from_decimal_exact(Decimal::from(5000), rub).unwrap();
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let state = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![AccountBalance::new_checked(cash, Money::zero(rub), cash).unwrap()],
+            vec![],
+            true,
+            UUID4::new(),
+            1.into(),
+            1.into(),
+            Some(rub),
+        );
+        let mut cache = Cache::default();
+        cache
+            .add_instrument(crate::live_instruments::spot_instrument(verified, rub, None).unwrap())
+            .unwrap();
+        cache.add_account(AccountAny::from(state)).unwrap();
+        cache.add_client_account(client, account);
+        Rc::new(RefCell::new(cache))
+    }
+
+    #[rstest::rstest]
+    #[case(OrderType::LimitIfTouched, true, false, false)]
+    #[case(OrderType::MarketIfTouched, true, false, false)]
+    #[case(OrderType::StopLimit, false, false, false)]
+    #[case(OrderType::StopLimit, true, false, false)]
+    #[case(OrderType::StopMarket, true, false, false)]
+    #[case(OrderType::StopLimit, true, true, false)]
+    #[case(OrderType::StopLimit, true, false, true)]
+    fn emulated_moex_order_requires_release_and_risk_admission(
+        #[case] kind: OrderType,
+        #[case] restart: bool,
+        #[case] cancel: bool,
+        #[case] deny: bool,
+    ) {
+        let (verified, terms) = fixture();
+        let id = terms.instrument;
+        let client = ClientId::from("TBANK");
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut cache = moex_cache(&verified, client);
+        let mut builder = OrderTestBuilder::new(kind);
+        builder
+            .instrument_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(20))
+            .time_in_force(TimeInForce::Day)
+            .trigger_price(Price::from("100.00"))
+            .emulation_trigger(TriggerType::BidAsk);
+
+        if matches!(kind, OrderType::StopLimit | OrderType::LimitIfTouched) {
+            builder.price(Price::from("100.25"));
+        }
+        let order = builder.build();
+        let key = order.client_order_id();
+        let mut command = SubmitOrder::new(
+            order.trader_id(),
+            Some(client),
+            order.strategy_id(),
+            id,
+            key,
+            order.init_event().clone(),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        );
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(client), false)
+            .unwrap();
+        let (handler, execution) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+        let (handler, events) = get_typed_into_message_saving_handler::<OrderEventAny>(None);
+        msgbus::register_order_event_endpoint(MessagingSwitchboard::exec_engine_process(), handler);
+        let mut emulator = OrderEmulator::new(clock.clone(), cache.clone());
+        emulator.handle_submit_order(&command);
+        let held = cache.borrow().order_owned(&key).unwrap();
+        assert_eq!(held.status(), OrderStatus::Emulated);
+        assert!(resolve_local_release(&mut command, &held).is_err());
+        assert!(
+            PreparedOrder::from_command("account", &command, &verified, &terms, 11.into(), 10)
+                .is_err()
+        );
+
+        if restart {
+            emulator.on_dispose();
+            cache = moex_cache(&verified, client);
+            let restored = OrderAny::from_events(held.events_ref().to_vec()).unwrap();
+            cache
+                .borrow_mut()
+                .add_order(restored, None, Some(client), false)
+                .unwrap();
+            emulator = OrderEmulator::new(clock.clone(), cache.clone());
+            emulator.on_start().unwrap();
+        }
+
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let mut config = RiskEngineConfig::default();
+        if deny {
+            config
+                .max_notional_per_order
+                .insert(id, Decimal::from(2000));
+        }
+        let risk = Rc::new(RefCell::new(RiskEngine::new(
+            config,
+            portfolio,
+            clock,
+            cache.clone(),
+        )));
+        RiskEngine::register_msgbus_handlers(&risk);
+        let quote = |ask: &str| {
+            let tick = QuoteTick::new(
+                id,
+                Price::from("99.90"),
+                Price::from(ask),
+                Quantity::from(20),
+                Quantity::from(20),
+                10.into(),
+                10.into(),
+            );
+            cache.borrow_mut().add_quote(tick).unwrap();
+            tick
+        };
+        let touched = matches!(kind, OrderType::LimitIfTouched | OrderType::MarketIfTouched);
+        emulator.on_quote_tick(quote(if touched { "100.10" } else { "99.99" }));
+        assert!(execution.get_messages().is_empty());
+
+        if cancel {
+            emulator.cancel_order(&held);
+            assert_eq!(
+                cache.borrow().order(&key).unwrap().status(),
+                OrderStatus::Canceled
+            );
+        }
+        emulator.on_quote_tick(quote("100.00"));
+        emulator.on_quote_tick(quote("100.05"));
+        let commands = execution.get_messages();
+        if cancel || deny {
+            assert!(commands.is_empty());
+            if deny {
+                assert!(matches!(
+                    events.get_messages().as_slice(),
+                    [OrderEventAny::Denied(_)]
+                ));
+            }
+            return;
+        }
+
+        let [TradingCommand::SubmitOrder(released)] = commands.as_slice() else {
+            panic!(
+                "expected exactly one risk-admitted release, found {commands:?}, events {:?}",
+                events.get_messages()
+            );
+        };
+        let cached = cache.borrow().order_owned(&key).unwrap();
+        let mut wire = released.clone();
+        let mut altered = released.clone();
+        altered.order_init.quantity = Quantity::from(10);
+        assert!(resolve_local_release(&mut altered, &cached).is_err());
+        assert!(resolve_local_release(&mut wire, &held).is_err());
+        resolve_local_release(&mut wire, &cached).unwrap();
+        let prepared =
+            PreparedOrder::from_command("account", &wire, &verified, &terms, 11.into(), 10)
+                .unwrap();
+        let body = prepared.request_body().unwrap();
+        assert_eq!(body["quantity"], "2");
+        assert_eq!(body["confirmMarginTrade"], false);
+        assert_eq!(body["orderId"], released.command_id.to_string());
+
+        if matches!(kind, OrderType::StopLimit | OrderType::LimitIfTouched) {
+            assert_eq!(cached.trigger_instrument_id(), Some(id));
+            assert_eq!(released.order_init.trigger_instrument_id, Some(id));
+            let initialized = OrderAny::try_from(released.order_init.clone()).unwrap();
+            let mut direct = released.clone();
+            assert!(resolve_local_release(&mut direct, &initialized).is_err());
+            assert!(resolve_local_release(&mut wire, &initialized).is_err());
+            assert_eq!(body["orderType"], "ORDER_TYPE_LIMIT");
+            assert_eq!(body["timeInForce"], "TIME_IN_FORCE_DAY");
+            assert_eq!(prepared.native_price(), Some(Decimal::new(10025, 2)));
+        } else {
+            assert_eq!(body["orderType"], "ORDER_TYPE_MARKET");
+            assert!(body.get("price").is_none());
+        }
+    }
+
     pub(crate) fn prepared() -> PreparedOrder {
         let (v, t) = fixture();
         PreparedOrder::prepare(
