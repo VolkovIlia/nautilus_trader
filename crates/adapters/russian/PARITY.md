@@ -1,0 +1,74 @@
+# MOEX and T-Bank native integration audit
+
+The acceptance unit is one user strategy running through the platform with
+different data and execution configurations. A successful broker RPC, a native
+type, or a passing replay in isolation establishes only part of that workflow.
+
+The comparisons use the [shared instrument provider](../../common/src/providers.rs),
+[Derive provider](../derive/src/providers.rs), [Bybit data](../bybit/src/data.rs),
+[Bybit execution](../bybit/src/execution.rs), and the native sandbox matching
+client. The target is the lifecycle and behavior of Nautilus components.
+Venue-specific products and order semantics require their own broker evidence.
+
+| Component | Current native path | Remaining acceptance work |
+|---|---|---|
+| InstrumentProvider | [TBankInstrumentProvider](src/provider.rs) implements ordered load, load by ID and full configured refresh using InstrumentStore. Shares support discovery by ticker, board and venue. | Extend discovery to the remaining families. Detect corporate-action revisions and test refresh across listing changes. |
+| DataClient | [TBankDataClientFactory](src/data.rs) publishes verified instruments at connect and answers current instrument requests. Bars, L2 snapshots and quotes use the native data channel. | Add definition updates, status, recent trades with source identity semantics, index streams and continuous candle repair. The public trade feed lacks stable venue trade IDs. |
+| ExecutionClient | [Cash client](src/execution_client.rs) supports scoped submission, limited replacement, cancellation and recovery. [Other products](src/class_execution.rs) have narrower sandbox routes. | Exercise partial fills and command timeouts with multiple open instruments. Complete standard lists, amendments and independent historical reports. Prove simultaneous account recovery across families. |
+| BacktestEngine | [Engine](../../backtest/src/engine.rs) hosts settlement, clearing and mixed strategy routes. Equity replay uses the ordinary simulated exchange. | Make dated instruments selectable through the normal venue setup. Verify partials, matching, clearing, expiry and corrections without caller-managed cash writers. |
+| BacktestNode | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs. | Expose equivalent dated economics and checkpoints through node configuration and run the same portfolio across folds. |
+| RiskEngine | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity. | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart. |
+| Portfolio | [Portfolio](../../portfolio/src/portfolio.rs) has dated valuations and isolated financial routes. | Supply dated marks to normal reports, including clean and dirty bond prices. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio. |
+| Strategy | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) handles historical and forward bars. The supervised broker example retains lifecycle and probe hooks. | Run identical strategy configuration apart from clock, data, account and execution bindings on all three environments. Include open orders and positions across restart. |
+| OrderEmulator | [Native emulator](../../execution/src/order_emulator/emulator.rs) is available in the platform. [Order admission](src/orders.rs) restricts unsupported flags. | Prove local trigger, release, cancellation, OCO and restart through the ordinary risk and execution channels. Never forward a local trigger as a broker market order before release. |
+| LiveNode | Native data and execution factories are registered for Rust and Python. Production requires live mode, risk checks and startup reconciliation. | Verify long-running operation on the candidate build, resubscription, shared persistent state and account recovery under real failure conditions. |
+
+## Native data configuration
+
+Use the installed Python package in the project environment. In an async
+application, resolve the selected listings using a market-data token.
+
+```python
+from nautilus_trader.adapters.russian import TBankDataClientConfig
+from nautilus_trader.adapters.russian import TBankDataClientFactory
+from nautilus_trader.adapters.russian import TBankHistoryClient
+from nautilus_trader.model import InstrumentId
+
+client = TBankHistoryClient("sandbox", token)
+provider, equities = await client.moex_shares([InstrumentId.from_str("SBER-TQBR.MOEX")])
+data = TBankDataClientConfig([], "sandbox", token, provider=provider)
+builder = builder.add_data_client(None, TBankDataClientFactory(), data)
+```
+
+The empty bar mapping list above is sufficient for instrument, depth and
+quote requests. Add explicit bar mappings for candles. Use the same equities
+with the ordinary Parquet catalog and backtest engine. A selected Shares row
+supplies a current grid. A fixed grid can introduce historical bias. For
+dated history, supply independent publications and manifests to
+`TBankInstrumentProvider(manifests, terms_json)`. Each manifest is a JSON
+string. Its instrument, UID, lot and precisions must match any bar mapping.
+The Rust equivalents are `TBankInstrumentUniverse`, `TBankInstrumentProvider`
+and `TBankProviderDataConfig`.
+
+The provider returns a complete selection or fails before publishing a
+partial refresh. Data requests read the last successful connection snapshot.
+A reconnect fetches new references. Archived definitions can be rebuilt with
+`provider.load_reference(id, response_json, observed_at_ns)` at the recorded
+observation time. Futures require a current margin observation and cannot be
+reconstructed through this archived method.
+
+## Execution boundaries
+
+Python's `TBankProductionExecutionClientConfig.verify` is asynchronous and
+uses the production reference service. Supply the entire account inventory
+and an explicit ordered subset for order routing. Keep the first instrument
+fixed across restarts. Create the production journal once and retain it with
+the native cache. Register `TBankProductionExecutionClientFactory` through
+`LiveNode` with that configuration. These map to Rust's
+`TBankProductionExecutionConfig` and `TBankProductionExecutionFactory`.
+
+Without an operator profile the factory still permits recovery and scoped
+cancellation. A production token can therefore affect real orders. Keep it
+outside tests. A profile enables evaluation by the native cash admission
+checks and does not guarantee acceptance. The production integration remains
+under validation. The monitoring interface cannot grant trading authority.

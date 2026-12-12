@@ -18,6 +18,9 @@ __all__ = [
     "TBankDataClientConfig",
     "TBankDataClientFactory",
     "TBankHistoryClient",
+    "TBankInstrumentProvider",
+    "TBankProductionExecutionClientConfig",
+    "TBankProductionExecutionClientFactory",
     "TBankSandboxAccount",
     "TBankSandboxExecutionClientConfig",
     "TBankSandboxExecutionClientFactory",
@@ -69,6 +72,7 @@ class TBankDataClientConfig:
         environment: str,
         token: str,
         timeout_secs: int = 30,
+        provider: TBankInstrumentProvider | None = None,
     ) -> TBankDataClientConfig: ...
 
 @typing.final
@@ -81,6 +85,9 @@ class TBankHistoryClient:
     def __new__(
         cls, environment: str, token: str, timeout_secs: int = 30
     ) -> TBankHistoryClient: ...
+    def moex_shares(
+        self, instrument_ids: typing.Sequence[model.InstrumentId]
+    ) -> typing.Awaitable[tuple[TBankInstrumentProvider, list[model.Equity]]]: ...
     def last_price(
         self, uid: str, mapping: RussianBarMapping
     ) -> typing.Awaitable[tuple[model.Price, int, int]]: ...
@@ -94,6 +101,64 @@ class TBankHistoryClient:
         start: datetime.datetime,
         end: datetime.datetime,
     ) -> typing.Awaitable[list[model.Bar]]: ...
+
+@typing.final
+class TBankInstrumentProvider:
+    def __new__(
+        cls, manifests: typing.Sequence[str], terms_json: str
+    ) -> TBankInstrumentProvider: ...
+    @staticmethod
+    def from_shares(
+        shares_json: str, observed_at_ns: int
+    ) -> tuple[TBankInstrumentProvider, list[model.Equity]]: ...
+    def load_reference(
+        self, instrument_id: model.InstrumentId, source_json: str, observed_at_ns: int
+    ) -> (
+        model.Equity
+        | model.CurrencyPair
+        | model.Commodity
+        | model.Bond
+        | model.FuturesContract
+        | model.OptionContract
+    ): ...
+    def load(
+        self,
+        environment: str,
+        token: str,
+        instrument_ids: typing.Sequence[model.InstrumentId] | None = None,
+        timeout_secs: int = 30,
+    ) -> typing.Awaitable[
+        list[
+            model.Equity
+            | model.CurrencyPair
+            | model.Commodity
+            | model.Bond
+            | model.FuturesContract
+            | model.OptionContract
+        ]
+    ]: ...
+
+@typing.final
+class TBankProductionExecutionClientConfig:
+    @staticmethod
+    def verify(
+        broker_account: str,
+        token: str,
+        journal_path: str | os.PathLike | pathlib.Path,
+        manifests: typing.Sequence[str],
+        terms_json: str,
+        order_scope: typing.Sequence[model.InstrumentId],
+        risk_profile_json: str | None = None,
+        timeout_secs: int = 30,
+        max_operation_pages: int = 10,
+        max_age_ns: int = ...,
+    ) -> typing.Awaitable[TBankProductionExecutionClientConfig]: ...
+    def create_journal(self) -> None: ...
+
+@typing.final
+class TBankProductionExecutionClientFactory:
+    def __new__(cls) -> TBankProductionExecutionClientFactory: ...
+    def name(self) -> str: ...
 
 @typing.final
 class TBankSandboxAccount:

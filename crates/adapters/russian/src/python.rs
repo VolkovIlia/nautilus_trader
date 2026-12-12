@@ -3,7 +3,10 @@
 use std::path::PathBuf;
 
 use jiff::Timestamp;
-use nautilus_common::factories::{ClientConfig, DataClientFactory, ExecutionClientFactory};
+use nautilus_common::{
+    factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
+    providers::InstrumentProvider,
+};
 use nautilus_core::{
     datetime::try_datetime_to_unix_nanos,
     python::{to_pyruntime_err, to_pyvalue_err},
@@ -14,6 +17,8 @@ use nautilus_model::{
     data::BarType,
     financial::{DatedTerms, TermsBook},
     identifiers::{ClientId, InstrumentId, Venue},
+    instruments::Equity,
+    python::instruments::instrument_any_to_pyobject,
 };
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{IntoPyObjectExt, prelude::*};
@@ -22,14 +27,18 @@ use rust_decimal::Decimal;
 pub use self::{PyMoexSecurity as PySecurity, PyRussianBarMapping as PyBarMapping};
 use crate::{
     BarMapping,
-    data::{TBankDataClientFactory, TBankDataConfig},
+    data::{TBankDataClientFactory, TBankDataConfig, TBankProviderDataConfig},
     execution_client::{
-        TBankReconciliationConfig, TBankSandboxExecutionConfig, TBankSandboxExecutionFactory,
+        TBankProductionExecutionConfig, TBankProductionExecutionFactory, TBankReconciliationConfig,
+        TBankSandboxExecutionConfig, TBankSandboxExecutionFactory, validate_production_scope,
     },
     market::MarketMapping,
     moex::{MoexIssClient, Security},
     order_journal::OrderJournal,
-    provider::{InstrumentManifest, VerifiedInstrument},
+    production_risk::ProductionCashRisk,
+    provider::{
+        InstrumentManifest, TBankInstrumentProvider, TBankInstrumentUniverse, VerifiedInstrument,
+    },
     tbank::{Environment, TBankClient},
 };
 
@@ -173,6 +182,23 @@ impl PyTBankHistoryClient {
         "TBankHistoryClient"
     }
 
+    /// Resolve board-qualified MOEX shares and return their data provider and native equities.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[TBankInstrumentProvider, list[nautilus_trader.model.Equity]]]", imports = ("typing","nautilus_trader.model")))]
+    fn moex_shares<'py>(
+        &self,
+        py: Python<'py>,
+        instrument_ids: Vec<InstrumentId>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (universe, equities) = client
+                .moex_shares(&instrument_ids)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok((PyTBankInstrumentProvider { universe }, equities))
+        })
+    }
+
     /// Return the exchange price, event and receipt UTC nanoseconds for one broker UID.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.Price, int, int]]", imports = ("typing", "nautilus_trader.model")))]
     fn last_price<'py>(
@@ -259,6 +285,96 @@ static TBANK_CLIENT_ID: std::sync::LazyLock<ClientId> =
     std::sync::LazyLock::new(|| ClientId::from(TBANK));
 static TBANK_VENUE: std::sync::LazyLock<Venue> = std::sync::LazyLock::new(|| Venue::from("MOEX"));
 
+/// Load a configured set of MOEX instruments using published terms and broker UIDs.
+#[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankInstrumentProvider",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    from_py_object
+)]
+struct PyTBankInstrumentProvider {
+    universe: TBankInstrumentUniverse,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankInstrumentProvider {
+    #[new]
+    fn new(manifests: Vec<String>, terms_json: &str) -> PyResult<Self> {
+        let manifests = parse_manifests(manifests)?;
+        let book = TermsBook::new(parse_terms(terms_json)?).map_err(to_pyvalue_err)?;
+        let universe =
+            TBankInstrumentUniverse::new(manifests, book.into()).map_err(to_pyvalue_err)?;
+        Ok(Self { universe })
+    }
+
+    /// Build a data provider and equities from selected raw Shares rows at capture time.
+    /// History retains the explicit fixed bar grid unless independent terms are configured.
+    #[staticmethod]
+    #[gen_stub(override_return_type(type_repr = "tuple[TBankInstrumentProvider, list[nautilus_trader.model.Equity]]", imports = ("nautilus_trader.model",)))]
+    fn from_shares(shares_json: &str, observed_at_ns: u64) -> PyResult<(Self, Vec<Equity>)> {
+        let rows = serde_json::from_str(shares_json).map_err(to_pyvalue_err)?;
+        let (universe, equities) =
+            TBankInstrumentUniverse::from_shares(rows, observed_at_ns.into())
+                .map_err(to_pyvalue_err)?;
+        Ok((Self { universe }, equities))
+    }
+
+    /// Build a native instrument from an archived broker response without network access.
+    #[gen_stub(override_return_type(type_repr = "nautilus_trader.model.Equity | nautilus_trader.model.CurrencyPair | nautilus_trader.model.Commodity | nautilus_trader.model.Bond | nautilus_trader.model.FuturesContract | nautilus_trader.model.OptionContract", imports = ("nautilus_trader.model",)))]
+    fn load_reference(
+        &self,
+        py: Python<'_>,
+        instrument_id: InstrumentId,
+        source_json: &str,
+        observed_at_ns: u64,
+    ) -> PyResult<Py<PyAny>> {
+        let source = serde_json::from_str(source_json).map_err(to_pyvalue_err)?;
+        let item = self
+            .universe
+            .load_reference(instrument_id, source, observed_at_ns.into())
+            .map_err(to_pyvalue_err)?;
+        instrument_any_to_pyobject(py, item)
+    }
+
+    /// Verify the selected instruments in order. Omitting IDs loads the configured universe.
+    #[pyo3(signature = (environment, token, instrument_ids=None, timeout_secs=30))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.Equity | nautilus_trader.model.CurrencyPair | nautilus_trader.model.Commodity | nautilus_trader.model.Bond | nautilus_trader.model.FuturesContract | nautilus_trader.model.OptionContract]]", imports = ("typing","nautilus_trader.model")))]
+    fn load<'py>(
+        &self,
+        py: Python<'py>,
+        environment: &str,
+        token: String,
+        instrument_ids: Option<Vec<InstrumentId>>,
+        timeout_secs: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = TBankClient::new(
+            parse_tbank_environment(environment)?,
+            token.into(),
+            timeout_secs,
+        )
+        .map_err(to_pyvalue_err)?;
+        let mut provider = TBankInstrumentProvider::new(client, self.universe.clone());
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            provider
+                .refresh(instrument_ids.as_deref())
+                .await
+                .map_err(to_pyruntime_err)?;
+            Python::attach(|py| {
+                provider
+                    .store()
+                    .get_all()
+                    .values()
+                    .cloned()
+                    .map(|item| instrument_any_to_pyobject(py, item))
+                    .collect::<PyResult<Vec<_>>>()
+            })
+        })
+    }
+}
+
 /// Configuration for the native T-Bank market-data client.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -269,6 +385,7 @@ static TBANK_VENUE: std::sync::LazyLock<Venue> = std::sync::LazyLock::new(|| Ven
     from_py_object
 )]
 pub struct TBankDataClientConfig {
+    provider: Option<PyTBankInstrumentProvider>,
     instruments: Vec<(BarMapping, String)>,
     environment: Environment,
     token: SecretString,
@@ -279,14 +396,16 @@ pub struct TBankDataClientConfig {
 #[pymethods]
 impl TBankDataClientConfig {
     #[new]
-    #[pyo3(signature = (instruments, environment, token, timeout_secs=30))]
+    #[pyo3(signature = (instruments, environment, token, timeout_secs=30, provider=None))]
     fn new(
         instruments: Vec<(PyRussianBarMapping, String)>,
         environment: &str,
         token: String,
         timeout_secs: u64,
+        provider: Option<PyTBankInstrumentProvider>,
     ) -> PyResult<Self> {
         Ok(Self {
+            provider,
             instruments: instruments
                 .into_iter()
                 .map(|(mapping, uid)| (mapping.inner, uid))
@@ -624,6 +743,126 @@ impl PyTBankSandboxExecutionClientFactory {
     }
 }
 
+/// Production spot configuration verified against the production reference service.
+/// Without a profile the Rust factory only admits recovery and scoped cancellations.
+#[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankProductionExecutionClientConfig",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    from_py_object
+)]
+struct PyTBankProductionExecutionClientConfig {
+    execution: TBankProductionExecutionConfig,
+    risk: Option<ProductionCashRisk>,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankProductionExecutionClientConfig {
+    /// Verify the complete reconciliation inventory and explicit order scope.
+    /// The first scope ID is the permanent production journal anchor.
+    #[staticmethod]
+    #[expect(clippy::too_many_arguments)]
+    #[pyo3(signature = (broker_account, token, journal_path, manifests, terms_json, order_scope, risk_profile_json=None, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankProductionExecutionClientConfig]", imports = ("typing",)))]
+    fn verify<'py>(
+        py: Python<'py>,
+        broker_account: String,
+        token: String,
+        journal_path: PathBuf,
+        manifests: Vec<String>,
+        terms_json: &str,
+        order_scope: Vec<InstrumentId>,
+        risk_profile_json: Option<&str>,
+        timeout_secs: u64,
+        max_operation_pages: usize,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let instrument = *order_scope
+            .first()
+            .ok_or_else(|| to_pyvalue_err("empty production order scope"))?;
+        let risk = risk_profile_json
+            .map(serde_json::from_str::<ProductionCashRisk>)
+            .transpose()
+            .map_err(|_| to_pyvalue_err("invalid production cash profile"))?;
+        let terms = parse_terms(terms_json)?;
+        let book = TermsBook::new(terms.clone()).map_err(to_pyvalue_err)?;
+        let inventory = parse_manifests(manifests)?;
+        validate_production_scope(&inventory, &broker_account, &order_scope, risk.as_ref())
+            .map_err(to_pyvalue_err)?;
+        let additional_instruments = order_scope.into_iter().skip(1).collect();
+
+        if !(1..=100).contains(&max_operation_pages) || !(1..=120_000_000_000).contains(&max_age_ns)
+        {
+            return Err(to_pyvalue_err("invalid production reconciliation budget"));
+        }
+        let universe =
+            TBankInstrumentUniverse::new(inventory, book.into()).map_err(to_pyvalue_err)?;
+        let token = SecretString::from(token);
+        let client = TBankClient::new(Environment::Production, token.clone(), timeout_secs)
+            .map_err(to_pyvalue_err)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let instruments = universe
+                .verify_all(&client)
+                .await
+                .map_err(to_pyruntime_err)?;
+            let reconciliation = TBankReconciliationConfig {
+                broker_account,
+                token,
+                journal_path,
+                timeout_secs,
+                max_operation_pages,
+                instruments,
+            };
+            let execution = TBankProductionExecutionConfig {
+                reconciliation,
+                terms,
+                instrument,
+                additional_instruments,
+                max_age_ns,
+            };
+            Ok(Self { execution, risk })
+        })
+    }
+
+    /// Create a new journal without opening an existing path or sending a broker command.
+    fn create_journal(&self) -> PyResult<()> {
+        self.execution.create_journal().map_err(to_pyruntime_err)
+    }
+}
+
+/// Native production execution factory for `LiveNode`.
+#[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankProductionExecutionClientFactory",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    from_py_object
+)]
+struct PyTBankProductionExecutionClientFactory;
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankProductionExecutionClientFactory {
+    #[new]
+    fn new() -> Self {
+        Self
+    }
+
+    fn name(&self) -> &'static str {
+        TBankProductionExecutionFactory.name()
+    }
+}
+
+fn parse_manifests(rows: Vec<String>) -> PyResult<Vec<InstrumentManifest>> {
+    rows.into_iter()
+        .map(|row| serde_json::from_str(&row).map_err(to_pyvalue_err))
+        .collect()
+}
+
 fn parse_terms(terms_json: &str) -> PyResult<Vec<DatedTerms>> {
     serde_json::from_str(terms_json).map_err(to_pyvalue_err)
 }
@@ -653,8 +892,11 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMoexSecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
     m.add_class::<PyTBankHistoryClient>()?;
+    m.add_class::<PyTBankInstrumentProvider>()?;
     m.add_class::<TBankDataClientConfig>()?;
     m.add_class::<PyTBankDataClientFactory>()?;
+    m.add_class::<PyTBankProductionExecutionClientConfig>()?;
+    m.add_class::<PyTBankProductionExecutionClientFactory>()?;
     m.add_class::<TBankSandboxExecutionClientConfig>()?;
     m.add_class::<PyTBankSandboxExecutionClientFactory>()?;
     m.add_class::<PyTBankVerifiedInstrument>()?;
@@ -670,6 +912,27 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
         .map_err(to_pyruntime_err)?;
     registry
         .register_exec_factory_extractor(
+            TBankProductionExecutionFactory.name().to_owned(),
+            |py, factory| {
+                factory.extract::<PyTBankProductionExecutionClientFactory>(py)?;
+                Ok(Box::new(TBankProductionExecutionFactory))
+            },
+        )
+        .map_err(to_pyruntime_err)?;
+    registry
+        .register_config_extractor(
+            "TBankProductionExecutionClientConfig".to_owned(),
+            |py, config| {
+                let config = config.extract::<PyTBankProductionExecutionClientConfig>(py)?;
+                match config.risk {
+                    Some(risk) => Ok(config.execution.with_risk(risk)),
+                    None => Ok(Box::new(config.execution) as Box<dyn ClientConfig>),
+                }
+            },
+        )
+        .map_err(to_pyruntime_err)?;
+    registry
+        .register_exec_factory_extractor(
             TBankSandboxExecutionFactory.name().to_owned(),
             |py, factory| {
                 factory.extract::<PyTBankSandboxExecutionClientFactory>(py)?;
@@ -680,12 +943,21 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     registry
         .register_config_extractor("TBankDataClientConfig".to_owned(), |py, config| {
             let config = config.extract::<TBankDataClientConfig>(py)?;
-            Ok(Box::new(TBankDataConfig {
+            let base = TBankDataConfig {
                 instruments: config.instruments,
                 environment: config.environment,
                 token: config.token,
                 timeout_secs: config.timeout_secs,
-            }) as Box<dyn ClientConfig>)
+            };
+
+            if let Some(provider) = config.provider {
+                Ok(Box::new(TBankProviderDataConfig {
+                    base,
+                    universe: provider.universe,
+                }) as Box<dyn ClientConfig>)
+            } else {
+                Ok(Box::new(base) as Box<dyn ClientConfig>)
+            }
         })
         .map_err(to_pyruntime_err)?;
     registry

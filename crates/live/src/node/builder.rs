@@ -579,7 +579,7 @@ impl LiveNodeBuilder {
         );
 
         self.config.validate_runtime_support()?;
-        self.validate_submission_recovery_policy()?;
+        self.validate_execution_requirements()?;
 
         if self.config.event_store.is_some() && self.event_store_factory.is_none() {
             anyhow::bail!(
@@ -658,15 +658,23 @@ impl LiveNodeBuilder {
         Ok(node)
     }
 
-    fn validate_submission_recovery_policy(&self) -> anyhow::Result<()> {
-        if self.config.exec_engine.submission_recovery_policy
-            == SubmissionRecoveryPolicy::RetainUnresolved
-        {
-            return Ok(());
-        }
-
+    fn validate_execution_requirements(&self) -> anyhow::Result<()> {
         for (name, entry) in &self.exec_client_factories {
-            if let ExecutionClientFactoryEntry::Adapter(factory) = entry
+            let ExecutionClientFactoryEntry::Adapter(factory) = entry else {
+                continue;
+            };
+
+            if factory.requires_live_risk_checks() {
+                anyhow::ensure!(
+                    self.config.environment == Environment::Live
+                        && !self.config.risk_engine.bypass
+                        && self.config.exec_engine.reconciliation,
+                    "Execution client '{name}' requires live mode, risk checks and startup reconciliation"
+                );
+            }
+
+            if self.config.exec_engine.submission_recovery_policy
+                != SubmissionRecoveryPolicy::RetainUnresolved
                 && factory.requires_order_retention_on_command_timeout()
             {
                 anyhow::bail!(

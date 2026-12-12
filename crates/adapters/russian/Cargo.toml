@@ -27,23 +27,15 @@ python = [
   "nautilus-core/python",
 ]
 extension-module = ["python", "pyo3/extension-module"]
-production-node = [
-  "dep:nautilus-infrastructure",
-  "dep:nautilus-trading",
-  "nautilus-live/node",
-]
+production-node = ["nautilus-infrastructure/postgres", "nautilus-live/node"]
 
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }
 nautilus-core = { workspace = true }
-nautilus-infrastructure = { workspace = true, features = [
-  "postgres",
-], optional = true }
 nautilus-live = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-network = { workspace = true }
 nautilus-system = { workspace = true, optional = true }
-nautilus-trading = { workspace = true, optional = true }
 
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -70,7 +62,10 @@ pyo3-async-runtimes = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
 
 [dev-dependencies]
+nautilus-infrastructure = { workspace = true }
 nautilus-model = { workspace = true, features = ["test-support"] }
+nautilus-trading = { workspace = true }
+
 rstest = { workspace = true }
 tempfile = { workspace = true }
 

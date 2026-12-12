@@ -45,59 +45,24 @@ use nautilus_model::{
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue, VenueOrderId,
     },
-    instruments::{InstrumentAny, bond::BondOrderEconomics},
+    instruments::bond::BondOrderEconomics,
     orders::{Order, OrderAny},
     reports::{
         ExecutionFeeCorrectionDraft, ExecutionFillFact, ExecutionMassStatus, FillReport,
         OrderStatusReport, PositionStatusReport,
     },
-    types::{AccountBalance, Currency, MarginBalance},
+    types::{AccountBalance, MarginBalance},
 };
 use rust_decimal::Decimal;
 
 use crate::{
     execution::SandboxOrderClient,
     financial_stream::MissingInitialSnapshot,
+    live_instruments::spot_instrument,
     order_journal::FinancialSource,
-    provider::{InstrumentFamily, VerifiedInstrument},
+    production_risk::ProductionCashRisk,
+    provider::{InstrumentFamily, InstrumentManifest, VerifiedInstrument},
 };
-
-fn spot_instrument(
-    verified: &VerifiedInstrument,
-    currency: Currency,
-    book: Option<&TermsBook>,
-) -> anyhow::Result<InstrumentAny> {
-    use nautilus_model::{
-        identifiers::Symbol,
-        instruments::{Equity, InstrumentAny},
-        types::{Price, Quantity},
-    };
-
-    let manifest = &verified.manifest;
-    if manifest.family == InstrumentFamily::Bond {
-        return Ok(crate::live_instruments::definition(
-            verified,
-            book.context("missing native bond terms")?,
-            None,
-        )?
-        .instrument);
-    }
-    let mapping = &manifest.mapping;
-    let equity = Equity::builder()
-        .instrument_id(mapping.instrument)
-        .raw_symbol(Symbol::from(manifest.ticker.as_str()))
-        .currency(currency)
-        .price_precision(mapping.price_precision)
-        .price_increment(Price::from_decimal_dp(
-            verified.min_price_increment,
-            mapping.price_precision,
-        )?)
-        .lot_size(Quantity::from(u64::from(mapping.lot_size)))
-        .ts_event(verified.observed_at)
-        .ts_init(verified.observed_at)
-        .build()?;
-    Ok(InstrumentAny::Equity(equity))
-}
 
 /// Publish journal-backed execution facts independently of terminal fee
 /// reconciliation. Unknown fees stay unknown on the observation channel.
@@ -2331,6 +2296,55 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
     }
 }
 
+/// Validate explicit production order scope before fetching any broker data.
+///
+/// # Errors
+/// Returns an error if it encounters conflicting identities, unsupported families or invalid limits.
+pub fn validate_production_scope(
+    inventory: &[InstrumentManifest],
+    account: &str,
+    scope: &[InstrumentId],
+    risk: Option<&ProductionCashRisk>,
+) -> anyhow::Result<()> {
+    crate::common::segment(account)?;
+    let ids = inventory
+        .iter()
+        .map(|m| m.mapping.instrument)
+        .collect::<HashSet<_>>();
+    let allowed = scope.iter().copied().collect::<HashSet<_>>();
+    anyhow::ensure!(
+        !allowed.is_empty()
+            && allowed.len() == scope.len()
+            && allowed.is_subset(&ids)
+            && ids.len() == inventory.len()
+            && inventory.iter().all(|m| matches!(
+                m.family,
+                InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
+            ))
+            && inventory
+                .iter()
+                .filter(|m| m.family == InstrumentFamily::Bond
+                    && allowed.contains(&m.mapping.instrument))
+                .count()
+                <= 1,
+        "invalid production cash inventory or order scope"
+    );
+
+    if let Some(risk) = risk {
+        anyhow::ensure!(
+            account == risk.broker_account
+                && risk.max_daily_loss_rub_nanos > 0
+                && risk.opening_equity_rub_nanos > risk.max_daily_loss_rub_nanos
+                && !risk.limits.is_empty()
+                && risk.limits.iter().all(|(id, limit)| allowed.contains(id)
+                    && limit.max_order_units > 0
+                    && limit.max_position_units > 0),
+            "invalid production cash risk scope"
+        );
+    }
+    Ok(())
+}
+
 /// Production spot execution with an explicit order scope.
 /// The reconciliation inventory must include every holding on the broker account.
 #[derive(Clone, Debug)]
@@ -2415,27 +2429,16 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                 )
             };
         let broker = &config.reconciliation;
-        let mut scope = HashSet::from([config.instrument]);
-        anyhow::ensure!(
-            config
-                .additional_instruments
-                .iter()
-                .all(|instrument| scope.insert(*instrument)),
-            "duplicate production order instrument"
-        );
-        anyhow::ensure!(
-            broker.instruments.iter().all(|instrument| matches!(
-                instrument.manifest.family,
-                InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
-            )) && scope
-                .iter()
-                .all(|id| broker.instruments.iter().any(|instrument| instrument
-                    .manifest
-                    .mapping
-                    .instrument
-                    == *id)),
-            "production cash execution requires verified instruments and a matching order scope"
-        );
+        let scope = std::iter::once(config.instrument)
+            .chain(config.additional_instruments.iter().copied())
+            .collect::<Vec<_>>();
+        let inventory = broker
+            .instruments
+            .iter()
+            .map(|v| v.manifest.clone())
+            .collect::<Vec<_>>();
+        validate_production_scope(&inventory, &broker.broker_account, &scope, risk.as_ref())?;
+        let scope = scope.into_iter().collect::<HashSet<_>>();
 
         for bond in broker
             .instruments
@@ -2444,16 +2447,6 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
         {
             bond.production_bond_nominal()?;
         }
-        anyhow::ensure!(
-            broker
-                .instruments
-                .iter()
-                .filter(|row| row.manifest.family == InstrumentFamily::Bond
-                    && scope.contains(&row.manifest.mapping.instrument))
-                .count()
-                <= 1,
-            "the reported bond risk route supports one production bond per node"
-        );
         let owner = SandboxOrderClient::reopen_production(
             &broker.journal_path,
             &broker.broker_account,
@@ -2488,6 +2481,10 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
         "TBankProductionExecutionConfig"
     }
 
+    fn requires_live_risk_checks(&self) -> bool {
+        true
+    }
+
     fn requires_order_retention_on_command_timeout(&self) -> bool {
         true
     }
@@ -2495,6 +2492,10 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "production-node")]
+    use nautilus_common::enums::Environment;
+    #[cfg(feature = "production-node")]
+    use nautilus_live::{config::LiveRiskEngineConfig, node::LiveNode};
     use nautilus_model::{
         enums::{OrderSide, OrderType},
         identifiers::StrategyId,
@@ -2511,7 +2512,80 @@ mod tests {
             ReconciledSpotHistory,
         },
         order_journal::OrderJournal,
+        production_risk::CashPositionLimits,
+        provider::tests::manifest,
     };
+
+    #[cfg(feature = "production-node")]
+    #[rstest]
+    fn production_factory_rejects_unsafe_node_before_client_creation() {
+        for (environment, bypass, reconcile) in [
+            (Environment::Sandbox, false, true),
+            (Environment::Live, true, true),
+            (Environment::Live, false, false),
+        ] {
+            let config = TBankReconciliationConfig {
+                broker_account: "account".to_owned(),
+                token: "test-token".to_owned().into(),
+                journal_path: "unused".into(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![],
+            };
+            let result = LiveNode::builder(TraderId::from("TESTER-001"), environment)
+                .unwrap()
+                .add_exec_client(
+                    None,
+                    Box::new(TBankProductionExecutionFactory),
+                    Box::new(config),
+                )
+                .unwrap()
+                .with_risk_engine_config(LiveRiskEngineConfig {
+                    bypass,
+                    ..Default::default()
+                })
+                .with_reconciliation(reconcile)
+                .build();
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("requires live mode")
+            );
+        }
+    }
+
+    #[rstest]
+    fn production_scope_checks_account_inventory_and_profile_before_journal_access() {
+        let listing = manifest();
+        let id = listing.mapping.instrument;
+        let inventory = [listing];
+        let unknown = InstrumentId::from("OTHER.MOEX");
+        validate_production_scope(&inventory, "account", &[id], None).unwrap();
+        assert!(validate_production_scope(&inventory, "account", &[], None).is_err());
+        assert!(validate_production_scope(&inventory, "account", &[id, id], None).is_err());
+        assert!(validate_production_scope(&inventory, "account", &[unknown], None).is_err());
+        let mut profile = ProductionCashRisk {
+            broker_account: "account".to_owned(),
+            strategy_id: StrategyId::from("TEST-001"),
+            day_start_secs: 21 * 3600,
+            opening_equity_rub_nanos: 1000,
+            max_daily_loss_rub_nanos: 100,
+            limits: [(
+                id,
+                CashPositionLimits {
+                    max_order_units: 1,
+                    max_position_units: 1,
+                },
+            )]
+            .into(),
+        };
+        validate_production_scope(&inventory, "account", &[id], Some(&profile)).unwrap();
+        assert!(validate_production_scope(&inventory, "other", &[id], Some(&profile)).is_err());
+        profile.limits.get_mut(&id).unwrap().max_order_units = 0;
+        assert!(validate_production_scope(&inventory, "account", &[id], Some(&profile)).is_err());
+    }
 
     fn cancellation_batch() -> BatchCancelOrders {
         let client = ClientId::from("TBANK");

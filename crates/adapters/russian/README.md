@@ -1,5 +1,8 @@
 # Russian market integration (initial development)
 
+See the [native integration audit](PARITY.md) for the current component
+coverage, data configuration and production execution boundaries.
+
 Native Rust, using Nautilus network transport and model types. No OsEngine runtime,
 Python broker SDK, subprocess, or external trading engine is required.
 

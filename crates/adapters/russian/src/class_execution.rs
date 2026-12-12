@@ -37,7 +37,7 @@ use nautilus_model::{
     reports::{ExecutionMassStatus, FillCommission, PositionStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Quantity},
 };
-use rust_decimal::{Decimal, RoundingStrategy};
+use rust_decimal::Decimal;
 use serde_json::json;
 
 use crate::{
@@ -407,29 +407,6 @@ impl LifecyclePoll {
     }
 }
 
-async fn futures_margin(
-    client: &TBankClient,
-    scope: &ClassScope,
-) -> anyhow::Result<(Decimal, Decimal)> {
-    let raw = client
-        .post(
-            "InstrumentsService",
-            "GetFuturesMargin",
-            json!({
-                "instrumentId": scope.verified.manifest.mapping.uid,
-            }),
-        )
-        .await?;
-    let row = |key| live_instruments::money(&raw[key], Currency::RUB());
-    let buy = row("initialMarginOnBuy")?;
-    let sell = row("initialMarginOnSell")?;
-    anyhow::ensure!(
-        buy > Decimal::ZERO && sell > Decimal::ZERO,
-        "futures margin not supplied by broker"
-    );
-    Ok((buy, sell))
-}
-
 #[async_trait(?Send)]
 impl ExecutionClient for ClassExecutionClient {
     fn is_connected(&self) -> bool {
@@ -512,36 +489,12 @@ impl ExecutionClient for ClassExecutionClient {
             .write()
             .map_err(|_| anyhow::anyhow!("bond reference lock poisoned"))? =
             self.scope.verified.clone();
-        let margin_ratio = if self.scope.verified.manifest.family == InstrumentFamily::Future {
-            let (buy, sell) = futures_margin(&self.client, &self.scope).await?;
-            let mapping = &self.scope.verified.manifest.mapping;
-            let quote = self
-                .client
-                .order_book(mapping, 1)
-                .await?
-                .quote
-                .context("no futures quote for margin")?;
-            let terms = self
-                .scope
-                .book
-                .resolve(mapping.instrument, clock(), clock())?;
-            let notional = terms.money.consideration(
-                quote.bid_price.as_decimal().abs(),
-                Decimal::from(mapping.lot_size),
-                QuantityUnit::Native,
-            )?;
-            let notional = Decimal::try_from_i128_with_scale(notional.amount_nanos, 9)?;
-            Some(
-                buy.max(sell)
-                    .checked_div(notional)
-                    .context("invalid futures margin ratio")?
-                    .round_dp_with_strategy(9, RoundingStrategy::ToPositiveInfinity),
-            )
-        } else {
-            None
-        };
-        let definition =
-            live_instruments::definition(&self.scope.verified, &self.scope.book, margin_ratio)?;
+        let definition = live_instruments::current_definition(
+            &self.client,
+            &self.scope.verified,
+            &self.scope.book,
+        )
+        .await?;
         self.scope.asset_wallet = definition.asset_wallet;
         let mut owner = self.owner.lock().await;
         let access = owner.account_access().await?;
@@ -982,7 +935,10 @@ async fn prepare(
                 9,
             )?,
             InstrumentFamily::Future => {
-                futures_margin(client, scope).await?.0 + notional * Decimal::new(5, 4)
+                live_instruments::futures_margin(client, &scope.verified)
+                    .await?
+                    .0
+                    + notional * Decimal::new(5, 4)
             }
             _ => notional + notional * Decimal::new(5, 4),
         };

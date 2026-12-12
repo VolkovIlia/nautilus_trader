@@ -97,6 +97,13 @@ pub trait ExecutionClientFactory: Debug {
     /// Returns the supported configuration type name for this factory.
     fn config_type(&self) -> &str;
 
+    /// Whether this factory requires live mode, risk checks and startup reconciliation.
+    ///
+    /// The node checks the final configuration before constructing the client.
+    fn requires_live_risk_checks(&self) -> bool {
+        false
+    }
+
     /// Returns whether the client requires orders to stay open after an in-flight command timeout.
     ///
     /// A live node checks this requirement before creating clients.
