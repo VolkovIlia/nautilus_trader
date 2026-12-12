@@ -43,6 +43,17 @@ pub enum MixedMark {
     Fx(FuturesFxMark),
 }
 
+/// Decomposition of dirty bond marks in reporting-currency nanounits.
+/// Pending sales carry negative clean and accrued components.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedBondValues {
+    pub settled_clean_nanos: i128,
+    pub settled_accrued_nanos: i128,
+    pub pending_clean_nanos: i128,
+    pub pending_accrued_nanos: i128,
+}
+
 /// Values are signed nanounits. Cash locks are not equity expenses.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +72,9 @@ pub struct MixedAccountSnapshot {
     /// Exact cash reserved by active foreign spot orders, in native currencies.
     pub foreign_cash_reserves: Vec<ExactMoney>,
     pub spot_value_nanos: i128,
+    /// Absent on historical checkpoints predating the component breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bond_values: Option<MixedBondValues>,
     pub settled_bond_value_nanos: i128,
     pub pending_bond_value_nanos: i128,
     pub pending_bond_cash_nanos: i128,
@@ -75,6 +89,23 @@ pub struct MixedAccountSnapshot {
     pub realized_nanos: i128,
     pub unrealized_nanos: i128,
     pub equity_nanos: i128,
+}
+
+impl MixedAccountSnapshot {
+    /// Check the marked dirty totals when the checkpoint provides their components.
+    #[must_use]
+    pub fn bond_values_reconcile(&self) -> bool {
+        self.bond_values.is_none_or(|values| {
+            values
+                .settled_clean_nanos
+                .checked_add(values.settled_accrued_nanos)
+                == Some(self.settled_bond_value_nanos)
+                && values
+                    .pending_clean_nanos
+                    .checked_add(values.pending_accrued_nanos)
+                    == Some(self.pending_bond_value_nanos)
+        })
+    }
 }
 
 fn add(dst: &mut i128, value: i128) -> anyhow::Result<()> {
@@ -240,7 +271,9 @@ pub fn value_account(
         .into_values()
         .filter(|reserve| reserve.amount_nanos != 0)
         .collect();
+    let mut bonds = MixedBondValues::default();
     let mut out = MixedAccountSnapshot {
+        bond_values: None,
         account,
         currency,
         revision: projection.revision(),
@@ -291,9 +324,19 @@ pub fn value_account(
                 );
                 let value = m
                     .bond
-                    .consideration(book, &m.quote, qty, QuantityUnit::Native)?
-                    .dirty()?;
-                add(&mut out.settled_bond_value_nanos, exact(value, currency)?)?;
+                    .consideration(book, &m.quote, qty, QuantityUnit::Native)?;
+                add(
+                    &mut bonds.settled_clean_nanos,
+                    exact(value.clean, currency)?,
+                )?;
+                add(
+                    &mut bonds.settled_accrued_nanos,
+                    exact(value.accrued, currency)?,
+                )?;
+                add(
+                    &mut out.settled_bond_value_nanos,
+                    exact(value.dirty()?, currency)?,
+                )?;
                 add(
                     &mut out.unrealized_nanos,
                     exact(m.bond.unrealized(book, &m.quote, position)?, currency)?,
@@ -371,17 +414,26 @@ pub fn value_account(
             fill.quote.trade_at <= m.quote.trade_at,
             "mark predates pending trade"
         );
-        let value = exact(
+        let mark_value =
             m.bond
-                .consideration(book, &m.quote, fill.delta.abs(), QuantityUnit::Native)?
-                .dirty()?,
-            currency,
-        )?;
-        let signed = if fill.delta > Decimal::ZERO {
-            value
-        } else {
-            sub(0, value)?
+                .consideration(book, &m.quote, fill.delta.abs(), QuantityUnit::Native)?;
+        let signed_value = |money| {
+            let value = exact(money, currency)?;
+            if fill.delta > Decimal::ZERO {
+                Ok(value)
+            } else {
+                sub(0, value)
+            }
         };
+        add(
+            &mut bonds.pending_clean_nanos,
+            signed_value(mark_value.clean)?,
+        )?;
+        add(
+            &mut bonds.pending_accrued_nanos,
+            signed_value(mark_value.accrued)?,
+        )?;
+        let signed = signed_value(mark_value.dirty()?)?;
         let consideration = exact(
             fill.quote
                 .consideration(book, fill.delta, QuantityUnit::Native)?
@@ -469,6 +521,7 @@ pub fn value_account(
     ] {
         add(&mut out.equity_nanos, value)?;
     }
+    out.bond_values = Some(bonds);
     Ok(out)
 }
 
@@ -829,6 +882,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(before.equity_nanos, money(1125).amount_nanos);
+        let mut with_accrual = marks(3);
+        let MixedMark::Bond(mark) = &mut with_accrual[0] else {
+            unreachable!()
+        };
+        mark.quote.accrued_per_bond = Decimal::new(125, 2);
+        let marked = value_account(
+            &projection,
+            &owner,
+            &book,
+            account,
+            currency,
+            &with_accrual,
+            3_u64.into(),
+            0,
+        )
+        .unwrap();
+        let components = marked.bond_values.unwrap();
+        assert_eq!(
+            components.pending_clean_nanos,
+            before.pending_bond_value_nanos
+        );
+        assert_eq!(components.pending_accrued_nanos, 1_250_000_000);
+        assert_eq!(
+            marked.pending_bond_value_nanos,
+            components.pending_clean_nanos + components.pending_accrued_nanos
+        );
+        assert_eq!(marked.equity_nanos, before.equity_nanos + 1_250_000_000);
+        assert_eq!(
+            marked.pending_bond_cash_nanos,
+            before.pending_bond_cash_nanos
+        );
+        assert_eq!(marked.collateral, before.collateral);
         assert_eq!(before.unsettled_variation_nanos, money(100).amount_nanos);
         assert_eq!(before.collateral.required, money(250));
         assert!(

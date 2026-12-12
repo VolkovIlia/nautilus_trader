@@ -42,6 +42,7 @@ use nautilus_model::{
     python::{
         account::margin_model::{margin_model_any_to_pyobject, pyobject_to_margin_model_any},
         data::PyNautilusDataType,
+        instruments::{instrument_any_to_pyobject, pyobject_to_instrument_any},
     },
     types::Currency,
 };
@@ -49,13 +50,17 @@ use nautilus_persistence::config::{DataCatalogConfig, StreamingConfig};
 use nautilus_portfolio::config::PortfolioConfig;
 use nautilus_risk::engine::config::RiskEngineConfig;
 use nautilus_trading::ImportableControllerConfig;
-use pyo3::{Bound, Py, PyAny, PyResult, Python, types::PyAnyMethods};
+use pyo3::{
+    Bound, Py, PyAny, PyResult, Python,
+    types::{PyAnyMethods, PyBytes, PyBytesMethods, PyInt},
+};
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::modules::{pyobject_to_simulation_module_any, simulation_module_any_to_pyobject};
 use crate::config::{
     BacktestDataConfig, BacktestEngineConfig, BacktestRunConfig, BacktestVenueConfig,
+    MixedStrategyResume,
 };
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -833,9 +838,13 @@ impl BacktestRunConfig {
         dispose_on_completion = None,
         start = None,
         end = None,
+        mixed_strategy = None,
+        mixed_checkpoint_at = None,
+        mixed_resume = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
+        py: Python<'_>,
         venues: Vec<BacktestVenueConfig>,
         data: Vec<BacktestDataConfig>,
         engine: Option<BacktestEngineConfig>,
@@ -853,10 +862,41 @@ impl BacktestRunConfig {
             imports = ("datetime", "pandas as pd")
         ))]
         end: Option<Py<PyAny>>,
+        mixed_strategy: Option<(String, Vec<Py<PyAny>>)>,
+        mixed_checkpoint_at: Option<u64>,
+        mixed_resume: Option<(Bound<'_, PyBytes>, String, u64)>,
     ) -> pyo3::PyResult<Self> {
         let start = timestamp_from_python(start)?;
         let end = timestamp_from_python(end)?;
+        let mixed_strategy = if let Some((json, instruments)) = mixed_strategy {
+            if json.len() > 128 * 1024 * 1024 || instruments.len() > 4096 {
+                return Err(to_pyvalue_err("mixed strategy input size limit exceeded"));
+            }
+            let replay = serde_json::from_str(&json).map_err(to_pyvalue_err)?;
+            let definitions = instruments
+                .into_iter()
+                .map(|obj| pyobject_to_instrument_any(py, obj))
+                .collect::<PyResult<Vec<_>>>()?;
+            Some((replay, definitions))
+        } else {
+            None
+        };
+        let mixed_resume = if let Some((checkpoint, digest, revision)) = mixed_resume {
+            if checkpoint.as_bytes().len() > 1536 * 1024 * 1024 {
+                return Err(to_pyvalue_err("mixed checkpoint size limit exceeded"));
+            }
+            Some(MixedStrategyResume {
+                checkpoint: checkpoint.as_bytes().into(),
+                digest,
+                revision,
+            })
+        } else {
+            None
+        };
         Self::builder()
+            .maybe_mixed_strategy(mixed_strategy)
+            .maybe_mixed_checkpoint_at(mixed_checkpoint_at.map(UnixNanos::from))
+            .maybe_mixed_resume(mixed_resume)
             .venues(venues)
             .data(data)
             .maybe_engine(engine)
@@ -868,6 +908,39 @@ impl BacktestRunConfig {
             .maybe_end(end)
             .build()
             .map_err(config_error_to_pyvalue_err)
+    }
+
+    #[getter]
+    #[pyo3(name = "mixed_strategy")]
+    fn py_mixed_strategy(&self, py: Python<'_>) -> PyResult<Option<(String, Vec<Py<PyAny>>)>> {
+        let Some((replay, definitions)) = self.mixed_strategy() else {
+            return Ok(None);
+        };
+        let json = serde_json::to_string(replay).map_err(to_pyvalue_err)?;
+        let instruments = definitions
+            .iter()
+            .cloned()
+            .map(|definition| instrument_any_to_pyobject(py, definition))
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(Some((json, instruments)))
+    }
+
+    #[getter]
+    #[pyo3(name = "mixed_checkpoint_at")]
+    fn py_mixed_checkpoint_at(&self) -> Option<u64> {
+        self.mixed_checkpoint_at().map(|at| at.as_u64())
+    }
+
+    #[getter]
+    #[pyo3(name = "mixed_resume")]
+    fn py_mixed_resume<'py>(&self, py: Python<'py>) -> Option<(Bound<'py, PyBytes>, String, u64)> {
+        self.mixed_resume().map(|resume| {
+            (
+                PyBytes::new(py, &resume.checkpoint),
+                resume.digest.clone(),
+                resume.revision,
+            )
+        })
     }
 
     #[getter]
@@ -933,6 +1006,12 @@ fn timestamp_from_python(value: Option<Py<PyAny>>) -> PyResult<Option<UnixNanos>
     value
         .map(|value| {
             Python::attach(|py| {
+                if value.bind(py).is_exact_instance_of::<PyInt>()
+                    && let Ok(nanos) = value.extract::<u64>(py)
+                    && i64::try_from(nanos).is_ok()
+                {
+                    return Ok(UnixNanos::from(nanos));
+                }
                 py.import("nautilus_trader.core.datetime")?
                     .getattr("dt_to_unix_nanos")?
                     .call1((value,))?

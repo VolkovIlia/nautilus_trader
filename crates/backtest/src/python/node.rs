@@ -106,6 +106,19 @@ impl BacktestNode {
         self.run().map_err(to_pyruntime_err)
     }
 
+    /// Take a requested strategy checkpoint and digest once, if its boundary was reached.
+    #[pyo3(name = "take_mixed_strategy_checkpoint")]
+    fn py_take_mixed_strategy_checkpoint<'py>(
+        &mut self,
+        py: Python<'py>,
+        run_config_id: &str,
+    ) -> PyResult<Option<(Bound<'py, pyo3::types::PyBytes>, String)>> {
+        Ok(self
+            .require_engine_mut(run_config_id)?
+            .take_mixed_strategy_checkpoint()
+            .map(|(bytes, digest)| (pyo3::types::PyBytes::new(py, &bytes), digest)))
+    }
+
     /// Disposes all engines and releases resources.
     /// Subsequent calls to `run()` or `build()`
     /// return an error; create a new node to run again.

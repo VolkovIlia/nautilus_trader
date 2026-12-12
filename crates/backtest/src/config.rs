@@ -15,7 +15,7 @@
 
 //! Configuration types for the backtest engine, venues, data, and run parameters.
 
-use std::time::Duration;
+use std::{fmt::Debug, time::Duration};
 
 use ahash::AHashMap;
 use nautilus_common::{
@@ -41,6 +41,7 @@ use nautilus_model::{
     data::{BarSpecification, BarType, NautilusDataType},
     enums::{AccountType, BookType, OmsType, OtoTriggerMode},
     identifiers::{ClientId, InstrumentId, TraderId, Venue},
+    instruments::InstrumentAny,
     types::{Currency, Money},
 };
 #[cfg(feature = "streaming")]
@@ -54,7 +55,9 @@ use nautilus_trading::ImportableControllerConfig;
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
-use crate::modules::{SimulationModuleAny, SimulationModuleHandle};
+use crate::modules::{
+    SimulationModuleAny, SimulationModuleHandle, dated_mixed::MixedStrategyReplayConfig,
+};
 
 pub(crate) const MAX_BACKTEST_CHUNK_SIZE: usize = 1_000_000;
 
@@ -1189,6 +1192,23 @@ impl BacktestDataConfig {
     }
 }
 
+/// A saved strategy boundary. The digest and revision must come from trusted storage.
+#[derive(Clone)]
+pub struct MixedStrategyResume {
+    pub checkpoint: std::sync::Arc<[u8]>,
+    pub digest: String,
+    pub revision: u64,
+}
+
+impl Debug for MixedStrategyResume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(MixedStrategyResume))
+            .field("revision", &self.revision)
+            .field("checkpoint_len", &self.checkpoint.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Represents the configuration for one specific backtest run.
 /// This includes a backtest engine with its actors and strategies, with the external inputs of venues and data.
 #[derive(Clone, Debug, bon::Builder)]
@@ -1205,6 +1225,12 @@ pub struct BacktestRunConfig {
     /// The unique identifier for this run configuration.
     #[builder(default = UUID4::new().to_string())]
     id: String,
+    /// Scheduled financial venue with its complete native instrument inventory.
+    mixed_strategy: Option<(MixedStrategyReplayConfig, Vec<InstrumentAny>)>,
+    /// Capture after settlement at this scheduled timestamp.
+    mixed_checkpoint_at: Option<UnixNanos>,
+    /// Resume at the run start instead of initializing the opening wallet.
+    mixed_resume: Option<MixedStrategyResume>,
     /// The venue configurations for the backtest run.
     venues: Vec<BacktestVenueConfig>,
     /// The data configurations for the backtest run.
@@ -1255,8 +1281,48 @@ impl BacktestRunConfig {
     pub fn validate(&self) -> ConfigResult<()> {
         let mut errors = ConfigErrorCollector::new();
 
-        if self.venues.is_empty() {
-            errors.push(ConfigError::empty_field("venues"));
+        if let Some((_, definitions)) = &self.mixed_strategy {
+            errors.check(
+                self.venues.is_empty() && self.data.is_empty() && self.chunk_size.is_none(),
+                ConfigError::invalid_value(
+                    "mixed_strategy",
+                    "scheduled replay owns its venue and data and requires one-shot execution",
+                ),
+            );
+            errors.check(
+                (1..=4096).contains(&definitions.len()),
+                ConfigError::range(
+                    "mixed_strategy",
+                    "expected 1 to 4096 instrument definitions",
+                ),
+            );
+            errors.check(
+                matches!((self.start, self.end), (Some(start), Some(end)) if !start.is_zero() && start < end),
+                ConfigError::invalid_value("mixed_strategy", "explicit positive start and later end required"),
+            );
+
+            if let Some(at) = self.mixed_checkpoint_at {
+                errors.check(
+                    self.mixed_resume.is_none()
+                        && self.start.is_some_and(|start| start <= at)
+                        && self.end.is_some_and(|end| at <= end),
+                    ConfigError::invalid_value(
+                        "mixed_checkpoint_at",
+                        "expected a boundary within a fresh run",
+                    ),
+                );
+            }
+        } else {
+            if self.venues.is_empty() {
+                errors.push(ConfigError::empty_field("venues"));
+            }
+            errors.check(
+                self.mixed_checkpoint_at.is_none() && self.mixed_resume.is_none(),
+                ConfigError::invalid_value(
+                    "mixed_strategy",
+                    "checkpointing requires a scheduled strategy",
+                ),
+            );
         }
 
         if let (Some(start), Some(end)) = (self.start, self.end) {
@@ -1282,6 +1348,21 @@ impl BacktestRunConfig {
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    #[must_use]
+    pub fn mixed_strategy(&self) -> Option<&(MixedStrategyReplayConfig, Vec<InstrumentAny>)> {
+        self.mixed_strategy.as_ref()
+    }
+
+    #[must_use]
+    pub fn mixed_checkpoint_at(&self) -> Option<UnixNanos> {
+        self.mixed_checkpoint_at
+    }
+
+    #[must_use]
+    pub fn mixed_resume(&self) -> Option<&MixedStrategyResume> {
+        self.mixed_resume.as_ref()
     }
 
     #[must_use]

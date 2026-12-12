@@ -1939,7 +1939,11 @@ mod model_tests {
             identifiers::{InstrumentId, PositionId, StrategyId, Symbol},
             instruments::{Bond, Equity, FuturesContract, OptionContract},
         };
-        use nautilus_portfolio::{bond::BondMark, futures::FuturesMark, mixed::MixedMark};
+        use nautilus_portfolio::{
+            bond::BondMark,
+            futures::FuturesMark,
+            mixed::{MixedAccountSnapshot, MixedMark},
+        };
         use nautilus_trading::python::strategy::PyStrategy;
         use rust_decimal::Decimal;
 
@@ -2306,6 +2310,17 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
             assert_eq!(final_sample["equity_nanos"], "1121000000000");
             assert_eq!(final_sample["required_collateral_nanos"], "150000000000");
             assert_eq!(final_sample["settled_bond_value_nanos"], "105000000000");
+            assert_eq!(final_sample["settled_bond_clean_nanos"], "100000000000");
+            assert_eq!(final_sample["settled_bond_accrued_nanos"], "5000000000");
+            let mut sample = engine.0.mixed_run_reports().remove(0).samples.remove(1);
+            let mut legacy = serde_json::to_value(&sample).unwrap();
+            legacy.as_object_mut().unwrap().remove("bond_values");
+            let restored: MixedAccountSnapshot = serde_json::from_value(legacy).unwrap();
+            assert!(restored.bond_values.is_none());
+            assert_eq!(restored.equity_nanos, sample.equity_nanos);
+            assert!(sample.bond_values_reconcile());
+            sample.settled_bond_value_nanos += 1;
+            assert!(!sample.bond_values_reconcile());
             assert_eq!(final_sample["premium_option_value_nanos"], "25000000000");
             assert_eq!(report["performance"]["pnl_nanos"], "121000000000");
             let (checkpoint, digest) = engine.py_take_mixed_strategy_checkpoint(py).unwrap();
@@ -2349,6 +2364,7 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
                 contract.into_py_any(py).unwrap(),
                 option_contract.into_py_any(py).unwrap(),
             ];
+            globals.set_item("definitions", &definitions).unwrap();
             recovered
                 .py_run_recovered_mixed_strategy_json(
                     py,
@@ -2381,6 +2397,84 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
                 fills
             );
             recovered.py_dispose();
+            globals
+                .set_item("BacktestNode", py.get_type::<crate::node::BacktestNode>())
+                .unwrap();
+            globals
+                .set_item(
+                    "BacktestRunConfig",
+                    py.get_type::<crate::config::BacktestRunConfig>(),
+                )
+                .unwrap();
+            globals.set_item("config_json", &config_json).unwrap();
+            globals.set_item("expected", wire.to_string()).unwrap();
+            globals.set_item("expected_fills", fills).unwrap();
+            py.run(
+                c_str!(
+                    r#"
+import json
+
+def scheduled_node(name, start, **kwargs):
+    config = BacktestRunConfig(
+        id=name, venues=[], data=[], start=start, end=10, raise_exception=True,
+        mixed_strategy=(config_json, definitions), **kwargs,
+    )
+    replay, inventory = config.mixed_strategy
+    assert json.loads(replay) == json.loads(config_json)
+    assert [inst.id for inst in inventory] == [inst.id for inst in definitions]
+    node = BacktestNode([config])
+    node.build()
+    strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+    node.add_strategy(name, strategy)
+    return node, strategy
+
+def check_scheduled(node, strategy, name):
+    result, = node.run()
+    assert result.run_config_id == name
+    assert json.loads(result.summary["mixed_run_reports_json"]) == json.loads(expected)
+    assert strategy.fills == expected_fills
+
+for invalid_config in (
+    {"chunk_size": 1},
+    {"mixed_checkpoint_at": 11},
+    {"mixed_checkpoint_at": 4, "mixed_resume": (b"", "", 0)},
+):
+    try:
+        BacktestRunConfig(
+            venues=[], data=[], start=1, end=10,
+            mixed_strategy=(config_json, definitions), **invalid_config,
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("incompatible scheduled run accepted")
+
+node, fresh = scheduled_node("mixed", 1, mixed_checkpoint_at=4)
+assert node.configs[0].mixed_checkpoint_at == 4
+check_scheduled(node, fresh, "mixed")
+saved, fingerprint = node.take_mixed_strategy_checkpoint("mixed")
+assert node.take_mixed_strategy_checkpoint("mixed") is None
+revision = json.loads(saved)["revision"]
+resume = (saved, fingerprint, revision)
+node, restored = scheduled_node("resume", 4, mixed_resume=resume)
+assert node.configs[0].mixed_resume == resume
+check_scheduled(node, restored, "resume")
+
+node, invalid = scheduled_node("corrupted", 4, mixed_resume=(saved + b"x", fingerprint, revision))
+try:
+    node.run()
+except RuntimeError as exc:
+    assert "digest mismatch" in str(exc)
+else:
+    raise AssertionError("corrupt checkpoint accepted")
+finally:
+    node.dispose()
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
         });
     }
 

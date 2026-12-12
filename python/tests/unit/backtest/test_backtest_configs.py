@@ -991,6 +991,28 @@ def test_data_config_repr_redacts_storage_option_values() -> None:
     assert 'fs_rust_storage_options: Some({"aws_secret_access_key": <redacted>})' in result
 
 
+def test_run_config_rejects_mixed_checkpoint_without_scheduled_venue() -> None:
+    """
+    Reject saved strategy state on a conventional simulated venue.
+    """
+    venue = BacktestVenueConfig(
+        name="SIM",
+        oms_type=OmsType.HEDGING,
+        account_type=AccountType.MARGIN,
+        starting_balances=["1_000_000 USD"],
+    )
+
+    config = BacktestRunConfig(venues=[venue], data=[])
+    assert config.mixed_strategy is None
+    assert config.mixed_checkpoint_at is None
+    assert config.mixed_resume is None
+
+    with pytest.raises(ValueError, match="mixed_strategy"):
+        BacktestRunConfig(venues=[venue], data=[], mixed_checkpoint_at=10)
+    with pytest.raises(ValueError, match="mixed_strategy"):
+        BacktestRunConfig(venues=[venue], data=[], mixed_resume=(b"checkpoint", "digest", 1))
+
+
 def test_run_config_auto_id() -> None:
     """
     Test run config auto id.

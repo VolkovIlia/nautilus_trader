@@ -1013,6 +1013,7 @@ impl MixedRunReport {
                     .samples
                     .iter()
                     .all(|sample| sample.account == self.account
+                        && sample.bond_values_reconcile()
                         && sample.currency == first.currency)
                 && self
                     .samples

@@ -16,9 +16,9 @@ Venue-specific products and order semantics require their own broker evidence.
 | DataClient         | [TBankDataClientFactory](src/data.rs) publishes verified instruments at connect and answers current instrument requests. Bars, L2 snapshots and quotes use the native data channel.       | Add definition updates, push status, trades with source identity semantics, index streams and continuous candle repair. The public trade feed lacks stable venue trade IDs.                              |
 | ExecutionClient    | [Cash client](src/execution_client.rs) supports scoped submission, limited replacement, cancellation and recovery. [Other products](src/class_execution.rs) have narrower sandbox routes. | Exercise partial fills and command timeouts with multiple open instruments. Complete standard lists, amendments and independent historical reports. Prove simultaneous account recovery across families. |
 | BacktestEngine     | [Engine](../../backtest/src/engine.rs) hosts settlement, clearing and mixed strategy routes. Equity replay uses the ordinary simulated exchange.                                          | Make dated instruments selectable through the normal venue setup. Verify partials, matching, clearing, expiry and corrections without caller-managed cash writers.                                       |
-| BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs.                                                               | Expose equivalent dated economics and checkpoints through node configuration and run the same portfolio across folds.                                                                                    |
+| BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs.                                                               | Validate the scheduled strategy across research folds and support catalog-driven streaming of dated inputs.                                                                                              |
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
-| Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) has dated valuations and isolated financial routes.                                                                                         | Supply dated marks to normal reports, including clean and dirty bond prices. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                   |
+| Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) has dated valuations and isolated financial routes.                                                                                         | Extend the dated bond breakdown from backtest results to live reports. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                         |
 | Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) handles historical and forward bars. The supervised broker example retains lifecycle and probe hooks.                     | Run identical strategy configuration apart from clock, data, account and execution bindings on all three environments. Include open orders and positions across restart.                                 |
 | OrderEmulator      | [Native emulator](../../execution/src/order_emulator/emulator.rs) is available in the platform. [Order admission](src/orders.rs) restricts unsupported flags.                             | Prove local trigger, release, cancellation, OCO and restart through the ordinary risk and execution channels. Never forward a local trigger as a broker market order before release.                     |
 | LiveNode           | Native data and execution factories are registered for Rust and Python. Production requires live mode, risk checks and startup reconciliation.                                            | Verify long-running operation on the candidate build, resubscription, shared persistent state and account recovery under real failure conditions.                                                        |
@@ -56,6 +56,55 @@ A reconnect fetches new references. Archived definitions can be rebuilt with
 `provider.load_reference(id, response_json, observed_at_ns)` at the recorded
 observation time. Futures require a current margin observation and cannot be
 reconstructed through this archived method.
+
+## Scheduled financial backtests
+
+Pass a `MixedStrategyReplayConfig` and native instruments to the Rust
+`BacktestRunConfig` builder with `.mixed_strategy((replay, definitions))`.
+Python accepts the same versioned configuration as JSON and a list of native
+instruments. The schedule supplies depth, fees, terms, settlement evidence,
+clearing and portfolio marks. Use explicit nanosecond boundaries and one
+strategy matching the configured ID. The scheduled venue owns the wallet,
+so leave the catalog and ordinary venue lists empty and disable chunking.
+
+```python
+import json
+
+from nautilus_trader.backtest import BacktestNode
+from nautilus_trader.backtest import BacktestRunConfig
+
+config = BacktestRunConfig(
+    venues=[],
+    data=[],
+    start=start_ns,
+    end=end_ns,
+    mixed_strategy=(replay_json, instruments),
+    mixed_checkpoint_at=boundary_ns,
+    raise_exception=True,
+)
+node = BacktestNode([config])
+node.build()
+node.add_strategy(config.id, strategy)
+(result,) = node.run()
+report = json.loads(result.summary["mixed_run_reports_json"])
+saved = node.take_mixed_strategy_checkpoint(config.id)
+```
+
+Check each account's completion, failure and default fields. The report
+stores monetary nanounits as decimal strings. Settled and pending dirty bond
+values each include their clean and accrued components. Pending cash is the
+separate contractual obligation. Earlier checkpoints without a breakdown
+report null components. The same summary is available from the engine.
+
+Choose a scheduled timestamp after settlement for capture. An unreached
+timestamp returns `None`. Persist the checkpoint bytes and retain the digest,
+revision and timestamp independently. For a fresh node use the same replay,
+inventory, trader and strategy ID, set `start` to the captured timestamp,
+omit `mixed_checkpoint_at` and pass `mixed_resume=(checkpoint, digest, revision)`.
+Rust accepts `MixedStrategyResume` and exposes the captured bytes and digest
+on the engine. Implement strategy save and load hooks and restore future
+timers and subscriptions at startup. The current strategy route supports
+explicit-position GTD limits. It requires the scheduled input schema.
 
 ## Exchange sessions
 

@@ -1327,6 +1327,29 @@ impl BacktestEngine {
         result
     }
 
+    #[cfg(feature = "streaming")]
+    pub(crate) fn resume_configured_mixed_strategy(
+        &mut self,
+        resume: &crate::config::MixedStrategyResume,
+        at: UnixNanos,
+        end: UnixNanos,
+        run_config_id: String,
+    ) -> anyhow::Result<()> {
+        let runtime = self
+            .mixed_strategy_runtime
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("missing configured mixed strategy runtime"))?;
+        self.run_recovered_mixed_strategy(
+            &runtime,
+            &resume.checkpoint,
+            &resume.digest,
+            resume.revision,
+            at,
+            end,
+            Some(run_config_id),
+        )
+    }
+
     /// Request an in-memory strategy checkpoint at an exact scheduled replay
     /// boundary. Capture occurs after settlement, samples and notification delivery.
     /// A timestamp that is never reached produces no checkpoint.
@@ -3203,7 +3226,12 @@ impl BacktestEngine {
     #[must_use]
     pub fn get_result(&self) -> BacktestResult {
         let stats = self.kernel.portfolio.borrow().statistics();
-        self.build_result(stats)
+        let mut result = self.build_result(stats);
+
+        if let Err(e) = self.attach_mixed_reports(&mut result) {
+            log::error!("Cannot include mixed financial reports: {e:#}");
+        }
+        result
     }
 
     /// Returns the result from the last run with checked portfolio statistics.
@@ -3213,7 +3241,22 @@ impl BacktestEngine {
     /// Returns an error if [`nautilus_portfolio::Portfolio::try_analyzer`] fails.
     pub fn try_get_result(&self) -> anyhow::Result<BacktestResult> {
         let analyzer = self.kernel.portfolio.borrow().try_analyzer()?;
-        Ok(self.build_result(analyzer.statistics()))
+        let mut result = self.build_result(analyzer.statistics());
+        self.attach_mixed_reports(&mut result)?;
+        Ok(result)
+    }
+
+    fn attach_mixed_reports(&self, result: &mut BacktestResult) -> anyhow::Result<()> {
+        let reports = self.mixed_run_reports();
+
+        if !reports.is_empty() {
+            let value = crate::result::mixed_reports_json(&reports)?;
+            result.summary.insert(
+                "mixed_run_reports_json".to_owned(),
+                serde_json::to_string(&value)?,
+            );
+        }
+        Ok(())
     }
 
     fn build_result(&self, stats: PortfolioStatistics) -> BacktestResult {

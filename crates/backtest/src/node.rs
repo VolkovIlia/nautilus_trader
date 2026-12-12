@@ -324,6 +324,15 @@ fn build_engine(
     let engine_config = config.engine().clone();
     let mut engine = BacktestEngine::new(engine_config)?;
 
+    if let Some((replay, definitions)) = config.mixed_strategy() {
+        engine.add_mixed_strategy_replay(replay.clone(), definitions.clone())?;
+
+        if let Some(at) = config.mixed_checkpoint_at() {
+            engine.request_mixed_strategy_checkpoint(at)?;
+        }
+        return Ok(engine);
+    }
+
     for venue_config in config.venues() {
         let sim_config = venue_config.to_simulated()?;
         engine.add_venue(sim_config)?;
@@ -452,6 +461,26 @@ fn run_oneshot(
     config: &BacktestRunConfig,
     catalog_factories: &CatalogFactoryRegistry,
 ) -> anyhow::Result<()> {
+    if let Some((replay, _)) = config.mixed_strategy() {
+        anyhow::ensure!(
+            engine.kernel().trader.borrow().strategy_ids() == [replay.strategy_id],
+            "scheduled mixed replay requires its configured strategy"
+        );
+    }
+
+    if let Some(resume) = config.mixed_resume() {
+        return engine.resume_configured_mixed_strategy(
+            resume,
+            config
+                .start()
+                .ok_or_else(|| anyhow::anyhow!("missing recovery start"))?,
+            config
+                .end()
+                .ok_or_else(|| anyhow::anyhow!("missing recovery end"))?,
+            config.id().to_owned(),
+        );
+    }
+
     for data_config in config.data() {
         let data = load_data(data_config, config.start(), config.end(), catalog_factories)?;
         if data.is_empty() {
