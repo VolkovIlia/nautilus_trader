@@ -121,6 +121,14 @@ exchange book times out, a confirmed break, closure or dealer session pauses
 retries until the status changes. Resumption requires a fresh acknowledgement
 and a consistent snapshot. No intervening book history is reconstructed.
 
+A locally released order requires a fresh `GetTradingStatus` response with
+the configured UID, an exchange trading phase, API access and permission for
+its order type. Production cash submissions and replacements use the same
+check. A dealer session, an unknown phase or an unavailable status prevents
+admission. Cancellation remains available. A status sample cannot guarantee
+the phase will remain unchanged until the broker receives the order.
+Ordinary sandbox submissions keep their existing admission policy.
+
 ## Local conditional orders
 
 Use the standard strategy order factory. For example, submit

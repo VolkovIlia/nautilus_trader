@@ -27,7 +27,7 @@ use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_live::task::{TaskGroup, TaskSpawner};
 use nautilus_model::{
     accounts::{Account, AccountAny, CashAccount, MarginAccount},
-    enums::{AccountType, OmsType, OrderSide, PositionSide},
+    enums::{AccountType, OmsType, OrderSide, OrderStatus, PositionSide},
     events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted},
     financial::{DatedTerms, QuantityUnit, TermsBook},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue},
@@ -680,6 +680,7 @@ impl ExecutionClient for ClassExecutionClient {
             .context("native class account missing")?;
         let order = cache.try_order_owned(&cmd.client_order_id)?;
         crate::orders::resolve_local_release(&mut cmd, &order)?;
+        let released = order.status() == OrderStatus::Released;
         anyhow::ensure!(
             cache.client_id(&cmd.client_order_id) == Some(&self.id)
                 && order.instrument_id() == cmd.instrument_id
@@ -730,25 +731,32 @@ impl ExecutionClient for ClassExecutionClient {
                             .all(|balance| native_cash.get(&balance.currency) == Some(balance)),
                     "native custody or wallets changed before class submission"
                 );
-                prepare(&client, &owner, &scope, &cmd, &cut).await
+                prepare(&client, &owner, &scope, &cmd, &cut, released).await
             }
             .await;
+            let deny = || {
+                let at = clock();
+                let event = OrderDenied::new(
+                    cmd.trader_id,
+                    cmd.strategy_id,
+                    cmd.instrument_id,
+                    cmd.client_order_id,
+                    "T-Bank class admission refused".into(),
+                    UUID4::new(),
+                    at,
+                    at,
+                );
+                send(&sender, ExecutionEvent::Order(OrderEventAny::Denied(event)))
+            };
             let order = match prepared {
                 Ok(order) => order,
                 Err(e) => {
                     log::warn!("T-Bank class admission withheld: {e:#}");
-                    let at = clock();
-                    let event = OrderDenied::new(
-                        cmd.trader_id,
-                        cmd.strategy_id,
-                        cmd.instrument_id,
-                        cmd.client_order_id,
-                        "T-Bank class admission refused".into(),
-                        UUID4::new(),
-                        at,
-                        at,
-                    );
-                    let _ = sender.send(ExecutionEvent::Order(OrderEventAny::Denied(event)));
+
+                    if let Err(delivery_error) = deny() {
+                        ready.store(false, Ordering::Release);
+                        log::warn!("T-Bank class denial delivery failed: {delivery_error:#}");
+                    }
                     return;
                 }
             };
@@ -773,6 +781,9 @@ impl ExecutionClient for ClassExecutionClient {
                     })
                     .await
                 {
+                    if e.is::<crate::production_risk::AdmissionDenied>() {
+                        return deny();
+                    }
                     log::warn!("T-Bank class submission needs recovery: {e:#}");
                 }
                 publish_order(&client, &mut owner, &scope, account, id, request, &sender).await
@@ -854,6 +865,7 @@ async fn prepare(
     scope: &ClassScope,
     command: &SubmitOrder,
     cut: &ClassCut,
+    released: bool,
 ) -> anyhow::Result<PreparedOrder> {
     anyhow::ensure!(
         owner
@@ -867,11 +879,6 @@ async fn prepare(
         .verify_instrument(&scope.verified.manifest, &scope.book)
         .await?;
     let mapping = &verified.manifest.mapping;
-    let status = client.trading_status(mapping).await?;
-    anyhow::ensure!(
-        status.api_trading && status.limit_orders,
-        "broker limit orders unavailable"
-    );
     let at = clock();
     let terms = scope.book.resolve(mapping.instrument, at, at)?;
     let order = PreparedOrder::from_command(
@@ -949,6 +956,15 @@ async fn prepare(
         owner.active_requests().await?.is_empty(),
         "broker inventory changed before class submission"
     );
+    let status = client.trading_status(mapping).await?;
+    if released {
+        status.require_exchange_order(order.instruction())?;
+    } else {
+        anyhow::ensure!(
+            status.api_trading && status.limit_orders,
+            "broker limit orders unavailable"
+        );
+    }
     Ok(order)
 }
 

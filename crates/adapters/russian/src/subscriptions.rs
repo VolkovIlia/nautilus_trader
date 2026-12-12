@@ -443,7 +443,7 @@ fn publish(
 
 // These are exchange observations. Dealer liquidity and broker permissions
 // cannot establish that the exchange is trading.
-fn exchange_action(status: &str) -> MarketStatusAction {
+pub(crate) fn exchange_action(status: &str) -> MarketStatusAction {
     match status {
         "SECURITY_TRADING_STATUS_NORMAL_TRADING"
         | "SECURITY_TRADING_STATUS_TRADING_AT_CLOSING_AUCTION_PRICE" => MarketStatusAction::Trading,

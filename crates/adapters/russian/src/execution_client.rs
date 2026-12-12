@@ -1017,7 +1017,7 @@ impl ExecutionClient for TBankReconciliationClient {
         let financial_source = self
             .financial_source
             .context("financial source unavailable")?;
-        let (local_positions, prior_orders, local_cash, fee_evidence) = {
+        let (local_positions, prior_orders, local_cash, fee_evidence, released) = {
             let owner = self
                 .inner
                 .try_lock()
@@ -1098,7 +1098,13 @@ impl ExecutionClient for TBankReconciliationClient {
                 mode.trader,
                 &prior_orders,
             )?;
-            (positions, prior_orders, local_cash, fee_evidence)
+            (
+                positions,
+                prior_orders,
+                local_cash,
+                fee_evidence,
+                order.status() == OrderStatus::Released,
+            )
         };
         let trader = mode.trader;
         let manifest = self
@@ -1145,6 +1151,7 @@ impl ExecutionClient for TBankReconciliationClient {
                         owner.verify_production_buy_cost(&order, broker_cash.free).await?;
                         financial_source.verify_inventory(owner.journal(), &after, false)?;
                         after.verify_positions(&local_positions)?;
+                        owner.verify_cash_session(&manifest.mapping,&order,released).await?;
                         anyhow::ensure!(health.is_healthy(),"private stream generation lost during admission");
                         Ok::<_,anyhow::Error>((order,after))
                     }.await;
@@ -1169,10 +1176,10 @@ impl ExecutionClient for TBankReconciliationClient {
                             .map_err(|_|anyhow::anyhow!("execution receiver closed"))
                     }).await;
                     if let Err(e)=result {
-                        if e.is::<crate::production_risk::AdmissionDenied>() {
+                        if let Some(reason) = e.downcast_ref::<crate::production_risk::AdmissionDenied>() {
                             let at=get_atomic_clock_realtime().get_time_ns();
                             let event=OrderDenied::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,
-                                cmd.client_order_id,"VALIDATION_FAILED: production cash risk denied".into(),
+                                cmd.client_order_id,format!("VALIDATION_FAILED: {reason}").into(),
                                 UUID4::new(),at,at);
                             sender.send(ExecutionEvent::Order(OrderEventAny::Denied(event)))
                                 .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;

@@ -1177,6 +1177,25 @@ impl SandboxOrderClient {
         Ok(())
     }
 
+    pub(crate) async fn verify_cash_session(
+        &self,
+        mapping: &crate::market::MarketMapping,
+        order: &PreparedOrder,
+        released: bool,
+    ) -> anyhow::Result<()> {
+        if released || self.client.environment() == Environment::Production {
+            anyhow::ensure!(
+                mapping.instrument == order.instrument() && mapping.uid == order.uid(),
+                "cash session mapping differs from prepared order"
+            );
+            self.client
+                .trading_status(mapping)
+                .await?
+                .require_exchange_order(order.instruction())?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn verify_production_buy_cost(
         &self,
         order: &PreparedOrder,
@@ -1261,18 +1280,17 @@ impl SandboxOrderClient {
         F: FnOnce(UnixNanos) -> anyhow::Result<()> + Send,
     {
         let at = now();
-        anyhow::ensure!(
-            max_age_ns > 0
-                && order.prepared_at() <= at
-                && at.as_u64() - order.prepared_at().as_u64() <= max_age_ns,
-            "stale prepared order"
-        );
+        (max_age_ns > 0
+            && order.prepared_at() <= at
+            && at.as_u64() - order.prepared_at().as_u64() <= max_age_ns)
+            .then_some(())
+            .context(crate::production_risk::AdmissionDenied::Stale)?;
 
         if self.client.environment() == Environment::Production {
             let (strategy, snapshot) =
                 admission.context("missing production admission snapshot")?;
             self.check_production_risk(strategy, &order, snapshot, max_age_ns)
-                .context(crate::production_risk::AdmissionDenied)?;
+                .context(crate::production_risk::AdmissionDenied::Risk)?;
         }
         let body = order.request_body()?;
         self.journal.admit_submit(order.clone())?;
@@ -1380,6 +1398,8 @@ impl SandboxOrderClient {
                     == std::collections::HashSet::from([target.to_string()]),
                 "broker inventory changed before production replacement"
             );
+            self.verify_cash_session(&manifest.mapping, &revised, false)
+                .await?;
             let now = now();
             anyhow::ensure!(
                 now >= at && now.as_u64() - at.as_u64() <= max_age_ns,
@@ -1713,6 +1733,25 @@ impl SandboxOrderClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stale_preparation_denies_before_any_durable_submission() {
+        let order = crate::orders::tests::prepared();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cash.journal");
+        let mut owner =
+            SandboxOrderClient::create(&path, order.account(), "fixture".to_owned().into(), 10)
+                .unwrap();
+        let err = owner
+            .submit_after_admission(order, 1, None, |_| panic!("unexpected admission"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<crate::production_risk::AdmissionDenied>(),
+            Some(crate::production_risk::AdmissionDenied::Stale)
+        ));
+        assert!(owner.journal().requests().is_empty());
+    }
 
     #[rstest::rstest]
     fn production_order_query_uses_the_broker_date_or_an_archived_utc_day() {

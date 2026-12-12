@@ -11,7 +11,7 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::{BookOrder, OrderBookDepth, QuoteTick},
-    enums::{OrderSide, RecordFlag},
+    enums::{MarketStatusAction, OrderSide, RecordFlag},
     identifiers::InstrumentId,
     types::{Price, Quantity},
 };
@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use crate::{
     BarMapping,
     common::segment,
+    orders::OrderInstruction,
     tbank::{Quotation, TBankClient, integer},
 };
 
@@ -151,6 +152,35 @@ pub struct TradingStatus {
     pub market_orders: bool,
     pub api_trading: bool,
     pub observed_at: UnixNanos,
+}
+
+impl TradingStatus {
+    // API permissions can remain true in a dealer session. An exchange
+    // trigger must not cross that boundary on its way to the broker.
+    pub(crate) fn require_exchange_order(
+        &self,
+        instruction: OrderInstruction,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            crate::subscriptions::exchange_action(&self.source_status)
+                == MarketStatusAction::Trading,
+            "exchange trading unavailable for {} ({})",
+            self.instrument,
+            self.source_status
+        );
+        let permitted = match instruction {
+            OrderInstruction::Market => self.market_orders,
+            OrderInstruction::LimitDay
+            | OrderInstruction::LimitIoc
+            | OrderInstruction::LimitFok => self.limit_orders,
+        };
+        anyhow::ensure!(
+            self.api_trading && permitted,
+            "broker order permission unavailable for {}",
+            self.instrument
+        );
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -504,6 +534,49 @@ mod tests {
 
     fn received() -> UnixNanos {
         try_datetime_to_unix_nanos("2025-02-03T07:00:01Z".parse().unwrap()).unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case("DEALER_NORMAL_TRADING", true, true, true, false, false)]
+    #[case("BREAK_IN_TRADING", true, true, true, false, false)]
+    #[case("SESSION_CLOSE", true, true, true, false, false)]
+    #[case("NOT_AVAILABLE_FOR_TRADING", true, true, true, false, false)]
+    #[case("DISCRETE_AUCTION", true, true, true, false, false)]
+    #[case("UNKNOWN", true, true, true, false, false)]
+    #[case("NORMAL_TRADING", false, true, true, false, false)]
+    #[case("NORMAL_TRADING", true, false, true, false, true)]
+    #[case("NORMAL_TRADING", true, true, false, true, false)]
+    #[case("TRADING_AT_CLOSING_AUCTION_PRICE", true, true, false, true, false)]
+    fn exchange_order_requires_confirmed_trading(
+        #[case] status: &str,
+        #[case] api_trading: bool,
+        #[case] limit_orders: bool,
+        #[case] market_orders: bool,
+        #[case] allow_limit: bool,
+        #[case] allow_market: bool,
+    ) {
+        let observed = TradingStatus {
+            instrument: mapping().instrument,
+            source_status: format!("SECURITY_TRADING_STATUS_{status}"),
+            limit_orders,
+            market_orders,
+            api_trading,
+            observed_at: received(),
+        };
+
+        for limit in [
+            OrderInstruction::LimitDay,
+            OrderInstruction::LimitIoc,
+            OrderInstruction::LimitFok,
+        ] {
+            assert_eq!(observed.require_exchange_order(limit).is_ok(), allow_limit);
+        }
+        assert_eq!(
+            observed
+                .require_exchange_order(OrderInstruction::Market)
+                .is_ok(),
+            allow_market
+        );
     }
 
     fn book() -> Value {

@@ -14,11 +14,17 @@ use serde::Deserialize;
 use crate::{accounts::AccountObservation, orders::PreparedOrder};
 
 #[derive(Debug)]
-pub(crate) struct AdmissionDenied;
+pub(crate) enum AdmissionDenied {
+    Stale,
+    Risk,
+}
 
 impl Display for AdmissionDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("production cash risk denied before journal admission")
+        match self {
+            Self::Stale => f.write_str("stale prepared order"),
+            Self::Risk => f.write_str("production cash risk denied before journal admission"),
+        }
     }
 }
 
