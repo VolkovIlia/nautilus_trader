@@ -1,6 +1,6 @@
 //! Owned, bounded T-Bank exchange snapshot subscriptions.
 //!
-//! Each consumer owns one fixed-depth server stream. Reconnect starts a new
+//! Each book consumer owns one fixed-depth server stream. Reconnect starts a new
 //! acknowledgement generation, never claims trade or book history recovery.
 //! Cancellation fences all subsequent publication for the released consumer.
 
@@ -12,16 +12,18 @@ use std::{
 
 use anyhow::Context;
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
-use nautilus_core::UnixNanos;
+use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::task::{TaskGroup, TaskRef};
 use nautilus_model::{
-    data::{BarType, Data},
+    data::{BarType, Data, InstrumentStatus},
+    enums::MarketStatusAction,
     identifiers::InstrumentId,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     BarMapping,
+    grpc::SnapshotTimeout,
     market::{MarketMapping, MarketSnapshot},
     market_stream::{MarketObservation, interval},
     tbank::TBankClient,
@@ -60,8 +62,16 @@ impl Publication {
         }
     }
 
-    fn gap(&mut self) -> Option<Duration> {
+    fn await_snapshot(&mut self) -> bool {
         if matches!(self.state, Readiness::Released | Readiness::Failed) {
+            return false;
+        }
+        self.state = Readiness::AwaitingSnapshot;
+        true
+    }
+
+    fn gap(&mut self) -> Option<Duration> {
+        if !self.await_snapshot() {
             return None;
         }
 
@@ -69,7 +79,6 @@ impl Publication {
             self.state = Readiness::Failed;
             return None;
         }
-        self.state = Readiness::AwaitingSnapshot;
         let delay = Duration::from_secs(1_u64 << self.reconnects);
         self.reconnects += 1;
         Some(delay)
@@ -130,9 +139,67 @@ pub(crate) struct Subscriptions {
     tasks: TaskGroup,
     streams: HashMap<(InstrumentId, Consumer), OwnedStream>,
     candles: HashMap<BarType, OwnedStream>,
+    statuses: HashMap<InstrumentId, OwnedStream>,
 }
 
 impl Subscriptions {
+    fn ensure_capacity(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.streams.len() + self.candles.len() + self.statuses.len() < MAX_STREAMS
+                && self.tasks.len() < MAX_STREAMS,
+            "stream capacity exhausted"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn subscribe_status(
+        &mut self,
+        client: TBankClient,
+        mapping: MarketMapping,
+        sender: EventSender<DataEvent>,
+    ) -> anyhow::Result<()> {
+        mapping.validate()?;
+        let id = mapping.instrument;
+
+        if self
+            .statuses
+            .get(&id)
+            .is_some_and(|prior| prior.task.is_active())
+        {
+            return Ok(());
+        }
+        self.unsubscribe_status(id);
+        self.ensure_capacity()?;
+        let cancel = self.tasks.cancellation_token();
+        let publication = Arc::new(Mutex::new(Publication::new()));
+        let task = self.tasks.spawn_named(
+            "tbank-instrument-status",
+            run_status(
+                client,
+                mapping,
+                sender,
+                cancel.clone(),
+                Arc::clone(&publication),
+            ),
+        )?;
+        self.statuses.insert(
+            id,
+            OwnedStream {
+                depth: 0,
+                cancel,
+                publication,
+                task,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn unsubscribe_status(&mut self, instrument: InstrumentId) {
+        if let Some(stream) = self.statuses.remove(&instrument) {
+            stream.release();
+        }
+    }
+
     pub(crate) fn subscribe(
         &mut self,
         client: TBankClient,
@@ -163,10 +230,7 @@ impl Subscriptions {
             prior.release();
             self.streams.remove(&key);
         }
-        anyhow::ensure!(
-            self.streams.len() + self.candles.len() < MAX_STREAMS && self.tasks.len() < MAX_STREAMS,
-            "stream capacity exhausted"
-        );
+        self.ensure_capacity()?;
         let cancel = self.tasks.cancellation_token();
         let publication = Arc::new(Mutex::new(Publication::new()));
         let task = self.tasks.spawn_named(
@@ -220,10 +284,7 @@ impl Subscriptions {
             // A gap requires explicit unsubscribe/backfill/resubscribe, not a silent retry.
             anyhow::bail!("candle session failed; repair history and release before resubscribing");
         }
-        anyhow::ensure!(
-            self.streams.len() + self.candles.len() < MAX_STREAMS && self.tasks.len() < MAX_STREAMS,
-            "stream capacity exhausted"
-        );
+        self.ensure_capacity()?;
         let cancel = self.tasks.cancellation_token();
         let publication = Arc::new(Mutex::new(Publication::new()));
         let task = self.tasks.spawn_named(
@@ -255,12 +316,22 @@ impl Subscriptions {
         }
     }
 
-    pub(crate) fn stop(&mut self) {
-        for stream in self.streams.values().chain(self.candles.values()) {
+    fn release_all(&mut self) {
+        for stream in self
+            .streams
+            .values()
+            .chain(self.candles.values())
+            .chain(self.statuses.values())
+        {
             stream.release();
         }
         self.streams.clear();
         self.candles.clear();
+        self.statuses.clear();
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.release_all();
         self.tasks.abort();
     }
 
@@ -275,11 +346,7 @@ impl Subscriptions {
     }
 
     pub(crate) async fn disconnect(&mut self) -> anyhow::Result<()> {
-        for stream in self.streams.values().chain(self.candles.values()) {
-            stream.release();
-        }
-        self.streams.clear();
-        self.candles.clear();
+        self.release_all();
         self.tasks.begin_shutdown();
         self.tasks
             .finish_shutdown(Duration::from_secs(1), Duration::from_secs(2))
@@ -374,6 +441,144 @@ fn publish(
     Ok(())
 }
 
+// These are exchange observations. Dealer liquidity and broker permissions
+// cannot establish that the exchange is trading.
+fn exchange_action(status: &str) -> MarketStatusAction {
+    match status {
+        "SECURITY_TRADING_STATUS_NORMAL_TRADING"
+        | "SECURITY_TRADING_STATUS_TRADING_AT_CLOSING_AUCTION_PRICE" => MarketStatusAction::Trading,
+        "SECURITY_TRADING_STATUS_BREAK_IN_TRADING" => MarketStatusAction::Pause,
+        "SECURITY_TRADING_STATUS_SESSION_CLOSE" => MarketStatusAction::Close,
+        "SECURITY_TRADING_STATUS_OPENING_PERIOD" => MarketStatusAction::PreOpen,
+        "SECURITY_TRADING_STATUS_CLOSING_PERIOD" => MarketStatusAction::PreClose,
+        "SECURITY_TRADING_STATUS_OPENING_AUCTION_PERIOD"
+        | "SECURITY_TRADING_STATUS_DARK_POOL_AUCTION"
+        | "SECURITY_TRADING_STATUS_CLOSING_AUCTION"
+        | "SECURITY_TRADING_STATUS_DISCRETE_AUCTION" => MarketStatusAction::Cross,
+        "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING"
+        | "SECURITY_TRADING_STATUS_DEALER_BREAK_IN_TRADING"
+        | "SECURITY_TRADING_STATUS_DEALER_NOT_AVAILABLE_FOR_TRADING"
+        | "SECURITY_TRADING_STATUS_NOT_AVAILABLE_FOR_TRADING" => {
+            MarketStatusAction::NotAvailableForTrading
+        }
+        _ => MarketStatusAction::None,
+    }
+}
+
+fn exchange_paused(status: &str) -> bool {
+    matches!(
+        exchange_action(status),
+        MarketStatusAction::Pause
+            | MarketStatusAction::Close
+            | MarketStatusAction::NotAvailableForTrading
+    )
+}
+
+fn status_event(
+    instrument: InstrumentId,
+    source: &str,
+    observed_at: UnixNanos,
+) -> InstrumentStatus {
+    let action = exchange_action(source);
+    let trading = match action {
+        MarketStatusAction::Trading => Some(true),
+        MarketStatusAction::None | MarketStatusAction::Cross => None,
+        _ => Some(false),
+    };
+    InstrumentStatus::new(
+        instrument,
+        action,
+        observed_at,
+        observed_at,
+        Some(source.into()),
+        None,
+        trading,
+        None,
+        None,
+    )
+}
+
+async fn run_status(
+    client: TBankClient,
+    mapping: MarketMapping,
+    sender: EventSender<DataEvent>,
+    cancel: CancellationToken,
+    publication: Arc<Mutex<Publication>>,
+) {
+    let mut previous = None;
+
+    loop {
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            result = client.trading_status(&mapping) => result,
+        };
+        let (source, observed_at) = match result {
+            Ok(status) => (status.source_status, status.observed_at),
+            Err(e) => {
+                log::warn!(
+                    "T-Bank status unavailable for {}: {e:#}",
+                    mapping.instrument
+                );
+                (
+                    "STATUS_UNAVAILABLE".to_owned(),
+                    get_atomic_clock_realtime().get_time_ns(),
+                )
+            }
+        };
+
+        if previous.as_ref() != Some(&source) {
+            let Ok(state) = publication.lock() else {
+                return;
+            };
+
+            if state.state == Readiness::Released || cancel.is_cancelled() {
+                return;
+            }
+
+            if sender
+                .send(DataEvent::Data(Data::InstrumentStatus(status_event(
+                    mapping.instrument,
+                    &source,
+                    observed_at,
+                ))))
+                .is_err()
+            {
+                log::error!("T-Bank instrument status receiver closed");
+                return;
+            }
+            previous = Some(source);
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(Duration::from_secs(30)) => {},
+        }
+    }
+}
+
+async fn wait_for_exchange(client: &TBankClient, mapping: &MarketMapping) -> anyhow::Result<bool> {
+    let mut paused = false;
+
+    loop {
+        let status = client.trading_status(mapping).await?;
+
+        if !exchange_paused(&status.source_status) {
+            return Ok(paused);
+        }
+
+        if !paused {
+            log::info!(
+                "T-Bank exchange book paused for {} ({})",
+                mapping.instrument,
+                status.source_status
+            );
+            paused = true;
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
 async fn run(
     client: TBankClient,
     mapping: MarketMapping,
@@ -383,7 +588,7 @@ async fn run(
     cancel: CancellationToken,
     publication: Arc<Mutex<Publication>>,
 ) {
-    loop {
+    'session: loop {
         let session = tokio::select! {
             biased;
             () = cancel.cancelled() => return,
@@ -405,6 +610,34 @@ async fn run(
                             log::warn!("T-Bank snapshot publication stopped: {e:#}");
                             break;
                         }
+                    }
+                    Err(e) if e.is::<SnapshotTimeout>() => {
+                        drop(stream);
+                        {
+                            let Ok(mut state) = publication.lock() else {
+                                return;
+                            };
+
+                            if !state.await_snapshot() {
+                                return;
+                            }
+                        }
+                        let result = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => return,
+                            result = wait_for_exchange(&client, &mapping) => result,
+                        };
+
+                        match result {
+                            Ok(true) => continue 'session,
+                            Ok(false) => log::warn!("T-Bank subscription gap: {e}"),
+                            Err(status_error) => {
+                                log::warn!(
+                                    "T-Bank subscription gap: {e}, status failed: {status_error:#}"
+                                );
+                            }
+                        }
+                        break;
                     }
                     Err(e) => {
                         log::warn!("T-Bank subscription gap: {e:#}");
@@ -445,6 +678,55 @@ mod tests {
 
     use super::*;
 
+    #[rstest::rstest]
+    fn only_confirmed_exchange_breaks_and_dealer_sessions_pause_snapshot_retries() {
+        for status in [
+            "DEALER_NORMAL_TRADING",
+            "DEALER_BREAK_IN_TRADING",
+            "DEALER_NOT_AVAILABLE_FOR_TRADING",
+            "BREAK_IN_TRADING",
+            "NOT_AVAILABLE_FOR_TRADING",
+            "SESSION_CLOSE",
+        ] {
+            assert!(exchange_paused(&format!(
+                "SECURITY_TRADING_STATUS_{status}"
+            )));
+        }
+
+        for status in ["NORMAL_TRADING", "OPENING_PERIOD", "UNSPECIFIED", "UNKNOWN"] {
+            assert!(!exchange_paused(&format!(
+                "SECURITY_TRADING_STATUS_{status}"
+            )));
+        }
+    }
+
+    #[rstest::rstest]
+    #[case("NORMAL_TRADING", MarketStatusAction::Trading, Some(true))]
+    #[case(
+        "DEALER_NORMAL_TRADING",
+        MarketStatusAction::NotAvailableForTrading,
+        Some(false)
+    )]
+    #[case("BREAK_IN_TRADING", MarketStatusAction::Pause, Some(false))]
+    #[case("OPENING_AUCTION_PERIOD", MarketStatusAction::Cross, None)]
+    #[case("UNSPECIFIED", MarketStatusAction::None, None)]
+    fn exchange_status_preserves_source_and_observation_time(
+        #[case] source: &str,
+        #[case] action: MarketStatusAction,
+        #[case] trading: Option<bool>,
+    ) {
+        let instrument = InstrumentId::from("SBER-TQBR.MOEX");
+        let source = format!("SECURITY_TRADING_STATUS_{source}");
+        let at = UnixNanos::from(42_u64);
+        let event = status_event(instrument, &source, at);
+        assert_eq!(event.instrument_id, instrument);
+        assert_eq!(event.reason.unwrap().as_str(), source);
+        assert_eq!(event.ts_event, at);
+        assert_eq!(event.ts_init, at);
+        assert_eq!(event.action, action);
+        assert_eq!(event.is_trading, trading);
+    }
+
     fn snapshot(at: u64) -> MarketSnapshot {
         MarketSnapshot {
             depth: OrderBookDepth::new_checked(
@@ -475,6 +757,24 @@ mod tests {
         assert!(state.admit(&snapshot(12), Consumer::Depth).unwrap());
         state.state = Readiness::Released;
         assert!(state.admit(&snapshot(13), Consumer::Depth).is_err());
+    }
+
+    #[rstest::rstest]
+    fn exchange_pause_preserves_watermark_retry_budget_and_terminal_states() {
+        let mut state = Publication::new();
+        assert_eq!(state.gap(), Some(Duration::from_secs(1)));
+        assert!(state.admit(&snapshot(10), Consumer::Depth).unwrap());
+        assert!(state.await_snapshot());
+        assert_eq!(state.state, Readiness::AwaitingSnapshot);
+        assert!(state.admit(&snapshot(9), Consumer::Depth).is_err());
+        assert!(state.admit(&snapshot(11), Consumer::Depth).unwrap());
+        assert_eq!(state.gap(), Some(Duration::from_secs(2)));
+
+        for terminal in [Readiness::Released, Readiness::Failed] {
+            state.state = terminal;
+            assert!(!state.await_snapshot());
+            assert_eq!(state.state, terminal);
+        }
     }
 
     #[rstest::rstest]

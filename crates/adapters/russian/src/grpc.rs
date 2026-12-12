@@ -7,7 +7,10 @@
 //! error the caller must discard the session and obtain a newly acknowledged
 //! consistent snapshot. No account or order RPC is available on this client.
 
-use std::{fmt::Debug, time::Duration};
+use std::{
+    fmt::{Debug, Display},
+    time::Duration,
+};
 
 use anyhow::Context;
 use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
@@ -387,6 +390,16 @@ where
     Ok(response.into_inner())
 }
 
+/// Distinguishes a silent acknowledged book from transport and protocol failures.
+#[derive(Debug)]
+pub(crate) struct SnapshotTimeout;
+
+impl Display for SnapshotTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("T-Bank snapshot timeout")
+    }
+}
+
 /// A single acknowledged exchange order book session. Dropping it cancels
 /// the HTTP/2 response stream. A timeout, EOF, rejection, or inconsistent
 /// snapshot permanently invalidates it; no previous quote is retained.
@@ -470,11 +483,12 @@ impl BookStream {
             Ok(Ok(snapshot)) => Ok(snapshot),
             other => {
                 self.gate.failed = true;
-                self.gate.identity = None;
+                let acknowledged = self.gate.identity.take().is_some();
 
                 match other {
                     Ok(Err(e)) => Err(e),
-                    Err(_) => anyhow::bail!("T-Bank snapshot timeout"),
+                    Err(e) if acknowledged => Err(e).context(SnapshotTimeout),
+                    Err(_) => anyhow::bail!("T-Bank subscription acknowledgement timeout"),
                     Ok(Ok(_)) => unreachable!(),
                 }
             }

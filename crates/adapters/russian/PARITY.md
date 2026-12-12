@@ -13,7 +13,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | Component          | Current native path                                                                                                                                                                       | Remaining acceptance work                                                                                                                                                                                |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | InstrumentProvider | [TBankInstrumentProvider](src/provider.rs) implements ordered load, load by ID and full configured refresh using InstrumentStore. Shares support discovery by ticker, board and venue.    | Extend discovery to the remaining families. Detect corporate-action revisions and test refresh across listing changes.                                                                                   |
-| DataClient         | [TBankDataClientFactory](src/data.rs) publishes verified instruments at connect and answers current instrument requests. Bars, L2 snapshots and quotes use the native data channel.       | Add definition updates, status, recent trades with source identity semantics, index streams and continuous candle repair. The public trade feed lacks stable venue trade IDs.                            |
+| DataClient         | [TBankDataClientFactory](src/data.rs) publishes verified instruments at connect and answers current instrument requests. Bars, L2 snapshots and quotes use the native data channel.       | Add definition updates, push status, trades with source identity semantics, index streams and continuous candle repair. The public trade feed lacks stable venue trade IDs.                              |
 | ExecutionClient    | [Cash client](src/execution_client.rs) supports scoped submission, limited replacement, cancellation and recovery. [Other products](src/class_execution.rs) have narrower sandbox routes. | Exercise partial fills and command timeouts with multiple open instruments. Complete standard lists, amendments and independent historical reports. Prove simultaneous account recovery across families. |
 | BacktestEngine     | [Engine](../../backtest/src/engine.rs) hosts settlement, clearing and mixed strategy routes. Equity replay uses the ordinary simulated exchange.                                          | Make dated instruments selectable through the normal venue setup. Verify partials, matching, clearing, expiry and corrections without caller-managed cash writers.                                       |
 | BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs.                                                               | Expose equivalent dated economics and checkpoints through node configuration and run the same portfolio across folds.                                                                                    |
@@ -56,6 +56,21 @@ A reconnect fetches new references. Archived definitions can be rebuilt with
 `provider.load_reference(id, response_json, observed_at_ns)` at the recorded
 observation time. Futures require a current margin observation and cannot be
 reconstructed through this archived method.
+
+## Exchange sessions
+
+Use the standard strategy subscription `subscribe_instrument_status` with
+the T-Bank data client. It polls [GetTradingStatus](https://developer.tbank.ru/invest/services/quotes/marketdata/)
+on subscription and every 30 seconds. The initial observation and changes
+arrive as `InstrumentStatus`. Both timestamps record the local observation.
+Transitions between polls can be missed. The reason carries the source enum
+or `STATUS_UNAVAILABLE` after a failed read. An unknown status leaves
+`is_trading` unset. Order permissions require separate broker checks.
+
+Dealer liquidity does not count as exchange trading. After an acknowledged
+exchange book times out, a confirmed break, closure or dealer session pauses
+retries until the status changes. Resumption requires a fresh acknowledgement
+and a consistent snapshot. No intervening book history is reconstructed.
 
 ## Execution boundaries
 
