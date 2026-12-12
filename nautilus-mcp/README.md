@@ -1,6 +1,7 @@
 # Nautilus MCP
 
-This read-only server loads a local Russian adapter catalog audit. It has no trading
+This server loads a local Russian adapter catalog audit. It defaults to read-only
+access and can queue research jobs when enabled. It has no trading
 or account access. The workflow inventory in `acceptance.toml` separates native entry
 points, current MCP tools and pending real-world events. A missing operation is an
 open gap. Scope lists describe the factory boundaries at the baseline, without
@@ -98,3 +99,48 @@ in increments of 100. Empty results indicate no archived rows in the range.
 Concurrent prints retain their individual trade IDs. Prices, sizes, nanosecond
 times and sequence numbers are decimal strings. Greeks use the native floating
 point convention reported with each observation.
+
+## Weekly cash research
+
+Use an immutable native RUB equity catalog from the weekly workflow. Assign
+a new dataset revision for each change to inputs or strategy code. Keep the
+SQLite file in a private local directory. Run the server and worker under an
+account with read-only access to the dataset and no broker credentials.
+
+```bash
+python/.venv/bin/python -m nautilus_mcp.server "$GRID" --jobs "$DB" --dataset "$REVISION"
+python/.venv/bin/python examples/live/russian/weekly_worker.py "$DB" "$REVISION" "$CATALOG"
+```
+
+These are separate processes. For HTTPS set `jobs`, `dataset` and `researchers`
+in the server TOML. Each researcher must also be a reader and have both
+`read` and `research` token scopes. Jobs are private to issuer, subject and
+OAuth client. Local stdio processes sharing a database share one local owner.
+
+Call `backtest.create` with a fresh `idempotency_key` and this example `trial`.
+
+```json
+{
+  "instrument_id": "SBER-TQBR.MOEX",
+  "signal": "trend",
+  "fast": 8,
+  "slow": 32,
+  "monday": "2026-11-23",
+  "fee": "0.001"
+}
+```
+
+The fee is a fraction of turnover. WeeklyCash uses hourly bars, a 14-day
+warmup window and 300000 RUB starting cash. It checks warmup and exit coverage.
+Inspect data quality separately for missing sessions. The fixed strategy uses
+the weekly example's simulated latency, slippage and liquidity consumption.
+
+Supply the returned `job_id` and another key to `backtest.run`. Poll
+`backtest.result` for current state. Reusing an identical command and key
+returns its original reply. A conflicting command fails. Use `backtest.stop`
+with a new key to cancel. A cancelled job cannot publish late results.
+Compare completed jobs from one instrument and week via `backtest.compare`.
+Workers stop a fold after 180 seconds and reclaim interrupted work after
+five minutes. Check private worker logs on failure. Restart against the same
+database and revision after a crash. Back up the database with SQLite backup
+tools before upgrading. Roll back the worker, server and backup together.

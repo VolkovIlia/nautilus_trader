@@ -34,6 +34,8 @@ from pydantic import BaseModel
 from pydantic import Field
 
 from nautilus_mcp.history import register_history
+from nautilus_mcp.jobs import Queue
+from nautilus_mcp.jobs import register_jobs
 from nautilus_trader import __version__
 
 
@@ -215,7 +217,14 @@ class Catalog:
         ]
 
 
-def register(server: FastMCP, catalog: Catalog, parquet: Path | None = None) -> None:
+def register(
+    server: FastMCP,
+    catalog: Catalog,
+    parquet: Path | None = None,
+    *,
+    queue: Queue | None = None,
+    remote: bool = False,
+) -> None:
     """
     Register the read surface shared by both transports.
     """
@@ -234,8 +243,32 @@ def register(server: FastMCP, catalog: Catalog, parquet: Path | None = None) -> 
             },
         )
         available.extend(MATRIX["mcp"]["parquet"])
+    research = []
+
+    if queue is not None:
+        instruments = {
+            r.native_id
+            for r in catalog.rows
+            if r.family == "Shares"
+            and r.exact_native_grid
+            and r.native_id
+            and catalog.ids[r.native_id] == 1
+        }
+        register_jobs(server, queue, instruments, remote=remote)
+        research = MATRIX["mcp"]["research"]
     _register_instruments(server, catalog)
     _register_reference(server, catalog)
+
+    @server.tool(name="system.configuration", annotations=READ)
+    def configuration() -> dict[str, str]:
+        """
+        Report enabled storage and execution modes without exposing paths or secrets.
+        """
+        return {
+            "market_data": "parquet" if parquet else "reference",
+            "research": queue.dataset if queue else "disabled",
+            "trading": "disabled",
+        }
 
     @server.tool(name="system.version", annotations=READ)
     def version() -> dict[str, str]:
@@ -257,7 +290,12 @@ def register(server: FastMCP, catalog: Catalog, parquet: Path | None = None) -> 
             for group, actions in MATRIX["workflow"].items()
             for action in actions
         }
-        return {"read": available, "missing": sorted(targets.difference(available))}
+
+        return {
+            "read": available,
+            "research": research,
+            "missing": sorted(targets.difference(available, research)),
+        }
 
     @server.tool(name="catalog.quality", annotations=READ)
     def quality() -> Quality:
@@ -363,14 +401,19 @@ def _register_instruments(server: FastMCP, catalog: Catalog) -> None:
 
 def main() -> None:
     """
-    Start a local read-only server.
+    Start the local server with optional research jobs.
     """
     parser = argparse.ArgumentParser()
     parser.add_argument("catalog", type=Path)
     parser.add_argument("--parquet", type=Path)
+    parser.add_argument("--jobs", type=Path)
+    parser.add_argument("--dataset")
     args = parser.parse_args()
+    if bool(args.jobs) != bool(args.dataset):
+        parser.error("--jobs and --dataset must be supplied together")
+    queue = Queue(args.jobs, args.dataset) if args.jobs else None
     server = FastMCP("nautilus-mcp")
-    register(server, Catalog(args.catalog), args.parquet)
+    register(server, Catalog(args.catalog), args.parquet, queue=queue)
     server.run(transport="stdio")
 
 

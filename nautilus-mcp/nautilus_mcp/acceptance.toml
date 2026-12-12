@@ -213,6 +213,13 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "derivatives.delivery" = "Real delivery settlement"
 
 [mcp]
+research = [
+  "backtest.create",
+  "backtest.run",
+  "backtest.stop",
+  "backtest.result",
+  "backtest.compare",
+]
 parquet = [
   "catalog.coverage",
   "market.bars",
@@ -224,6 +231,7 @@ parquet = [
 ]
 read = [
   "system.version",
+  "system.configuration",
   "system.capabilities",
   "instruments.search",
   "instruments.resolve",

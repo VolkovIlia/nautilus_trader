@@ -1,0 +1,331 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Persist principal-scoped research commands and fence late worker results.
+"""
+
+import json
+import sqlite3
+import time
+import uuid
+from contextlib import closing
+from datetime import date
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Annotated
+from typing import Literal
+
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel
+from pydantic import Field
+
+from nautilus_mcp.history import READ
+
+
+Key = Annotated[str, Field(pattern=r"^[a-zA-Z0-9._-]{1,128}$")]
+JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+WRITE = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+
+
+class Trial(BaseModel, extra="forbid"):
+    """
+    Request a registered MOEX cash signal for one Moscow trading week.
+    """
+
+    instrument_id: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]+\.MOEX$")]
+    signal: Literal["passive", "trend", "reversion", "breakout"]
+    fast: Annotated[int, Field(ge=2, le=32, strict=True)]
+    slow: Annotated[int, Field(ge=3, le=64, strict=True)]
+    monday: date
+    fee: Annotated[str, Field(pattern=r"^0\.[0-9]{1,9}$")]
+
+    def window(self) -> tuple[str, str]:
+        """
+        Validate the bounded strategy inputs before any native work.
+        """
+        if (
+            self.fast >= self.slow
+            or self.monday.weekday()
+            or self.monday.year not in range(2000, 2201)
+        ):
+            raise ValueError("Expected fast < slow and a Monday in 2000-2200")
+
+        if Decimal(self.fee) > Decimal("0.05"):
+            raise ValueError("Fee rate exceeds 5%")
+        return self.monday.isoformat(), (self.monday + timedelta(days=4)).isoformat()
+
+
+class Outcome(BaseModel):
+    """
+    Report exact RUB values and native order counts.
+    """
+
+    net_pnl_rub: str
+    final_cash_rub: str
+    max_drawdown: str
+    iterations: int
+    closed_positions: int
+    orders: int
+    denied_orders: int
+
+
+class Job(BaseModel):
+    """
+    Describe the stored trial, current status and any completed result.
+    """
+
+    job_id: JobId
+    dataset: str
+    trial: Trial
+    created_ns: str
+    status: Literal["created", "queued", "running", "cancelled", "completed", "failed"]
+    result: Outcome | None
+
+
+class Comparison(BaseModel):
+    """
+    Compare completed returns on the same instrument and week.
+    """
+
+    pnl_difference_rub: str
+    left: Job
+    right: Job
+
+
+class Queue:
+    """
+    Coordinate independent servers and worker processes via a private SQLite file.
+    """
+
+    def __init__(self, path: Path, dataset: str) -> None:
+        """
+        Bind this queue to an operator-defined immutable dataset revision.
+        """
+        if not dataset.strip():
+            raise ValueError("Missing dataset revision")
+        self.path = path
+        self.dataset = dataset
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY, principal TEXT NOT NULL, dataset TEXT NOT NULL,
+                trial TEXT NOT NULL, created INTEGER NOT NULL, status TEXT NOT NULL,
+                lease TEXT, expires INTEGER, result TEXT
+            );
+            CREATE TABLE IF NOT EXISTS commands (
+                principal TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL,
+                response TEXT NOT NULL, PRIMARY KEY(principal, key)
+            );
+            """)
+
+    def get(self, principal: str, job_id: str) -> Job:
+        """
+        Look up a job within the caller's dataset and identity.
+        """
+        with closing(sqlite3.connect(self.path)) as db:
+            return self._get(db, principal, job_id)
+
+    def _get(self, db: sqlite3.Connection, principal: str, job_id: str) -> Job:
+        row = db.execute(
+            "SELECT trial, created, status, result FROM jobs "
+            "WHERE id=? AND principal=? AND dataset=?",
+            (job_id, principal, self.dataset),
+        ).fetchone()
+
+        if row is None:
+            raise ValueError("Unknown job")
+
+        return Job(
+            job_id=job_id,
+            dataset=self.dataset,
+            trial=Trial.model_validate_json(row[0]),
+            created_ns=str(row[1]),
+            status=row[2],
+            result=Outcome.model_validate_json(row[3]) if row[3] else None,
+        )
+
+    def command(self, principal: str, key: str, action: str, value: str | Trial) -> Job:
+        """
+        Commit a transition and the original idempotent reply atomically.
+        """
+        argument = value.model_dump_json() if isinstance(value, Trial) else value
+        payload = json.dumps([self.dataset, action, argument])
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute(
+                "SELECT payload,response FROM commands WHERE principal=? AND key=?",
+                (principal, key),
+            ).fetchone()
+
+            if prior:
+                if prior[0] != payload:
+                    raise ValueError("Idempotency key conflict")
+                return Job.model_validate_json(prior[1])
+
+            if isinstance(value, Trial) and action == "create":
+                value.window()
+                job_id = uuid.uuid4().hex
+                db.execute(
+                    "INSERT INTO jobs(id,principal,dataset,trial,created,status) "
+                    "VALUES(?,?,?,?,?,'created')",
+                    (job_id, principal, self.dataset, argument, time.time_ns()),
+                )
+            elif isinstance(value, str) and action in {"run", "stop"}:
+                job_id = value
+                job = self._get(db, principal, job_id)
+                allowed = {"created"} if action == "run" else {"created", "queued", "running"}
+                if job.status not in allowed:
+                    raise ValueError("Invalid job transition")
+                db.execute(
+                    "UPDATE jobs SET status=?,lease=NULL,expires=NULL WHERE id=?",
+                    ("queued" if action == "run" else "cancelled", job_id),
+                )
+            else:
+                raise ValueError("Unknown command")
+            response = self._get(db, principal, job_id)
+            db.execute(
+                "INSERT INTO commands VALUES(?,?,?,?)",
+                (principal, key, payload, response.model_dump_json()),
+            )
+            return response
+
+    def claim(self) -> tuple[Job, str] | None:
+        """
+        Reclaim abandoned work after a five minute lease.
+        """
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
+            row = db.execute(
+                """SELECT principal,id FROM jobs WHERE dataset=? AND
+                (status='queued' OR (status='running' AND expires<=?)) ORDER BY created LIMIT 1""",
+                (self.dataset, now),
+            ).fetchone()
+
+            if not row:
+                return None
+            lease = uuid.uuid4().hex
+            db.execute(
+                "UPDATE jobs SET status='running',lease=?,expires=? WHERE id=?",
+                (lease, now + 300, row[1]),
+            )
+            return self._get(db, *row), lease
+
+    def active(self, job_id: str, lease: str) -> bool:
+        """
+        Check cancellation from the worker between polls.
+        """
+        with closing(sqlite3.connect(self.path)) as db:
+            return bool(
+                db.execute(
+                    "SELECT 1 FROM jobs WHERE id=? AND lease=? AND dataset=? AND expires>?",
+                    (job_id, lease, self.dataset, int(time.time())),
+                ).fetchone(),
+            )
+
+    def finish(self, job_id: str, lease: str, result: Outcome | None) -> bool:
+        """
+        Discard stale and cancelled results including those from previous workers.
+        """
+        with closing(sqlite3.connect(self.path)) as db, db:
+            return (
+                db.execute(
+                    """UPDATE jobs SET status=?,result=?,lease=NULL,expires=NULL
+                WHERE id=? AND lease=? AND dataset=? AND expires>?""",
+                    (
+                        "completed" if result else "failed",
+                        result.model_dump_json() if result else None,
+                        job_id,
+                        lease,
+                        self.dataset,
+                        int(time.time()),
+                    ),
+                ).rowcount
+                == 1
+            )
+
+
+def _principal(*, remote: bool) -> str:
+    if not remote:
+        return "stdio"
+    token = get_access_token()
+    if not token or "research" not in token.scopes or not token.subject:
+        raise ValueError("Research permission required")
+    return json.dumps([token.claims["iss"], token.subject, token.client_id])
+
+
+def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remote: bool) -> None:
+    """
+    Expose only the installed weekly cash strategy and operator-owned dataset.
+    """
+
+    @server.tool(name="backtest.create", annotations=WRITE)
+    def create(trial: Trial, idempotency_key: Key) -> Job:
+        """
+        Create one WeeklyCash trial with a decimal fee fraction and Moscow start date.
+        """
+        owner = _principal(remote=remote)
+
+        if trial.instrument_id not in instruments:
+            raise ValueError("Unsupported cash instrument")
+        return queue.command(owner, idempotency_key, "create", trial)
+
+    @server.tool(name="backtest.run", annotations=WRITE)
+    def run(job_id: JobId, idempotency_key: Key) -> Job:
+        """
+        Queue the owner's created trial for a registered worker.
+        """
+        return queue.command(_principal(remote=remote), idempotency_key, "run", job_id)
+
+    @server.tool(name="backtest.stop", annotations=WRITE)
+    def stop(job_id: JobId, idempotency_key: Key) -> Job:
+        """
+        Cancel an unfinished trial and immediately fence any late result.
+        """
+        return queue.command(_principal(remote=remote), idempotency_key, "stop", job_id)
+
+    @server.tool(name="backtest.result", annotations=READ)
+    def result(job_id: JobId) -> Job:
+        """
+        Read current status and exact cash results for an owned trial.
+        """
+        return queue.get(_principal(remote=remote), job_id)
+
+    @server.tool(name="backtest.compare", annotations=READ)
+    def compare(left: JobId, right: JobId) -> Comparison:
+        """
+        Subtract right net PnL from left net PnL for two comparable cash trials.
+        """
+        owner = _principal(remote=remote)
+        a, b = queue.get(owner, left), queue.get(owner, right)
+
+        if (
+            a.result is None
+            or b.result is None
+            or a.trial.instrument_id != b.trial.instrument_id
+            or a.trial.monday != b.trial.monday
+        ):
+            raise ValueError("Expected completed trials for one instrument and week")
+        difference = Decimal(a.result.net_pnl_rub) - Decimal(b.result.net_pnl_rub)
+        return Comparison(pnl_difference_rub=format(difference, "f"), left=a, right=b)

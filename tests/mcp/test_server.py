@@ -92,7 +92,12 @@ async def test_stdio(capture: Path) -> None:
             assert tool.outputSchema
         assert (await client.read_resource("nautilus://acceptance/matrix")).contents
         assert (await client.get_prompt("review_instrument", {"uid": "0"})).messages
-        for name in ["system.version", "system.capabilities", "catalog.quality"]:
+        for name in [
+            "system.version",
+            "system.capabilities",
+            "system.configuration",
+            "catalog.quality",
+        ]:
             result = await client.call_tool(name, {})
             assert result.structuredContent
             assert not result.isError
@@ -133,7 +138,10 @@ async def test_http_authorization(capture: Path) -> None:
         certificate=public,
         private_key=public,
         catalog=capture,
-        readers={"reader"},
+        readers={"reader", "analyst"},
+        researchers={"analyst"},
+        jobs=capture.with_suffix(".db"),
+        dataset="weekly",
     )
 
     app = build_server(settings).streamable_http_app()
@@ -185,6 +193,29 @@ async def test_http_authorization(capture: Path) -> None:
             else:
                 assert response.status_code == 200
                 assert response.json()["result"]["structuredContent"]["rows"] == 3
+
+        async def research_call(name, arguments, **extra: str):
+            token = jwt.encode(claims | extra, key, algorithm="RS256", headers={"typ": "at+jwt"})
+            reply = await client.post(
+                settings.resource,
+                json=request | {"params": {"name": name, "arguments": arguments}},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            return reply.json()["result"]
+
+        args = {"trial": TRIAL, "idempotency_key": "request"}
+        granted = {"sub": "analyst", "scope": "read research"}
+        assert (await research_call("backtest.create", args, scope="read research"))["isError"]
+        assert (await research_call("backtest.create", args, sub="analyst"))["isError"]
+        trial = await research_call("backtest.create", args, **granted)
+        job_id = trial["structuredContent"]["job_id"]
+        other = await research_call(
+            "backtest.result",
+            {"job_id": job_id},
+            client_id="other",
+            **granted,
+        )
+        assert other["isError"]
 
 
 @pytest.mark.asyncio
@@ -494,3 +525,195 @@ async def test_events(capture: Path, event_catalog: Path) -> None:
             {"offset": -1},
         ]:
             assert (await client.call_tool("market.quotes", query | override)).isError
+
+
+TRIAL = {
+    "instrument_id": "ABC-A.MOEX",
+    "signal": "passive",
+    "fast": 8,
+    "slow": 24,
+    "monday": "2026-11-23",
+    "fee": "0.001",
+}
+
+
+@pytest.mark.asyncio
+async def test_job_tools(capture: Path) -> None:
+    """
+    Check durable transitions, replayed replies, comparison and late cancellation.
+    """
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp.jobs import Outcome
+    from nautilus_mcp.jobs import Queue
+    from nautilus_mcp.server import register
+
+    db = capture.with_suffix(".db")
+    queue = Queue(db, "weekly")
+    server = FastMCP("jobs")
+    register(server, Catalog(capture), queue=queue)
+    worker = Queue(db, "weekly")
+    ids = []
+    async with create_connected_server_and_client_session(server) as client:
+        tools = (await client.list_tools()).tools
+        assert {t.name for t in tools} == set(MATRIX["mcp"]["read"] + MATRIX["mcp"]["research"])
+
+        for bad in [
+            {"slow": 3},
+            {"monday": "2026-11-24"},
+            {"signal": "eval"},
+            {"path": ".."},
+            {"instrument_id": "ABC-C.MOEX"},
+        ]:
+            response = await client.call_tool(
+                "backtest.create",
+                {"trial": TRIAL | bad, "idempotency_key": "bad"},
+            )
+            assert response.isError
+
+        for i in range(3):
+            args = {"trial": TRIAL, "idempotency_key": f"create-{i}"}
+            original = await client.call_tool("backtest.create", args)
+            assert not original.isError
+            job_id = original.structuredContent["job_id"]
+            ids.append(job_id)
+            cmd = {"job_id": job_id, "idempotency_key": f"run-{i}"}
+            queued = await client.call_tool("backtest.run", cmd)
+            assert queued.structuredContent["status"] == "queued"
+            assert (
+                await client.call_tool("backtest.create", args)
+            ).structuredContent == original.structuredContent
+            assert (await client.call_tool("backtest.stop", cmd)).isError
+            assert Queue(db, "other").claim() is None
+            job, lease = worker.claim()
+            assert job.job_id == job_id
+            assert queue.claim() is None
+            assert worker.active(job_id, lease)
+            with pytest.raises(ValueError, match="Unknown job"):
+                worker.get("someone-else", job_id)
+
+            if i == 2:
+                stopped = await client.call_tool(
+                    "backtest.stop",
+                    cmd | {"idempotency_key": "cancel"},
+                )
+                assert stopped.structuredContent["status"] == "cancelled"
+                assert not worker.active(job_id, lease)
+                assert not worker.finish(job_id, lease, None)
+                continue
+
+            result = Outcome(
+                net_pnl_rub=f"0.00000000{i}",
+                final_cash_rub=f"300000.00000000{i}",
+                max_drawdown="0",
+                iterations=300,
+                closed_positions=1,
+                orders=2,
+                denied_orders=0,
+            )
+
+            assert worker.finish(job_id, lease, result)
+            reply = await client.call_tool("backtest.result", {"job_id": job_id})
+            assert reply.structuredContent["result"] == result.model_dump()
+        compared = await client.call_tool("backtest.compare", {"left": ids[1], "right": ids[0]})
+        assert compared.structuredContent["pnl_difference_rub"] == "0.000000001"
+
+
+def test_reclaim_expired_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Fence the crashed process after a new worker takes over.
+    """
+    from nautilus_mcp.jobs import Queue
+    from nautilus_mcp.jobs import Trial
+
+    db = tmp_path / "jobs.db"
+    queue = Queue(db, "v1")
+    job = queue.command("owner", "create", "create", Trial.model_validate(TRIAL))
+    queue.command("owner", "run", "run", job.job_id)
+    _, old = queue.claim()
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 301)
+    worker = Queue(db, "v1")
+    _, new = worker.claim()
+    assert not queue.finish(job.job_id, old, None)
+    assert worker.finish(job.job_id, new, None)
+    assert queue.get("owner", job.job_id).status == "failed"
+
+
+def test_native_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Run a real weekly fold and reject a window containing only warmup bars.
+    """
+    from decimal import Decimal
+
+    from nautilus_mcp.jobs import Outcome
+    from nautilus_mcp.jobs import Queue
+    from nautilus_mcp.jobs import Trial
+
+    from nautilus_trader.model import Bar
+    from nautilus_trader.model import Price
+    from nautilus_trader.model import Quantity
+    from nautilus_trader.persistence import ParquetDataCatalog
+
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[2] / "examples" / "live" / "russian"),
+    )
+    from weekly_backtest import instant
+    from weekly_backtest import ns
+    from weekly_backtest import run_fold
+    from weekly_catalog import bar_type
+    from weekly_catalog import listing
+    from weekly_worker import check_data
+    from weekly_worker import run_one
+
+    instrument, _ = listing(
+        "ABC",
+        [
+            {
+                "ticker": "ABC",
+                "classCode": "TQBR",
+                "currency": "rub",
+                "minPriceIncrement": {"units": "0", "nano": 10000000},
+                "lot": 10,
+            },
+        ],
+    )
+    trial = Trial.model_validate(TRIAL | {"instrument_id": str(instrument.id)})
+    root = tmp_path / "catalog"
+    root.mkdir()
+    catalog = ParquetDataCatalog(str(root))
+    catalog.write_instruments([instrument])
+    price = Price.from_str("100.00")
+    size = Quantity.from_str("100000")
+    start = instant(trial.monday.isoformat())
+    bars = []
+
+    for day in range(-7, 5):
+        for hour in range(10, 19):
+            ts = ns(start + timedelta(days=day, hours=hour))
+            bars.append(
+                Bar(bar_type(instrument.id), price, price, price, price, size, ts, ts + 10**9),
+            )
+    catalog.write_bars(bars)
+    with pytest.raises(ValueError, match="Insufficient"):
+        check_data(
+            root,
+            Trial.model_validate(
+                TRIAL | {"instrument_id": str(instrument.id), "monday": "2026-11-30"},
+            ),
+        )
+    queue = Queue(tmp_path / "jobs.db", "weekly")
+    job = queue.command("test", "create", "create", trial)
+    queue.command("test", "run", "run", job.job_id)
+    assert run_one(queue, root)
+    assert not run_one(queue, root)
+    expected = run_fold(
+        root,
+        trial.instrument_id,
+        trial.signal,
+        trial.fast,
+        trial.slow,
+        trial.window(),
+        Decimal(trial.fee),
+    )
+    assert queue.get("test", job.job_id).result == Outcome.model_validate(expected)

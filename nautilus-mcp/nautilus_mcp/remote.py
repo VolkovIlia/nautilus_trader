@@ -32,6 +32,7 @@ from pydantic import AnyHttpUrl
 from pydantic import BaseModel
 from pydantic import ConfigDict
 
+from nautilus_mcp.jobs import Queue
 from nautilus_mcp.server import Catalog
 from nautilus_mcp.server import register
 
@@ -51,6 +52,9 @@ class Settings(BaseModel):
     parquet: Path | None = None
     bind: str = "127.0.0.1"
     readers: set[str]
+    researchers: set[str] = set()
+    jobs: Path | None = None
+    dataset: str | None = None
 
 
 class Verifier:
@@ -90,11 +94,15 @@ class Verifier:
             if claims["sub"] not in self.settings.readers or "read" not in claims["scope"].split():
                 return None
 
+            scopes = ["read"]
+            if claims["sub"] in self.settings.researchers and "research" in claims["scope"].split():
+                scopes.append("research")
+
             return AccessToken(
                 token=token,
                 client_id=claims["client_id"],
                 subject=claims["sub"],
-                scopes=["read"],
+                scopes=scopes,
                 expires_at=claims["exp"],
                 resource=self.settings.resource,
                 claims={"iss": self.settings.issuer},
@@ -105,7 +113,7 @@ class Verifier:
 
 def build_server(settings: Settings) -> FastMCP:
     """
-    Configure a stateless, read-only MCP resource server.
+    Configure a stateless MCP transport with optional persistent research jobs.
     """
     resource = urlsplit(settings.resource)
     for url in (resource, urlsplit(settings.issuer)):
@@ -138,7 +146,18 @@ def build_server(settings: Settings) -> FastMCP:
         ),
     )
 
-    register(server, Catalog(settings.catalog), settings.parquet)
+    queue = None
+
+    if settings.jobs or settings.dataset or settings.researchers:
+        if not (
+            settings.jobs
+            and settings.dataset
+            and settings.researchers
+            and settings.researchers <= settings.readers
+        ):
+            raise ValueError("Expected jobs, dataset and researchers included in readers")
+        queue = Queue(settings.jobs, settings.dataset)
+    register(server, Catalog(settings.catalog), settings.parquet, queue=queue, remote=True)
     return server
 
 
