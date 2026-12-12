@@ -16,6 +16,7 @@
 Exercise both MCP transports and the native Parquet integration.
 """
 
+import hashlib
 import json
 import sys
 import time
@@ -281,6 +282,25 @@ async def test_history(capture: Path) -> None:
         assert rows[0]["close"] == "103.27"
         assert rows[0]["ts_init"] == str(start)
 
+        exported = (await client.call_tool("catalog.export", params)).structuredContent
+        assert exported["count"] == 1
+        assert hashlib.sha256(exported["jsonl"].encode()).hexdigest() == exported["sha256"]
+        header, candle = map(json.loads, exported["jsonl"].splitlines())
+        assert header["series"] == str(bar_type)
+        assert candle == rows[0]
+        full = params | {"end_ns": str(start + 60000000001)}
+        cutoff = full | {"as_of_ns": params["end_ns"]}
+        data = (await client.call_tool("research.data", cutoff)).structuredContent
+        assert data["rows"] == rows
+        assert data["max_lag_ns"] == "1"
+        assert data["max_step_ns"] is None
+        complete = full | {"as_of_ns": full["end_ns"]}
+        dataset = (await client.call_tool("research.data", complete)).structuredContent
+        assert len(dataset["rows"]) == 2
+        assert dataset["gaps"] == 0
+        assert dataset["max_step_ns"] == "60000000000"
+        empty = full | {"as_of_ns": str(start)}
+        assert (await client.call_tool("research.data", empty)).isError
         for override in [
             {"instrument_id": "../escape"},
             {"end_ns": str(start)},

@@ -250,6 +250,8 @@ research = [
   "backtest.compare",
 ]
 parquet = [
+  "catalog.export",
+  "research.data",
   "catalog.coverage",
   "market.bars",
   "market.quotes",

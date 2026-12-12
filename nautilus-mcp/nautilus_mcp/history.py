@@ -16,8 +16,11 @@
 Expose bounded, read-only native Parquet market data queries.
 """
 
+import hashlib
+import json
 import re
 from collections.abc import Callable
+from itertools import pairwise
 from pathlib import Path
 from typing import Annotated
 from typing import Literal
@@ -55,6 +58,29 @@ class Candle(BaseModel):
     low: str
     close: str
     volume: str
+
+
+class Export(BaseModel):
+    """
+    Return a UTF-8 JSON Lines artifact and digest including the final newline.
+    """
+
+    jsonl: str
+    sha256: str
+    count: int
+
+
+class Dataset(BaseModel):
+    """
+    Preserve observation order and flag intervals longer than the bar period.
+    """
+
+    series: str
+    cutoff_ns: str
+    rows: list[Candle]
+    gaps: int
+    max_step_ns: str | None
+    max_lag_ns: str
 
 
 def _series(identifiers: set[str], instrument_id: str, interval: Interval) -> str:
@@ -116,6 +142,7 @@ def register_history(server: FastMCP, directory: Path, identifiers: set[str]) ->
         ):
             raise ValueError("Unexpected catalog result")
 
+        records = sorted(records, key=lambda row: (row.ts_init, row.ts_event))
         if len({row.ts_event for row in records}) != len(records):
             raise ValueError("Conflicting or duplicate bar times")
         return [
@@ -130,6 +157,77 @@ def register_history(server: FastMCP, directory: Path, identifiers: set[str]) ->
             )
             for row in records
         ]
+
+    _register_extracts(server, identifiers, bars)
+
+
+def _register_extracts(
+    server: FastMCP,
+    identifiers: set[str],
+    bars: Callable[[str, Interval, str, str], list[Candle]],
+) -> None:
+    @server.tool(name="catalog.export", annotations=READ)
+    def export_bars(
+        instrument_id: str,
+        interval: Interval,
+        start_ns: Nanos,
+        end_ns: Nanos,
+    ) -> Export:
+        """
+        Export canonical JSON Lines with a series header and exact OHLCV rows.
+        """
+        rows = bars(instrument_id, interval, start_ns, end_ns)
+
+        header = {
+            "schema": "nautilus-moex-bars/v1",
+            "series": _series(identifiers, instrument_id, interval),
+            "start_ns": str(int(start_ns)),
+            "end_ns": str(int(end_ns)),
+        }
+
+        records = [header, *(row.model_dump() for row in rows)]
+        payload = "".join(
+            json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n" for record in records
+        )
+
+        return Export(
+            jsonl=payload,
+            sha256=hashlib.sha256(payload.encode()).hexdigest(),
+            count=len(rows),
+        )
+
+    @server.tool(name="research.data", annotations=READ)
+    def research_data(
+        instrument_id: str,
+        interval: Interval,
+        start_ns: Nanos,
+        end_ns: Nanos,
+        as_of_ns: Nanos,
+    ) -> Dataset:
+        """
+        Select bars observable before a UTC cutoff and measure event-time gaps.
+        """
+        cutoff = min(int(as_of_ns), int(end_ns))
+        rows = bars(instrument_id, interval, start_ns, str(cutoff))
+        if not rows:
+            raise ValueError("No observations before cutoff")
+
+        if any(int(row.ts_event) > int(row.ts_init) for row in rows):
+            raise ValueError("Bar observed before its event")
+
+        steps = [int(b.ts_event) - int(a.ts_event) for a, b in pairwise(rows)]
+        if any(step <= 0 for step in steps):
+            raise ValueError("Non-monotone event times")
+        period = (60 if interval == "1-MINUTE" else 3600) * 10**9
+
+        return Dataset(
+            series=_series(identifiers, instrument_id, interval),
+            cutoff_ns=str(cutoff),
+            rows=rows,
+            gaps=sum(step > period for step in steps),
+            max_step_ns=str(max(steps)) if steps else None,
+            max_lag_ns=str(max(int(r.ts_init) - int(r.ts_event) for r in rows)),
+        )
 
 
 class Observation(BaseModel):

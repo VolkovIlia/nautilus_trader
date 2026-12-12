@@ -239,3 +239,18 @@ missing events. Samples older than 60 seconds and reconciliations older than
 16 minutes trigger warnings. A gap warning stays visible while in the window,
 even after quotes resume. Preserve the complete private log for acceptance
 review. No tool returns raw lines or accepts a file path.
+
+### Reproducible bar extracts
+
+With the Parquet catalog enabled, use the same instrument, interval and
+half-open UTC nanosecond window as `market.bars` (up to one day).
+
+- `catalog.export` returns JSON Lines in observation order. The first line
+  records the schema, series and requested window. Verify SHA-256 over all
+  UTF-8 bytes including the trailing newline. The count excludes the header.
+- `research.data` requires `as_of_ns`. Only bars observed strictly before
+  that cutoff and the end of the window are included. Lag and maximum
+  spacing use nanoseconds. A gap means adjacent event times differ by more
+  than one period and can include scheduled market closures. The check
+  uses the catalog's recorded timestamps and cannot detect later revisions
+  that reused the original timestamps.
