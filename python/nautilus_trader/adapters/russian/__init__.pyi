@@ -80,6 +80,12 @@ class TBankHistoryClient:
     def __new__(
         cls, environment: str, token: str, timeout_secs: int = 30
     ) -> TBankHistoryClient: ...
+    def last_price(
+        self, uid: str, mapping: RussianBarMapping
+    ) -> typing.Awaitable[tuple[model.Price, int, int]]: ...
+    def trading_schedule(
+        self, exchange: str, start: datetime.datetime, end: datetime.datetime
+    ) -> typing.Awaitable[tuple[str, int, list[tuple[str, bool, list[tuple[str, str, str]]]]]]: ...
     def bars(
         self,
         instrument_id: str,

@@ -796,7 +796,7 @@ impl TradingScheduleEvidence {
         );
         let evidence: Self = serde_json::from_slice(&bytes)?;
         anyhow::ensure!(
-            evidence.environment == environment && evidence.exchange == exchange,
+            evidence.environment == environment && evidence.exchange.eq_ignore_ascii_case(exchange),
             "schedule archive scope mismatch"
         );
         evidence.days()?;
@@ -1125,6 +1125,9 @@ impl TBankClient {
         to: Timestamp,
     ) -> anyhow::Result<TradingScheduleEvidence> {
         segment(exchange)?;
+        // The instrument catalog uses mixed case, while TradingSchedules echoes
+        // canonical uppercase identifiers. Still require an exact response identity.
+        let exchange = exchange.to_ascii_uppercase();
         let now = get_atomic_clock_realtime().get_time_ns();
         let now_ns = i128::from(now.as_u64());
         let day_ns = 86_400_000_000_000_i128;
@@ -1146,7 +1149,7 @@ impl TBankClient {
             .await?;
         let evidence = TradingScheduleEvidence {
             environment: self.environment,
-            exchange: exchange.to_owned(),
+            exchange,
             from,
             to,
             received_at: get_atomic_clock_realtime().get_time_ns(),
@@ -1945,6 +1948,14 @@ mod tests {
             let restored =
                 TradingScheduleEvidence::load(dir.path(), &hash, Environment::Sandbox, "MOEX")
                     .unwrap();
+            assert!(
+                TradingScheduleEvidence::load(dir.path(), &hash, Environment::Sandbox, "moex")
+                    .is_ok()
+            );
+            assert!(
+                TradingScheduleEvidence::load(dir.path(), &hash, Environment::Sandbox, "MOEX_FX")
+                    .is_err()
+            );
             assert_eq!(restored.bytes, evidence.bytes);
             assert_eq!(restored.received_at, evidence.received_at);
             assert!(

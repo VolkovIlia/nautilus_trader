@@ -26,6 +26,7 @@ use crate::{
     execution_client::{
         TBankReconciliationConfig, TBankSandboxExecutionConfig, TBankSandboxExecutionFactory,
     },
+    market::MarketMapping,
     moex::{MoexIssClient, Security},
     order_journal::OrderJournal,
     provider::{InstrumentManifest, VerifiedInstrument},
@@ -170,6 +171,64 @@ impl PyTBankHistoryClient {
 
     fn __repr__(&self) -> &'static str {
         "TBankHistoryClient"
+    }
+
+    /// Return the exchange price, event and receipt UTC nanoseconds for one broker UID.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.Price, int, int]]", imports = ("typing", "nautilus_trader.model")))]
+    fn last_price<'py>(
+        &self,
+        py: Python<'py>,
+        uid: &str,
+        mapping: PyRussianBarMapping,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mapping = MarketMapping::from_bar(mapping.inner, uid).map_err(to_pyvalue_err)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let quote = client
+                .last_price(&mapping)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok((quote.price, quote.ts_event.as_u64(), quote.ts_init.as_u64()))
+        })
+    }
+
+    /// Return source SHA-256, receipt UTC nanoseconds and prospective exchange days.
+    /// Each day has an RFC 3339 date, trading flag and typed start/end timestamp triples.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[str, int, list[tuple[str, bool, list[tuple[str, str, str]]]]]]", imports = ("typing",)))]
+    fn trading_schedule<'py>(
+        &self,
+        py: Python<'py>,
+        exchange: String,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let evidence = client
+                .trading_schedule(&exchange, start, end)
+                .await
+                .map_err(to_pyruntime_err)?;
+            let days = evidence
+                .days()
+                .map_err(to_pyruntime_err)?
+                .into_iter()
+                .map(|day| {
+                    let windows = day
+                        .intervals
+                        .into_iter()
+                        .map(|item| {
+                            (
+                                item.kind,
+                                item.interval.start_ts.to_string(),
+                                item.interval.end_ts.to_string(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    (day.date.to_string(), day.is_trading_day, windows)
+                })
+                .collect::<Vec<_>>();
+            Ok((evidence.sha256, evidence.received_at.as_u64(), days))
+        })
     }
 
     /// Returns fully contained native bars, with a maximum 12-hour request window.
