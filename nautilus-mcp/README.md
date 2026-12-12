@@ -193,3 +193,30 @@ reports positions and portfolio at separate times. Results preserve both UTC
 nanosecond request windows. Currency amounts use signed nanounit strings.
 Reported money and blocked amounts remain separate. Use the broker's own
 valuation where available. These reads cannot authorize order submission.
+
+## Parameter grids and out-of-sample results
+
+With research enabled, `research.split` partitions up to 64 consecutive
+Moscow calendar weeks. Supply the first Monday and the numbers of training
+and evaluation weeks. `optimization.grid` accepts a list of distinct
+`candidates` using the trial schema, a `weeks` count and an idempotency key.
+Every candidate must use the same instrument and starting Monday. The worker
+receives one durable job for each candidate and week. The request creates
+all jobs atomically, up to 64 in total. The response orders IDs by candidate
+and then by week. Use the individual job tools to monitor or cancel them.
+
+Supply completed `job_ids` to the following tools.
+
+- `research.walk_forward` requires a complete grid at a common fee. It ranks
+  candidates by summed net RUB PnL over the preceding `training` weeks.
+  Ties use ascending signal, fast period and slow period. The selected
+  configuration is assessed on the next week. Advance one week and repeat.
+- `optimization.stability` reports best, worst, total and positive week
+  counts for one configuration over consecutive weeks. Each trial starts
+  with the same capital. The total is an arithmetic sum.
+- `optimization.sensitivity` reports net RUB differences relative to the first
+  trial, varying only the requested `parameter` (`fast`, `slow` or `fee`).
+
+Choose the candidate set and training horizon before inspecting holdout
+outcomes. These tools enforce chronological splits within the requested grid.
+They cannot detect selection bias from earlier experiments.

@@ -863,3 +863,98 @@ async def test_account_tools(
         error = await client.call_tool("positions.list", query)
         assert error.isError
         assert "test-only" not in str(error.content)
+
+
+@pytest.mark.asyncio
+async def test_research_grid(capture: Path) -> None:
+    """
+    Check atomic grid retries, temporal separation and exact candidate ranking.
+    """
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp.jobs import Outcome
+    from nautilus_mcp.jobs import Queue
+    from nautilus_mcp.server import register
+
+    queue = Queue(capture.with_suffix(".db"), "research")
+    server = FastMCP("analysis")
+    register(server, Catalog(capture), queue=queue)
+    async with create_connected_server_and_client_session(server) as client:
+        dates = await client.call_tool(
+            "research.split",
+            {"monday": TRIAL["monday"], "training": 2, "evaluation": 1},
+        )
+        assert dates.structuredContent == {
+            "training": ["2026-11-23", "2026-11-30"],
+            "evaluation": ["2026-12-07"],
+        }
+        args = {"candidates": [TRIAL, TRIAL | {"fast": 9}], "weeks": 3, "idempotency_key": "grid"}
+        for bad in [
+            {"weeks": 33},
+            {"candidates": [TRIAL, TRIAL]},
+            {"candidates": [TRIAL, TRIAL | {"slow": 5}]},
+        ]:
+            assert (await client.call_tool("optimization.grid", args | bad)).isError
+        assert queue.claim() is None
+        response = await client.call_tool("optimization.grid", args)
+        ids = response.structuredContent["job_ids"]
+        assert len(ids) == 6
+        assert (
+            await client.call_tool("optimization.grid", args)
+        ).structuredContent == response.structuredContent
+        assert (await client.call_tool("optimization.grid", args | {"weeks": 2})).isError
+
+        for job_id, pnl in zip(ids, ["1", "2", "-10", "0", "4", "5"], strict=True):
+            job, lease = queue.claim()
+            assert job.job_id == job_id
+            assert queue.finish(
+                job_id,
+                lease,
+                Outcome(
+                    net_pnl_rub=pnl,
+                    final_cash_rub=str(300000 + int(pnl)),
+                    max_drawdown="0",
+                    iterations=300,
+                    closed_positions=1,
+                    orders=2,
+                    denied_orders=0,
+                ),
+            )
+        assert queue.claim() is None
+        folds = await client.call_tool(
+            "research.walk_forward",
+            {"job_ids": ids[::-1], "training": 1},
+        )
+        assert folds.structuredContent["result"] == [
+            {
+                "training": [ids[0]],
+                "training_pnl_rub": "1",
+                "evaluation": ids[1],
+                "evaluation_pnl_rub": "2",
+            },
+            {
+                "training": [ids[4]],
+                "training_pnl_rub": "4",
+                "evaluation": ids[5],
+                "evaluation_pnl_rub": "5",
+            },
+        ]
+
+        for invalid in [ids[:-1], [*ids, ids[0]], [ids[0], ids[2]]]:
+            assert (
+                await client.call_tool("research.walk_forward", {"job_ids": invalid, "training": 1})
+            ).isError
+        stability = await client.call_tool("optimization.stability", {"job_ids": ids[:3]})
+        assert stability.structuredContent["total_pnl_rub"] == "-7"
+        assert stability.structuredContent["positive_weeks"] == 2
+        sensitivity = await client.call_tool(
+            "optimization.sensitivity",
+            {"job_ids": [ids[1], ids[4]], "parameter": "fast"},
+        )
+        assert sensitivity.structuredContent["changes_rub"] == {ids[4]: "2"}
+        assert (
+            await client.call_tool(
+                "optimization.sensitivity",
+                {"job_ids": [ids[1], ids[4]], "parameter": "fee"},
+            )
+        ).isError

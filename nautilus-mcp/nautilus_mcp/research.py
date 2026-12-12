@@ -1,0 +1,242 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Evaluate bounded grids of independently funded weekly cash backtests.
+"""
+
+from datetime import date
+from datetime import timedelta
+from decimal import Decimal
+from typing import Annotated
+from typing import Literal
+
+from mcp.server.fastmcp import FastMCP
+from pydantic import BaseModel
+from pydantic import Field
+
+from nautilus_mcp.history import READ
+from nautilus_mcp.jobs import WRITE
+from nautilus_mcp.jobs import Job
+from nautilus_mcp.jobs import JobId
+from nautilus_mcp.jobs import Key
+from nautilus_mcp.jobs import Queue
+from nautilus_mcp.jobs import Tickets
+from nautilus_mcp.jobs import Trial
+from nautilus_mcp.jobs import research_principal
+
+
+MAX_TRIALS = 64
+Weeks = Annotated[int, Field(ge=1, le=MAX_TRIALS, strict=True)]
+Ids = Annotated[list[JobId], Field(min_length=2, max_length=MAX_TRIALS)]
+
+
+class Split(BaseModel):
+    """
+    Report consecutive training and evaluation week starts in Moscow.
+    """
+
+    training: list[date]
+    evaluation: list[date]
+
+
+class Fold(BaseModel):
+    """
+    Identify exact training inputs and selected out-of-sample trial.
+    """
+
+    training: list[JobId]
+    training_pnl_rub: str
+    evaluation: JobId
+    evaluation_pnl_rub: str
+
+
+class Stability(BaseModel):
+    """
+    Aggregate independent equal-capital weeks without compounding.
+    """
+
+    weeks: int
+    positive_weeks: int
+    worst_pnl_rub: str
+    best_pnl_rub: str
+    total_pnl_rub: str
+
+
+class Sensitivity(BaseModel):
+    """
+    Compare trials differing in one input with the first as baseline.
+    """
+
+    parameter: Literal["fast", "slow", "fee"]
+    baseline: JobId
+    changes_rub: dict[str, str]
+
+
+def _weeks(monday: date, count: int) -> list[date]:
+    if monday.weekday() or monday.year not in range(2000, 2201) or not 1 <= count <= MAX_TRIALS:
+        raise ValueError("Expected a Monday and at most 64 total weeks")
+    values = [monday + timedelta(weeks=i) for i in range(count)]
+    if values[-1].year not in range(2000, 2201):
+        raise ValueError("Dates exceed the supported research range")
+    return values
+
+
+def _pnl(job: Job) -> Decimal:
+    if job.status != "completed" or job.result is None:
+        raise ValueError("All trials must have completed")
+    return Decimal(job.result.net_pnl_rub)
+
+
+def _identity(trial: Trial) -> tuple[str, int, int, Decimal]:
+    return trial.signal, trial.fast, trial.slow, Decimal(trial.fee)
+
+
+def _folds(jobs: list[Job], training: int) -> list[Fold]:
+    dates = sorted({job.trial.monday for job in jobs})
+    if training >= len(dates) or dates != _weeks(dates[0], len(dates)):
+        raise ValueError("Expected consecutive training and evaluation weeks")
+    candidates = sorted({_identity(job.trial) for job in jobs})
+    matrix = {(_identity(job.trial), job.trial.monday): job for job in jobs}
+    if len(matrix) != len(jobs) or len(matrix) != len(dates) * len(candidates):
+        raise ValueError("Expected one trial per candidate and week")
+
+    if len({key[-1] for key in candidates}) != 1:
+        raise ValueError("Walk-forward trials must use a common fee")
+    result = []
+
+    for i in range(training, len(dates)):
+        history = dates[i - training : i]
+        scores = {
+            key: sum((_pnl(matrix[key, day]) for day in history), Decimal(0)) for key in candidates
+        }
+        winner = max(candidates, key=scores.__getitem__)
+        test = matrix[winner, dates[i]]
+        result.append(
+            Fold(
+                training=[matrix[winner, day].job_id for day in history],
+                training_pnl_rub=format(scores[winner], "f"),
+                evaluation=test.job_id,
+                evaluation_pnl_rub=format(_pnl(test), "f"),
+            ),
+        )
+    return result
+
+
+def register_research(server: FastMCP, queue: Queue, instruments: set[str]) -> None:
+    """
+    Bind the same research permission and owner isolation as the individual job tools.
+    """
+    remote = server.settings.auth is not None
+
+    _register_grid(server, queue, instruments)
+
+    def completed(job_ids: list[str]) -> list[Job]:
+        owner = research_principal(remote=remote)
+        jobs = [queue.get(owner, job_id) for job_id in job_ids]
+        if len({job.trial.instrument_id for job in jobs}) != 1:
+            raise ValueError("Trials must cover one instrument")
+
+        for job in jobs:
+            _pnl(job)
+        return jobs
+
+    @server.tool(name="research.walk_forward", annotations=READ)
+    def walk_forward(job_ids: Ids, training: Weeks) -> list[Fold]:
+        """
+        Rank by prior net RUB PnL and evaluate on the following week.
+        """
+        return _folds(completed(job_ids), training)
+
+    @server.tool(name="optimization.stability", annotations=READ)
+    def stability(job_ids: Ids) -> Stability:
+        """
+        Aggregate consecutive net RUB results for one parameter set.
+        """
+        jobs = completed(job_ids)
+        dates = sorted(job.trial.monday for job in jobs)
+        if len({_identity(job.trial) for job in jobs}) != 1 or dates != _weeks(dates[0], len(jobs)):
+            raise ValueError("Expected one configuration on consecutive weeks")
+        pnl = [_pnl(job) for job in jobs]
+
+        return Stability(
+            weeks=len(jobs),
+            positive_weeks=sum(x > 0 for x in pnl),
+            worst_pnl_rub=format(min(pnl), "f"),
+            best_pnl_rub=format(max(pnl), "f"),
+            total_pnl_rub=format(sum(pnl), "f"),
+        )
+
+    @server.tool(name="optimization.sensitivity", annotations=READ)
+    def sensitivity(job_ids: Ids, parameter: Literal["fast", "slow", "fee"]) -> Sensitivity:
+        """
+        Calculate net RUB changes versus the first job, varying just one parameter.
+        """
+        jobs = completed(job_ids)
+        values = [job.trial.model_dump(exclude={parameter}) for job in jobs]
+        if any(v != values[0] for v in values) or len({_identity(j.trial) for j in jobs}) != len(
+            jobs,
+        ):
+            raise ValueError("Expected distinct values of one parameter")
+
+        return Sensitivity(
+            parameter=parameter,
+            baseline=jobs[0].job_id,
+            changes_rub={j.job_id: format(_pnl(j) - _pnl(jobs[0]), "f") for j in jobs[1:]},
+        )
+
+
+def _register_grid(server: FastMCP, queue: Queue, instruments: set[str]) -> None:
+    remote = server.settings.auth is not None
+
+    @server.tool(name="research.split", annotations=READ)
+    def split(monday: date, training: Weeks, evaluation: Weeks) -> Split:
+        """
+        Partition successive Moscow calendar weeks without overlap.
+        """
+        research_principal(remote=remote)
+        dates = _weeks(monday, training + evaluation)
+        return Split(training=dates[:training], evaluation=dates[training:])
+
+    @server.tool(name="optimization.grid", annotations=WRITE)
+    def grid(
+        candidates: Annotated[list[Trial], Field(min_length=1, max_length=MAX_TRIALS)],
+        weeks: Weeks,
+        idempotency_key: Key,
+    ) -> Tickets:
+        """
+        Queue all candidate-week combinations in candidate-major order, at most 64 jobs.
+        """
+        owner = research_principal(remote=remote)
+        first = candidates[0]
+
+        if (
+            first.instrument_id not in instruments
+            or len(candidates) * weeks > MAX_TRIALS
+            or len({_identity(t) for t in candidates}) != len(candidates)
+            or any(
+                t.instrument_id != first.instrument_id or t.monday != first.monday
+                for t in candidates
+            )
+        ):
+            raise ValueError("Expected distinct candidates for one instrument and Monday")
+        dates = _weeks(first.monday, weeks)
+
+        for trial in candidates:
+            trial.window()
+        return queue.enqueue(
+            owner,
+            idempotency_key,
+            [trial.model_copy(update={"monday": day}) for trial in candidates for day in dates],
+        )

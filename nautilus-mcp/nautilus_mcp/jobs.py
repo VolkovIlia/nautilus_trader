@@ -113,6 +113,14 @@ class Comparison(BaseModel):
     right: Job
 
 
+class Tickets(BaseModel):
+    """
+    Keep ordered job IDs for an atomic parameter grid.
+    """
+
+    job_ids: list[JobId]
+
+
 class Queue:
     """
     Coordinate independent servers and worker processes via a private SQLite file.
@@ -210,6 +218,38 @@ class Queue:
             )
             return response
 
+    def enqueue(self, owner: str, key: str, trials: list[Trial]) -> Tickets:
+        """
+        Atomically queue an entire validated parameter grid and store its ticket list.
+        """
+        serialized = [trial.model_dump_json() for trial in trials]
+        payload = json.dumps([self.dataset, "grid", serialized])
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT payload,response FROM commands WHERE principal=? AND key=?",
+                (owner, key),
+            ).fetchone()
+
+            if row:
+                if row[0] != payload:
+                    raise ValueError("Idempotency key conflict")
+                return Tickets.model_validate_json(row[1])
+            tickets = Tickets(job_ids=[uuid.uuid4().hex for _ in trials])
+            db.executemany(
+                """INSERT INTO jobs(id,principal,dataset,trial,created,status)
+                VALUES(?,?,?,?,?,'queued')""",
+                [
+                    (job_id, owner, self.dataset, trial, time.time_ns())
+                    for job_id, trial in zip(tickets.job_ids, serialized, strict=True)
+                ],
+            )
+            db.execute(
+                "INSERT INTO commands VALUES(?,?,?,?)",
+                (owner, key, payload, tickets.model_dump_json()),
+            )
+            return tickets
+
     def claim(self) -> tuple[Job, str] | None:
         """
         Reclaim abandoned work after a five minute lease.
@@ -266,7 +306,10 @@ class Queue:
             )
 
 
-def _principal(*, remote: bool) -> str:
+def research_principal(*, remote: bool) -> str:
+    """
+    Identify a permitted local or authenticated research client.
+    """
     if not remote:
         return "stdio"
     token = get_access_token()
@@ -285,7 +328,7 @@ def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remot
         """
         Create one WeeklyCash trial with a decimal fee fraction and Moscow start date.
         """
-        owner = _principal(remote=remote)
+        owner = research_principal(remote=remote)
 
         if trial.instrument_id not in instruments:
             raise ValueError("Unsupported cash instrument")
@@ -296,28 +339,28 @@ def register_jobs(server: FastMCP, queue: Queue, instruments: set[str], *, remot
         """
         Queue the owner's created trial for a registered worker.
         """
-        return queue.command(_principal(remote=remote), idempotency_key, "run", job_id)
+        return queue.command(research_principal(remote=remote), idempotency_key, "run", job_id)
 
     @server.tool(name="backtest.stop", annotations=WRITE)
     def stop(job_id: JobId, idempotency_key: Key) -> Job:
         """
         Cancel an unfinished trial and immediately fence any late result.
         """
-        return queue.command(_principal(remote=remote), idempotency_key, "stop", job_id)
+        return queue.command(research_principal(remote=remote), idempotency_key, "stop", job_id)
 
     @server.tool(name="backtest.result", annotations=READ)
     def result(job_id: JobId) -> Job:
         """
         Read current status and exact cash results for an owned trial.
         """
-        return queue.get(_principal(remote=remote), job_id)
+        return queue.get(research_principal(remote=remote), job_id)
 
     @server.tool(name="backtest.compare", annotations=READ)
     def compare(left: JobId, right: JobId) -> Comparison:
         """
         Subtract right net PnL from left net PnL for two comparable cash trials.
         """
-        owner = _principal(remote=remote)
+        owner = research_principal(remote=remote)
         a, b = queue.get(owner, left), queue.get(owner, right)
 
         if (

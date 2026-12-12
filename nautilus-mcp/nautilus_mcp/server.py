@@ -38,6 +38,7 @@ from nautilus_mcp.accounts import register_accounts
 from nautilus_mcp.history import register_history
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import register_jobs
+from nautilus_mcp.research import register_research
 from nautilus_mcp.snapshots import register_snapshots
 from nautilus_mcp.snapshots import sandbox_data
 from nautilus_trader import __version__
@@ -286,6 +287,7 @@ def register(
             and catalog.ids[r.native_id] == 1
         }
         register_jobs(server, queue, instruments, remote=server.settings.auth is not None)
+        register_research(server, queue, instruments)
         research = MATRIX["mcp"]["research"]
     _register_instruments(server, catalog)
     _register_reference(server, catalog)

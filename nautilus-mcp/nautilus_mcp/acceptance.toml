@@ -222,6 +222,11 @@ accounts = [
 ]
 snapshots = ["market.last_price", "instruments.schedule"]
 research = [
+  "research.split",
+  "research.walk_forward",
+  "optimization.grid",
+  "optimization.stability",
+  "optimization.sensitivity",
   "backtest.create",
   "backtest.run",
   "backtest.stop",
