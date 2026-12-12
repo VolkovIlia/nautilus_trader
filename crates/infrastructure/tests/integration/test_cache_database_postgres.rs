@@ -397,6 +397,10 @@ mod serial_tests {
         assert_entirely_equal(&reader.load_order(&key).await.unwrap().unwrap(), &released);
         // A graceful stop would drain the queued risk command. Exit the
         // isolated child at the durable release, before dispatch can run.
+        #[expect(
+            clippy::exit,
+            reason = "only the isolated child exits before LiveNode drains the queued submission"
+        )]
         std::process::exit(0);
     }
 
