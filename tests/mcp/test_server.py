@@ -49,6 +49,7 @@ def capture(tmp_path: Path) -> Path:
             "ticker": "ABC",
             "figi": "F",
             "board": board,
+            "exchange": "moex_weekend" if i == 0 else None,
             "native_id": f"ABC-{board}.MOEX",
             "broker_lot": 10,
             "broker_tick": "0.000000001",
@@ -717,3 +718,60 @@ def test_native_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         Decimal(trial.fee),
     )
     assert queue.get("test", job.job_id).result == Outcome.model_validate(expected)
+
+
+@pytest.mark.asyncio
+async def test_sandbox_snapshots(capture: Path) -> None:
+    """
+    Check exact last prices, schedule selection, schema and sanitized failures.
+    """
+    from unittest.mock import AsyncMock
+
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from nautilus_mcp.server import register
+
+    from nautilus_trader.model import Price
+
+    data = AsyncMock()
+    ts = 1_700_000_000_000_000_001
+    data.last_price.return_value = (Price.from_str("99.000000001"), ts, ts + 1)
+
+    data.trading_schedule.return_value = (
+        "d" * 64,
+        ts,
+        [
+            (
+                "2026-12-12T00:00:00Z",
+                True,
+                [("session", "2026-12-12T06:00:00Z", "2026-12-12T15:00:00Z")],
+            ),
+        ],
+    )
+
+    server = FastMCP("sandbox")
+    register(server, Catalog(capture), data_client=data)
+    async with create_connected_server_and_client_session(server) as client:
+        tools = (await client.list_tools()).tools
+        assert {t.name for t in tools} == set(MATRIX["mcp"]["read"] + MATRIX["mcp"]["snapshots"])
+
+        for name in MATRIX["mcp"]["snapshots"]:
+            assert (await client.call_tool(name, {"uid": "unknown"})).isError
+        assert (await client.call_tool("instruments.schedule", {"uid": "1"})).isError
+        assert (await client.call_tool("instruments.schedule", {"uid": "0", "days": 8})).isError
+        assert (await client.call_tool("market.last_price", {"uid": "2"})).isError
+        data.last_price.assert_not_awaited()
+        data.trading_schedule.assert_not_awaited()
+        price = await client.call_tool("market.last_price", {"uid": "0"})
+        assert price.structuredContent["price"] == "99.000000001"
+        assert price.structuredContent["ts_event"] == str(ts)
+        calendar = await client.call_tool("instruments.schedule", {"uid": "0", "days": 3})
+        assert calendar.structuredContent["exchange"] == "MOEX_WEEKEND"
+        assert calendar.structuredContent["days"][0]["intervals"][0]["kind"] == "session"
+        exchange, start, end = data.trading_schedule.await_args.args
+        assert exchange == "moex_weekend"
+        assert end - start == timedelta(days=2)
+        data.last_price.side_effect = RuntimeError("private diagnostic")
+        failure = await client.call_tool("market.last_price", {"uid": "0"})
+        assert failure.isError
+        assert "private diagnostic" not in str(failure.content)

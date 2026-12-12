@@ -35,6 +35,7 @@ from pydantic import ConfigDict
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.server import Catalog
 from nautilus_mcp.server import register
+from nautilus_mcp.snapshots import sandbox_data
 
 
 class Settings(BaseModel):
@@ -50,6 +51,7 @@ class Settings(BaseModel):
     private_key: Path
     catalog: Path
     parquet: Path | None = None
+    sandbox_data_token_file: Path | None = None
     bind: str = "127.0.0.1"
     readers: set[str]
     researchers: set[str] = set()
@@ -157,7 +159,13 @@ def build_server(settings: Settings) -> FastMCP:
         ):
             raise ValueError("Expected jobs, dataset and researchers included in readers")
         queue = Queue(settings.jobs, settings.dataset)
-    register(server, Catalog(settings.catalog), settings.parquet, queue=queue, remote=True)
+    register(
+        server,
+        Catalog(settings.catalog),
+        settings.parquet,
+        queue=queue,
+        data_client=sandbox_data(settings.sandbox_data_token_file),
+    )
     return server
 
 

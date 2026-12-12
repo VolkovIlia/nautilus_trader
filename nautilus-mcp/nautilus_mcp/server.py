@@ -36,7 +36,10 @@ from pydantic import Field
 from nautilus_mcp.history import register_history
 from nautilus_mcp.jobs import Queue
 from nautilus_mcp.jobs import register_jobs
+from nautilus_mcp.snapshots import register_snapshots
+from nautilus_mcp.snapshots import sandbox_data
 from nautilus_trader import __version__
+from nautilus_trader.adapters.russian import TBankHistoryClient
 
 
 MATRIX = tomllib.loads(Path(__file__).with_name("acceptance.toml").read_text())
@@ -55,6 +58,7 @@ class Instrument(BaseModel, frozen=True, strict=True):
     figi: str | None
     ticker: str
     board: str
+    exchange: str | None = None
     native_id: str | None
     broker_lot: int | None
     broker_tick: str | None
@@ -223,7 +227,7 @@ def register(
     parquet: Path | None = None,
     *,
     queue: Queue | None = None,
-    remote: bool = False,
+    data_client: TBankHistoryClient | None = None,
 ) -> None:
     """
     Register the read surface shared by both transports.
@@ -243,6 +247,10 @@ def register(
             },
         )
         available.extend(MATRIX["mcp"]["parquet"])
+
+    if data_client is not None:
+        register_snapshots(server, catalog, data_client)
+        available.extend(MATRIX["mcp"]["snapshots"])
     research = []
 
     if queue is not None:
@@ -254,7 +262,7 @@ def register(
             and r.native_id
             and catalog.ids[r.native_id] == 1
         }
-        register_jobs(server, queue, instruments, remote=remote)
+        register_jobs(server, queue, instruments, remote=server.settings.auth is not None)
         research = MATRIX["mcp"]["research"]
     _register_instruments(server, catalog)
     _register_reference(server, catalog)
@@ -265,6 +273,7 @@ def register(
         Report enabled storage and execution modes without exposing paths or secrets.
         """
         return {
+            "broker_data": "sandbox" if data_client is not None else "disabled",
             "market_data": "parquet" if parquet else "reference",
             "research": queue.dataset if queue else "disabled",
             "trading": "disabled",
@@ -408,12 +417,19 @@ def main() -> None:
     parser.add_argument("--parquet", type=Path)
     parser.add_argument("--jobs", type=Path)
     parser.add_argument("--dataset")
+    parser.add_argument("--sandbox-data-token-file", type=Path)
     args = parser.parse_args()
     if bool(args.jobs) != bool(args.dataset):
         parser.error("--jobs and --dataset must be supplied together")
     queue = Queue(args.jobs, args.dataset) if args.jobs else None
     server = FastMCP("nautilus-mcp")
-    register(server, Catalog(args.catalog), args.parquet, queue=queue)
+    register(
+        server,
+        Catalog(args.catalog),
+        args.parquet,
+        queue=queue,
+        data_client=sandbox_data(args.sandbox_data_token_file),
+    )
     server.run(transport="stdio")
 
 

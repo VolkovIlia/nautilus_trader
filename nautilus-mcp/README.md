@@ -144,3 +144,19 @@ Workers stop a fold after 180 seconds and reclaim interrupted work after
 five minutes. Check private worker logs on failure. Restart against the same
 database and revision after a crash. Back up the database with SQLite backup
 tools before upgrading. Roll back the worker, server and backup together.
+
+## Optional sandbox market data
+
+Provide `--sandbox-data-token-file` for stdio or `sandbox_data_token_file` in
+the HTTPS operator settings to enable two outbound read tools for readers.
+Keep the sandbox token in a private file on the server. Use a separate service
+from the research worker. The tools accept a catalog UID. Only one broker
+request can run at a time per server.
+
+`market.last_price` returns the last exchange price in the broker's published
+units with separate UTC nanosecond event and receipt times. It may be stale.
+`instruments.schedule` uses the listing's exchange code, including weekend
+variants. The request starts today in UTC and covers two to seven calendar days
+inclusive. Intervals retain broker type and RFC 3339 times. The schedule and
+its response digest describe a prospective publication. Verify actual session
+coverage separately before using a calendar for historical gap analysis.
