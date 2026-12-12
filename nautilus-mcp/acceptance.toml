@@ -65,3 +65,16 @@ sandbox = ["create", "fund", "close", "scenarios"]
 "derivatives.variation_margin" = "Real variation margin debit"
 "derivatives.expiry" = "Real option expiry"
 "derivatives.delivery" = "Real delivery settlement"
+
+[mcp]
+parquet = ["catalog.coverage", "market.bars"]
+read = ["system.version", "system.capabilities", "instruments.search", "instruments.resolve", "catalog.quality"]
+
+[scope]
+sandbox = ["share", "fund", "bond", "currency", "metal", "future", "option"]
+production = ["share", "fund", "bond"]
+
+[regressions]
+share = ["VTBR"]
+fund = ["TPAY"]
+bond = ["dirty_settlement", "executed_coupon"]

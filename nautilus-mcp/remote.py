@@ -1,0 +1,144 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""Run Streamable HTTP over TLS with an external OAuth authorization server."""
+
+import argparse
+import tomllib
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import jwt
+import uvicorn
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
+from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import AnyHttpUrl
+from pydantic import BaseModel
+from pydantic import ConfigDict
+
+from nautilus_mcp import Catalog
+from nautilus_mcp import register
+
+
+class Settings(BaseModel):
+    """Configure HTTPS and a fixed reader allowlist."""
+
+    model_config = ConfigDict(extra="forbid")
+    issuer: str
+    resource: str
+    public_key: Path
+    certificate: Path
+    private_key: Path
+    catalog: Path
+    parquet: Path | None = None
+    bind: str = "127.0.0.1"
+    readers: set[str]
+
+
+class Verifier:
+    """Verify signed access tokens against a locally pinned issuer key."""
+
+    def __init__(self, settings: Settings) -> None:
+        """Load the operator-selected verification key."""
+        self.settings = settings
+        self.key = load_pem_public_key(settings.public_key.read_bytes())
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        """Accept only scoped, audience-bound access tokens for configured readers."""
+        try:
+            claims = jwt.decode(
+                token,
+                self.key,
+                algorithms=["RS256"],
+                issuer=self.settings.issuer,
+                audience=self.settings.resource,
+                options={"require": ["exp", "iat", "sub", "client_id", "scope"]},
+            )
+            if jwt.get_unverified_header(token).get("typ") != "at+jwt":
+                return None
+            if not all(
+                isinstance(claims[k], str) and claims[k] for k in ("scope", "client_id", "sub")
+            ):
+                return None
+            if claims["sub"] not in self.settings.readers or "read" not in claims["scope"].split():
+                return None
+            return AccessToken(
+                token=token,
+                client_id=claims["client_id"],
+                subject=claims["sub"],
+                scopes=["read"],
+                expires_at=claims["exp"],
+                resource=self.settings.resource,
+                claims={"iss": self.settings.issuer},
+            )
+        except (jwt.InvalidTokenError, ValueError, TypeError, OverflowError):
+            return None
+
+
+def build_server(settings: Settings) -> FastMCP:
+    """Configure a stateless, read-only MCP resource server."""
+    resource = urlsplit(settings.resource)
+    for url in (resource, urlsplit(settings.issuer)):
+        if (
+            url.scheme != "https"
+            or not url.hostname
+            or url.username is not None
+            or url.query
+            or url.fragment
+        ):
+            raise ValueError("Expected HTTPS issuer and resource URLs")
+    if resource.path != "/mcp":
+        raise ValueError("Resource path must be /mcp")
+    server = FastMCP(
+        "nautilus-mcp",
+        stateless_http=True,
+        json_response=True,
+        token_verifier=Verifier(settings),
+        auth=AuthSettings(
+            issuer_url=AnyHttpUrl(settings.issuer),
+            resource_server_url=AnyHttpUrl(settings.resource),
+            validate_token_resource=True,
+            required_scopes=["read"],
+        ),
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=[resource.netloc],
+            allowed_origins=[f"https://{resource.netloc}"],
+        ),
+    )
+    register(server, Catalog(settings.catalog), settings.parquet)
+    return server
+
+
+def main() -> None:
+    """Start TLS with the operator-selected server configuration."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("settings", type=Path)
+    settings = Settings.model_validate(tomllib.loads(parser.parse_args().settings.read_text()))
+    server = build_server(settings)
+    uvicorn.run(
+        server.streamable_http_app(),
+        host=settings.bind,
+        port=urlsplit(settings.resource).port or 443,
+        ssl_certfile=str(settings.certificate),
+        ssl_keyfile=str(settings.private_key),
+        proxy_headers=False,
+        access_log=False,
+    )
+
+
+if __name__ == "__main__":
+    main()

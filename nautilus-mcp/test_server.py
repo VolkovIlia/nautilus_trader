@@ -1,0 +1,217 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  You may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+import json
+import sys
+import time
+from datetime import timedelta
+from pathlib import Path
+
+import httpx
+import jwt
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from mcp import ClientSession
+from mcp import StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from nautilus_mcp import MATRIX
+from nautilus_mcp import Catalog
+from remote import Settings
+from remote import build_server
+
+
+@pytest.fixture
+def capture(tmp_path: Path) -> Path:
+    path = tmp_path / "catalog-grid.jsonl"
+    rows = [
+        dict(
+            family="Shares",
+            uid=str(i),
+            ticker="ABC",
+            figi="F",
+            board=board,
+            native_id=f"ABC-{board}.MOEX",
+            broker_lot=10,
+            broker_tick="0.000000001",
+            api_trade_available=True,
+            exact_native_grid=i != 2,
+        )
+        for i, board in enumerate(["A", "B", "C"])
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return path
+
+
+def test_repeated_uid(capture: Path) -> None:
+    capture.write_text(capture.read_text() * 2)
+    with pytest.raises(ValueError, match="duplicate UID"):
+        Catalog(capture)
+
+
+@pytest.mark.asyncio
+async def test_stdio(capture: Path) -> None:
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[str(Path(__file__).with_name("nautilus_mcp.py")), str(capture)],
+    )
+    async with (
+        stdio_client(params) as streams,
+        ClientSession(*streams, read_timeout_seconds=timedelta(seconds=15)) as client,
+    ):
+        await client.initialize()
+        tools = (await client.list_tools()).tools
+        assert {tool.name for tool in tools} == set(MATRIX["mcp"]["read"])
+        for tool in tools:
+            assert tool.annotations.readOnlyHint and tool.outputSchema
+        assert (await client.read_resource("nautilus://acceptance/matrix")).contents
+        assert (await client.get_prompt("review_instrument", {"uid": "0"})).messages
+        for name in ["system.version", "system.capabilities", "catalog.quality"]:
+            result = await client.call_tool(name, {})
+            assert result.structuredContent and not result.isError
+        query = {"key": "figi", "value": "F"}
+        result = await client.call_tool("instruments.search", query)
+        assert len(result.structuredContent["result"]) == 3
+        assert (await client.call_tool("instruments.search", query | {"limit": 101})).isError
+        for board, status in [
+            (None, "ambiguous"),
+            ("A", "resolved"),
+            ("C", "invalid_grid"),
+            ("X", "unknown"),
+        ]:
+            result = await client.call_tool("instruments.resolve", query | {"board": board})
+            assert result.structuredContent["status"] == status
+            if status == "resolved":
+                assert result.structuredContent["instrument"]["broker_tick"] == "0.000000001"
+
+
+@pytest.mark.asyncio
+async def test_http_authorization(capture: Path) -> None:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = capture.with_suffix(".pem")
+    public.write_bytes(
+        key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    settings = Settings(
+        issuer="https://issuer.example",
+        resource="https://api.example/mcp",
+        public_key=public,
+        certificate=public,
+        private_key=public,
+        catalog=capture,
+        readers={"reader"},
+    )
+    app = build_server(settings).streamable_http_app()
+    now = int(time.time())
+    claims = dict(
+        iss=settings.issuer,
+        aud=settings.resource,
+        exp=now + 120,
+        iat=now,
+        sub="reader",
+        client_id="test",
+        scope="read",
+    )
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "catalog.quality", "arguments": {}},
+    }
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            headers={"Accept": "application/json, text/event-stream"},
+        ) as client,
+    ):
+        assert (await client.post(settings.resource, json=request)).status_code == 401
+        for override in [
+            {"aud": "other"},
+            {"iss": "other"},
+            {"exp": now - 1},
+            {"scope": "trade"},
+            {"sub": "other"},
+            {},
+        ]:
+            token = jwt.encode(claims | override, key, algorithm="RS256", headers={"typ": "at+jwt"})
+            response = await client.post(
+                settings.resource,
+                json=request,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            if override:
+                assert response.status_code == 401
+            else:
+                assert response.status_code == 200
+                assert response.json()["result"]["structuredContent"]["rows"] == 3
+
+
+@pytest.mark.asyncio
+async def test_history(capture: Path) -> None:
+    from mcp.server.fastmcp import FastMCP
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from nautilus_mcp import register
+    from nautilus_trader.model import Bar
+    from nautilus_trader.model import BarType
+    from nautilus_trader.model import Price
+    from nautilus_trader.model import Quantity
+    from nautilus_trader.persistence import ParquetDataCatalog
+
+    directory = capture.parent / "parquet"
+    directory.mkdir()
+    catalog = ParquetDataCatalog(str(directory))
+    price = Price.from_str("103.27")
+    bar_type = BarType.from_str("ABC-A.MOEX-1-MINUTE-LAST-EXTERNAL")
+    start = 1700000000000000001
+    catalog.write_bars(
+        [
+            Bar(
+                bar_type,
+                price,
+                price,
+                price,
+                price,
+                Quantity.from_str("10"),
+                ts - 1,
+                ts,
+            )
+            for ts in (start, start + 60000000000)
+        ]
+    )
+    server = FastMCP("test")
+    register(server, Catalog(capture), directory)
+    async with create_connected_server_and_client_session(server) as client:
+        tools = (await client.list_tools()).tools
+        assert {t.name for t in tools} == set(MATRIX["mcp"]["read"] + MATRIX["mcp"]["parquet"])
+        params = {"instrument_id": "ABC-A.MOEX", "interval": "1-MINUTE"}
+        result = await client.call_tool("catalog.coverage", params)
+        assert result.structuredContent["result"] == [[str(start), str(start + 60000000000)]]
+        params.update(start_ns=str(start), end_ns=str(start + 60000000000))
+        result = await client.call_tool("market.bars", params)
+        assert not result.isError, result.content
+        rows = result.structuredContent["result"]
+        assert len(rows) == 1
+        assert rows[0]["close"] == "103.27"
+        assert rows[0]["ts_init"] == str(start)
+        for override in [
+            {"instrument_id": "../escape"},
+            {"end_ns": str(start)},
+            {"interval": "bad"},
+        ]:
+            assert (await client.call_tool("market.bars", params | override)).isError
