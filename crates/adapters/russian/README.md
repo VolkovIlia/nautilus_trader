@@ -558,6 +558,25 @@ cargo run -p nautilus-russian --features production-node --example production_sp
   /path/to/private-config.json /path/to/production-token verify
 ```
 
+### Production cash admission
+
+Plain production configurations support recovery and cancellation. Bind a
+`ProductionCashRisk` through `TBankProductionExecutionConfig::with_risk` for new
+orders or replacements. The cycle example reads the optional `risk` object from
+its private JSON configuration. Set `broker_account` and `strategy_id` to the
+authorized identities and `day_start_secs` to the Unix timestamp of Moscow
+midnight. Refresh the profile for each day, retaining the original opening value
+across intraday restarts.
+
+Use integer RUB nanounits for `opening_equity_rub_nanos` and
+`max_daily_loss_rub_nanos`. The drawdown check uses broker portfolio equity,
+including deposits and withdrawals. Use an account without intraday transfers
+for this check. It cannot provide cash-flow-adjusted PnL or guarantee a fill
+price. Map each permitted native instrument ID under `limits` to positive
+`max_order_units` and `max_position_units` in security units. Existing holdings
+count toward the position cap. The profile admits only covered sales at the
+equity floor. The production route continues to disable margin consent.
+
 ## External acceptance
 
 ### Reproduce the catalog and market-data checks

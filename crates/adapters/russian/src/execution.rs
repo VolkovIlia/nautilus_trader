@@ -12,7 +12,7 @@ use nautilus_core::{
 use nautilus_model::{
     enums::OrderSide,
     financial::{DatedTerms, FinancialProjection, FinancialReceipt, TermsBook},
-    identifiers::{AccountId, InstrumentId},
+    identifiers::{AccountId, InstrumentId, StrategyId},
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, Money},
 };
@@ -29,6 +29,7 @@ use crate::{
 pub struct SandboxOrderClient {
     journal: OrderJournal,
     client: TBankClient,
+    risk: Option<crate::production_risk::ProductionCashRisk>,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +78,7 @@ impl SandboxOrderClient {
         Ok(Self {
             journal: OrderJournal::create(path, account)?,
             client,
+            risk: None,
         })
     }
 
@@ -94,6 +96,7 @@ impl SandboxOrderClient {
         Ok(Self {
             journal: OrderJournal::reopen(path, account)?,
             client,
+            risk: None,
         })
     }
 
@@ -103,10 +106,15 @@ impl SandboxOrderClient {
         token: SecretString,
         timeout_secs: u64,
         instrument: InstrumentId,
+        risk: Option<crate::production_risk::ProductionCashRisk>,
     ) -> anyhow::Result<Self> {
         let client = TBankClient::new(Environment::Production, token, timeout_secs)?;
         let journal = OrderJournal::reopen_scoped(path, account, Some(instrument))?;
-        Ok(Self { journal, client })
+        Ok(Self {
+            journal,
+            client,
+            risk,
+        })
     }
 
     #[must_use]
@@ -1153,6 +1161,22 @@ impl SandboxOrderClient {
         Ok(order)
     }
 
+    pub(crate) fn check_production_risk(
+        &self,
+        strategy: StrategyId,
+        order: &PreparedOrder,
+        snapshot: &crate::accounts::AccountObservation,
+        max_age_ns: u64,
+    ) -> anyhow::Result<()> {
+        if self.client.environment() == Environment::Production {
+            self.risk
+                .as_ref()
+                .context("missing production cash risk profile")?
+                .check(strategy, order, snapshot, now(), max_age_ns)?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn verify_production_buy_cost(
         &self,
         order: &PreparedOrder,
@@ -1183,7 +1207,7 @@ impl SandboxOrderClient {
         order: PreparedOrder,
         max_age_ns: u64,
     ) -> anyhow::Result<BrokerOrderObservation> {
-        self.submit_after_admission(order, max_age_ns, |_| Ok(()))
+        self.submit_after_admission(order, max_age_ns, None, |_| Ok(()))
             .await
     }
 
@@ -1230,6 +1254,7 @@ impl SandboxOrderClient {
         &mut self,
         order: PreparedOrder,
         max_age_ns: u64,
+        admission: Option<(StrategyId, &crate::accounts::AccountObservation)>,
         admitted: F,
     ) -> anyhow::Result<BrokerOrderObservation>
     where
@@ -1242,6 +1267,12 @@ impl SandboxOrderClient {
                 && at.as_u64() - order.prepared_at().as_u64() <= max_age_ns,
             "stale prepared order"
         );
+        if self.client.environment() == Environment::Production {
+            let (strategy, snapshot) =
+                admission.context("missing production admission snapshot")?;
+            self.check_production_risk(strategy, &order, snapshot, max_age_ns)
+                .context(crate::production_risk::AdmissionDenied)?;
+        }
         let body = order.request_body()?;
         self.journal.admit_submit(order.clone())?;
         admitted(at)?;
@@ -1271,6 +1302,7 @@ impl SandboxOrderClient {
         book: &TermsBook,
         max_age_ns: u64,
         broker: &crate::accounts::AccountObservation,
+        strategy: StrategyId,
         admit: F,
     ) -> anyhow::Result<UUID4>
     where
@@ -1358,6 +1390,7 @@ impl SandboxOrderClient {
             .latest(target)
             .context("missing original replacement observation")?;
         let body = revised.replace_body(&original, &observed.venue_order_id)?;
+        self.check_production_risk(strategy, &revised, broker, max_age_ns)?;
         admit()?;
         self.journal.admit_replace(target, revised)?;
         // The reply can be lost after the mutation. Recovery reads both retained

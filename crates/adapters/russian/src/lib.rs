@@ -28,6 +28,7 @@ pub mod order_journal;
 pub mod orders;
 pub mod private_stream;
 pub mod production_cash;
+pub mod production_risk;
 pub mod provider;
 pub mod reports;
 pub mod tbank;

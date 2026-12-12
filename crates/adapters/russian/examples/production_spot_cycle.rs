@@ -97,6 +97,7 @@ struct Config {
     additional_order_instruments: Vec<InstrumentId>,
     client_order_id: ClientOrderId,
     max_price: Decimal,
+    risk: Option<nautilus_russian::production_risk::ProductionCashRisk>,
     passive_price: Option<Decimal>,
     replacement_price: Option<Decimal>,
     min_sell_price: Option<Decimal>,
@@ -700,7 +701,10 @@ async fn main() -> anyhow::Result<()> {
         .add_exec_client(
             Some(EXEC_CLIENT.to_owned()),
             Box::new(TBankProductionExecutionFactory),
-            Box::new(execution),
+            match config.risk {
+                Some(risk) => execution.with_risk(risk),
+                None => Box::new(execution),
+            },
         )?
         .build()?;
     let strategy = Cycle {

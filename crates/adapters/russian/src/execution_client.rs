@@ -1021,9 +1021,9 @@ impl ExecutionClient for TBankReconciliationClient {
                         financial_source.verify_inventory(owner.journal(), &after, false)?;
                         after.verify_positions(&local_positions)?;
                         anyhow::ensure!(health.is_healthy(),"private stream generation lost during admission");
-                        Ok::<_,anyhow::Error>(order)
+                        Ok::<_,anyhow::Error>((order,after))
                     }.await;
-                    let order=match prepared{
+                    let (order,after)=match prepared{
                         Ok(order)=>order,
                         Err(e)=>{
                             let at=get_atomic_clock_realtime().get_time_ns();
@@ -1036,13 +1036,24 @@ impl ExecutionClient for TBankReconciliationClient {
                         }
                     };
                     let id=order.request_id();
-                    owner.submit_after_admission(order,max_age,|at|{
+                    let result=owner.submit_after_admission(order,max_age,Some((cmd.strategy_id,&after)),|at|{
                         anyhow::ensure!(health.is_healthy(),"private stream generation lost before RPC");
                         let event=OrderSubmitted::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,
                             cmd.client_order_id,account,UUID4::new(),at,at);
                         sender.send(ExecutionEvent::Order(OrderEventAny::Submitted(event)))
                             .map_err(|_|anyhow::anyhow!("execution receiver closed"))
-                    }).await?;
+                    }).await;
+                    if let Err(e)=result {
+                        if e.is::<crate::production_risk::AdmissionDenied>() {
+                            let at=get_atomic_clock_realtime().get_time_ns();
+                            let event=OrderDenied::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,
+                                cmd.client_order_id,"VALIDATION_FAILED: production cash risk denied".into(),
+                                UUID4::new(),at,at);
+                            sender.send(ExecutionEvent::Order(OrderEventAny::Denied(event)))
+                                .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
+                        }
+                        return Err(e);
+                    }
                     let obs=owner.recover(id).await?;
                     let retained=owner.journal().order(id).context("missing admitted order")?;
                     let report=crate::reports::order_report(account,retained,&obs)?;
@@ -1168,7 +1179,7 @@ impl ExecutionClient for TBankReconciliationClient {
                         ).await?;
                         broker.verify_positions(&native_positions)?;
                         owner.replace(
-                            target, cmd.command_id, price.as_decimal(), &manifest, &book, max_age, &broker,
+                            target, cmd.command_id, price.as_decimal(), &manifest, &book, max_age, &broker, cmd.strategy_id,
                             || {
                                 anyhow::ensure!(health.is_healthy(), "private streams changed before replacement");
                                 Ok(())
@@ -2187,7 +2198,31 @@ pub struct TBankProductionExecutionConfig {
     pub max_age_ns: u64,
 }
 
+#[derive(Debug)]
+struct ProfiledProductionConfig {
+    execution: TBankProductionExecutionConfig,
+    risk: crate::production_risk::ProductionCashRisk,
+}
+
+impl ClientConfig for ProfiledProductionConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 impl TBankProductionExecutionConfig {
+    /// Binds immutable operator limits. Plain configurations permit recovery and cancellation only.
+    #[must_use]
+    pub fn with_risk(
+        self,
+        risk: crate::production_risk::ProductionCashRisk,
+    ) -> Box<dyn ClientConfig> {
+        Box::new(ProfiledProductionConfig {
+            execution: self,
+            risk,
+        })
+    }
+
     /// Creates a new journal bound to the production account and configured instrument.
     ///
     /// # Errors
@@ -2221,10 +2256,18 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
         cache: CacheView,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
-        let config = config
-            .as_any()
-            .downcast_ref::<TBankProductionExecutionConfig>()
-            .context("expected TBankProductionExecutionConfig")?;
+        let (config, risk) =
+            if let Some(profiled) = config.as_any().downcast_ref::<ProfiledProductionConfig>() {
+                (&profiled.execution, Some(profiled.risk.clone()))
+            } else {
+                (
+                    config
+                        .as_any()
+                        .downcast_ref::<TBankProductionExecutionConfig>()
+                        .context("expected TBankProductionExecutionConfig")?,
+                    None,
+                )
+            };
         let broker = &config.reconciliation;
         let mut scope = HashSet::from([config.instrument]);
         anyhow::ensure!(
@@ -2271,6 +2314,7 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
             broker.token.clone(),
             broker.timeout_secs,
             config.instrument,
+            risk,
         )?;
         anyhow::ensure!(
             owner.journal().production_scope().iter().all(|id| broker

@@ -797,7 +797,7 @@ impl ExecutionClient for ClassExecutionClient {
             let request = order.request_id();
             let result = async {
                 if let Err(e) = owner
-                    .submit_after_admission(order, scope.max_age_ns, |at| {
+                    .submit_after_admission(order, scope.max_age_ns, None, |at| {
                         let submitted = OrderSubmitted::new(
                             cmd.trader_id,
                             cmd.strategy_id,
