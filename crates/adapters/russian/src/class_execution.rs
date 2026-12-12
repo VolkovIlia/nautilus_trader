@@ -63,6 +63,7 @@ pub(crate) struct ClassExecutionClient {
     scope: ClassScope,
     startup: Option<ExecutionStartupAccount>,
     tasks: TaskGroup,
+    commands: Arc<tokio::sync::Mutex<()>>,
     connected: bool,
     ready: Arc<AtomicBool>,
     bond_reference: Arc<RwLock<VerifiedInstrument>>,
@@ -111,6 +112,7 @@ impl ClassExecutionClient {
             },
             startup: None,
             tasks: TaskGroup::new(),
+            commands: Arc::default(),
             connected: false,
             ready: Arc::new(AtomicBool::new(false)),
             bond_reference: Arc::new(RwLock::new(verified.clone())),
@@ -708,8 +710,9 @@ impl ExecutionClient for ClassExecutionClient {
         Ok(Some(status))
     }
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+        let command = reserve_command(&self.commands)?;
         anyhow::ensure!(
-            self.ready.load(Ordering::Acquire) && self.tasks.is_empty(),
+            self.ready.load(Ordering::Acquire),
             "class command lane unavailable"
         );
         anyhow::ensure!(
@@ -759,6 +762,7 @@ impl ExecutionClient for ClassExecutionClient {
         let id = self.id;
 
         self.tasks.spawn(async move {
+            let _command = command;
             let mut owner = owner.lock().await;
             let prepared = async {
                 let cut = scope.reconcile(&client, &mut owner, account).await?;
@@ -846,10 +850,8 @@ impl ExecutionClient for ClassExecutionClient {
 
 impl ClassExecutionClient {
     fn schedule_order(&self, order: ClientOrderId, cancel: bool) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.connected && self.tasks.is_empty(),
-            "class command lane unavailable"
-        );
+        let command = reserve_command(&self.commands)?;
+        anyhow::ensure!(self.connected, "class command lane unavailable");
         let sender = try_get_exec_event_sender().context("missing execution sender")?;
         let client = self.client.clone();
         let scope = self.scope.clone();
@@ -858,6 +860,7 @@ impl ClassExecutionClient {
         let id = self.id;
 
         self.tasks.spawn(async move {
+            let _command = command;
             let result = async {
                 let mut owner = owner.lock().await;
                 let request = owner
@@ -878,6 +881,17 @@ impl ClassExecutionClient {
         })?;
         Ok(())
     }
+}
+
+// Background lifecycle reads share the broker owner with commands. Only another command
+// should prevent admission while a read is in flight. Reserve before spawning so a second
+// command cannot queue behind an unresolved submission.
+fn reserve_command(
+    commands: &Arc<tokio::sync::Mutex<()>>,
+) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
+    Arc::clone(commands)
+        .try_lock_owned()
+        .context("class command lane unavailable")
 }
 
 async fn prepare(
@@ -1106,4 +1120,28 @@ fn send(sender: &EventSender<ExecutionEvent>, event: ExecutionEvent) -> anyhow::
     sender
         .send(event)
         .map_err(|_| anyhow::anyhow!("execution receiver closed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lifecycle_read_allows_one_command_and_cancellation_releases_lane() {
+        let commands = Arc::default();
+        let owner = Arc::new(tokio::sync::Mutex::new(()));
+        let reading = owner.lock().await;
+        let command = reserve_command(&commands).unwrap();
+        let broker = Arc::clone(&owner);
+        let pending = tokio::spawn(async move {
+            let _command = command;
+            let _owner = broker.lock().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(reserve_command(&commands).is_err());
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        drop(reading);
+        assert!(reserve_command(&commands).is_ok());
+    }
 }
