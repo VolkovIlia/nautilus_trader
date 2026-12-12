@@ -55,14 +55,16 @@ use nautilus_model::{
     },
     enums::{
         AccountType, AggregationSource, AggressorSide, BookAction, BookType, ContingencyType,
-        InstrumentCloseType, LiquiditySide, MarketStatus, MarketStatusAction, OmsType, OrderSide,
-        OrderStatus, OrderType, PositionSide, PriceType, RecordFlag, TimeInForce, TriggerType,
+        InstrumentClass, InstrumentCloseType, LiquiditySide, MarketStatus, MarketStatusAction,
+        OmsType, OrderSide, OrderStatus, OrderType, PositionSide, PriceType, RecordFlag,
+        TimeInForce, TriggerType,
     },
     events::{
         OrderAccepted, OrderCancelRejected, OrderCanceled, OrderEventAny, OrderExpired,
         OrderFilled, OrderModifyRejected, OrderRejected, OrderSubmitted, OrderTriggered,
         OrderUpdated,
     },
+    financial::{ExactMoney, PublishedBondQuote, ReservedBondOrder, TermsBook},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId, Venue,
         VenueOrderId,
@@ -283,7 +285,7 @@ impl OrderMatchingEngine {
         instrument: &InstrumentAny,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            instrument.instrument_class() != nautilus_model::enums::InstrumentClass::Bond,
+            instrument.instrument_class() != InstrumentClass::Bond,
             "bond matching requires explicit dated settlement integration"
         );
 
@@ -1426,17 +1428,18 @@ impl OrderMatchingEngine {
     /// book. This does not consume liquidity, publish fills or authorize orders.
     ///
     /// # Errors
-    /// Rejects unsupported engine configuration, stale depth or invalid economics.
+    /// Returns an error if it encounters unsupported engine configuration, stale depth or invalid
+    /// economics.
     pub fn preview_bond_limit_execution(
         &self,
-        order: &nautilus_model::financial::ReservedBondOrder,
-        terms: &nautilus_model::financial::TermsBook,
-        quote: &nautilus_model::financial::PublishedBondQuote,
-        commission: nautilus_model::financial::ExactMoney,
+        order: &ReservedBondOrder,
+        terms: &TermsBook,
+        quote: &PublishedBondQuote,
+        commission: ExactMoney,
         max_age_ns: u64,
     ) -> anyhow::Result<Option<bond::BondFillPreview>> {
         anyhow::ensure!(
-            self.instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond
+            self.instrument.instrument_class() == InstrumentClass::Bond
                 && self.instrument.id() == order.bond.id(),
             "bond matching instrument mismatch"
         );
@@ -1528,7 +1531,7 @@ impl OrderMatchingEngine {
     /// Returns an error if `instrument.id()` does not match this engines instrument ID.
     pub fn update_instrument(&mut self, instrument: InstrumentAny) -> anyhow::Result<()> {
         anyhow::ensure!(
-            instrument.instrument_class() != nautilus_model::enums::InstrumentClass::Bond,
+            instrument.instrument_class() != InstrumentClass::Bond,
             "bond matching requires explicit dated settlement integration"
         );
 

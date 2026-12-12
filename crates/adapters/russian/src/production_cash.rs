@@ -15,7 +15,7 @@
 
 //! Read-only production account reconciliation and limit order previews.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::OrderSide,
@@ -125,7 +125,7 @@ impl MarginAttributes {
         let rub = Currency::RUB();
         let as_money = |field: WireMoney| -> anyhow::Result<Money> {
             let amount = field.exact()?;
-            ensure!(
+            anyhow::ensure!(
                 amount.currency == rub,
                 "unexpected production margin currency"
             );
@@ -137,7 +137,7 @@ impl MarginAttributes {
         let maintenance = as_money(self.minimal_margin)?;
         let margin_with_orders = as_money(self.corrected_margin)?;
         let zero = Money::zero(rub);
-        ensure!(
+        anyhow::ensure!(
             initial >= zero && maintenance >= zero && margin_with_orders >= zero,
             "broker margin requirements contain a negative amount"
         );
@@ -155,7 +155,7 @@ fn now() -> UnixNanos {
 }
 
 fn require_empty(response: &Value, field: &str) -> anyhow::Result<()> {
-    ensure!(
+    anyhow::ensure!(
         response
             .get(field)
             .and_then(Value::as_array)
@@ -169,7 +169,7 @@ fn verify_portfolio_cash(portfolio: &Value) -> anyhow::Result<()> {
     let rows = portfolio["positions"]
         .as_array()
         .context("missing portfolio positions")?;
-    ensure!(
+    anyhow::ensure!(
         rows.iter()
             .filter(|row| row["instrumentType"] == "currency")
             .all(|row| {
@@ -185,7 +185,7 @@ impl TBankClient {
     /// A transport or authorization failure cannot establish that margin is disabled.
     ///
     /// # Errors
-    /// Returns an error when the account or the broker's margin response cannot be verified.
+    /// Returns an error if the account or the broker's margin response cannot be verified.
     pub async fn production_margin_status(
         &self,
         account: &str,
@@ -200,12 +200,13 @@ impl TBankClient {
     /// Returns exact broker margin components, or `None` when the broker reports disabled margin.
     ///
     /// # Errors
-    /// Returns an error for an invalid account, a malformed response, or transport failure.
+    /// Returns an error if it encounters an invalid account, a malformed response, or transport
+    /// failure.
     pub async fn audit_production_margin(
         &self,
         account: &str,
     ) -> anyhow::Result<Option<ProductionMarginAudit>> {
-        ensure!(
+        anyhow::ensure!(
             self.environment() == Environment::Production,
             "production endpoint required"
         );
@@ -223,14 +224,13 @@ impl TBankClient {
                 let attributes: MarginAttributes = serde_json::from_value(value)?;
                 Ok(Some(attributes.into_audit()?))
             }
-            Err(error)
-                if error
-                    .downcast_ref::<TBankHttpStatus>()
+            Err(e)
+                if e.downcast_ref::<TBankHttpStatus>()
                     .is_some_and(|status| status.1 == Some(BusinessError::MarginDisabled)) =>
             {
                 Ok(None)
             }
-            Err(error) => Err(error),
+            Err(e) => Err(e),
         }
     }
 
@@ -240,7 +240,8 @@ impl TBankClient {
     /// The returned cut is point-in-time evidence for the configured account.
     ///
     /// # Errors
-    /// Rejects inconsistent, encumbered, unsupported, or stale account state.
+    /// Returns an error if it encounters inconsistent, encumbered, unsupported, or stale account
+    /// state.
     pub async fn audit_production_cash(
         &self,
         account: &str,
@@ -260,7 +261,8 @@ impl TBankClient {
     /// for the startup cut after the broker acknowledges the subscription and sends a heartbeat.
     ///
     /// # Errors
-    /// Rejects unavailable or unacknowledged streams and mismatched or stale inventory.
+    /// Returns an error if it encounters unavailable or unacknowledged streams and mismatched or
+    /// stale inventory.
     pub async fn audit_production_private_streams(
         &self,
         account: &str,
@@ -300,8 +302,8 @@ impl TBankClient {
         let portfolio_snapshot = async {
             match portfolio.next_observation().await {
                 Ok(snapshot) => Ok(Some(snapshot)),
-                Err(error) if error.is::<MissingInitialSnapshot>() => Ok(None),
-                Err(error) => Err(error.context("production portfolio stream snapshot")),
+                Err(e) if e.is::<MissingInitialSnapshot>() => Ok(None),
+                Err(e) => Err(e.context("production portfolio stream snapshot")),
             }
         };
         let ((), positions, portfolio) = tokio::try_join!(
@@ -320,7 +322,7 @@ impl TBankClient {
             observation.account == account
                 && (started_at..=as_of).contains(&observation.received_at)
         };
-        ensure!(
+        anyhow::ensure!(
             as_of.as_u64().saturating_sub(started_at.as_u64()) <= max_age_ns
                 && valid_observation(&positions)
                 && portfolio.as_ref().is_none_or(valid_observation),
@@ -345,7 +347,8 @@ impl TBankClient {
     /// historical order identities.
     ///
     /// # Errors
-    /// Rejects missing or unsupported operations, an unstable account, and any accounting difference.
+    /// Returns an error if it encounters missing or unsupported operations, an unstable account,
+    /// and any accounting difference.
     pub async fn audit_production_cash_history(
         &self,
         account: &str,
@@ -363,7 +366,8 @@ impl TBankClient {
     /// Compares the cash history with independently generated broker report tasks.
     ///
     /// # Errors
-    /// Rejects inconsistent report identities, trade details, fees, or cash history.
+    /// Returns an error if it encounters inconsistent report identities, trade details, fees, or
+    /// cash history.
     pub async fn audit_production_broker_reports(
         &self,
         account: &str,
@@ -441,7 +445,8 @@ impl TBankClient {
     /// The check is read-only and does not reserve balance or authorize a later submission.
     ///
     /// # Errors
-    /// Rejects unavailable trading, insufficient lot limits, and invalid estimates.
+    /// Returns an error if it encounters unavailable trading, insufficient lot limits, and
+    /// invalid estimates.
     pub async fn preview_production_order(
         &self,
         account: &str,
@@ -457,7 +462,7 @@ impl TBankClient {
             .iter()
             .find(|item| item.manifest.mapping.instrument == request.instrument_id)
             .context("order instrument absent from verified production scope")?;
-        ensure!(
+        anyhow::ensure!(
             request.lots > 0,
             "order preview requires positive integral lots"
         );
@@ -468,11 +473,11 @@ impl TBankClient {
                     .await?,
             ),
             OrderFunding::Margin => {
-                ensure!(
+                anyhow::ensure!(
                     self.production_account_access(account).await?.full_access,
                     "production account lacks full access"
                 );
-                ensure!(
+                anyhow::ensure!(
                     self.production_margin_status(account).await?
                         == ProductionMarginStatus::Available,
                     "broker margin facility is disabled for this account"
@@ -481,7 +486,7 @@ impl TBankClient {
             }
         };
         let status = self.trading_status(&instrument.manifest.mapping).await?;
-        ensure!(
+        anyhow::ensure!(
             status.api_trading && status.limit_orders,
             "production limit orders unavailable"
         );
@@ -517,7 +522,7 @@ impl TBankClient {
             verify_cash_coverage(cut, &order, &preview)?;
             self.production_no_orders(account).await?;
         }
-        ensure!(
+        anyhow::ensure!(
             now().as_u64().saturating_sub(started_at.as_u64()) <= max_age_ns,
             "production order preview exceeded the freshness budget"
         );
@@ -530,7 +535,7 @@ impl TBankClient {
         funding: OrderFunding,
         max_lots: i64,
     ) -> anyhow::Result<ProductionOrderPreview> {
-        ensure!(
+        anyhow::ensure!(
             self.environment() == Environment::Production,
             "production endpoint required"
         );
@@ -547,13 +552,13 @@ impl TBankClient {
         manifests: &[InstrumentManifest],
         book: &TermsBook,
     ) -> anyhow::Result<Vec<VerifiedInstrument>> {
-        ensure!(
+        anyhow::ensure!(
             self.environment() == Environment::Production,
             "production endpoint required"
         );
         let mut verified = Vec::with_capacity(manifests.len());
         for manifest in manifests {
-            ensure!(
+            anyhow::ensure!(
                 matches!(
                     manifest.family,
                     InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
@@ -566,7 +571,7 @@ impl TBankClient {
             }
             let at = now();
             let terms = book.resolve(manifest.mapping.instrument, at, at)?;
-            ensure!(
+            anyhow::ensure!(
                 terms.money.currency == Currency::RUB(),
                 "production cash scope requires RUB settlement"
             );
@@ -602,7 +607,7 @@ impl TBankClient {
         let (inventory, right) = self.production_cash_observation(account, verified).await?;
         self.production_no_orders(account).await?;
         let at = now();
-        ensure!(
+        anyhow::ensure!(
             at.as_u64().saturating_sub(started_at.as_u64()) <= max_age_ns,
             "production account and orders cut exceeded the freshness budget"
         );
@@ -612,7 +617,7 @@ impl TBankClient {
         let [portfolio_rub] = inventory.currency_rows.as_slice() else {
             anyhow::bail!("expected one RUB cash row in the production portfolio");
         };
-        ensure!(
+        anyhow::ensure!(
             portfolio_rub.quantity == balance.total.as_decimal(),
             "production portfolio cash differs from Positions"
         );
@@ -715,7 +720,7 @@ fn verify_estimate(
     let commission = estimate.executed_commission.exact()?;
     let total = estimate.total_order_amount.exact()?;
     let rub = Currency::RUB();
-    ensure!(
+    anyhow::ensure!(
         [principal, commission, total]
             .iter()
             .all(|amount| amount.currency == rub && amount.amount_nanos >= 0),
@@ -739,7 +744,7 @@ fn verify_estimate(
             .context("production estimate omitted bond accrued interest")?
             .aci_value
             .exact()?;
-        ensure!(
+        anyhow::ensure!(
             value.currency == rub && value.amount_nanos >= 0,
             "invalid estimated bond accrued interest"
         );
@@ -747,7 +752,7 @@ fn verify_estimate(
             .checked_mul(Decimal::from(order.lots()))
             .context("estimated accrued interest overflow")?;
     }
-    ensure!(
+    anyhow::ensure!(
         integer(&estimate.lots_requested)? == order.lots()
             && Decimal::try_from_i128_with_scale(principal.amount_nanos, 9)? == principal_amount,
         "broker order estimate disagrees with requested price or lots"
@@ -762,7 +767,7 @@ fn verify_estimate(
         OrderSide::Buy => dirty.checked_add(fee),
         OrderSide::Sell => dirty.checked_sub(fee),
     };
-    ensure!(
+    anyhow::ensure!(
         calculated_total == Some(estimated_total),
         "production order estimate disagrees with fees"
     );
@@ -786,7 +791,7 @@ fn verify_cash_coverage(
     preview: &ProductionOrderPreview,
 ) -> anyhow::Result<()> {
     match order.side() {
-        OrderSide::Buy => ensure!(
+        OrderSide::Buy => anyhow::ensure!(
             preview.estimated_cash_movement <= cut.balance.free,
             "purchase including commission exceeds own cash"
         ),
@@ -797,7 +802,7 @@ fn verify_cash_coverage(
                 .iter()
                 .find(|row| row.uid == order.uid())
                 .map_or(0, |row| row.unblocked);
-            ensure!(
+            anyhow::ensure!(
                 held >= order.native_units(order.lots())?,
                 "sale exceeds own unblocked position"
             );

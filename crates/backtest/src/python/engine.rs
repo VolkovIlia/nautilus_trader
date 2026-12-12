@@ -48,6 +48,7 @@ use nautilus_model::{
     },
     enums::{AccountType, BookType, OmsType, OtoTriggerMode},
     identifiers::{AccountId, ActorId, ClientId, ExecAlgorithmId, InstrumentId, TraderId, Venue},
+    instruments::InstrumentAny,
     python::{
         account::margin_model::pyobject_to_margin_model_any,
         instruments::pyobject_to_instrument_any,
@@ -142,12 +143,10 @@ impl PyBacktestEngine {
         use crate::modules::dated_mixed::HistoricalMixedReplayConfig;
 
         if config_json.len() > 128 * 1024 * 1024 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "mixed configuration size limit exceeded",
-            ));
+            return Err(to_pyvalue_err("mixed configuration size limit exceeded"));
         }
-        let config: HistoricalMixedReplayConfig = serde_json::from_str(config_json)
-            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        let config: HistoricalMixedReplayConfig =
+            serde_json::from_str(config_json).map_err(to_pyvalue_err)?;
         self.0
             .add_checkpointed_historical_mixed_replay(
                 config.into_config().map_err(to_pyvalue_err)?,
@@ -372,12 +371,10 @@ impl PyBacktestEngine {
         use crate::modules::dated_mixed::HistoricalMixedReplayConfig;
 
         if config_json.len() > 128 * 1024 * 1024 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "mixed configuration size limit exceeded",
-            ));
+            return Err(to_pyvalue_err("mixed configuration size limit exceeded"));
         }
-        let config: HistoricalMixedReplayConfig = serde_json::from_str(config_json)
-            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        let config: HistoricalMixedReplayConfig =
+            serde_json::from_str(config_json).map_err(to_pyvalue_err)?;
         let (bytes, digest) = BacktestEngine::advance_historical_mixed_checkpoint(
             config.into_config().map_err(to_pyvalue_err)?,
             checkpoint.as_bytes(),
@@ -486,8 +483,7 @@ impl PyBacktestEngine {
         contract: Py<PyAny>,
     ) -> PyResult<()> {
         let instrument = pyobject_to_instrument_any(py, contract)?;
-        let nautilus_model::instruments::InstrumentAny::FuturesContract(contract) = instrument
-        else {
+        let InstrumentAny::FuturesContract(contract) = instrument else {
             return Err(to_pyvalue_err("expected a native FuturesContract"));
         };
         self.0
@@ -1910,7 +1906,7 @@ mod model_tests {
             Bar, BarType, Data,
             stubs::{quote_audusd, stub_custom_data},
         },
-        enums::{AccountType, BookType, OmsType, OtoTriggerMode},
+        enums::{AccountType, BookType, OmsType, OptionPremiumStyle, OtoTriggerMode},
         identifiers::Venue,
         instruments::{
             InstrumentAny,
@@ -2070,7 +2066,7 @@ mod model_tests {
             .strike_currency(currency)
             .quote_currency(currency)
             .settlement_currency(currency)
-            .premium_style(nautilus_model::enums::OptionPremiumStyle::Upfront)
+            .premium_style(OptionPremiumStyle::Upfront)
             .activation_ns(1_u64.into())
             .expiration_ns(100_u64.into())
             .price_precision(0)

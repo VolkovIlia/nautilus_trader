@@ -22,7 +22,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use nautilus_core::{Params, UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos, serialization::json_to_msgpack};
 use nautilus_model::{
     data::{BatchView, BookOrder, CustomData, FundingRateUpdate, OrderBookDelta, stubs::*},
     enums::{BookAction, BookType, OrderSide, RecordFlag},
@@ -240,9 +240,9 @@ fn custom_response_rejects_non_custom_after_wire_decode(
                 .to_string(),
         ),
         SerializationEncoding::MsgPack => (
-            rmp_serde::from_slice::<DataResponse>(&rmp_serde::to_vec_named(&value).unwrap())
+            rmp_serde::from_slice::<DataResponse>(&json_to_msgpack(&value).unwrap())
                 .map_err(|e| e.to_string()),
-            rmp_serde::from_slice::<Params>(&rmp_serde::to_vec_named(&invalid).unwrap())
+            rmp_serde::from_slice::<Params>(&json_to_msgpack(&invalid).unwrap())
                 .unwrap_err()
                 .to_string(),
         ),

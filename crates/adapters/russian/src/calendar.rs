@@ -1,7 +1,7 @@
 //! Explicit sourced historical session coverage for Russian market candles.
 //! A missing candle is not automatically a missing trade: illiquid securities
 //! can have no trades in an otherwise open session.
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{data::Bar, identifiers::InstrumentId};
 
@@ -42,7 +42,7 @@ impl HistoricalCalendar {
     /// publications relative to the supplied information cutoff.
     pub fn validate(&self, as_of: UnixNanos) -> anyhow::Result<()> {
         crate::common::segment(&self.board)?;
-        ensure!(
+        anyhow::ensure!(
             !self.from.is_zero()
                 && self.from < self.to
                 && self.to <= as_of
@@ -52,7 +52,7 @@ impl HistoricalCalendar {
         let mut previous = self.from;
 
         for s in &self.sessions {
-            ensure!(
+            anyhow::ensure!(
                 previous <= s.open
                     && s.open < s.close
                     && s.close <= self.to
@@ -82,7 +82,7 @@ impl HistoricalCalendar {
         bars: &[Bar],
     ) -> anyhow::Result<CoverageReport> {
         self.validate(as_of)?;
-        ensure!(
+        anyhow::ensure!(
             mapping.bar_type.instrument_id() == self.instrument
                 && board == self.board
                 && self.from <= from
@@ -94,7 +94,7 @@ impl HistoricalCalendar {
         let step = u64::try_from(mapping.minutes()?)?
             .checked_mul(60_000_000_000)
             .context("calendar interval overflow")?;
-        ensure!(step > 0, "zero calendar candle interval");
+        anyhow::ensure!(step > 0, "zero calendar candle interval");
         crate::common::ordered(bars)?;
         let mut report = CoverageReport {
             expected_full_slots: 0,
@@ -121,7 +121,7 @@ impl HistoricalCalendar {
             };
 
             while close <= upper {
-                ensure!(expected.len() < 1_000_000, "calendar slot budget exceeded");
+                anyhow::ensure!(expected.len() < 1_000_000, "calendar slot budget exceeded");
                 expected.push(UnixNanos::from(close));
                 let Some(next) = close.checked_add(step) else {
                     break;
@@ -132,7 +132,7 @@ impl HistoricalCalendar {
         report.expected_full_slots = expected.len();
 
         for bar in bars {
-            ensure!(
+            anyhow::ensure!(
                 bar.bar_type == mapping.bar_type
                     && from < bar.ts_event
                     && bar.ts_event <= to
@@ -177,7 +177,10 @@ impl HistoricalCalendar {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::types::{Price, Quantity};
+    use nautilus_model::{
+        data::BarType,
+        types::{Price, Quantity},
+    };
     use rust_decimal::Decimal;
 
     use super::*;
@@ -185,7 +188,7 @@ mod tests {
     fn mapping() -> crate::BarMapping {
         crate::BarMapping {
             bar_type: "SBER.MOEX-1-MINUTE-LAST-EXTERNAL"
-                .parse::<nautilus_model::data::BarType>()
+                .parse::<BarType>()
                 .unwrap(),
             price_precision: 2,
             size_precision: 0,

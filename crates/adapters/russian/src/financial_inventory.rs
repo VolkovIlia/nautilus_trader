@@ -3,7 +3,7 @@
 //! missing rows do not erase previous observations. Portfolio is independent.
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_model::{financial::ExactMoney, types::Currency};
 use rust_decimal::Decimal;
 
@@ -29,7 +29,7 @@ impl PositionInventory {
         else {
             anyhow::bail!("initial private positions required");
         };
-        ensure!(!loading, "private position limits still loading");
+        anyhow::ensure!(!loading, "private position limits still loading");
         let result = Self {
             money: money.iter().map(|m| (m.currency, *m)).collect(),
             blocked: blocked.iter().map(|m| (m.currency, *m)).collect(),
@@ -38,7 +38,7 @@ impl PositionInventory {
                 .map(|h| (h.instrument.clone(), h.clone()))
                 .collect(),
         };
-        ensure!(
+        anyhow::ensure!(
             result.money.len() == money.len()
                 && result.blocked.len() == blocked.len()
                 && result.holdings.len() == holdings.len(),
@@ -49,7 +49,7 @@ impl PositionInventory {
     }
     fn validate_identity(&self) -> anyhow::Result<()> {
         let mut positions = HashSet::new();
-        ensure!(
+        anyhow::ensure!(
             self.holdings
                 .values()
                 .all(|row| positions.insert(&row.position)),
@@ -65,7 +65,7 @@ impl PositionInventory {
         let mut result = self.clone();
 
         for w in wallets {
-            ensure!(
+            anyhow::ensure!(
                 w.available.currency == w.blocked.currency,
                 "wallet currency mismatch"
             );
@@ -75,7 +75,7 @@ impl PositionInventory {
 
         for h in holdings {
             if let Some(old) = result.holdings.get(&h.instrument) {
-                ensure!(
+                anyhow::ensure!(
                     old.position == h.position
                         && old.kind == h.kind
                         && old.instrument_type == h.instrument_type,
@@ -132,7 +132,7 @@ impl PositionInventory {
         allow_order_blocks: bool,
     ) -> anyhow::Result<()> {
         let rest_money: HashMap<_, _> = rest.money.iter().map(|m| (m.currency, *m)).collect();
-        ensure!(
+        anyhow::ensure!(
             rest_money.len() == 1 && self.money == rest_money,
             "private and REST cash inventories disagree"
         );
@@ -141,7 +141,7 @@ impl PositionInventory {
             .iter()
             .map(|m| (m.currency, m.amount_nanos))
             .collect();
-        ensure!(
+        anyhow::ensure!(
             rest_blocked.len() == rest.blocked_money.len()
                 && rest_blocked
                     .iter()
@@ -156,15 +156,15 @@ impl PositionInventory {
         for currency in rest_money.keys() {
             let private = self.blocked.get(currency).map_or(0, |m| m.amount_nanos);
             let reported = rest_blocked.get(currency).copied().unwrap_or(0);
-            ensure!(private == reported, "private and REST blocked cash differ");
-            ensure!(
+            anyhow::ensure!(private == reported, "private and REST blocked cash differ");
+            anyhow::ensure!(
                 allow_order_blocks || private == 0,
                 "private monetary encumbrance"
             );
         }
         let rest_rows: HashMap<_, _> = rest.holdings.iter().map(|h| (h.uid.as_str(), h)).collect();
         for h in self.holdings.values() {
-            ensure!(
+            anyhow::ensure!(
                 h.kind == HoldingKind::Security
                     && matches!(h.instrument_type.as_str(), "share" | "etf" | "bond")
                     && !h.exchange_blocked
@@ -179,7 +179,7 @@ impl PositionInventory {
                 .context("private holding quantity overflow")?;
 
             if let Some(row) = rest_rows.get(h.instrument.as_str()) {
-                ensure!(
+                anyhow::ensure!(
                     row.position_uid == h.position
                         && row.unblocked == h.balance
                         && row.blocked == h.blocked
@@ -187,12 +187,12 @@ impl PositionInventory {
                     "private and REST holding differ"
                 );
             } else {
-                ensure!(quantity == 0, "nonzero private holding absent from REST");
+                anyhow::ensure!(quantity == 0, "nonzero private holding absent from REST");
             }
         }
 
         for row in &rest.holdings {
-            ensure!(
+            anyhow::ensure!(
                 row.quantity == 0 || self.holdings.contains_key(&row.uid),
                 "nonzero REST holding absent from private inventory"
             );
@@ -215,7 +215,7 @@ impl PositionInventory {
         else {
             anyhow::bail!("private portfolio observation required");
         };
-        ensure!(
+        anyhow::ensure!(
             *virtual_count == 0,
             "virtual portfolio positions unsupported"
         );
@@ -228,7 +228,7 @@ impl PositionInventory {
 
         for row in rows {
             let blocked_units = row.blocked_lots_nanos.unwrap_or(0);
-            ensure!(
+            anyhow::ensure!(
                 !row.blocked
                     && blocked_units >= 0
                     && (allow_order_blocks || blocked_units == 0)
@@ -238,24 +238,24 @@ impl PositionInventory {
             );
 
             if row.instrument_type == "currency" {
-                ensure!(blocked_units == 0, "blocked private portfolio currency row");
+                anyhow::ensure!(blocked_units == 0, "blocked private portfolio currency row");
                 let expected = currencies
                     .get(row.instrument.as_str())
                     .context("unknown private portfolio currency")?;
-                ensure!(
+                anyhow::ensure!(
                     expected.position_uid == row.position
                         && expected.quantity
                             == Decimal::try_from_i128_with_scale(row.quantity_nanos, 9)?,
                     "private currency quantity differs"
                 );
             } else {
-                ensure!(
+                anyhow::ensure!(
                     matches!(row.instrument_type.as_str(), "share" | "etf" | "bond"),
                     "unsupported private portfolio family"
                 );
 
                 if let Some(expected) = rest_rows.get(row.instrument.as_str()) {
-                    ensure!(
+                    anyhow::ensure!(
                         expected.position_uid == row.position
                             && i128::from(expected.quantity) * 1_000_000_000 == row.quantity_nanos
                             && i128::from(expected.blocked) * 1_000_000_000 == blocked_units,
@@ -263,20 +263,20 @@ impl PositionInventory {
                     );
 
                     if let Some(holding) = self.holdings.get(&row.instrument) {
-                        ensure!(
+                        anyhow::ensure!(
                             holding.instrument_type == row.instrument_type,
                             "private portfolio holding family differs"
                         );
                     }
                 } else {
-                    ensure!(
+                    anyhow::ensure!(
                         row.quantity_nanos == 0 && blocked_units == 0,
                         "unknown nonzero private portfolio holding"
                     );
                 }
             }
         }
-        ensure!(
+        anyhow::ensure!(
             rest.holdings
                 .iter()
                 .all(|h| h.quantity == 0 || seen.contains(h.uid.as_str()))

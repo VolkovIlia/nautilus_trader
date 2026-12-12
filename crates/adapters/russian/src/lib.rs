@@ -2,9 +2,10 @@
 //!
 //! # Feature Flags
 //!
+//! - `extension-module` builds the Python extension.
 //! - `high-precision` enables the high-precision Nautilus numeric types and is enabled by default.
-//! - `python` exposes the adapter bindings, and `extension-module` builds the Python extension.
 //! - `production-node` builds the native production cycle example with PostgreSQL cache support.
+//! - `python` exposes the adapter bindings.
 #![deny(unsafe_code)]
 
 pub mod accounts;

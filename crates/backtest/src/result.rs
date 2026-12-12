@@ -842,6 +842,16 @@ fn canonical_account(account: &AccountAny) -> anyhow::Result<Value> {
     let mut value = serde_json::to_value(account)?;
     let payload = variant_payload_mut(&mut value)?;
 
+    // Keep the v1 representation of accounts without deferred commission postings.
+    if let Some(base) = payload.get_mut("base").and_then(Value::as_object_mut)
+        && base
+            .get("deferred_commission_postings")
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+    {
+        base.remove("deferred_commission_postings");
+    }
+
     match account {
         AccountAny::Margin(margin) => {
             let leverages = margin
@@ -1452,6 +1462,39 @@ mod tests {
 
             assert_eq!(value["Margin"]["margin_model"], expected_name);
         }
+    }
+
+    #[rstest]
+    fn test_canonical_account_preserves_recorded_deferred_commissions() {
+        let state = AccountState::new(
+            AccountId::from("SIM-001"),
+            AccountType::Margin,
+            vec![],
+            vec![],
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+        let mut account = MarginAccount::new(state, true);
+
+        let empty = canonical_account(&AccountAny::Margin(account.clone())).unwrap();
+        assert!(
+            empty["Margin"]["base"]
+                .get("deferred_commission_postings")
+                .is_none()
+        );
+
+        account
+            .base
+            .deferred_commission_postings
+            .insert("execution-1".to_string(), Money::from("1.25 USD"));
+        let recorded = canonical_account(&AccountAny::Margin(account)).unwrap();
+        assert_eq!(
+            recorded["Margin"]["base"]["deferred_commission_postings"]["execution-1"],
+            "1.25 USD",
+        );
     }
 
     #[rstest]

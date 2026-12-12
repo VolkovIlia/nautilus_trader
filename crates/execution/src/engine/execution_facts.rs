@@ -2,7 +2,6 @@
 //! Durable source journals remain authoritative; this index is not a financial ledger.
 use std::collections::HashMap;
 
-use anyhow::ensure;
 use nautilus_common::messages::execution::ExecutionFactBatch;
 use nautilus_model::{
     accounts::AccountAny,
@@ -47,7 +46,7 @@ impl ExecutionFactIndex {
         client_id: ClientId,
         observations: &[ExecutionFillFact],
     ) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             observations.len() <= MAX_FACTS,
             "execution recovery observation capacity exceeded"
         );
@@ -57,26 +56,26 @@ impl ExecutionFactIndex {
         for fact in observations {
             fact.validate()?;
             let key = (fact.account_id, fact.instrument_id, fact.trade_id);
-            ensure!(
+            anyhow::ensure!(
                 seen.insert(key),
                 "duplicate journal recovery execution {}",
                 fact.trade_id
             );
 
             if let Some((source, prior)) = self.facts.get(&key) {
-                ensure!(
+                anyhow::ensure!(
                     *source == client_id && same_execution(prior, fact),
                     "journal recovery execution {} conflicts with retained identity",
                     fact.trade_id
                 );
-                ensure!(
+                anyhow::ensure!(
                     fact.ts_init >= prior.ts_init,
                     "stale journal recovery execution {}",
                     fact.trade_id
                 );
                 let _ = advances(prior.commission, fact.commission)?;
                 if let FillCommission::Final(fee) = prior.commission {
-                    ensure!(
+                    anyhow::ensure!(
                         fact.commission == FillCommission::Final(fee),
                         "journal recovery lost final commission for execution {}",
                         fact.trade_id
@@ -84,7 +83,7 @@ impl ExecutionFactIndex {
                 }
 
                 if let FillCommission::Provisional(_) = prior.commission {
-                    ensure!(
+                    anyhow::ensure!(
                         !matches!(fact.commission, FillCommission::Unknown),
                         "journal recovery lost provisional commission for execution {}",
                         fact.trade_id
@@ -94,14 +93,14 @@ impl ExecutionFactIndex {
                 additions += 1;
             }
         }
-        ensure!(
+        anyhow::ensure!(
             self.facts.len().saturating_add(additions) <= MAX_FACTS,
             "execution recovery observation capacity exceeded"
         );
 
         for (key, (source, fact)) in &self.facts {
             if *source == client_id {
-                ensure!(
+                anyhow::ensure!(
                     seen.contains(key),
                     "retained execution {} missing from recovered broker journal",
                     fact.trade_id
@@ -121,7 +120,7 @@ impl ExecutionFactIndex {
         if !self.facts.values().any(|(source, _)| *source == client_id) {
             return Ok(());
         }
-        ensure!(
+        anyhow::ensure!(
             status.client_id == client_id && status.reports_complete(),
             "incomplete or foreign broker report for retained execution facts"
         );
@@ -130,24 +129,24 @@ impl ExecutionFactIndex {
 
         for (venue_order_id, fills) in &reports {
             for fill in fills {
-                ensure!(
+                anyhow::ensure!(
                     fill.account_id == status.account_id && fill.venue_order_id == *venue_order_id,
                     "broker execution report outside account or order scope"
                 );
                 let key = (fill.account_id, fill.instrument_id, fill.trade_id);
-                ensure!(
+                anyhow::ensure!(
                     observed.insert(key, fill).is_none(),
                     "duplicate broker execution identity {}",
                     fill.trade_id
                 );
 
                 if let Some((source, fact)) = self.facts.get(&key) {
-                    ensure!(
+                    anyhow::ensure!(
                         *source == client_id,
                         "broker execution {} belongs to another retained source",
                         fill.trade_id
                     );
-                    ensure!(
+                    anyhow::ensure!(
                         fact.venue_order_id == fill.venue_order_id
                             && fact.order_side == fill.order_side
                             && fact.last_qty == fill.last_qty
@@ -156,7 +155,7 @@ impl ExecutionFactIndex {
                         "broker execution {} differs from retained execution",
                         fill.trade_id
                     );
-                    ensure!(
+                    anyhow::ensure!(
                         fact.client_order_id
                             .zip(fill.client_order_id)
                             .is_none_or(|(a, b)| a == b)
@@ -169,12 +168,12 @@ impl ExecutionFactIndex {
                     );
 
                     match fact.commission {
-                        FillCommission::Final(fee) => ensure!(
+                        FillCommission::Final(fee) => anyhow::ensure!(
                             fee == fill.commission,
                             "broker execution {} has conflicting final commission",
                             fill.trade_id
                         ),
-                        FillCommission::Provisional(fee) => ensure!(
+                        FillCommission::Provisional(fee) => anyhow::ensure!(
                             fee.currency == fill.commission.currency,
                             "broker execution {} has conflicting commission currency",
                             fill.trade_id
@@ -188,19 +187,19 @@ impl ExecutionFactIndex {
 
         for fact in status.execution_facts() {
             fact.validate()?;
-            ensure!(
+            anyhow::ensure!(
                 fact.account_id == status.account_id,
                 "native broker execution outside account scope"
             );
             let key = (fact.account_id, fact.instrument_id, fact.trade_id);
-            ensure!(
+            anyhow::ensure!(
                 native.insert(key, fact).is_none(),
                 "duplicate native broker execution {}",
                 fact.trade_id
             );
 
             if let Some((source, retained)) = self.facts.get(&key) {
-                ensure!(
+                anyhow::ensure!(
                     *source == client_id && same_execution(retained, fact),
                     "native broker execution {} conflicts with retained identity",
                     fact.trade_id
@@ -209,7 +208,7 @@ impl ExecutionFactIndex {
                 if let FillCommission::Final(fee) = retained.commission
                     && let FillCommission::Final(observed_fee) = fact.commission
                 {
-                    ensure!(
+                    anyhow::ensure!(
                         fee == observed_fee,
                         "native broker execution {} conflicts with retained final commission",
                         fact.trade_id
@@ -221,7 +220,7 @@ impl ExecutionFactIndex {
                     FillCommission::Provisional(b) | FillCommission::Final(b),
                 ) = (retained.commission, fact.commission)
                 {
-                    ensure!(
+                    anyhow::ensure!(
                         a.currency == b.currency,
                         "native broker execution {} has conflicting commission currency",
                         fact.trade_id
@@ -230,7 +229,7 @@ impl ExecutionFactIndex {
             }
 
             if let Some(fill) = observed.get(&key) {
-                ensure!(
+                anyhow::ensure!(
                     fact.venue_order_id == fill.venue_order_id
                         && fact.order_side == fill.order_side
                         && fact.last_qty == fill.last_qty
@@ -249,12 +248,12 @@ impl ExecutionFactIndex {
                 );
 
                 match fact.commission {
-                    FillCommission::Final(fee) => ensure!(
+                    FillCommission::Final(fee) => anyhow::ensure!(
                         fee == fill.commission,
                         "native and legacy final commissions disagree for execution {}",
                         fact.trade_id
                     ),
-                    FillCommission::Provisional(fee) => ensure!(
+                    FillCommission::Provisional(fee) => anyhow::ensure!(
                         fee.currency == fill.commission.currency,
                         "native and legacy commission currencies disagree for execution {}",
                         fact.trade_id
@@ -268,7 +267,7 @@ impl ExecutionFactIndex {
             if *source != client_id {
                 continue;
             }
-            ensure!(
+            anyhow::ensure!(
                 fact.account_id == status.account_id,
                 "retained execution {} outside broker account scope",
                 fact.trade_id
@@ -284,7 +283,7 @@ impl ExecutionFactIndex {
                     FillCommission::Final(fee) => broker.commission == FillCommission::Final(fee),
                     _ => true,
                 });
-                ensure!(
+                anyhow::ensure!(
                     observed.contains_key(key) || matching_native,
                     "retained execution {} missing required evidence in covered broker report",
                     fact.trade_id
@@ -345,7 +344,7 @@ impl ExecutionFactIndex {
             .facts
             .get(&(report.account_id, report.instrument_id, report.trade_id))
             .ok_or_else(|| anyhow::anyhow!("missing independently admitted execution fact"))?;
-        ensure!(
+        anyhow::ensure!(
             *source == client_id
                 && fact.client_order_id.is_none_or(|id| id == order_id)
                 && report.client_order_id.is_none_or(|id| id == order_id)
@@ -359,7 +358,7 @@ impl ExecutionFactIndex {
                 && report.ts_event <= report.ts_init,
             "legacy fill report conflicts with retained execution identity"
         );
-        ensure!(
+        anyhow::ensure!(
             fact.commission == FillCommission::Final(report.commission),
             "legacy fill report lacks matching final commission authority"
         );
@@ -403,7 +402,7 @@ impl ExecutionFactIndex {
         &mut self,
         rows: Vec<(ClientId, ExecutionFillFact)>,
     ) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             rows.len() <= MAX_FACTS,
             "execution observation index capacity exceeded"
         );
@@ -411,7 +410,7 @@ impl ExecutionFactIndex {
         for (client, fact) in rows {
             fact.validate()?;
             let key = (fact.account_id, fact.instrument_id, fact.trade_id);
-            ensure!(
+            anyhow::ensure!(
                 next.insert(key, (client, fact)).is_none(),
                 "duplicate identity in execution observation checkpoint"
             );
@@ -434,18 +433,18 @@ impl ExecutionFactIndex {
         let mut seen = std::collections::HashSet::with_capacity(batch.facts.len());
         for fact in &batch.facts {
             let key = (fact.account_id, fact.instrument_id, fact.trade_id);
-            ensure!(
+            anyhow::ensure!(
                 seen.insert(key),
                 "duplicate execution identity in observation batch"
             );
 
             if let Some((source, prior)) = self.facts.get(&key) {
-                ensure!(
+                anyhow::ensure!(
                     *source == batch.client_id && same_execution(prior, fact),
                     "retained execution identity or source changed"
                 );
                 let upgrade = advances(prior.commission, fact.commission)?;
-                ensure!(
+                anyhow::ensure!(
                     !upgrade || fact.ts_init >= prior.ts_init,
                     "stale execution commission transition"
                 );
@@ -462,7 +461,7 @@ impl ExecutionFactIndex {
                 authoritative.push(fact.clone());
             }
         }
-        ensure!(
+        anyhow::ensure!(
             self.facts.len().saturating_add(additions) <= MAX_FACTS,
             "execution observation index capacity exceeded"
         );

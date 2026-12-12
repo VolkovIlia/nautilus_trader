@@ -16,7 +16,7 @@
 //! Sampled economic-equity statistics for a ledger without external cash flows.
 //! Monetary changes remain exact; statistical ratios use binary64 explicitly.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 
 /// Calendar-year annualization (365.25 days), not a guessed trading calendar.
@@ -66,7 +66,7 @@ fn difference(a: i128, b: i128) -> anyhow::Result<i128> {
 /// statistics: the multiplicative return process has crossed insolvency.
 ///
 /// # Errors
-/// Rejects fewer than two observations, invalid or unordered clocks,
+/// Returns an error if it encounters fewer than two observations, invalid or unordered clocks,
 /// nonpositive opening capital, or unrepresentable exact monetary changes.
 #[allow(
     clippy::cast_precision_loss,
@@ -79,7 +79,7 @@ pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerfor
     let last = observations
         .last()
         .context("missing closing equity observation")?;
-    ensure!(
+    anyhow::ensure!(
         observations.len() >= 2 && !first.at.is_zero() && first.equity_nanos > 0,
         "performance requires positive opening equity and two observations"
     );
@@ -99,7 +99,7 @@ pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerfor
     for pair in observations.windows(2) {
         let prior = pair[0];
         let current = pair[1];
-        ensure!(
+        anyhow::ensure!(
             prior.at < current.at,
             "equity observation clocks must strictly increase"
         );

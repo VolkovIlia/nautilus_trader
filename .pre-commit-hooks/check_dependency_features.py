@@ -83,6 +83,7 @@ NETWORK_PACKAGE_FEATURES = {
     "nautilus-okx": frozenset({"transport-sockudo"}),
     "nautilus-polymarket": frozenset({"transport-sockudo"}),
     "nautilus-pyo3": frozenset({"python", "transport-sockudo"}),
+    "nautilus-russian": frozenset(),
     "nautilus-tardis": frozenset(),
     "nautilus-testkit": frozenset(),
 }
@@ -111,6 +112,7 @@ TEST_SUPPORT_DEV_PACKAGES = frozenset(
         "nautilus-persistence",
         "nautilus-portfolio",
         "nautilus-risk",
+        "nautilus-russian",
         "nautilus-serialization",
         "nautilus-system",
         "nautilus-testkit",

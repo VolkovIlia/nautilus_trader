@@ -2,7 +2,7 @@
 //! financial projection. This is an offline replay boundary, not a live engine
 //! acknowledgement or authority to mutate a brokerage account.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::OrderSide,
@@ -10,6 +10,7 @@ use nautilus_model::{
         FinancialAction, FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope,
         PositionTreatment, QuoteConvention, TermsBook,
     },
+    identifiers::AccountId,
 };
 use rust_decimal::Decimal;
 
@@ -32,8 +33,8 @@ pub struct SpotReplayContext {
 /// No opening position, short permission, source authentication or FX is inferred.
 ///
 /// # Errors
-/// Rejects scope, source, coverage, price/quantity and terms conflicts, or any
-/// invalid member of the atomic financial batch.
+/// Returns an error if it encounters scope, source, coverage, price/quantity and terms conflicts,
+/// or any invalid member of the atomic financial batch.
 pub fn replay_spot_order(
     projection: &mut FinancialProjection,
     book: &TermsBook,
@@ -41,11 +42,11 @@ pub fn replay_spot_order(
     costs: &MatchedCosts,
     context: &SpotReplayContext,
 ) -> anyhow::Result<Vec<FinancialReceipt>> {
-    ensure!(
+    anyhow::ensure!(
         context.scope.environment == "research" && context.scope.account == order.account(),
         "research replay account mismatch"
     );
-    ensure!(
+    anyhow::ensure!(
         !costs.costs.is_empty() && costs.costs.len() <= 4096,
         "invalid retained execution batch"
     );
@@ -57,17 +58,17 @@ pub fn replay_spot_order(
     for (index, cost) in rows.into_iter().enumerate() {
         let stage = &cost.stage;
         let terms = book.resolve(order.instrument(), stage.execution_at, context.available_at)?;
-        ensure!(
+        anyhow::ensure!(
             matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
                 && stage.price.currency == terms.money.currency
                 && cost.commission.currency == terms.money.currency,
             "spot execution currency or quotation mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             terms.money.lot_size == Decimal::from(order.native_units(1)?),
             "execution lot size conflicts with dated terms"
         );
-        ensure!(
+        anyhow::ensure!(
             stage.lots > 0 && stage.execution_at >= order.prepared_at(),
             "invalid retained execution time or size"
         );
@@ -115,7 +116,7 @@ pub fn replay_spot_order(
 /// the projection clock require rebuilding the projection.
 ///
 /// # Errors
-/// Rejects changed facts, missing coverage, invalid fees or chronology.
+/// Returns an error if it encounters changed facts, missing coverage, invalid fees or chronology.
 pub fn replay_spot_prefix(
     projection: &mut FinancialProjection,
     book: &TermsBook,
@@ -128,7 +129,7 @@ pub fn replay_spot_prefix(
     use std::collections::{HashMap, HashSet};
 
     use nautilus_model::financial::{ExactMoney, FeeCorrection};
-    ensure!(
+    anyhow::ensure!(
         context.scope.environment == "research"
             && context.scope.account == order.account()
             && projection.scope() == &context.scope
@@ -136,16 +137,13 @@ pub fn replay_spot_prefix(
         "spot prefix scope or clock mismatch"
     );
     crate::reports::verify_execution_prefix(order, observation, stages)?;
-    ensure!(stages.len() <= 2048, "execution prefix exceeds budget");
+    anyhow::ensure!(stages.len() <= 2048, "execution prefix exceeds budget");
     let mut fees = HashMap::new();
 
     if let Some(costs) = final_costs {
         // Reuse terminal report validation, including exact fee and lot totals.
         crate::reports::fill_reports(
-            nautilus_model::identifiers::AccountId::new_checked(format!(
-                "TBANK_SANDBOX-{}",
-                order.account()
-            ))?,
+            AccountId::new_checked(format!("TBANK_SANDBOX-{}", order.account()))?,
             order,
             observation,
             costs,
@@ -153,7 +151,7 @@ pub fn replay_spot_prefix(
         let by_id: HashMap<_, _> = stages.iter().map(|s| (s.trade_id.as_str(), s)).collect();
 
         for cost in &costs.costs {
-            ensure!(
+            anyhow::ensure!(
                 by_id
                     .get(cost.stage.trade_id.as_str())
                     .is_some_and(|s| *s == &cost.stage)
@@ -163,7 +161,7 @@ pub fn replay_spot_prefix(
                 "final fee trade mismatch"
             );
         }
-        ensure!(fees.len() == stages.len(), "incomplete final fee coverage");
+        anyhow::ensure!(fees.len() == stages.len(), "incomplete final fee coverage");
     }
     let prefix = format!("broker-fill:{}:", order.request_id());
     let history = projection.committed_events();
@@ -183,7 +181,7 @@ pub fn replay_spot_prefix(
         }
     }
     let ids: HashSet<_> = stages.iter().map(|s| s.trade_id.as_str()).collect();
-    ensure!(
+    anyhow::ensure!(
         prior.keys().all(|id| ids.contains(id.as_str())),
         "retained trade disappeared"
     );
@@ -217,7 +215,7 @@ pub fn replay_spot_prefix(
 
     for stage in rows {
         let terms = book.resolve(order.instrument(), stage.execution_at, context.available_at)?;
-        ensure!(
+        anyhow::ensure!(
             matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
                 && stage.price.currency == terms.money.currency
                 && terms.money.lot_size == Decimal::from(order.native_units(1)?),
@@ -251,7 +249,7 @@ pub fn replay_spot_prefix(
             else {
                 anyhow::bail!("retained broker fill has wrong action");
             };
-            ensure!(
+            anyhow::ensure!(
                 position_id == &context.position_id
                     && *instrument == order.instrument()
                     && terms_id == &terms.id
@@ -266,9 +264,9 @@ pub fn replay_spot_prefix(
 
             if let Some(fee) = desired {
                 if let Some(final_fee) = final_fees.get(&stage.trade_id) {
-                    ensure!(*final_fee == fee, "final fee changed");
+                    anyhow::ensure!(*final_fee == fee, "final fee changed");
                 } else if *commission != fee {
-                    ensure!(*commission == zero, "nonprovisional fee changed");
+                    anyhow::ensure!(*commission == zero, "nonprovisional fee changed");
                     corrections.push((
                         format!("broker-final-fee:{}:{}", order.request_id(), stage.trade_id),
                         FinancialAction::CorrectFee(FeeCorrection {

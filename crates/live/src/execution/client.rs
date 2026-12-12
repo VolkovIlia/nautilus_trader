@@ -38,7 +38,9 @@ use std::{
 use async_trait::async_trait;
 use indexmap::{IndexMap, map::Entry};
 use nautilus_common::{
-    clients::{ExecutionClient, ExecutionReportTask, RetainedExecutionRecovery},
+    clients::{
+        ExecutionClient, ExecutionReportTask, ExecutionStartupAccount, RetainedExecutionRecovery,
+    },
     live::dst::task::JoinHandle,
     messages::execution::{
         BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
@@ -50,13 +52,15 @@ use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     accounts::AccountAny,
     enums::{LiquiditySide, OmsType},
+    events::AccountState,
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
     },
-    instruments::{Instrument, InstrumentAny},
+    instruments::{Instrument, InstrumentAny, bond::BondOrderEconomics},
     orders::OrderAny,
     reports::{
-        ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
+        ExecutionFeeCorrectionDraft, ExecutionFillFact, ExecutionMassStatus, FillReport,
+        OrderStatusReport, PositionStatusReport,
     },
     types::{AccountBalance, MarginBalance, Money, Price, Quantity},
 };
@@ -537,7 +541,7 @@ impl ExecutionClient for LiveExecutionClient {
 
     async fn refresh_retained_execution_fee_correction(
         &self,
-    ) -> anyhow::Result<Option<nautilus_model::reports::ExecutionFeeCorrectionDraft>> {
+    ) -> anyhow::Result<Option<ExecutionFeeCorrectionDraft>> {
         self.collect_retained_report(async |client| {
             client.refresh_retained_execution_fee_correction().await
         })
@@ -557,7 +561,7 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().order_clock_lag_tolerance_ns()
     }
 
-    fn startup_account(&self) -> Option<nautilus_common::clients::ExecutionStartupAccount> {
+    fn startup_account(&self) -> Option<ExecutionStartupAccount> {
         self.client.borrow().startup_account()
     }
 
@@ -568,7 +572,7 @@ impl ExecutionClient for LiveExecutionClient {
     fn reported_bond_order_economics(
         &self,
         command: &SubmitOrder,
-    ) -> anyhow::Result<nautilus_model::instruments::bond::BondOrderEconomics> {
+    ) -> anyhow::Result<BondOrderEconomics> {
         self.client.borrow().reported_bond_order_economics(command)
     }
 
@@ -576,9 +580,7 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().reported_option_instrument()
     }
 
-    async fn generate_startup_cash_state(
-        &self,
-    ) -> anyhow::Result<Option<nautilus_model::events::AccountState>> {
+    async fn generate_startup_cash_state(&self) -> anyhow::Result<Option<AccountState>> {
         self.collect_retained_report(async |client| client.generate_startup_cash_state().await)
             .await
     }

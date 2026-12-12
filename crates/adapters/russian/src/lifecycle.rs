@@ -15,7 +15,7 @@
 
 //! Scope and validate non-order postings in the broker's executed operations.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
     data::InstrumentClose,
@@ -65,7 +65,7 @@ impl Kind {
             Self::VariationMarginDebit => amount < 0,
             Self::OptionExpiration => amount >= 0,
         };
-        ensure!(valid, "invalid signed T-Bank lifecycle payment");
+        anyhow::ensure!(valid, "invalid signed T-Bank lifecycle payment");
         Ok(())
     }
 }
@@ -90,7 +90,7 @@ pub(crate) fn posting(
 ) -> anyhow::Result<Posting> {
     let manifest = &verified.manifest;
     let at = timestamp(&row["date"])?;
-    ensure!(
+    anyhow::ensure!(
         row["brokerAccountId"] == account
             && row["state"] == "OPERATION_STATE_EXECUTED"
             && row["instrumentUid"] == manifest.mapping.uid
@@ -108,7 +108,7 @@ pub(crate) fn posting(
     let mut amount = money(&row["payment"], Currency::RUB())?;
     let exact = amount;
     amount.rescale(9);
-    ensure!(
+    anyhow::ensure!(
         amount == exact && amount.scale() == 9,
         "inexact T-Bank lifecycle payment"
     );
@@ -150,12 +150,12 @@ fn option_delivery(
         .expected_expiry
         .context("missing verified option expiry")?;
     let earliest = UnixNanos::from(expiry.as_u64().saturating_sub(DAY_NS)).max(last_trade);
-    ensure!(
+    anyhow::ensure!(
         earliest <= at,
         "option expiration posting is before the expiry window"
     );
     let units = integer(&row["quantityDone"])?;
-    ensure!(
+    anyhow::ensure!(
         units > 0
             && units == integer(&row["quantity"])?
             && row
@@ -177,7 +177,7 @@ fn option_delivery(
         .checked_div(basis)
         .context("invalid option delivery basis")?;
     let close_price = Price::from_decimal(payout.normalize())?;
-    ensure!(
+    anyhow::ensure!(
         close_price.as_decimal().checked_mul(basis) == Some(amount),
         "option payment cannot be represented as an exact native settlement price"
     );

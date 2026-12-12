@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_model::{
     identifiers::InstrumentId,
     types::{Price, Quantity},
@@ -53,8 +53,8 @@ impl Quotation {
             Some(value) => value.as_i64().context("invalid units")?,
         };
         let nano = self.nano;
-        ensure!(nano.unsigned_abs() < 1_000_000_000, "invalid nanounits");
-        ensure!(
+        anyhow::ensure!(nano.unsigned_abs() < 1_000_000_000, "invalid nanounits");
+        anyhow::ensure!(
             units == 0 || nano == 0 || (units > 0) == (nano > 0),
             "mixed-sign quotation"
         );
@@ -67,7 +67,7 @@ impl Quotation {
 
 impl CatalogRow {
     fn instrument_id(&self) -> anyhow::Result<InstrumentId> {
-        ensure!(
+        anyhow::ensure!(
             !self.uid.is_empty()
                 && !self.ticker.is_empty()
                 && !self.class_code.is_empty()
@@ -99,10 +99,10 @@ impl CatalogRow {
             .as_ref()
             .context("missing price increment")?
             .decimal()?;
-        ensure!(tick > Decimal::ZERO, "non-positive price increment");
+        anyhow::ensure!(tick > Decimal::ZERO, "non-positive price increment");
         let quantity = Quantity::from_decimal(Decimal::from(lot))?;
         let price = Price::from_decimal(tick.normalize())?;
-        ensure!(
+        anyhow::ensure!(
             quantity.as_decimal() == Decimal::from(lot) && price.as_decimal() == tick,
             "Nautilus lot or tick loses precision",
         );
@@ -192,9 +192,9 @@ fn audit(directory: &Path) -> anyhow::Result<()> {
             let id = row.instrument_id();
             let grid = id
                 .as_ref()
-                .map_err(|error| anyhow::anyhow!("{error}"))
+                .map_err(|e| anyhow::anyhow!("{e}"))
                 .and_then(|id| {
-                    ensure!(
+                    anyhow::ensure!(
                         identities[id].len() == 1,
                         "board-qualified instrument ID collision"
                     );
@@ -225,7 +225,7 @@ fn audit(directory: &Path) -> anyhow::Result<()> {
                         .as_ref()
                         .and_then(|quote| quote.decimal().ok()),
                     exact_native_grid: exact,
-                    error: grid.err().map(|error| error.to_string()),
+                    error: grid.err().map(|e| e.to_string()),
                 },
             )?;
             writeln!(report)?;
@@ -253,13 +253,13 @@ async fn main() -> anyhow::Result<()> {
 
     if command == "capture" {
         let token_file = PathBuf::from(args.next().context("expected the sandbox token file")?);
-        ensure!(
+        anyhow::ensure!(
             args.next().is_none(),
             "usage: catalog_audit capture NEW_DIRECTORY TOKEN_FILE"
         );
         capture(&output, &token_file).await?;
     } else {
-        ensure!(
+        anyhow::ensure!(
             command == "replay" && args.next().is_none(),
             "usage: catalog_audit replay DIRECTORY"
         );

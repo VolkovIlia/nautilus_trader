@@ -17,7 +17,7 @@
 
 use std::{env, fs, path::PathBuf};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_model::financial::{DatedTerms, TermsBook};
 use nautilus_russian::{
     broker_report::{BrokerReportPeriod, BrokerReportTask},
@@ -54,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
         serde_json::from_slice(&fs::read(config).context("read account audit config")?)?;
     let token = fs::read_to_string(token_file).context("read production token file")?;
     let client = TBankClient::new(Environment::Production, token.trim().to_owned().into(), 12)?;
-    ensure!(
+    anyhow::ensure!(
         [
             config.preview.is_some(),
             config.request_broker_report.is_some(),
@@ -149,7 +149,7 @@ async fn main() -> anyhow::Result<()> {
             output["broker_report"] = json!(coverage);
         }
         println!("{output}");
-        ensure!(
+        anyhow::ensure!(
             coverage.is_none_or(|value| value.is_complete()),
             "production broker report coverage is incomplete"
         );

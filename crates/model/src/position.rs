@@ -205,7 +205,7 @@ impl Position {
     /// Monetary valuation remains with the reported cash and dated bond ledger.
     ///
     /// # Errors
-    /// Rejects a non-bond, a short opening or invalid fill identity.
+    /// Returns an error if it encounters a non-bond, a short opening or invalid fill identity.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "keeps the existing opening-fill constructor API"
@@ -1765,9 +1765,9 @@ impl Position {
     /// portfolio projections using the returned prior-cycle PnL.
     ///
     /// # Errors
-    /// Rejects missing or ambiguous fragments, changed final fees, base-currency
-    /// fees (which can change quantity), and trades with retained voids.
-    /// An error leaves the position unchanged.
+    /// Returns an error if it encounters missing or ambiguous fragments, changed final fees,
+    /// base-currency fees (which can change quantity), and trades with retained voids. An error
+    /// leaves the position unchanged.
     pub fn finalize_execution_commission(
         &mut self,
         client_order_id: ClientOrderId,
@@ -1846,9 +1846,9 @@ impl Position {
     /// positions. The old and new fees use the same native split arithmetic.
     ///
     /// # Errors
-    /// Rejects missing or duplicate fragments, changed fill identities, stale
-    /// final fees, unsupported base-currency effects, corrected quantities,
-    /// price restatements, and noncanonical position projections.
+    /// Returns an error if it encounters missing or duplicate fragments, changed fill identities,
+    /// stale final fees, unsupported base-currency effects, corrected quantities, price
+    /// restatements, and noncanonical position projections.
     pub fn prepare_execution_fee_correction(
         source: &OrderFilled,
         previous: Money,
@@ -2049,8 +2049,8 @@ impl Position {
     /// replay events.
     ///
     /// # Errors
-    /// Rejects changed execution identities, previously final commissions,
-    /// ambiguous corrections, changed exposure or inconsistent derived state.
+    /// Returns an error if it encounters changed execution identities, previously final
+    /// commissions, ambiguous corrections, changed exposure or inconsistent derived state.
     pub fn validate_fee_replacement(&self, replacement: &Self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.replay_events.is_empty()
@@ -2128,8 +2128,8 @@ impl Position {
     /// broker quantity and settle any affected historical snapshots.
     ///
     /// # Errors
-    /// Rejects missing history, changed exposure, or changed current-cycle
-    /// execution identities. A failed rebuild leaves the position unchanged.
+    /// Returns an error if it encounters missing history, changed exposure, or changed
+    /// current-cycle execution identities. A failed rebuild leaves the position unchanged.
     pub fn repair_financial_projection(&mut self) -> anyhow::Result<(bool, Option<Money>)> {
         anyhow::ensure!(
             !self.replay_events.is_empty(),

@@ -18,7 +18,7 @@
 
 use std::{cell::RefCell, collections::HashSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     accounts::Account,
@@ -65,14 +65,14 @@ impl DatedCashModule {
     /// Create a bounded schedule with one atomic monetary adjustment per timestamp.
     ///
     /// # Errors
-    /// Rejects invalid identities, future-known events, non-RUB values, positive
-    /// taxes, duplicate times or identities, and amounts outside native precision.
+    /// Returns an error if it encounters invalid identities, future-known events, non-RUB values,
+    /// positive taxes, duplicate times or identities, and amounts outside native precision.
     pub fn new(
         venue: Venue,
         account: AccountId,
         mut events: Vec<DatedCashAdjustment>,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             !events.is_empty() && events.len() <= 10_000,
             "invalid cash schedule size"
         );
@@ -81,7 +81,7 @@ impl DatedCashModule {
         let mut prior = None;
         let mut schedule = Vec::with_capacity(events.len());
         for event in events {
-            ensure!(
+            anyhow::ensure!(
                 !event.event_id.is_empty()
                     && event.event_id.len() <= 512
                     && event.event_id.trim() == event.event_id
@@ -89,7 +89,7 @@ impl DatedCashModule {
                     && ids.insert(event.event_id.clone()),
                 "duplicate or invalid cash event identity"
             );
-            ensure!(
+            anyhow::ensure!(
                 event.source_sha256.len() == 64
                     && event
                         .source_sha256
@@ -97,23 +97,23 @@ impl DatedCashModule {
                         .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
                 "invalid cash source digest"
             );
-            ensure!(
+            anyhow::ensure!(
                 !event.effective_at.is_zero()
                     && event.available_at <= event.effective_at
                     && prior.is_none_or(|at| at < event.effective_at),
                 "invalid or repeated cash deadline"
             );
-            ensure!(
+            anyhow::ensure!(
                 event.amount.currency.code.as_str() == "RUB" && event.amount.amount_nanos != 0,
                 "explicit nonzero RUB adjustment required"
             );
-            ensure!(
+            anyhow::ensure!(
                 event.reason != CashReason::Tax || event.amount.amount_nanos < 0,
                 "tax debit must be negative"
             );
             let decimal = Decimal::try_from_i128_with_scale(event.amount.amount_nanos, 9)?;
             let money = Money::from_decimal_exact(decimal, event.amount.currency)?;
-            ensure!(money.as_decimal() == decimal, "inexact native adjustment");
+            anyhow::ensure!(money.as_decimal() == decimal, "inexact native adjustment");
             prior = Some(event.effective_at);
             schedule.push((event, money));
         }
@@ -133,14 +133,14 @@ impl DatedCashModule {
 
     fn prepare(&self, ts_now: UnixNanos) -> anyhow::Result<Option<Money>> {
         let state = self.state.borrow();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && !state.pending,
             "cash adjustment acknowledgement unresolved"
         );
         let Some((event, money)) = self.schedule.get(state.next) else {
             return Ok(None);
         };
-        ensure!(
+        anyhow::ensure!(
             ts_now <= event.effective_at,
             "missed dated cash adjustment deadline"
         );
@@ -163,7 +163,7 @@ impl SimulationModule for DatedCashModule {
         ts_now: UnixNanos,
         ctx: &ExchangeContext,
     ) -> anyhow::Result<SimulationModuleResult> {
-        ensure!(ctx.venue == self.venue, "cash schedule venue mismatch");
+        anyhow::ensure!(ctx.venue == self.venue, "cash schedule venue mismatch");
         let Some(money) = self.prepare(ts_now)? else {
             return Ok(SimulationModuleResult::NotReady);
         };
@@ -171,7 +171,7 @@ impl SimulationModule for DatedCashModule {
             .cache
             .account_for_venue(&ctx.venue)
             .context("cash schedule account missing")?;
-        ensure!(
+        anyhow::ensure!(
             Account::id(&*account) == self.account && Account::is_cash_account(&*account),
             "cash schedule account identity/type mismatch"
         );
@@ -186,7 +186,7 @@ impl SimulationModule for DatedCashModule {
             .total
             .checked_add(money)
             .context("cash adjustment total overflow")?;
-        ensure!(
+        anyhow::ensure!(
             !free.is_negative() && !total.is_negative(),
             "cash adjustment exceeds available funds"
         );
@@ -214,7 +214,7 @@ impl SimulationModule for DatedCashModule {
     }
     fn log_diagnostics(&self) -> anyhow::Result<()> {
         let state = self.state.borrow();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && !state.pending,
             "unresolved dated cash adjustment"
         );

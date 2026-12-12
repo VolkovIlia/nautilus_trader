@@ -60,15 +60,16 @@ use nautilus_model::{
         OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
     },
     enums::{
-        AccountType, AggregationSource, AggressorSide, BookType, InstrumentCloseType, OmsType,
-        OptionPremiumStyle, OrderStatus, PositionAdjustmentType, PositionSide, PriceType,
+        AccountType, AggregationSource, AggressorSide, BookType, InstrumentClass,
+        InstrumentCloseType, OmsType, OptionPremiumStyle, OrderStatus, PositionAdjustmentType,
+        PositionSide, PriceType,
     },
     events::{
         AccountState, FundingSettlement, OrderEventAny, OrderUpdated, PositionAdjusted,
         PositionEvent,
     },
     identifiers::{AccountId, InstrumentId, Venue},
-    instruments::{Instrument, InstrumentAny},
+    instruments::{FuturesContract, Instrument, InstrumentAny},
     orderbook::OrderBook,
     orders::{Order, OrderAny},
     position::Position,
@@ -77,6 +78,7 @@ use nautilus_model::{
         fixed::{check_float_precision, fixed_i128_to_f64},
     },
 };
+use nautilus_portfolio::portfolio::Portfolio;
 use ruint::aliases::U256;
 use rust_decimal::Decimal;
 use ustr::Ustr;
@@ -417,7 +419,7 @@ impl SimulatedExchange {
 
     pub(crate) fn prepare_module_portfolios(
         &self,
-        portfolio: &nautilus_portfolio::portfolio::Portfolio,
+        portfolio: &Portfolio,
         start: UnixNanos,
         end: UnixNanos,
         streaming: bool,
@@ -430,7 +432,7 @@ impl SimulatedExchange {
 
     pub(crate) fn open_module_portfolios(
         &self,
-        portfolio: &nautilus_portfolio::portfolio::Portfolio,
+        portfolio: &Portfolio,
         at: UnixNanos,
     ) -> anyhow::Result<()> {
         for module in &self.modules {
@@ -441,7 +443,7 @@ impl SimulatedExchange {
 
     pub(crate) fn sample_module_portfolios(
         &self,
-        portfolio: &nautilus_portfolio::portfolio::Portfolio,
+        portfolio: &Portfolio,
         at: UnixNanos,
     ) -> anyhow::Result<()> {
         for module in &self.modules {
@@ -698,7 +700,7 @@ impl SimulatedExchange {
             "dedicated financial replay requires fixed native instrument definitions"
         );
         anyhow::ensure!(
-            instrument.instrument_class() != nautilus_model::enums::InstrumentClass::Bond,
+            instrument.instrument_class() != InstrumentClass::Bond,
             "bond instrument update requires dated settlement integration"
         );
         let instrument_id = instrument.id();
@@ -1386,7 +1388,7 @@ impl SimulatedExchange {
 
     pub(crate) fn register_futures_replay(
         &mut self,
-        contract: nautilus_model::instruments::FuturesContract,
+        contract: FuturesContract,
         module: Rc<super::modules::dated_futures_clearing::DatedFuturesClearingModule>,
     ) -> anyhow::Result<()> {
         let handle: Rc<dyn SimulationModule> = module.clone();

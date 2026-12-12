@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_common::cache::external_netting_position_id;
 use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
@@ -14,6 +14,7 @@ use nautilus_model::{
     },
     instruments::{Instrument, InstrumentAny},
     position::Position,
+    reports::ExecutionFillFact,
     types::{Money as NativeMoney, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -96,7 +97,7 @@ fn serialize_sorted_map<K: Ord + Serialize, V: Serialize, S: serde::Serializer>(
 
 impl ReconciledSpotHistory {
     pub(crate) fn verify_replay(&self, next: &Self) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.account == next.account
                 && self.opened_at == next.opened_at
                 && self.as_of <= next.as_of
@@ -112,12 +113,12 @@ impl ReconciledSpotHistory {
     pub(crate) fn verify_retained_extension(
         &self,
         next: &Self,
-        facts: &[nautilus_model::reports::ExecutionFillFact],
+        facts: &[ExecutionFillFact],
         active_orders: &HashSet<VenueOrderId>,
     ) -> anyhow::Result<()> {
         use nautilus_model::reports::FillCommission;
 
-        ensure!(
+        anyhow::ensure!(
             self.account == next.account
                 && self.opened_at == next.opened_at
                 && self.as_of <= next.as_of,
@@ -129,7 +130,7 @@ impl ReconciledSpotHistory {
             .map(|execution| (execution.operation_id.as_str(), execution))
             .collect();
         let mut retained: HashMap<_, _> = facts.iter().map(|fact| (fact.trade_id, fact)).collect();
-        ensure!(
+        anyhow::ensure!(
             retained.len() == facts.len(),
             "duplicate retained trade identity"
         );
@@ -142,9 +143,9 @@ impl ReconciledSpotHistory {
 
         for posting in &next.bond_coupons {
             if let Some(prior) = baseline_coupons.remove(posting.operation_id.as_str()) {
-                ensure!(prior == posting, "confirmed opening coupon changed");
+                anyhow::ensure!(prior == posting, "confirmed opening coupon changed");
             } else {
-                ensure!(
+                anyhow::ensure!(
                     posting.at >= self.as_of && posting.amount_nanos > 0,
                     "invalid new broker coupon"
                 );
@@ -153,14 +154,14 @@ impl ReconciledSpotHistory {
                     .context("coupon cash overflow")?;
             }
         }
-        ensure!(
+        anyhow::ensure!(
             baseline_coupons.is_empty(),
             "broker history omitted a confirmed coupon"
         );
 
         for execution in &next.executions {
             if let Some(prior) = baseline.remove(execution.operation_id.as_str()) {
-                ensure!(
+                anyhow::ensure!(
                     execution == prior
                         && self.orders.get(&execution.operation_id)
                             == next.orders.get(&execution.operation_id),
@@ -193,7 +194,7 @@ impl ReconciledSpotHistory {
                     .context("retained cash overflow")?;
                 }
                 let price = Decimal::try_from_i128_with_scale(trade.price_nanos, 9)?;
-                ensure!(
+                anyhow::ensure!(
                     trade.at >= self.as_of
                         && fact.account_id.as_str().split_once('-').is_some_and(
                             |(issuer, account)| matches!(
@@ -216,7 +217,7 @@ impl ReconciledSpotHistory {
 
                 match fact.commission {
                     FillCommission::Final(fee) => {
-                        ensure!(
+                        anyhow::ensure!(
                             fee.currency.code.as_str() == "RUB"
                                 && fee.as_decimal() >= Decimal::ZERO,
                             "invalid retained commission"
@@ -243,7 +244,7 @@ impl ReconciledSpotHistory {
                 .context("retained bond cash overflow")?;
             }
             let reported = Decimal::try_from_i128_with_scale(execution.commission_nanos, 9)?;
-            ensure!(
+            anyhow::ensure!(
                 fees == reported || has_unallocated_fee && fees < reported,
                 "retained fees disagree with broker operation"
             );
@@ -251,11 +252,11 @@ impl ReconciledSpotHistory {
                 .checked_sub(execution.commission_nanos)
                 .context("retained cash after commission overflow")?;
         }
-        ensure!(
+        anyhow::ensure!(
             cash == next.cash_nanos,
             "cash changed outside confirmed retained trades"
         );
-        ensure!(
+        anyhow::ensure!(
             baseline.is_empty() && retained.is_empty(),
             "broker history omitted confirmed trades"
         );
@@ -268,8 +269,9 @@ impl ReconciledSpotHistory {
     /// order identity and actual commission. They are staged in memory.
     ///
     /// # Errors
-    /// Requires complete order evidence, native RUB instrument definitions,
-    /// and exact representations of all prices, quantities and commissions.
+    /// Returns an error if any required evidence is missing, including complete order evidence,
+    /// native RUB instrument definitions, and exact representations of all prices, quantities and
+    /// commissions.
     pub fn native_positions(
         &self,
         trader_id: TraderId,
@@ -285,7 +287,7 @@ impl ReconciledSpotHistory {
         trader_id: TraderId,
         instruments: &HashMap<InstrumentId, InstrumentAny>,
     ) -> anyhow::Result<Vec<Position>> {
-        ensure!(
+        anyhow::ensure!(
             self.orders.len() == self.executions.len(),
             "historical order evidence incomplete"
         );
@@ -325,7 +327,7 @@ impl ReconciledSpotHistory {
                 .get(&id)
                 .context("native historical instrument missing")?;
             let currency = instrument.quote_currency();
-            ensure!(
+            anyhow::ensure!(
                 instrument.id() == id
                     && (matches!(instrument, InstrumentAny::Equity(_))
                         && execution.bond_cash.is_none()
@@ -338,7 +340,7 @@ impl ReconciledSpotHistory {
             let qty = Quantity::from_decimal_dp(units, instrument.size_precision())?;
             let exact = Decimal::try_from_i128_with_scale(trade.price_nanos, 9)?;
             let price = Price::from_decimal_dp(exact, instrument.price_precision())?;
-            ensure!(
+            anyhow::ensure!(
                 qty.as_decimal() == units && price.as_decimal() == exact,
                 "inexact historical fill"
             );
@@ -380,13 +382,13 @@ impl ReconciledSpotHistory {
             );
 
             if let Some(position) = positions.get_mut(&id) {
-                ensure!(
+                anyhow::ensure!(
                     execution.side == OrderSide::Buy || position.signed_qty >= units,
                     "historical position would become short"
                 );
                 position.try_apply(&fill)?;
             } else {
-                ensure!(
+                anyhow::ensure!(
                     execution.side == OrderSide::Buy,
                     "historical sell has no opening position"
                 );
@@ -403,7 +405,7 @@ impl ReconciledSpotHistory {
             .filter(|position| !position.signed_qty.is_zero())
             .map(|position| (position.instrument_id, position.signed_qty))
             .collect();
-        ensure!(
+        anyhow::ensure!(
             retained == self.positions,
             "native position replay disagrees with broker history"
         );
@@ -423,7 +425,7 @@ struct Money {
 impl Money {
     fn rub_nanos(&self, allow_unspecified_zero: bool) -> anyhow::Result<i128> {
         let amount = self.value.decimal()?.mantissa();
-        ensure!(
+        anyhow::ensure!(
             self.currency.eq_ignore_ascii_case("rub")
                 || (allow_unspecified_zero && self.currency.is_empty() && amount == 0),
             "unsupported history currency"
@@ -510,7 +512,7 @@ pub(crate) fn verify_order(
         OrderSide::Buy => "ORDER_DIRECTION_BUY",
         OrderSide::Sell => "ORDER_DIRECTION_SELL",
     };
-    ensure!(
+    anyhow::ensure!(
         order.order_id == execution.operation_id
             && !order.order_request_id.is_empty()
             && order.instrument_uid == verified.manifest.mapping.uid
@@ -527,7 +529,7 @@ pub(crate) fn verify_order(
     let mut notional = 0_i128;
 
     for trade in &execution.trades {
-        ensure!(
+        anyhow::ensure!(
             trade.at >= placed_at
                 || crate::orders::operation_trade_time_matches(trade.at, placed_at, production),
             "historical trade precedes order"
@@ -550,7 +552,7 @@ pub(crate) fn verify_order(
     } else {
         order_price == notional
     };
-    ensure!(
+    anyhow::ensure!(
         lots > 0
             && requested >= lots
             && (order.execution_report_status != "EXECUTION_REPORT_STATUS_FILL"
@@ -568,7 +570,7 @@ pub(crate) fn verify_order(
         let stages = order
             .stages
             .context("production historical order stages missing")?;
-        ensure!(
+        anyhow::ensure!(
             stages.len() == execution.trades.len(),
             "historical order stages are incomplete"
         );
@@ -592,7 +594,7 @@ pub(crate) fn verify_order(
             } else {
                 stage.price.rub_nanos(false)?
             };
-            ensure!(
+            anyhow::ensure!(
                 matched.insert(stage.trade_id)
                     && integer(&stage.quantity)?
                         .checked_mul(i64::from(verified.manifest.mapping.lot_size))
@@ -665,7 +667,7 @@ fn clean_bond_quote(cash_nanos: i128, nominal: Decimal) -> anyhow::Result<i128> 
         .context("historical bond quote conversion failed")?;
     let exact = quote;
     quote.rescale(9);
-    ensure!(
+    anyhow::ensure!(
         quote == exact && quote.scale() == 9,
         "inexact historical bond quote"
     );
@@ -681,7 +683,7 @@ fn replay_spot_history(
     instruments: &[VerifiedInstrument],
     production: bool,
 ) -> anyhow::Result<ReconciledSpotHistory> {
-    ensure!(
+    anyhow::ensure!(
         inventory.account == account,
         "history inventory account mismatch"
     );
@@ -693,7 +695,7 @@ fn replay_spot_history(
         .iter()
         .map(|v| (v.manifest.mapping.uid.as_str(), v))
         .collect();
-    ensure!(
+    anyhow::ensure!(
         instruments.len() == instrument_count,
         "duplicate history instrument UID"
     );
@@ -705,7 +707,7 @@ fn replay_spot_history(
     for raw in operations {
         let operation: Operation = serde_json::from_value(raw)?;
         let at = try_datetime_to_unix_nanos(operation.date)?;
-        ensure!(
+        anyhow::ensure!(
             !operation.id.is_empty()
                 && operation_ids.insert(operation.id.clone())
                 && operation.broker_account_id == account
@@ -719,22 +721,22 @@ fn replay_spot_history(
             .context("history cash overflow")?;
         let side = match operation.kind.as_str() {
             "OPERATION_TYPE_INPUT" => {
-                ensure!(payment > 0, "invalid cash deposit");
+                anyhow::ensure!(payment > 0, "invalid cash deposit");
                 continue;
             }
             "OPERATION_TYPE_DIVIDEND" if production => {
-                ensure!(payment > 0, "invalid production dividend credit");
+                anyhow::ensure!(payment > 0, "invalid production dividend credit");
                 continue;
             }
             "OPERATION_TYPE_DIVIDEND_TAX" if production => {
-                ensure!(payment < 0, "invalid production dividend tax debit");
+                anyhow::ensure!(payment < 0, "invalid production dividend tax debit");
                 continue;
             }
             "OPERATION_TYPE_COUPON" if production => {
                 let bond = instruments
                     .get(operation.instrument_uid.as_deref().unwrap_or_default())
                     .context("coupon refers to an unverified bond")?;
-                ensure!(
+                anyhow::ensure!(
                     bond.manifest.family == InstrumentFamily::Bond
                         && payment > 0
                         && operation
@@ -756,7 +758,7 @@ fn replay_spot_history(
                     .parent_operation_id
                     .filter(|id| !id.is_empty())
                     .context("fee parent missing")?;
-                ensure!(
+                anyhow::ensure!(
                     payment < 0 && fees.insert(parent, payment).is_none(),
                     "invalid or duplicate history fee"
                 );
@@ -774,14 +776,14 @@ fn replay_spot_history(
         } else {
             None
         };
-        ensure!(
+        anyhow::ensure!(
             matches!(
                 verified.manifest.family,
                 InstrumentFamily::Share | InstrumentFamily::Fund
             ) || bond_nominal.is_some(),
             "unsupported historical cash instrument"
         );
-        ensure!(
+        anyhow::ensure!(
             operation.position_uid.as_deref() == Some(verified.manifest.position_uid.as_str()),
             "historical spot identity mismatch"
         );
@@ -798,7 +800,7 @@ fn replay_spot_history(
             let at = try_datetime_to_unix_nanos(row.date)?;
             let qty = integer(&row.quantity)?;
             let price = row.price.rub_nanos(false)?;
-            ensure!(
+            anyhow::ensure!(
                 trade_ids.insert(id) && qty > 0 && price > 0 && (opened_at..=as_of).contains(&at),
                 "invalid or duplicate historical trade"
             );
@@ -857,7 +859,7 @@ fn replay_spot_history(
             Some(cash) => cash.dirty()?,
             None => gross,
         };
-        ensure!(
+        anyhow::ensure!(
             units > 0
                 && units == done
                 && rest >= 0
@@ -872,7 +874,7 @@ fn replay_spot_history(
             None if production && verified.manifest.family == InstrumentFamily::Fund => 0,
             None => anyhow::bail!("operation commission missing"),
         };
-        ensure!(aggregate_fee <= 0, "invalid historical commission sign");
+        anyhow::ensure!(aggregate_fee <= 0, "invalid historical commission sign");
         let instrument_id = verified.manifest.mapping.instrument;
         let position = positions.entry(instrument_id).or_default();
         *position = position
@@ -891,12 +893,12 @@ fn replay_spot_history(
 
     for execution in &executions {
         let payment = fees.remove(&execution.operation_id).unwrap_or_default();
-        ensure!(
+        anyhow::ensure!(
             payment == -execution.commission_nanos,
             "history fee disagrees with broker debit"
         );
     }
-    ensure!(fees.is_empty(), "historical fee has no matching execution");
+    anyhow::ensure!(fees.is_empty(), "historical fee has no matching execution");
     positions.retain(|_, units| !units.is_zero());
     inventory.verify_positions(&positions)?;
     inventory.recovery_cash_balance(cash_nanos)?;

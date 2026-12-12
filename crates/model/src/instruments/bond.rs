@@ -18,7 +18,6 @@
 //! `InstrumentAny` carries the definition for Rust metadata transport only.
 //! Generic matching and monetary accounting remain blocked for the bond class.
 
-use anyhow::ensure;
 use nautilus_core::{Params, UnixNanos};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -108,13 +107,13 @@ impl BondOrderEconomics {
     /// Sale proceeds and commission rebates do not fund another order.
     ///
     /// # Errors
-    /// Rejects insufficient funds/title or inconsistent currency.
+    /// Returns an error if it encounters insufficient funds/title or inconsistent currency.
     pub fn check_available(
         &self,
         free_cash: ExactMoney,
         free_title: Decimal,
     ) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             free_cash.currency == self.cash_required.currency
                 && free_cash.amount_nanos >= self.cash_required.amount_nanos
                 && free_title >= self.title_required,
@@ -129,7 +128,7 @@ impl Bond {
     /// independently sourced lifecycle dates and a published terms version.
     ///
     /// # Errors
-    /// Rejects invalid lifecycle, non-bond terms, unsupported currency
+    /// Returns an error if it encounters invalid lifecycle, non-bond terms, unsupported currency
     /// conversion, nonintegral quantities and unrepresentable quote grids.
     #[expect(clippy::too_many_arguments)]
     pub fn new(
@@ -142,7 +141,7 @@ impl Bond {
         price_precision: u8,
         book: &TermsBook,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             !activation_at.is_zero()
                 && activation_at <= effective_at
                 && effective_at < maturity_at
@@ -159,16 +158,16 @@ impl Bond {
         else {
             anyhow::bail!("bond requires clean-percent quotation");
         };
-        ensure!(
+        anyhow::ensure!(
             nominal > Decimal::ZERO && nominal_currency == money.currency,
             "positive same-currency bond nominal required"
         );
-        ensure!(
+        anyhow::ensure!(
             money.quantity_increment == Decimal::ONE && money.lot_size.fract().is_zero(),
             "bond requires integral native units and lots"
         );
         let increment = Price::from_decimal_dp(money.price_increment, price_precision)?;
-        ensure!(
+        anyhow::ensure!(
             increment.as_decimal() == money.price_increment,
             "bond tick not exactly representable"
         );
@@ -188,23 +187,23 @@ impl Bond {
     }
 
     fn validate_structure(&self) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             !self.activation_at.is_zero()
                 && self.activation_at <= self.effective_at
                 && self.effective_at < self.maturity_at
                 && self.available_at < self.maturity_at,
             "invalid bond lifecycle"
         );
-        ensure!(
+        anyhow::ensure!(
             self.lot_size > Decimal::ZERO && self.lot_size.fract().is_zero(),
             "positive integral bond lot required"
         );
         let quantity = Quantity::from_decimal_dp(self.lot_size, 0)?;
-        ensure!(
+        anyhow::ensure!(
             quantity.as_decimal() == self.lot_size,
             "bond lot exceeds native quantity bounds"
         );
-        ensure!(
+        anyhow::ensure!(
             self.price_increment.is_positive(),
             "positive bond tick required"
         );
@@ -215,7 +214,8 @@ impl Bond {
     /// Serialized data is not itself proof of publication or economic authority.
     ///
     /// # Errors
-    /// Rejects malformed identity, unknown terms or changed native economics.
+    /// Returns an error if it encounters malformed identity, unknown terms or changed native
+    /// economics.
     pub fn validate_definition(&self, book: &TermsBook) -> anyhow::Result<()> {
         self.validate_structure()?;
         let rebuilt = Self::new(
@@ -228,7 +228,7 @@ impl Bond {
             self.price_increment.precision,
             book,
         )?;
-        ensure!(
+        anyhow::ensure!(
             &rebuilt == self,
             "bond definition disagrees with published terms"
         );
@@ -271,8 +271,8 @@ impl Bond {
     /// an explicit new instrument definition.
     ///
     /// # Errors
-    /// Rejects unknown lifecycle or terms, mismatched quote identity, unavailable
-    /// definitions, nonpositive quantities and unsupported grid revisions.
+    /// Returns an error if it encounters unknown lifecycle or terms, mismatched quote identity,
+    /// unavailable definitions, nonpositive quantities and unsupported grid revisions.
     pub fn consideration(
         &self,
         book: &TermsBook,
@@ -281,7 +281,7 @@ impl Bond {
         unit: QuantityUnit,
     ) -> anyhow::Result<BondConsideration> {
         self.validate_definition(book)?;
-        ensure!(
+        anyhow::ensure!(
             quote.instrument == self.id
                 && self.available_at <= quote.trade_at
                 && self.activation_at <= quote.trade_at
@@ -303,7 +303,7 @@ impl Bond {
             else {
                 anyhow::bail!("bond terms changed instrument family");
             };
-            ensure!(
+            anyhow::ensure!(
                 nominal > Decimal::ZERO
                     && nominal_currency == self.currency
                     && money.currency == self.currency
@@ -322,8 +322,8 @@ impl Bond {
     /// this calculation does not approve or match orders.
     ///
     /// # Errors
-    /// Rejects unavailable quotation economics, off-grid quantity, non-integral
-    /// board lots, negative fee bounds, or unsupported currency.
+    /// Returns an error if it encounters unavailable quotation economics, off-grid quantity,
+    /// non-integral board lots, negative fee bounds, or unsupported currency.
     pub fn order_economics(
         &self,
         book: &TermsBook,
@@ -332,11 +332,11 @@ impl Bond {
         quantity: Decimal,
         fee_bound: ExactMoney,
     ) -> anyhow::Result<BondOrderEconomics> {
-        ensure!(
+        anyhow::ensure!(
             fee_bound.currency == self.currency && fee_bound.amount_nanos >= 0,
             "explicit nonnegative bond fee bound required"
         );
-        ensure!(
+        anyhow::ensure!(
             quantity > Decimal::ZERO
                 && quantity
                     .checked_rem(self.lot_size)
@@ -363,7 +363,8 @@ impl Bond {
     /// then posts it at the explicit settlement timestamp.
     ///
     /// # Errors
-    /// Rejects invalid instrument/quote identity, units or commission currency.
+    /// Returns an error if it encounters invalid instrument/quote identity, units or commission
+    /// currency.
     pub fn settled_fill_action(
         &self,
         book: &TermsBook,
@@ -374,7 +375,7 @@ impl Bond {
         commission: crate::financial::ExactMoney,
     ) -> anyhow::Result<crate::financial::FinancialAction> {
         self.consideration(book, &quote, delta.abs(), QuantityUnit::Native)?;
-        ensure!(
+        anyhow::ensure!(
             commission.currency == self.currency,
             "bond commission currency mismatch"
         );
@@ -390,7 +391,8 @@ impl Bond {
     /// Prepares a reservation payload for a confirmed execution with deferred settlement.
     ///
     /// # Errors
-    /// Rejects an invalid quote, commission currency, quantity or non-deferred settlement.
+    /// Returns an error if it encounters an invalid quote, commission currency, quantity or
+    /// non-deferred settlement.
     pub fn reserve_fill_action(
         &self,
         book: &TermsBook,
@@ -400,12 +402,12 @@ impl Bond {
         delta: Decimal,
         commission: crate::financial::ExactMoney,
     ) -> anyhow::Result<crate::financial::FinancialAction> {
-        ensure!(
+        anyhow::ensure!(
             quote.trade_at < quote.settlement_at,
             "deferred bond settlement required"
         );
         self.consideration(book, &quote, delta.abs(), QuantityUnit::Native)?;
-        ensure!(
+        anyhow::ensure!(
             commission.currency == self.currency,
             "bond commission currency mismatch"
         );
@@ -422,15 +424,15 @@ impl Bond {
     /// Dirty value includes the ACI visible at the mark timestamp.
     ///
     /// # Errors
-    /// Rejects a mismatched, flat, short or future-dated position and invalid
-    /// published valuation terms.
+    /// Returns an error if it encounters a mismatched, flat, short or future-dated position and
+    /// invalid published valuation terms.
     pub fn unrealized(
         &self,
         book: &TermsBook,
         quote: &PublishedBondQuote,
         position: &crate::financial::FinancialPosition,
     ) -> anyhow::Result<crate::financial::ExactMoney> {
-        ensure!(
+        anyhow::ensure!(
             position.instrument() == self.id
                 && position.currency() == self.currency
                 && position.treatment() == crate::financial::PositionTreatment::Bond

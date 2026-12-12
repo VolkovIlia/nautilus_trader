@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
 
@@ -98,17 +98,18 @@ fn valid_digest(value: &str) -> bool {
 impl FuturesClearingSchedule {
     /// Build a deterministic, bounded schedule of explicit clearing sessions.
     /// # Errors
-    /// Rejects duplicate times, identities, marks and invalid publication clocks.
+    /// Returns an error if it encounters duplicate times, identities, marks and invalid
+    /// publication clocks.
     pub fn new(
         scope: FinancialScope,
         currency: Currency,
         mut sessions: Vec<FuturesClearingSession>,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             scope.environment == "backtest" && currency.code.as_str() == "RUB",
             "clearing requires an isolated RUB backtest scope"
         );
-        ensure!(
+        anyhow::ensure!(
             sessions.len() <= 10_000,
             "invalid futures clearing schedule size"
         );
@@ -117,7 +118,7 @@ impl FuturesClearingSchedule {
         let mut prior = None;
 
         for session in &sessions {
-            ensure!(
+            anyhow::ensure!(
                 !session.id.is_empty()
                     && session.id.len() <= 256
                     && session.id.trim() == session.id
@@ -125,18 +126,18 @@ impl FuturesClearingSchedule {
                     && ids.insert(session.id.as_str()),
                 "duplicate or invalid clearing identity"
             );
-            ensure!(
+            anyhow::ensure!(
                 !session.at.is_zero() && prior.is_none_or(|at| at < session.at),
                 "duplicate or invalid clearing clock"
             );
-            ensure!(
+            anyhow::ensure!(
                 !session.marks.is_empty() && session.marks.len() <= 4096,
                 "invalid clearing mark inventory"
             );
             let mut instruments = HashSet::new();
 
             for mark in &session.marks {
-                ensure!(
+                anyhow::ensure!(
                     instruments.insert(mark.instrument)
                         && !mark.terms_id.is_empty()
                         && valid_digest(&mark.source_sha256)
@@ -175,14 +176,15 @@ impl FuturesClearingSchedule {
     /// by the simulation owner together with the other recovery components.
     ///
     /// # Errors
-    /// Rejects inconsistent clocks, scope, authority or serialization failures.
+    /// Returns an error if it encounters inconsistent clocks, scope, authority or serialization
+    /// failures.
     pub fn checkpoint(
         &self,
         projection: &FinancialProjection,
         book: &TermsBook,
         at: UnixNanos,
     ) -> anyhow::Result<ClearingCheckpoint> {
-        ensure!(
+        anyhow::ensure!(
             !at.is_zero()
                 && projection.scope() == &self.scope
                 && projection.cash_authority() == CashAuthority::Calculated
@@ -206,7 +208,8 @@ impl FuturesClearingSchedule {
     /// than inferred from the presence of financial events.
     ///
     /// # Errors
-    /// Rejects changed schedules, financial histories, clocks or invalid cursors.
+    /// Returns an error if it encounters changed schedules, financial histories, clocks or
+    /// invalid cursors.
     pub fn restore_checkpoint(
         &mut self,
         checkpoint: &ClearingCheckpoint,
@@ -214,7 +217,7 @@ impl FuturesClearingSchedule {
         book: &TermsBook,
         at: UnixNanos,
     ) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             checkpoint.version == 1
                 && checkpoint.at == at
                 && !at.is_zero()
@@ -227,7 +230,7 @@ impl FuturesClearingSchedule {
             "clearing checkpoint schedule, cursor or clock mismatch"
         );
         let financial = super::capture_financial_archive(projection, book)?;
-        ensure!(
+        anyhow::ensure!(
             checkpoint.financial_digest == financial.blake3,
             "clearing checkpoint financial history mismatch"
         );
@@ -240,8 +243,8 @@ impl FuturesClearingSchedule {
     /// session. Neither the cursor nor the projection changes on rejection.
     ///
     /// # Errors
-    /// Rejects invalid scope, clock, mixed books, duplicate clearing, and
-    /// financial or evidence inconsistencies.
+    /// Returns an error if it encounters invalid scope, clock, mixed books, duplicate clearing,
+    /// and financial or evidence inconsistencies.
     pub fn advance(
         &mut self,
         projection: &mut FinancialProjection,
@@ -271,19 +274,19 @@ impl FuturesClearingSchedule {
             .sessions
             .get(self.next)
             .context("no pending futures clearing")?;
-        ensure!(
+        anyhow::ensure!(
             at == session.at
                 && projection.scope() == &self.scope
                 && projection.cash_authority() == CashAuthority::Calculated,
             "clearing clock, scope or authority mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             projection.last_effective().is_none_or(|last| last <= at),
             "missed futures clearing deadline"
         );
         // The reservation owner selects isolated or explicitly mixed scope.
         reservations.check(projection, at)?;
-        ensure!(
+        anyhow::ensure!(
             !projection
                 .committed_events()
                 .iter()
@@ -295,7 +298,7 @@ impl FuturesClearingSchedule {
         let marks: BTreeMap<_, _> = session.marks.iter().map(|m| (m.instrument, m)).collect();
         for mark in &session.marks {
             let terms = book.resolve(mark.instrument, at, mark.available_at)?;
-            ensure!(
+            anyhow::ensure!(
                 terms.id == mark.terms_id
                     && terms.source_sha256 == mark.source_sha256
                     && terms.money.currency == self.currency
@@ -306,7 +309,7 @@ impl FuturesClearingSchedule {
                 .money
                 .consideration(mark.price, Decimal::ONE, QuantityUnit::Native)?;
             // The terms active at the actual settlement boundary must agree.
-            ensure!(
+            anyhow::ensure!(
                 book.resolve(mark.instrument, at, at)?.id == terms.id,
                 "superseded clearing publication"
             );
@@ -323,7 +326,7 @@ impl FuturesClearingSchedule {
             })
             .collect();
         positions.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        ensure!(positions.len() <= 4096, "clearing position budget exceeded");
+        anyhow::ensure!(positions.len() <= 4096, "clearing position budget exceeded");
         let zero = ExactMoney {
             currency: self.currency,
             amount_nanos: 0,
@@ -336,7 +339,7 @@ impl FuturesClearingSchedule {
             let mark = marks
                 .get(&position.instrument())
                 .context("missing open futures clearing mark")?;
-            ensure!(
+            anyhow::ensure!(
                 matches!(position.treatment(), PositionTreatment::Futures(formula)
                 | PositionTreatment::MarginedOption(formula) if formula == mark.formula),
                 "clearing variation formula differs from retained position"
@@ -379,7 +382,7 @@ impl FuturesClearingSchedule {
         } else {
             staged.apply_batch(book, events)?
         };
-        ensure!(
+        anyhow::ensure!(
             staged.revision() == revision && staged.balance(self.currency) == Some(expected),
             "clearing journal or cash reconciliation failed"
         );

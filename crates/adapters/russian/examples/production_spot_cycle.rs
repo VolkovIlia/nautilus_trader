@@ -17,7 +17,7 @@
 
 use std::{env, fs, path::PathBuf};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_common::{actor::DataActor, enums::Environment, timer::TimeEvent};
 use nautilus_core::UnixNanos;
 use nautilus_infrastructure::sql::cache::PostgresCacheConfig;
@@ -202,7 +202,7 @@ impl Cycle {
         let order = cache
             .order(&opening_id)
             .context("opening order unavailable")?;
-        ensure!(
+        anyhow::ensure!(
             order.status() == OrderStatus::Filled
                 && order.order_side() == OrderSide::Buy
                 && order.filled_qty() == self.quantity
@@ -224,7 +224,7 @@ impl Cycle {
         let position = positions
             .next()
             .context("opening order has no matching long position")?;
-        ensure!(
+        anyhow::ensure!(
             positions.next().is_none(),
             "opening order has ambiguous native positions"
         );
@@ -320,7 +320,7 @@ impl DataActor for Cycle {
 
         match self.mode {
             Mode::Submit | Mode::Sell | Mode::Park | Mode::Hold => {
-                ensure!(
+                anyhow::ensure!(
                     snapshot["cycle_order"].is_null() && snapshot["open_orders"] == 0,
                     "the order cycle requires a fresh client ID and no open orders"
                 );
@@ -342,7 +342,7 @@ impl DataActor for Cycle {
                     .cache()
                     .order(&self.order_id)
                     .context("cancel requires a retained order")?;
-                ensure!(
+                anyhow::ensure!(
                     order.is_open()
                         && order.venue_order_id().is_some()
                         && order.instrument_id() == self.instrument
@@ -367,7 +367,7 @@ impl DataActor for Cycle {
                     .as_str()
                     .context("native balance missing")?
                     .parse::<Decimal>()?;
-                ensure!(
+                anyhow::ensure!(
                     order.status() == OrderStatus::Accepted
                         && order.filled_qty().is_zero()
                         && order.account_id() == Some(self.account)
@@ -498,18 +498,18 @@ nautilus_strategy!(Cycle, {
     fn on_order_accepted(&mut self, event: OrderAccepted) {
         if matches!(self.mode, Mode::Park | Mode::Hold)
             && event.client_order_id == self.order_id
-            && let Err(error) = self.after(WALLET, 1)
+            && let Err(e) = self.after(WALLET, 1)
         {
-            log::error!("schedule wallet verification after broker acceptance: {error:#}");
+            log::error!("schedule wallet verification after broker acceptance: {e:#}");
         }
     }
 
     fn on_order_updated(&mut self, event: OrderUpdated) {
         if self.mode == Mode::Replace
             && event.client_order_id == self.order_id
-            && let Err(error) = self.after(WALLET, 1)
+            && let Err(e) = self.after(WALLET, 1)
         {
-            log::error!("schedule wallet verification after broker replacement: {error:#}");
+            log::error!("schedule wallet verification after broker replacement: {e:#}");
         }
     }
 
@@ -523,8 +523,8 @@ nautilus_strategy!(Cycle, {
             } else {
                 STOP
             };
-            if let Err(error) = self.after(timer, 1) {
-                log::error!("schedule wallet verification after broker cancellation: {error:#}");
+            if let Err(e) = self.after(timer, 1) {
+                log::error!("schedule wallet verification after broker cancellation: {e:#}");
             }
         }
     }
@@ -546,8 +546,8 @@ nautilus_strategy!(Cycle, {
             } else {
                 self.after(STOP, 8)
             };
-            if let Err(error) = result {
-                log::error!("schedule completion after full execution: {error:#}");
+            if let Err(e) = result {
+                log::error!("schedule completion after full execution: {e:#}");
             }
         }
     }
@@ -593,7 +593,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let quantity = Quantity::from(u64::from(mapping.lot_size));
     let max_price = Price::from_decimal_dp(config.max_price, mapping.price_precision)?;
-    ensure!(
+    anyhow::ensure!(
         max_price.as_decimal() == config.max_price && config.max_price > Decimal::ZERO,
         "invalid production order price cap"
     );
@@ -601,14 +601,14 @@ async fn main() -> anyhow::Result<()> {
         .passive_price
         .map(|amount| -> anyhow::Result<Price> {
             let price = Price::from_decimal_dp(amount, mapping.price_precision)?;
-            ensure!(
+            anyhow::ensure!(
                 price.as_decimal() == amount && amount > Decimal::ZERO && price <= max_price,
                 "invalid passive price or price exceeds configured maximum"
             );
             Ok(price)
         })
         .transpose()?;
-    ensure!(
+    anyhow::ensure!(
         !matches!(mode, Mode::Park | Mode::Hold) || passive_price.is_some(),
         "passive execution requires passive_price"
     );
@@ -620,7 +620,7 @@ async fn main() -> anyhow::Result<()> {
             .min_sell_price
             .context("sale requires min_sell_price")?;
         let price = Price::from_decimal_dp(amount, mapping.price_precision)?;
-        ensure!(
+        anyhow::ensure!(
             price.as_decimal() == amount
                 && amount > Decimal::ZERO
                 && opening != config.client_order_id,
@@ -635,7 +635,7 @@ async fn main() -> anyhow::Result<()> {
             .replacement_price
             .context("replacement requires replacement_price")?;
         let price = Price::from_decimal_dp(amount, mapping.price_precision)?;
-        ensure!(
+        anyhow::ensure!(
             price.as_decimal() == amount && amount > Decimal::ZERO && price <= max_price,
             "invalid replacement price"
         );
@@ -645,7 +645,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let account = AccountId::new_checked(format!("TBANK_PRODUCTION-{}", config.account))?;
     let journal_instrument = config.journal_instrument.unwrap_or(config.instrument);
-    ensure!(
+    anyhow::ensure!(
         journal_instrument == config.instrument
             || config
                 .additional_order_instruments
@@ -668,7 +668,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     if !execution.reconciliation.journal_path.try_exists()? {
-        ensure!(
+        anyhow::ensure!(
             mode == Mode::Verify,
             "verify startup before operating on an order"
         );
@@ -736,7 +736,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     if let Some(expected) = expected {
-        ensure!(
+        anyhow::ensure!(
             report["cycle_order"]["status"] == expected,
             "production cycle expected {expected}, observed {}",
             report["cycle_order"]["status"]
@@ -744,7 +744,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if bond && matches!(mode, Mode::Submit | Mode::Sell) {
-        ensure!(
+        anyhow::ensure!(
             report["cash_reconciled"] == true,
             "bond filled but broker cash was not reconciled before the timeout; run verify with the same client order ID"
         );
@@ -755,7 +755,7 @@ async fn main() -> anyhow::Result<()> {
             .as_str()
             .context("replaced limit missing")?
             .parse()?;
-        ensure!(
+        anyhow::ensure!(
             limit == price.as_decimal(),
             "replacement did not reach the requested price"
         );

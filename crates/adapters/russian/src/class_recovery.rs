@@ -5,14 +5,17 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::{AccountType, OrderSide},
     events::AccountState,
     financial::TermsBook,
     identifiers::{AccountId, InstrumentId},
-    reports::{ExecutionFillFact, FillCommission, OrderStatusReport, mass_status::OptionDelivery},
+    reports::{
+        ExecutionFillFact, FillCommission, FillReport, OrderStatusReport,
+        mass_status::OptionDelivery,
+    },
     types::{AccountBalance, Currency, Money},
 };
 use rust_decimal::Decimal;
@@ -81,7 +84,7 @@ impl ClassCut {
         let prior = prior
             .as_object()
             .context("invalid retained T-Bank lifecycle evidence")?;
-        ensure!(
+        anyhow::ensure!(
             prior
                 .iter()
                 .all(|(id, evidence)| self.evidence.get(id) == Some(evidence)),
@@ -125,7 +128,7 @@ impl ClassScope {
     ) -> anyhow::Result<ClassCut> {
         owner.journal().require_consistent_executions()?;
         let verified = std::slice::from_ref(&self.verified);
-        ensure!(
+        anyhow::ensure!(
             owner.active_requests().await?.is_empty(),
             "class reconciliation requires no active broker order"
         );
@@ -134,7 +137,7 @@ impl ClassScope {
             .journal()
             .rest_spot_baseline()
             .context("missing class opening history")?;
-        ensure!(
+        anyhow::ensure!(
             baseline.positions.is_empty() && baseline.executions.is_empty(),
             "class opening history must be flat"
         );
@@ -160,11 +163,11 @@ impl ClassScope {
                 .get("id")
                 .and_then(Value::as_str)
                 .context("missing broker operation ID")?;
-            ensure!(
+            anyhow::ensure!(
                 !id.is_empty() && row["brokerAccountId"] == owner.journal().account(),
                 "operation account mismatch"
             );
-            ensure!(
+            anyhow::ensure!(
                 operations.insert(id.to_owned(), row).is_none(),
                 "duplicate account operation"
             );
@@ -177,7 +180,7 @@ impl ClassScope {
                 .journal()
                 .order(request)
                 .context("missing scoped order intent")?;
-            ensure!(
+            anyhow::ensure!(
                 order.instrument() == self.instrument() && observation.status.is_terminal(),
                 "scoped class order is active or belongs to another instrument"
             );
@@ -186,7 +189,7 @@ impl ClassScope {
                 continue;
             }
             let id = &observation.venue_order_id;
-            ensure!(
+            anyhow::ensure!(
                 matched_ids.insert(id.clone()),
                 "duplicate executed order ID"
             );
@@ -200,7 +203,7 @@ impl ClassScope {
                         && row["type"] == "OPERATION_TYPE_BROKER_FEE"
                 })
                 .collect();
-            ensure!(fee_debits.len() <= 1, "duplicate class fee debit");
+            anyhow::ensure!(fee_debits.len() <= 1, "duplicate class fee debit");
             let debit = fee_debits.first().map(|(id, row)| {
                 matched_ids.insert((*id).clone());
                 *row
@@ -231,7 +234,7 @@ impl ClassScope {
 
             if row["type"] == "OPERATION_TYPE_INPUT" {
                 let amount = crate::live_instruments::money(&row["payment"], Currency::RUB())?;
-                ensure!(
+                anyhow::ensure!(
                     row["state"] == "OPERATION_STATE_EXECUTED"
                         && lifecycle::timestamp(&row["date"])? <= baseline_at
                         && amount > Decimal::ZERO,
@@ -253,7 +256,7 @@ impl ClassScope {
                     .context("lifecycle cash overflow")?;
 
                 if let Some(expiration) = posting.delivery {
-                    ensure!(
+                    anyhow::ensure!(
                         delivery.replace(expiration).is_none(),
                         "multiple option expiration postings"
                     );
@@ -261,7 +264,7 @@ impl ClassScope {
                 evidence.insert(format!("operation:{id}"), posting.evidence);
             }
         }
-        ensure!(
+        anyhow::ensure!(
             deposit_cash.scale() == 9 && initial_cash == deposit_cash.mantissa(),
             "opening class cash differs from confirmed deposits"
         );
@@ -279,14 +282,14 @@ impl ClassScope {
         }
         let after = owner.account_observation(verified).await?;
         before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
-        ensure!(
+        anyhow::ensure!(
             owner.active_requests().await?.is_empty(),
             "broker order inventory changed during reconciliation"
         );
         let (mut cash, mut units) = exact_ledger(initial_cash, &mut executions)?;
 
         if let Some(expiration) = &delivery {
-            ensure!(
+            anyhow::ensure!(
                 units == expiration.signed_qty
                     && executions
                         .last()
@@ -304,7 +307,7 @@ impl ClassScope {
                 .await?
                 .verify_futures_guarantee(&after, clock(), self.max_age_ns)?
         } else {
-            ensure!(
+            anyhow::ensure!(
                 after.blocked_money.iter().all(|row| row.amount_nanos == 0),
                 "unexpected sandbox class cash reservation"
             );
@@ -341,11 +344,11 @@ impl ClassScope {
                 .map_or(0, |row| row.amount_nanos)
         };
         let rub_currency = Currency::RUB();
-        ensure!(
+        anyhow::ensure!(
             rub >= locked && wallet(rub_currency) == rub,
             "class wallet or reservations disagree with executed operations"
         );
-        ensure!(
+        anyhow::ensure!(
             inventory
                 .money
                 .iter()
@@ -362,13 +365,13 @@ impl ClassScope {
                 .currency_rows
                 .iter()
                 .find(|row| row.uid == mapping.uid);
-            ensure!(
+            anyhow::ensure!(
                 position.is_none_or(|row| row.position_uid == *position_uid)
                     && position.map_or(Decimal::ZERO, |row| row.quantity) == units,
                 "deliverable asset portfolio quantity disagrees with operations"
             );
             let amount = wallet(asset);
-            ensure!(
+            anyhow::ensure!(
                 Decimal::try_from_i128_with_scale(amount, 9)? == units,
                 "deliverable asset wallet differs from verified position"
             );
@@ -391,7 +394,7 @@ fn exact_ledger(
 
     for execution in executions {
         let fill = &execution.fill;
-        ensure!(
+        anyhow::ensure!(
             seen.insert(fill.trade_id),
             "duplicate settlement trade identity"
         );
@@ -403,10 +406,10 @@ fn exact_ledger(
                 -amount
             })
             .context("class position overflow")?;
-        ensure!(quantity >= Decimal::ZERO, "class inventory became short");
+        anyhow::ensure!(quantity >= Decimal::ZERO, "class inventory became short");
         let mut fee = fill.commission.as_decimal();
         fee.rescale(9);
-        ensure!(
+        anyhow::ensure!(
             fee == fill.commission.as_decimal() && fee.scale() == 9,
             "inexact settlement fee"
         );
@@ -421,7 +424,7 @@ fn exact_ledger(
     Ok((cash, quantity))
 }
 
-pub(crate) fn fact(fill: &nautilus_model::reports::FillReport) -> ExecutionFillFact {
+pub(crate) fn fact(fill: &FillReport) -> ExecutionFillFact {
     ExecutionFillFact {
         account_id: fill.account_id,
         instrument_id: fill.instrument_id,

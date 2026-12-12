@@ -13,6 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_core::serialization::json_to_msgpack;
 use nautilus_model::{data::StrikeRange, types::Price};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -62,7 +63,7 @@ fn test_strike_range_external_contract(
     let selected = range.resolve(Some(Price::from("100.00")), &available);
     let encoded_json = serde_json::to_value(&range).unwrap();
     let encoded_msgpack = rmp_serde::to_vec_named(&range).unwrap();
-    let expected_msgpack = rmp_serde::to_vec_named(&expected).unwrap();
+    let expected_msgpack = json_to_msgpack(&expected).unwrap();
     let restored_json: StrikeRange = serde_json::from_value(expected.clone()).unwrap();
     let restored_msgpack: StrikeRange = rmp_serde::from_slice(&expected_msgpack).unwrap();
 

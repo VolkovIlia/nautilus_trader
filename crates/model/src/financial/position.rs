@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
 
@@ -112,7 +112,7 @@ fn tick(terms: MoneyTerms) -> anyhow::Result<(Decimal, Decimal)> {
 
 fn validate_treatment(treatment: PositionTreatment, terms: MoneyTerms) -> anyhow::Result<()> {
     terms.validate()?;
-    ensure!(
+    anyhow::ensure!(
         match treatment {
             PositionTreatment::Spot => matches!(
                 terms.quotation,
@@ -236,11 +236,11 @@ impl FinancialPosition {
 
     fn admit(&self, terms: MoneyTerms, at: UnixNanos) -> anyhow::Result<()> {
         validate_treatment(self.treatment, terms)?;
-        ensure!(
+        anyhow::ensure!(
             terms.currency == self.currency,
             "position currency mismatch"
         );
-        ensure!(at >= self.last_at, "out-of-order position transition");
+        anyhow::ensure!(at >= self.last_at, "out-of-order position transition");
         scaled(&[self.quantity], &[terms.quantity_increment], 0)?;
         Ok(())
     }
@@ -260,7 +260,7 @@ impl FinancialPosition {
         };
 
         if self.quantity.is_zero() {
-            ensure!(
+            anyhow::ensure!(
                 self.clearing_basis == 0,
                 "flat futures retain clearing basis"
             );
@@ -288,8 +288,8 @@ impl FinancialPosition {
     /// silently merge two position cycles. Actual commissions are signed costs.
     ///
     /// # Errors
-    /// Rejects incompatible terms, off-grid values, invalid chronology, flips,
-    /// absent ACI for bonds, and any inexact or overflowing arithmetic.
+    /// Returns an error if it encounters incompatible terms, off-grid values, invalid chronology,
+    /// flips, absent ACI for bonds, and any inexact or overflowing arithmetic.
     #[expect(clippy::too_many_arguments)]
     pub fn prepare_fill(
         &self,
@@ -302,16 +302,16 @@ impl FinancialPosition {
         commission: ExactMoney,
     ) -> anyhow::Result<(Self, PositionEffects)> {
         self.admit(terms, at)?;
-        ensure!(
+        anyhow::ensure!(
             !trade.is_empty() && !delta.is_zero(),
             "empty trade identity or quantity"
         );
-        ensure!(
+        anyhow::ensure!(
             self.quantity != Decimal::ZERO || !self.has_origin(),
             "closed cycle must not reopen"
         );
         let quantity = quantity_add(self.quantity, delta)?;
-        ensure!(
+        anyhow::ensure!(
             self.quantity.is_zero()
                 || quantity.is_zero()
                 || self.quantity.is_sign_negative() == quantity.is_sign_negative(),
@@ -320,7 +320,7 @@ impl FinancialPosition {
         let mut next = self.clone();
         let (clean, accrued) = match self.treatment {
             PositionTreatment::Bond => {
-                ensure!(price >= Decimal::ZERO, "negative bond price");
+                anyhow::ensure!(price >= Decimal::ZERO, "negative bond price");
                 let parts = terms.bond_consideration(
                     price,
                     delta,
@@ -333,9 +333,9 @@ impl FinancialPosition {
             | PositionTreatment::Futures(_)
             | PositionTreatment::PremiumOption
             | PositionTreatment::MarginedOption(_) => {
-                ensure!(accrued_per_bond.is_none(), "unexpected ACI");
+                anyhow::ensure!(accrued_per_bond.is_none(), "unexpected ACI");
                 if !matches!(self.treatment, PositionTreatment::Futures(_)) {
-                    ensure!(price >= Decimal::ZERO, "negative spot price");
+                    anyhow::ensure!(price >= Decimal::ZERO, "negative spot price");
                 }
                 (
                     terms
@@ -376,7 +376,7 @@ impl FinancialPosition {
         next.last_at = at;
 
         if quantity.is_zero() {
-            ensure!(
+            anyhow::ensure!(
                 next.clean_basis == 0 && next.accrued_basis == 0 && next.clearing_basis == 0,
                 "flat position retains outstanding basis"
             );
@@ -394,7 +394,7 @@ impl FinancialPosition {
     /// not quoted notional. For spot/bonds it is signed asset value less basis.
     ///
     /// # Errors
-    /// Rejects missing economic context or inexact amounts.
+    /// Returns an error if it encounters missing economic context or inexact amounts.
     pub fn unrealized(
         &self,
         terms: MoneyTerms,
@@ -408,16 +408,16 @@ impl FinancialPosition {
             self.treatment,
             PositionTreatment::PremiumOption | PositionTreatment::MarginedOption(_)
         ) {
-            ensure!(price >= Decimal::ZERO, "negative option mark");
+            anyhow::ensure!(price >= Decimal::ZERO, "negative option mark");
         }
         let amount = match self.treatment {
             PositionTreatment::Futures(_) | PositionTreatment::MarginedOption(_) => {
-                ensure!(accrued_per_bond.is_none(), "unexpected ACI");
+                anyhow::ensure!(accrued_per_bond.is_none(), "unexpected ACI");
                 let value = terms.consideration(price, self.quantity, QuantityUnit::Native)?;
                 sub(value.amount_nanos, self.current_clearing_basis(terms)?)?
             }
             PositionTreatment::Bond => {
-                ensure!(price >= Decimal::ZERO, "negative bond price");
+                anyhow::ensure!(price >= Decimal::ZERO, "negative bond price");
                 let dirty = terms
                     .bond_consideration(
                         price,
@@ -432,7 +432,7 @@ impl FinancialPosition {
                 )?
             }
             PositionTreatment::Spot | PositionTreatment::PremiumOption => {
-                ensure!(
+                anyhow::ensure!(
                     accrued_per_bond.is_none() && price >= Decimal::ZERO,
                     "invalid spot mark"
                 );
@@ -446,14 +446,15 @@ impl FinancialPosition {
     /// Prepares a futures clearing event, rebasing only the clearing basis.
     ///
     /// # Errors
-    /// Rejects flat/non-futures positions, incompatible terms and inexact arithmetic.
+    /// Returns an error if it encounters flat/non-futures positions, incompatible terms and
+    /// inexact arithmetic.
     pub fn prepare_clearing(
         &self,
         terms: MoneyTerms,
         at: UnixNanos,
         price: Decimal,
     ) -> anyhow::Result<(Self, PositionEffects)> {
-        ensure!(
+        anyhow::ensure!(
             !self.quantity.is_zero()
                 && matches!(
                     self.treatment,
@@ -487,7 +488,7 @@ impl FinancialPosition {
         delta: Decimal,
         price: Decimal,
     ) -> anyhow::Result<(Self, ExactMoney)> {
-        ensure!(
+        anyhow::ensure!(
             matches!(
                 self.treatment,
                 PositionTreatment::Spot | PositionTreatment::Futures(_)
@@ -515,7 +516,7 @@ impl FinancialPosition {
         fee: i128,
     ) -> anyhow::Result<(Self, ExactMoney)> {
         self.admit(terms, at)?;
-        ensure!(
+        anyhow::ensure!(
             !self.quantity.is_zero() && fee >= 0,
             "invalid terminal position or fee"
         );
@@ -539,7 +540,7 @@ impl FinancialPosition {
 
     // Actual fees are retained by execution identity, not repriced as a fill.
     pub(super) fn correct_fee(&self, delta: ExactMoney, at: UnixNanos) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             at >= self.last_at && self.has_origin(),
             "invalid fee correction target"
         );
@@ -560,18 +561,18 @@ impl FinancialPosition {
         basis: i128,
         at: UnixNanos,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             self.treatment == PositionTreatment::Bond && at >= self.last_at,
             "invalid bond detachment"
         );
-        ensure!(
+        anyhow::ensure!(
             quantity.is_zero()
                 || (!self.quantity.is_zero()
                     && quantity.is_sign_negative() == self.quantity.is_sign_negative()
                     && quantity.abs() <= self.quantity.abs()),
             "title exceeds current bond position"
         );
-        ensure!(
+        anyhow::ensure!(
             basis == 0
                 || (!quantity.is_zero()
                     && self.accrued_basis != 0
@@ -590,7 +591,8 @@ impl FinancialPosition {
     /// requiring cash-in-lieu are deliberately not inferred.
     ///
     /// # Errors
-    /// Rejects non-spot title, incompatible terms and off-grid quantities.
+    /// Returns an error if it encounters non-spot title, incompatible terms and off-grid
+    /// quantities.
     pub fn prepare_stock_split(
         &self,
         old: MoneyTerms,
@@ -627,7 +629,8 @@ impl FinancialPosition {
     /// needs explicit compensation.
     ///
     /// # Errors
-    /// Rejects invalid ratios, quantities, increments or arithmetic overflow.
+    /// Returns an error if it encounters invalid ratios, quantities, increments or arithmetic
+    /// overflow.
     pub fn stock_split_title(
         quantity: Decimal,
         numerator: u64,
@@ -644,8 +647,8 @@ impl FinancialPosition {
     /// is allocated in nanounits, ties-to-even, with the final residual conserved.
     ///
     /// # Errors
-    /// Rejects missing or extraneous compensation, currency mismatches and
-    /// quantities that cannot be represented on the successor grid.
+    /// Returns an error if it encounters missing or extraneous compensation, currency mismatches
+    /// and quantities that cannot be represented on the successor grid.
     pub fn prepare_stock_split_with_cash(
         &self,
         old: MoneyTerms,
@@ -655,7 +658,7 @@ impl FinancialPosition {
         denominator: u64,
         paid: Option<ExactMoney>,
     ) -> anyhow::Result<(Self, Option<ExactMoney>)> {
-        ensure!(
+        anyhow::ensure!(
             self.treatment == PositionTreatment::Spot
                 && self.quantity > Decimal::ZERO
                 && numerator > 0
@@ -665,7 +668,7 @@ impl FinancialPosition {
         );
         self.admit(old, at)?;
         new.validate()?;
-        ensure!(
+        anyhow::ensure!(
             new.currency == self.currency
                 && matches!(old.quotation, QuoteConvention::CurrencyPerUnit)
                 && matches!(new.quotation, QuoteConvention::CurrencyPerUnit),
@@ -677,14 +680,14 @@ impl FinancialPosition {
             denominator,
             new.quantity_increment,
         )?;
-        ensure!(
+        anyhow::ensure!(
             paid.is_some() == (remainder != 0),
             "stock split requires explicit compensation exactly for fractional title"
         );
         let mut next = self.clone();
 
         if let Some(paid) = paid {
-            ensure!(
+            anyhow::ensure!(
                 paid.currency == self.currency && paid.amount_nanos >= 0,
                 "invalid fractional stock compensation"
             );
@@ -702,7 +705,8 @@ impl FinancialPosition {
     /// remain on the retired cycle; only the outstanding basis is transferred.
     ///
     /// # Errors
-    /// Rejects incompatible title, unsupported fractional delivery or invalid terms.
+    /// Returns an error if it encounters incompatible title, unsupported fractional delivery or
+    /// invalid terms.
     #[expect(
         clippy::too_many_arguments,
         reason = "the exchange requires both dated terms and explicit allocation inputs"
@@ -733,7 +737,8 @@ impl FinancialPosition {
     /// allocated acquisition basis. No tax treatment or valuation ratio is inferred.
     ///
     /// # Errors
-    /// Rejects inconsistent cash, basis, currency, title or successor terms.
+    /// Returns an error if it encounters inconsistent cash, basis, currency, title or successor
+    /// terms.
     #[expect(
         clippy::too_many_arguments,
         reason = "the exchange requires terms, allocation inputs, and a distinct cash leg"
@@ -751,7 +756,7 @@ impl FinancialPosition {
     ) -> anyhow::Result<(Self, Self)> {
         self.admit(old, at)?;
         new.validate()?;
-        ensure!(
+        anyhow::ensure!(
             self.treatment == PositionTreatment::Spot
                 && self.quantity > Decimal::ZERO
                 && target != self.instrument
@@ -769,7 +774,7 @@ impl FinancialPosition {
             denominator,
             new.quantity_increment,
         )?;
-        ensure!(
+        anyhow::ensure!(
             !residual && quantity > Decimal::ZERO,
             "security exchange requires exact successor title"
         );
@@ -780,7 +785,7 @@ impl FinancialPosition {
         let mut retained_basis = self.clean_basis;
 
         if let Some((paid, allocated_basis)) = compensation {
-            ensure!(
+            anyhow::ensure!(
                 paid.currency == self.currency
                     && allocated_basis.currency == self.currency
                     && paid.amount_nanos > 0
@@ -808,7 +813,8 @@ impl FinancialPosition {
     /// basis; any separately detached coupon remains a distinct claim.
     ///
     /// # Errors
-    /// Rejects unowned title, off-grid quantities or invalid cash evidence.
+    /// Returns an error if it encounters unowned title, off-grid quantities or invalid cash
+    /// evidence.
     pub fn prepare_bond_buyback(
         &self,
         terms: MoneyTerms,
@@ -818,7 +824,7 @@ impl FinancialPosition {
         commission: ExactMoney,
     ) -> anyhow::Result<(Self, PositionEffects)> {
         self.admit(terms, at)?;
-        ensure!(
+        anyhow::ensure!(
             self.treatment == PositionTreatment::Bond
                 && self.quantity > Decimal::ZERO
                 && quantity > Decimal::ZERO
@@ -854,8 +860,8 @@ impl FinancialPosition {
     /// The payment is actual signed cash, not an inferred amount from nominal.
     ///
     /// # Errors
-    /// Rejects incompatible terms, invalid reductions, sign mismatches, and
-    /// redemption with still-attached accrued interest.
+    /// Returns an error if it encounters incompatible terms, invalid reductions, sign mismatches,
+    /// and redemption with still-attached accrued interest.
     pub fn prepare_principal(
         &self,
         old: MoneyTerms,
@@ -863,13 +869,13 @@ impl FinancialPosition {
         at: UnixNanos,
         paid: ExactMoney,
     ) -> anyhow::Result<(Self, PositionEffects)> {
-        ensure!(
+        anyhow::ensure!(
             self.treatment == PositionTreatment::Bond && !self.quantity.is_zero(),
             "principal requires open bond position"
         );
         self.admit(old, at)?;
         new.validate()?;
-        ensure!(
+        anyhow::ensure!(
             new.currency == self.currency
                 && old.lot_size == new.lot_size
                 && old.quantity_increment == new.quantity_increment,
@@ -891,11 +897,11 @@ impl FinancialPosition {
         else {
             anyhow::bail!("new terms require nominal")
         };
-        ensure!(
+        anyhow::ensure!(
             old_currency == new_currency && after < before,
             "invalid nominal reduction"
         );
-        ensure!(
+        anyhow::ensure!(
             paid.currency == self.currency
                 && (paid.amount_nanos == 0
                     || (paid.amount_nanos < 0) == self.quantity.is_sign_negative()),
@@ -903,7 +909,7 @@ impl FinancialPosition {
         );
 
         if after.is_zero() {
-            ensure!(
+            anyhow::ensure!(
                 self.accrued_basis == 0,
                 "detach outstanding ACI before redemption"
             );

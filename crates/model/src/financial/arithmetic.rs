@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use ruint::aliases::U512;
 use rust_decimal::Decimal;
 
@@ -59,7 +59,7 @@ pub(super) fn scaled(
     denominator: &[Decimal],
     scale: u32,
 ) -> anyhow::Result<i128> {
-    ensure!(denominator.iter().all(|d| !d.is_zero()), "zero denominator");
+    anyhow::ensure!(denominator.iter().all(|d| !d.is_zero()), "zero denominator");
     if numerator.iter().any(Decimal::is_zero) {
         return Ok(0);
     }
@@ -80,7 +80,7 @@ pub(super) fn scaled(
         bottom.push(d.mantissa().unsigned_abs());
     }
     reduce(&mut top, &mut bottom);
-    ensure!(
+    anyhow::ensure!(
         bottom.iter().all(|d| *d == 1),
         "result requires explicit rounding"
     );
@@ -95,7 +95,7 @@ pub(super) fn split_unit_parts(
     denominator: u64,
     increment: Decimal,
 ) -> anyhow::Result<(u128, u128, u128)> {
-    ensure!(
+    anyhow::ensure!(
         quantity > Decimal::ZERO && numerator > 0 && denominator > 0 && increment > Decimal::ZERO,
         "invalid split unit factors"
     );
@@ -118,7 +118,7 @@ pub(super) fn split_unit_parts(
 // Conservative rounding for collateral only: exact integer factor
 // cancellation, then floor in the declared cash precision.
 pub(super) fn scaled_floor_nonnegative(numerator: &[Decimal], scale: u32) -> anyhow::Result<i128> {
-    ensure!(
+    anyhow::ensure!(
         numerator.iter().all(|d| *d >= Decimal::ZERO),
         "negative collateral factor"
     );
@@ -141,7 +141,7 @@ pub(super) fn scaled_floor_nonnegative(numerator: &[Decimal], scale: u32) -> any
 // caller subtracts the returned allocation and the final close consumes the
 // remaining basis. No Decimal context or floating-point operations are used.
 pub(super) fn allocate(nanos: i128, part: Decimal, whole: Decimal) -> anyhow::Result<i128> {
-    ensure!(
+    anyhow::ensure!(
         whole > Decimal::ZERO && part >= Decimal::ZERO && part <= whole,
         "invalid basis allocation fraction"
     );
@@ -186,7 +186,7 @@ pub(super) fn rescale(
     numerator: &[Decimal],
     denominator: &[Decimal],
 ) -> anyhow::Result<i128> {
-    ensure!(denominator.iter().all(|d| !d.is_zero()), "zero denominator");
+    anyhow::ensure!(denominator.iter().all(|d| !d.is_zero()), "zero denominator");
     if nanos == 0 || numerator.iter().any(Decimal::is_zero) {
         return Ok(0);
     }
@@ -206,7 +206,7 @@ pub(super) fn rescale(
         bottom.push(d.mantissa().unsigned_abs());
     }
     reduce(&mut top, &mut bottom);
-    ensure!(
+    anyhow::ensure!(
         bottom.iter().all(|d| *d == 1),
         "basis conversion requires explicit rounding"
     );
@@ -220,7 +220,7 @@ pub(super) fn quantity_add(left: Decimal, right: Decimal) -> anyhow::Result<Deci
         .checked_add(scaled(&[right], &[], scale)?)
         .context("quantity overflow")?;
     let result = left.checked_add(right).context("quantity overflow")?;
-    ensure!(
+    anyhow::ensure!(
         scaled(&[result], &[], scale)? == expected,
         "inexact quantity addition"
     );
@@ -233,7 +233,7 @@ pub(super) fn quantity_mul(left: Decimal, right: Decimal) -> anyhow::Result<Deci
         .checked_mul(right)
         .context("quantity multiplication overflow")?;
     // Rescaling to the result's precision rejects a rounded product.
-    ensure!(
+    anyhow::ensure!(
         scaled(&[left, right], &[], result.scale())? == result.mantissa(),
         "inexact quantity multiplication"
     );
@@ -275,7 +275,7 @@ fn bounded_mul_div(value: u128, part: u128, whole: u128) -> (u128, u128) {
 
 // Exact cumulative basis allocation for full i128 nanounit payment ratios.
 pub(super) fn allocate_ratio(nanos: i128, part: u128, whole: u128) -> anyhow::Result<i128> {
-    ensure!(whole > 0 && part <= whole, "invalid payment fraction");
+    anyhow::ensure!(whole > 0 && part <= whole, "invalid payment fraction");
     if part == whole {
         return Ok(nanos);
     }

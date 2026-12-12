@@ -18,7 +18,7 @@
 
 use std::{cell::RefCell, collections::HashSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     accounts::Account,
@@ -73,7 +73,7 @@ impl DatedDividend {
         self.record_at.max(self.ex_at)
     }
     pub(crate) fn settled_at(&self, trade_at: UnixNanos) -> anyhow::Result<UnixNanos> {
-        ensure!(
+        anyhow::ensure!(
             trade_at >= self.history_start,
             "fill precedes declared title history"
         );
@@ -85,7 +85,7 @@ impl DatedDividend {
     }
     pub(crate) fn validate(&self, venue: Venue, book: &TermsBook) -> anyhow::Result<()> {
         self.validate_mixed(venue, book)?;
-        ensure!(
+        anyhow::ensure!(
             book.resolve(self.instrument, self.detach_at(), self.detach_at())?
                 .money
                 .currency
@@ -98,7 +98,7 @@ impl DatedDividend {
     }
 
     pub(crate) fn validate_mixed(&self, venue: Venue, book: &TermsBook) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.instrument.venue == venue
                 && self.history_start <= self.record_at.min(self.ex_at)
                 && !self.record_at.is_zero()
@@ -107,7 +107,7 @@ impl DatedDividend {
                 && self.available_at <= self.record_at.min(self.ex_at),
             "invalid dividend chronology"
         );
-        ensure!(
+        anyhow::ensure!(
             !self.claim_id.is_empty()
                 && self.claim_id.len() <= 480
                 && self.claim_id.trim() == self.claim_id
@@ -117,7 +117,7 @@ impl DatedDividend {
                 && self.calendar_id.trim() == self.calendar_id,
             "invalid claim/calendar identity"
         );
-        ensure!(
+        anyhow::ensure!(
             self.amount_per_unit >= Decimal::ZERO
                 && !self.windows.is_empty()
                 && self.windows.len() <= 10_000,
@@ -126,7 +126,7 @@ impl DatedDividend {
         let mut previous = None;
 
         for w in &self.windows {
-            ensure!(
+            anyhow::ensure!(
                 w.from < w.until
                     && w.settled_at >= w.until
                     && previous.is_none_or(|until| until <= w.from),
@@ -135,7 +135,7 @@ impl DatedDividend {
             previous = Some(w.until);
         }
         let terms = book.resolve(self.instrument, self.detach_at(), self.detach_at())?;
-        ensure!(
+        anyhow::ensure!(
             terms.id == self.terms_id
                 && terms.source_sha256 == self.source_sha256
                 && matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit),
@@ -177,8 +177,8 @@ impl DatedDividendModule {
     /// Build a bounded, deterministic calendar and a separate exact claim ledger.
     ///
     /// # Errors
-    /// Rejects duplicate rights, unknown terms, invalid
-    /// settlement windows and malformed publication clocks. No network access.
+    /// Returns an error if it encounters duplicate rights, unknown terms, invalid settlement
+    /// windows and malformed publication clocks. No network access.
     pub fn new(
         venue: Venue,
         account: AccountId,
@@ -186,7 +186,7 @@ impl DatedDividendModule {
         terms: Vec<DatedTerms>,
         events: Vec<DatedDividend>,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             !events.is_empty() && events.len() <= 5000,
             "invalid dividend schedule size"
         );
@@ -209,7 +209,7 @@ impl DatedDividendModule {
         let mut schedule = Vec::with_capacity(events.len() * 2);
         for (index, event) in events.iter().enumerate() {
             event.validate(venue, &book)?;
-            ensure!(
+            anyhow::ensure!(
                 ids.insert(&event.claim_id)
                     && rights.insert((event.instrument, event.record_at, event.ex_at)),
                 "duplicate dividend claim or cutoff"
@@ -311,7 +311,7 @@ impl DatedDividendModule {
         let claim = state
             .claim(&dividend.claim_id)
             .context("detached dividend missing")?;
-        ensure!(
+        anyhow::ensure!(
             claim.quantity() >= Decimal::ZERO,
             "negative settled title unsupported"
         );
@@ -328,13 +328,13 @@ impl DatedDividendModule {
             .instruments
             .get(&dividend.instrument)
             .context("dividend instrument not registered")?;
-        ensure!(
+        anyhow::ensure!(
             matches!(instrument, InstrumentAny::Equity(_))
                 && instrument.quote_currency() == self.currency,
             "dividend instrument must be a RUB equity"
         );
         let terms = self.book.resolve(dividend.instrument, at, at)?;
-        ensure!(
+        anyhow::ensure!(
             instrument.size_increment().as_decimal() == terms.money.quantity_increment,
             "native equity quantity increment differs from dated terms"
         );
@@ -353,7 +353,7 @@ impl DatedDividendModule {
             for event in order.events() {
                 match event {
                     OrderEventAny::Filled(fill) => {
-                        ensure!(
+                        anyhow::ensure!(
                             fill.account_id == self.account
                                 && fill.instrument_id == dividend.instrument
                                 && fill.client_order_id == order.client_order_id()
@@ -362,7 +362,7 @@ impl DatedDividendModule {
                             "duplicate, future or out-of-scope equity fill"
                         );
                         let q = fill.last_qty.as_decimal();
-                        ensure!(q > Decimal::ZERO, "invalid title quantity");
+                        anyhow::ensure!(q > Decimal::ZERO, "invalid title quantity");
                         applied = applied
                             .checked_add(q)
                             .context("order fill total overflow")?;
@@ -388,7 +388,7 @@ impl DatedDividendModule {
                     _ => {}
                 }
             }
-            ensure!(
+            anyhow::ensure!(
                 applied == order.filled_qty().as_decimal(),
                 "incomplete retained order fill history"
             );
@@ -402,7 +402,7 @@ impl DatedDividendModule {
             Some(&self.account),
             None,
         ) {
-            ensure!(
+            anyhow::ensure!(
                 position.signed_qty >= Decimal::ZERO,
                 "short dividend position unsupported"
             );
@@ -410,7 +410,7 @@ impl DatedDividendModule {
                 .checked_add(position.signed_qty)
                 .context("position quantity overflow")?;
         }
-        ensure!(
+        anyhow::ensure!(
             native == quantity,
             "retained fills and native equity positions disagree"
         );
@@ -426,7 +426,7 @@ impl DatedDividendModule {
         let claim = state
             .claim(&dividend.claim_id)
             .context("dividend title was not detached")?;
-        ensure!(!claim.settled(), "dividend already paid");
+        anyhow::ensure!(!claim.settled(), "dividend already paid");
         let total = claim.outstanding().context("dividend amount unavailable")?;
         let mut next = state.clone();
         let event = self.event(
@@ -447,7 +447,7 @@ impl DatedDividendModule {
             }),
         )?;
         let receipt = next.apply(&self.book, event)?;
-        ensure!(
+        anyhow::ensure!(
             receipt.calculated_effects
                 == vec![ExactMoney {
                     currency: self.currency,
@@ -457,7 +457,7 @@ impl DatedDividendModule {
         );
         let amount = Decimal::try_from_i128_with_scale(total, 9)?;
         let money = Money::from_decimal_exact(amount, self.currency)?;
-        ensure!(
+        anyhow::ensure!(
             money.as_decimal() == amount,
             "dividend cannot be represented exactly"
         );
@@ -498,7 +498,7 @@ impl DatedDividendModule {
             }
             cursor += 1;
         }
-        ensure!(
+        anyhow::ensure!(
             cursor > state.next,
             "no dividend boundary at requested timestamp"
         );
@@ -520,16 +520,16 @@ impl SimulationModule for DatedDividendModule {
         ts_now: UnixNanos,
         ctx: &ExchangeContext,
     ) -> anyhow::Result<SimulationModuleResult> {
-        ensure!(ctx.venue == self.venue, "dividend venue mismatch");
+        anyhow::ensure!(ctx.venue == self.venue, "dividend venue mismatch");
         let mut state = self.state.borrow_mut();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "dividend acknowledgement unresolved"
         );
         let Some(&(at, _)) = self.schedule.get(state.next) else {
             return Ok(SimulationModuleResult::NotReady);
         };
-        ensure!(ts_now <= at, "missed dividend deadline");
+        anyhow::ensure!(ts_now <= at, "missed dividend deadline");
         if ts_now < at {
             return Ok(SimulationModuleResult::NotReady);
         }
@@ -537,7 +537,7 @@ impl SimulationModule for DatedDividendModule {
             .cache
             .account_for_venue(&ctx.venue)
             .context("dividend account missing")?;
-        ensure!(
+        anyhow::ensure!(
             Account::id(&*account) == self.account && Account::is_cash_account(&*account),
             "dividend account identity/type mismatch"
         );
@@ -581,7 +581,7 @@ impl SimulationModule for DatedDividendModule {
     }
     fn log_diagnostics(&self) -> anyhow::Result<()> {
         let state = self.state.borrow();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "unresolved dividend cash application"
         );
@@ -750,7 +750,7 @@ mod tests {
             assert!(
                 module
                     .stage_batch(&state, 7_u64.into(), |d| {
-                        ensure!(d.claim_id != "other", "missing second title history");
+                        anyhow::ensure!(d.claim_id != "other", "missing second title history");
                         titles(d)
                     })
                     .is_err()

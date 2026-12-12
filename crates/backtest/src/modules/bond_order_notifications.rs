@@ -19,14 +19,14 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UUID4;
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderType},
     events::{OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled},
     financial::{
-        ExactMoney, FinancialAction, FinancialProjection, PublishedBondQuote, QuantityUnit,
-        TermsBook,
+        ExactMoney, FinancialAction, FinancialProjection, FinancialScope, PublishedBondQuote,
+        QuantityUnit, TermsBook,
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId,
@@ -79,7 +79,7 @@ fn stable_id<T: serde::Serialize>(value: &T) -> anyhow::Result<UUID4> {
 }
 
 pub(super) fn native_venue_order_id(
-    scope: &nautilus_model::financial::FinancialScope,
+    scope: &FinancialScope,
     order_id: &str,
 ) -> anyhow::Result<VenueOrderId> {
     Ok(VenueOrderId::new_checked(format!(
@@ -93,15 +93,15 @@ pub(super) fn native_venue_order_id(
 /// typed tuple identity) participate. Historical imports remain silent.
 ///
 /// # Errors
-/// Rejects invalid cursor, scope, native identity, chronology or financial
-/// values that cannot be represented in native event types.
+/// Returns an error if it encounters invalid cursor, scope, native identity, chronology or
+/// financial values that cannot be represented in native event types.
 pub fn reconstruct(
     projection: &FinancialProjection,
     book: &TermsBook,
     account: AccountId,
     after: u64,
 ) -> anyhow::Result<Vec<BondOrderNotification>> {
-    ensure!(
+    anyhow::ensure!(
         after <= projection.revision(),
         "bond notification cursor is ahead of ledger"
     );
@@ -109,7 +109,7 @@ pub fn reconstruct(
     let mut result = Vec::new();
 
     for (record, receipt) in projection.committed_events() {
-        ensure!(
+        anyhow::ensure!(
             record.scope.environment == "backtest" && record.scope.account == account.to_string(),
             "bond notification scope mismatch"
         );
@@ -127,7 +127,7 @@ pub fn reconstruct(
                     serde_json::from_str(order_id).context("invalid native bond order key")?;
                 let position: PositionKey = serde_json::from_str(position_id)
                     .context("invalid native bond position key")?;
-                ensure!(
+                anyhow::ensure!(
                     (key.0, key.1, key.2, key.3)
                         == (position.0, position.1, position.2, position.3)
                         && key.3 == bond.id(),
@@ -146,7 +146,7 @@ pub fn reconstruct(
                     record.available_at,
                     false,
                 );
-                ensure!(
+                anyhow::ensure!(
                     open.insert(
                         order_id.clone(),
                         OpenOrder {
@@ -222,28 +222,28 @@ pub fn reconstruct(
                 };
                 let remaining = order.delta.abs();
                 let quantity = partial.unwrap_or(remaining);
-                ensure!(
+                anyhow::ensure!(
                     quantity > Decimal::ZERO && partial.is_none_or(|qty| qty < remaining),
                     "invalid partial bond notification quantity"
                 );
                 let (trader, strategy, _, instrument, client_order) = order.key;
-                ensure!(
+                anyhow::ensure!(
                     quote.instrument == instrument,
                     "native bond execution identity mismatch"
                 );
                 let qty = Quantity::from_decimal_dp(quantity, 0)?;
                 let price = Price::from_decimal_dp(quote.clean_percent, order.precision)?;
-                ensure!(
+                anyhow::ensure!(
                     qty.as_decimal() == quantity && price.as_decimal() == quote.clean_percent,
                     "inexact native bond execution notification"
                 );
                 let fee = Decimal::try_from_i128_with_scale(commission.amount_nanos, 9)?;
                 let money = Money::from_decimal_exact(fee, commission.currency)?;
-                ensure!(money.as_decimal() == fee, "inexact native bond commission");
+                anyhow::ensure!(money.as_decimal() == fee, "inexact native bond commission");
                 let dirty = quote
                     .consideration(book, quantity, QuantityUnit::Native)?
                     .dirty()?;
-                ensure!(
+                anyhow::ensure!(
                     dirty.currency == commission.currency,
                     "native bond execution currency mismatch"
                 );

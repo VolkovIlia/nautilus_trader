@@ -32,7 +32,9 @@ mod serial_tests {
         msgbus::{self, switchboard::get_instrument_status_topic},
         testing::wait_until_async,
     };
-    use nautilus_core::{Params, UUID4, UnixNanos, datetime::NANOSECONDS_IN_MINUTE};
+    use nautilus_core::{
+        Params, UUID4, UnixNanos, datetime::NANOSECONDS_IN_MINUTE, serialization::json_to_msgpack,
+    };
     use nautilus_execution::{
         client::core::ExecutionClientCore,
         engine::{ExecutionEngine, config::ExecutionEngineConfig},
@@ -1168,7 +1170,7 @@ mod serial_tests {
 
         let encode = |value: &serde_json::Value| match encoding {
             SerializationEncoding::Json => serde_json::to_vec(value).unwrap(),
-            SerializationEncoding::MsgPack => rmp_serde::to_vec_named(value).unwrap(),
+            SerializationEncoding::MsgPack => json_to_msgpack(value).unwrap(),
             SerializationEncoding::Sbe => unreachable!(),
         };
 
@@ -2553,6 +2555,9 @@ mod serial_tests {
         delayed.event_id = UUID4::new();
         delayed.ts_event = UnixNanos::from(1);
         delayed.ts_init = UnixNanos::from(22_000_000_000);
+
+        // The latest appended snapshot is retained even when its event time is stale.
+        retained.push(delayed.clone());
         account.apply(delayed).unwrap();
         adapter.update_account(&account).unwrap();
         adapter.close().unwrap();
@@ -3843,6 +3848,7 @@ mod serial_tests {
 
         let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
         let client_id = ClientId::new("BINANCE");
+        let account_id = AccountId::new("BINANCE-001");
 
         let expire_time = UnixNanos::from(1_780_360_584_479_000_000_u64);
         let mut order_1 = OrderTestBuilder::new(OrderType::Limit)
@@ -3872,12 +3878,14 @@ mod serial_tests {
             None,
             None,
             None,
-            None,
+            Some(account_id),
         ) else {
             unreachable!();
         };
         let mut position = Position::new(&instrument, fill);
-        let mut account = AccountAny::from(cash_account_state_multi());
+        let mut initial_account = cash_account_state_multi();
+        initial_account.account_id = account_id;
+        let mut account = AccountAny::from(initial_account);
 
         adapter.add_instrument(&instrument).unwrap();
         adapter.add_order(&order_1, Some(client_id)).unwrap();
@@ -3888,19 +3896,16 @@ mod serial_tests {
             .index_order_position(order_1.client_order_id(), position.id)
             .unwrap();
 
-        let submitted = TestOrderEventStubs::submitted(&order_1, AccountId::new("BINANCE-001"));
+        let submitted = TestOrderEventStubs::submitted(&order_1, account_id);
         order_1.apply(submitted.clone()).unwrap();
         adapter.update_order(&submitted).unwrap();
 
-        let accepted = TestOrderEventStubs::accepted(
-            &order_1,
-            AccountId::new("BINANCE-001"),
-            VenueOrderId::new("1"),
-        );
+        let accepted = TestOrderEventStubs::accepted(&order_1, account_id, VenueOrderId::new("1"));
         order_1.apply(accepted.clone()).unwrap();
         adapter.update_order(&accepted).unwrap();
 
         let mut update = cash_account_state_multi_changed_btc();
+        update.account_id = account_id;
         update.event_id = UUID4::new();
         account.apply(update).unwrap();
         adapter.update_account(&account).unwrap();
@@ -3915,7 +3920,7 @@ mod serial_tests {
             None,
             None,
             None,
-            None,
+            Some(account_id),
         ) else {
             unreachable!();
         };

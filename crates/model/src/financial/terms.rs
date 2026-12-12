@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use jiff::civil::Date;
 use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
@@ -41,7 +41,7 @@ impl ExactMoney {
     /// Returns an error if the operation encounters an invalid rate or an amount that cannot be
     /// represented in the quote currency.
     pub fn convert_at_rate(self, quote: Currency, rate: Decimal) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             quote != self.currency && rate > Decimal::ZERO,
             "invalid explicit FX conversion"
         );
@@ -55,7 +55,8 @@ impl ExactMoney {
     /// Allocates an existing basis using ties-to-even; the last close consumes the residual.
     ///
     /// # Errors
-    /// Rejects invalid fractions and arithmetic outside the supported integer range.
+    /// Returns an error if it encounters invalid fractions and arithmetic outside the supported
+    /// integer range.
     pub fn allocate(self, part: Decimal, whole: Decimal) -> anyhow::Result<Self> {
         Ok(Self {
             currency: self.currency,
@@ -66,9 +67,9 @@ impl ExactMoney {
     /// Adds money without rounding or implicit currency conversion.
     ///
     /// # Errors
-    /// Rejects mismatched currencies and overflow.
+    /// Returns an error if it encounters mismatched currencies and overflow.
     pub fn checked_add(self, rhs: Self) -> anyhow::Result<Self> {
-        ensure!(self.currency == rhs.currency, "currency mismatch");
+        anyhow::ensure!(self.currency == rhs.currency, "currency mismatch");
         Ok(Self {
             currency: self.currency,
             amount_nanos: self
@@ -81,9 +82,9 @@ impl ExactMoney {
     /// Subtracts money without rounding or implicit currency conversion.
     ///
     /// # Errors
-    /// Rejects mismatched currencies and overflow.
+    /// Returns an error if it encounters mismatched currencies and overflow.
     pub fn checked_sub(self, rhs: Self) -> anyhow::Result<Self> {
-        ensure!(self.currency == rhs.currency, "currency mismatch");
+        anyhow::ensure!(self.currency == rhs.currency, "currency mismatch");
         Ok(Self {
             currency: self.currency,
             amount_nanos: self
@@ -152,7 +153,7 @@ impl BondConsideration {
     /// Returns dirty consideration without losing its component identities.
     ///
     /// # Errors
-    /// Rejects currency mismatch or overflow.
+    /// Returns an error if it encounters currency mismatch or overflow.
     pub fn dirty(self) -> anyhow::Result<ExactMoney> {
         self.clean.checked_add(self.accrued)
     }
@@ -173,9 +174,9 @@ impl MoneyTerms {
     /// Checks intrinsic terms, including lot alignment and explicit currency conversion.
     ///
     /// # Errors
-    /// Rejects invalid or unrepresentable economic parameters.
+    /// Returns an error if it encounters invalid or unrepresentable economic parameters.
     pub fn validate(self) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.lot_size > Decimal::ZERO
                 && self.quantity_increment > Decimal::ZERO
                 && self.price_increment > Decimal::ZERO,
@@ -186,7 +187,7 @@ impl MoneyTerms {
         match self.quotation {
             QuoteConvention::CurrencyPerUnit => {}
             QuoteConvention::CurrencyPerQuoteNominal { quote_nominal } => {
-                ensure!(
+                anyhow::ensure!(
                     quote_nominal > Decimal::ZERO,
                     "quote nominal must be positive"
                 );
@@ -196,21 +197,21 @@ impl MoneyTerms {
                 nominal_currency,
                 nominal_fx,
             } => {
-                ensure!(nominal >= Decimal::ZERO, "nominal cannot be negative");
+                anyhow::ensure!(nominal >= Decimal::ZERO, "nominal cannot be negative");
                 if nominal_currency == self.currency {
-                    ensure!(
+                    anyhow::ensure!(
                         nominal_fx.is_none_or(|fx| fx == Decimal::ONE),
                         "same-currency nominal cannot use non-unit FX"
                     );
                 } else {
-                    ensure!(
+                    anyhow::ensure!(
                         nominal_fx.is_some_and(|fx| fx > Decimal::ZERO),
                         "foreign nominal requires positive FX"
                     );
                 }
             }
             QuoteConvention::Points { tick_value } => {
-                ensure!(tick_value > Decimal::ZERO, "tick value must be positive");
+                anyhow::ensure!(tick_value > Decimal::ZERO, "tick value must be positive");
             }
         }
 
@@ -223,7 +224,7 @@ impl MoneyTerms {
         .into_iter()
         .flatten()
         {
-            ensure!(margin >= Decimal::ZERO, "margin cannot be negative");
+            anyhow::ensure!(margin >= Decimal::ZERO, "margin cannot be negative");
         }
         Ok(())
     }
@@ -251,7 +252,8 @@ impl MoneyTerms {
     /// Converts quoted price and signed quantity to consideration; excludes fees and ACI.
     ///
     /// # Errors
-    /// Rejects invalid terms, off-grid quantities/prices, and inexact monetary results.
+    /// Returns an error if it encounters invalid terms, off-grid quantities/prices, and inexact
+    /// monetary results.
     pub fn consideration(
         self,
         price: Decimal,
@@ -291,7 +293,8 @@ impl MoneyTerms {
     /// Calculates clean and accrued components from explicit per-bond settlement-currency ACI.
     ///
     /// # Errors
-    /// Rejects non-bonds, redeemed nominal, invalid accrued value and inexact amounts.
+    /// Returns an error if it encounters non-bonds, redeemed nominal, invalid accrued value and
+    /// inexact amounts.
     pub fn bond_consideration(
         self,
         price: Decimal,
@@ -299,7 +302,7 @@ impl MoneyTerms {
         unit: QuantityUnit,
         accrued_per_bond: Decimal,
     ) -> anyhow::Result<BondConsideration> {
-        ensure!(
+        anyhow::ensure!(
             matches!(self.quotation, QuoteConvention::CleanPercent { nominal, .. }
             if nominal > Decimal::ZERO),
             "positive outstanding bond nominal required"
@@ -313,7 +316,8 @@ impl MoneyTerms {
     /// Calculates simple fixed-coupon ACI in settlement currency for the supplied quantity.
     ///
     /// # Errors
-    /// Rejects invalid dates, foreign nominal without FX, non-bonds and inexact money.
+    /// Returns an error if it encounters invalid dates, foreign nominal without FX, non-bonds and
+    /// inexact money.
     #[expect(clippy::too_many_arguments)]
     pub fn fixed_accrual(
         self,
@@ -334,7 +338,7 @@ impl MoneyTerms {
         else {
             anyhow::bail!("fixed accrual requires bond nominal")
         };
-        ensure!(
+        anyhow::ensure!(
             nominal > Decimal::ZERO,
             "positive outstanding bond nominal required"
         );
@@ -361,7 +365,8 @@ impl MoneyTerms {
     /// Calculates explicit directional monetary collateral; not price times leverage.
     ///
     /// # Errors
-    /// Rejects absent rates, negative quantities, invalid terms and inexact amounts.
+    /// Returns an error if it encounters absent rates, negative quantities, invalid terms and
+    /// inexact amounts.
     pub fn margin(
         self,
         side: Side,
@@ -370,7 +375,7 @@ impl MoneyTerms {
         unit: QuantityUnit,
     ) -> anyhow::Result<ExactMoney> {
         self.validate()?;
-        ensure!(quantity >= Decimal::ZERO, "negative margin quantity");
+        anyhow::ensure!(quantity >= Decimal::ZERO, "negative margin quantity");
         let rate = match (side, kind) {
             (Side::Buy, MarginKind::Initial) => self.margin.initial_buy,
             (Side::Sell, MarginKind::Initial) => self.margin.initial_sell,
@@ -393,7 +398,8 @@ pub enum VariationFormula {
 /// Computes a clearing delta for signed native contracts. Does not mutate cash or positions.
 ///
 /// # Errors
-/// Rejects incompatible currencies, non-point quotes, invalid terms or inexact money.
+/// Returns an error if it encounters incompatible currencies, non-point quotes, invalid terms or
+/// inexact money.
 pub fn variation_margin(
     prior: MoneyTerms,
     current: MoneyTerms,
@@ -404,11 +410,11 @@ pub fn variation_margin(
 ) -> anyhow::Result<ExactMoney> {
     prior.validate()?;
     current.validate()?;
-    ensure!(
+    anyhow::ensure!(
         prior.currency == current.currency,
         "clearing currency changed"
     );
-    ensure!(
+    anyhow::ensure!(
         matches!(prior.quotation, QuoteConvention::Points { .. })
             && matches!(current.quotation, QuoteConvention::Points { .. }),
         "clearing requires point quotes"
@@ -455,14 +461,15 @@ impl TermsBook {
     /// Builds a checked immutable evidence index; duplicate IDs and revision cycles fail.
     ///
     /// # Errors
-    /// Rejects malformed terms, digests, intervals and invalid revision links.
+    /// Returns an error if it encounters malformed terms, digests, intervals and invalid revision
+    /// links.
     pub fn new(versions: Vec<DatedTerms>) -> anyhow::Result<Self> {
         let mut index = HashMap::new();
 
         for version in versions {
             version.money.validate()?;
-            ensure!(!version.id.is_empty(), "empty terms ID");
-            ensure!(
+            anyhow::ensure!(!version.id.is_empty(), "empty terms ID");
+            anyhow::ensure!(
                 version.source_sha256.len() == 64
                     && version
                         .source_sha256
@@ -470,13 +477,13 @@ impl TermsBook {
                         .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
                 "source digest must be lowercase SHA-256"
             );
-            ensure!(
+            anyhow::ensure!(
                 version
                     .effective_to
                     .is_none_or(|end| end > version.effective_from),
                 "invalid effective interval"
             );
-            ensure!(
+            anyhow::ensure!(
                 index.insert(version.id.clone(), version).is_none(),
                 "duplicate terms ID"
             );
@@ -486,9 +493,9 @@ impl TermsBook {
             let mut current = version;
             let mut visited = HashSet::new();
             while let Some(previous) = &current.supersedes {
-                ensure!(visited.insert(current.id.as_str()), "cyclic terms revision");
+                anyhow::ensure!(visited.insert(current.id.as_str()), "cyclic terms revision");
                 let prior = index.get(previous).context("missing superseded terms")?;
-                ensure!(
+                anyhow::ensure!(
                     prior.instrument == current.instrument
                         && prior.money.currency == current.money.currency
                         && prior.available_at <= current.available_at,
@@ -517,7 +524,7 @@ impl TermsBook {
     /// Resolves the unique eligible version; explicit supersession is required for overlaps.
     ///
     /// # Errors
-    /// Rejects missing coverage or conflicting unrelated versions.
+    /// Returns an error if it encounters missing coverage or conflicting unrelated versions.
     pub fn resolve(
         &self,
         instrument: InstrumentId,
@@ -552,14 +559,14 @@ impl TermsBook {
             .into_iter()
             .filter(|v| !superseded.contains(v.id.as_str()));
         let winner = winners.next().context("missing published terms coverage")?;
-        ensure!(winners.next().is_none(), "conflicting published terms");
+        anyhow::ensure!(winners.next().is_none(), "conflicting published terms");
         Ok(winner)
     }
 
     /// Requires complete published coverage for every segment of a half-open window.
     ///
     /// # Errors
-    /// Rejects invalid windows, gaps and conflicting overlaps.
+    /// Returns an error if it encounters invalid windows, gaps and conflicting overlaps.
     pub fn require_coverage(
         &self,
         instrument: InstrumentId,
@@ -567,7 +574,7 @@ impl TermsBook {
         end: UnixNanos,
         available: UnixNanos,
     ) -> anyhow::Result<Vec<&DatedTerms>> {
-        ensure!(start < end, "empty coverage window");
+        anyhow::ensure!(start < end, "empty coverage window");
         let mut boundaries = vec![start];
         for v in self
             .versions
@@ -620,20 +627,21 @@ impl PublishedBondQuote {
     /// Resolves outstanding nominal at settlement using publications visible at trade time.
     ///
     /// # Errors
-    /// Rejects look-ahead, unknown terms, invalid evidence, negative ACI and off-grid values.
+    /// Returns an error if it encounters look-ahead, unknown terms, invalid evidence, negative
+    /// ACI and off-grid values.
     pub fn consideration(
         &self,
         book: &TermsBook,
         quantity: Decimal,
         unit: QuantityUnit,
     ) -> anyhow::Result<BondConsideration> {
-        ensure!(
+        anyhow::ensure!(
             !self.trade_at.is_zero()
                 && self.trade_at <= self.settlement_at
                 && self.available_at <= self.trade_at,
             "invalid bond quotation chronology"
         );
-        ensure!(
+        anyhow::ensure!(
             self.accrual_source_sha256.len() == 64
                 && self
                     .accrual_source_sha256
@@ -641,12 +649,12 @@ impl PublishedBondQuote {
                     .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
             "invalid accrued-interest source digest"
         );
-        ensure!(
+        anyhow::ensure!(
             self.clean_percent > Decimal::ZERO && self.accrued_per_bond >= Decimal::ZERO,
             "nonpositive clean price or negative accrued interest unsupported"
         );
         let terms = book.resolve(self.instrument, self.settlement_at, self.trade_at)?;
-        ensure!(terms.id == self.terms_id, "bond settlement terms mismatch");
+        anyhow::ensure!(terms.id == self.terms_id, "bond settlement terms mismatch");
         terms
             .money
             .bond_consideration(self.clean_percent, quantity, unit, self.accrued_per_bond)
@@ -655,7 +663,7 @@ impl PublishedBondQuote {
     /// Returns exact currency-per-security dirty price, not a matching-engine tick.
     ///
     /// # Errors
-    /// Also rejects a nonpositive or rounded native price.
+    /// Returns an error if it encounters a nonpositive or rounded native price.
     pub fn dirty_unit_price(
         &self,
         book: &TermsBook,
@@ -666,7 +674,7 @@ impl PublishedBondQuote {
             .dirty()?;
         let amount = Decimal::try_from_i128_with_scale(dirty.amount_nanos, 9)?;
         let price = crate::types::Price::from_decimal_dp(amount, precision)?;
-        ensure!(
+        anyhow::ensure!(
             amount > Decimal::ZERO && price.as_decimal() == amount,
             "dirty bond price not exactly representable"
         );

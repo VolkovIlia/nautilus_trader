@@ -19,10 +19,11 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashSet},
+    fmt::Debug,
     rc::Rc,
 };
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_common::{
     cache::Cache,
     clock::Clock,
@@ -33,20 +34,26 @@ use nautilus_common::{
     msgbus,
 };
 use nautilus_core::{UUID4, UnixNanos};
+use nautilus_execution::matching_engine::bond::{BondFillPreview, BondReplayDepth};
 use nautilus_model::{
     accounts::Account,
-    data::Data,
+    data::{Data, OrderBookDelta, OrderBookDeltas},
+    enums::OrderStatus,
     financial::{
         CashAuthority, ClaimPayment, DatedTerms, Entitlement, ExactMoney, FinancialAction,
-        FinancialEvent, FinancialPosition, FinancialProjection, FinancialScope, PublishedBondQuote,
-        QuoteConvention, RightKind, TermsBook,
+        FinancialClaim, FinancialEvent, FinancialPosition, FinancialProjection, FinancialScope,
+        PublishedBondQuote, QuantityUnit, QuoteConvention, RightKind, TermsBook,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, Venue},
-    instruments::Bond,
+    instruments::{Bond, InstrumentAny},
+    orderbook::OrderBook,
     orders::Order,
     types::{Currency, Money},
 };
-use nautilus_portfolio::{bond::BondMark, portfolio::Portfolio};
+use nautilus_portfolio::{
+    bond::{BondAccountSnapshot, BondMark},
+    portfolio::Portfolio,
+};
 use nautilus_risk::engine::RiskEngine;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -126,7 +133,7 @@ pub struct DatedBondSettlementModule {
 fn native_money(value: ExactMoney) -> anyhow::Result<Money> {
     let decimal = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
     let money = Money::from_decimal_exact(decimal, value.currency)?;
-    ensure!(
+    anyhow::ensure!(
         money.as_decimal() == decimal,
         "inexact native bond cash amount"
     );
@@ -138,7 +145,8 @@ impl DatedBondSettlementModule {
     /// at a shared timestamp; execution ID provides deterministic ordering.
     ///
     /// # Errors
-    /// Rejects malformed, duplicated or out-of-scope executions and opening cash.
+    /// Returns an error if it encounters malformed, duplicated or out-of-scope executions and
+    /// opening cash.
     pub fn new(
         venue: Venue,
         account: AccountId,
@@ -147,11 +155,11 @@ impl DatedBondSettlementModule {
         terms: Vec<DatedTerms>,
         executions: Vec<ScheduledBondExecution>,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             !executions.is_empty() && executions.len() <= 2048,
             "invalid bond execution schedule"
         );
-        ensure!(
+        anyhow::ensure!(
             opening.currency.code.as_str() == "RUB" && opening.amount_nanos >= 0,
             "nonnegative RUB opening cash required"
         );
@@ -169,7 +177,7 @@ impl DatedBondSettlementModule {
         let mut schedule = Vec::with_capacity(executions.len() * 2);
         for (i, execution) in executions.iter().enumerate() {
             let quote = &execution.quote;
-            ensure!(
+            anyhow::ensure!(
                 quote.instrument.venue == venue
                     && !quote.trade_at.is_zero()
                     && quote.trade_at < quote.settlement_at
@@ -178,7 +186,7 @@ impl DatedBondSettlementModule {
                     && !execution.delta.is_zero(),
                 "invalid bond execution scope or chronology"
             );
-            ensure!(
+            anyhow::ensure!(
                 !execution.execution_id.is_empty()
                     && execution.execution_id.len() <= 480
                     && execution.execution_id.trim() == execution.execution_id
@@ -222,18 +230,18 @@ impl DatedBondSettlementModule {
     /// All lifecycle events are staged in the existing financial projection.
     ///
     /// # Errors
-    /// Rejects incomplete or ambiguous cutoff schedules, unsupported coupon
-    /// types, duplicate identities, invalid publication clocks or principal terms.
+    /// Returns an error if it encounters incomplete or ambiguous cutoff schedules, unsupported
+    /// coupon types, duplicate identities, invalid publication clocks or principal terms.
     pub fn with_lifecycle(
         mut self,
         coupons: Vec<ScheduledBondCoupon>,
         mut principals: Vec<ScheduledBondPrincipal>,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             self.state.borrow().next == 0 && self.coupons.is_empty() && self.principals.is_empty(),
             "lifecycle must be configured once before replay"
         );
-        ensure!(
+        anyhow::ensure!(
             coupons.len() <= 2048 && principals.len() <= 2048,
             "bond lifecycle budget exceeded"
         );
@@ -242,7 +250,7 @@ impl DatedBondSettlementModule {
 
         for (i, coupon) in coupons.iter().enumerate() {
             let e = &coupon.entitlement;
-            ensure!(
+            anyhow::ensure!(
                 e.instrument.venue == self.venue
                     && e.kind == RightKind::Coupon
                     && !e.record_at.is_zero()
@@ -260,7 +268,7 @@ impl DatedBondSettlementModule {
                 "invalid or ambiguous scheduled coupon"
             );
             let terms = self.book.resolve(e.instrument, e.record_at, e.record_at)?;
-            ensure!(
+            anyhow::ensure!(
                 terms.id == e.terms_id
                     && terms.source_sha256 == coupon.source_sha256
                     && terms.money.currency == self.currency,
@@ -272,7 +280,7 @@ impl DatedBondSettlementModule {
         let mut principal_cutoffs = HashSet::new();
 
         for (i, principal) in principals.iter_mut().enumerate() {
-            ensure!(
+            anyhow::ensure!(
                 principal.instrument.venue == self.venue
                     && !principal.effective_at.is_zero()
                     && principal.available_at <= principal.effective_at
@@ -292,7 +300,7 @@ impl DatedBondSettlementModule {
                 .book
                 .get(&principal.previous_terms_id)
                 .context("missing prior principal terms")?;
-            ensure!(
+            anyhow::ensure!(
                 terms.id == principal.terms_id
                     && terms.source_sha256 == principal.source_sha256
                     && terms.supersedes.as_ref() == Some(&old.id)
@@ -302,7 +310,7 @@ impl DatedBondSettlementModule {
                     && terms.money.currency == self.currency,
                 "principal publication mismatch"
             );
-            ensure!(
+            anyhow::ensure!(
                 matches!((old.money.quotation, terms.money.quotation),
                 (QuoteConvention::CleanPercent { nominal: before, nominal_currency: a, .. },
                  QuoteConvention::CleanPercent { nominal: after, nominal_currency: b, .. })
@@ -310,7 +318,7 @@ impl DatedBondSettlementModule {
                 "principal requires a same-currency nominal reduction"
             );
             principal.payments.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            ensure!(
+            anyhow::ensure!(
                 principal.payments.len() <= 2048
                     && principal.payments.windows(2).all(|p| p[0].0 != p[1].0)
                     && principal
@@ -322,7 +330,7 @@ impl DatedBondSettlementModule {
             self.schedule
                 .push((principal.effective_at, Boundary::Principal(i)));
         }
-        ensure!(
+        anyhow::ensure!(
             self.schedule.len() <= 10_000,
             "bond deadline budget exceeded"
         );
@@ -346,7 +354,7 @@ impl DatedBondSettlementModule {
 
     /// Committed coupon claim snapshot, separate from the position.
     #[must_use]
-    pub fn claim(&self, id: &str) -> Option<nautilus_model::financial::FinancialClaim> {
+    pub fn claim(&self, id: &str) -> Option<FinancialClaim> {
         self.state.borrow().projection.claim(id).cloned()
     }
 
@@ -365,7 +373,7 @@ impl DatedBondSettlementModule {
     /// Current exact reserved bond cash in nanounits.
     ///
     /// # Errors
-    /// Rejects aggregate overflow.
+    /// Returns an error if it encounters aggregate overflow.
     pub fn reserved_cash(&self) -> anyhow::Result<i128> {
         self.state
             .borrow()
@@ -391,7 +399,7 @@ impl DatedBondSettlementModule {
     }
 
     fn require_no_pending(&self, instrument: InstrumentId, at: UnixNanos) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             !self
                 .executions
                 .iter()
@@ -419,7 +427,7 @@ impl DatedBondSettlementModule {
             })
             .map(|x| (x.trade_id.as_str(), x))
             .collect();
-        ensure!(
+        anyhow::ensure!(
             expected.len() == e.titles.len(),
             "incomplete coupon title evidence"
         );
@@ -430,7 +438,7 @@ impl DatedBondSettlementModule {
             let execution = expected
                 .get(row.title_id.as_str())
                 .context("unknown coupon title movement")?;
-            ensure!(
+            anyhow::ensure!(
                 seen.insert(&row.title_id)
                     && row.position_id == execution.position_id
                     && row.quantity == execution.delta
@@ -451,18 +459,18 @@ impl DatedBondSettlementModule {
         let open = self.open_positions(projection, e.instrument);
         for (id, (quantity, basis)) in &totals {
             if let Some(position) = open.get(id) {
-                ensure!(
+                anyhow::ensure!(
                     *quantity == position.quantity() && *basis == position.accrued_basis(),
                     "coupon title/basis does not cover the full settled position"
                 );
             } else {
-                ensure!(
+                anyhow::ensure!(
                     quantity.is_zero() && *basis == 0,
                     "coupon title refers to closed position"
                 );
             }
         }
-        ensure!(
+        anyhow::ensure!(
             open.keys().all(|id| totals.contains_key(id)),
             "coupon omits an open position"
         );
@@ -493,7 +501,7 @@ impl DatedBondSettlementModule {
         )?;
 
         for effect in receipt.calculated_effects {
-            ensure!(
+            anyhow::ensure!(
                 effect.currency == self.currency,
                 "non-RUB bond settlement effect"
             );
@@ -524,7 +532,7 @@ impl DatedBondSettlementModule {
                     let execution = &self.executions[index];
                     let quote = execution.quote.clone();
                     let action = if settle {
-                        ensure!(
+                        anyhow::ensure!(
                             next.pending_bond(quote.instrument, &execution.trade_id)
                                 .is_some(),
                             "scheduled settlement lacks retained execution"
@@ -570,7 +578,7 @@ impl DatedBondSettlementModule {
                     let coupon = &self.coupons[index];
                     let e = &coupon.entitlement;
                     let claim = next.claim(&e.claim_id).context("coupon not detached")?;
-                    ensure!(!claim.settled(), "coupon already settled");
+                    anyhow::ensure!(!claim.settled(), "coupon already settled");
                     let total = claim.outstanding().context("coupon amount unavailable")?;
                     self.apply_action(
                         &mut next,
@@ -594,7 +602,7 @@ impl DatedBondSettlementModule {
                     let principal = &self.principals[index];
                     self.require_no_pending(principal.instrument, at)?;
                     let open = self.open_positions(&next, principal.instrument);
-                    ensure!(
+                    anyhow::ensure!(
                         open.len() == principal.payments.len()
                             && principal
                                 .payments
@@ -622,7 +630,7 @@ impl DatedBondSettlementModule {
             }
             cursor += 1;
         }
-        ensure!(cursor > state.next, "no scheduled bond boundary");
+        anyhow::ensure!(cursor > state.next, "no scheduled bond boundary");
         let after = next
             .balance(self.currency)
             .context("missing settled RUB cash")?;
@@ -657,15 +665,15 @@ impl SimulationModule for DatedBondSettlementModule {
         ts_now: UnixNanos,
         ctx: &ExchangeContext,
     ) -> anyhow::Result<SimulationModuleResult> {
-        ensure!(ctx.venue == self.venue, "bond schedule venue mismatch");
+        anyhow::ensure!(ctx.venue == self.venue, "bond schedule venue mismatch");
         let mut state = self.state.borrow_mut();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "bond acknowledgement unresolved"
         );
         // No native fills are permitted on this dedicated account, including
         // closed orders/positions: otherwise ownership and cash could be doubled.
-        ensure!(
+        anyhow::ensure!(
             ctx.cache
                 .orders(None, None, None, Some(&self.account), None)
                 .is_empty()
@@ -679,7 +687,7 @@ impl SimulationModule for DatedBondSettlementModule {
             .cache
             .account_for_venue(&ctx.venue)
             .context("bond schedule account missing")?;
-        ensure!(
+        anyhow::ensure!(
             Account::id(&*account) == self.account && Account::is_cash_account(&*account),
             "bond schedule account identity/type mismatch"
         );
@@ -693,14 +701,14 @@ impl SimulationModule for DatedBondSettlementModule {
                 .balance(self.currency)
                 .context("missing projected wallet")?,
         })?;
-        ensure!(
+        anyhow::ensure!(
             balance.total == expected && balance.free == expected,
             "native bond wallet drift or external lock"
         );
         let Some(&(at, _)) = self.schedule.get(state.next) else {
             return Ok(SimulationModuleResult::NotReady);
         };
-        ensure!(ts_now <= at, "missed scheduled bond deadline");
+        anyhow::ensure!(ts_now <= at, "missed scheduled bond deadline");
         if ts_now < at {
             return Ok(SimulationModuleResult::NotReady);
         }
@@ -713,7 +721,7 @@ impl SimulationModule for DatedBondSettlementModule {
             .free
             .checked_add(money)
             .context("bond native free overflow")?;
-        ensure!(
+        anyhow::ensure!(
             !total.is_negative() && !free.is_negative(),
             "bond native cash insufficient"
         );
@@ -748,7 +756,7 @@ impl SimulationModule for DatedBondSettlementModule {
 
     fn log_diagnostics(&self) -> anyhow::Result<()> {
         let state = self.state.borrow();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "unresolved bond settlement acknowledgement"
         );
@@ -789,7 +797,7 @@ pub struct DynamicBondSettlementModule {
     state: RefCell<DynamicState>,
     equity_sampling: Option<BondEquitySampling>,
     native_order_cache: RefCell<Option<Rc<RefCell<Cache>>>>,
-    replay_depth: RefCell<Option<nautilus_execution::matching_engine::bond::BondReplayDepth>>,
+    replay_depth: RefCell<Option<BondReplayDepth>>,
     automatic_replay: RefCell<
         Option<(
             BondCommandLane,
@@ -824,7 +832,7 @@ impl BondEquitySampling {
         marks: Vec<BondMark>,
         max_age_ns: u64,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             marks.len() <= 1_000_000,
             "bond mark inventory limit exceeded"
         );
@@ -832,7 +840,7 @@ impl BondEquitySampling {
 
         for mark in marks {
             let quote = &mark.quote;
-            ensure!(
+            anyhow::ensure!(
                 mark.bond.id().venue == venue
                     && mark.bond.currency() == currency
                     && quote.instrument == mark.bond.id()
@@ -840,18 +848,14 @@ impl BondEquitySampling {
                     && quote.available_at <= quote.trade_at,
                 "invalid bond sampling mark scope or clock"
             );
-            mark.bond.consideration(
-                book,
-                quote,
-                Decimal::ONE,
-                nautilus_model::financial::QuantityUnit::Native,
-            )?;
+            mark.bond
+                .consideration(book, quote, Decimal::ONE, QuantityUnit::Native)?;
             index.entry(quote.instrument).or_default().push(mark);
         }
 
         for series in index.values_mut() {
             series.sort_unstable_by_key(|mark| mark.quote.trade_at);
-            ensure!(
+            anyhow::ensure!(
                 series
                     .windows(2)
                     .all(|pair| pair[0].quote.trade_at < pair[1].quote.trade_at),
@@ -866,7 +870,7 @@ impl BondEquitySampling {
     }
 
     fn prepare(&self, start: UnixNanos, end: UnixNanos) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             !start.is_zero() && start < end,
             "bond sampling requires a nonempty explicit run window"
         );
@@ -874,7 +878,7 @@ impl BondEquitySampling {
         let first = start.as_u64() - start.as_u64() % UTC_DAY_NS;
         let mut next = first.checked_add(UTC_DAY_NS);
         while let Some(at) = next.filter(|at| *at < end.as_u64()) {
-            ensure!(
+            anyhow::ensure!(
                 deadlines.len() < MAX_EQUITY_SAMPLES - 1,
                 "bond equity sampling budget exceeded"
             );
@@ -918,7 +922,7 @@ impl BondEquitySampling {
                     .checked_sub(1)
                     .and_then(|i| series.get(i))
                     .context("no visible bond mark at sampling timestamp")?;
-                ensure!(
+                anyhow::ensure!(
                     at.as_u64() - mark.quote.trade_at.as_u64() <= self.max_age_ns,
                     "bond sampling mark is stale"
                 );
@@ -948,9 +952,9 @@ struct DynamicState {
     failed: bool,
 }
 
-impl std::fmt::Debug for DynamicBondSettlementModule {
+impl Debug for DynamicBondSettlementModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DynamicBondSettlementModule")
+        f.debug_struct(stringify!(DynamicBondSettlementModule))
             .field("venue", &self.venue)
             .field("account", &self.account)
             .finish_non_exhaustive()
@@ -962,7 +966,7 @@ impl DynamicBondSettlementModule {
     /// `BacktestEngine` clock. All executions must be independently sourced.
     ///
     /// # Errors
-    /// Rejects invalid scope, opening cash or dated terms.
+    /// Returns an error if it encounters invalid scope, opening cash or dated terms.
     pub fn new(
         venue: Venue,
         account: AccountId,
@@ -971,7 +975,7 @@ impl DynamicBondSettlementModule {
         terms: Vec<DatedTerms>,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             opening.currency.code.as_str() == "RUB" && opening.amount_nanos >= 0,
             "nonnegative RUB opening cash required"
         );
@@ -1008,13 +1012,14 @@ impl DynamicBondSettlementModule {
     /// historical marks; only observations visible at each sample may be used.
     ///
     /// # Errors
-    /// Rejects invalid or duplicate marks, or configuration after trading starts.
+    /// Returns an error if it encounters invalid or duplicate marks, or configuration after
+    /// trading starts.
     pub fn with_equity_sampling(
         mut self,
         marks: Vec<BondMark>,
         max_age_ns: u64,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             self.state.borrow().projection.revision() == 0 && self.equity_sampling.is_none(),
             "configure bond equity sampling before commands"
         );
@@ -1031,12 +1036,12 @@ impl DynamicBondSettlementModule {
     fn check_sampling_command_clock(&self, now: UnixNanos) -> anyhow::Result<()> {
         if let Some(sampling) = &self.equity_sampling {
             let schedule = sampling.schedule.borrow();
-            ensure!(schedule.opened, "record opening bond equity before trading");
-            ensure!(
+            anyhow::ensure!(schedule.opened, "record opening bond equity before trading");
+            anyhow::ensure!(
                 schedule.next == 0 || schedule.deadlines[schedule.next - 1] < now,
                 "cannot mutate bond ledger after sampling this timestamp"
             );
-            ensure!(
+            anyhow::ensure!(
                 schedule.deadlines.last().is_some_and(|end| now <= *end),
                 "bond command beyond sampling window"
             );
@@ -1048,14 +1053,15 @@ impl DynamicBondSettlementModule {
     /// All trading economics remain in this module.
     ///
     /// # Errors
-    /// Rejects wrong scope, existing trading state or incompatible cache.
+    /// Returns an error if it encounters wrong scope, existing trading state or incompatible
+    /// cache.
     pub(crate) fn attach_native_order_cache(
         &self,
         lane: &BondCommandLane,
         bond: &Bond,
         cache: Rc<RefCell<Cache>>,
     ) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             lane.scope == self.scope
                 && bond.id().venue == self.venue
                 && bond.currency() == self.opening.currency
@@ -1065,13 +1071,16 @@ impl DynamicBondSettlementModule {
         );
         {
             let mut cache_ref = cache.borrow_mut();
-            ensure!(
+            anyhow::ensure!(
                 cache_ref.is_isolated_bond_account(&self.account),
                 "bond cache is not isolated"
             );
-            ensure!(cache_ref.instrument(&bond.id()).is_none_or(|current|
-                matches!(current, nautilus_model::instruments::InstrumentAny::Bond(value) if value == bond)),
-                "bond definition collides with cached instrument");
+            anyhow::ensure!(
+                cache_ref.instrument(&bond.id()).is_none_or(
+                    |current| matches!(current, InstrumentAny::Bond(value) if value == bond)
+                ),
+                "bond definition collides with cached instrument"
+            );
             cache_ref.add_bond_definition(bond.clone(), &self.book)?;
         }
         *self.native_order_cache.borrow_mut() = Some(cache);
@@ -1085,8 +1094,7 @@ impl DynamicBondSettlementModule {
         lane: BondCommandLane,
         evidence: Rc<dyn super::bond_strategy_route::BondStrategyEvidence>,
     ) {
-        *self.replay_depth.borrow_mut() =
-            Some(nautilus_execution::matching_engine::bond::BondReplayDepth::new(instrument));
+        *self.replay_depth.borrow_mut() = Some(BondReplayDepth::new(instrument));
         if evidence.automatic_execution_enabled() {
             *self.automatic_replay.borrow_mut() = Some((lane, evidence));
         }
@@ -1120,14 +1128,14 @@ impl DynamicBondSettlementModule {
             }
             depth.book().instrument_id
         };
-        ensure!(
+        anyhow::ensure!(
             self.clock.borrow().timestamp_ns() == now,
             "automatic bond match clock mismatch"
         );
         self.last_automatic_match.set(Some(now));
         let mut candidates = {
             let state = self.state.borrow();
-            ensure!(
+            anyhow::ensure!(
                 !state.failed && state.pending.is_none(),
                 "bond acknowledgement unresolved"
             );
@@ -1144,7 +1152,7 @@ impl DynamicBondSettlementModule {
                         ClientOrderId,
                     ) = serde_json::from_str(key)
                         .context("invalid automatic bond order identity")?;
-                    ensure!(
+                    anyhow::ensure!(
                         (owner.0, owner.1, owner.2, owner.3)
                             == (lane.trader_id, lane.strategy_id, lane.client_id, instrument),
                         "automatic bond order ownership mismatch"
@@ -1190,7 +1198,7 @@ impl DynamicBondSettlementModule {
 
                     if let (Some(bid), Some(ask)) = (depth.best_bid_price(), depth.best_ask_price())
                     {
-                        ensure!(bid < ask, "locked or crossed automatic bond depth");
+                        anyhow::ensure!(bid < ask, "locked or crossed automatic bond depth");
                     }
                     let side = if order.delta > Decimal::ZERO {
                         OrderSide::Buy
@@ -1217,7 +1225,7 @@ impl DynamicBondSettlementModule {
                     let mut available = Decimal::ZERO;
 
                     for resting in depth.get_orders_at_level(price, side) {
-                        ensure!(
+                        anyhow::ensure!(
                             resting.size.is_positive()
                                 && resting.size.as_decimal().fract().is_zero(),
                             "invalid automatic bond depth size"
@@ -1254,7 +1262,7 @@ impl DynamicBondSettlementModule {
                 let Some(execution) = evidence.execution(&candidate)? else {
                     break;
                 };
-                ensure!(
+                anyhow::ensure!(
                     execution.instrument == instrument
                         && execution.client_order_id == client_order_id
                         && execution.quote.clean_percent == price.as_decimal(),
@@ -1310,12 +1318,12 @@ impl DynamicBondSettlementModule {
         now: UnixNanos,
         source_sha256: String,
     ) -> anyhow::Result<BondCommandClock> {
-        ensure!(
+        anyhow::ensure!(
             lane.scope == self.scope && !state.failed && state.pending.is_none(),
             "native bond command outside lane or acknowledgement unresolved"
         );
         self.check_sampling_command_clock(now)?;
-        ensure!(
+        anyhow::ensure!(
             state
                 .projection
                 .next_bond_deadline()
@@ -1342,7 +1350,7 @@ impl DynamicBondSettlementModule {
     ) -> anyhow::Result<super::bond_order_notifications::BondOrderNotification> {
         let mut events =
             super::bond_order_notifications::reconstruct(staged, &self.book, self.account, prior)?;
-        ensure!(
+        anyhow::ensure!(
             events.len() == 1,
             "expected exactly one native bond notification"
         );
@@ -1355,8 +1363,8 @@ impl DynamicBondSettlementModule {
     /// No generic immediate-fill order is inserted into the cache.
     ///
     /// # Errors
-    /// Rejects unsupported command, wrong scope, insufficient collateral,
-    /// invalid financial evidence or failed native risk admission.
+    /// Returns an error if it encounters unsupported command, wrong scope, insufficient
+    /// collateral, invalid financial evidence or failed native risk admission.
     #[expect(clippy::too_many_arguments)]
     #[expect(
         clippy::needless_pass_by_value,
@@ -1372,7 +1380,7 @@ impl DynamicBondSettlementModule {
         fee_bound: ExactMoney,
         source_sha256: String,
     ) -> anyhow::Result<super::bond_order_notifications::BondOrderNotification> {
-        ensure!(
+        anyhow::ensure!(
             Rc::ptr_eq(risk.clock(), &self.clock)
                 && bond.id().venue == self.venue
                 && bond.currency() == self.opening.currency,
@@ -1387,9 +1395,9 @@ impl DynamicBondSettlementModule {
             let order = cache
                 .order_owned(&command.client_order_id)
                 .context("missing native order mirror")?;
-            ensure!(
+            anyhow::ensure!(
                 order.init_event() == &command.order_init
-                    && order.status() == nautilus_model::enums::OrderStatus::Initialized
+                    && order.status() == OrderStatus::Initialized
                     && cache.position_id(&command.client_order_id).copied() == command.position_id,
                 "native order mirror differs from submit command"
             );
@@ -1398,7 +1406,7 @@ impl DynamicBondSettlementModule {
             lane.submit_event(command, bond, &self.book, quote.clone(), fee_bound, &clock)?;
         let mut staged = state.projection.clone();
         let receipt = staged.apply(&self.book, event)?;
-        ensure!(
+        anyhow::ensure!(
             receipt.calculated_effects.is_empty() && !receipt.cash_applied,
             "native bond submit unexpectedly posts cash"
         );
@@ -1426,14 +1434,15 @@ impl DynamicBondSettlementModule {
     /// An optional venue order ID must match the deterministic accepted ID.
     ///
     /// # Errors
-    /// Rejects an unknown or mismatched order, expired command or invalid evidence.
+    /// Returns an error if it encounters an unknown or mismatched order, expired command or
+    /// invalid evidence.
     pub fn cancel_native_order(
         &self,
         lane: &BondCommandLane,
         command: &CancelOrder,
         source_sha256: String,
     ) -> anyhow::Result<super::bond_order_notifications::BondOrderNotification> {
-        ensure!(
+        anyhow::ensure!(
             command.instrument_id.venue == self.venue,
             "native bond cancel outside venue"
         );
@@ -1442,7 +1451,7 @@ impl DynamicBondSettlementModule {
         let clock = self.native_command_clock(lane, &state, now, source_sha256)?;
         let order_id = lane.financial_order_id(command.instrument_id, command.client_order_id)?;
         if let Some(venue_order) = command.venue_order_id {
-            ensure!(
+            anyhow::ensure!(
                 venue_order
                     == super::bond_order_notifications::native_venue_order_id(
                         &self.scope,
@@ -1456,7 +1465,7 @@ impl DynamicBondSettlementModule {
         let event = lane.cancel_event(&command, &clock)?;
         let mut staged = state.projection.clone();
         let receipt = staged.apply(&self.book, event)?;
-        ensure!(
+        anyhow::ensure!(
             receipt.calculated_effects.is_empty() && !receipt.cash_applied,
             "native bond cancel unexpectedly posts cash"
         );
@@ -1475,19 +1484,19 @@ impl DynamicBondSettlementModule {
     /// book. Stage the book, financial transition and notification together.
     ///
     /// # Errors
-    /// Rejects inconsistent scope/evidence, invalid quote or unsupported fill.
-    /// Insufficient single-price liquidity returns None without changes.
+    /// Returns an error if it encounters inconsistent scope/evidence, invalid quote or
+    /// unsupported fill. Insufficient single-price liquidity returns None without changes.
     pub fn match_native_order(
         &self,
         lane: &BondCommandLane,
-        depth: &mut nautilus_model::orderbook::OrderBook,
+        depth: &mut OrderBook,
         execution: NativeBondExecution,
     ) -> anyhow::Result<Option<super::bond_order_notifications::BondOrderNotification>> {
-        ensure!(
+        anyhow::ensure!(
             self.replay_depth.borrow().is_none(),
             "registered bond replay requires its owned depth"
         );
-        ensure!(
+        anyhow::ensure!(
             execution.instrument.venue == self.venue && execution.instrument == depth.instrument_id,
             "native bond match outside venue/instrument"
         );
@@ -1530,10 +1539,7 @@ impl DynamicBondSettlementModule {
 
     /// Route native L3 market data into the module-owned executable depth.
     /// No financial event is generated from a market-data observation alone.
-    pub(crate) fn apply_replay_delta(
-        &self,
-        delta: &nautilus_model::data::OrderBookDelta,
-    ) -> anyhow::Result<()> {
+    pub(crate) fn apply_replay_delta(&self, delta: &OrderBookDelta) -> anyhow::Result<()> {
         let now = self.clock.borrow().timestamp_ns();
         self.replay_depth
             .borrow_mut()
@@ -1544,14 +1550,11 @@ impl DynamicBondSettlementModule {
 
     /// Apply a complete source batch atomically. Individual records must still
     /// obey the strict source sequencing contract of `BondReplayDepth`.
-    pub(crate) fn apply_replay_deltas(
-        &self,
-        deltas: &nautilus_model::data::OrderBookDeltas,
-    ) -> anyhow::Result<()> {
+    pub(crate) fn apply_replay_deltas(&self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
         let now = self.clock.borrow().timestamp_ns();
         let mut slot = self.replay_depth.borrow_mut();
         let depth = slot.as_mut().context("missing registered bond replay")?;
-        ensure!(
+        anyhow::ensure!(
             deltas.instrument_id == depth.book().instrument_id
                 && !deltas.deltas.is_empty()
                 && deltas.ts_init <= now,
@@ -1568,7 +1571,7 @@ impl DynamicBondSettlementModule {
     /// Inspect the current executable depth without exposing mutable book access.
     /// # Errors
     /// Returns an error if no strategy route has been registered.
-    pub fn replay_book(&self) -> anyhow::Result<nautilus_model::orderbook::OrderBook> {
+    pub fn replay_book(&self) -> anyhow::Result<OrderBook> {
         Ok(self
             .replay_depth
             .borrow()
@@ -1580,7 +1583,8 @@ impl DynamicBondSettlementModule {
 
     /// Execute using market data already routed through `BacktestEngine`.
     /// # Errors
-    /// Rejects missing depth, inconsistent evidence or financial admission errors.
+    /// Returns an error if it encounters missing depth, inconsistent evidence or financial
+    /// admission errors.
     pub fn match_registered_replay(
         &self,
         lane: &BondCommandLane,
@@ -1592,7 +1596,8 @@ impl DynamicBondSettlementModule {
     /// Execute a strictly smaller, independently evidenced quantity at a single price.
     /// The order's remaining quantity and unused fee ceiling stay reserved.
     /// # Errors
-    /// Rejects invalid quantities, missing depth, inconsistent evidence or collateral.
+    /// Returns an error if it encounters invalid quantities, missing depth, inconsistent evidence
+    /// or collateral.
     pub fn match_registered_partial(
         &self,
         lane: &BondCommandLane,
@@ -1630,14 +1635,15 @@ impl DynamicBondSettlementModule {
     /// The financial ledger, executable depth and native cache are committed
     /// together before publishing strategy notifications.
     /// # Errors
-    /// Rejects inconsistent scope, clocks, liquidity or financial evidence.
+    /// Returns an error if it encounters inconsistent scope, clocks, liquidity or financial
+    /// evidence.
     pub fn match_native_order_from_replay(
         &self,
         lane: &BondCommandLane,
-        depth: &mut nautilus_execution::matching_engine::bond::BondReplayDepth,
+        depth: &mut BondReplayDepth,
         execution: NativeBondExecution,
     ) -> anyhow::Result<Option<super::bond_order_notifications::BondOrderNotification>> {
-        ensure!(
+        anyhow::ensure!(
             self.replay_depth.borrow().is_none(),
             "registered bond replay requires its owned depth"
         );
@@ -1655,12 +1661,12 @@ impl DynamicBondSettlementModule {
     fn stage_replay_match(
         &self,
         lane: &BondCommandLane,
-        depth: &mut nautilus_execution::matching_engine::bond::BondReplayDepth,
+        depth: &mut BondReplayDepth,
         execution: NativeBondExecution,
         partial: Option<Decimal>,
     ) -> anyhow::Result<Option<(super::bond_order_notifications::BondOrderNotification, bool)>>
     {
-        ensure!(
+        anyhow::ensure!(
             execution.instrument.venue == self.venue
                 && execution.instrument == depth.book().instrument_id,
             "native bond match outside venue/instrument"
@@ -1716,24 +1722,25 @@ impl DynamicBondSettlementModule {
     /// accepted. A due deadline has priority; retry after it has been processed.
     ///
     /// # Errors
-    /// Rejects unsupported actions, wrong clocks or any financial admission failure.
+    /// Returns an error if it encounters unsupported actions, wrong clocks or any financial
+    /// admission failure.
     pub fn apply_command(&self, event: FinancialEvent) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.native_order_cache.borrow().is_none(),
             "native order mirrors require typed commands"
         );
         let now = self.clock.borrow().timestamp_ns();
         self.check_sampling_command_clock(now)?;
         let mut state = self.state.borrow_mut();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "bond acknowledgement unresolved"
         );
-        ensure!(
+        anyhow::ensure!(
             event.effective_at == now && event.available_at == now,
             "bond command is not on the simulation clock"
         );
-        ensure!(
+        anyhow::ensure!(
             state
                 .projection
                 .next_bond_deadline()
@@ -1742,12 +1749,12 @@ impl DynamicBondSettlementModule {
         );
 
         match &event.action {
-            FinancialAction::ReserveBondOrder { bond, .. } => ensure!(
+            FinancialAction::ReserveBondOrder { bond, .. } => anyhow::ensure!(
                 bond.id().venue == self.venue && bond.currency() == self.opening.currency,
                 "bond command outside isolated venue/currency"
             ),
             FinancialAction::ExecuteReservedBondOrder { quote, .. }
-            | FinancialAction::PartiallyExecuteReservedBondOrder { quote, .. } => ensure!(
+            | FinancialAction::PartiallyExecuteReservedBondOrder { quote, .. } => anyhow::ensure!(
                 quote.instrument.venue == self.venue,
                 "bond execution outside venue"
             ),
@@ -1756,7 +1763,7 @@ impl DynamicBondSettlementModule {
         }
         let mut staged = state.projection.clone();
         let receipt = staged.apply(&self.book, event)?;
-        ensure!(
+        anyhow::ensure!(
             receipt.calculated_effects.is_empty() && !receipt.cash_applied,
             "dynamic bond command unexpectedly posts cash"
         );
@@ -1768,30 +1775,30 @@ impl DynamicBondSettlementModule {
     /// ledger. The accepted trade becomes a dynamic settlement deadline.
     ///
     /// # Errors
-    /// Refuses conflicting account state, invalid source/clock or failed
-    /// execution admission without consuming book liquidity.
+    /// Returns an error if it encounters conflicting account state, invalid source/clock or
+    /// failed execution admission without consuming book liquidity.
     pub fn execute_from_book(
         &self,
-        depth: &mut nautilus_model::orderbook::OrderBook,
+        depth: &mut OrderBook,
         event: FinancialEvent,
         max_age_ns: u64,
-    ) -> anyhow::Result<Option<nautilus_execution::matching_engine::bond::BondFillPreview>> {
-        ensure!(
+    ) -> anyhow::Result<Option<BondFillPreview>> {
+        anyhow::ensure!(
             self.native_order_cache.borrow().is_none(),
             "native order mirrors require typed execution"
         );
         let now = self.clock.borrow().timestamp_ns();
         self.check_sampling_command_clock(now)?;
         let mut state = self.state.borrow_mut();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "bond acknowledgement unresolved"
         );
-        ensure!(
+        anyhow::ensure!(
             depth.instrument_id.venue == self.venue && event.scope == self.scope,
             "bond execution outside isolated venue/account"
         );
-        ensure!(
+        anyhow::ensure!(
             state
                 .projection
                 .next_bond_deadline()
@@ -1814,7 +1821,8 @@ impl DynamicBondSettlementModule {
     /// engine would apply cash/position effects at trade time a second time.
     ///
     /// # Errors
-    /// Rejects inconsistent native identity or unrepresentable notification data.
+    /// Returns an error if it encounters inconsistent native identity or unrepresentable
+    /// notification data.
     pub fn order_notifications_since(
         &self,
         revision: u64,
@@ -1831,15 +1839,16 @@ impl DynamicBondSettlementModule {
     /// Reconcile the committed bond ledger with the native Portfolio wallet.
     ///
     /// # Errors
-    /// Rejects unacknowledged state, account drift or missing valuation evidence.
+    /// Returns an error if it encounters unacknowledged state, account drift or missing valuation
+    /// evidence.
     pub fn portfolio_snapshot(
         &self,
-        portfolio: &nautilus_portfolio::portfolio::Portfolio,
-        marks: &[nautilus_portfolio::bond::BondMark],
+        portfolio: &Portfolio,
+        marks: &[BondMark],
         max_age_ns: u64,
-    ) -> anyhow::Result<nautilus_portfolio::bond::BondAccountSnapshot> {
+    ) -> anyhow::Result<BondAccountSnapshot> {
         let state = self.state.borrow();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "bond acknowledgement unresolved"
         );
@@ -1856,15 +1865,16 @@ impl DynamicBondSettlementModule {
     /// Register the account with Portfolio before the run starts.
     ///
     /// # Errors
-    /// Rejects unacknowledged state, inconsistent wallet or valuation evidence.
+    /// Returns an error if it encounters unacknowledged state, inconsistent wallet or valuation
+    /// evidence.
     pub fn record_portfolio_snapshot(
         &self,
-        portfolio: &nautilus_portfolio::portfolio::Portfolio,
-        marks: &[nautilus_portfolio::bond::BondMark],
+        portfolio: &Portfolio,
+        marks: &[BondMark],
         max_age_ns: u64,
-    ) -> anyhow::Result<nautilus_portfolio::bond::BondAccountSnapshot> {
+    ) -> anyhow::Result<BondAccountSnapshot> {
         let state = self.state.borrow();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "bond acknowledgement unresolved"
         );
@@ -1903,7 +1913,7 @@ impl SimulationModule for DynamicBondSettlementModule {
         let Some(sampling) = &self.equity_sampling else {
             return Ok(());
         };
-        ensure!(
+        anyhow::ensure!(
             !streaming && self.state.borrow().projection.revision() == 0,
             "automatic bond sampling requires a fresh non-streaming run"
         );
@@ -1917,12 +1927,12 @@ impl SimulationModule for DynamicBondSettlementModule {
         };
         {
             let schedule = sampling.schedule.borrow();
-            ensure!(
+            anyhow::ensure!(
                 schedule.start == Some(at) && !schedule.opened,
                 "invalid bond opening sample clock"
             );
         }
-        ensure!(
+        anyhow::ensure!(
             portfolio.clock().borrow().timestamp_ns() == at,
             "portfolio opening clock mismatch"
         );
@@ -1937,16 +1947,16 @@ impl SimulationModule for DynamicBondSettlementModule {
         };
         {
             let schedule = sampling.schedule.borrow();
-            ensure!(schedule.opened, "missing opening bond equity sample");
+            anyhow::ensure!(schedule.opened, "missing opening bond equity sample");
             let Some(due) = schedule.deadlines.get(schedule.next).copied() else {
                 return Ok(());
             };
-            ensure!(at <= due, "missed automatic bond equity sample");
+            anyhow::ensure!(at <= due, "missed automatic bond equity sample");
             if at < due {
                 return Ok(());
             }
         }
-        ensure!(
+        anyhow::ensure!(
             portfolio.clock().borrow().timestamp_ns() == at,
             "bond sample clock mismatch"
         );
@@ -1970,12 +1980,12 @@ impl SimulationModule for DynamicBondSettlementModule {
         ctx: &ExchangeContext,
     ) -> anyhow::Result<SimulationModuleResult> {
         let mut state = self.state.borrow_mut();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "dynamic bond acknowledgement unresolved"
         );
-        ensure!(ctx.venue == self.venue, "dynamic bond venue mismatch");
-        ensure!(
+        anyhow::ensure!(ctx.venue == self.venue, "dynamic bond venue mismatch");
+        anyhow::ensure!(
             ctx.cache.is_isolated_bond_account(&self.account),
             "dynamic bond module requires isolated account without generic positions"
         );
@@ -1983,7 +1993,7 @@ impl SimulationModule for DynamicBondSettlementModule {
             .cache
             .account_for_venue(&ctx.venue)
             .context("dynamic bond account missing")?;
-        ensure!(
+        anyhow::ensure!(
             Account::id(&*account) == self.account && Account::is_cash_account(&*account),
             "dynamic bond account identity/type mismatch"
         );
@@ -1999,26 +2009,26 @@ impl SimulationModule for DynamicBondSettlementModule {
             currency,
             amount_nanos: before,
         })?;
-        ensure!(
+        anyhow::ensure!(
             balance.total == expected && balance.free == expected,
             "dynamic bond wallet drift or external lock"
         );
         let Some(at) = state.projection.next_bond_deadline() else {
             return Ok(SimulationModuleResult::NotReady);
         };
-        ensure!(ts_now <= at, "missed dynamic bond deadline");
+        anyhow::ensure!(ts_now <= at, "missed dynamic bond deadline");
         if ts_now < at {
             return Ok(SimulationModuleResult::NotReady);
         }
         let mut staged = state.projection.clone();
         for receipt in staged.advance_bond_deadline(&self.book, at)? {
             for effect in receipt.calculated_effects {
-                ensure!(effect.currency == currency, "non-RUB dynamic bond effect");
+                anyhow::ensure!(effect.currency == currency, "non-RUB dynamic bond effect");
                 native_money(effect)?;
             }
         }
         let after = staged.balance(currency).context("missing settled wallet")?;
-        ensure!(after >= 0, "negative dynamic bond cash");
+        anyhow::ensure!(after >= 0, "negative dynamic bond cash");
         native_money(ExactMoney {
             currency,
             amount_nanos: after,
@@ -2062,9 +2072,9 @@ impl SimulationModule for DynamicBondSettlementModule {
                 Ok(events)
             }) {
                 Ok(events) => events,
-                Err(error) => {
+                Err(e) => {
                     state.failed = true;
-                    return Err(error);
+                    return Err(e);
                 }
             }
         } else {
@@ -2078,7 +2088,7 @@ impl SimulationModule for DynamicBondSettlementModule {
 
     fn log_diagnostics(&self) -> anyhow::Result<()> {
         let state = self.state.borrow();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "unresolved dynamic bond acknowledgement"
         );
@@ -2099,9 +2109,7 @@ impl SimulationModule for DynamicBondSettlementModule {
         self.last_automatic_match.set(None);
 
         if let Some(depth) = self.replay_depth.borrow_mut().as_mut() {
-            *depth = nautilus_execution::matching_engine::bond::BondReplayDepth::new(
-                depth.book().instrument_id,
-            );
+            *depth = BondReplayDepth::new(depth.book().instrument_id);
         }
 
         if let Some(sampling) = &self.equity_sampling {

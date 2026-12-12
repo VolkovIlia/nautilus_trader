@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
 use nautilus_core::UnixNanos;
 use nautilus_live::task::{TaskGroup, TaskRef};
@@ -65,12 +65,12 @@ impl Publication {
     }
 
     fn admit(&mut self, snapshot: &MarketSnapshot, consumer: Consumer) -> anyhow::Result<bool> {
-        ensure!(
+        anyhow::ensure!(
             !matches!(self.state, Readiness::Released | Readiness::Failed),
             "subscription not active"
         );
         let event = snapshot.depth.ts_event;
-        ensure!(
+        anyhow::ensure!(
             self.last_event.is_none_or(|last| event >= last),
             "snapshot regressed across sessions"
         );
@@ -123,17 +123,17 @@ impl Subscriptions {
         sender: EventSender<DataEvent>,
     ) -> anyhow::Result<()> {
         mapping.validate()?;
-        ensure!(
+        anyhow::ensure!(
             matches!(depth, 1 | 10 | 20 | 30 | 40 | 50),
             "unsupported stream depth"
         );
-        ensure!(
+        anyhow::ensure!(
             consumer != Consumer::Quote || depth == 1,
             "quotes require depth one"
         );
         let key = (mapping.instrument, consumer);
         if let Some(prior) = self.streams.get(&key) {
-            ensure!(
+            anyhow::ensure!(
                 prior.depth == depth,
                 "release previous depth before changing it"
             );
@@ -144,7 +144,7 @@ impl Subscriptions {
             prior.release();
             self.streams.remove(&key);
         }
-        ensure!(
+        anyhow::ensure!(
             self.streams.len() + self.candles.len() < MAX_STREAMS && self.tasks.len() < MAX_STREAMS,
             "stream capacity exhausted"
         );
@@ -189,7 +189,7 @@ impl Subscriptions {
     ) -> anyhow::Result<()> {
         crate::common::segment(&uid)?;
         interval(mapping.minutes()?)?;
-        ensure!(
+        anyhow::ensure!(
             mapping.volume_multiplier.fract().is_zero(),
             "lot size must be integral"
         );
@@ -201,7 +201,7 @@ impl Subscriptions {
             // A gap requires explicit unsubscribe/backfill/resubscribe, not a silent retry.
             anyhow::bail!("candle session failed; repair history and release before resubscribing");
         }
-        ensure!(
+        anyhow::ensure!(
             self.streams.len() + self.candles.len() < MAX_STREAMS && self.tasks.len() < MAX_STREAMS,
             "stream capacity exhausted"
         );
@@ -299,7 +299,7 @@ async fn run_candles(
             if cancel.is_cancelled() || state.state == Readiness::Released {
                 return Ok::<(), anyhow::Error>(());
             }
-            ensure!(
+            anyhow::ensure!(
                 state.last_event.is_none_or(|last| bar.ts_event > last),
                 "duplicate candle"
             );
@@ -317,13 +317,13 @@ async fn run_candles(
         result = result => result,
     };
 
-    if let Err(error) = result {
+    if let Err(e) = result {
         if let Ok(mut state) = publication.lock()
             && state.state != Readiness::Released
         {
             state.state = Readiness::Failed;
         }
-        log::error!("T-Bank candle stream stopped; history repair required: {error:#}");
+        log::error!("T-Bank candle stream stopped; history repair required: {e:#}");
     }
 }
 
@@ -381,20 +381,19 @@ async fn run(
 
                 match snapshot {
                     Ok(snapshot) => {
-                        if let Err(error) =
-                            publish(snapshot, consumer, &sender, &publication, &cancel)
+                        if let Err(e) = publish(snapshot, consumer, &sender, &publication, &cancel)
                         {
-                            log::warn!("T-Bank snapshot publication stopped: {error:#}");
+                            log::warn!("T-Bank snapshot publication stopped: {e:#}");
                             break;
                         }
                     }
-                    Err(error) => {
-                        log::warn!("T-Bank subscription gap: {error:#}");
+                    Err(e) => {
+                        log::warn!("T-Bank subscription gap: {e:#}");
                         break;
                     }
                 }
             },
-            Err(error) => log::warn!("T-Bank subscription connection failed: {error:#}"),
+            Err(e) => log::warn!("T-Bank subscription connection failed: {e:#}"),
         }
         {
             let Ok(mut state) = publication.lock() else {

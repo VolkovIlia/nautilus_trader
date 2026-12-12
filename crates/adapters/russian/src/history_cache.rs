@@ -1,6 +1,6 @@
 //! Immutable request-to-evidence index for offline historical replay.
 //! A cache hit is an archived observation, not a claim of current completeness.
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug)]
@@ -21,7 +21,7 @@ fn valid_digest(value: &str) -> bool {
 
 impl HistoryCache {
     pub fn new(directory: std::path::PathBuf) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             directory.is_dir(),
             "history cache requires an existing directory"
         );
@@ -46,19 +46,19 @@ impl HistoryCache {
     /// A corrupt index is an error, not a cache miss.
     pub fn lookup(&self, key: &str) -> anyhow::Result<Option<String>> {
         use std::{fs, io::Read};
-        ensure!(valid_digest(key), "invalid historical cache key");
+        anyhow::ensure!(valid_digest(key), "invalid historical cache key");
         let path = self.directory.join(format!("{key}.history-index"));
         match fs::symlink_metadata(&path) {
-            Ok(meta) => ensure!(
+            Ok(meta) => anyhow::ensure!(
                 meta.file_type().is_file() && meta.len() == 64,
                 "invalid historical index"
             ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
         }
         let mut value = String::new();
         fs::File::open(path)?.take(65).read_to_string(&mut value)?;
-        ensure!(valid_digest(&value), "corrupt historical index digest");
+        anyhow::ensure!(valid_digest(&value), "corrupt historical index digest");
         Ok(Some(value))
     }
 
@@ -73,7 +73,7 @@ impl HistoryCache {
             sync::atomic::{AtomicU64, Ordering},
         };
         static NONCE: AtomicU64 = AtomicU64::new(0);
-        ensure!(
+        anyhow::ensure!(
             valid_digest(key) && valid_digest(digest),
             "invalid historical index identity"
         );
@@ -94,8 +94,8 @@ impl HistoryCache {
                     .open(&path)
                 {
                     Ok(file) => Some(Ok((path, file))),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(error) => Some(Err(error)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
                 }
             })
             .context("history index temporary filename exhausted")??;
@@ -106,8 +106,8 @@ impl HistoryCache {
 
             match fs::hard_link(&temporary, &target) {
                 Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
             }
             let winner = self
                 .lookup(key)?

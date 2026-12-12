@@ -28,7 +28,10 @@ use nautilus_common::{
     },
     enums::SerializationEncoding,
 };
-use nautilus_core::{UUID4, UnixNanos, serialization::timestamps};
+use nautilus_core::{
+    UUID4, UnixNanos,
+    serialization::{json_to_msgpack, timestamps},
+};
 use nautilus_model::{
     accounts::{Account, AccountAny, BaseAccount},
     data::{CustomData, DataType, HasTsInit, InstrumentClose},
@@ -195,7 +198,7 @@ impl DatabaseQueries {
         let mut value = serde_json::to_value(payload)?;
         timestamps::serialize(&mut value, timestamps_as_iso8601)?;
         match encoding {
-            SerializationEncoding::MsgPack => rmp_serde::to_vec(&value)
+            SerializationEncoding::MsgPack => json_to_msgpack(&value)
                 .map_err(|e| anyhow::anyhow!("Failed to serialize msgpack `payload`: {e}")),
             SerializationEncoding::Json => serde_json::to_vec(&value)
                 .map_err(|e| anyhow::anyhow!("Failed to serialize json `payload`: {e}")),
@@ -2199,7 +2202,7 @@ mod tests {
 
     use bytes::Bytes;
     use nautilus_common::{cache::CacheConfig, enums::SerializationEncoding};
-    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_core::{UUID4, UnixNanos, serialization::json_to_msgpack};
     #[cfg(feature = "defi")]
     use nautilus_model::defi::{
         Blockchain,
@@ -2365,9 +2368,7 @@ mod tests {
 
         let payload = match encoding {
             SerializationEncoding::Json => serde_json::to_vec(&fixture["margin_account"]).unwrap(),
-            SerializationEncoding::MsgPack => {
-                rmp_serde::to_vec_named(&fixture["margin_account"]).unwrap()
-            }
+            SerializationEncoding::MsgPack => json_to_msgpack(&fixture["margin_account"]).unwrap(),
             SerializationEncoding::Sbe => unreachable!(),
         };
 
@@ -2477,7 +2478,7 @@ mod tests {
         value["CurrencyPair"]["info"] = fixture["native_info"].clone();
         let payload = match encoding {
             SerializationEncoding::Json => serde_json::to_vec(&value).unwrap(),
-            SerializationEncoding::MsgPack => rmp_serde::to_vec_named(&value).unwrap(),
+            SerializationEncoding::MsgPack => json_to_msgpack(&value).unwrap(),
             SerializationEncoding::Sbe => unreachable!(),
         };
 
@@ -2548,7 +2549,7 @@ mod tests {
         let payloads = [original, transformed].map(|value| {
             Bytes::from(match encoding {
                 SerializationEncoding::Json => serde_json::to_vec(&value).unwrap(),
-                SerializationEncoding::MsgPack => rmp_serde::to_vec_named(&value).unwrap(),
+                SerializationEncoding::MsgPack => json_to_msgpack(&value).unwrap(),
                 SerializationEncoding::Sbe => unreachable!(),
             })
         });
@@ -2805,7 +2806,7 @@ mod tests {
             SerializationEncoding::Json => json.to_vec(),
             SerializationEncoding::MsgPack => {
                 let value = serde_json::from_slice::<serde_json::Value>(json).unwrap();
-                rmp_serde::to_vec(&value).unwrap()
+                json_to_msgpack(&value).unwrap()
             }
             SerializationEncoding::Sbe => unreachable!(),
         };

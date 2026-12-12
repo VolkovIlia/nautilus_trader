@@ -1,6 +1,6 @@
 //! Native definitions for the sandbox execution products.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
     enums::{AssetClass, ExerciseStyle, OptionKind, OptionPremiumStyle, SettlementType},
@@ -61,14 +61,14 @@ pub(crate) fn definition(
 ) -> anyhow::Result<MarketDefinition> {
     let manifest = &verified.manifest;
     let mapping = &manifest.mapping;
-    ensure!(
+    anyhow::ensure!(
         mapping.size_precision == 0,
         "sandbox instruments require integral native quantities"
     );
     let at = verified.observed_at;
     let terms = book.resolve(mapping.instrument, at, at)?;
     let currency = terms.money.currency;
-    ensure!(
+    anyhow::ensure!(
         currency == Currency::RUB(),
         "sandbox settlement currency must be RUB"
     );
@@ -90,12 +90,12 @@ pub(crate) fn definition(
     let instrument = match manifest.family {
         InstrumentFamily::Currency => {
             let nominal = row.nominal.context("missing deliverable nominal")?;
-            ensure!(
+            anyhow::ensure!(
                 nominal.quote.decimal()? == Decimal::ONE,
                 "only unit-quoted deliverable assets supported"
             );
             let asset: Currency = nominal.currency.to_ascii_uppercase().parse()?;
-            ensure!(
+            anyhow::ensure!(
                 asset != currency,
                 "deliverable asset cannot be its settlement currency"
             );
@@ -147,7 +147,7 @@ pub(crate) fn definition(
                 .checked_div(terms.money.price_increment)
                 .context("invalid futures price multiplier")?;
             let native_multiplier = Quantity::from_decimal(multiplier.normalize())?;
-            ensure!(
+            anyhow::ensure!(
                 native_multiplier
                     .as_decimal()
                     .checked_mul(terms.money.price_increment)
@@ -196,7 +196,7 @@ pub(crate) fn definition(
             let class = asset_class(&row)?;
             let strike = row.strike_price.context("missing option strike")?;
             let strike_price = Price::from_decimal(strike.quote.decimal()?.normalize())?;
-            ensure!(
+            anyhow::ensure!(
                 strike_price.as_decimal() == strike.quote.decimal()?,
                 "inexact option strike"
             );
@@ -204,7 +204,7 @@ pub(crate) fn definition(
                 .expected_underlying_units
                 .context("missing option multiplier")?;
             let native_multiplier = Quantity::from_decimal(multiplier.normalize())?;
-            ensure!(
+            anyhow::ensure!(
                 native_multiplier.as_decimal() == multiplier,
                 "inexact option multiplier"
             );
@@ -253,7 +253,7 @@ pub(crate) fn definition(
 // Keep the evidence input typed in this module rather than from arbitrary configuration fields.
 pub(crate) fn money(value: &Value, currency: Currency) -> anyhow::Result<Decimal> {
     let row: DenominatedQuote = serde_json::from_value(value.clone())?;
-    ensure!(
+    anyhow::ensure!(
         row.currency.eq_ignore_ascii_case(currency.code.as_str()),
         "broker money currency mismatch"
     );

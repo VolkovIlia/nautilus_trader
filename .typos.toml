@@ -75,6 +75,10 @@ canceller_proxy_urls = "canceller_proxy_urls"
 has_canceller_proxy_urls = "has_canceller_proxy_urls"
 
 [default.extend-words]
+# Accrued coupon interest and the historical ruble code in MOEX ISS.
+aci = "aci"
+sur = "sur"
+
 # Enforce preferred spellings that the locale dictionary also accepts as variants
 catalogue = "catalog"
 catalogues = "catalogs"
@@ -172,3 +176,8 @@ extend-exclude = [
 [type.dataset-script]
 extend-glob = ["curate-dataset.sh"]
 extend-ignore-re = ['"licence"', '\$\{licence\}', '(?m)^licence=']
+
+# The MOEX ISS market identifier for the foreign-exchange order book.
+[type.moex-audit]
+extend-glob = ["market_audit_moex_*.json"]
+extend-ignore-re = ['"market": "selt"']

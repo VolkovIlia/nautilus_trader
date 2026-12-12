@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     financial::ExactMoney,
@@ -30,7 +30,7 @@ pub struct ObservationWindow {
 
 impl ObservationWindow {
     fn validate(self, as_of: UnixNanos, max_age_ns: u64, max_rpc_ns: u64) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.started_at <= self.received_at
                 && self.received_at <= as_of
                 && as_of.as_u64() - self.started_at.as_u64() <= max_age_ns
@@ -104,7 +104,7 @@ impl WireMoney {
     pub(crate) fn exact(self) -> anyhow::Result<ExactMoney> {
         let d = self.value.decimal()?;
         // Quotation decoding is exactly scale 9, not floating point.
-        ensure!(d.scale() == 9, "unexpected money precision");
+        anyhow::ensure!(d.scale() == 9, "unexpected money precision");
         Ok(ExactMoney {
             currency: self.currency.to_ascii_uppercase().parse::<Currency>()?,
             amount_nanos: d.mantissa(),
@@ -190,8 +190,8 @@ fn cash(rows: Vec<WireMoney>, blocked: bool) -> anyhow::Result<Vec<ExactMoney>> 
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
         let m = row.exact()?;
-        ensure!(seen.insert(m.currency), "duplicate reported currency");
-        ensure!(!blocked || m.amount_nanos >= 0, "negative blocked money");
+        anyhow::ensure!(seen.insert(m.currency), "duplicate reported currency");
+        anyhow::ensure!(!blocked || m.amount_nanos >= 0, "negative blocked money");
         result.push(m);
     }
     result.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
@@ -208,13 +208,13 @@ pub(crate) fn access(
     let mut result = None;
 
     for row in response.accounts {
-        ensure!(
+        anyhow::ensure!(
             !row.id.is_empty() && seen.insert(row.id.clone()),
             "duplicate or missing account identity"
         );
 
         if row.id == account {
-            ensure!(row.status == "ACCOUNT_STATUS_OPEN", "account is not open");
+            anyhow::ensure!(row.status == "ACCOUNT_STATUS_OPEN", "account is not open");
             let full_access = match row.access_level.as_str() {
                 "ACCOUNT_ACCESS_LEVEL_FULL_ACCESS" => true,
                 "ACCOUNT_ACCESS_LEVEL_READ_ONLY" => false,
@@ -254,7 +254,7 @@ fn verify_portfolio_blocked_units(
     blocked_units: Option<&Quotation>,
     expected: i64,
 ) -> anyhow::Result<()> {
-    ensure!(
+    anyhow::ensure!(
         !exchange_blocked && expected >= 0,
         "exchange-blocked or invalid portfolio holding"
     );
@@ -262,7 +262,7 @@ fn verify_portfolio_blocked_units(
         .map(Quotation::decimal)
         .transpose()?
         .unwrap_or(Decimal::ZERO);
-    ensure!(
+    anyhow::ensure!(
         observed == Decimal::from(expected),
         "portfolio and Positions blocked units disagree"
     );
@@ -278,11 +278,11 @@ pub(crate) fn decode(
 ) -> anyhow::Result<AccountObservation> {
     let p: Positions = serde_json::from_value(positions)?;
     let f: Portfolio = serde_json::from_value(portfolio)?;
-    ensure!(
+    anyhow::ensure!(
         p.account_id == account && f.account_id == account,
         "broker account echo mismatch"
     );
-    ensure!(
+    anyhow::ensure!(
         !p.limits_loading_in_progress && f.virtual_positions.is_empty(),
         "incomplete limits or virtual positions"
     );
@@ -291,7 +291,7 @@ pub(crate) fn decode(
     let mut position_ids = HashSet::new();
 
     for item in verified {
-        ensure!(
+        anyhow::ensure!(
             by_uid
                 .insert(item.manifest.mapping.uid.as_str(), item)
                 .is_none()
@@ -318,18 +318,18 @@ pub(crate) fn decode(
             let family = item.manifest.family;
             let expected = matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
                 .then_some(family);
-            ensure!(
+            anyhow::ensure!(
                 item.manifest.position_uid == row.position_uid
                     && expected == derivative_family
                     && (row.instrument_type.is_empty()
                         || row.instrument_type == family_name(family)),
                 "holding identity or family mismatch"
             );
-            ensure!(
+            anyhow::ensure!(
                 !row.exchange_blocked,
                 "exchange-blocked holding requires explicit handling"
             );
-            ensure!(
+            anyhow::ensure!(
                 seen_uid.insert(row.instrument_uid.clone())
                     && seen_position.insert(row.position_uid.clone()),
                 "duplicate broker holding"
@@ -337,7 +337,7 @@ pub(crate) fn decode(
             // Proto3 JSON permits omission of zero scalar fields.
             let unblocked = row.balance.as_ref().map(integer).transpose()?.unwrap_or(0);
             let blocked = row.blocked.as_ref().map(integer).transpose()?.unwrap_or(0);
-            ensure!(blocked >= 0, "negative blocked holding");
+            anyhow::ensure!(blocked >= 0, "negative blocked holding");
             let quantity = unblocked
                 .checked_add(blocked)
                 .context("holding quantity overflow")?;
@@ -361,7 +361,7 @@ pub(crate) fn decode(
         value
             .map(|row| {
                 let amount = row.exact()?;
-                ensure!(
+                anyhow::ensure!(
                     amount.currency == Currency::RUB(),
                     "non-RUB futures margin observation"
                 );
@@ -382,7 +382,7 @@ pub(crate) fn decode(
     };
 
     for row in f.positions {
-        ensure!(
+        anyhow::ensure!(
             !row.instrument_uid.is_empty()
                 && !row.position_uid.is_empty()
                 && portfolio_uids.insert(row.instrument_uid.clone())
@@ -418,7 +418,7 @@ pub(crate) fn decode(
                         .checked_add(reserve.amount_nanos)
                         .context("broker recovery wallet total overflow")?
                 };
-                ensure!(
+                anyhow::ensure!(
                     !row.blocked
                         && !rub_reservation_matched
                         && row.ticker == "RUB000UTSTOM"
@@ -430,7 +430,7 @@ pub(crate) fn decode(
                 );
                 rub_reservation_matched = true;
             }
-            ensure!(
+            anyhow::ensure!(
                 !seen_uid.contains(&row.instrument_uid)
                     && !seen_position.contains(&row.position_uid),
                 "portfolio currency conflicts with security inventory"
@@ -447,7 +447,7 @@ pub(crate) fn decode(
             let item = by_uid
                 .get(row.instrument_uid.as_str())
                 .context("unmapped portfolio row")?;
-            ensure!(
+            anyhow::ensure!(
                 h.blocked == 0
                     || matches!(
                         item.manifest.family,
@@ -456,7 +456,7 @@ pub(crate) fn decode(
                 "encumbered non-spot holdings unsupported"
             );
             verify_portfolio_blocked_units(row.blocked, row.blocked_lots.as_ref(), h.blocked)?;
-            ensure!(
+            anyhow::ensure!(
                 row.position_uid == h.position_uid
                     && quantity == Decimal::from(h.quantity)
                     && row.instrument_type == family_name(item.manifest.family),
@@ -471,7 +471,7 @@ pub(crate) fn decode(
     }
 
     for h in &holdings {
-        ensure!(
+        anyhow::ensure!(
             h.quantity == 0 || portfolio_uids.contains(&h.uid),
             "nonzero holding absent from portfolio"
         );
@@ -501,7 +501,7 @@ impl AccountObservation {
         max_age_ns: u64,
         max_rpc_ns: u64,
     ) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             max_age_ns > 0 && max_rpc_ns > 0,
             "explicit observation budget required"
         );
@@ -514,14 +514,14 @@ impl AccountObservation {
         ] {
             w.validate(as_of, max_age_ns, max_rpc_ns)?;
         }
-        ensure!(
+        anyhow::ensure!(
             self.account == later.account
                 && self.positions_window.received_at <= self.portfolio_window.started_at
                 && self.portfolio_window.received_at <= later.positions_window.started_at
                 && later.positions_window.received_at <= later.portfolio_window.started_at,
             "account observation scope or chronology mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             self.holdings == later.holdings
                 && self.money == later.money
                 && self.blocked_money == later.blocked_money
@@ -544,7 +544,7 @@ impl AccountObservation {
             .filter(|(_, q)| !q.is_zero())
             .map(|(id, q)| (*id, *q))
             .collect();
-        ensure!(
+        anyhow::ensure!(
             observed == local,
             "native and broker position quantities disagree"
         );
@@ -555,11 +555,11 @@ impl AccountObservation {
         let [free] = self.money.as_slice() else {
             anyhow::bail!("one explicit RUB recovery wallet required");
         };
-        ensure!(
+        anyhow::ensure!(
             free.currency.code.as_str() == "RUB" && free.amount_nanos >= 0,
             "invalid free recovery wallet"
         );
-        ensure!(
+        anyhow::ensure!(
             self.blocked_money.len() <= 1
                 && self
                     .blocked_money
@@ -578,7 +578,7 @@ impl AccountObservation {
         history_total: i128,
     ) -> anyhow::Result<AccountBalance> {
         let (free, locked) = self.recovery_cash_components()?;
-        ensure!(
+        anyhow::ensure!(
             free.amount_nanos.checked_add(locked) == Some(history_total),
             "historical cash disagrees with broker balance"
         );
@@ -633,13 +633,13 @@ impl WithdrawalObservation {
         max_age_ns: u64,
     ) -> anyhow::Result<i128> {
         self.window.validate(at, max_age_ns, max_age_ns)?;
-        ensure!(
+        anyhow::ensure!(
             inventory.portfolio_window.received_at <= self.window.started_at,
             "futures guarantee observation predates portfolio"
         );
         let rub = Currency::RUB();
         let blocked = |rows: &[ExactMoney]| -> anyhow::Result<i128> {
-            ensure!(
+            anyhow::ensure!(
                 rows.len() <= 1
                     && rows
                         .iter()
@@ -649,7 +649,7 @@ impl WithdrawalObservation {
             Ok(rows.first().map_or(0, |row| row.amount_nanos))
         };
         let amount = blocked(&inventory.blocked_money)?;
-        ensure!(
+        anyhow::ensure!(
             self.money == inventory.money
                 && blocked(&self.blocked)? == amount
                 && blocked(&self.guarantee)? == amount,
@@ -672,7 +672,7 @@ pub(crate) fn verify_recovery_wallet_components(
     before.verify_convergence(after, as_of, max_age_ns, max_age_ns)?;
     left.window.validate(as_of, max_age_ns, max_age_ns)?;
     right.window.validate(as_of, max_age_ns, max_age_ns)?;
-    ensure!(
+    anyhow::ensure!(
         before.portfolio_window.received_at <= left.window.started_at
             && left.window.received_at <= after.positions_window.started_at
             && after.portfolio_window.received_at <= right.window.started_at,
@@ -689,12 +689,12 @@ pub(crate) fn verify_recovery_wallet_components(
             .checked_add(expected)
             .context("broker recovery wallet total overflow")?,
     };
-    ensure!(
+    anyhow::ensure!(
         left.money == [total] && right.money == [total],
         "Positions and WithdrawLimits recovery totals disagree"
     );
     let blocked = |rows: &[ExactMoney]| -> anyhow::Result<i128> {
-        ensure!(
+        anyhow::ensure!(
             rows.len() <= 1
                 && rows
                     .iter()
@@ -703,11 +703,11 @@ pub(crate) fn verify_recovery_wallet_components(
         );
         Ok(rows.first().map_or(0, |m| m.amount_nanos))
     };
-    ensure!(
+    anyhow::ensure!(
         blocked(&left.blocked)? == expected && blocked(&right.blocked)? == expected,
         "Positions and WithdrawLimits blocked money disagree"
     );
-    ensure!(
+    anyhow::ensure!(
         blocked(&left.guarantee)? == 0 && blocked(&right.guarantee)? == 0,
         "futures guarantee encumbrance unsupported in spot recovery"
     );
@@ -725,7 +725,7 @@ pub(crate) fn empty_cash_balance(
     as_of: UnixNanos,
     max_age_ns: u64,
 ) -> anyhow::Result<AccountBalance> {
-    ensure!(
+    anyhow::ensure!(
         after
             .holdings
             .iter()
@@ -747,33 +747,33 @@ pub(crate) fn unencumbered_cash_balance(
     before.verify_convergence(after, as_of, max_age_ns, max_age_ns)?;
     left.window.validate(as_of, max_age_ns, max_age_ns)?;
     right.window.validate(as_of, max_age_ns, max_age_ns)?;
-    ensure!(
+    anyhow::ensure!(
         before.portfolio_window.received_at <= left.window.started_at
             && left.window.received_at <= after.positions_window.started_at
             && after.portfolio_window.received_at <= right.window.started_at,
         "withdrawal/account observations out of order"
     );
-    ensure!(
+    anyhow::ensure!(
         after
             .holdings
             .iter()
             .all(|h| h.quantity >= 0 && h.blocked == 0 && h.unblocked == h.quantity),
         "short or encumbered holdings unsupported"
     );
-    ensure!(
+    anyhow::ensure!(
         after
             .currency_rows
             .iter()
             .all(|row| row.quantity >= Decimal::ZERO),
         "negative reported portfolio currency quantity"
     );
-    ensure!(
+    anyhow::ensure!(
         after.money.len() == 1
             && after.money[0].currency.code.as_str() == "RUB"
             && after.money[0].amount_nanos >= 0,
         "one explicit nonnegative RUB wallet required"
     );
-    ensure!(
+    anyhow::ensure!(
         left.money == after.money && right.money == after.money,
         "Positions and WithdrawLimits money disagree"
     );
@@ -786,7 +786,7 @@ pub(crate) fn unencumbered_cash_balance(
         &right.blocked,
         &right.guarantee,
     ] {
-        ensure!(
+        anyhow::ensure!(
             blocks
                 .iter()
                 .all(|m| m.currency == currency && m.amount_nanos == 0),
@@ -795,7 +795,7 @@ pub(crate) fn unencumbered_cash_balance(
     }
     let amount = Decimal::try_from_i128_with_scale(after.money[0].amount_nanos, 9)?;
     let money = Money::from_decimal_exact(amount, currency)?;
-    ensure!(
+    anyhow::ensure!(
         money.as_decimal() == amount,
         "cash amount not exactly representable"
     );
@@ -869,7 +869,7 @@ impl TBankClient {
                 json!({"accountId":account,"status":"STOP_ORDER_STATUS_ACTIVE"}),
             )
             .await?;
-        ensure!(
+        anyhow::ensure!(
             raw.is_object()
                 && raw
                     .get("stopOrders")

@@ -47,7 +47,7 @@ use nautilus_common::{
 use nautilus_core::{DurationNanos, Params, UUID4};
 use nautilus_execution::order_manager::OrderManagerAction;
 use nautilus_model::{
-    enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    enums::{InstrumentClass, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
         OrderDeniedCode, OrderDeniedReason, OrderEmulated, OrderEventAny, OrderExpired,
@@ -2470,9 +2470,7 @@ where
     let is_bond = core
         .cache_ref()
         .instrument(&order.instrument_id())
-        .is_some_and(|instrument| {
-            instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond
-        });
+        .is_some_and(|instrument| instrument.instrument_class() == InstrumentClass::Bond);
     anyhow::ensure!(
         !is_bond || (order.emulation_trigger().is_none() && order.exec_algorithm_id().is_none()),
         "bond strategy orders cannot use generic emulation or execution algorithms"

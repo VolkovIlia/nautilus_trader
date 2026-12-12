@@ -12,9 +12,9 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
-
-
-"""One-lot LiveNode sandbox verification with a restart between buy and sell."""
+"""
+One-lot LiveNode sandbox verification with a restart between buy and sell.
+"""
 
 import argparse
 import asyncio
@@ -30,6 +30,7 @@ from decimal import ROUND_CEILING
 from decimal import ROUND_FLOOR
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 from sandbox_reference_cycle import SAMPLES
 from sandbox_reference_cycle import Sandbox
@@ -44,6 +45,7 @@ from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
+from nautilus_trader.adapters.russian import TBankVerifiedInstrument
 from nautilus_trader.adapters.russian import verify_tbank_sandbox_instrument
 from nautilus_trader.common import Environment
 from nautilus_trader.infrastructure import PostgresCacheConfig
@@ -53,7 +55,9 @@ from nautilus_trader.model import BarType
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import OrderDenied
 from nautilus_trader.model import OrderFilled
+from nautilus_trader.model import OrderRejected
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
@@ -66,7 +70,10 @@ DATA = ClientId("TBANK")
 EXEC = ClientId("TBANK_SANDBOX_EXECUTION")
 
 
-def initialize(api, out, kind, ticker):
+def initialize(api, out, kind, ticker) -> None:
+    """
+    Create the scoped sandbox account and persist its instrument reference data.
+    """
     method, board, default, _ = SAMPLES[kind]
     ticker = ticker or default
     instrument = api.read(
@@ -106,7 +113,10 @@ def initialize(api, out, kind, ticker):
     snapshot(api, out, account, "opening")
 
 
-def bond_reference(api, out, label):
+def bond_reference(api, out, label) -> None:
+    """
+    Capture the broker coupon schedule and accrued interest.
+    """
     instrument = load(out, "instrument")["uid"]
     now = datetime.now(UTC)
 
@@ -127,7 +137,14 @@ def bond_reference(api, out, label):
 
 
 class ClassCycle(Strategy):
-    def configure(self, account, instrument, lot, phase, handle, observed_order, wait_secs):
+    """
+    Run one native sandbox phase for an instrument class.
+    """
+
+    def configure(self, account, instrument, lot, phase, handle, observed_order, wait_secs) -> None:
+        """
+        Set the scoped account, order size and requested execution phase.
+        """
         self.account = account
         self.instrument = instrument
         self.lot = lot
@@ -139,12 +156,17 @@ class ClassCycle(Strategy):
         self.fill = None
         self.result = None
 
-    def on_start(self):
+    def on_start(self) -> None:
+        """
+        Start observing recovered state or subscribe for a fresh order.
+        """
         if self.phase in {"restart", "reconcile"} or self.observed_order is not None:
             if self.observed_order is not None:
                 order = self.cache.order(self.observed_order)
+                if order is None:
+                    raise RuntimeError("retained order is unavailable after reconciliation")
                 events = order.events() if callable(order.events) else order.events
-                (self.fill,) = [event for event in events if isinstance(event, OrderFilled)]
+                (self.fill,) = (event for event in events if isinstance(event, OrderFilled))
 
             if self.wait_secs:
                 self.clock.set_timer(
@@ -155,20 +177,32 @@ class ClassCycle(Strategy):
             else:
                 self.finish()
         else:
-            self.opening_event = self.cache.account(self.account).last_event.event_id
+            account = self.cache.account(self.account)
+            if account is None:
+                raise RuntimeError("scoped account is unavailable after reconciliation")
+            self.opening_event = account.last_event.event_id
             self.subscribe_quotes(self.instrument, client_id=DATA)
             self.request_book_snapshot(self.instrument, depth=10, client_id=DATA)
             self.next_book_request = time.monotonic() + 8
             self.clock.set_timer("check-class-fill", timedelta(seconds=1), callback=self.on_timer)
 
-    def on_stop(self):
+    def on_stop(self) -> None:
+        """
+        Unsubscribe from prices after an execution phase.
+        """
         if self.phase not in {"restart", "reconcile"} and self.observed_order is None:
             self.unsubscribe_quotes(self.instrument, client_id=DATA)
 
-    def on_lifecycle_timer(self, _):
+    def on_lifecycle_timer(self, _) -> None:
+        """
+        Capture account state after the lifecycle observation window.
+        """
         self.finish()
 
-    def quantity(self):
+    def quantity(self) -> Decimal:
+        """
+        Return the signed position for the scoped account and instrument.
+        """
         return sum(
             (
                 position.signed_qty
@@ -180,13 +214,22 @@ class ClassCycle(Strategy):
             Decimal(0),
         )
 
-    def on_quote(self, quote):
+    def on_quote(self, quote) -> None:
+        """
+        Evaluate the best bid and ask from a quote.
+        """
         self.on_prices(quote.bid_price, quote.ask_price, quote.ts_event)
 
-    def on_book(self, book):
+    def on_book(self, book) -> None:
+        """
+        Evaluate the best bid and ask from a book snapshot.
+        """
         self.on_prices(book.best_bid_price(), book.best_ask_price(), book.ts_last)
 
-    def on_prices(self, bid, ask, ts_event):
+    def on_prices(self, bid, ask, ts_event) -> None:
+        """
+        Submit the phase order when a fresh price and expected position are available.
+        """
         if (
             self.intent is not None
             or bid is None
@@ -198,7 +241,10 @@ class ClassCycle(Strategy):
         if self.quantity() != (Decimal(0) if buy else self.lot.as_decimal()):
             return
         top = ask if buy else bid
-        tick = self.cache.instrument(self.instrument).price_increment.as_decimal()
+        instrument = self.cache.instrument(self.instrument)
+        if instrument is None:
+            raise RuntimeError("scoped instrument is missing from the native cache")
+        tick = instrument.price_increment.as_decimal()
         limit = top.as_decimal() * (Decimal("1.001") if buy else Decimal("0.999"))
         raw_ticks = (limit / tick).to_integral_value(rounding=ROUND_CEILING if buy else ROUND_FLOOR)
         price = Price.from_str(format(raw_ticks * tick, "f"))
@@ -213,25 +259,40 @@ class ClassCycle(Strategy):
         print("NATIVE_SUBMIT", self.phase, self.intent, price, flush=True)
         self.submit_order(order, client_id=EXEC)
 
-    def on_order_filled(self, event):
+    def on_order_filled(self, event) -> None:
+        """
+        Retain the fill belonging to this phase.
+        """
         if event.client_order_id == self.intent:
             print("NATIVE_FILL", event, flush=True)
             self.fill = event
 
-    def on_order_denied(self, event):
+    def on_order_denied(self, event: OrderDenied | OrderRejected) -> None:
+        """
+        Stop if the phase order is denied or rejected.
+        """
         if event.client_order_id == self.intent:
             print("NATIVE_DENIED", event, flush=True)
             self.handle.stop()
 
-    def on_order_rejected(self, event):
+    def on_order_rejected(self, event) -> None:
+        """
+        Stop if the broker rejects the phase order.
+        """
         self.on_order_denied(event)
 
-    def on_order_canceled(self, event):
+    def on_order_canceled(self, event) -> None:
+        """
+        Stop when the phase order cancels without a fill.
+        """
         if event.client_order_id == self.intent and self.fill is None:
             print("NATIVE_CANCELLED", event, flush=True)
             self.handle.stop()
 
-    def on_timer(self, _):
+    def on_timer(self, _) -> None:
+        """
+        Refresh missing prices and wait for the account update after a fill.
+        """
         if self.intent is None and time.monotonic() >= self.next_book_request:
             self.request_book_snapshot(self.instrument, depth=10, client_id=DATA)
             self.next_book_request = time.monotonic() + 8
@@ -241,7 +302,10 @@ class ClassCycle(Strategy):
             if account is not None and account.last_event.event_id != self.opening_event:
                 self.finish()
 
-    def finish(self):
+    def finish(self) -> None:
+        """
+        Record the native position, money and lifecycle evidence before stopping.
+        """
         account = self.cache.account(self.account)
         if account is None:
             return
@@ -277,21 +341,32 @@ class ClassCycle(Strategy):
         self.handle.stop()
 
 
-def run_live(out, token, postgres, phase, observe, wait_secs=0):
+def run_live(out, token, postgres, phase, observe, wait_secs=0) -> dict[str, Any] | None:
+    """
+    Run the sandbox node for one execution or reconciliation phase.
+    """
     manifest = load(out, "manifest")
     mapping = manifest["mapping"]
     terms = json.dumps(load(out, "terms"))
     account = load(out, "account")["accountId"]
     scenario = load(out, "scenario")
 
-    async def verify():
+    async def verify() -> TBankVerifiedInstrument:
+        """
+        Verify the instrument against the sandbox before starting the node.
+        """
         return await verify_tbank_sandbox_instrument(token, json.dumps(manifest), terms, 12)
 
     verified = asyncio.run(verify())
     journal = out / "orders.journal"
 
     execution = TBankSandboxExecutionClientConfig(
-        account, token, journal, [verified], terms, timeout_secs=12
+        account,
+        token,
+        journal,
+        [verified],
+        terms,
+        timeout_secs=12,
     )
 
     if not journal.exists():
@@ -369,14 +444,15 @@ def run_live(out, token, postgres, phase, observe, wait_secs=0):
     return strategy.result
 
 
-def audit(out, phase, native, label=None):
-    label = label or phase
-    manifest = load(out, "manifest")
-    kind = load(out, "scenario")["kind"]
-    mapping = manifest["mapping"]
+def _audit_account(
+    out: Path,
+    phase: str,
+    label: str,
+    kind: str,
+    native: dict[str, Any],
+) -> None:
+    mapping = load(out, "manifest")["mapping"]
     positions = load(out, f"{label}-positions")
-    if native is None or load(out, f"{label}-orders").get("orders"):
-        raise RuntimeError("missing terminal native state or active broker orders")
     broker_money = {
         item["currency"].upper(): exact(item) for item in positions["money"] if exact(item)
     }
@@ -437,6 +513,69 @@ def audit(out, phase, native, label=None):
             ):
                 raise RuntimeError("native variation margin differs from broker")
 
+
+def _audit_lifecycle(operations: list[dict[str, Any]], native: dict[str, Any]) -> None:
+    by_id = {op["id"]: op for op in operations}
+    by_trade = {
+        trade["num"]: row
+        for row in operations
+        for trade in row.get("tradesInfo", {}).get("trades", [])
+    }
+
+    for key, evidence in native.get("tbank.lifecycle.v1", {}).items():
+        source, identity = key.split(":", 1)
+        if source == "trade":
+            row = by_trade[identity]
+            if exact(row["accruedInt"]).scaleb(9) != Decimal(
+                evidence["accrued_interest_nanos"],
+            ) or exact(row["payment"]).scaleb(9) != Decimal(evidence["dirty_payment_nanos"]):
+                raise RuntimeError("recorded bond acquisition or sale differs from broker")
+        else:
+            row = by_id[identity]
+            if row["type"] != evidence["type"] or exact(row["payment"]).scaleb(9) != Decimal(
+                evidence["amount_nanos"],
+            ):
+                raise RuntimeError("recorded lifecycle posting differs from broker")
+
+
+def _audit_fills(
+    out: Path,
+    kind: str,
+    fills: list[dict[str, Any]],
+    operations: list[dict[str, Any]],
+) -> None:
+    for fill in fills:
+        (trade,) = (op for op in operations if op["id"] == fill["venue_order"])
+        (execution,) = trade["tradesInfo"]["trades"]
+        wire = exact(execution["price"])
+        if kind == "bond":
+            wire = wire * 100 / exact(load(out, "instrument")["nominal"])
+
+        if execution["num"] != fill["trade"] or (
+            Decimal(execution["quantity"]),
+            wire,
+        ) != (Decimal(fill["quantity"]), Decimal(fill["price"])):
+            raise RuntimeError("native trade identity or economics differ from executed operation")
+        (fee,) = (
+            op
+            for op in operations
+            if op.get("parentOperationId") == trade["id"]
+            and op["type"] == "OPERATION_TYPE_BROKER_FEE"
+        )
+
+        if -exact(fee["payment"]) != Decimal(fill["fee"]):
+            raise RuntimeError("native fill commission differs from broker debit")
+
+
+def audit(out, phase, native, label=None) -> None:
+    """
+    Compare the native account, fills and lifecycle evidence to the broker.
+    """
+    label = label or phase
+    kind = load(out, "scenario")["kind"]
+    if native is None or load(out, f"{label}-orders").get("orders"):
+        raise RuntimeError("missing terminal native state or active broker orders")
+    _audit_account(out, phase, label, kind, native)
     if phase in {"restart", "reconcile"}:
         if native["fill"] is not None:
             raise RuntimeError("unexpected new fill during restart")
@@ -454,53 +593,16 @@ def audit(out, phase, native, label=None):
     operations = load(out, f"{label}-operations")
     if operations.get("hasNext"):
         raise RuntimeError("recorded operations are incomplete")
-    by_id = {op["id"]: op for op in operations["items"]}
-    by_trade = {
-        trade["num"]: row
-        for row in operations["items"]
-        for trade in row.get("tradesInfo", {}).get("trades", [])
-    }
+    _audit_lifecycle(operations["items"], native)
 
-    for key, evidence in native.get("tbank.lifecycle.v1", {}).items():
-        source, identity = key.split(":", 1)
-        if source == "trade":
-            row = by_trade[identity]
-            if exact(row["accruedInt"]).scaleb(9) != Decimal(
-                evidence["accrued_interest_nanos"]
-            ) or exact(row["payment"]).scaleb(9) != Decimal(evidence["dirty_payment_nanos"]):
-                raise RuntimeError("recorded bond acquisition or sale differs from broker")
-        else:
-            row = by_id[identity]
-            if row["type"] != evidence["type"] or exact(row["payment"]).scaleb(9) != Decimal(
-                evidence["amount_nanos"]
-            ):
-                raise RuntimeError("recorded lifecycle posting differs from broker")
-
-    for fill in fills:
-        (trade,) = [op for op in operations["items"] if op["id"] == fill["venue_order"]]
-        (execution,) = trade["tradesInfo"]["trades"]
-        wire = exact(execution["price"])
-        if kind == "bond":
-            wire = wire * 100 / exact(load(out, "instrument")["nominal"])
-
-        if execution["num"] != fill["trade"] or (
-            Decimal(execution["quantity"]),
-            wire,
-        ) != (Decimal(fill["quantity"]), Decimal(fill["price"])):
-            raise RuntimeError("native trade identity or economics differ from executed operation")
-        (fee,) = [
-            op
-            for op in operations["items"]
-            if op.get("parentOperationId") == trade["id"]
-            and op["type"] == "OPERATION_TYPE_BROKER_FEE"
-        ]
-
-        if -exact(fee["payment"]) != Decimal(fill["fee"]):
-            raise RuntimeError("native fill commission differs from broker debit")
+    _audit_fills(out, kind, fills, operations["items"])
     print(json.dumps({"phase": phase, **native}), flush=True)
 
 
-def main():
+def main() -> None:
+    """
+    Parse and dispatch instrument class verification commands.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("init", "buy", "sell", "restart", "reconcile", "replay"))
     parser.add_argument("output", type=Path)

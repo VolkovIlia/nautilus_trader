@@ -69,8 +69,8 @@ impl ExecutionFeeCorrectionDraft {
     /// Validate bounded, unique, canonical trade changes.
     ///
     /// # Errors
-    /// Rejects invalid digests, empty or duplicate changes, currency changes
-    /// and unchanged fees.
+    /// Returns an error if it encounters invalid digests, empty or duplicate changes, currency
+    /// changes and unchanged fees.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.evidence_sha256.len() == 64
@@ -213,7 +213,7 @@ impl FillCommission {
     /// Older or weaker authority is ignored, never used to downgrade a fee.
     ///
     /// # Errors
-    /// Rejects currency changes and conflicting final commissions.
+    /// Returns an error if it encounters currency changes and conflicting final commissions.
     pub fn advances_to(self, new: Self) -> anyhow::Result<bool> {
         use FillCommission::{Final, Provisional, Unknown};
 
@@ -280,7 +280,8 @@ impl ExecutionFillFact {
     /// Validate execution facts without requiring financial finality.
     ///
     /// # Errors
-    /// Rejects empty execution quantity or inconsistent observation clocks.
+    /// Returns an error if it encounters empty execution quantity or inconsistent observation
+    /// clocks.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.last_qty.non_zero(), "zero execution quantity");
         anyhow::ensure!(
@@ -293,7 +294,7 @@ impl ExecutionFillFact {
     /// Legacy reports are authoritative and cannot carry an unknown fee.
     ///
     /// # Errors
-    /// Rejects an invalid execution fact or nonfinal commission.
+    /// Returns an error if it encounters an invalid execution fact or nonfinal commission.
     pub fn into_final_report(self) -> anyhow::Result<FillReport> {
         self.validate()?;
         let FillCommission::Final(commission) = self.commission else {
@@ -340,8 +341,8 @@ impl ExecutionFeeCorrectionFact {
     /// No record can be published before the entire correction is durable.
     ///
     /// # Errors
-    /// Rejects missing or extra facts, inconsistent identities, changed final
-    /// fee predecessors, invalid clocks and invalid correction drafts.
+    /// Returns an error if it encounters missing or extra facts, inconsistent identities, changed
+    /// final fee predecessors, invalid clocks and invalid correction drafts.
     pub fn prepare_batch(
         draft: &ExecutionFeeCorrectionDraft,
         originals: &[ExecutionFillFact],
@@ -395,7 +396,8 @@ impl ExecutionFeeCorrectionFact {
     /// Original facts must still be checked against their independent index.
     ///
     /// # Errors
-    /// Rejects empty, partial, reordered or conflicting correction batches.
+    /// Returns an error if it encounters empty, partial, reordered or conflicting correction
+    /// batches.
     pub fn verify_draft_batch(
         draft: &ExecutionFeeCorrectionDraft,
         records: &[Self],
@@ -424,7 +426,7 @@ impl ExecutionFeeCorrectionFact {
     /// independently check the durable batch and matching account receipt.
     ///
     /// # Errors
-    /// Rejects identity, fee, timestamp and evidence inconsistencies.
+    /// Returns an error if it encounters identity, fee, timestamp and evidence inconsistencies.
     pub fn validate_against(
         &self,
         source: ClientId,
@@ -467,7 +469,7 @@ impl ExecutionFeeCorrectionFact {
     /// Never route this as a newly observed execution or ordinary fee upgrade.
     ///
     /// # Errors
-    /// Rejects an invalid or foreign original observation.
+    /// Returns an error if it encounters an invalid or foreign original observation.
     pub fn financial_projection(
         &self,
         source: ClientId,

@@ -2,9 +2,9 @@
 //! Protocol: RussianInvestments/investAPI@3eaf23a25f598fe483c913184acdbd9132bc68d2.
 //! No stable venue trade IDs are supplied by the public trade stream.
 
-use std::time::Duration;
+use std::{fmt::Debug, time::Duration};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_model::data::Bar;
@@ -186,11 +186,11 @@ pub(crate) fn interval(minutes: usize) -> anyhow::Result<i32> {
 }
 fn decimal(q: Option<wire::Quotation>) -> anyhow::Result<Decimal> {
     let q = q.context("missing quotation")?;
-    ensure!(
+    anyhow::ensure!(
         (-999_999_999..=999_999_999).contains(&q.nano),
         "invalid quotation nano"
     );
-    ensure!(
+    anyhow::ensure!(
         q.units == 0 || q.nano == 0 || (q.units > 0) == (q.nano > 0),
         "mixed-sign quotation"
     );
@@ -223,7 +223,7 @@ impl Selection {
         match self {
             Self::Candles(mapping, uid) => {
                 crate::common::segment(uid)?;
-                ensure!(
+                anyhow::ensure!(
                     mapping.volume_multiplier.fract().is_zero(),
                     "lot size must be integral"
                 );
@@ -280,7 +280,7 @@ impl Gate {
         }
     }
     fn acknowledge(&mut self, stream_id: String, subscription_id: String) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.identity.is_none() && !stream_id.is_empty() && !subscription_id.is_empty(),
             "invalid or duplicate acknowledgement"
         );
@@ -295,7 +295,7 @@ impl Gate {
         response: wire::Response,
         received: UnixNanos,
     ) -> anyhow::Result<Option<MarketObservation>> {
-        ensure!(!self.failed, "stream already invalidated");
+        anyhow::ensure!(!self.failed, "stream already invalidated");
         let result = self.inner(response, received);
         if result.is_err() {
             self.failed = true;
@@ -313,7 +313,7 @@ impl Gate {
             + usize::from(r.candle.is_some())
             + usize::from(r.trade.is_some())
             + usize::from(r.ping.is_some());
-        ensure!(count == 1, "unexpected or ambiguous stream response");
+        anyhow::ensure!(count == 1, "unexpected or ambiguous stream response");
 
         if r.ping.is_some() {
             return Ok(None);
@@ -322,7 +322,7 @@ impl Gate {
         match &self.selection {
             Selection::Candles(mapping, uid) => {
                 if let Some(mut ack) = r.candle_ack {
-                    ensure!(
+                    anyhow::ensure!(
                         ack.subscriptions.len() == 1,
                         "unexpected candle acknowledgement"
                     );
@@ -330,7 +330,7 @@ impl Gate {
                         .subscriptions
                         .pop()
                         .context("missing candle acknowledgement")?;
-                    ensure!(
+                    anyhow::ensure!(
                         a.uid == *uid
                             && a.interval == interval(mapping.minutes()?)?
                             && a.waiting_close
@@ -342,13 +342,13 @@ impl Gate {
                     self.acknowledge(a.stream_id, a.subscription_id)?;
                     return Ok(None);
                 }
-                ensure!(
+                anyhow::ensure!(
                     self.identity.is_some(),
                     "candle arrived before acknowledgement"
                 );
                 let c = r.candle.context("unexpected candle stream payload")?;
                 let minutes = mapping.minutes()?;
-                ensure!(
+                anyhow::ensure!(
                     c.uid == *uid
                         && c.source == EXCHANGE
                         && c.interval == interval(minutes)?
@@ -364,7 +364,7 @@ impl Gate {
                     .checked_add(duration)
                     .context("candle end overflow")?;
                 let trade = timestamp(c.last_trade.context("missing candle last trade")?)?;
-                ensure!(
+                anyhow::ensure!(
                     start.as_u64() > 0
                         && trade >= start
                         && trade.as_u64() < end
@@ -382,7 +382,7 @@ impl Gate {
                     Timestamp::from_nanosecond(i128::from(end))?,
                     received,
                 )?;
-                ensure!(
+                anyhow::ensure!(
                     self.last.is_none_or(|last| bar.ts_event > last),
                     "duplicate or regressed candle"
                 );
@@ -391,7 +391,7 @@ impl Gate {
             }
             Selection::Trades(mapping) => {
                 if let Some(mut ack) = r.trade_ack {
-                    ensure!(
+                    anyhow::ensure!(
                         ack.source == EXCHANGE && ack.subscriptions.len() == 1,
                         "unexpected trade acknowledgement"
                     );
@@ -400,22 +400,22 @@ impl Gate {
                         .pop()
                         .context("missing trade acknowledgement")?;
                     mapping.identity(&a.uid)?;
-                    ensure!(
+                    anyhow::ensure!(
                         a.status == 1 && a.action == 1 && !a.with_open_interest,
                         "trade acknowledgement mismatch"
                     );
                     self.acknowledge(a.stream_id, a.subscription_id)?;
                     return Ok(None);
                 }
-                ensure!(
+                anyhow::ensure!(
                     self.identity.is_some(),
                     "trade arrived before acknowledgement"
                 );
                 let trade = r.trade.context("unexpected trade stream payload")?;
                 mapping.identity(&trade.uid)?;
-                ensure!(trade.source == EXCHANGE, "non-exchange trade");
+                anyhow::ensure!(trade.source == EXCHANGE, "non-exchange trade");
                 let ts_event = timestamp(trade.time.context("missing trade timestamp")?)?;
-                ensure!(
+                anyhow::ensure!(
                     ts_event.as_u64() > 0
                         && ts_event <= received
                         && self.last.is_none_or(|last| ts_event >= last),
@@ -447,9 +447,9 @@ pub struct MarketStream {
     gate: Gate,
     timeout: Duration,
 }
-impl std::fmt::Debug for MarketStream {
+impl Debug for MarketStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MarketStream")
+        f.debug_struct(stringify!(MarketStream))
             .field("gate", &self.gate)
             .finish_non_exhaustive()
     }
@@ -461,7 +461,7 @@ impl MarketStream {
         selection: Selection,
         timeout_secs: u64,
     ) -> anyhow::Result<Self> {
-        ensure!((1..=120).contains(&timeout_secs), "invalid stream timeout");
+        anyhow::ensure!((1..=120).contains(&timeout_secs), "invalid stream timeout");
         let timeout = Duration::from_secs(timeout_secs);
         let stream = open_stream(environment, token, selection.request()?, timeout).await?;
         Ok(Self {
@@ -501,7 +501,7 @@ impl MarketStream {
     }
     /// Read the next observation; pings do not extend the wait.
     pub async fn next_observation(&mut self) -> anyhow::Result<MarketObservation> {
-        ensure!(!self.gate.failed, "stream already invalidated");
+        anyhow::ensure!(!self.gate.failed, "stream already invalidated");
         let result = self.read_observation().await;
         if result.is_err() {
             self.gate.failed = true;

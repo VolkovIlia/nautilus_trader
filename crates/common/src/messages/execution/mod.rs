@@ -28,7 +28,9 @@ use std::fmt::Display;
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     identifiers::{ClientId, InstrumentId, StrategyId},
-    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{
+        ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
+    },
 };
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
@@ -54,14 +56,14 @@ pub const PARAMS_CLOSE_POSITION: &str = "close_position";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionFactBatch {
     pub client_id: ClientId,
-    pub facts: Vec<nautilus_model::reports::ExecutionFillFact>,
+    pub facts: Vec<ExecutionFillFact>,
 }
 
 impl ExecutionFactBatch {
     /// Validate a bounded batch with unique account/instrument/trade identities.
     ///
     /// # Errors
-    /// Rejects invalid facts and duplicate trade identities.
+    /// Returns an error if it encounters invalid facts and duplicate trade identities.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.facts.is_empty() && self.facts.len() <= 4096,

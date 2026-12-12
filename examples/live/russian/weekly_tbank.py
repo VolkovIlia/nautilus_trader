@@ -12,8 +12,9 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
-
-"""Run the frozen MOEX strategy with journal-backed T-Bank sandbox execution."""
+"""
+Run the frozen MOEX strategy with journal-backed T-Bank sandbox execution.
+"""
 
 import argparse
 import asyncio
@@ -25,6 +26,7 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 from sandbox_reference_cycle import Sandbox
 from sandbox_reference_cycle import exact
@@ -47,12 +49,14 @@ from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
+from nautilus_trader.adapters.russian import TBankVerifiedInstrument
 from nautilus_trader.adapters.russian import verify_tbank_sandbox_instrument
 from nautilus_trader.common import Environment
 from nautilus_trader.infrastructure import PostgresCacheConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveRiskEngineConfig
 from nautilus_trader.model import AccountId
+from nautilus_trader.model import BarType
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderFilled
@@ -64,7 +68,19 @@ EXEC = ClientId("TBANK_SANDBOX_EXECUTION")
 
 
 class WeeklyTBank(WeeklyPaper):
-    def on_start(self):
+    """
+    Run the weekly strategy against the native T-Bank sandbox execution client.
+    """
+
+    phase: str
+    ready: Path
+    test_lots: int
+    halt_marker: Path
+
+    def on_start(self) -> None:
+        """
+        Verify native account recovery before trading or reporting readiness.
+        """
         self.activated = True
 
         if self.phase == "audit":
@@ -85,18 +101,24 @@ class WeeklyTBank(WeeklyPaper):
         )
         super().on_start()
 
-    def on_stop(self):
+    def on_stop(self) -> None:
+        """
+        Release the market subscriptions used for trading.
+        """
         if self.phase != "audit":
             super().on_stop()
 
-    def market_check(self):
+    def market_check(self) -> None:
+        """
+        Enforce sandbox trial sizing and persist any entry halt.
+        """
         if self.phase == "trade":
             if self.denied_orders:
                 self.stop_node()
             else:
                 super().market_check()
             return
-        symbol = self.config.instrument_id
+        symbol = self.weekly_config.instrument_id
 
         if not self.quote_fresh():
             if self.subscribed:
@@ -107,7 +129,10 @@ class WeeklyTBank(WeeklyPaper):
         orders = self.cache.orders(instrument_id=symbol)
         positions = self.cache.positions_open(instrument_id=symbol)
         owned = sum((p.signed_qty for p in positions), Decimal(0))
-        quantity = self.cache.instrument(symbol).lot_size.as_decimal() * self.test_lots
+        instrument = self.cache.instrument(symbol)
+        if instrument is None:
+            raise RuntimeError("sandbox instrument is missing from the native cache")
+        quantity = instrument.lot_size.as_decimal() * self.test_lots
         expected = 0 if self.phase == "buy" else quantity
         target = quantity if self.phase == "buy" else 0
 
@@ -126,7 +151,10 @@ class WeeklyTBank(WeeklyPaper):
         else:
             raise RuntimeError(f"unexpected position or orders before {self.phase} smoke leg")
 
-    def stop_if_cash_settled(self, orders):
+    def stop_if_cash_settled(self, orders) -> None:
+        """
+        Stop the trial once the broker cash snapshot includes the fill.
+        """
         delta = Decimal(0)
 
         for order in orders:
@@ -143,14 +171,20 @@ class WeeklyTBank(WeeklyPaper):
             self.smoke_cash_settled = True
             self.stop_node()
 
-    def on_historical_bars(self, bars):
+    def on_historical_bars(self, bars) -> None:
+        """
+        Process completed candles during the weekly trading phase.
+        """
         super().on_historical_bars(bars)
 
         if self.risk_halted and not self.halt_marker.exists():
             write(self.halt_marker, {"at": self.clock.utc_now().isoformat()})
 
 
-def native_cut(node, strategy, account_id, symbol):
+def native_cut(node, strategy, account_id, symbol) -> dict[str, Any]:
+    """
+    Capture native orders, fills, position and cash for restart reconciliation.
+    """
     account = node.cache.account(account_id)
     if account is None:
         raise RuntimeError("reconciled T-Bank account is unavailable")
@@ -191,20 +225,26 @@ def native_cut(node, strategy, account_id, symbol):
                 }
                 for order in orders
             ],
-            key=lambda row: row["client_order_id"],
+            key=lambda row: str(row["client_order_id"]),
         ),
         "denied_or_rejected": strategy.denied_orders,
     }
 
 
-async def verified_instruments(token, manifests, terms):
+async def verified_instruments(token, manifests, terms) -> list[TBankVerifiedInstrument]:
+    """
+    Verify each instrument manifest against the sandbox.
+    """
     return [
         await verify_tbank_sandbox_instrument(token, json.dumps(row), terms, 12)
         for row in manifests
     ]
 
 
-def compare_broker(state, token_file, label, native):
+def compare_broker(state, token_file, label, native) -> None:
+    """
+    Compare native evidence with the sandbox orders, trades and balances.
+    """
     client = Sandbox(token_file)
     account = load(state, "account")["accountId"]
     (manifest,) = (
@@ -336,7 +376,10 @@ def compare_broker(state, token_file, label, native):
     )
 
 
-def run_week(args):
+def run_week(args) -> None:
+    """
+    Run and reconcile both halves of a supervised trading week.
+    """
     start = instant(args.monday)
     end = start + timedelta(days=4, hours=18, minutes=10)
     restart = start + timedelta(days=2, hours=18, minutes=15)
@@ -351,7 +394,10 @@ def run_week(args):
         },
     )
 
-    def phase(mode, label, until=None):
+    def phase(mode, label, until=None) -> dict[str, Any]:
+        """
+        Run one isolated node process and load its recorded evidence.
+        """
         call = [
             sys.executable,
             str(Path(__file__).resolve()),
@@ -369,7 +415,8 @@ def run_week(args):
         if until:
             call += ["--stop-at", until.replace(tzinfo=None).isoformat()]
         with (args.state / f"{label}.log").open("xb") as log:
-            subprocess.run(call, check=True, stdout=log, stderr=subprocess.STDOUT)
+            # Use this script and the current interpreter, with no shell.
+            subprocess.run(call, check=True, stdout=log, stderr=subprocess.STDOUT)  # noqa: S603
         return load(args.state, label)
 
     observed = set()
@@ -400,34 +447,17 @@ def run_week(args):
         raise RuntimeError("the week ended with an incomplete market-data or inventory check")
 
 
-def run(args):
-    root = args.state
-    output = root / f"{args.label}.json"
-    ready = root / f"{args.label}-ready.json"
-    if output.exists() or ready.exists():
-        raise ValueError("choose an unused run label")
-    selection = json.loads(args.candidate.read_bytes())
-    symbol = InstrumentId.from_str(selection["instrument"])
-    account = json.loads((root / "account.json").read_bytes())["accountId"]
-    account_id = AccountId(f"TBANK_SANDBOX-{account}")
-    manifests = json.loads((root / "manifests.json").read_bytes())
-    terms = (root / "terms.json").read_text()
-    postgres = json.loads((root / "postgres.json").read_bytes())
-    token = args.token_file.read_text().strip()
-    (manifest,) = [
-        row["mapping"] for row in manifests if row["mapping"]["instrument"] == str(symbol)
-    ]
-    start = instant(args.monday)
-    end = start + timedelta(days=4, hours=16)
-    stop_at = (
-        datetime.fromisoformat(args.stop_at).replace(tzinfo=MOSCOW)
-        if args.stop_at
-        else end + timedelta(hours=2, minutes=10)
-    )
-    now = datetime.now(tz=MOSCOW)
-    if start.weekday() != 0 or (args.phase == "trade" and now >= stop_at):
-        raise ValueError("invalid trading week or stop time")
-    validated = asyncio.run(verified_instruments(token, manifests, terms))
+def _build_node(
+    root: Path,
+    phase: str,
+    account: str,
+    token: str,
+    validated: list[TBankVerifiedInstrument],
+    terms: str,
+    postgres: dict[str, Any],
+    manifest: dict[str, Any],
+    bar: BarType,
+) -> LiveNode:
     journal = root / "orders.journal"
 
     execution = TBankSandboxExecutionClientConfig(
@@ -441,10 +471,9 @@ def run(args):
     )
 
     if not journal.exists():
-        if args.phase != "audit":
+        if phase != "audit":
             raise RuntimeError("initialize the durable journal with an audit phase")
         execution.create_journal()
-    bar = bar_type(symbol)
 
     data = TBankDataClientConfig(
         [
@@ -456,14 +485,14 @@ def run(args):
                     str(manifest["lot_size"]),
                 ),
                 manifest["uid"],
-            )
+            ),
         ],
         "sandbox",
         token,
         12,
     )
 
-    node = (
+    return (
         LiveNode.builder("OZON-TBANK-WEEKLY", TraderId("MOEX-OZON-001"), Environment.SANDBOX)
         .with_cache_database_factory(PostgresCacheConfig(**postgres))
         .with_delay_post_stop_secs(5)
@@ -473,13 +502,78 @@ def run(args):
             LiveRiskEngineConfig(
                 bypass=False,
                 max_order_submit_rate="2/00:01:00",
-                max_notional_per_order={str(symbol): STARTING_CASH},
-            )
+                max_notional_per_order={manifest["instrument"]: STARTING_CASH},
+            ),
         )
         .add_data_client(None, TBankDataClientFactory(), data)
         .add_exec_client(None, TBankSandboxExecutionClientFactory(), execution)
         .build()
     )
+
+
+def _verify_phase(
+    node: LiveNode,
+    strategy: WeeklyTBank,
+    account_id: AccountId,
+    symbol: InstrumentId,
+    output: Path,
+    lot_size: int,
+) -> None:
+    phase = strategy.phase
+    test_lots = strategy.test_lots
+    if not strategy.activated:
+        raise RuntimeError("LiveNode did not finish startup reconciliation")
+    cut = native_cut(node, strategy, account_id, symbol)
+    cut["observed_sessions"] = sorted(strategy.observed_sessions)
+    write(output, cut)
+    expected = {
+        "buy": Decimal(lot_size * test_lots),
+        "sell": Decimal(0),
+    }.get(phase)
+    if (
+        strategy.failure
+        or strategy.denied_orders
+        or (
+            expected is not None
+            and (not strategy.smoke_cash_settled or Decimal(cut["position_units"]) != expected)
+        )
+    ):
+        raise RuntimeError(f"incomplete {phase} phase")
+
+
+def run(args) -> None:
+    """
+    Build, run and reconcile a native sandbox node for one phase.
+    """
+    root = args.state
+    output = root / f"{args.label}.json"
+    ready = root / f"{args.label}-ready.json"
+    if output.exists() or ready.exists():
+        raise ValueError("choose an unused run label")
+    selection = json.loads(args.candidate.read_bytes())
+    symbol = InstrumentId.from_str(selection["instrument"])
+    account = json.loads((root / "account.json").read_bytes())["accountId"]
+    account_id = AccountId(f"TBANK_SANDBOX-{account}")
+    manifests = json.loads((root / "manifests.json").read_bytes())
+    terms = (root / "terms.json").read_text()
+    postgres = json.loads((root / "postgres.json").read_bytes())
+    token = args.token_file.read_text().strip()
+    (manifest,) = (
+        row["mapping"] for row in manifests if row["mapping"]["instrument"] == str(symbol)
+    )
+    start = instant(args.monday)
+    end = start + timedelta(days=4, hours=16)
+    stop_at = (
+        datetime.fromisoformat(args.stop_at).replace(tzinfo=MOSCOW)
+        if args.stop_at
+        else end + timedelta(hours=2, minutes=10)
+    )
+    now = datetime.now(tz=MOSCOW)
+    if start.weekday() != 0 or (args.phase == "trade" and now >= stop_at):
+        raise ValueError("invalid trading week or stop time")
+    validated = asyncio.run(verified_instruments(token, manifests, terms))
+    bar = bar_type(symbol)
+    node = _build_node(root, args.phase, account, token, validated, terms, postgres, manifest, bar)
 
     strategy = WeeklyTBank(
         WeeklyCashConfig(
@@ -494,7 +588,7 @@ def run(args):
             data_client=TBANK_CLIENT_ID,
             exec_client=EXEC,
             account_id=account_id,
-        )
+        ),
     )
 
     strategy.phase = args.phase
@@ -515,24 +609,7 @@ def run(args):
     try:
         node.run()
 
-        if not strategy.activated:
-            raise RuntimeError("LiveNode did not finish startup reconciliation")
-        cut = native_cut(node, strategy, account_id, symbol)
-        cut["observed_sessions"] = sorted(strategy.observed_sessions)
-        write(output, cut)
-        expected = {
-            "buy": Decimal(manifest["lot_size"] * args.test_lots),
-            "sell": Decimal(0),
-        }.get(args.phase)
-        if (
-            strategy.failure
-            or strategy.denied_orders
-            or (
-                expected is not None
-                and (not strategy.smoke_cash_settled or Decimal(cut["position_units"]) != expected)
-            )
-        ):
-            raise RuntimeError(f"incomplete {args.phase} phase")
+        _verify_phase(node, strategy, account_id, symbol, output, manifest["lot_size"])
     finally:
         timer.cancel()
         node.dispose()

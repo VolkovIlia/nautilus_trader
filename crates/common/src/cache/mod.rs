@@ -87,7 +87,7 @@ use nautilus_core::{
     },
 };
 use nautilus_model::{
-    accounts::{Account, AccountAny},
+    accounts::{Account, AccountAny, any::EXECUTION_FEE_CORRECTION_INFO_KEY},
     data::{
         Bar, BarType, CustomData, DataType, FundingRateUpdate, GreeksData, IndexPriceUpdate,
         InstrumentClose, InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick, YieldCurve,
@@ -98,17 +98,19 @@ use nautilus_model::{
         OrderSide, PositionSide, PriceType,
     },
     events::{AccountState, OrderEventAny, OrderFilled, PositionAdjusted},
+    financial::TermsBook,
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId,
         PositionId, StrategyId, TradeId, Venue, VenueOrderId,
     },
-    instruments::{Instrument, InstrumentAny, SyntheticInstrument},
+    instruments::{Bond, Instrument, InstrumentAny, SyntheticInstrument},
     orderbook::{
         OrderBook,
         own::{OwnOrderBook, should_handle_own_book_order},
     },
     orders::{Order, OrderAny, OrderError, OrderList},
     position::{Position, PositionFillOutcome, PositionReplayEvent},
+    reports::ExecutionFillFact,
     types::{
         Currency, ERROR_PRICE, Money, Price, Quantity,
         fixed::{FIXED_PRECISION, MAX_FLOAT_PRECISION, check_fixed_precision},
@@ -146,7 +148,7 @@ pub fn execution_fact_storage_key_for(
     )
 }
 
-fn execution_fact_storage_key(fact: &nautilus_model::reports::ExecutionFillFact) -> String {
+fn execution_fact_storage_key(fact: &ExecutionFillFact) -> String {
     execution_fact_storage_key_for(fact.account_id, fact.instrument_id, fact.trade_id)
 }
 
@@ -765,12 +767,12 @@ impl Cache {
                 && !cache_map
                     .accounts
                     .values()
-                    .any(|account| account.events_ref().iter().any(|event| event
-                        .info
-                        .as_ref()
-                        .is_some_and(|info| info.contains_key(
-                            nautilus_model::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY
-                        )))),
+                    .any(|account| account
+                        .events_ref()
+                        .iter()
+                        .any(|event| event.info.as_ref().is_some_and(
+                            |info| info.contains_key(EXECUTION_FEE_CORRECTION_INFO_KEY)
+                        ))),
             "committed fee correction recovery is not activated; explicit reconciliation required"
         );
 
@@ -2969,10 +2971,10 @@ impl Cache {
     /// barrier for execution or financial state.
     ///
     /// # Errors
-    /// Returns serialization or cache validation errors.
+    /// Returns an error if serialization or cache validation fails.
     pub fn save_execution_fact_checkpoint(
         &mut self,
-        rows: &[(ClientId, nautilus_model::reports::ExecutionFillFact)],
+        rows: &[(ClientId, ExecutionFillFact)],
     ) -> anyhow::Result<()> {
         self.add(
             "execution.fact_index.v1",
@@ -2983,10 +2985,10 @@ impl Cache {
     /// Decode the execution observation checkpoint, if present.
     ///
     /// # Errors
-    /// Returns an error for invalid serialized data.
+    /// Returns an error if it encounters invalid serialized data.
     pub fn load_execution_fact_checkpoint(
         &self,
-    ) -> anyhow::Result<Option<Vec<(ClientId, nautilus_model::reports::ExecutionFillFact)>>> {
+    ) -> anyhow::Result<Option<Vec<(ClientId, ExecutionFillFact)>>> {
         self.get("execution.fact_index.v1")?
             .map(|bytes| serde_json::from_slice(bytes).map_err(Into::into))
             .transpose()
@@ -2996,7 +2998,8 @@ impl Cache {
     /// Repeated observations also pass the barrier, including legacy v1
     /// checkpoint rows which may not have a durable v2 record yet.
     /// # Errors
-    /// Rejects invalid batches and unsupported or failed durable writes.
+    /// Returns an error if it encounters invalid batches and unsupported or failed durable
+    /// writes.
     pub fn save_execution_fact_delta(
         &mut self,
         batch: &crate::messages::execution::ExecutionFactBatch,
@@ -3025,18 +3028,15 @@ impl Cache {
     /// Read incremental observation records, checking their storage identity.
     ///
     /// # Errors
-    /// Rejects malformed records or mismatched keys.
-    pub fn load_execution_fact_deltas(
-        &self,
-    ) -> anyhow::Result<Vec<(ClientId, nautilus_model::reports::ExecutionFillFact)>> {
+    /// Returns an error if it encounters malformed records or mismatched keys.
+    pub fn load_execution_fact_deltas(&self) -> anyhow::Result<Vec<(ClientId, ExecutionFillFact)>> {
         let mut rows = Vec::new();
 
         for (key, value) in &self.general {
             if !key.starts_with("execution.fact_index.v2:") {
                 continue;
             }
-            let row: (ClientId, nautilus_model::reports::ExecutionFillFact) =
-                serde_json::from_slice(value)?;
+            let row: (ClientId, ExecutionFillFact) = serde_json::from_slice(value)?;
             anyhow::ensure!(
                 execution_fact_storage_key(&row.1) == *key,
                 "execution observation storage identity mismatch"
@@ -3662,12 +3662,8 @@ impl Cache {
     /// Revalidates a bond against retained terms before caching its definition.
     ///
     /// # Errors
-    /// Rejects mismatched dated terms or invalid storage.
-    pub fn add_bond_definition(
-        &mut self,
-        bond: nautilus_model::instruments::Bond,
-        book: &nautilus_model::financial::TermsBook,
-    ) -> anyhow::Result<()> {
+    /// Returns an error if it encounters mismatched dated terms or invalid storage.
+    pub fn add_bond_definition(&mut self, bond: Bond, book: &TermsBook) -> anyhow::Result<()> {
         bond.validate_definition(book)?;
         self.add_instrument(InstrumentAny::Bond(bond))
     }
@@ -4978,8 +4974,8 @@ impl Cache {
     /// financial ledger may call this, after staging the corresponding transition.
     ///
     /// # Errors
-    /// Refuses persistent backing, unrelated orders, duplicate IDs, invalid
-    /// order-state transitions or conflicting account/venue identities.
+    /// Returns an error if it encounters persistent backing, unrelated orders, duplicate IDs,
+    /// invalid order-state transitions or conflicting account/venue identities.
     pub fn apply_bond_order_observations(
         &mut self,
         account: AccountId,
@@ -5134,8 +5130,8 @@ impl Cache {
     /// No historical event is dispatched, and no cash or position is posted.
     ///
     /// # Errors
-    /// Rejects existing account orders, persistent caches, invalid histories,
-    /// mismatched instruments and conflicting client or venue identities.
+    /// Returns an error if it encounters existing account orders, persistent caches, invalid
+    /// histories, mismatched instruments and conflicting client or venue identities.
     pub fn restore_mixed_order_mirrors(
         &mut self,
         account: AccountId,
@@ -5193,8 +5189,8 @@ impl Cache {
     /// Validate a mixed-instrument batch against an explicit account allowlist.
     ///
     /// # Errors
-    /// Rejects unregistered instruments, persistence, generic positions,
-    /// mismatched ownership, invalid transitions and conflicting order IDs.
+    /// Returns an error if it encounters unregistered instruments, persistence, generic
+    /// positions, mismatched ownership, invalid transitions and conflicting order IDs.
     pub fn validate_mixed_order_observations(
         &self,
         account: AccountId,
@@ -5211,7 +5207,7 @@ impl Cache {
     /// Apply a preflighted batch without dispatching generic financial effects.
     ///
     /// # Errors
-    /// Rejects invalid mixed order observations or cache mutations.
+    /// Returns an error if it encounters invalid mixed order observations or cache mutations.
     pub fn apply_mixed_order_observations(
         &mut self,
         account: AccountId,
@@ -5562,7 +5558,8 @@ impl Cache {
     /// With a backing, require a durable all-position acknowledgement before
     /// making any in-memory changes; do not fall back to queued writes.
     /// # Errors
-    /// Rejects unsupported persistence, invalid ownership or failed commits.
+    /// Returns an error if it encounters unsupported persistence, invalid ownership or failed
+    /// commits.
     pub fn update_positions_for_fee_settlement(
         &mut self,
         positions: &[&Position],
@@ -5618,7 +5615,8 @@ impl Cache {
     /// before replacing the in-memory account and position projections.
     ///
     /// # Errors
-    /// Rejects foreign or missing accounts and invalid position updates.
+    /// Returns an error if it encounters foreign or missing accounts and invalid position
+    /// updates.
     pub fn update_account_and_positions_for_fee_settlement(
         &mut self,
         account: AccountAny,

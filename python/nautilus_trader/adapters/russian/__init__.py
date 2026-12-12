@@ -12,7 +12,9 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
-"""Native Russian market history and T-Bank LiveNode clients."""
+"""
+Native Russian market history and T-Bank LiveNode clients.
+"""
 
 from nautilus_trader._fixup import fixup_module_names
 from nautilus_trader._libnautilus.russian import *  # noqa: F403 (undefined-local-with-import-star)

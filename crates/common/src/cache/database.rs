@@ -506,7 +506,8 @@ pub trait CacheDatabaseAdapter {
     /// order, position or account projection can consume it. Queue acceptance
     /// is not a commit acknowledgement.
     /// # Errors
-    /// Rejects unsupported backings, conflicts and failed or uncertain commits.
+    /// Returns an error if it encounters unsupported backings, conflicts and failed or uncertain
+    /// commits.
     fn commit_execution_facts(
         &self,
         _batch: &crate::messages::execution::ExecutionFactBatch,
@@ -810,8 +811,8 @@ pub trait CacheDatabaseAdapter {
     /// position, returning success only after the backing commits the write.
     ///
     /// # Errors
-    /// Returns an error on unsupported backends or failed transactions.
-    /// Implementations must not leave partial financial state on rejection.
+    /// Returns an error if the backend is unsupported or the transaction fails. Implementations
+    /// must not leave partial financial state on rejection.
     fn commit_fee_settlement(
         &self,
         _account: &AccountAny,
@@ -830,7 +831,8 @@ pub trait CacheDatabaseAdapter {
     /// Atomically replace complete position replay projections, conditional on
     /// their exact persisted predecessors, without posting any account event.
     /// # Errors
-    /// Rejects unsupported backends, stale predecessors or failed commits.
+    /// Returns an error if it encounters unsupported backends, stale predecessors or failed
+    /// commits.
     fn commit_position_fee_settlement(
         &self,
         _positions: &[&Position],

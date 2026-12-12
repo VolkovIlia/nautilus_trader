@@ -26,8 +26,6 @@ pub fn moex_calculate_nanos(terms_json: &str, request_json: &str) -> PyResult<i1
     calculate_published_terms(terms_json, request_json).map_err(to_pyvalue_err)
 }
 
-use pyo3::exceptions::PyValueError;
-
 use crate::{
     financial::{
         CashAuthority, DatedTerms, ExactMoney, FinancialEvent, FinancialProjection, FinancialScope,
@@ -49,7 +47,7 @@ pub struct PyMoexResearchProjection {
 
 fn parse<T: serde::de::DeserializeOwned>(value: &str) -> PyResult<T> {
     if value.len() > 128 * 1024 * 1024 {
-        return Err(PyValueError::new_err("research input exceeds size limit"));
+        return Err(to_pyvalue_err("research input exceeds size limit"));
     }
     serde_json::from_str(value).map_err(to_pyvalue_err)
 }
@@ -57,7 +55,7 @@ fn parse<T: serde::de::DeserializeOwned>(value: &str) -> PyResult<T> {
 fn research_scope(value: &str) -> PyResult<FinancialScope> {
     let scope: FinancialScope = parse(value)?;
     if scope.environment != "research" {
-        return Err(PyValueError::new_err(
+        return Err(to_pyvalue_err(
             "this projection admits offline research only",
         ));
     }

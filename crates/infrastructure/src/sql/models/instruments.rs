@@ -26,7 +26,7 @@ use nautilus_core::{
 use nautilus_model::{
     identifiers::Symbol,
     instruments::{
-        BettingInstrument, BinaryOption, Cfd, Commodity, CryptoFuture, CryptoFuturesSpread,
+        BettingInstrument, BinaryOption, Bond, Cfd, Commodity, CryptoFuture, CryptoFuturesSpread,
         CryptoOption, CryptoOptionSpread, CryptoPerpetual, CurrencyPair, Equity, FuturesContract,
         FuturesSpread, IndexInstrument, Instrument, InstrumentAny, OptionContract, OptionSpread,
         PerpetualContract, TokenizedAsset, tick_scheme::tick_scheme_rule_from_name,
@@ -129,8 +129,7 @@ impl<'r> FromRow<'r, PgRow> for InstrumentAnyRow {
             ))),
             "EQUITY" => Ok(Self(InstrumentAny::Equity(EquityRow::from_row(row)?.0))),
             "BOND" => {
-                let sqlx::types::Json(bond): sqlx::types::Json<nautilus_model::instruments::Bond> =
-                    row.try_get("info")?;
+                let sqlx::types::Json(bond): sqlx::types::Json<Bond> = row.try_get("info")?;
                 if bond.id() != read_parsed(row, "id")? {
                     return Err(sqlx::Error::Decode(
                         "Persistent bond identity mismatch".into(),

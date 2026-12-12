@@ -18,7 +18,7 @@
 //! A durable owner must atomically persist the bytes and independently retain the
 //! digest and revision. A digest supplied by the archive itself is not evidence.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -52,7 +52,8 @@ struct Archive {
 /// Capture admitted inputs, source identities and receipts, never mutable cached balances.
 ///
 /// # Errors
-/// Rejects serialization failure and archives beyond the bounded format size.
+/// Returns an error if it encounters serialization failure and archives beyond the bounded format
+/// size.
 pub fn capture_financial_archive(
     projection: &FinancialProjection,
     terms: &TermsBook,
@@ -69,7 +70,7 @@ pub fn capture_financial_archive(
         revision,
     };
     let bytes = serde_json::to_vec(&archive)?;
-    ensure!(
+    anyhow::ensure!(
         bytes.len() <= MAX_ARCHIVE_BYTES,
         "financial archive exceeds size limit"
     );
@@ -89,8 +90,9 @@ pub fn capture_financial_archive(
 /// if the durable owner itself is compromised.
 ///
 /// # Errors
-/// Rejects changed/truncated bytes, mismatched scope/authority/revision, noncanonical
-/// serialization, invalid terms, missing or repeated events and divergent receipts.
+/// Returns an error if it encounters changed/truncated bytes, mismatched
+/// scope/authority/revision, noncanonical serialization, invalid terms, missing or repeated
+/// events and divergent receipts.
 pub fn restore_financial_archive(
     bytes: &[u8],
     expected_blake3: &str,
@@ -98,28 +100,28 @@ pub fn restore_financial_archive(
     expected_authority: CashAuthority,
     expected_revision: u64,
 ) -> anyhow::Result<(FinancialProjection, TermsBook)> {
-    ensure!(
+    anyhow::ensure!(
         bytes.len() <= MAX_ARCHIVE_BYTES,
         "financial archive exceeds size limit"
     );
-    ensure!(
+    anyhow::ensure!(
         blake3::hash(bytes).to_hex().as_str() == expected_blake3,
         "financial archive digest mismatch"
     );
     let archive: Archive = serde_json::from_slice(bytes)?;
-    ensure!(
+    anyhow::ensure!(
         archive.version == VERSION
             && archive.scope == *expected_scope
             && archive.authority == expected_authority
             && archive.revision == expected_revision,
         "financial archive scope, version or revision mismatch"
     );
-    ensure!(
+    anyhow::ensure!(
         u64::try_from(archive.events.len())? == archive.revision,
         "financial event count mismatch"
     );
     // Reject duplicate/ignored fields, float substitutes and alternate decimal encodings.
-    ensure!(
+    anyhow::ensure!(
         serde_json::to_vec(&archive)? == bytes,
         "noncanonical financial archive"
     );
@@ -130,17 +132,17 @@ pub fn restore_financial_archive(
         let revision = u64::try_from(index)?
             .checked_add(1)
             .context("replay revision overflow")?;
-        ensure!(
+        anyhow::ensure!(
             expected.revision == revision && event.expected_revision == revision - 1,
             "financial replay revision gap"
         );
         let actual = projection.apply(&book, event)?;
-        ensure!(
+        anyhow::ensure!(
             actual == expected && projection.revision() == revision,
             "financial replay receipt divergence"
         );
     }
-    ensure!(
+    anyhow::ensure!(
         projection.revision() == expected_revision,
         "financial replay incomplete"
     );

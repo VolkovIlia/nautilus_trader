@@ -45,15 +45,19 @@ use nautilus_execution::trailing::{
 use nautilus_model::{
     accounts::{Account, AccountAny},
     enums::{
-        AggregationSource, ContingencyType, OrderSide, OrderStatus, OrderType, PositionSide,
-        PriceType, TimeInForce, TradingState, TrailingOffsetType, TriggerType,
+        AggregationSource, ContingencyType, InstrumentClass, OrderSide, OrderStatus, OrderType,
+        PositionSide, PriceType, TimeInForce, TradingState, TrailingOffsetType, TriggerType,
     },
     events::{
         OrderDenied, OrderDeniedReason, OrderEventAny, OrderModifyDenied, OrderPriceField,
         OrderUpdated, PositionEvent,
     },
+    financial::{
+        CashAuthority, ExactMoney, FinancialProjection, FuturesCollateral, FuturesOrderIntent,
+        FuturesOrderReservations, PublishedBondQuote, TermsBook,
+    },
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue},
-    instruments::{Instrument, InstrumentAny},
+    instruments::{Bond, Instrument, InstrumentAny, bond::BondOrderEconomics},
     orders::{LIMIT_ORDER_TYPES, Order, OrderAny, STOP_ORDER_TYPES},
     types::{Currency, Money, Price, Quantity, quantity::QuantityRaw},
 };
@@ -593,7 +597,7 @@ impl RiskEngine {
     /// The route owns financial admission and native order observation delivery.
     ///
     /// # Errors
-    /// Rejects missing/non-bond instruments and duplicate registration.
+    /// Returns an error if it encounters missing/non-bond instruments and duplicate registration.
     pub fn register_bond_submit_route(
         &mut self,
         instrument: InstrumentId,
@@ -626,9 +630,11 @@ impl RiskEngine {
         route: BondSubmitRoute,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.cache.borrow().instrument(&instrument).is_some_and(
-                |i| i.instrument_class() == nautilus_model::enums::InstrumentClass::Future
-            ) && !self.futures_submit_routes.contains_key(&instrument)
+            self.cache
+                .borrow()
+                .instrument(&instrument)
+                .is_some_and(|i| i.instrument_class() == InstrumentClass::Future)
+                && !self.futures_submit_routes.contains_key(&instrument)
                 && !self.has_mixed_submit_route(instrument),
             "invalid or duplicate futures route"
         );
@@ -644,7 +650,8 @@ impl RiskEngine {
     /// Register the dedicated mixed financial admission owner.
     ///
     /// # Errors
-    /// Rejects missing or unsupported instruments and conflicting routes.
+    /// Returns an error if it encounters missing or unsupported instruments and conflicting
+    /// routes.
     pub fn register_mixed_submit_route(
         &mut self,
         instrument: InstrumentId,
@@ -686,9 +693,7 @@ impl RiskEngine {
         self.cache
             .borrow()
             .instrument(&id)
-            .is_some_and(|instrument| {
-                instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond
-            })
+            .is_some_and(|instrument| instrument.instrument_class() == InstrumentClass::Bond)
     }
 
     /// Admit a staged, explicit bond command to the isolated financial lane.
@@ -697,18 +702,18 @@ impl RiskEngine {
     /// financial reservation immediately after success; this does not dispatch.
     ///
     /// # Errors
-    /// Rejects non-active trading state, wallet drift, non-cash accounts,
-    /// invalid quotation economics, exceeded notional or submission rate.
+    /// Returns an error if it encounters non-active trading state, wallet drift, non-cash
+    /// accounts, invalid quotation economics, exceeded notional or submission rate.
     #[expect(clippy::too_many_arguments)]
     pub fn admit_bond_submit(
         &mut self,
         account_id: AccountId,
-        projection: &nautilus_model::financial::FinancialProjection,
+        projection: &FinancialProjection,
         command: &SubmitOrder,
-        bond: &nautilus_model::instruments::Bond,
-        book: &nautilus_model::financial::TermsBook,
-        quote: &nautilus_model::financial::PublishedBondQuote,
-        fee_bound: nautilus_model::financial::ExactMoney,
+        bond: &Bond,
+        book: &TermsBook,
+        quote: &PublishedBondQuote,
+        fee_bound: ExactMoney,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.trading_state == TradingState::Active,
@@ -721,8 +726,7 @@ impl RiskEngine {
                 && quote.trade_at == now
                 && projection.scope().environment == "backtest"
                 && projection.scope().account == account_id.to_string()
-                && projection.cash_authority()
-                    == nautilus_model::financial::CashAuthority::Calculated
+                && projection.cash_authority() == CashAuthority::Calculated
                 && projection.is_single_currency_bond_book(bond.currency()),
             "bond risk scope, instrument or clock mismatch"
         );
@@ -783,14 +787,14 @@ impl RiskEngine {
     /// Validate and route an order with independently supplied broker bond consideration.
     ///
     /// # Errors
-    /// Rejects stale clocks, unowned orders, unsupported account state, insufficient
-    /// dated cash or title, and exceeded configured order or rate limits.
+    /// Returns an error if it encounters stale clocks, unowned orders, unsupported account state,
+    /// insufficient dated cash or title, and exceeded configured order or rate limits.
     pub fn submit_reported_bond(
         &mut self,
         command: &SubmitOrder,
         client_id: ClientId,
         account_id: AccountId,
-        economics: nautilus_model::instruments::bond::BondOrderEconomics,
+        economics: BondOrderEconomics,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.trading_state == TradingState::Active
@@ -851,7 +855,7 @@ impl RiskEngine {
                 .map(|position| position.signed_qty)
                 .sum();
             economics.check_available(
-                nautilus_model::financial::ExactMoney {
+                ExactMoney {
                     currency: value.currency,
                     amount_nanos: nanos.mantissa(),
                 },
@@ -871,16 +875,16 @@ impl RiskEngine {
     /// the returned collateral into its dedicated account before trading.
     ///
     /// # Errors
-    /// Rejects halted/reducing state, clock or wallet mismatch, stale terms,
-    /// monetary limit, insufficient collateral or exceeded submit budget.
+    /// Returns an error if it encounters halted/reducing state, clock or wallet mismatch, stale
+    /// terms, monetary limit, insufficient collateral or exceeded submit budget.
     pub fn admit_futures_reservation(
         &mut self,
         account_id: AccountId,
-        projection: &nautilus_model::financial::FinancialProjection,
-        book: &nautilus_model::financial::TermsBook,
-        reservations: &mut nautilus_model::financial::FuturesOrderReservations,
-        order: nautilus_model::financial::FuturesOrderIntent,
-    ) -> anyhow::Result<nautilus_model::financial::FuturesCollateral> {
+        projection: &FinancialProjection,
+        book: &TermsBook,
+        reservations: &mut FuturesOrderReservations,
+        order: FuturesOrderIntent,
+    ) -> anyhow::Result<FuturesCollateral> {
         use nautilus_model::financial::QuantityUnit;
         anyhow::ensure!(
             self.trading_state == TradingState::Active,
@@ -947,15 +951,15 @@ impl RiskEngine {
     /// The caller must independently validate the command and stage its reservation.
     ///
     /// # Errors
-    /// Rejects inactive trading, mismatched clocks or wallet, generic account
-    /// ownership, excessive monetary notional or submission rate.
+    /// Returns an error if it encounters inactive trading, mismatched clocks or wallet, generic
+    /// account ownership, excessive monetary notional or submission rate.
     pub fn admit_mixed_runtime_order(
         &mut self,
         account_id: AccountId,
         instrument: InstrumentId,
         at: UnixNanos,
-        prior: nautilus_model::financial::FuturesCollateral,
-        notional: nautilus_model::financial::ExactMoney,
+        prior: FuturesCollateral,
+        notional: ExactMoney,
         allowed: Option<&[InstrumentId]>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -998,7 +1002,7 @@ impl RiskEngine {
                         && cache
                             .instrument(&instrument)
                             .is_some_and(|definition| definition.instrument_class()
-                                == nautilus_model::enums::InstrumentClass::Spot
+                                == InstrumentClass::Spot
                                 && definition.quote_currency() == notional.currency
                                 && definition.settlement_currency() == notional.currency)
                         && account.balance(Some(notional.currency)).is_some(),
@@ -1039,10 +1043,10 @@ impl RiskEngine {
             .get(&command.instrument_id)
             .cloned()
         {
-            if let Err(error) = route(self, &command) {
+            if let Err(e) = route(self, &command) {
                 self.deny_command(
                     TradingCommand::SubmitOrder(command),
-                    &format!("Mixed admission failed: {error:#}"),
+                    &format!("Mixed admission failed: {e:#}"),
                 );
             }
             return;
@@ -1053,10 +1057,10 @@ impl RiskEngine {
             .get(&command.instrument_id)
             .cloned()
         {
-            if let Err(error) = route(self, &command) {
+            if let Err(e) = route(self, &command) {
                 self.deny_command(
                     TradingCommand::SubmitOrder(command),
-                    &format!("Futures admission failed: {error:#}"),
+                    &format!("Futures admission failed: {e:#}"),
                 );
             }
             return;
@@ -1064,10 +1068,10 @@ impl RiskEngine {
 
         if self.is_bond_instrument(command.instrument_id) {
             if let Some(route) = self.bond_submit_routes.get(&command.instrument_id).cloned() {
-                if let Err(error) = route(self, &command) {
+                if let Err(e) = route(self, &command) {
                     self.deny_command(
                         TradingCommand::SubmitOrder(command),
-                        &format!("Bond admission failed: {error:#}"),
+                        &format!("Bond admission failed: {e:#}"),
                     );
                 }
                 return;
@@ -1285,8 +1289,7 @@ impl RiskEngine {
                         cache
                             .instrument(&order.instrument_id())
                             .is_some_and(|instrument| {
-                                instrument.instrument_class()
-                                    == nautilus_model::enums::InstrumentClass::Bond
+                                instrument.instrument_class() == InstrumentClass::Bond
                                     || self.has_futures_submit_route(order.instrument_id())
                             })
                     })
@@ -1702,7 +1705,7 @@ impl RiskEngine {
         order: &OrderAny,
         full_position_exit: bool,
     ) -> bool {
-        if instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond {
+        if instrument.instrument_class() == InstrumentClass::Bond {
             self.deny_order(order, "Bond order requires dated settlement economics");
             return false;
         }

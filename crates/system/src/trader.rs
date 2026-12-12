@@ -1922,7 +1922,7 @@ impl Trader {
     /// not included. The caller must establish a quiescent checkpoint boundary.
     ///
     /// # Errors
-    /// Rejects unsupported component owners or failed state callbacks.
+    /// Returns an error if it encounters unsupported component owners or failed state callbacks.
     pub fn capture_backtest_strategy_state(
         trader: &Rc<RefCell<Self>>,
     ) -> anyhow::Result<Vec<StrategyState>> {
@@ -1949,7 +1949,8 @@ impl Trader {
     /// arbitrary user callback effects cannot be rolled back.
     ///
     /// # Errors
-    /// Rejects mismatched strategy registration or failed load callbacks.
+    /// Returns an error if it encounters mismatched strategy registration or failed load
+    /// callbacks.
     pub fn restore_backtest_strategy_state(
         trader: &Rc<RefCell<Self>>,
         states: Vec<StrategyState>,
@@ -1973,9 +1974,8 @@ impl Trader {
         );
 
         for ((id, callbacks), (_, state)) in callbacks.into_iter().zip(states) {
-            (callbacks.load)(id.inner(), state).map_err(|error| {
-                anyhow::anyhow!("Failed to restore backtest strategy {id}: {error:#}")
-            })?;
+            (callbacks.load)(id.inner(), state)
+                .map_err(|e| anyhow::anyhow!("Failed to restore backtest strategy {id}: {e:#}"))?;
         }
         Ok(())
     }

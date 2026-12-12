@@ -19,12 +19,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     financial::{
-        ExactMoney, FinancialAction, FinancialProjection, FuturesOrderReservations,
-        PositionTreatment, QuantityUnit, QuoteConvention, TermsBook, VariationFormula,
+        DeliveryTarget, ExactMoney, FinancialAction, FinancialProjection, FuturesOrderReservations,
+        PositionTreatment, QuantityUnit, QuoteConvention, SettlementMode, TerminalContract,
+        TermsBook, VariationFormula,
     },
     identifiers::{AccountId, InstrumentId},
     types::Currency,
@@ -105,8 +106,8 @@ fn sub(a: i128, b: i128) -> anyhow::Result<i128> {
 /// reservations, or generic Portfolio state. No external cash flows or mixed
 /// financial actions are supported in this initial performance contour.
 /// # Errors
-/// Rejects stale/missing/unused marks, mismatched terms/formula, unsupported
-/// cash flows or arithmetic overflow.
+/// Returns an error if it encounters stale/missing/unused marks, mismatched terms/formula,
+/// unsupported cash flows or arithmetic overflow.
 #[expect(
     clippy::too_many_arguments,
     reason = "the existing valuation API takes independent account, ledger, marks, and clock inputs"
@@ -155,7 +156,7 @@ pub fn value_account_with_fx(
     at: UnixNanos,
     max_age_ns: u64,
 ) -> anyhow::Result<FuturesAccountSnapshot> {
-    ensure!(
+    anyhow::ensure!(
         projection.scope().account == account.to_string()
             && currency.code.as_str() == "RUB"
             && !at.is_zero(),
@@ -165,7 +166,7 @@ pub fn value_account_with_fx(
     let mut fx_index = BTreeMap::new();
 
     for mark in fx_marks {
-        ensure!(
+        anyhow::ensure!(
             mark.currency != currency
                 && mark.rub_per_unit > Decimal::ZERO
                 && !mark.observed_at.is_zero()
@@ -179,7 +180,7 @@ pub fn value_account_with_fx(
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "stale, invalid or future FX mark"
         );
-        ensure!(
+        anyhow::ensure!(
             fx_index.insert(mark.currency.code.as_str(), mark).is_none(),
             "duplicate FX mark"
         );
@@ -200,24 +201,24 @@ pub fn value_account_with_fx(
                 .amount_nanos,
         )?;
     }
-    ensure!(fx_index.is_empty(), "unused FX mark");
-    ensure!(!projection.committed_events().iter().any(|(event, _)|
+    anyhow::ensure!(fx_index.is_empty(), "unused FX mark");
+    anyhow::ensure!(!projection.committed_events().iter().any(|(event, _)|
         !match &event.action {
             FinancialAction::Fill { .. } | FinancialAction::Clearing { .. }
                 | FinancialAction::DeferredOptionFill(_) | FinancialAction::PayPremium { .. } => true,
             FinancialAction::SettleDerivative(instruction) => matches!(
-                instruction.contract, nautilus_model::financial::TerminalContract::Future { .. }
-                    | nautilus_model::financial::TerminalContract::Option { .. })
+                instruction.contract, TerminalContract::Future { .. }
+                    | TerminalContract::Option { .. })
                 && match (&instruction.mode, &instruction.delivery) {
-                    (nautilus_model::financial::SettlementMode::Cash, None) => true,
-                    (nautilus_model::financial::SettlementMode::Security(instrument), Some(delivery)) =>
+                    (SettlementMode::Cash, None) => true,
+                    (SettlementMode::Security(instrument), Some(delivery)) =>
                         matches!(&delivery.target,
-                            nautilus_model::financial::DeliveryTarget::Position {
+                            DeliveryTarget::Position {
                                 instrument: target, treatment: PositionTreatment::Spot | PositionTreatment::Futures(_), .. }
                                 if target == instrument),
-                    (nautilus_model::financial::SettlementMode::Currency(code), Some(delivery)) =>
+                    (SettlementMode::Currency(code), Some(delivery)) =>
                         matches!(&delivery.target,
-                            nautilus_model::financial::DeliveryTarget::Currency { currency } if currency == code),
+                            DeliveryTarget::Currency { currency } if currency == code),
                     _ => false,
                 },
             _ => false,
@@ -225,7 +226,7 @@ pub fn value_account_with_fx(
     let mut index = BTreeMap::new();
 
     for mark in marks {
-        ensure!(
+        anyhow::ensure!(
             !mark.observed_at.is_zero()
                 && mark.observed_at <= mark.available_at
                 && mark.available_at <= at
@@ -238,7 +239,7 @@ pub fn value_account_with_fx(
             "stale, invalid or future futures mark"
         );
         let terms = book.resolve(mark.instrument, mark.observed_at, mark.available_at)?;
-        ensure!(
+        anyhow::ensure!(
             terms.id == mark.terms_id
                 && book.resolve(mark.instrument, at, at)?.id == terms.id
                 && terms.money.currency == currency
@@ -248,7 +249,7 @@ pub fn value_account_with_fx(
                 ),
             "futures mark terms mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             index.insert(mark.instrument, mark).is_none(),
             "duplicate futures valuation mark"
         );
@@ -283,7 +284,7 @@ pub fn value_account_with_fx(
         let terms = book.resolve(instrument, at, at)?;
         let delivered = position.treatment() == PositionTreatment::Spot;
         let premium = position.treatment() == PositionTreatment::PremiumOption;
-        ensure!(
+        anyhow::ensure!(
             position.last_at() <= mark.observed_at
                 && if delivered {
                     matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
@@ -332,7 +333,7 @@ pub fn value_account_with_fx(
         }
         entry.unrealized_nanos = add(entry.unrealized_nanos, vm)?;
     }
-    ensure!(used.len() == index.len(), "unused futures valuation mark");
+    anyhow::ensure!(used.len() == index.len(), "unused futures valuation mark");
     let mut realized = 0;
     let mut unrealized = 0;
     let mut delivered_value = 0;
@@ -347,7 +348,7 @@ pub fn value_account_with_fx(
     let mut payable = 0;
 
     for (_, premium) in projection.pending_premiums() {
-        ensure!(
+        anyhow::ensure!(
             premium.amount.currency == currency && premium.payment_at >= at,
             "foreign or overdue option premium"
         );

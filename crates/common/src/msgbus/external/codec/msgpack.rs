@@ -15,7 +15,7 @@
 
 use anyhow::Context;
 use bytes::Bytes;
-use nautilus_core::serialization::timestamps;
+use nautilus_core::serialization::{json_to_msgpack, timestamps};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::PayloadCodecError;
@@ -46,7 +46,7 @@ where
             ))
         })?;
 
-        rmp_serde::to_vec_named(&value)
+        json_to_msgpack(&value)
     } else {
         rmp_serde::to_vec_named(message)
     }

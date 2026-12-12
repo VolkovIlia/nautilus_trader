@@ -53,7 +53,7 @@ pub trait BondStrategyEvidence {
     /// Resolve quote and fee evidence visible when `RiskEngine` handles a submit.
     ///
     /// # Errors
-    /// Returns an error when the evidence is absent or not applicable.
+    /// Returns an error if the evidence is absent or not applicable.
     fn submission(
         &self,
         command: &SubmitOrder,
@@ -76,7 +76,7 @@ pub trait BondStrategyEvidence {
     /// quote, fees and stable execution identities. None leaves the order open.
     /// The default preserves explicit/manual execution for existing providers.
     /// # Errors
-    /// Returns an error when the evidence source detects invalid data.
+    /// Returns an error if the evidence source detects invalid data.
     fn execution(
         &self,
         _candidate: &BondExecutionCandidate<'_>,

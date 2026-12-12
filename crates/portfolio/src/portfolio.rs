@@ -40,8 +40,14 @@ use nautilus_core::{DurationNanos, UUID4, UnixNanos, WeakCell, correctness::Corr
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Bar, MarkPriceUpdate, QuoteTick},
-    enums::{OmsType, OptionPremiumStyle, OrderType, PositionSide, PriceType},
+    enums::{
+        InstrumentClass, OmsType, OptionPremiumStyle, OrderType, PositionAdjustmentType,
+        PositionSide, PriceType,
+    },
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
+    financial::{
+        CashReason, FinancialAction, FinancialProjection, FuturesOrderReservations, TermsBook,
+    },
     identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, Venue},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
@@ -345,13 +351,13 @@ impl Portfolio {
     /// positions, account locks, equity curves or PnL caches.
     ///
     /// # Errors
-    /// Rejects inconsistent account ownership, wallet drift, missing/stale
-    /// marks, mixed ledgers, unknown claims or arithmetic errors.
+    /// Returns an error if it encounters inconsistent account ownership, wallet drift,
+    /// missing/stale marks, mixed ledgers, unknown claims or arithmetic errors.
     pub fn bond_account_snapshot(
         &self,
         account_id: AccountId,
-        projection: &nautilus_model::financial::FinancialProjection,
-        book: &nautilus_model::financial::TermsBook,
+        projection: &FinancialProjection,
+        book: &TermsBook,
         marks: &[crate::bond::BondMark],
         max_age_ns: u64,
     ) -> anyhow::Result<crate::bond::BondAccountSnapshot> {
@@ -394,7 +400,7 @@ impl Portfolio {
     /// Registration persists across backtest resets.
     ///
     /// # Errors
-    /// Rejects inconsistent instrument or account ownership.
+    /// Returns an error if it encounters inconsistent instrument or account ownership.
     pub fn register_dated_futures_observations(
         &self,
         account: AccountId,
@@ -428,7 +434,8 @@ impl Portfolio {
     /// order cache and must not invoke generic Portfolio accounting again.
     ///
     /// # Errors
-    /// Rejects non-isolated caches, duplicate instruments or conflicting owners.
+    /// Returns an error if it encounters non-isolated caches, duplicate instruments or
+    /// conflicting owners.
     pub fn register_dated_mixed_observations(
         &self,
         account: AccountId,
@@ -466,7 +473,8 @@ impl Portfolio {
     /// Must be called before the first generic snapshot is emitted.
     ///
     /// # Errors
-    /// Rejects accounts already sampled through the generic equity path.
+    /// Returns an error if it encounters accounts already sampled through the generic equity
+    /// path.
     pub fn register_bond_snapshot_account(&self, account_id: AccountId) -> anyhow::Result<()> {
         let mut state = self.inner.borrow_mut();
         if state.bond_snapshot_accounts.contains(&account_id) {
@@ -514,9 +522,9 @@ impl Portfolio {
     pub fn futures_account_snapshot(
         &self,
         account_id: AccountId,
-        projection: &nautilus_model::financial::FinancialProjection,
-        reservations: &nautilus_model::financial::FuturesOrderReservations,
-        book: &nautilus_model::financial::TermsBook,
+        projection: &FinancialProjection,
+        reservations: &FuturesOrderReservations,
+        book: &TermsBook,
         marks: &[crate::futures::FuturesMark],
         max_age_ns: u64,
     ) -> anyhow::Result<crate::futures::FuturesAccountSnapshot> {
@@ -543,9 +551,9 @@ impl Portfolio {
     pub fn futures_account_snapshot_with_fx(
         &self,
         account_id: AccountId,
-        projection: &nautilus_model::financial::FinancialProjection,
-        reservations: &nautilus_model::financial::FuturesOrderReservations,
-        book: &nautilus_model::financial::TermsBook,
+        projection: &FinancialProjection,
+        reservations: &FuturesOrderReservations,
+        book: &TermsBook,
         marks: &[crate::futures::FuturesMark],
         fx_marks: &[crate::futures::FuturesFxMark],
         max_age_ns: u64,
@@ -655,9 +663,9 @@ impl Portfolio {
     pub fn record_futures_snapshot(
         &self,
         account_id: AccountId,
-        projection: &nautilus_model::financial::FinancialProjection,
-        reservations: &nautilus_model::financial::FuturesOrderReservations,
-        book: &nautilus_model::financial::TermsBook,
+        projection: &FinancialProjection,
+        reservations: &FuturesOrderReservations,
+        book: &TermsBook,
         marks: &[crate::futures::FuturesMark],
         max_age_ns: u64,
     ) -> anyhow::Result<crate::futures::FuturesAccountSnapshot> {
@@ -684,9 +692,9 @@ impl Portfolio {
     pub fn record_futures_snapshot_with_fx(
         &self,
         account_id: AccountId,
-        projection: &nautilus_model::financial::FinancialProjection,
-        reservations: &nautilus_model::financial::FuturesOrderReservations,
-        book: &nautilus_model::financial::TermsBook,
+        projection: &FinancialProjection,
+        reservations: &FuturesOrderReservations,
+        book: &TermsBook,
         marks: &[crate::futures::FuturesMark],
         fx_marks: &[crate::futures::FuturesFxMark],
         max_age_ns: u64,
@@ -794,13 +802,13 @@ impl Portfolio {
     /// at the opening, each desired sample, and the final simulation timestamp.
     ///
     /// # Errors
-    /// Rejects invalid wallet/marks, missing registration, missing opening
-    /// valuation, stale revisions/clocks, and inexact native money conversion.
+    /// Returns an error if it encounters invalid wallet/marks, missing registration, missing
+    /// opening valuation, stale revisions/clocks, and inexact native money conversion.
     pub fn record_bond_snapshot(
         &self,
         account_id: AccountId,
-        projection: &nautilus_model::financial::FinancialProjection,
-        book: &nautilus_model::financial::TermsBook,
+        projection: &FinancialProjection,
+        book: &TermsBook,
         marks: &[crate::bond::BondMark],
         max_age_ns: u64,
     ) -> anyhow::Result<crate::bond::BondAccountSnapshot> {
@@ -810,8 +818,8 @@ impl Portfolio {
                 .iter()
                 .any(|(event, _)| matches!(
                     &event.action,
-                    nautilus_model::financial::FinancialAction::ExternalCash {
-                        reason: nautilus_model::financial::CashReason::Transfer,
+                    FinancialAction::ExternalCash {
+                        reason: CashReason::Transfer,
                         ..
                     }
                 )),
@@ -2997,8 +3005,8 @@ impl Portfolio {
         };
 
         if has_dated_snapshot {
-            return self.try_analyzer().unwrap_or_else(|error| {
-                log::error!("Cannot analyze registered bond account: {error}");
+            return self.try_analyzer().unwrap_or_else(|e| {
+                log::error!("Cannot analyze registered bond account: {e}");
                 let mut analyzer = PortfolioAnalyzer::new();
                 analyzer.replace_statistics(self.inner.borrow().analyzer.statistics.clone());
                 analyzer
@@ -4454,9 +4462,7 @@ fn update_order(
     if cache
         .borrow()
         .instrument(&event.instrument_id())
-        .is_some_and(|instrument| {
-            instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond
-        })
+        .is_some_and(|instrument| instrument.instrument_class() == InstrumentClass::Bond)
     {
         log::error!(
             "Ignoring generic bond portfolio order event; dated financial accounting required"
@@ -5043,7 +5049,7 @@ fn record_closed_position_pnl(
     // producing a second order fill. Refresh the recorded close even if its
     // cycle identity has not changed.
     if matches!(event, PositionEvent::PositionAdjusted(adjustment)
-        if adjustment.adjustment_type == nautilus_model::enums::PositionAdjustmentType::Commission
+        if adjustment.adjustment_type == PositionAdjustmentType::Commission
             && adjustment.reason.is_some_and(|reason| matches!(reason.as_str(),
                 "execution commission finalized" | "execution financial projection repaired")))
     {

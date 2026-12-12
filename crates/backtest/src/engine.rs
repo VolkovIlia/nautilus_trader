@@ -39,6 +39,9 @@ use nautilus_common::{
         logging_clock_set_realtime_mode, logging_clock_set_static_mode,
         logging_clock_set_static_time,
     },
+    messages::execution::{
+        CancelOrder, SubmitOrder, bond::BondCommandLane, futures::FuturesCommandLane,
+    },
     msgbus::{self, MessagingSwitchboard},
     runner::{
         SyncDataCommandSender, SyncTradingCommandSender, clear_command_queues,
@@ -56,12 +59,14 @@ use nautilus_execution::models::fill::FillModelHandle;
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Data, DataBatch, DataRef, HasTsInit},
-    enums::{AccountType, AggregationSource, BookType},
+    enums::{AccountType, AggregationSource, BookType, OmsType},
+    financial::{ExactMoney, VariationFormula},
     identifiers::{AccountId, ClientId, InstrumentId, StrategyId, TraderId, Venue},
-    instruments::{Instrument, InstrumentAny},
+    instruments::{Bond, FuturesContract, Instrument, InstrumentAny},
     position::Position,
 };
 use nautilus_portfolio::portfolio::is_snapshot_timer;
+use nautilus_risk::engine::RiskEngine;
 #[cfg(feature = "python")]
 use nautilus_system::trader::Trader;
 use nautilus_system::{config::NautilusKernelConfig, kernel::NautilusKernel};
@@ -85,15 +90,8 @@ use crate::{
 
 const CALLBACK_DRAIN_BUDGET: usize = 1024;
 
-type FuturesRouteEvidence = Rc<
-    dyn Fn(
-        &nautilus_common::messages::execution::SubmitOrder,
-        UnixNanos,
-    ) -> anyhow::Result<(
-        nautilus_model::financial::VariationFormula,
-        nautilus_model::financial::ExactMoney,
-    )>,
->;
+type FuturesRouteEvidence =
+    Rc<dyn Fn(&SubmitOrder, UnixNanos) -> anyhow::Result<(VariationFormula, ExactMoney)>>;
 type MixedStrategyMemory = Vec<(StrategyId, IndexMap<String, Vec<u8>>)>;
 
 /// Runtime and explicit user-owned strategy memory at one checkpoint boundary.
@@ -116,14 +114,14 @@ struct MixedStrategyCheckpoint {
 pub struct FuturesRuntimeCommands {
     module: Rc<crate::modules::dated_futures_clearing::DatedFuturesClearingModule>,
     exchange: Weak<RefCell<SimulatedExchange>>,
-    risk: Weak<RefCell<nautilus_risk::engine::RiskEngine>>,
+    risk: Weak<RefCell<RiskEngine>>,
     clock: Weak<RefCell<dyn Clock>>,
-    lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
+    lane: FuturesCommandLane,
 }
 
 impl Debug for FuturesRuntimeCommands {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FuturesRuntimeCommands")
+        f.debug_struct(stringify!(FuturesRuntimeCommands))
             .field("lane", &self.lane)
             .finish_non_exhaustive()
     }
@@ -134,12 +132,13 @@ impl FuturesRuntimeCommands {
     /// and a fee bound. Success means collateral is committed, not filled.
     ///
     /// # Errors
-    /// Rejects unsupported commands, risk limits, unavailable state or wallet drift.
+    /// Returns an error if it encounters unsupported commands, risk limits, unavailable state or
+    /// wallet drift.
     pub fn submit(
         &self,
-        command: &nautilus_common::messages::execution::SubmitOrder,
-        formula: nautilus_model::financial::VariationFormula,
-        fee_bound: nautilus_model::financial::ExactMoney,
+        command: &SubmitOrder,
+        formula: VariationFormula,
+        fee_bound: ExactMoney,
     ) -> anyhow::Result<()> {
         let clock = self
             .clock
@@ -173,10 +172,10 @@ impl FuturesRuntimeCommands {
     // Never reborrow it or publish strategy events until the command drain.
     fn submit_from_risk(
         &self,
-        risk: &mut nautilus_risk::engine::RiskEngine,
-        command: &nautilus_common::messages::execution::SubmitOrder,
-        formula: nautilus_model::financial::VariationFormula,
-        fee_bound: nautilus_model::financial::ExactMoney,
+        risk: &mut RiskEngine,
+        command: &SubmitOrder,
+        formula: VariationFormula,
+        fee_bound: ExactMoney,
     ) -> anyhow::Result<()> {
         let now = risk.clock().try_borrow()?.timestamp_ns();
         let exchange = self
@@ -192,10 +191,7 @@ impl FuturesRuntimeCommands {
         Self::commit(&self.module, &venue, &update)
     }
 
-    fn cancel_from_execution(
-        &self,
-        command: &nautilus_common::messages::execution::CancelOrder,
-    ) -> anyhow::Result<()> {
+    fn cancel_from_execution(&self, command: &CancelOrder) -> anyhow::Result<()> {
         let clock = self
             .clock
             .upgrade()
@@ -214,11 +210,8 @@ impl FuturesRuntimeCommands {
 
     /// Cancel an outstanding reservation, synchronizing released collateral.
     /// # Errors
-    /// Rejects unknown ownership, expired command or wallet drift.
-    pub fn cancel(
-        &self,
-        command: &nautilus_common::messages::execution::CancelOrder,
-    ) -> anyhow::Result<()> {
+    /// Returns an error if it encounters unknown ownership, expired command or wallet drift.
+    pub fn cancel(&self, command: &CancelOrder) -> anyhow::Result<()> {
         let clock = self
             .clock
             .upgrade()
@@ -261,14 +254,14 @@ impl FuturesRuntimeCommands {
 pub struct MixedRuntimeCommands {
     module: Rc<crate::modules::dated_mixed::DatedMixedModule>,
     exchange: Weak<RefCell<SimulatedExchange>>,
-    risk: Weak<RefCell<nautilus_risk::engine::RiskEngine>>,
+    risk: Weak<RefCell<RiskEngine>>,
     clock: Weak<RefCell<dyn Clock>>,
-    lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
+    lane: FuturesCommandLane,
 }
 
 impl Debug for MixedRuntimeCommands {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MixedRuntimeCommands")
+        f.debug_struct(stringify!(MixedRuntimeCommands))
             .field("lane", &self.lane)
             .finish_non_exhaustive()
     }
@@ -279,12 +272,13 @@ impl MixedRuntimeCommands {
     /// The next eligible market observation may generate a simulated fill.
     ///
     /// # Errors
-    /// Rejects invalid command, inactive runtime, risk or wallet mismatch.
+    /// Returns an error if it encounters invalid command, inactive runtime, risk or wallet
+    /// mismatch.
     pub fn submit(
         &self,
-        command: &nautilus_common::messages::execution::SubmitOrder,
+        command: &SubmitOrder,
         treatment: crate::modules::dated_mixed::MixedRuntimeTreatment,
-        fee_bound: nautilus_model::financial::ExactMoney,
+        fee_bound: ExactMoney,
     ) -> anyhow::Result<()> {
         let clock = self
             .clock
@@ -313,10 +307,10 @@ impl MixedRuntimeCommands {
     // Risk already holds its mutable borrow during normal strategy dispatch.
     fn submit_from_risk(
         &self,
-        risk: &mut nautilus_risk::engine::RiskEngine,
-        command: &nautilus_common::messages::execution::SubmitOrder,
+        risk: &mut RiskEngine,
+        command: &SubmitOrder,
         treatment: crate::modules::dated_mixed::MixedRuntimeTreatment,
-        fee_bound: nautilus_model::financial::ExactMoney,
+        fee_bound: ExactMoney,
     ) -> anyhow::Result<()> {
         let now = risk.clock().try_borrow()?.timestamp_ns();
         let exchange = self
@@ -335,11 +329,8 @@ impl MixedRuntimeCommands {
     /// Cancel an outstanding owned reservation.
     ///
     /// # Errors
-    /// Rejects wrong owner, unavailable state or wallet mismatch.
-    pub fn cancel(
-        &self,
-        command: &nautilus_common::messages::execution::CancelOrder,
-    ) -> anyhow::Result<()> {
+    /// Returns an error if it encounters wrong owner, unavailable state or wallet mismatch.
+    pub fn cancel(&self, command: &CancelOrder) -> anyhow::Result<()> {
         let clock = self
             .clock
             .upgrade()
@@ -360,7 +351,8 @@ impl MixedRuntimeCommands {
     /// retain the digest independently and capture strategy state separately.
     ///
     /// # Errors
-    /// Rejects dropped runtime, queued venue commands or incomplete boundaries.
+    /// Returns an error if it encounters dropped runtime, queued venue commands or incomplete
+    /// boundaries.
     pub fn capture_checkpoint(&self) -> anyhow::Result<(Vec<u8>, String)> {
         let clock = self
             .clock
@@ -384,7 +376,8 @@ impl MixedRuntimeCommands {
     /// without changing the native account, clock or cache.
     ///
     /// # Errors
-    /// Rejects invalid packages and incompatible financial or mirror state.
+    /// Returns an error if it encounters invalid packages and incompatible financial or mirror
+    /// state.
     pub fn verify_checkpoint(
         &self,
         bytes: &[u8],
@@ -405,8 +398,8 @@ impl MixedRuntimeCommands {
         let result = venue.apply_isolated_futures_wallet(update);
         let outcome = match &result {
             Ok(()) => AccountAdjustmentOutcome::Applied,
-            Err(error) => AccountAdjustmentOutcome::Failed(
-                AccountAdjustmentError::AccountStateGeneration(error.to_string()),
+            Err(e) => AccountAdjustmentOutcome::Failed(
+                AccountAdjustmentError::AccountStateGeneration(e.to_string()),
             ),
         };
         let ack = self.module.acknowledge(&[outcome]);
@@ -647,7 +640,8 @@ impl BacktestEngine {
     /// placeholder for the native exchange, and every fill has explicit fees.
     ///
     /// # Errors
-    /// Rejects invalid configuration, a previously started run or duplicate venue.
+    /// Returns an error if it encounters invalid configuration, a previously started run or
+    /// duplicate venue.
     pub fn add_historical_futures_replay(
         &mut self,
         config: crate::modules::dated_futures_clearing::HistoricalFuturesReplayConfig,
@@ -664,8 +658,8 @@ impl BacktestEngine {
         let balances = module.starting_balances()?;
         let config = SimulatedVenueConfig::builder()
             .venue(venue)
-            .oms_type(nautilus_model::enums::OmsType::Netting)
-            .account_type(nautilus_model::enums::AccountType::Margin)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
             .book_type(BookType::L1_MBP)
             .starting_balances(balances)
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
@@ -677,7 +671,8 @@ impl BacktestEngine {
     /// Configure an exclusive RUB wallet for confirmed mixed financial replay.
     ///
     /// # Errors
-    /// Rejects invalid configuration, a previously started run or duplicate venue.
+    /// Returns an error if it encounters invalid configuration, a previously started run or
+    /// duplicate venue.
     pub fn add_historical_mixed_replay(
         &mut self,
         config: crate::modules::dated_mixed::MixedReplayConfig,
@@ -690,7 +685,8 @@ impl BacktestEngine {
     /// This is checkpoint export, not native engine resume.
     ///
     /// # Errors
-    /// Rejects invalid configuration, existing checkpoint state or venue conflicts.
+    /// Returns an error if it encounters invalid configuration, existing checkpoint state or
+    /// venue conflicts.
     #[cfg(unix)]
     pub fn add_checkpointed_historical_mixed_replay(
         &mut self,
@@ -712,7 +708,8 @@ impl BacktestEngine {
     /// configuration without mutating a `BacktestEngine` or native cache.
     ///
     /// # Errors
-    /// Rejects invalid configuration, checkpoint or nonconsecutive boundaries.
+    /// Returns an error if it encounters invalid configuration, checkpoint or nonconsecutive
+    /// boundaries.
     pub fn advance_historical_mixed_checkpoint(
         config: crate::modules::dated_mixed::MixedReplayConfig,
         bytes: &[u8],
@@ -729,7 +726,8 @@ impl BacktestEngine {
     /// head and accumulated report. This does not resume a native strategy.
     ///
     /// # Errors
-    /// Rejects invalid configuration, stale generations and failed replay steps.
+    /// Returns an error if it encounters invalid configuration, stale generations and failed
+    /// replay steps.
     #[cfg(unix)]
     pub fn resume_historical_mixed_checkpoint(
         config: crate::modules::dated_mixed::MixedReplayConfig,
@@ -785,11 +783,12 @@ impl BacktestEngine {
     /// `submit_order` routing remains disabled until order mirrors are installed.
     ///
     /// # Errors
-    /// Rejects invalid owner, duplicate venue or incompatible replay configuration.
+    /// Returns an error if it encounters invalid owner, duplicate venue or incompatible replay
+    /// configuration.
     pub fn add_mixed_runtime_replay(
         &mut self,
         config: crate::modules::dated_mixed::MixedReplayConfig,
-        lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
+        lane: FuturesCommandLane,
     ) -> anyhow::Result<MixedRuntimeCommands> {
         anyhow::ensure!(
             lane.trader_id == self.config.trader_id(),
@@ -814,7 +813,8 @@ impl BacktestEngine {
     /// Definitions are cached without creating generic matching engines.
     ///
     /// # Errors
-    /// Rejects incompatible definitions, cache ownership or running engine.
+    /// Returns an error if it encounters incompatible definitions, cache ownership or running
+    /// engine.
     pub fn register_mixed_runtime_cache(
         &mut self,
         runtime: &MixedRuntimeCommands,
@@ -856,8 +856,8 @@ impl BacktestEngine {
     /// resubmitted to a generic matching engine.
     ///
     /// # Errors
-    /// Rejects nonfresh engines, unsupported runtime owners or invalid recovery.
-    /// If owner initialization has begun and recovery fails, reset is required.
+    /// Returns an error if it encounters nonfresh engines, unsupported runtime owners or invalid
+    /// recovery. If owner initialization has begun and recovery fails, reset is required.
     #[expect(
         clippy::too_many_arguments,
         reason = "the existing runtime continuation takes explicit recovery, clock, and run controls"
@@ -919,8 +919,7 @@ impl BacktestEngine {
         let at = self.kernel.clock.try_borrow()?.timestamp_ns();
         let (bytes, digest) = runtime.capture_checkpoint()?;
         runtime.verify_checkpoint(&bytes, &digest, revision, at)?;
-        let strategies =
-            nautilus_system::trader::Trader::capture_backtest_strategy_state(&self.kernel.trader)?;
+        let strategies = Trader::capture_backtest_strategy_state(&self.kernel.trader)?;
         anyhow::ensure!(
             data_cmd_queue_is_empty() && trading_cmd_queue_is_empty(),
             "strategy save callback queued commands"
@@ -1071,10 +1070,7 @@ impl BacktestEngine {
                 engine.set_scheduled_module_timers(at)?;
 
                 if let Some(states) = strategy_memory {
-                    nautilus_system::trader::Trader::restore_backtest_strategy_state(
-                        &engine.kernel.trader,
-                        states,
-                    )?;
+                    Trader::restore_backtest_strategy_state(&engine.kernel.trader, states)?;
                     anyhow::ensure!(
                         data_cmd_queue_is_empty() && trading_cmd_queue_is_empty(),
                         "strategy load callback queued commands before startup"
@@ -1097,7 +1093,8 @@ impl BacktestEngine {
     /// bounds; native order events are delivered only after acknowledgement.
     ///
     /// # Errors
-    /// Rejects a running engine, foreign runtime, duplicate route or incompatible definitions.
+    /// Returns an error if it encounters a running engine, foreign runtime, duplicate route or
+    /// incompatible definitions.
     #[expect(clippy::type_complexity)]
     #[expect(
         clippy::needless_pass_by_value,
@@ -1109,11 +1106,11 @@ impl BacktestEngine {
         definitions: Vec<InstrumentAny>,
         evidence: Rc<
             dyn Fn(
-                &nautilus_common::messages::execution::SubmitOrder,
+                &SubmitOrder,
                 UnixNanos,
             ) -> anyhow::Result<(
                 crate::modules::dated_mixed::MixedRuntimeTreatment,
-                nautilus_model::financial::ExactMoney,
+                ExactMoney,
             )>,
         >,
     ) -> anyhow::Result<()> {
@@ -1184,8 +1181,8 @@ impl BacktestEngine {
         let balances = module.starting_balances()?;
         let config = SimulatedVenueConfig::builder()
             .venue(venue)
-            .oms_type(nautilus_model::enums::OmsType::Netting)
-            .account_type(nautilus_model::enums::AccountType::Margin)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
             .book_type(BookType::L1_MBP)
             .starting_balances(balances)
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
@@ -1199,7 +1196,8 @@ impl BacktestEngine {
     /// historical L3 and data-only fee/settlement policies.
     ///
     /// # Errors
-    /// Rejects invalid configuration, conflicting routes or unsupported definitions.
+    /// Returns an error if it encounters invalid configuration, conflicting routes or unsupported
+    /// definitions.
     pub fn add_mixed_strategy_replay(
         &mut self,
         config: crate::modules::dated_mixed::MixedStrategyReplayConfig,
@@ -1258,7 +1256,8 @@ impl BacktestEngine {
     /// This is a one-shot recovery engine; failed installation requires disposal.
     ///
     /// # Errors
-    /// Rejects invalid JSON, definitions, checkpoint or recovery lifecycle.
+    /// Returns an error if it encounters invalid JSON, definitions, checkpoint or recovery
+    /// lifecycle.
     #[expect(
         clippy::too_many_arguments,
         reason = "the existing JSON restart API keeps paths, identity, and run controls explicit"
@@ -1358,7 +1357,8 @@ impl BacktestEngine {
     /// Parse the versioned data-only mixed strategy configuration.
     ///
     /// # Errors
-    /// Rejects oversized/invalid JSON and incompatible native definitions.
+    /// Returns an error if it encounters oversized/invalid JSON and incompatible native
+    /// definitions.
     pub fn add_mixed_strategy_replay_json(
         &mut self,
         config_json: &str,
@@ -1374,7 +1374,8 @@ impl BacktestEngine {
     /// Decode a versioned historical mixed configuration before registering a venue.
     ///
     /// # Errors
-    /// Rejects oversized or malformed JSON, unsupported versions and invalid replay configuration.
+    /// Returns an error if it encounters oversized or malformed JSON, unsupported versions and
+    /// invalid replay configuration.
     pub fn add_historical_mixed_replay_json(&mut self, config_json: &str) -> anyhow::Result<()> {
         use crate::modules::dated_mixed::HistoricalMixedReplayConfig;
         anyhow::ensure!(
@@ -1401,7 +1402,7 @@ impl BacktestEngine {
     /// Serialize exact mixed samples and completed economic performance.
     ///
     /// # Errors
-    /// Propagates invalid performance input and serialization errors.
+    /// Returns an error if it encounters invalid performance input and serialization errors.
     pub fn mixed_run_reports_json(&self) -> anyhow::Result<String> {
         Ok(serde_json::to_string(&crate::result::mixed_reports_json(
             &self.mixed_run_reports(),
@@ -1411,7 +1412,8 @@ impl BacktestEngine {
     /// Parse the versioned historical replay configuration from JSON.
     ///
     /// # Errors
-    /// Rejects invalid JSON, oversized configuration or invalid financial inputs.
+    /// Returns an error if it encounters invalid JSON, oversized configuration or invalid
+    /// financial inputs.
     pub fn add_historical_futures_replay_json(&mut self, config_json: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
             config_json.len() <= 128 * 1024 * 1024,
@@ -1486,13 +1488,13 @@ impl BacktestEngine {
     /// matching still requires the explicit typed L3 execution API.
     ///
     /// # Errors
-    /// Rejects a missing venue/module, wrong trader/scope, incompatible cache
-    /// or duplicate routes. The caller supplies point-in-time quote/fee evidence.
+    /// Returns an error if it encounters a missing venue/module, wrong trader/scope, incompatible
+    /// cache or duplicate routes. The caller supplies point-in-time quote/fee evidence.
     pub fn register_bond_strategy_route(
         &mut self,
         module: Rc<crate::modules::dated_bond_settlement::DynamicBondSettlementModule>,
-        lane: nautilus_common::messages::execution::bond::BondCommandLane,
-        bond: nautilus_model::instruments::Bond,
+        lane: BondCommandLane,
+        bond: Bond,
         evidence: Rc<dyn crate::modules::bond_strategy_route::BondStrategyEvidence>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -1564,11 +1566,11 @@ impl BacktestEngine {
     /// matching engine or permit standard strategy command dispatch.
     ///
     /// # Errors
-    /// Rejects a running engine, incompatible venue/module or contract.
+    /// Returns an error if it encounters a running engine, incompatible venue/module or contract.
     pub fn register_futures_market_replay(
         &mut self,
         module: Rc<crate::modules::dated_futures_clearing::DatedFuturesClearingModule>,
-        contract: nautilus_model::instruments::FuturesContract,
+        contract: FuturesContract,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.run_id.is_none(),
@@ -1589,12 +1591,13 @@ impl BacktestEngine {
     /// Register an explicit runtime futures command lane for callbacks. The
     /// generic `SubmitOrder` dispatch is intentionally not enabled on this venue.
     /// # Errors
-    /// Rejects scheduled fills, incompatible definitions, duplicate routes or owner mismatch.
+    /// Returns an error if it encounters scheduled fills, incompatible definitions, duplicate
+    /// routes or owner mismatch.
     pub fn register_futures_runtime(
         &mut self,
         module: Rc<crate::modules::dated_futures_clearing::DatedFuturesClearingModule>,
-        contract: nautilus_model::instruments::FuturesContract,
-        lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
+        contract: FuturesContract,
+        lane: FuturesCommandLane,
     ) -> anyhow::Result<FuturesRuntimeCommands> {
         anyhow::ensure!(
             self.run_id.is_none() && lane.trader_id == self.config.trader_id(),
@@ -1625,7 +1628,8 @@ impl BacktestEngine {
     /// submission. Generic order-event dispatch and generic positions remain disabled.
     ///
     /// # Errors
-    /// Rejects incompatible runtime registration or persistent/mixed order cache.
+    /// Returns an error if it encounters incompatible runtime registration or persistent/mixed
+    /// order cache.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "keeps the existing shared module handle in the public route API"
@@ -1633,8 +1637,8 @@ impl BacktestEngine {
     pub fn register_futures_runtime_with_cache(
         &mut self,
         module: Rc<crate::modules::dated_futures_clearing::DatedFuturesClearingModule>,
-        contract: nautilus_model::instruments::FuturesContract,
-        lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
+        contract: FuturesContract,
+        lane: FuturesCommandLane,
     ) -> anyhow::Result<FuturesRuntimeCommands> {
         let instrument = contract.id;
         let runtime = self.register_futures_runtime(module.clone(), contract, lane)?;
@@ -1657,8 +1661,8 @@ impl BacktestEngine {
     pub fn register_futures_strategy_route(
         &mut self,
         module: Rc<crate::modules::dated_futures_clearing::DatedFuturesClearingModule>,
-        contract: nautilus_model::instruments::FuturesContract,
-        lane: nautilus_common::messages::execution::futures::FuturesCommandLane,
+        contract: FuturesContract,
+        lane: FuturesCommandLane,
         evidence: FuturesRouteEvidence,
     ) -> anyhow::Result<()> {
         let instrument = contract.id;
@@ -1703,11 +1707,12 @@ impl BacktestEngine {
     /// remain subject to the dated financial risk and order cache owners.
     ///
     /// # Errors
-    /// Rejects invalid configuration, cache/route ownership or venue conflicts.
+    /// Returns an error if it encounters invalid configuration, cache/route ownership or venue
+    /// conflicts.
     pub fn add_futures_strategy_replay(
         &mut self,
         config: crate::modules::dated_futures_clearing::FuturesStrategyReplayConfig,
-        contract: nautilus_model::instruments::FuturesContract,
+        contract: FuturesContract,
     ) -> anyhow::Result<()> {
         use nautilus_common::messages::execution::futures::FuturesCommandLane;
         use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
@@ -1748,8 +1753,8 @@ impl BacktestEngine {
         let module = Rc::new(module);
         let venue_config = SimulatedVenueConfig::builder()
             .venue(venue)
-            .oms_type(nautilus_model::enums::OmsType::Netting)
-            .account_type(nautilus_model::enums::AccountType::Margin)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
             .book_type(BookType::L3_MBO)
             .starting_balances(vec![balance])
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
@@ -1767,11 +1772,12 @@ impl BacktestEngine {
     /// Parse the versioned strategy replay configuration.
     ///
     /// # Errors
-    /// Rejects oversized/invalid JSON and incompatible native contracts.
+    /// Returns an error if it encounters oversized/invalid JSON and incompatible native
+    /// contracts.
     pub fn add_futures_strategy_replay_json(
         &mut self,
         config_json: &str,
-        contract: nautilus_model::instruments::FuturesContract,
+        contract: FuturesContract,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             config_json.len() <= 128 * 1024 * 1024,
@@ -3162,7 +3168,8 @@ impl BacktestEngine {
     /// Unlike generic native results, these retain residual exposure and debt.
     ///
     /// # Errors
-    /// Rejects uninitialized run clocks or inconsistent financial report state.
+    /// Returns an error if it encounters uninitialized run clocks or inconsistent financial
+    /// report state.
     pub fn futures_run_reports(
         &self,
     ) -> anyhow::Result<Vec<crate::modules::dated_futures_clearing::FuturesRunReport>> {
@@ -3180,7 +3187,7 @@ impl BacktestEngine {
     /// unacknowledged terminal journal with the native wallet.
     ///
     /// # Errors
-    /// Propagates financial reporting or serialization errors.
+    /// Returns an error if it encounters financial reporting or serialization errors.
     pub fn futures_run_reports_json(&self) -> anyhow::Result<String> {
         let reports = self.futures_run_reports()?;
         Ok(serde_json::to_string(
@@ -4661,14 +4668,14 @@ mod tests {
     use nautilus_model::{
         data::{Data, IndexPriceUpdate, InstrumentClose, InstrumentStatus, QuoteTick},
         enums::{
-            AccountType, BookType, ContingencyType, InstrumentCloseType, LiquiditySide,
+            AccountType, AssetClass, BookType, ContingencyType, InstrumentCloseType, LiquiditySide,
             MarketStatus, MarketStatusAction, OmsType, OrderSide, OrderStatus, OrderType,
             PositionSide, TimeInForce, TriggerType,
         },
         events::{OrderEventAny, order::spec::OrderUpdatedSpec},
         identifiers::{
             AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, OrderListId, PositionId,
-            StrategyId, TraderId, Venue, VenueOrderId,
+            StrategyId, Symbol, TraderId, Venue, VenueOrderId,
         },
         instruments::{
             BinaryOption, CryptoPerpetual, Instrument, InstrumentAny,
@@ -4680,6 +4687,7 @@ mod tests {
         },
         types::{Currency, Money, Price, Quantity},
     };
+    use nautilus_portfolio::bond::BondMark;
     use nautilus_system::{Controller, KernelEventStore, RegisteredComponents, trader::Trader};
     use nautilus_testkit::{
         cache::TestCacheDatabaseControl,
@@ -6979,7 +6987,7 @@ mod tests {
                 );
             }
             let at = engine.kernel.clock.borrow().timestamp_ns();
-            let mark = nautilus_portfolio::bond::BondMark {
+            let mark = BondMark {
                 bond: bond.clone(),
                 quote: PublishedBondQuote {
                     trade_at: at,
@@ -9294,8 +9302,8 @@ mod tests {
             .unwrap();
         let contract = FuturesContract::builder()
             .instrument_id(instrument)
-            .raw_symbol(nautilus_model::identifiers::Symbol::from("FUT"))
-            .asset_class(nautilus_model::enums::AssetClass::Index)
+            .raw_symbol(Symbol::from("FUT"))
+            .asset_class(AssetClass::Index)
             .underlying(ustr::Ustr::from("INDEX"))
             .activation_ns(1_u64.into())
             .expiration_ns(100_u64.into())
@@ -9667,8 +9675,8 @@ mod tests {
         };
         let contract = FuturesContract::builder()
             .instrument_id(instrument)
-            .raw_symbol(nautilus_model::identifiers::Symbol::from("FUT"))
-            .asset_class(nautilus_model::enums::AssetClass::Index)
+            .raw_symbol(Symbol::from("FUT"))
+            .asset_class(AssetClass::Index)
             .underlying(ustr::Ustr::from("INDEX"))
             .activation_ns(1_u64.into())
             .expiration_ns(100_u64.into())
@@ -9839,7 +9847,7 @@ mod tests {
         let received = published.clone();
         msgbus::subscribe_order_events(
             get_event_order_topic(StrategyId::from("FUTURES-001")).into(),
-            TypedHandler::from(move |event: &nautilus_model::events::OrderEventAny| {
+            TypedHandler::from(move |event: &OrderEventAny| {
                 received.borrow_mut().push(event.clone());
             }),
             Some(0),

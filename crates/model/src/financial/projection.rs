@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
 
@@ -439,7 +439,7 @@ fn bond_fill_terms<'a>(
 ) -> anyhow::Result<&'a super::DatedTerms> {
     let trade_terms = book.resolve(quote.instrument, quote.trade_at, quote.trade_at)?;
     let terms = book.resolve(quote.instrument, quote.settlement_at, available_at)?;
-    ensure!(
+    anyhow::ensure!(
         terms.id == quote.terms_id,
         "bond settlement terms changed after trade"
     );
@@ -459,7 +459,7 @@ fn bond_fill_terms<'a>(
     else {
         anyhow::bail!("settlement terms are not bond terms");
     };
-    ensure!(
+    anyhow::ensure!(
         trade_nominal > Decimal::ZERO
             && settlement_nominal > Decimal::ZERO
             && nominal_currency == terms.money.currency
@@ -482,18 +482,19 @@ impl FinancialProjection {
     /// not use it as an unbounded hot-path transaction.
     ///
     /// # Errors
-    /// Any invalid member rejects the entire batch, including cash and trade identities.
+    /// Returns an error if any member is invalid. The entire batch is rejected, including cash
+    /// and trade identities.
     pub fn apply_batch(
         &mut self,
         book: &TermsBook,
         events: Vec<FinancialEvent>,
     ) -> anyhow::Result<Vec<FinancialReceipt>> {
-        ensure!(
+        anyhow::ensure!(
             !events.is_empty() && events.len() <= 4096,
             "invalid financial batch size"
         );
         let mut seen = HashSet::new();
-        ensure!(
+        anyhow::ensure!(
             events.iter().all(|e| seen.insert(e.event_id.as_str())),
             "duplicate event in batch"
         );
@@ -509,13 +510,13 @@ impl FinancialProjection {
     /// Constructs a new scope with explicit opening cash in each known currency.
     ///
     /// # Errors
-    /// Rejects malformed scope or duplicate opening currencies.
+    /// Returns an error if it encounters malformed scope or duplicate opening currencies.
     pub fn new(
         scope: FinancialScope,
         authority: CashAuthority,
         opening: Vec<ExactMoney>,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             valid_identity(&scope.dataset)
                 && valid_identity(&scope.account)
                 && valid_identity(&scope.environment),
@@ -527,7 +528,7 @@ impl FinancialProjection {
             .sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
 
         for money in &opening_cash {
-            ensure!(
+            anyhow::ensure!(
                 balances
                     .insert(money.currency, money.amount_nanos)
                     .is_none(),
@@ -908,7 +909,7 @@ impl FinancialProjection {
             .position(position_id)
             .map_or(Decimal::ZERO, FinancialPosition::quantity);
         let free = quantity_add(quantity, -self.reserved_buyback_title(position_id))?;
-        ensure!(
+        anyhow::ensure!(
             free >= Decimal::ZERO,
             "issuer reservation exceeds settled title"
         );
@@ -924,7 +925,7 @@ impl FinancialProjection {
     /// Total collateral for unfilled bond orders in one currency.
     ///
     /// # Errors
-    /// Rejects aggregate overflow.
+    /// Returns an error if it encounters aggregate overflow.
     pub fn reserved_bond_order_cash(&self, currency: Currency) -> anyhow::Result<i128> {
         self.bond_orders
             .values()
@@ -957,18 +958,18 @@ impl FinancialProjection {
     /// No new execution, quote, fee, calendar or broker evidence is inferred.
     ///
     /// # Errors
-    /// Rejects skipped/early deadlines, invalid economics, oversized batches,
-    /// or any failed transition, leaving all reservations and balances intact.
+    /// Returns an error if it encounters skipped/early deadlines, invalid economics, oversized
+    /// batches, or any failed transition, leaving all reservations and balances intact.
     pub fn advance_bond_deadline(
         &mut self,
         book: &TermsBook,
         at: UnixNanos,
     ) -> anyhow::Result<Vec<FinancialReceipt>> {
-        ensure!(
+        anyhow::ensure!(
             self.authority == CashAuthority::Calculated,
             "automatic bond deadlines require calculated cash authority"
         );
-        ensure!(
+        anyhow::ensure!(
             self.next_bond_deadline() == Some(at),
             "not the earliest bond deadline"
         );
@@ -1004,7 +1005,7 @@ impl FinancialProjection {
                 ));
             }
         }
-        ensure!(
+        anyhow::ensure!(
             !due.is_empty() && due.len() <= 4096,
             "invalid bond deadline batch size"
         );
@@ -1015,7 +1016,7 @@ impl FinancialProjection {
         for (kind, identity, source_sha256, action) in due {
             let key = serde_json::to_vec(&(at, kind, identity))?;
             let event_id = format!("bond-clock:{}", blake3::hash(&key).to_hex());
-            ensure!(
+            anyhow::ensure!(
                 !self.receipts.contains_key(&event_id),
                 "bond clock event identity collision"
             );
@@ -1042,7 +1043,7 @@ impl FinancialProjection {
     /// Cash reserved by unsettled bonds, excluding other collateral mechanisms.
     ///
     /// # Errors
-    /// Rejects an overflowing aggregate.
+    /// Returns an error if it encounters an overflowing aggregate.
     pub fn reserved_bond_cash(&self, currency: Currency) -> anyhow::Result<i128> {
         self.pending_bonds
             .values()
@@ -1059,24 +1060,25 @@ impl FinancialProjection {
     /// without changing positions, cash, trade identities or receipt history.
     ///
     /// # Errors
-    /// Rejects unsupported transitions, bad scope/chronology, arithmetic or evidence conflicts.
+    /// Returns an error if it encounters unsupported transitions, bad scope/chronology,
+    /// arithmetic or evidence conflicts.
     #[expect(clippy::too_many_lines)]
     pub fn apply(
         &mut self,
         book: &TermsBook,
         event: FinancialEvent,
     ) -> anyhow::Result<FinancialReceipt> {
-        ensure!(event.scope == self.scope, "financial scope mismatch");
-        ensure!(valid_identity(&event.event_id), "invalid event identity");
+        anyhow::ensure!(event.scope == self.scope, "financial scope mismatch");
+        anyhow::ensure!(valid_identity(&event.event_id), "invalid event identity");
         if let Some((prior, receipt)) = self.receipts.get(&event.event_id) {
-            ensure!(prior == &event, "conflicting financial event identity");
+            anyhow::ensure!(prior == &event, "conflicting financial event identity");
             return Ok(receipt.clone());
         }
-        ensure!(
+        anyhow::ensure!(
             event.expected_revision == self.revision,
             "stale financial projection"
         );
-        ensure!(
+        anyhow::ensure!(
             event.source_sha256.len() == 64
                 && event
                     .source_sha256
@@ -1084,37 +1086,37 @@ impl FinancialProjection {
                     .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
             "invalid evidence digest"
         );
-        ensure!(
+        anyhow::ensure!(
             event.effective_at <= event.available_at,
             "event is not yet available"
         );
-        ensure!(
+        anyhow::ensure!(
             self.last_sequence.is_none_or(|last| event.sequence > last),
             "out-of-order source sequence"
         );
-        ensure!(
+        anyhow::ensure!(
             self.last_effective
                 .is_none_or(|last| event.effective_at >= last),
             "out-of-order financial event"
         );
-        ensure!(
+        anyhow::ensure!(
             self.pending_bonds
                 .values()
                 .all(|p| event.effective_at <= p.quote.settlement_at),
             "missed bond settlement deadline"
         );
-        ensure!(
+        anyhow::ensure!(
             self.bond_orders
                 .values()
                 .all(|order| order.expires_at.is_none_or(|at| event.effective_at <= at)),
             "missed bond order expiration; cancel at deadline before advancing"
         );
-        ensure!(
+        anyhow::ensure!(
             self.next_corporate_deadline()
                 .is_none_or(|due| event.effective_at <= due),
             "missed corporate compensation payment deadline"
         );
-        ensure!(
+        anyhow::ensure!(
             self.buybacks
                 .values()
                 .all(|entry| event.effective_at <= entry.3),
@@ -1164,7 +1166,7 @@ impl FinancialProjection {
                 .bond_orders
                 .get(order_id)
                 .context("unknown open bond order")?;
-            ensure!(
+            anyhow::ensure!(
                 quote.instrument == order.limit.instrument
                     && quote.trade_at >= order.limit.trade_at
                     && quote.settlement_at == order.limit.settlement_at
@@ -1173,12 +1175,12 @@ impl FinancialProjection {
                     && commission.amount_nanos <= order.fee_bound.amount_nanos,
                 "bond execution differs from order settlement or fee bound"
             );
-            ensure!(
+            anyhow::ensure!(
                 order.expires_at.is_none_or(|at| quote.trade_at < at),
                 "bond execution at or after order expiration"
             );
             let buy = order.delta > Decimal::ZERO;
-            ensure!(
+            anyhow::ensure!(
                 if buy {
                     quote.clean_percent <= order.limit.clean_percent
                 } else {
@@ -1187,7 +1189,7 @@ impl FinancialProjection {
                 "bond execution violates clean limit"
             );
             let quantity = partial.unwrap_or(order.delta.abs());
-            ensure!(
+            anyhow::ensure!(
                 quantity > Decimal::ZERO && partial.is_none_or(|qty| qty < order.delta.abs()),
                 "partial bond quantity must be strictly smaller than remaining quantity"
             );
@@ -1213,7 +1215,7 @@ impl FinancialProjection {
             let required = (if buy { value.amount_nanos } else { 0 })
                 .checked_add(commission.amount_nanos.max(0))
                 .context("bond order cost overflow")?;
-            ensure!(
+            anyhow::ensure!(
                 required <= order.reserved_cash.amount_nanos,
                 "bond execution exceeds reserved cash"
             );
@@ -1237,7 +1239,7 @@ impl FinancialProjection {
                         remainder.fee_bound,
                     )?
                     .cash_required;
-                ensure!(
+                anyhow::ensure!(
                     required
                         .checked_add(remainder.reserved_cash.amount_nanos)
                         .context("combined partial bond reserve overflow")?
@@ -1269,20 +1271,20 @@ impl FinancialProjection {
                 accrued_per_bond,
                 commission,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     valid_identity(position_id) && valid_identity(trade_id),
                     "invalid fill identity"
                 );
                 let key = (*instrument, trade_id.clone());
-                ensure!(
+                anyhow::ensure!(
                     !self.trades.contains_key(&key),
                     "trade already applied under another event"
                 );
                 let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
-                ensure!(&terms.id == terms_id, "fill terms identity mismatch");
+                anyhow::ensure!(&terms.id == terms_id, "fill terms identity mismatch");
                 let empty = FinancialPosition::empty(*instrument, *treatment, terms.money.currency);
                 let prior = self.positions.get(position_id).map_or(&empty, |r| &r.state);
-                ensure!(
+                anyhow::ensure!(
                     prior.instrument() == *instrument && prior.treatment() == *treatment,
                     "position identity/treatment mismatch"
                 );
@@ -1323,7 +1325,7 @@ impl FinancialProjection {
                 fee_bound,
                 expires_at,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     self.authority == CashAuthority::Calculated
                         && valid_identity(order_id)
                         && valid_identity(position_id)
@@ -1334,11 +1336,11 @@ impl FinancialProjection {
                         && !delta.is_zero(),
                     "invalid bond order identity or chronology"
                 );
-                ensure!(
+                anyhow::ensure!(
                     expires_at.is_none_or(|at| limit.trade_at < at && at <= limit.settlement_at),
                     "invalid bond order expiration"
                 );
-                ensure!(
+                anyhow::ensure!(
                     !self
                         .bond_orders
                         .values()
@@ -1362,7 +1364,7 @@ impl FinancialProjection {
                     terms.money.currency,
                 );
                 let prior = self.positions.get(position_id).map_or(&empty, |r| &r.state);
-                ensure!(
+                anyhow::ensure!(
                     prior.instrument() == bond.id()
                         && prior.treatment() == PositionTreatment::Bond
                         && prior.currency() == terms.money.currency
@@ -1374,7 +1376,7 @@ impl FinancialProjection {
                 );
 
                 if let Some(record) = self.positions.get(position_id) {
-                    ensure!(
+                    anyhow::ensure!(
                         record.terms_id == terms.id,
                         "unprocessed bond terms transition"
                     );
@@ -1405,7 +1407,7 @@ impl FinancialProjection {
                 Vec::new()
             }
             FinancialAction::CancelBondOrder { order_id } => {
-                ensure!(
+                anyhow::ensure!(
                     self.bond_orders.contains_key(order_id),
                     "unknown open bond order"
                 );
@@ -1417,7 +1419,7 @@ impl FinancialProjection {
                     .bond_orders
                     .get(order_id)
                     .context("unknown open bond order")?;
-                ensure!(
+                anyhow::ensure!(
                     order.expires_at == Some(event.effective_at)
                         && event.available_at == event.effective_at
                         && order.source_sha256 == event.source_sha256,
@@ -1437,11 +1439,11 @@ impl FinancialProjection {
                 delta,
                 commission,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     self.authority == CashAuthority::Calculated,
                     "bond reserves require calculated cash authority"
                 );
-                ensure!(
+                anyhow::ensure!(
                     valid_identity(position_id)
                         && valid_identity(trade_id)
                         && !delta.is_zero()
@@ -1451,11 +1453,11 @@ impl FinancialProjection {
                     "invalid pending bond identity or chronology"
                 );
                 let key = (quote.instrument, trade_id.clone());
-                ensure!(
+                anyhow::ensure!(
                     !self.trades.contains_key(&key) && !self.pending_bonds.contains_key(&key),
                     "bond trade already retained"
                 );
-                ensure!(
+                anyhow::ensure!(
                     self.pending_bonds
                         .values()
                         .filter(|p| p.position_id == *position_id)
@@ -1475,7 +1477,7 @@ impl FinancialProjection {
                     terms.money.currency,
                 );
                 let prior = self.positions.get(position_id).map_or(&empty, |r| &r.state);
-                ensure!(
+                anyhow::ensure!(
                     prior.instrument() == quote.instrument
                         && prior.treatment() == PositionTreatment::Bond
                         && prior.currency() == terms.money.currency
@@ -1497,7 +1499,7 @@ impl FinancialProjection {
                     quantity_add(pending_sales, (*delta).min(Decimal::ZERO))?,
                     remaining_sale,
                 )?;
-                ensure!(
+                anyhow::ensure!(
                     quantity_add(self.untendered_bond_title(position_id)?, required_title)?
                         >= Decimal::ZERO
                         && self
@@ -1509,7 +1511,7 @@ impl FinancialProjection {
                 // A prior position must already use the selected terms; corporate actions
                 // crossing an outstanding execution are deliberately unsupported.
                 if let Some(record) = self.positions.get(position_id) {
-                    ensure!(record.terms_id == terms.id, "pending bond terms transition");
+                    anyhow::ensure!(record.terms_id == terms.id, "pending bond terms transition");
                 }
                 prior.prepare_fill(
                     terms.money,
@@ -1551,22 +1553,22 @@ impl FinancialProjection {
                 delta,
                 commission,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     valid_identity(position_id) && valid_identity(trade_id) && !delta.is_zero(),
                     "invalid settled bond fill identity or quantity"
                 );
-                ensure!(
+                anyhow::ensure!(
                     event.effective_at == quote.settlement_at,
                     "bond financial fill must occur at settlement"
                 );
                 let key = (quote.instrument, trade_id.clone());
-                ensure!(
+                anyhow::ensure!(
                     !self.trades.contains_key(&key),
                     "bond trade already applied"
                 );
 
                 if let Some(pending) = self.pending_bonds.get(&key) {
-                    ensure!(
+                    anyhow::ensure!(
                         pending.position_id == *position_id
                             && pending.quote == *quote
                             && pending.delta == *delta
@@ -1586,20 +1588,20 @@ impl FinancialProjection {
                 );
 
                 if let Some(record) = self.positions.get(position_id) {
-                    ensure!(
+                    anyhow::ensure!(
                         record.terms_id == terms.id,
                         "apply pending coupon/principal transitions before bond settlement"
                     );
                 }
                 let prior = self.positions.get(position_id).map_or(&empty, |r| &r.state);
-                ensure!(
+                anyhow::ensure!(
                     prior.instrument() == quote.instrument
                         && prior.treatment() == PositionTreatment::Bond
                         && prior.quantity() >= Decimal::ZERO
                         && quantity_add(prior.quantity(), *delta)? >= Decimal::ZERO,
                     "short or mismatched bond settlement position"
                 );
-                ensure!(
+                anyhow::ensure!(
                     self.buyback_settlement_at(position_id)
                         .is_none_or(|at| quote.settlement_at < at),
                     "market settlement must precede issuer settlement"
@@ -1613,11 +1615,11 @@ impl FinancialProjection {
                     Some(quote.accrued_per_bond),
                     *commission,
                 )?;
-                ensure!(
+                anyhow::ensure!(
                     state.quantity() >= self.reserved_buyback_title(position_id),
                     "market settlement consumes accepted issuer title"
                 );
-                ensure!(
+                anyhow::ensure!(
                     effect.consideration
                         == (ExactMoney {
                             currency: consideration.currency,
@@ -1658,19 +1660,19 @@ impl FinancialProjection {
                 accrued_per_bond,
                 commission,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     valid_identity(closing_position_id)
                         && valid_identity(opening_position_id)
                         && valid_identity(trade_id)
                         && closing_position_id != opening_position_id,
                     "invalid flip identities"
                 );
-                ensure!(
+                anyhow::ensure!(
                     !self.positions.contains_key(opening_position_id),
                     "opening cycle already exists"
                 );
                 let key = (*instrument, trade_id.clone());
-                ensure!(
+                anyhow::ensure!(
                     !self.trades.contains_key(&key),
                     "trade already applied under another event"
                 );
@@ -1678,12 +1680,12 @@ impl FinancialProjection {
                     .positions
                     .get(closing_position_id)
                     .context("unknown closing cycle")?;
-                ensure!(
+                anyhow::ensure!(
                     prior.state.instrument() == *instrument,
                     "flip instrument mismatch"
                 );
                 let old_quantity = prior.state.quantity();
-                ensure!(
+                anyhow::ensure!(
                     !old_quantity.is_zero()
                         && !delta.is_zero()
                         && old_quantity.is_sign_negative() != delta.is_sign_negative()
@@ -1691,7 +1693,7 @@ impl FinancialProjection {
                     "fill does not cross zero"
                 );
                 let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
-                ensure!(&terms.id == terms_id, "flip terms identity mismatch");
+                anyhow::ensure!(&terms.id == terms_id, "flip terms identity mismatch");
 
                 let close_delta = -old_quantity;
                 let open_delta = quantity_add(*delta, old_quantity)?;
@@ -1763,12 +1765,12 @@ impl FinancialProjection {
                     .positions
                     .get(position_id)
                     .context("unknown clearing position")?;
-                ensure!(
+                anyhow::ensure!(
                     prior.state.instrument() == *instrument,
                     "clearing instrument mismatch"
                 );
                 let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
-                ensure!(
+                anyhow::ensure!(
                     &terms.id == terms_id && terms.source_sha256 == event.source_sha256,
                     "clearing terms/source mismatch"
                 );
@@ -1799,7 +1801,7 @@ impl FinancialProjection {
                 compensation,
                 compensation_payment_at,
             } => {
-                ensure!(self.authority == CashAuthority::Calculated && source != target
+                anyhow::ensure!(self.authority == CashAuthority::Calculated && source != target
                     && valid_identity(target_position_id) && !self.positions.contains_key(target_position_id)
                     && !self.bond_orders.values().any(|o| o.limit.instrument == *source || o.limit.instrument == *target)
                     && !self.pending_bonds.values().any(|f| f.quote.instrument == *source || f.quote.instrument == *target),
@@ -1810,7 +1812,7 @@ impl FinancialProjection {
                     .context("missing exchange source position")?;
                 let old = book.resolve(*source, event.effective_at, event.available_at)?;
                 let new = book.resolve(*target, event.effective_at, event.available_at)?;
-                ensure!(
+                anyhow::ensure!(
                     prior.state.instrument() == *source
                         && &prior.terms_id == source_terms_id
                         && &old.id == source_terms_id
@@ -1828,7 +1830,7 @@ impl FinancialProjection {
                     *denominator,
                     *compensation,
                 )?;
-                ensure!(
+                anyhow::ensure!(
                     received.quantity() == *target_quantity,
                     "security exchange successor quantity mismatch"
                 );
@@ -1850,7 +1852,7 @@ impl FinancialProjection {
                 if let Some(due) = compensation_payment_at {
                     let (paid, _) =
                         compensation.context("deferred exchange requires cash compensation")?;
-                    ensure!(
+                    anyhow::ensure!(
                         *due > event.effective_at && self.balances.contains_key(&paid.currency),
                         "invalid corporate compensation payment clock or wallet"
                     );
@@ -1868,7 +1870,7 @@ impl FinancialProjection {
                     .corporate_receivables
                     .get(exchange_event_id)
                     .context("missing or already settled corporate compensation")?;
-                ensure!(
+                anyhow::ensure!(
                     self.authority == CashAuthority::Calculated
                         && paid == amount
                         && event.effective_at == *due
@@ -1888,7 +1890,7 @@ impl FinancialProjection {
                     .corporate_receivables
                     .get(exchange_event_id)
                     .context("missing or already settled corporate compensation")?;
-                ensure!(
+                anyhow::ensure!(
                     self.authority == CashAuthority::Calculated
                         && event.effective_at == *due
                         && event.available_at == *due
@@ -1899,12 +1901,12 @@ impl FinancialProjection {
                     "invalid corporate resolution clock or currency"
                 );
                 let reduction = paid.checked_add(*written_off)?;
-                ensure!(
+                anyhow::ensure!(
                     reduction.amount_nanos <= amount.amount_nanos,
                     "corporate resolution exceeds outstanding amount"
                 );
                 let remaining = amount.checked_sub(reduction)?;
-                ensure!(
+                anyhow::ensure!(
                     if remaining.amount_nanos == 0 {
                         next_payment_at.is_none()
                     } else {
@@ -1942,7 +1944,7 @@ impl FinancialProjection {
                 quantity,
                 settlement_at,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     self.authority == CashAuthority::Calculated
                         && valid_identity(offer_id)
                         && event.effective_at == event.available_at
@@ -1963,7 +1965,7 @@ impl FinancialProjection {
                     .get(position_id)
                     .context("missing accepted bond title")?;
                 let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
-                ensure!(
+                anyhow::ensure!(
                     prior.state.instrument() == *instrument
                         && prior.state.treatment() == PositionTreatment::Bond
                         && &prior.terms_id == terms_id
@@ -1975,7 +1977,7 @@ impl FinancialProjection {
                             .is_some_and(|q| q.is_zero()),
                     "invalid issuer acceptance title or terms"
                 );
-                ensure!(
+                anyhow::ensure!(
                     !self
                         .receipts
                         .values()
@@ -1999,7 +2001,7 @@ impl FinancialProjection {
                 paid,
                 commission,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     self.buybacks
                         .get(position_id)
                         .is_some_and(|entry| entry.0 == *instrument
@@ -2009,7 +2011,7 @@ impl FinancialProjection {
                     "buyback settlement must match retained acceptance"
                 );
                 buyback_remove = Some(position_id.clone());
-                ensure!(
+                anyhow::ensure!(
                     self.authority == CashAuthority::Calculated
                         && valid_identity(offer_id)
                         && !self
@@ -2022,7 +2024,7 @@ impl FinancialProjection {
                             .any(|fill| fill.quote.instrument == *instrument),
                     "buyback requires settled title and no outstanding instrument orders"
                 );
-                ensure!(!self.receipts.values().any(|(prior, _)| matches!(&prior.action,
+                anyhow::ensure!(!self.receipts.values().any(|(prior, _)| matches!(&prior.action,
                     FinancialAction::BondBuyback { instrument: previous_instrument, offer_id: previous_offer,
                         position_id: previous_position, .. }
                     if previous_instrument == instrument && previous_offer == offer_id && previous_position == position_id)),
@@ -2032,7 +2034,7 @@ impl FinancialProjection {
                     .get(position_id)
                     .context("missing buyback position")?;
                 let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
-                ensure!(
+                anyhow::ensure!(
                     prior.state.instrument() == *instrument
                         && &prior.terms_id == terms_id
                         && &terms.id == terms_id,
@@ -2069,7 +2071,7 @@ impl FinancialProjection {
                 amount: paid,
                 ..
             } => {
-                ensure!(
+                anyhow::ensure!(
                     !self
                         .bond_orders
                         .values()
@@ -2080,17 +2082,17 @@ impl FinancialProjection {
                     .positions
                     .get(position_id)
                     .context("unknown principal position")?;
-                ensure!(
+                anyhow::ensure!(
                     prior.state.instrument() == *instrument && &prior.terms_id == previous_terms_id,
                     "principal predecessor mismatch"
                 );
                 let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
-                ensure!(
+                anyhow::ensure!(
                     &terms.id == terms_id && terms.source_sha256 == event.source_sha256,
                     "principal terms/source mismatch"
                 );
                 let old = book.get(previous_terms_id).context("missing prior terms")?;
-                ensure!(
+                anyhow::ensure!(
                     old.instrument == *instrument && old.available_at <= event.available_at,
                     "invalid prior terms evidence"
                 );
@@ -2102,7 +2104,7 @@ impl FinancialProjection {
                 )?;
 
                 if let FinancialAction::DeferredPrincipal { payment_at, .. } = &event.action {
-                    ensure!(
+                    anyhow::ensure!(
                         self.authority == CashAuthority::Calculated
                             && *payment_at > event.effective_at
                             && prior.state.quantity() > Decimal::ZERO
@@ -2145,7 +2147,7 @@ impl FinancialProjection {
                 cash_in_lieu,
                 compensation_payment_at,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     self.authority == CashAuthority::Calculated
                         && *numerator > 0
                         && *denominator > 0
@@ -2156,7 +2158,7 @@ impl FinancialProjection {
                     .get(previous_terms_id)
                     .context("missing stock split predecessor terms")?;
                 let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
-                ensure!(
+                anyhow::ensure!(
                     old.instrument == *instrument
                         && old.available_at <= event.available_at
                         && terms.id == *terms_id
@@ -2182,7 +2184,7 @@ impl FinancialProjection {
                 let mut payments = Vec::new();
 
                 for (id, prior) in positions {
-                    ensure!(
+                    anyhow::ensure!(
                         &prior.terms_id == previous_terms_id,
                         "stock split position predecessor mismatch"
                     );
@@ -2206,7 +2208,7 @@ impl FinancialProjection {
                         },
                     ));
                 }
-                ensure!(
+                anyhow::ensure!(
                     remaining.is_empty(),
                     "stock split compensation refers to unknown or flat title"
                 );
@@ -2219,7 +2221,7 @@ impl FinancialProjection {
                         },
                         |sum, money| sum.checked_add(*money),
                     )?;
-                    ensure!(
+                    anyhow::ensure!(
                         *due > event.effective_at
                             && amount.amount_nanos > 0
                             && self.balances.contains_key(&amount.currency),
@@ -2232,39 +2234,39 @@ impl FinancialProjection {
                 }
             }
             FinancialAction::DetachRight(e) => {
-                ensure!(
+                anyhow::ensure!(
                     !self
                         .bond_orders
                         .values()
                         .any(|p| p.bond.id() == e.instrument),
                     "cancel outstanding bond orders before coupon transition"
                 );
-                ensure!(
+                anyhow::ensure!(
                     !self
                         .pending_bonds
                         .values()
                         .any(|p| p.quote.instrument == e.instrument),
                     "coupon/title cutoff with pending bond settlement requires explicit lifecycle support"
                 );
-                ensure!(
+                anyhow::ensure!(
                     !self.claims.contains_key(&e.claim_id)
                         && !self.premiums.contains_key(&e.claim_id),
                     "claim already detached"
                 );
                 let key = (e.instrument, e.kind, e.record_at, e.ex_at);
-                ensure!(
+                anyhow::ensure!(
                     !self.rights.contains(&key),
                     "right already detached for cutoff"
                 );
                 let terms = book.resolve(e.instrument, event.effective_at, event.available_at)?;
-                ensure!(
+                anyhow::ensure!(
                     terms.id == e.terms_id && terms.source_sha256 == event.source_sha256,
                     "entitlement terms/source mismatch"
                 );
                 let totals = title_totals(e, terms.money.quantity_increment, event.effective_at)?;
                 match e.kind {
                     RightKind::Dividend => {
-                        ensure!(
+                        anyhow::ensure!(
                             e.attached_terms_id.is_none()
                                 && e.accrual.is_none()
                                 && matches!(
@@ -2280,7 +2282,7 @@ impl FinancialProjection {
                             .as_ref()
                             .context("missing attached terms")?;
                         let attached = book.get(prior_id).context("unknown attached terms")?;
-                        ensure!(
+                        anyhow::ensure!(
                             attached.instrument == e.instrument
                                 && attached.available_at <= event.available_at
                                 && terms.supersedes.as_ref() == Some(prior_id),
@@ -2302,7 +2304,7 @@ impl FinancialProjection {
                         else {
                             anyhow::bail!("ex terms are not bond terms")
                         };
-                        ensure!(
+                        anyhow::ensure!(
                             before > Decimal::ZERO
                                 && before == after
                                 && old_currency == new_currency
@@ -2315,7 +2317,7 @@ impl FinancialProjection {
                         let accrual = e.accrual.context("missing attached/ex ACI publication")?;
                         let detached =
                             quantity_add(accrual.attached_per_unit, -accrual.ex_per_unit)?;
-                        ensure!(
+                        anyhow::ensure!(
                             detached >= Decimal::ZERO
                                 && e.amount_per_unit.is_none_or(|amount| amount == detached),
                             "ex terms retain or misstate detached coupon ACI"
@@ -2329,7 +2331,7 @@ impl FinancialProjection {
                                 .positions
                                 .get(id)
                                 .context("missing coupon title position")?;
-                            ensure!(
+                            anyhow::ensure!(
                                 pos.state.instrument() == e.instrument && &pos.terms_id == prior_id,
                                 "coupon title position/terms mismatch"
                             );
@@ -2370,12 +2372,12 @@ impl FinancialProjection {
             FinancialAction::CorrectFee(correction) => {
                 let key = (correction.instrument, correction.trade_id.clone());
                 let prior = self.trades.get(&key).context("unknown fee trade")?;
-                ensure!(
+                anyhow::ensure!(
                     prior.latest_event == correction.supersedes
                         && prior.total == correction.previous,
                     "fee correction predecessor or cost mismatch"
                 );
-                ensure!(
+                anyhow::ensure!(
                     correction.corrected.currency == prior.total.currency
                         && correction.corrected != prior.total,
                     "fee currency changed or no correction"
@@ -2387,7 +2389,7 @@ impl FinancialProjection {
                         .positions
                         .get(&id)
                         .context("missing retained fee position")?;
-                    ensure!(
+                    anyhow::ensure!(
                         pos.state.instrument() == correction.instrument,
                         "fee position instrument mismatch"
                     );
@@ -2409,22 +2411,22 @@ impl FinancialProjection {
                 vec![cash]
             }
             FinancialAction::DeferredOptionFill(f) => {
-                ensure!(
+                anyhow::ensure!(
                     valid_identity(&f.claim_id)
                         && valid_identity(&f.position_id)
                         && valid_identity(&f.trade_id),
                     "invalid deferred fill identity"
                 );
-                ensure!(
+                anyhow::ensure!(
                     event.effective_at <= f.payment_at
                         && !self.premiums.contains_key(&f.claim_id)
                         && !self.claims.contains_key(&f.claim_id),
                     "invalid premium schedule or duplicate claim"
                 );
                 let key = (f.instrument, f.trade_id.clone());
-                ensure!(!self.trades.contains_key(&key), "trade already applied");
+                anyhow::ensure!(!self.trades.contains_key(&key), "trade already applied");
                 let terms = book.resolve(f.instrument, event.effective_at, event.available_at)?;
-                ensure!(terms.id == f.terms_id, "deferred premium terms mismatch");
+                anyhow::ensure!(terms.id == f.terms_id, "deferred premium terms mismatch");
                 let empty = FinancialPosition::empty(
                     f.instrument,
                     PositionTreatment::PremiumOption,
@@ -2434,7 +2436,7 @@ impl FinancialProjection {
                     .positions
                     .get(&f.position_id)
                     .map_or(&empty, |r| &r.state);
-                ensure!(
+                anyhow::ensure!(
                     prior.instrument() == f.instrument
                         && prior.treatment() == PositionTreatment::PremiumOption,
                     "premium position identity/treatment mismatch"
@@ -2499,7 +2501,7 @@ impl FinancialProjection {
                     .premiums
                     .get(claim_id)
                     .context("missing deferred premium")?;
-                ensure!(
+                anyhow::ensure!(
                     !prior.settled
                         && prior.instrument == *instrument
                         && event.effective_at >= prior.payment_at
@@ -2522,7 +2524,7 @@ impl FinancialProjection {
                     event.effective_at,
                     event.available_at,
                 )?;
-                ensure!(
+                anyhow::ensure!(
                     terms.id == instruction.terms_id && terms.source_sha256 == event.source_sha256,
                     "terminal terms/source mismatch"
                 );
@@ -2555,7 +2557,7 @@ impl FinancialProjection {
                             treatment,
                             ..
                         } => {
-                            ensure!(
+                            anyhow::ensure!(
                                 valid_identity(position_id)
                                     && position_id != &instruction.position_id
                                     && *instrument != instruction.instrument,
@@ -2563,7 +2565,7 @@ impl FinancialProjection {
                             );
                             let underlying =
                                 book.resolve(*instrument, event.effective_at, event.available_at)?;
-                            ensure!(
+                            anyhow::ensure!(
                                 &underlying.id == terms_id
                                     && underlying.money.currency == terms.money.currency,
                                 "underlying terms/currency mismatch"
@@ -2579,7 +2581,7 @@ impl FinancialProjection {
                                 underlying.money.currency,
                             );
                             let old = self.positions.get(position_id).map_or(&empty, |r| &r.state);
-                            ensure!(
+                            anyhow::ensure!(
                                 old.instrument() == *instrument && old.treatment() == *treatment,
                                 "underlying position ownership mismatch"
                             );
@@ -2618,7 +2620,7 @@ impl FinancialProjection {
                 rub_per_unit,
                 commission,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     self.authority == CashAuthority::Calculated
                         && foreign.currency.code.as_str() != "RUB"
                         && commission.currency.code.as_str() == "RUB"
@@ -2644,7 +2646,7 @@ impl FinancialProjection {
                     .context("missing RUB wallet")?
                     .checked_add(cash_change)
                     .context("FX RUB balance overflow")?;
-                ensure!(
+                anyhow::ensure!(
                     foreign_after >= 0
                         && (if foreign.amount_nanos > 0 {
                             rub_after >= 0 && cash_change < 0
@@ -2664,14 +2666,14 @@ impl FinancialProjection {
                 legs.to_vec()
             }
             FinancialAction::ExternalCash { money, reason } => {
-                ensure!(
+                anyhow::ensure!(
                     *reason != CashReason::Tax || money.amount_nanos <= 0,
                     "tax debit must not be positive"
                 );
                 vec![*money]
             }
             FinancialAction::ReportedBalance { money } => {
-                ensure!(
+                anyhow::ensure!(
                     self.authority == CashAuthority::BrokerReported,
                     "reported balance cannot override calculated cash"
                 );
@@ -2711,7 +2713,7 @@ impl FinancialProjection {
             }
 
             if let Some((_, record)) = replacements.iter().find(|(p, _)| p == id) {
-                ensure!(
+                anyhow::ensure!(
                     matches!(&event.action, FinancialAction::SettledBondFill { position_id, .. }
                     if position_id == id)
                         && record.state.quantity() >= entry.2,
@@ -2734,7 +2736,7 @@ impl FinancialProjection {
         for (key, pending) in
             retained.chain(pending_add.iter().map(|(key, pending)| (key, pending)))
         {
-            ensure!(
+            anyhow::ensure!(
                 (!replacements
                     .iter()
                     .any(|(id, _)| *id == pending.position_id)
@@ -2761,7 +2763,7 @@ impl FinancialProjection {
             .iter()
             .filter(|(id, _)| order_remove.as_ref() != Some(*id));
         for (order_id, order) in orders.chain(order_add.iter().map(|(id, order)| (id, order))) {
-            ensure!(
+            anyhow::ensure!(
                 (!replacements.iter().any(|(id, _)| id == &order.position_id)
                     || settling_order_id == Some(order_id))
                     && pending_add
@@ -2844,7 +2846,7 @@ impl FinancialProjection {
                 .get(&currency)
                 .or_else(|| self.balances.get(&currency))
                 .context("opening cash unavailable for financial reserve")?;
-            ensure!(
+            anyhow::ensure!(
                 mandatory_or_recovery || *remaining >= reserved,
                 "insufficient cash after financial reserves"
             );
@@ -2860,7 +2862,7 @@ impl FinancialProjection {
                 .get(&currency)
                 .or_else(|| self.balances.get(&currency))
                 .context("opening cash unavailable for bond settlement")?;
-            ensure!(
+            anyhow::ensure!(
                 *remaining >= 0,
                 "negative cash after reserved bond settlement"
             );

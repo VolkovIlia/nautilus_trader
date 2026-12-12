@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     financial::{
@@ -85,7 +85,7 @@ fn sub(a: i128, b: i128) -> anyhow::Result<i128> {
     a.checked_sub(b).context("mixed valuation overflow")
 }
 fn exact(money: ExactMoney, currency: Currency) -> anyhow::Result<i128> {
-    ensure!(
+    anyhow::ensure!(
         money.currency == currency,
         "mixed valuation currency mismatch"
     );
@@ -98,8 +98,8 @@ fn exact(money: ExactMoney, currency: Currency) -> anyhow::Result<i128> {
 /// Foreign cash is valued only by explicit independent FX marks.
 ///
 /// # Errors
-/// Rejects invalid scope, overdue scheduled settlements, missing, stale,
-/// future, conflicting or unused marks, unknown claims and arithmetic errors.
+/// Returns an error if it encounters invalid scope, overdue scheduled settlements, missing,
+/// stale, future, conflicting or unused marks, unknown claims and arithmetic errors.
 #[expect(
     clippy::too_many_arguments,
     reason = "the valuation uses independent ledger, cash, instrument, and time evidence"
@@ -114,7 +114,7 @@ pub fn value_account(
     at: UnixNanos,
     max_age_ns: u64,
 ) -> anyhow::Result<MixedAccountSnapshot> {
-    ensure!(
+    anyhow::ensure!(
         projection.scope().account == account.to_string()
             && projection.scope().environment == "backtest"
             && projection.cash_authority() == CashAuthority::Calculated
@@ -133,7 +133,7 @@ pub fn value_account(
         "mixed valuation requires a current calculated cash ledger"
     );
     let collateral = reservations.collateral(projection, book, at)?;
-    ensure!(
+    anyhow::ensure!(
         collateral.cash.currency == currency,
         "mixed collateral currency mismatch"
     );
@@ -145,7 +145,7 @@ pub fn value_account(
         let id = match mark {
             MixedMark::Bond(m) => {
                 let q = &m.quote;
-                ensure!(
+                anyhow::ensure!(
                     q.instrument == m.bond.id()
                         && m.bond.currency() == currency
                         && !q.trade_at.is_zero()
@@ -161,7 +161,7 @@ pub fn value_account(
                 q.instrument
             }
             MixedMark::Fx(m) => {
-                ensure!(
+                anyhow::ensure!(
                     m.currency != currency
                         && m.rub_per_unit > Decimal::ZERO
                         && !m.observed_at.is_zero()
@@ -174,14 +174,14 @@ pub fn value_account(
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
                     "invalid or stale mixed FX mark"
                 );
-                ensure!(
+                anyhow::ensure!(
                     fx.insert(m.currency.code.as_str(), m).is_none(),
                     "duplicate mixed FX mark"
                 );
                 continue;
             }
             MixedMark::Other(m) => {
-                ensure!(
+                anyhow::ensure!(
                     !m.observed_at.is_zero()
                         && m.observed_at <= m.available_at
                         && m.available_at <= at
@@ -193,7 +193,7 @@ pub fn value_account(
                     "invalid mixed security or derivative mark"
                 );
                 let terms = book.resolve(m.instrument, m.observed_at, m.available_at)?;
-                ensure!(
+                anyhow::ensure!(
                     terms.id == m.terms_id
                         && book.resolve(m.instrument, at, at)?.id == terms.id
                         && (terms.money.currency == currency
@@ -207,7 +207,7 @@ pub fn value_account(
                 m.instrument
             }
         };
-        ensure!(
+        anyhow::ensure!(
             index.insert(id, (mark, false)).is_none(),
             "duplicate mixed mark"
         );
@@ -285,7 +285,7 @@ pub fn value_account(
 
         match (*mark, position.treatment()) {
             (MixedMark::Bond(m), PositionTreatment::Bond) => {
-                ensure!(
+                anyhow::ensure!(
                     position.last_at() <= m.quote.trade_at,
                     "bond mark predates title"
                 );
@@ -301,11 +301,11 @@ pub fn value_account(
             }
             (MixedMark::Other(m), treatment) => {
                 let terms = book.resolve(m.instrument, at, at)?;
-                ensure!(
+                anyhow::ensure!(
                     position.last_at() <= m.observed_at,
                     "mark predates position"
                 );
-                ensure!(
+                anyhow::ensure!(
                     terms.money.currency == position.currency()
                         && (position.currency() == currency
                             || treatment == PositionTreatment::Spot),
@@ -315,7 +315,7 @@ pub fn value_account(
 
                 match treatment {
                     PositionTreatment::Spot => {
-                        ensure!(
+                        anyhow::ensure!(
                             matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit),
                             "invalid spot quotation"
                         );
@@ -341,7 +341,7 @@ pub fn value_account(
                     }
                     PositionTreatment::Futures(formula)
                     | PositionTreatment::MarginedOption(formula) => {
-                        ensure!(formula == m.formula, "mixed variation formula mismatch");
+                        anyhow::ensure!(formula == m.formula, "mixed variation formula mismatch");
                         add(&mut out.unsettled_variation_nanos, pnl)?;
                     }
                     PositionTreatment::Bond => anyhow::bail!("bond requires dated ACI mark"),
@@ -367,7 +367,7 @@ pub fn value_account(
             anyhow::bail!("pending bond requires ACI mark");
         };
         *used = true;
-        ensure!(
+        anyhow::ensure!(
             fill.quote.trade_at <= m.quote.trade_at,
             "mark predates pending trade"
         );
@@ -398,7 +398,7 @@ pub fn value_account(
                 .context("pending bond PnL overflow")?,
         )?;
     }
-    ensure!(index.values().all(|(_, used)| *used), "unused mixed mark");
+    anyhow::ensure!(index.values().all(|(_, used)| *used), "unused mixed mark");
     let mut claims: Vec<_> = projection.claims().collect();
     claims.sort_unstable_by_key(|(id, _)| *id);
     for (_, claim) in claims {
@@ -442,7 +442,7 @@ pub fn value_account(
     for money in fx_flows {
         add(&mut out.fx_cash_pnl_nanos, translate(money)?)?;
     }
-    ensure!(
+    anyhow::ensure!(
         fx.keys().all(|key| used_fx.contains(*key)),
         "unused mixed FX mark"
     );

@@ -31,7 +31,8 @@ use nautilus_model::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
     },
     reports::{
-        ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
+        ExecutionFeeCorrectionDraft, ExecutionFillFact, ExecutionMassStatus, FillReport,
+        OrderStatusReport, PositionStatusReport,
     },
 };
 
@@ -196,8 +197,8 @@ impl ExecutionClientAdapter {
     /// complete account reconciliation.
     ///
     /// # Errors
-    /// Rejects invalid facts, duplicate identities or observations outside the
-    /// registered client's account and venue scope.
+    /// Returns an error if it encounters invalid facts, duplicate identities or observations
+    /// outside the registered client's account and venue scope.
     pub async fn generate_retained_execution_facts(
         &self,
     ) -> anyhow::Result<Option<Vec<ExecutionFillFact>>> {
@@ -226,10 +227,10 @@ impl ExecutionClientAdapter {
     /// executions. Scope-check the returned draft independently of the client.
     ///
     /// # Errors
-    /// Rejects malformed or foreign correction evidence.
+    /// Returns an error if it encounters malformed or foreign correction evidence.
     pub async fn refresh_retained_execution_fee_correction(
         &self,
-    ) -> anyhow::Result<Option<nautilus_model::reports::ExecutionFeeCorrectionDraft>> {
+    ) -> anyhow::Result<Option<ExecutionFeeCorrectionDraft>> {
         let Some(draft) = self
             .client
             .refresh_retained_execution_fee_correction()

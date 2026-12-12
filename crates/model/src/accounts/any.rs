@@ -104,8 +104,8 @@ impl AccountAny {
     /// proof of their original cash posting.
     ///
     /// # Errors
-    /// Rejects broker-owned balances, unsupported account types, stale or
-    /// missing fee receipts, inconsistent currencies and invalid net balances.
+    /// Returns an error if it encounters broker-owned balances, unsupported account types, stale
+    /// or missing fee receipts, inconsistent currencies and invalid net balances.
     pub fn prepare_execution_fee_account_correction(
         &self,
         draft: &ExecutionFeeCorrectionDraft,
@@ -212,7 +212,7 @@ impl AccountAny {
     /// substitute for the durable transaction or broker authorization.
     ///
     /// # Errors
-    /// Rejects a stale or modified preparation.
+    /// Returns an error if it encounters a stale or modified preparation.
     pub fn validate_prepared_execution_fee_account_correction(
         &self,
         prepared: &PreparedExecutionFeeAccountCorrection,
@@ -230,7 +230,8 @@ impl AccountAny {
     /// the independently verified broker evidence and all affected positions.
     ///
     /// # Errors
-    /// Rejects invalid fee predecessors, stale clocks and invalid balances.
+    /// Returns an error if it encounters invalid fee predecessors, stale clocks and invalid
+    /// balances.
     pub fn prepare_execution_fee_correction_event(
         &self,
         draft: &ExecutionFeeCorrectionDraft,
@@ -296,8 +297,8 @@ impl AccountAny {
     /// authority to calculate a live account.
     ///
     /// # Errors
-    /// Rejects duplicate evidence, wrong anchors, foreign or reported events,
-    /// invalid clocks, duplicate balances or margins, and monetary tampering.
+    /// Returns an error if it encounters duplicate evidence, wrong anchors, foreign or reported
+    /// events, invalid clocks, duplicate balances or margins, and monetary tampering.
     pub fn validate_execution_fee_correction_event(
         &self,
         proposed: &AccountState,
@@ -346,8 +347,8 @@ impl AccountAny {
     /// that the supplied original facts came from durable execution storage.
     ///
     /// # Errors
-    /// Rejects missing receipts, partial or conflicting batches, duplicate
-    /// event identities, and fee postings inconsistent with the receipt.
+    /// Returns an error if it encounters missing receipts, partial or conflicting batches,
+    /// duplicate event identities, and fee postings inconsistent with the receipt.
     pub fn validate_retained_execution_fee_correction(
         &self,
         records: &[ExecutionFeeCorrectionFact],
@@ -459,7 +460,8 @@ impl AccountAny {
     /// accompanying calculated account state. No trade notional is replayed.
     ///
     /// # Errors
-    /// Rejects unsupported account types, invalid fees or conflicting postings.
+    /// Returns an error if it encounters unsupported account types, invalid fees or conflicting
+    /// postings.
     pub fn settle_deferred_commission(
         &mut self,
         execution_key: &str,
@@ -516,8 +518,8 @@ impl AccountAny {
     /// caller's authority to calculate a particular live account.
     ///
     /// # Errors
-    /// Rejects inconsistent receipts, stale clocks, duplicate balances or
-    /// margins, changed reservations and any unrelated monetary change.
+    /// Returns an error if it encounters inconsistent receipts, stale clocks, duplicate balances
+    /// or margins, changed reservations and any unrelated monetary change.
     pub fn validate_deferred_fee_event(&self, proposed: &AccountState) -> anyhow::Result<()> {
         let prior = self
             .last_event()

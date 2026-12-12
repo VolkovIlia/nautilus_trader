@@ -231,8 +231,8 @@ impl BaseAccount {
     /// and persist the posting identity together with the account update.
     ///
     /// # Errors
-    /// Rejects broker-reported accounts, unsupported currency conversion,
-    /// missing balances, overflow, or a fee exceeding available free funds.
+    /// Returns an error if it encounters broker-reported accounts, unsupported currency
+    /// conversion, missing balances, overflow, or a fee exceeding available free funds.
     pub fn prepare_deferred_commission(
         &self,
         fee: Money,
@@ -271,9 +271,9 @@ impl BaseAccount {
     /// This changes only the account projection, not its order or position history.
     ///
     /// # Errors
-    /// Rejects invalid identities, conflicting fees or invalid balance updates.
-    /// The caller must persist the complete account projection and ensure that
-    /// the original execution did not already post this fee through another path.
+    /// Returns an error if it encounters invalid identities, conflicting fees or invalid balance
+    /// updates. The caller must persist the complete account projection and ensure that the
+    /// original execution did not already post this fee through another path.
     pub fn post_deferred_commission(
         &mut self,
         execution_key: &str,

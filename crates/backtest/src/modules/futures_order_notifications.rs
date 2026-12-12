@@ -16,7 +16,7 @@
 //! Native order-state observations for the dedicated futures lane.
 //! These events must never be submitted to the generic immediate-fill engine.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderType},
@@ -83,7 +83,7 @@ pub(super) fn notification(
         InstrumentId,
         PositionId,
     ) = serde_json::from_str(&order.position_id).context("invalid futures position key")?;
-    ensure!(
+    anyhow::ensure!(
         (trader, strategy, client, instrument) == (pt, ps, pc, pi)
             && instrument == order.instrument
             && scope.account == account.to_string()
@@ -132,7 +132,7 @@ pub(super) fn notification(
             quantity,
             commission,
         } => {
-            ensure!(
+            anyhow::ensure!(
                 quantity.is_positive()
                     && quantity.as_decimal() <= order.quantity
                     && commission.currency == order.fee_bound.currency,
@@ -140,7 +140,7 @@ pub(super) fn notification(
             );
             let fee = Decimal::try_from_i128_with_scale(commission.amount_nanos, 9)?;
             let money = Money::from_decimal_exact(fee, commission.currency)?;
-            ensure!(
+            anyhow::ensure!(
                 money.as_decimal() == fee,
                 "inexact native futures commission"
             );

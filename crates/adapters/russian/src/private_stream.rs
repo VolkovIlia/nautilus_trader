@@ -3,9 +3,9 @@
 //! Wire schema: RussianInvestments/investAPI@3eaf23a25f598fe483c913184acdbd9132bc68d2.
 //! A failure permanently invalidates the session. Recovery is a separate operation.
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, fmt::Debug, time::Duration};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::{
     UUID4, UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime,
 };
@@ -134,7 +134,7 @@ mod wire {
 }
 
 fn id(value: &str) -> anyhow::Result<()> {
-    ensure!(
+    anyhow::ensure!(
         !value.is_empty()
             && value.len() <= 128
             && value.trim() == value
@@ -210,7 +210,7 @@ impl PrivateTradeBatch {
         ] {
             id(value)?;
         }
-        ensure!(
+        anyhow::ensure!(
             self.ordinal > 0
                 && self.created_at.as_u64() > 0
                 && self.created_at <= self.received_at
@@ -221,14 +221,14 @@ impl PrivateTradeBatch {
 
         for trade in &self.trades {
             id(&trade.trade_id)?;
-            ensure!(
+            anyhow::ensure!(
                 ids.insert(&trade.trade_id)
                     && trade.quantity > 0
                     && trade.execution_at.as_u64() > 0
                     && trade.execution_at <= self.created_at,
                 "invalid private trade fact"
             );
-            ensure!(
+            anyhow::ensure!(
                 i64::try_from(trade.quote_nanos / 1_000_000_000).is_ok(),
                 "invalid quote range"
             );
@@ -262,7 +262,7 @@ impl Gate {
         order_gate: &Self,
         received: UnixNanos,
     ) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             !self.failed
                 && self.stream_id.is_none()
                 && order_gate.account == self.account
@@ -291,7 +291,7 @@ impl Gate {
         response: wire::Response,
         received: UnixNanos,
     ) -> anyhow::Result<Option<PrivateTradeBatch>> {
-        ensure!(!self.failed, "private session invalidated");
+        anyhow::ensure!(!self.failed, "private session invalidated");
         let result = self.inner(response, received);
         if result.is_err() {
             self.failed = true;
@@ -304,7 +304,7 @@ impl Gate {
         r: wire::Response,
         received: UnixNanos,
     ) -> anyhow::Result<Option<PrivateTradeBatch>> {
-        ensure!(
+        anyhow::ensure!(
             usize::from(r.ack.is_some())
                 + usize::from(r.ping.is_some())
                 + usize::from(r.trades.is_some())
@@ -317,7 +317,7 @@ impl Gate {
             .context("observation ordinal overflow")?;
 
         if let Some(ack) = r.ack {
-            ensure!(
+            anyhow::ensure!(
                 self.stream_id.is_none()
                     && ack.status == 1
                     && ack.accounts == [self.account.clone()],
@@ -333,19 +333,19 @@ impl Gate {
             .context("private payload before acknowledgement")?;
 
         if let Some(ping) = r.ping {
-            ensure!(
+            anyhow::ensure!(
                 &ping.stream_id == stream_id,
                 "private heartbeat stream mismatch"
             );
             let event = timestamp(ping.time.context("missing ping time")?)?;
-            ensure!(
+            anyhow::ensure!(
                 event.as_u64() > 0 && event <= received,
                 "invalid private heartbeat time"
             );
             return Ok(None);
         }
         let row = r.trades.context("missing private trades")?;
-        ensure!(
+        anyhow::ensure!(
             row.account_id == self.account,
             "private trade account mismatch"
         );
@@ -357,7 +357,7 @@ impl Gate {
         let mut trades = Vec::with_capacity(row.trades.len());
         for trade in row.trades {
             let q = trade.price.context("missing private trade price")?;
-            ensure!(
+            anyhow::ensure!(
                 (-999_999_999..=999_999_999).contains(&q.nano)
                     && (q.units == 0 || q.nano == 0 || (q.units > 0) == (q.nano > 0)),
                 "invalid private quotation"
@@ -393,9 +393,9 @@ pub struct PrivateTradeStream {
     gate: Gate,
     heartbeat_timeout: Duration,
 }
-impl std::fmt::Debug for PrivateTradeStream {
+impl Debug for PrivateTradeStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PrivateTradeStream")
+        f.debug_struct(stringify!(PrivateTradeStream))
             .field("acknowledged", &self.gate.stream_id.is_some())
             .field("failed", &self.gate.failed)
             .finish_non_exhaustive()
@@ -409,7 +409,7 @@ impl PrivateTradeStream {
         timeout_secs: u64,
     ) -> anyhow::Result<Self> {
         segment(&account)?;
-        ensure!(
+        anyhow::ensure!(
             (1..=120).contains(&timeout_secs),
             "invalid connection timeout"
         );
@@ -442,7 +442,7 @@ impl PrivateTradeStream {
     ) -> impl Future<Output = anyhow::Result<()>> + Send + 'a {
         let orders_gate = &orders.gate;
         async move {
-            ensure!(
+            anyhow::ensure!(
                 !self.gate.failed && self.gate.stream_id.is_none(),
                 "invalid acknowledgement state"
             );
@@ -459,7 +459,7 @@ impl PrivateTradeStream {
                 if response.ack.is_some() {
                     self.gate.accept(response, received)?;
                 } else {
-                    ensure!(
+                    anyhow::ensure!(
                         response.trades.is_none(),
                         "private trade arrived before acknowledgement"
                     );
@@ -471,7 +471,7 @@ impl PrivateTradeStream {
                         received,
                     )?;
                 }
-                ensure!(
+                anyhow::ensure!(
                     self.gate.stream_id.is_some(),
                     "private trade acknowledgement missing"
                 );
@@ -489,7 +489,7 @@ impl PrivateTradeStream {
     /// Read a trade observation, with valid heartbeats allowed during idle periods.
     /// Cancellation of this method by the caller requires discarding the session.
     pub async fn next_batch(&mut self) -> anyhow::Result<PrivateTradeBatch> {
-        ensure!(!self.gate.failed, "private session invalidated");
+        anyhow::ensure!(!self.gate.failed, "private session invalidated");
         // The first read must produce an acknowledgement (or fail). A ping
         // before acknowledgement is rejected by the gate.
         let result = async {
@@ -570,7 +570,7 @@ impl PrivateOrderState {
         if let Some(request) = &self.request_id {
             id(request)?;
         }
-        ensure!(
+        anyhow::ensure!(
             self.ordinal > 0
                 && self.lot_size > 0
                 && self.requested > 0
@@ -579,14 +579,14 @@ impl PrivateOrderState {
                 && self.cancelled >= 0,
             "invalid private order quantities"
         );
-        ensure!(
+        anyhow::ensure!(
             self.executed
                 .checked_add(self.left)
                 .and_then(|n| n.checked_add(self.cancelled))
                 == Some(self.requested),
             "private order lot accounting mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             match self.status {
                 BrokerOrderStatus::New => self.executed == 0 && self.cancelled == 0,
                 BrokerOrderStatus::Partial =>
@@ -597,11 +597,11 @@ impl PrivateOrderState {
             },
             "private order status inconsistent with lots"
         );
-        ensure!(
+        anyhow::ensure!(
             matches!(self.order_type, 1..=3) && matches!(self.time_in_force, 0..=3),
             "unsupported private order type or time in force"
         );
-        ensure!(
+        anyhow::ensure!(
             self.created_at
                 .is_none_or(|at| at.as_u64() > 0 && at <= self.received_at)
                 && self.completion_at.is_none_or(|at| at.as_u64() > 0
@@ -609,7 +609,7 @@ impl PrivateOrderState {
                     && at <= self.received_at),
             "invalid private order timestamps"
         );
-        ensure!(
+        anyhow::ensure!(
             !self.provisional
                 || (self.status == BrokerOrderStatus::New
                     && self.request_id.is_some()
@@ -625,28 +625,28 @@ impl PrivateOrderState {
 
         for trade in &self.trades {
             id(&trade.trade_id)?;
-            ensure!(
+            anyhow::ensure!(
                 seen.insert(&trade.trade_id),
                 "duplicate private state trade ID"
             );
-            ensure!(
+            anyhow::ensure!(
                 trade.quantity > 0,
                 "non-positive private state trade quantity"
             );
-            ensure!(
+            anyhow::ensure!(
                 !trade.execution_at.is_zero(),
                 "missing private state trade time"
             );
-            ensure!(
+            anyhow::ensure!(
                 self.created_at
                     .is_none_or(|at| self.trade_follows_creation(trade.execution_at, at)),
                 "private state trade precedes order creation",
             );
-            ensure!(
+            anyhow::ensure!(
                 trade.execution_at <= self.received_at,
                 "private state trade follows receipt",
             );
-            ensure!(
+            anyhow::ensure!(
                 i64::try_from(trade.quote_nanos / 1_000_000_000).is_ok(),
                 "private state trade quote out of range",
             );
@@ -654,7 +654,7 @@ impl PrivateOrderState {
                 .checked_add(trade.quantity)
                 .context("private trade quantity overflow")?;
         }
-        ensure!(
+        anyhow::ensure!(
             units
                 <= self
                     .executed
@@ -666,7 +666,7 @@ impl PrivateOrderState {
     }
 
     pub(crate) fn matches_order(&self, order: &PreparedOrder) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.account == order.account()
                 && self.instrument_uid == order.uid()
                 && self.side == order.side()
@@ -680,13 +680,13 @@ impl PrivateOrderState {
                     )),
             "private state conflicts with order intent"
         );
-        ensure!(
+        anyhow::ensure!(
             self.request_id
                 .as_ref()
                 .is_none_or(|id| id == &order.request_id().to_string()),
             "private request identity mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             self.trades
                 .iter()
                 .all(|trade| crate::orders::broker_timestamp_since_intent(
@@ -701,7 +701,7 @@ impl PrivateOrderState {
             OrderInstruction::LimitIoc => (1, 2),
             OrderInstruction::LimitFok => (1, 3),
         };
-        ensure!(
+        anyhow::ensure!(
             self.order_type == kind
                 && (self.time_in_force == tif
                     || (matches!(
@@ -733,7 +733,7 @@ impl PrivateOrderState {
         prior: &Self,
         broker_order_date: Option<UnixNanos>,
     ) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.account == prior.account
                 && self.venue_order_id == prior.venue_order_id
                 && self.instrument_uid == prior.instrument_uid
@@ -743,34 +743,34 @@ impl PrivateOrderState {
                 && self.order_type == prior.order_type,
             "private cumulative order scope changed"
         );
-        ensure!(
+        anyhow::ensure!(
             self.time_in_force == prior.time_in_force,
             "private order time in force changed"
         );
-        ensure!(
+        anyhow::ensure!(
             self.creation_matches(prior, broker_order_date),
             "private order creation time changed"
         );
-        ensure!(
+        anyhow::ensure!(
             self.received_at >= prior.received_at
                 && self.executed >= prior.executed
                 && self.cancelled >= prior.cancelled,
             "private cumulative order state regressed"
         );
-        ensure!(
+        anyhow::ensure!(
             prior.request_id.is_none()
                 || self.request_id.is_none()
                 || self.request_id == prior.request_id,
             "private request identity changed"
         );
-        ensure!(
+        anyhow::ensure!(
             !prior.status.is_terminal()
                 || (self.status == prior.status && self.executed == prior.executed),
             "private terminal state changed"
         );
 
         if let Some(created) = prior.created_at {
-            ensure!(
+            anyhow::ensure!(
                 self.trades
                     .iter()
                     .all(|trade| self.trade_follows_creation(trade.execution_at, created))
@@ -778,7 +778,7 @@ impl PrivateOrderState {
                 "private update predates known order creation"
             );
         }
-        ensure!(
+        anyhow::ensure!(
             prior.completion_at.is_none()
                 || self.completion_at.is_none()
                 || self.completion_at == prior.completion_at,
@@ -793,7 +793,7 @@ fn decode_state(
     gate: &Gate,
     received: UnixNanos,
 ) -> anyhow::Result<PrivateOrderState> {
-    ensure!(
+    anyhow::ensure!(
         row.account_id == gate.account,
         "private order account mismatch"
     );
@@ -813,7 +813,7 @@ fn decode_state(
     let mut trades = Vec::with_capacity(row.trades.len());
     for trade in row.trades {
         let q = trade.price.context("missing private trade price")?;
-        ensure!(
+        anyhow::ensure!(
             (-999_999_999..=999_999_999).contains(&q.nano)
                 && (q.units == 0 || q.nano == 0 || (q.units > 0) == (q.nano > 0)),
             "invalid private quotation"
@@ -884,9 +884,9 @@ pub struct PrivateOrderStream {
     stream: Streaming<wire::StateResponse>,
     gate: Gate,
 }
-impl std::fmt::Debug for PrivateOrderStream {
+impl Debug for PrivateOrderStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PrivateOrderStream")
+        f.debug_struct(stringify!(PrivateOrderStream))
             .field("failed", &self.gate.failed)
             .finish_non_exhaustive()
     }
@@ -899,7 +899,7 @@ impl PrivateOrderStream {
         timeout_secs: u64,
     ) -> anyhow::Result<Self> {
         segment(&account)?;
-        ensure!(
+        anyhow::ensure!(
             (1..=120).contains(&timeout_secs),
             "invalid connection timeout"
         );
@@ -924,7 +924,7 @@ impl PrivateOrderStream {
         self.gate.stream_id = None;
     }
     pub(crate) async fn acknowledge(&mut self) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             !self.gate.failed && self.gate.stream_id.is_none(),
             "invalid acknowledgement state"
         );
@@ -934,7 +934,7 @@ impl PrivateOrderStream {
                 .context("private order acknowledgement timeout")?
                 .map_err(|s| anyhow::anyhow!("private order stream error: {:?}", s.code()))?
                 .context("private order stream ended before acknowledgement")?;
-            ensure!(
+            anyhow::ensure!(
                 response.ack.is_some() && response.state.is_none() && response.ping.is_none(),
                 "first private order response is not acknowledgement"
             );
@@ -946,7 +946,7 @@ impl PrivateOrderStream {
                 },
                 get_atomic_clock_realtime().get_time_ns(),
             )?;
-            ensure!(
+            anyhow::ensure!(
                 self.gate.stream_id.is_some(),
                 "private order acknowledgement missing"
             );
@@ -963,7 +963,7 @@ impl PrivateOrderStream {
     /// Read one cumulative state, validating acknowledgement and heartbeat.
     /// Dropping a pending read requires discarding the session.
     pub async fn next_state(&mut self) -> anyhow::Result<PrivateOrderState> {
-        ensure!(!self.gate.failed, "private order session invalidated");
+        anyhow::ensure!(!self.gate.failed, "private order session invalidated");
         let result = async {
             loop {
                 let r = tokio::time::timeout(Duration::from_secs(15), self.stream.message())
@@ -972,7 +972,7 @@ impl PrivateOrderStream {
                     .map_err(|s| anyhow::anyhow!("private order stream error: {:?}", s.code()))?
                     .context("private order stream ended")?;
                 let received = get_atomic_clock_realtime().get_time_ns();
-                ensure!(
+                anyhow::ensure!(
                     usize::from(r.state.is_some())
                         + usize::from(r.ack.is_some())
                         + usize::from(r.ping.is_some())

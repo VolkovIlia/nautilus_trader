@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_common::{
     cache::CacheView,
     clock::Clock,
@@ -25,11 +25,10 @@ use nautilus_live::task::TaskSpawner;
 use nautilus_model::{
     enums::OrderStatus,
     financial::ExactMoney,
-    identifiers::{AccountId, TraderId},
+    identifiers::{AccountId, ClientId, TraderId},
     orders::Order,
     types::AccountBalance,
 };
-use tokio::sync::Mutex;
 
 use crate::{
     execution::SandboxOrderClient, order_journal::FinancialSource,
@@ -130,10 +129,10 @@ impl CashCut {
 }
 
 pub(crate) struct AutoRecovery {
-    pub owner: Arc<Mutex<SandboxOrderClient>>,
+    pub owner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     pub cache: CacheView,
     pub account: AccountId,
-    pub client_id: nautilus_model::identifiers::ClientId,
+    pub client_id: ClientId,
     pub trader: TraderId,
     pub health: PrivateHealth,
     pub financial_source: FinancialSource,
@@ -182,8 +181,8 @@ impl AutoRecovery {
                 last_coupon_poll.set(Some(at));
             }
 
-            if let Err(error) = self.tick(lease, &cursor, poll_coupons, has_production_bond) {
-                log::debug!("T-Bank automatic recovery deferred: {error:#}");
+            if let Err(e) = self.tick(lease, &cursor, poll_coupons, has_production_bond) {
+                log::debug!("T-Bank automatic recovery deferred: {e:#}");
             }
         });
         clock.try_borrow_mut()?.set_timer(
@@ -211,7 +210,7 @@ impl AutoRecovery {
         if requests.is_empty() && !poll_coupons {
             return Ok(());
         }
-        ensure!(
+        anyhow::ensure!(
             pending.len() <= MAX_PENDING_ORDERS,
             "automatic recovery pending order budget exceeded"
         );
@@ -263,9 +262,9 @@ impl AutoRecovery {
                     () = cancel.cancelled() => return,
                     result = async {
                         let mut owner = inner.try_lock().context("sandbox command lane busy")?;
-                        ensure!(health.is_healthy() && owner.journal().unconfirmed_replacement() == Some(request),
+                        anyhow::ensure!(health.is_healthy() && owner.journal().unconfirmed_replacement() == Some(request),
                             "replacement generation or intent changed");
-                        ensure!(owner.reconcile_replacement().await? == Some(request),
+                        anyhow::ensure!(owner.reconcile_replacement().await? == Some(request),
                             "replacement outcome unresolved");
                         if let Some(update) = crate::execution_client::retained_replacement_update(&owner, request, &cached)? {
                             sender.send(ExecutionEvent::Order(update))
@@ -275,7 +274,7 @@ impl AutoRecovery {
                     } => result,
                 };
 
-                if let Err(error) = result { log::debug!("T-Bank replacement recovery deferred: {error:#}"); }
+                if let Err(e) = result { log::debug!("T-Bank replacement recovery deferred: {e:#}"); }
             })?;
             return Ok(());
         }
@@ -339,7 +338,7 @@ impl AutoRecovery {
                 ()=cancel.cancelled()=>return,
                 result=async{
                     let mut owner=inner.try_lock().context("sandbox command lane busy")?;
-                    ensure!(health.is_healthy()&&owner.journal().requests()==requests
+                    anyhow::ensure!(health.is_healthy()&&owner.journal().requests()==requests
                         && CashCut::pending_orders(owner.journal())==pending,
                         "private generation or retained inventory changed");
                     if let Some(index)=target{
@@ -357,7 +356,7 @@ impl AutoRecovery {
                             }
                             let facts=owner.retained_execution_facts(*id,verified)?;
                             let complete=recovery::verify_active_fact_prefix(cached,trader,&report,&facts)?;
-                            ensure!(health.is_healthy(),"private generation changed during partial recovery");
+                            anyhow::ensure!(health.is_healthy(),"private generation changed during partial recovery");
                             // A submitted native order needs actual venue acceptance
                             // before the execution engine can apply partial facts.
                             // The authoritative-fill fence prevents inferred fills.
@@ -383,7 +382,7 @@ impl AutoRecovery {
                                 let (balance, at) = owner.refresh_production_active_cash(
                                     &instruments, financial_source, &positions, native_balance, max_age, pages,
                                 ).await?;
-                                ensure!(health.is_healthy(), "private generation changed during active cash refresh");
+                                anyhow::ensure!(health.is_healthy(), "private generation changed during active cash refresh");
                                 if let Some(event) = recovery::cash_refresh_event(&native, balance, at)? {
                                     sender.send(ExecutionEvent::Account(event))
                                         .map_err(|_| anyhow::anyhow!("account state receiver closed"))?;
@@ -395,7 +394,7 @@ impl AutoRecovery {
                         }
                         let fills=owner.fills_for_observation(account,*id,&obs,verified,pages).await?;
                         let (complete,fee_pending)=evidence.preflight_terminal_report(cached,trader,&report,&fills)?;
-                        ensure!(health.is_healthy(),"private generation changed during order recovery");
+                        anyhow::ensure!(health.is_healthy(),"private generation changed during order recovery");
                         // Preflight precedes any publication. A legitimate deferred
                         // fee can progress independently of a completed lifecycle.
                         if obs.lots_executed>0&&(!complete||fee_pending){
@@ -404,7 +403,7 @@ impl AutoRecovery {
                         if !complete{
                             // A pending cancel is not evidence that the order was
                             // canceled. Do not regress it to a nonterminal status.
-                            ensure!(!cached.is_pending_cancel()||report.order_status.is_closed(),
+                            anyhow::ensure!(!cached.is_pending_cancel()||report.order_status.is_closed(),
                                 "cancellation outcome not yet terminal");
                             sender.send(ExecutionEvent::Report(ExecutionReport::OrderWithFills(Box::new(report),fills)))
                                 .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
@@ -422,7 +421,7 @@ impl AutoRecovery {
                         } else {
                             at
                         };
-                        ensure!(health.is_healthy(), "private generation changed during cash refresh");
+                        anyhow::ensure!(health.is_healthy(), "private generation changed during cash refresh");
 
                         if let Some(event) = recovery::reported_cash_event(
                             &native, balance, at, verify_history,
@@ -437,7 +436,7 @@ impl AutoRecovery {
                 }=>result,
             };
 
-            if let Err(error)=result{log::debug!("T-Bank automatic recovery withheld: {error:#}");}
+            if let Err(e)=result{log::debug!("T-Bank automatic recovery withheld: {e:#}");}
         })?;
         Ok(())
     }

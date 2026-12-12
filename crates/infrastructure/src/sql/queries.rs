@@ -25,10 +25,11 @@ use nautilus_common::{
         database::{CacheOrderIndexes, POSITION_OMS_KEY_PREFIX},
         execution_fact_storage_key_for,
     },
+    messages::execution::ExecutionFactBatch,
     signal::Signal,
 };
 use nautilus_model::{
-    accounts::AccountAny,
+    accounts::{AccountAny, any::EXECUTION_FEE_CORRECTION_INFO_KEY},
     data::{
         Bar, CustomData, DataType, HasTsInit, InstrumentClose, QuoteTick, TradeTick,
         greeks::{GreeksData, YieldCurve},
@@ -40,7 +41,7 @@ use nautilus_model::{
     },
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TraderId},
     instruments::{
-        BettingInstrument, CryptoOption, Instrument, InstrumentAny, OptionContract,
+        BettingInstrument, Bond, CryptoOption, Instrument, InstrumentAny, OptionContract,
         SyntheticInstrument,
     },
     orders::{Order, OrderAny},
@@ -315,11 +316,12 @@ impl DatabaseQueries {
 
     /// Commit an entire bounded batch before acknowledging financial admission.
     /// # Errors
-    /// Rejects inconsistent identities, stale authority or any failed write.
+    /// Returns an error if it encounters inconsistent identities, stale authority or any failed
+    /// write.
     pub async fn commit_execution_facts(
         pool: &PgPool,
         trader_id: TraderId,
-        batch: &nautilus_common::messages::execution::ExecutionFactBatch,
+        batch: &ExecutionFactBatch,
     ) -> anyhow::Result<()> {
         batch.validate()?;
         let mut rows = batch
@@ -680,9 +682,7 @@ impl DatabaseQueries {
             Some(InstrumentAny::Bond(bond)) => bond,
             _ => instrument_any,
         };
-        let info = if let Some(bond) =
-            instrument_any.downcast_ref::<nautilus_model::instruments::Bond>()
-        {
+        let info = if let Some(bond) = instrument_any.downcast_ref::<Bond>() {
             Some(serde_json::to_string(bond)?)
         } else {
             instrument.info().map(serde_json::to_string).transpose()?
@@ -2439,12 +2439,12 @@ impl DatabaseQueries {
                     || row.id.starts_with(FEE_CORRECTION_FACT_PREFIX))
                 && !accounts
                     .iter()
-                    .any(|account| account.events_ref().iter().any(|event| event
-                        .info
-                        .as_ref()
-                        .is_some_and(|info| info.contains_key(
-                            nautilus_model::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY
-                        )))),
+                    .any(|account| account
+                        .events_ref()
+                        .iter()
+                        .any(|event| event.info.as_ref().is_some_and(
+                            |info| info.contains_key(EXECUTION_FEE_CORRECTION_INFO_KEY)
+                        ))),
             "committed fee correction recovery is not activated; explicit reconciliation required"
         );
         let order_position =
@@ -2669,8 +2669,7 @@ impl DatabaseQueries {
         let has_fee_metadata = account_event.info.as_ref().is_some_and(|info| {
             info.contains_key("execution.deferred_fee.v1")
                 || info.contains_key("execution.deferred_fee.previous_event")
-                || info
-                    .contains_key(nautilus_model::accounts::any::EXECUTION_FEE_CORRECTION_INFO_KEY)
+                || info.contains_key(EXECUTION_FEE_CORRECTION_INFO_KEY)
         });
 
         if !append_only && has_fee_metadata {
@@ -2745,7 +2744,7 @@ impl DatabaseQueries {
     /// in a single PostgreSQL transaction.
     ///
     /// # Errors
-    /// Rejects invalid ownership or any failed write or commit.
+    /// Returns an error if it encounters invalid ownership or any failed write or commit.
     #[expect(
         clippy::too_many_lines,
         reason = "keep the complete atomic fee settlement sequence visible in one transaction"
@@ -2818,8 +2817,7 @@ impl DatabaseQueries {
             .as_ref()
             .and_then(|info| info.get("execution.deferred_fee.v1"))
             .ok_or_else(|| anyhow::anyhow!("missing fee receipt"))?;
-        let (execution_key, fee): (String, nautilus_model::types::Money) =
-            serde_json::from_value(receipt.clone())?;
+        let (execution_key, fee): (String, Money) = serde_json::from_value(receipt.clone())?;
         anyhow::ensure!(
             !execution_key.is_empty() && execution_key.len() <= 4096,
             "invalid fee settlement execution identity"
@@ -2840,8 +2838,7 @@ impl DatabaseQueries {
         .await?;
 
         if let Some(value) = prior.into_iter().next() {
-            let (_, existing_fee): (String, nautilus_model::types::Money) =
-                serde_json::from_str(&value)?;
+            let (_, existing_fee): (String, Money) = serde_json::from_str(&value)?;
             anyhow::ensure!(existing_fee == fee, "conflicting persisted fee receipt");
             anyhow::bail!("fee receipt already committed; reload canonical account before retry");
         }
@@ -2884,7 +2881,7 @@ impl DatabaseQueries {
             Self::insert_position_snapshot(&mut transaction, position).await?;
         }
 
-        if let Err(error) = transaction.commit().await {
+        if let Err(e) = transaction.commit().await {
             // A transport error is not proof of rollback. Probe the durable
             // receipt on another connection, but never publish stale local
             // projections on this exceptional path.
@@ -2901,19 +2898,17 @@ impl DatabaseQueries {
             .fetch_optional(pool)
             .await;
             let outcome = match receipt {
-                Ok(Some(value)) => {
-                    match serde_json::from_str::<(String, nautilus_model::types::Money)>(&value) {
-                        Ok((key, stored_fee)) if key == execution_key && stored_fee == fee => {
-                            "matching durable receipt found"
-                        }
-                        _ => "conflicting durable receipt found",
+                Ok(Some(value)) => match serde_json::from_str::<(String, Money)>(&value) {
+                    Ok((key, stored_fee)) if key == execution_key && stored_fee == fee => {
+                        "matching durable receipt found"
                     }
-                }
+                    _ => "conflicting durable receipt found",
+                },
                 Ok(None) => "receipt not observed; rollback not established",
                 Err(_) => "receipt lookup failed",
             };
             anyhow::bail!(
-                "fee settlement COMMIT failed: {error}; {outcome}; reload canonical state before retry"
+                "fee settlement COMMIT failed: {e}; {outcome}; reload canonical state before retry"
             );
         }
         Ok(())
@@ -3321,8 +3316,8 @@ impl DatabaseQueries {
     /// The caller must supply independently verified broker evidence.
     ///
     /// # Errors
-    /// Rejects invalid or stale correction drafts, ambiguous native ownership,
-    /// incomplete fragments, conflicting stages or any transaction failure.
+    /// Returns an error if it encounters invalid or stale correction drafts, ambiguous native
+    /// ownership, incomplete fragments, conflicting stages or any transaction failure.
     pub async fn stage_execution_fee_correction(
         pool: &PgPool,
         trader_id: TraderId,
@@ -3376,8 +3371,8 @@ impl DatabaseQueries {
     /// transaction, while holding the relevant locks.
     ///
     /// # Errors
-    /// Rejects missing or conflicting stages, changes in original executions,
-    /// account history or scoped positions, and invalid recomputed projections.
+    /// Returns an error if it encounters missing or conflicting stages, changes in original
+    /// executions, account history or scoped positions, and invalid recomputed projections.
     pub async fn revalidate_staged_fee_correction(
         pool: &PgPool,
         trader_id: TraderId,
@@ -3484,8 +3479,8 @@ impl DatabaseQueries {
     /// and all corrected position rows can be written and read back together.
     ///
     /// # Errors
-    /// Rejects stale stages, missing original cash postings, invalid receipts,
-    /// failed writes, inconsistent readback or failure to acknowledge rollback.
+    /// Returns an error if it encounters stale stages, missing original cash postings, invalid
+    /// receipts, failed writes, inconsistent readback or failure to acknowledge rollback.
     pub async fn rehearse_staged_calculated_fee_correction(
         pool: &PgPool,
         trader_id: TraderId,
@@ -3973,7 +3968,8 @@ impl DatabaseQueries {
     /// Commit only position projections, without touching broker-owned account
     /// balances or synthesizing a fee receipt on a calculated account.
     /// # Errors
-    /// Rejects stale predecessors, invalid ownership or any failed write.
+    /// Returns an error if it encounters stale predecessors, invalid ownership or any failed
+    /// write.
     pub async fn commit_position_fee_settlement(
         pool: &PgPool,
         trader_id: &TraderId,
@@ -4000,9 +3996,9 @@ impl DatabaseQueries {
             Self::insert_position_snapshot(&mut transaction, position).await?;
         }
 
-        if let Err(error) = transaction.commit().await {
+        if let Err(e) = transaction.commit().await {
             anyhow::bail!(
-                "position fee settlement COMMIT failed: {error}; reload canonical positions before retry"
+                "position fee settlement COMMIT failed: {e}; reload canonical positions before retry"
             );
         }
         Ok(())

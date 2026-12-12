@@ -29,7 +29,7 @@ use arrow::{
 };
 use nautilus_model::{
     instruments::{
-        Instrument, InstrumentAny, betting::BettingInstrument, binary_option::BinaryOption,
+        Bond, Instrument, InstrumentAny, betting::BettingInstrument, binary_option::BinaryOption,
         cfd::Cfd, commodity::Commodity, crypto_future::CryptoFuture,
         crypto_futures_spread::CryptoFuturesSpread, crypto_option::CryptoOption,
         crypto_option_spread::CryptoOptionSpread, crypto_perpetual::CryptoPerpetual,
@@ -218,7 +218,7 @@ impl ArrowSchemaProvider for InstrumentAny {
             "OptionSpread" => OptionSpread::get_schema(metadata),
             "PerpetualContract" => PerpetualContract::get_schema(metadata),
             "TokenizedAsset" => TokenizedAsset::get_schema(metadata),
-            "Bond" => nautilus_model::instruments::Bond::get_schema(metadata),
+            "Bond" => Bond::get_schema(metadata),
             _ => {
                 // Fallback to CurrencyPair schema if type is unknown
                 CurrencyPair::get_schema(metadata)
@@ -290,7 +290,7 @@ impl EncodeToRecordBatch for InstrumentAny {
                         }
                     })
                     .collect();
-                nautilus_model::instruments::Bond::encode_batch(metadata, &bonds)
+                Bond::encode_batch(metadata, &bonds)
             }
             "Cfd" => {
                 let cfds: Vec<_> = instruments

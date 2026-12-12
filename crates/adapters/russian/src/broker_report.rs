@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_model::{
     enums::OrderSide,
@@ -39,6 +39,10 @@ const MAX_TASKS: usize = 24;
 const MAX_PAGES: usize = 128;
 const MAX_ROWS: usize = 10_000;
 
+// Exact direction labels in Russian-language broker reports.
+const BUY_DIRECTION: &str = "\u{41f}\u{43e}\u{43a}\u{443}\u{43f}\u{43a}\u{430}";
+const SELL_DIRECTION: &str = "\u{41f}\u{440}\u{43e}\u{434}\u{430}\u{436}\u{430}";
+
 /// A report request interval in UTC.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -49,7 +53,7 @@ pub struct BrokerReportPeriod {
 
 impl BrokerReportPeriod {
     fn validate(self) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.from < self.to && self.to <= Timestamp::now(),
             "invalid T-Bank report period"
         );
@@ -141,19 +145,19 @@ struct VerifiedReportTrade {
 impl ReportTrade {
     fn verify(self, period: BrokerReportPeriod) -> anyhow::Result<VerifiedReportTrade> {
         let timestamp = self.trade_datetime.as_second();
-        ensure!(
+        anyhow::ensure!(
             (period.from.as_second()..=period.to.as_second()).contains(&timestamp),
             "broker report trade lies outside the requested period"
         );
         let side = match self.direction.as_str() {
-            "Покупка" => OrderSide::Buy,
-            "Продажа" => OrderSide::Sell,
+            BUY_DIRECTION => OrderSide::Buy,
+            SELL_DIRECTION => OrderSide::Sell,
             _ => anyhow::bail!("unsupported broker report trade direction"),
         };
         let units = integer(&self.quantity)?;
         let price = self.price.exact()?;
         let commission = self.broker_commission.exact()?;
-        ensure!(
+        anyhow::ensure!(
             units > 0
                 && price.currency == Currency::RUB()
                 && price.amount_nanos > 0
@@ -179,13 +183,13 @@ impl TBankClient {
     /// Requests an asynchronous production broker report for an account.
     ///
     /// # Errors
-    /// Returns errors for invalid input, a failed request, or an invalid task ID.
+    /// Returns an error if it encounters invalid input, a failed request, or an invalid task ID.
     pub async fn request_broker_report(
         &self,
         account: &str,
         period: BrokerReportPeriod,
     ) -> anyhow::Result<BrokerReportTask> {
-        ensure!(
+        anyhow::ensure!(
             self.environment() == Environment::Production,
             "production endpoint required"
         );
@@ -198,14 +202,14 @@ impl TBankClient {
         let task_id = match serde_json::from_value(response)? {
             ReportResponse::GenerateBrokerReportResponse(task) => task.task_id,
             ReportResponse::GetBrokerReportResponse(page) => {
-                ensure!(
+                anyhow::ensure!(
                     page.page == 0,
                     "broker returned a different initial report page"
                 );
                 page.task_id
             }
         };
-        ensure!(
+        anyhow::ensure!(
             !task_id.is_empty(),
             "broker report is not available for the requested period"
         );
@@ -230,9 +234,8 @@ impl TBankClient {
             )
             .await
         {
-            Err(error)
-                if error
-                    .downcast_ref::<TBankHttpStatus>()
+            Err(e)
+                if e.downcast_ref::<TBankHttpStatus>()
                     .is_some_and(|status| status.1 == Some(BusinessError::ReportPending)) =>
             {
                 return Ok(None);
@@ -244,7 +247,7 @@ impl TBankClient {
         else {
             anyhow::bail!("broker returned a report task instead of a report page");
         };
-        ensure!(
+        anyhow::ensure!(
             page_response.page == page,
             "broker report page number mismatch"
         );
@@ -265,11 +268,11 @@ impl TBankClient {
         history: &ReconciledSpotHistory,
         instruments: &[VerifiedInstrument],
     ) -> anyhow::Result<BrokerReportCoverage> {
-        ensure!(
+        anyhow::ensure!(
             self.environment() == Environment::Production,
             "production endpoint required"
         );
-        ensure!(
+        anyhow::ensure!(
             (1..=MAX_TASKS).contains(&tasks.len()),
             "invalid broker report task count"
         );
@@ -280,7 +283,7 @@ impl TBankClient {
         for task in tasks {
             segment(&task.task_id)?;
             task.period.validate()?;
-            ensure!(
+            anyhow::ensure!(
                 task.account == history.account && seen_tasks.insert(&task.task_id),
                 "invalid broker report task scope"
             );
@@ -289,7 +292,7 @@ impl TBankClient {
                 continue;
             };
             let pages = first.pages_count;
-            ensure!(pages <= MAX_PAGES, "broker report exceeds page budget");
+            anyhow::ensure!(pages <= MAX_PAGES, "broker report exceeds page budget");
             let mut task_trades = HashSet::new();
             add_page(task, pages, first, &mut task_trades, &mut rows)?;
             for page in 1..pages {
@@ -316,21 +319,21 @@ fn add_page(
     task_trades: &mut HashSet<TradeId>,
     rows: &mut HashMap<TradeId, VerifiedReportTrade>,
 ) -> anyhow::Result<()> {
-    ensure!(
+    anyhow::ensure!(
         page.task_id == task.task_id
             && page.pages_count == pages
             && page.items_count == page.broker_report.len()
             && (pages == 0) == page.broker_report.is_empty(),
         "broker report task or page contents mismatch"
     );
-    ensure!(
+    anyhow::ensure!(
         task_trades.len() + page.items_count <= MAX_ROWS,
         "broker report exceeds row budget"
     );
 
     for row in page.broker_report {
         let id = TradeId::new_checked(&row.trade_id)?;
-        ensure!(
+        anyhow::ensure!(
             task_trades.insert(id),
             "duplicate trade within broker report"
         );
@@ -341,11 +344,11 @@ fn add_page(
                 entry.insert(verified);
             }
             Entry::Occupied(entry) => {
-                ensure!(*entry.get() == verified, "conflicting broker report trade");
+                anyhow::ensure!(*entry.get() == verified, "conflicting broker report trade");
             }
         }
     }
-    ensure!(
+    anyhow::ensure!(
         rows.len() <= MAX_ROWS,
         "combined broker reports exceed row budget"
     );
@@ -376,21 +379,21 @@ fn verify_coverage(
             let Some(row) = rows.remove(&trade.id) else {
                 continue;
             };
-            ensure!(
+            anyhow::ensure!(
                 !row.figi.is_empty()
                     && instrument.source["instrument"]["figi"] == row.figi
                     && instrument.manifest.class_code == row.class_code
                     && instrument.manifest.ticker == row.ticker,
                 "broker report trade disagrees with verified instrument identity"
             );
-            ensure!(
+            anyhow::ensure!(
                 execution.side == row.side
                     && trade.units == row.units
                     && trade.price_nanos == row.price_nanos
                     && trade.at.as_u64() / 1_000_000_000 == row.at_seconds,
                 "broker report trade details disagree with operation"
             );
-            ensure!(
+            anyhow::ensure!(
                 *order.get_or_insert(row.order_id) == row.order_id,
                 "broker report has multiple orders for an operation"
             );
@@ -400,7 +403,7 @@ fn verify_coverage(
             matched += 1;
         }
         let missing = execution.trades.len() - matched;
-        ensure!(
+        anyhow::ensure!(
             fee_nanos <= execution.commission_nanos
                 && (missing > 0 || fee_nanos == execution.commission_nanos),
             "broker report fee disagrees with operation"
@@ -412,7 +415,7 @@ fn verify_coverage(
         coverage.matched_trades += matched;
         coverage.missing_trades += missing;
     }
-    ensure!(
+    anyhow::ensure!(
         rows.is_empty(),
         "broker report contains trades absent from the reconciled history"
     );
@@ -434,7 +437,7 @@ mod tests {
     fn report_trade() -> Value {
         json!({
             "tradeId": "trade-1", "orderId": "order-1", "figi": "BBG000000000",
-            "ticker": "SBER", "classCode": "TQBR", "quantity": "10", "direction": "Покупка",
+            "ticker": "SBER", "classCode": "TQBR", "quantity": "10", "direction": "\u{41f}\u{43e}\u{43a}\u{443}\u{43f}\u{43a}\u{430}",
             "tradeDatetime": "2026-01-02T10:00:00Z",
             "price": {"currency": "rub", "units": "300", "nano": 0},
             "brokerCommission": {"currency": "rub", "units": "2", "nano": 500_000_000}

@@ -40,6 +40,7 @@ use nautilus_common::{
     },
     live::{block_on_nautilus_with, get_runtime},
     logging::{log_task_awaiting, log_task_started, log_task_stopped},
+    messages::execution::ExecutionFactBatch,
     signal::Signal,
 };
 use nautilus_core::{UUID4, UnixNanos};
@@ -131,7 +132,7 @@ impl Debug for PostgresCacheConfig {
 #[cfg(test)]
 mod tests {
     use nautilus_common::cache::Cache;
-    use nautilus_model::enums::BookType;
+    use nautilus_model::enums::{AccountType, BookType};
     use rstest::rstest;
     use serde_json::json;
 
@@ -279,7 +280,7 @@ mod tests {
             )));
         let account = AccountState::new(
             AccountId::from("SIM-001"),
-            nautilus_model::enums::AccountType::Cash,
+            AccountType::Cash,
             vec![],
             vec![],
             false,
@@ -856,7 +857,7 @@ enum WriteCommand {
         reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
     ExecutionFacts {
-        batch: nautilus_common::messages::execution::ExecutionFactBatch,
+        batch: ExecutionFactBatch,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
     ReadRecovery(tokio::sync::oneshot::Sender<anyhow::Result<FinancialRecoveryRows>>),
@@ -1136,10 +1137,10 @@ fn acknowledge_fee_settlement(
     reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     result: anyhow::Result<()>,
 ) {
-    if let Err(error) = &result {
+    if let Err(e) = &result {
         buffer
             .first_write_failure
-            .get_or_insert_with(|| format!("{error:#}"));
+            .get_or_insert_with(|| format!("{e:#}"));
         // Fence the producer before reporting the failure to its caller.
         buffer.settlement_fence.store(true, Ordering::Release);
     }
@@ -1715,10 +1716,7 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         true
     }
 
-    fn commit_execution_facts(
-        &self,
-        batch: &nautilus_common::messages::execution::ExecutionFactBatch,
-    ) -> anyhow::Result<()> {
+    fn commit_execution_facts(&self, batch: &ExecutionFactBatch) -> anyhow::Result<()> {
         batch.validate()?;
         let batch = batch.clone();
         block_on_nautilus_with(|| async {

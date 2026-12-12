@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -51,7 +51,7 @@ pub(crate) async fn terminal_operation_stages(
     if let Some(debit) = fee_debit.as_ref() {
         crate::reports::verify_sandbox_fee_debit(debit, expected_fee)?;
     } else {
-        ensure!(
+        anyhow::ensure!(
             expected_fee.amount_nanos == 0,
             "sandbox fee debit not found"
         );
@@ -82,11 +82,11 @@ pub(crate) async fn sandbox_operation_and_fee(
             .get("id")
             .and_then(Value::as_str)
             .context("operation ID missing")?;
-        ensure!(
+        anyhow::ensure!(
             !id.is_empty() && ids.insert(id.to_owned()),
             "invalid or duplicate operation ID"
         );
-        ensure!(
+        anyhow::ensure!(
             row.get("brokerAccountId").and_then(Value::as_str) == Some(order.account()),
             "operation account mismatch"
         );
@@ -97,7 +97,7 @@ pub(crate) async fn sandbox_operation_and_fee(
             == Some(observation.venue_order_id.as_str())
             && row.get("type").and_then(Value::as_str) == Some("OPERATION_TYPE_BROKER_FEE")
         {
-            ensure!(
+            anyhow::ensure!(
                 fee_debit.replace(row).is_none(),
                 "multiple sandbox fee debits for order"
             );
@@ -119,11 +119,11 @@ pub(crate) async fn terminal_costs(
     verified: &VerifiedInstrument,
     max_pages: usize,
 ) -> anyhow::Result<MatchedCosts> {
-    ensure!(
+    anyhow::ensure!(
         (1..=100).contains(&max_pages),
         "invalid operation page budget"
     );
-    ensure!(
+    anyhow::ensure!(
         observation.status.is_terminal() && observation.lots_executed > 0,
         "terminal filled prefix required"
     );
@@ -138,7 +138,7 @@ pub(crate) async fn terminal_costs(
         if let Some(debit) = &debit {
             crate::reports::verify_sandbox_fee_debit(debit, fee)?;
         } else {
-            ensure!(fee.amount_nanos == 0, "bond fee debit has not posted");
+            anyhow::ensure!(fee.amount_nanos == 0, "bond fee debit has not posted");
         }
         return crate::reports::match_terminal_costs_at_precision(
             order,
@@ -159,7 +159,7 @@ pub(crate) async fn terminal_costs(
     {
         let (operation, debit) =
             sandbox_operation_and_fee(client, order, observation, max_pages).await?;
-        ensure!(
+        anyhow::ensure!(
             debit.is_none(),
             "zero fund commission conflicts with an executed debit"
         );
@@ -177,7 +177,7 @@ pub(crate) async fn terminal_costs(
                 nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
             )?;
             confirmed.follows(observation)?;
-            ensure!(
+            anyhow::ensure!(
                 confirmed.order_date == observation.order_date
                     && confirmed.actual_commission == observation.actual_commission
                     && confirmed.stages.len() == stages.len()
@@ -213,7 +213,7 @@ pub(crate) async fn terminal_costs(
             body["cursor"] = json!(cursor);
         }
         let page: Page = serde_json::from_value(client.post(service, method, body).await?)?;
-        ensure!(
+        anyhow::ensure!(
             page.items.len() <= PAGE_SIZE as usize,
             "oversized operation page"
         );
@@ -223,11 +223,11 @@ pub(crate) async fn terminal_costs(
                 .get("id")
                 .and_then(Value::as_str)
                 .context("operation ID missing")?;
-            ensure!(
+            anyhow::ensure!(
                 !id.is_empty() && operation_ids.insert(id.to_owned()),
                 "duplicate operation ID"
             );
-            ensure!(
+            anyhow::ensure!(
                 item.get("brokerAccountId").and_then(Value::as_str) == Some(order.account()),
                 "operation account mismatch"
             );
@@ -243,7 +243,7 @@ pub(crate) async fn terminal_costs(
             });
 
             if overlaps {
-                ensure!(matching.is_none(), "ambiguous operation authority");
+                anyhow::ensure!(matching.is_none(), "ambiguous operation authority");
                 matching = Some(crate::reports::match_terminal_costs_at_precision(
                     order,
                     observation,
@@ -259,7 +259,7 @@ pub(crate) async fn terminal_costs(
         if !page.has_next {
             return matching.context("no complete matching executed operation");
         }
-        ensure!(
+        anyhow::ensure!(
             !page.next_cursor.is_empty() && cursors.insert(page.next_cursor.clone()),
             "missing or repeated operations cursor"
         );
@@ -276,11 +276,11 @@ pub(crate) async fn account_operations(
     to: nautilus_core::UnixNanos,
     max_pages: usize,
 ) -> anyhow::Result<Vec<Value>> {
-    ensure!(
+    anyhow::ensure!(
         (1..=100).contains(&max_pages),
         "invalid operation page budget"
     );
-    ensure!(from < to, "invalid operations interval");
+    anyhow::ensure!(from < to, "invalid operations interval");
     let (service, method) = operations_rpc(client.environment());
     let mut body = json!({
         "accountId": account,
@@ -300,7 +300,7 @@ pub(crate) async fn account_operations(
 
     for _ in 0..max_pages {
         let page: Page = serde_json::from_value(client.post(service, method, body.clone()).await?)?;
-        ensure!(
+        anyhow::ensure!(
             page.items.len() <= PAGE_SIZE as usize,
             "oversized operation page"
         );
@@ -308,7 +308,7 @@ pub(crate) async fn account_operations(
         if !page.has_next {
             return Ok(operations);
         }
-        ensure!(
+        anyhow::ensure!(
             !page.next_cursor.is_empty() && cursors.insert(page.next_cursor.clone()),
             "missing or repeated operations cursor"
         );
@@ -339,7 +339,7 @@ pub(crate) async fn active_requests(
         .await?;
     let rows = raw.get("orders").and_then(Value::as_array);
     // Protobuf JSON omits empty repeated fields. A non-object is not a valid empty response.
-    ensure!(
+    anyhow::ensure!(
         raw.is_object() && (rows.is_some() || raw.get("orders").is_none()),
         "invalid active order inventory"
     );
@@ -351,7 +351,7 @@ pub(crate) async fn active_requests(
                 .get("orderRequestId")
                 .and_then(Value::as_str)
                 .context("active order lacks request identity")?;
-            ensure!(
+            anyhow::ensure!(
                 !id.is_empty() && ids.insert(id.to_owned()),
                 "duplicate active request"
             );

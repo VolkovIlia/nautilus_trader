@@ -2924,6 +2924,7 @@ mod tests {
         SnapshotOwned,
         EventStoreCapturedAndReplayed,
         ForensicOnly,
+        BacktestOnly,
         MissingLiveRecovery,
     }
 
@@ -3109,6 +3110,18 @@ mod tests {
         cache_mutation("dispose", CacheMutationRecoveryClass::SnapshotOwned, &[]),
         cache_mutation("flush_db", CacheMutationRecoveryClass::SnapshotOwned, &[]),
         cache_mutation("add", CacheMutationRecoveryClass::SnapshotOwned, &[]),
+        // Execution-engine startup restores the observation checkpoint and committed deltas
+        // from the cache backing.
+        cache_mutation(
+            "save_execution_fact_checkpoint",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
+        cache_mutation(
+            "save_execution_fact_delta",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
         cache_mutation(
             "add_order_book",
             CacheMutationRecoveryClass::ForensicOnly,
@@ -3221,6 +3234,12 @@ mod tests {
                 PAYLOAD_TYPE_INSTRUMENT_RESPONSE,
                 PAYLOAD_TYPE_INSTRUMENTS_RESPONSE,
             ],
+        ),
+        cache_mutation(
+            // The terms-validated definition is persisted with the instrument snapshot.
+            "add_bond_definition",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
         ),
         cache_mutation(
             "add_synthetic",
@@ -3344,6 +3363,28 @@ mod tests {
                 PAYLOAD_TYPE_ORDER_FILL_VOIDED,
             ],
         ),
+        // The dated backtest modules own these order mirrors. Mixed backtests can restore
+        // their mirrors from the dated module's checkpoint.
+        cache_mutation(
+            "apply_bond_order_observations",
+            CacheMutationRecoveryClass::BacktestOnly,
+            &[],
+        ),
+        cache_mutation(
+            "apply_futures_order_observations",
+            CacheMutationRecoveryClass::BacktestOnly,
+            &[],
+        ),
+        cache_mutation(
+            "apply_mixed_order_observations",
+            CacheMutationRecoveryClass::BacktestOnly,
+            &[],
+        ),
+        cache_mutation(
+            "restore_mixed_order_mirrors",
+            CacheMutationRecoveryClass::BacktestOnly,
+            &[],
+        ),
         cache_mutation(
             // Redis restores activation independently of the event-store tail
             "store_trailing_stop_activation",
@@ -3386,6 +3427,17 @@ mod tests {
             "update_position_from_adjustment",
             CacheMutationRecoveryClass::EventStoreCapturedAndReplayed,
             &[PAYLOAD_TYPE_POSITION_ADJUSTED],
+        ),
+        // These paths atomically commit the authoritative projections to the cache backing.
+        cache_mutation(
+            "update_account_and_positions_for_fee_settlement",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
+        cache_mutation(
+            "update_positions_for_fee_settlement",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
         ),
         cache_mutation(
             // Rolls back an adjustment whose event was never published, so replay never applies it
@@ -4325,6 +4377,7 @@ mod tests {
                     }
                 }
                 CacheMutationRecoveryClass::SnapshotOwned
+                | CacheMutationRecoveryClass::BacktestOnly
                 | CacheMutationRecoveryClass::MissingLiveRecovery => {
                     assert!(
                         row.payload_types.is_empty(),

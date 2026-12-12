@@ -12,9 +12,9 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
-
-
-"""Build a native Nautilus catalog for a MOEX cash-equity research universe."""
+"""
+Build a native Nautilus catalog for a MOEX cash-equity research universe.
+"""
 
 import argparse
 import asyncio
@@ -23,6 +23,7 @@ from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 from sandbox_reference_cycle import exact
 
@@ -57,28 +58,34 @@ UNIVERSE = (
 )
 
 
-def bar_type(instrument_id):
+def bar_type(instrument_id) -> BarType:
+    """
+    Return the hourly trade bar type for the instrument.
+    """
     return BarType.from_str(f"{instrument_id}-1-HOUR-LAST-EXTERNAL")
 
 
-def listing(ticker, rows):
-    (row,) = [
+def listing(ticker, rows) -> tuple[Equity, dict[str, Any]]:
+    """
+    Resolve the broker listing and build its native equity definition.
+    """
+    (row,) = (
         row
         for row in rows
         if row["ticker"] == ticker
         and row["classCode"] == "TQBR"
         and row["currency"].lower() == "rub"
-    ]
+    )
     tick = exact(row["minPriceIncrement"]).normalize()
-    precision = max(0, -tick.as_tuple().exponent)
-    if tick <= 0 or int(row["lot"]) < 1:
+    exponent = tick.as_tuple().exponent
+    if not isinstance(exponent, int) or tick <= 0 or int(row["lot"]) < 1:
         raise ValueError(f"{ticker} has an invalid reference tick or lot")
 
     instrument = Equity(
         InstrumentId.from_str(f"{ticker}-TQBR.MOEX"),
         Symbol(ticker),
         Currency.from_str("RUB"),
-        precision,
+        max(0, -exponent),
         Price.from_str(format(tick, "f")),
         0,
         0,
@@ -89,7 +96,10 @@ def listing(ticker, rows):
     return instrument, row
 
 
-async def capture(ticker, rows, out, start, end, semaphore):
+async def capture(ticker, rows, out, start, end, semaphore) -> dict[str, Any]:
+    """
+    Capture one listing's hourly history and save it to the catalog.
+    """
     instrument, row = listing(ticker, rows)
     async with semaphore:
         history = await MoexHistoryClient(timeout_secs=20).bars(
@@ -139,12 +149,15 @@ async def capture(ticker, rows, out, start, end, semaphore):
             sum(
                 (bar.close.as_decimal() * bar.volume.as_decimal() for bar in bars),
                 Decimal(0),
-            )
+            ),
         ),
     }
 
 
-async def build(args):
+async def build(args) -> None:
+    """
+    Build the local catalog and record the MOEX universe metadata.
+    """
     rows = json.loads(args.reference.read_bytes())
     args.output.mkdir(mode=0o700, exist_ok=True)
     if (args.output / "catalog").exists():

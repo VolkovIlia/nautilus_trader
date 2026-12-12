@@ -29,6 +29,8 @@ use indexmap::{Equivalent, IndexMap};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
 
+use crate::serialization::MsgPackJsonValue;
+
 /// Immutable generic parameter storage.
 ///
 /// This represents a map of string keys to JSON values, used for passing
@@ -318,9 +320,15 @@ impl Eq for Params {}
 
 impl Serialize for Params {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let is_human_readable = serializer.is_human_readable();
         let mut map = serializer.serialize_map(Some(self.len()))?;
+
         for (key, value) in self.borrowed_entries() {
-            map.serialize_entry(key, value)?;
+            if is_human_readable {
+                map.serialize_entry(key, value)?;
+            } else {
+                map.serialize_entry(key, &MsgPackJsonValue(value))?;
+            }
         }
 
         map.end()

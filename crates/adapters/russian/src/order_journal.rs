@@ -5,14 +5,18 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fmt::Debug,
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::Path,
 };
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos};
-use nautilus_model::identifiers::{ClientOrderId, InstrumentId, VenueOrderId};
+use nautilus_model::{
+    enums::OrderSide,
+    identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -122,7 +126,7 @@ struct Entry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RetainedTrade {
     venue_order_id: String,
-    side: nautilus_model::enums::OrderSide,
+    side: OrderSide,
     fact: PrivateTrade,
 }
 
@@ -147,7 +151,7 @@ impl FinancialSource {
             }
             Self::Rest => {
                 journal.require_consistent_executions()?;
-                ensure!(
+                anyhow::ensure!(
                     journal.rest_spot_baseline.is_some(),
                     "sandbox REST baseline missing"
                 );
@@ -171,7 +175,7 @@ impl FinancialSource {
                 journal.verify_financial_inventory(positions, portfolio, rest)
             }
             Self::Rest => {
-                ensure!(
+                anyhow::ensure!(
                     rest.account == journal.account(),
                     "financial REST scope mismatch"
                 );
@@ -210,9 +214,9 @@ pub struct OrderJournal {
     financial_inventory: HashMap<UUID4, crate::financial_inventory::PositionInventory>,
 }
 
-impl std::fmt::Debug for OrderJournal {
+impl Debug for OrderJournal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OrderJournal")
+        f.debug_struct(stringify!(OrderJournal))
             .field("intents", &self.entries.len())
             .field("poisoned", &self.poisoned)
             .field("execution_conflict", &self.execution_conflict.is_some())
@@ -264,7 +268,7 @@ impl OrderJournal {
     /// Create a new sandbox journal; never truncate or replace an existing one.
     ///
     /// # Errors
-    /// Fails on an existing file, lock conflict or durability failure.
+    /// Returns an error if it encounters an existing file, lock conflict or durability failure.
     pub fn create(path: &Path, account: &str) -> anyhow::Result<Self> {
         Self::create_scoped(path, account, None)
     }
@@ -299,7 +303,8 @@ impl OrderJournal {
     /// Replay an existing journal, checking all identities before enabling access.
     ///
     /// # Errors
-    /// Rejects malformed/truncated records, incorrect scope, conflicting history or lock conflicts.
+    /// Returns an error if it encounters malformed/truncated records, incorrect scope,
+    /// conflicting history or lock conflicts.
     pub fn reopen(path: &Path, account: &str) -> anyhow::Result<Self> {
         Self::reopen_scoped(path, account, None)
     }
@@ -313,7 +318,7 @@ impl OrderJournal {
         let file = open_options().open(path)?;
         file.try_lock().context("journal already owned")?;
         let size = file.metadata()?.len();
-        ensure!(size > 0 && size <= MAX_BYTES, "invalid journal size");
+        anyhow::ensure!(size > 0 && size <= MAX_BYTES, "invalid journal size");
         let reader = BufReader::new(file.try_clone()?);
         let mut journal = Self::empty(file, account, production_instrument);
         let scope = Self::scope(production_instrument);
@@ -322,24 +327,24 @@ impl OrderJournal {
 
         for line in reader.split(b'\n') {
             let line = line?;
-            ensure!(
+            anyhow::ensure!(
                 !line.is_empty() && line.len() <= MAX_LINE,
                 "invalid journal line"
             );
             total = total
                 .checked_add(u64::try_from(line.len())? + 1)
                 .context("journal length overflow")?;
-            ensure!(total <= size, "truncated journal tail");
+            anyhow::ensure!(total <= size, "truncated journal tail");
             let record: Record = serde_json::from_slice(&line)?;
             // Reject changed encodings and unknown/duplicate fields instead of accepting
             // a different input representation during recovery.
-            ensure!(
+            anyhow::ensure!(
                 serde_json::to_vec(&record)? == line,
                 "noncanonical journal record"
             );
 
             if first {
-                ensure!(
+                anyhow::ensure!(
                     matches!(&record, Record::Header { version, environment, account: a }
                     if *version == VERSION && environment == &scope && a == account),
                     "journal scope/version mismatch"
@@ -350,7 +355,7 @@ impl OrderJournal {
                 journal.install(record);
             }
         }
-        ensure!(!first && total == size, "incomplete journal");
+        anyhow::ensure!(!first && total == size, "incomplete journal");
         journal.bytes = size;
         Ok(journal)
     }
@@ -402,14 +407,14 @@ impl OrderJournal {
         history: crate::history_recovery::ReconciledSpotHistory,
     ) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
-        ensure!(
+        anyhow::ensure!(
             self.entries.is_empty(),
             "baseline requires a journal without native orders"
         );
 
         if let Some(prior) = &self.rest_spot_baseline {
             prior.verify_replay(&history)?;
-            ensure!(
+            anyhow::ensure!(
                 prior.orders == history.orders,
                 "baseline broker order identities changed"
             );
@@ -429,9 +434,9 @@ impl OrderJournal {
     /// without clearing the quarantine or publishing financial events.
     ///
     /// # Errors
-    /// Rejects inconsistent or missing original journal evidence.
+    /// Returns an error if it encounters inconsistent or missing original journal evidence.
     pub fn execution_conflict_review(&self) -> anyhow::Result<Option<ExecutionConflictReview>> {
-        ensure!(!self.poisoned, "journal requires manual recovery");
+        anyhow::ensure!(!self.poisoned, "journal requires manual recovery");
         let Some(evidence) = &self.execution_conflict else {
             return Ok(None);
         };
@@ -475,11 +480,11 @@ impl OrderJournal {
     /// The account stays quarantined even when this proof is present.
     ///
     /// # Errors
-    /// Rejects inconsistent or corrupted correction evidence.
+    /// Returns an error if it encounters inconsistent or corrupted correction evidence.
     pub fn verified_fee_correction(
         &self,
     ) -> anyhow::Result<Option<crate::corrections::VerifiedFeeCorrection>> {
-        ensure!(!self.poisoned, "journal requires manual recovery");
+        anyhow::ensure!(!self.poisoned, "journal requires manual recovery");
         let Some(evidence) = &self.verified_fee_correction else {
             return Ok(None);
         };
@@ -493,11 +498,11 @@ impl OrderJournal {
         &mut self,
         verified: &crate::corrections::VerifiedFeeCorrection,
     ) -> anyhow::Result<()> {
-        ensure!(!self.poisoned, "journal requires manual recovery");
+        anyhow::ensure!(!self.poisoned, "journal requires manual recovery");
         let evidence = verified.journal_evidence();
 
         if let Some(prior) = &self.verified_fee_correction {
-            ensure!(
+            anyhow::ensure!(
                 prior == &evidence,
                 "verified correction already retained; original identity required"
             );
@@ -509,8 +514,8 @@ impl OrderJournal {
     /// Reject new economic admissions while contradictory execution evidence
     /// is unresolved. There is deliberately no in-place clear operation.
     pub(crate) fn require_consistent_executions(&self) -> anyhow::Result<()> {
-        ensure!(!self.poisoned, "journal requires manual recovery");
-        ensure!(
+        anyhow::ensure!(!self.poisoned, "journal requires manual recovery");
+        anyhow::ensure!(
             self.execution_conflict.is_none(),
             "retained execution conflict requires explicit reconciliation"
         );
@@ -548,7 +553,7 @@ impl OrderJournal {
             sum.checked_add(stage.lots)
                 .context("execution prefix quantity overflow")
         })?;
-        ensure!(
+        anyhow::ensure!(
             quantity <= observation.lots_executed,
             "retained trades exceed observed execution"
         );
@@ -662,7 +667,7 @@ impl OrderJournal {
         exact_time: bool,
     ) -> anyhow::Result<bool> {
         batch.validate()?;
-        ensure!(
+        anyhow::ensure!(
             batch.account == self.account,
             "private trade journal scope mismatch"
         );
@@ -682,7 +687,7 @@ impl OrderJournal {
             .entries
             .get(&request)
             .context("missing aliased order")?;
-        ensure!(
+        anyhow::ensure!(
             entry.order.uid() == batch.instrument_uid
                 && entry.order.side() == batch.side
                 && batch
@@ -914,7 +919,7 @@ impl OrderJournal {
         exact_time: bool,
     ) -> anyhow::Result<bool> {
         state.validate()?;
-        ensure!(
+        anyhow::ensure!(
             state.account == self.account,
             "private state account mismatch"
         );
@@ -1007,7 +1012,7 @@ impl OrderJournal {
 
         match evidence {
             ExecutionConflictEvidence::Observation(obs) => {
-                ensure!(
+                anyhow::ensure!(
                     self.contradicts_execution(obs)?,
                     "quarantined observation does not contradict retained executions"
                 );
@@ -1019,7 +1024,7 @@ impl OrderJournal {
                 let prior = self
                     .matched_costs(*request_id)
                     .context("missing original cost evidence")?;
-                ensure!(
+                anyhow::ensure!(
                     prior != matched
                         && !matched.operation_id.is_empty()
                         && !matched.costs.is_empty(),
@@ -1028,13 +1033,13 @@ impl OrderJournal {
             }
             ExecutionConflictEvidence::PrivateTrades(batch) => {
                 // Preserve conflicts retained under the original exact-clock comparison.
-                ensure!(
+                anyhow::ensure!(
                     self.contradicts_private_trades(batch, true)?,
                     "invalid quarantined private trade contradiction"
                 );
             }
             ExecutionConflictEvidence::PrivateState(state) => {
-                ensure!(
+                anyhow::ensure!(
                     self.contradicts_private_state(state, true)?,
                     "invalid quarantined private state contradiction"
                 );
@@ -1049,10 +1054,9 @@ impl OrderJournal {
     ) -> anyhow::Result<()> {
         // If even recording the contradiction fails (including capacity
         // exhaustion), fence this owner rather than continuing admission.
-        if let Err(error) = self.commit(Record::ExecutionConflict(evidence)) {
+        if let Err(e) = self.commit(Record::ExecutionConflict(evidence)) {
             self.poisoned = true;
-            return Err(error)
-                .context("unable to retain execution conflict; manual recovery required");
+            return Err(e).context("unable to retain execution conflict; manual recovery required");
         }
         anyhow::bail!("retained execution conflict requires explicit reconciliation")
     }
@@ -1144,7 +1148,7 @@ impl OrderJournal {
 
         for ((uid, _), trade) in &self.private_trades {
             if trade.venue_order_id == obs.venue_order_id {
-                ensure!(
+                anyhow::ensure!(
                     uid == entry.order.uid()
                         && trade.side == entry.order.side()
                         && crate::orders::broker_timestamp_since_intent(
@@ -1178,7 +1182,7 @@ impl OrderJournal {
         portfolio: UUID4,
     ) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
-        ensure!(
+        anyhow::ensure!(
             positions != portfolio
                 && self.financial_initial.contains(&positions)
                 && self
@@ -1199,7 +1203,7 @@ impl OrderJournal {
         rest: &crate::accounts::AccountObservation,
     ) -> anyhow::Result<()> {
         self.verify_financial_membership(positions, portfolio)?;
-        ensure!(
+        anyhow::ensure!(
             rest.account == self.account,
             "financial REST scope mismatch"
         );
@@ -1223,7 +1227,7 @@ impl OrderJournal {
         rest: &crate::accounts::AccountObservation,
     ) -> anyhow::Result<()> {
         self.verify_financial_membership(positions, portfolio)?;
-        ensure!(
+        anyhow::ensure!(
             rest.account == self.account,
             "financial REST recovery scope mismatch"
         );
@@ -1252,13 +1256,13 @@ impl OrderJournal {
 
     fn verify_private_inventory_inner(&self, allow_partial: bool) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
-        ensure!(
+        anyhow::ensure!(
             self.private_states
                 .keys()
                 .all(|venue| self.aliases.contains_key(venue)),
             "unresolved private order inventory"
         );
-        ensure!(
+        anyhow::ensure!(
             self.private_trades
                 .values()
                 .all(|trade| self.aliases.contains_key(&trade.venue_order_id)),
@@ -1276,7 +1280,7 @@ impl OrderJournal {
 
             if let Some(state) = self.private_states.get(&obs.venue_order_id) {
                 state.matches_order(&entry.order)?;
-                ensure!(
+                anyhow::ensure!(
                     !state.status.is_terminal()
                         || (state.status == obs.status && state.executed == obs.lots_executed),
                     "private terminal status conflicts with recovered order"
@@ -1287,7 +1291,7 @@ impl OrderJournal {
                 let stages = self.complete_execution_prefix(*id)?;
 
                 if !trades.is_empty() {
-                    ensure!(
+                    anyhow::ensure!(
                         trades.len() == stages.len(),
                         "incomplete private partial execution coverage"
                     );
@@ -1300,7 +1304,7 @@ impl OrderJournal {
                         let stage = by_id
                             .remove(&trade.trade_id)
                             .context("unmatched private partial trade")?;
-                        ensure!(
+                        anyhow::ensure!(
                             trade.quantity == entry.order.native_units(stage.lots)?
                                 && entry
                                     .order
@@ -1309,7 +1313,7 @@ impl OrderJournal {
                             "private partial trade differs from retained execution stage"
                         );
                     }
-                    ensure!(
+                    anyhow::ensure!(
                         by_id.is_empty(),
                         "unary partial trade missing from private inventory"
                     );
@@ -1328,7 +1332,7 @@ impl OrderJournal {
                 {
                     continue;
                 }
-                ensure!(
+                anyhow::ensure!(
                     trades.len() == costs.costs.len(),
                     "incomplete retained private trade coverage"
                 );
@@ -1342,7 +1346,7 @@ impl OrderJournal {
                     let stage = by_id
                         .remove(&trade.trade_id)
                         .context("unmatched private trade")?;
-                    ensure!(
+                    anyhow::ensure!(
                         trade.quantity == entry.order.native_units(stage.lots)?
                             && entry
                                 .order
@@ -1392,13 +1396,13 @@ impl OrderJournal {
         observation: &BrokerOrderObservation,
         matched: &MatchedCosts,
     ) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             observation.status.is_terminal()
                 && observation.lots_executed > 0
                 && !matched.operation_id.is_empty(),
             "terminal cost evidence required"
         );
-        ensure!(
+        anyhow::ensure!(
             matched.bond_cash.is_some() == entry.order.production_bond_nominal().is_some(),
             "retained cost evidence has an invalid bond cash scope"
         );
@@ -1415,7 +1419,7 @@ impl OrderJournal {
                 sum.checked_add(amount)
                     .context("retained bond clean amount overflow")
             })?;
-            ensure!(
+            anyhow::ensure!(
                 clean == bond.clean_nanos,
                 "bond cash disagrees with retained stages"
             );
@@ -1423,7 +1427,7 @@ impl OrderJournal {
         let actual = observation
             .actual_commission
             .context("actual commission unavailable")?;
-        ensure!(
+        anyhow::ensure!(
             matched.costs.len() == entry.stages.len(),
             "incomplete cost stage coverage"
         );
@@ -1432,7 +1436,7 @@ impl OrderJournal {
         let mut lots = 0_i64;
 
         for cost in &matched.costs {
-            ensure!(
+            anyhow::ensure!(
                 seen.insert(&cost.stage.trade_id)
                     && entry.stages.get(&cost.stage.trade_id) == Some(&cost.stage)
                     && cost.commission.currency == actual.currency,
@@ -1443,7 +1447,7 @@ impl OrderJournal {
                 .context("cost overflow")?;
             lots = lots.checked_add(cost.stage.lots).context("lot overflow")?;
         }
-        ensure!(
+        anyhow::ensure!(
             sum == actual.amount_nanos && lots == observation.lots_executed,
             "cost totals mismatch"
         );
@@ -1455,14 +1459,14 @@ impl OrderJournal {
             Record::Header { .. } => anyhow::bail!("unexpected second journal header"),
             Record::ExtendProductionScope { instruments } => {
                 self.require_consistent_executions()?;
-                ensure!(
+                anyhow::ensure!(
                     self.production_instrument.is_some()
                         && self.rest_spot_baseline.is_some()
                         && self.pending().is_empty()
                         && self.unconfirmed_replacement.is_none(),
                     "production scope extension requires a reconciled journal with no active orders"
                 );
-                ensure!(
+                anyhow::ensure!(
                     !instruments.is_empty()
                         && instruments.windows(2).all(|pair| pair[0] < pair[1])
                         && instruments
@@ -1473,7 +1477,7 @@ impl OrderJournal {
             }
             Record::RestSpotBaseline(history) => {
                 self.require_consistent_executions()?;
-                ensure!(
+                anyhow::ensure!(
                     self.rest_spot_baseline.is_none()
                         && self.entries.is_empty()
                         && history.account == self.account
@@ -1488,25 +1492,25 @@ impl OrderJournal {
             Record::Submit(order) => {
                 self.require_consistent_executions()?;
                 order.validate()?;
-                ensure!(order.account() == self.account, "order account mismatch");
+                anyhow::ensure!(order.account() == self.account, "order account mismatch");
                 if self.production_instrument.is_some() {
-                    ensure!(
+                    anyhow::ensure!(
                         self.rest_spot_baseline.is_some()
                             && self.production_scope.contains(&order.instrument())
                             && order.instruction() == crate::orders::OrderInstruction::LimitDay,
                         "production order falls outside the verified journal scope"
                     );
                 }
-                ensure!(
+                anyhow::ensure!(
                     !self.entries.contains_key(&order.request_id())
                         && !self.cancellations.contains_key(&order.request_id()),
                     "request identity already retained; recover instead of resending"
                 );
-                ensure!(
+                anyhow::ensure!(
                     self.unconfirmed_replacement.is_none(),
                     "replacement outcome unresolved"
                 );
-                ensure!(
+                anyhow::ensure!(
                     !self.clients.contains_key(&order.client_order_id()),
                     "client order already has an intent"
                 );
@@ -1515,13 +1519,13 @@ impl OrderJournal {
                 self.require_consistent_executions()?;
 
                 if self.production_instrument.is_some() {
-                    ensure!(
+                    anyhow::ensure!(
                         self.rest_spot_baseline.is_some()
                             && self.production_scope.contains(&order.instrument()),
                         "production replacement falls outside the verified journal scope"
                     );
                 }
-                ensure!(
+                anyhow::ensure!(
                     self.unconfirmed_replacement.is_none()
                         && !self.replacements.contains_key(target),
                     "active or previously replaced request cannot be replaced again"
@@ -1531,7 +1535,7 @@ impl OrderJournal {
                     .get(target)
                     .context("unknown replacement target")?;
                 order.validate_replacement(&original.order)?;
-                ensure!(
+                anyhow::ensure!(
                     self.clients.get(&order.client_order_id()) == Some(target)
                         && self.pending() == [*target]
                         && !self.entries.contains_key(&order.request_id())
@@ -1543,7 +1547,7 @@ impl OrderJournal {
                     .latest
                     .as_ref()
                     .context("missing original order observation")?;
-                ensure!(
+                anyhow::ensure!(
                     observed.status == crate::orders::BrokerOrderStatus::New
                         && observed.lots_executed == 0,
                     "replacement requires an unfilled active order"
@@ -1551,7 +1555,7 @@ impl OrderJournal {
             }
             Record::ConfirmReplace { request_id } => {
                 self.require_consistent_executions()?;
-                ensure!(
+                anyhow::ensure!(
                     self.unconfirmed_replacement == Some(*request_id),
                     "unknown replacement intent"
                 );
@@ -1564,7 +1568,7 @@ impl OrderJournal {
                 let next = self
                     .latest(*request_id)
                     .context("missing replacement observation")?;
-                ensure!(
+                anyhow::ensure!(
                     prior.status == crate::orders::BrokerOrderStatus::Cancelled
                         && prior.lots_executed == 0
                         && next.status != crate::orders::BrokerOrderStatus::Rejected
@@ -1574,11 +1578,11 @@ impl OrderJournal {
             }
             Record::AbandonReplace { request_id } => {
                 self.require_consistent_executions()?;
-                ensure!(
+                anyhow::ensure!(
                     self.production_instrument.is_none(),
                     "production order absence does not establish a replacement outcome"
                 );
-                ensure!(
+                anyhow::ensure!(
                     self.unconfirmed_replacement == Some(*request_id)
                         && self.latest(*request_id).is_none()
                         && !self
@@ -1592,7 +1596,7 @@ impl OrderJournal {
                 let prior = self
                     .latest(target)
                     .context("missing original observation")?;
-                ensure!(
+                anyhow::ensure!(
                     prior.status == crate::orders::BrokerOrderStatus::Cancelled
                         && prior.lots_executed == 0,
                     "cannot abandon replacement while original is unresolved"
@@ -1604,7 +1608,7 @@ impl OrderJournal {
                     .entries
                     .get(&obs.request_id)
                     .context("unknown order observation")?;
-                ensure!(
+                anyhow::ensure!(
                     !self.abandoned_replacements.contains(&obs.request_id),
                     "abandoned replace appeared at broker"
                 );
@@ -1614,12 +1618,12 @@ impl OrderJournal {
                         .latest
                         .as_ref()
                         .context("missing prior cost observation")?;
-                    ensure!(
+                    anyhow::ensure!(
                         obs.actual_commission == prior.actual_commission,
                         "retained commission changed; explicit correction required"
                     );
                 }
-                ensure!(
+                anyhow::ensure!(
                     self.private_request_aliases
                         .get(obs.request_id.as_str())
                         .is_none_or(|venue| venue == &obs.venue_order_id),
@@ -1628,13 +1632,13 @@ impl OrderJournal {
 
                 if let Some(state) = self.private_states.get(&obs.venue_order_id) {
                     state.matches_order(&entry.order)?;
-                    ensure!(
+                    anyhow::ensure!(
                         !state.status.is_terminal()
                             || (obs.status == state.status && obs.lots_executed == state.executed),
                         "unary observation conflicts with terminal private state"
                     );
                 }
-                ensure!(
+                anyhow::ensure!(
                     self.aliases
                         .get(&obs.venue_order_id)
                         .is_none_or(|id| *id == obs.request_id),
@@ -1647,7 +1651,7 @@ impl OrderJournal {
 
                 for stage in &obs.stages {
                     if let Some(prior) = entry.stages.get(&stage.trade_id) {
-                        ensure!(prior == stage, "retained trade stage changed");
+                        anyhow::ensure!(prior == stage, "retained trade stage changed");
                     }
                 }
                 let mut total = 0_i64;
@@ -1664,7 +1668,7 @@ impl OrderJournal {
                             .context("stage lot overflow")?;
                     }
                 }
-                ensure!(
+                anyhow::ensure!(
                     total <= obs.lots_executed,
                     "retained stage total exceeds cumulative lots"
                 );
@@ -1683,7 +1687,7 @@ impl OrderJournal {
                 for observation in [first, second] {
                     observation.validate_retained(&review.original_order)?;
                     observation.follows(&review.retained_observation)?;
-                    ensure!(
+                    anyhow::ensure!(
                         observation.order_date == review.retained_observation.order_date
                             && observation.actual_commission
                                 == review.retained_observation.actual_commission,
@@ -1691,7 +1695,7 @@ impl OrderJournal {
                     );
                 }
                 second.follows(first)?;
-                ensure!(
+                anyhow::ensure!(
                     review.retained_costs.as_ref() == Some(matched),
                     "independent market cost evidence differs from retained execution"
                 );
@@ -1712,7 +1716,7 @@ impl OrderJournal {
                 for observation in [first, second] {
                     observation.validate_retained(&review.original_order)?;
                     observation.follows(original)?;
-                    ensure!(
+                    anyhow::ensure!(
                         observation.order_date == original.order_date
                             && observation.stages_complete()
                             && observation.stages.len() == entry.stages.len()
@@ -1724,32 +1728,32 @@ impl OrderJournal {
                     );
                     Self::verify_cost_coverage(entry, observation, matched)?;
                 }
-                ensure!(
+                anyhow::ensure!(
                     original.actual_commission.is_none_or(|prior| first
                         .actual_commission
                         .is_some_and(|verified| prior.currency == verified.currency
                             && (prior.amount_nanos == 0 || prior == verified))),
                     "nonzero original commission differs from independent verification"
                 );
-                ensure!(
+                anyhow::ensure!(
                     first.observed_at > original.observed_at
                         && second.observed_at > first.observed_at,
                     "production acknowledgement needs two fresh broker observations"
                 );
-                ensure!(
+                anyhow::ensure!(
                     matched.operation_id == original.venue_order_id,
                     "production fee refers to another order"
                 );
 
                 if let Some(costs) = &review.retained_costs {
-                    ensure!(
+                    anyhow::ensure!(
                         costs == matched,
                         "independent production cost differs from retained costs"
                     );
                 }
             }
             Record::VerifiedFeeCorrection(evidence) => {
-                ensure!(
+                anyhow::ensure!(
                     self.verified_fee_correction.is_none(),
                     "duplicate verified fee correction record"
                 );
@@ -1768,24 +1772,24 @@ impl OrderJournal {
                     .get(request_id)
                     .context("unknown cost request")?;
                 let obs = entry.latest.as_ref().context("missing cost observation")?;
-                ensure!(entry.costs.is_none(), "cost evidence already retained");
+                anyhow::ensure!(entry.costs.is_none(), "cost evidence already retained");
                 Self::verify_cost_coverage(entry, obs, matched)?;
             }
             Record::PrivateFinancial(observation) => {
                 observation.validate()?;
-                ensure!(
+                anyhow::ensure!(
                     observation.account == self.account,
                     "financial observation account mismatch"
                 );
 
                 if let Some(prior) = self.financial_latest.get(&observation.session) {
-                    ensure!(
+                    anyhow::ensure!(
                         prior.stream_id == observation.stream_id
                             && prior.ordinal < observation.ordinal
                             && prior.received_at <= observation.received_at,
                         "financial stream chronology mismatch"
                     );
-                    ensure!(
+                    anyhow::ensure!(
                         matches!(&prior.payload, FinancialPayload::Portfolio { .. })
                             == matches!(&observation.payload, FinancialPayload::Portfolio { .. }),
                         "financial stream family changed"
@@ -1800,13 +1804,13 @@ impl OrderJournal {
                         },
                     ) = (&prior.payload, &observation.payload)
                     {
-                        ensure!(new >= old, "financial operation clock regressed");
+                        anyhow::ensure!(new >= old, "financial operation clock regressed");
                     }
                 }
 
                 if matches!(&observation.payload, FinancialPayload::Initial { .. }) {
                     crate::financial_inventory::PositionInventory::initial(&observation.payload)?;
-                    ensure!(
+                    anyhow::ensure!(
                         !self.financial_latest.contains_key(&observation.session),
                         "unexpected repeated initial positions snapshot"
                     );
@@ -1826,14 +1830,14 @@ impl OrderJournal {
             Record::PrivateState(state) => {
                 self.require_consistent_executions()?;
                 state.validate()?;
-                ensure!(
+                anyhow::ensure!(
                     state.account == self.account,
                     "private state account mismatch"
                 );
 
                 if let Some((stream, ordinal, received)) = self.private_sessions.get(&state.session)
                 {
-                    ensure!(
+                    anyhow::ensure!(
                         stream == &state.stream_id
                             && state.ordinal > *ordinal
                             && state.received_at >= *received,
@@ -1856,7 +1860,7 @@ impl OrderJournal {
                         .find(|(id, _)| id.as_str() == request)
                         .context("unresolved provisional private request")?;
                     state.matches_order(&entry.order)?;
-                    ensure!(
+                    anyhow::ensure!(
                         self.aliases
                             .get(&state.venue_order_id)
                             .is_none_or(|id| id == owner),
@@ -1870,7 +1874,7 @@ impl OrderJournal {
                 }
 
                 if let Some(request) = &state.request_id {
-                    ensure!(
+                    anyhow::ensure!(
                         self.private_request_aliases
                             .get(request)
                             .is_none_or(|venue| venue == &state.venue_order_id),
@@ -1884,7 +1888,7 @@ impl OrderJournal {
                         .map(|(id, _)| *id)
                 });
                 let by_venue = self.aliases.get(&state.venue_order_id).copied();
-                ensure!(
+                anyhow::ensure!(
                     by_request.is_none() || by_venue.is_none() || by_request == by_venue,
                     "private state alias conflict"
                 );
@@ -1893,13 +1897,13 @@ impl OrderJournal {
                     let entry = self.entries.get(&request).context("missing order intent")?;
                     state.matches_order(&entry.order)?;
                     if let Some(prior) = &entry.latest {
-                        ensure!(
+                        anyhow::ensure!(
                             prior.venue_order_id == state.venue_order_id,
                             "private state venue alias mismatch"
                         );
 
                         if prior.status.is_terminal() {
-                            ensure!(
+                            anyhow::ensure!(
                                 state.status == prior.status
                                     && state.executed == prior.lots_executed,
                                 "private state conflicts with terminal unary observation"
@@ -1913,7 +1917,7 @@ impl OrderJournal {
                         .private_trades
                         .get(&(state.instrument_uid.clone(), fact.trade_id.clone()))
                     {
-                        ensure!(
+                        anyhow::ensure!(
                             old.venue_order_id == state.venue_order_id
                                 && old.side == state.side
                                 && old.fact.matches_execution(fact),
@@ -1925,14 +1929,14 @@ impl OrderJournal {
             Record::PrivateTrades(batch) => {
                 self.require_consistent_executions()?;
                 batch.validate()?;
-                ensure!(
+                anyhow::ensure!(
                     batch.account == self.account,
                     "private trade journal scope mismatch"
                 );
 
                 if let Some((stream, ordinal, received)) = self.private_sessions.get(&batch.session)
                 {
-                    ensure!(
+                    anyhow::ensure!(
                         stream == &batch.stream_id
                             && batch.ordinal > *ordinal
                             && batch.received_at >= *received,
@@ -1942,12 +1946,12 @@ impl OrderJournal {
                 // External and not-yet-identified orders are retained, not adopted.
                 if let Some(request) = self.aliases.get(&batch.venue_order_id) {
                     let entry = self.entries.get(request).context("missing aliased order")?;
-                    ensure!(
+                    anyhow::ensure!(
                         entry.order.uid() == batch.instrument_uid
                             && entry.order.side() == batch.side,
                         "private trade order identity mismatch"
                     );
-                    ensure!(
+                    anyhow::ensure!(
                         batch
                             .trades
                             .iter()
@@ -1963,7 +1967,7 @@ impl OrderJournal {
                 for fact in &batch.trades {
                     let key = (batch.instrument_uid.clone(), fact.trade_id.clone());
                     if let Some(old) = self.private_trades.get(&key) {
-                        ensure!(
+                        anyhow::ensure!(
                             old.venue_order_id == batch.venue_order_id
                                 && old.side == batch.side
                                 && old.fact.matches_execution(fact),
@@ -1977,7 +1981,7 @@ impl OrderJournal {
                 target,
                 at,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     self.unconfirmed_replacement.is_none(),
                     "replacement outcome unresolved"
                 );
@@ -1985,18 +1989,18 @@ impl OrderJournal {
                     .entries
                     .get(target)
                     .context("unknown cancellation target")?;
-                ensure!(
+                anyhow::ensure!(
                     *at >= entry.order.prepared_at(),
                     "cancel predates submission"
                 );
-                ensure!(
+                anyhow::ensure!(
                     entry
                         .latest
                         .as_ref()
                         .is_some_and(|o| !o.status.is_terminal() && *at >= o.observed_at),
                     "cancel requires observed active order; recover unknown state first"
                 );
-                ensure!(
+                anyhow::ensure!(
                     !self.entries.contains_key(request_id)
                         && !self.cancellations.contains_key(request_id)
                         && !self.cancelled_targets.contains(target),
@@ -2008,11 +2012,11 @@ impl OrderJournal {
                     .cancellations
                     .get(request_id)
                     .context("unknown cancel intent")?;
-                ensure!(
+                anyhow::ensure!(
                     cancel.acknowledged_at.is_none() && *at >= cancel.at,
                     "invalid cancel acknowledgement"
                 );
-                ensure!(
+                anyhow::ensure!(
                     self.entries.contains_key(&cancel.target),
                     "cancel target absent"
                 );
@@ -2212,9 +2216,9 @@ impl OrderJournal {
     }
 
     fn append(&mut self, record: &Record) -> anyhow::Result<()> {
-        ensure!(!self.poisoned, "journal requires manual recovery");
+        anyhow::ensure!(!self.poisoned, "journal requires manual recovery");
         let mut bytes = serde_json::to_vec(record)?;
-        ensure!(
+        anyhow::ensure!(
             bytes.len() <= MAX_LINE,
             "journal record exceeds size budget"
         );
@@ -2223,15 +2227,15 @@ impl OrderJournal {
             .bytes
             .checked_add(u64::try_from(bytes.len())?)
             .context("journal size overflow")?;
-        ensure!(next <= MAX_BYTES, "journal storage budget exhausted");
+        anyhow::ensure!(next <= MAX_BYTES, "journal storage budget exhausted");
 
-        if let Err(error) = self
+        if let Err(e) = self
             .file
             .write_all(&bytes)
             .and_then(|()| self.file.sync_all())
         {
             self.poisoned = true;
-            return Err(error).context("journal durability failure; no further RPC admission");
+            return Err(e).context("journal durability failure; no further RPC admission");
         }
         self.bytes = next;
         Ok(())
@@ -2247,7 +2251,8 @@ impl OrderJournal {
     /// Durably reserve an immutable submission identity before any network I/O.
     ///
     /// # Errors
-    /// Refuses duplicate identity/account conflicts or a storage failure.
+    /// Returns an error if it encounters duplicate identity/account conflicts or a storage
+    /// failure.
     pub fn admit_submit(&mut self, order: PreparedOrder) -> anyhow::Result<()> {
         self.commit(Record::Submit(order))
     }
@@ -2255,7 +2260,7 @@ impl OrderJournal {
     /// Retain a validated cumulative observation without generating trade events.
     ///
     /// # Errors
-    /// Rejects inconsistent observations and storage failures.
+    /// Returns an error if it encounters inconsistent observations and storage failures.
     pub fn observe(&mut self, observation: BrokerOrderObservation) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
 

@@ -3,13 +3,15 @@
 //! Current broker metadata is evidence of current terms, not historical terms.
 //! The caller supplies independently retained and authenticated publications.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{
     UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
     financial::{DatedTerms, QuoteConvention, TermsBook},
+    identifiers::Symbol,
+    instruments::Bond,
     types::{Currency, Price},
 };
 use rust_decimal::Decimal;
@@ -128,7 +130,7 @@ impl InstrumentManifest {
             &self.class_code,
             &self.exchange,
         ] {
-            ensure!(
+            anyhow::ensure!(
                 !field.is_empty()
                     && field.len() <= 128
                     && field.trim() == field
@@ -149,7 +151,7 @@ impl InstrumentManifest {
             let activation = self
                 .expected_activation
                 .context("missing derivative activation")?;
-            ensure!(
+            anyhow::ensure!(
                 activation < expiry
                     && self
                         .expected_underlying_units
@@ -157,7 +159,7 @@ impl InstrumentManifest {
                 "invalid derivative manifest economics"
             );
         } else {
-            ensure!(
+            anyhow::ensure!(
                 self.expected_expiry.is_none()
                     && self.expected_activation.is_none()
                     && self.expected_underlying_units.is_none(),
@@ -171,7 +173,8 @@ impl InstrumentManifest {
     /// the specified observation time, using the same checks as a fresh query.
     ///
     /// # Errors
-    /// Rejects inconsistent manifest mappings, instrument economics and stale terms.
+    /// Returns an error if it encounters inconsistent manifest mappings, instrument economics and
+    /// stale terms.
     pub fn verify_reference(
         &self,
         source: Value,
@@ -184,7 +187,7 @@ impl InstrumentManifest {
 }
 
 fn check_derivative(row: &WireInstrument, manifest: &InstrumentManifest) -> anyhow::Result<()> {
-    ensure!(
+    anyhow::ensure!(
         row.basic_asset_size
             .as_ref()
             .context("missing derivative underlying size")?
@@ -194,7 +197,7 @@ fn check_derivative(row: &WireInstrument, manifest: &InstrumentManifest) -> anyh
                 .context("missing expected underlying size")?,
         "derivative underlying size mismatch",
     );
-    ensure!(
+    anyhow::ensure!(
         try_datetime_to_unix_nanos(row.expiration_date.context("missing derivative expiry")?)?
             == manifest
                 .expected_expiry
@@ -216,7 +219,7 @@ fn check_money(
     currency: Currency,
 ) -> anyhow::Result<()> {
     let row = value.context("missing broker nominal")?;
-    ensure!(
+    anyhow::ensure!(
         row.currency.to_ascii_uppercase() == currency.code.as_str()
             && row.value.decimal()? == expected,
         "broker nominal or currency conflicts with terms"
@@ -231,7 +234,7 @@ fn verify(
     observed: UnixNanos,
 ) -> anyhow::Result<VerifiedInstrument> {
     manifest.validate()?;
-    ensure!(
+    anyhow::ensure!(
         terms.instrument == manifest.mapping.instrument
             && terms.available_at <= observed
             && terms.effective_from <= observed
@@ -241,7 +244,7 @@ fn verify(
     terms.money.validate()?;
     let wire: WireResponse = serde_json::from_value(value.clone())?;
     let row = wire.instrument;
-    ensure!(
+    anyhow::ensure!(
         row.uid == manifest.mapping.uid
             && row.position_uid == manifest.position_uid
             && row.ticker == manifest.ticker
@@ -249,23 +252,23 @@ fn verify(
             && row.exchange == manifest.exchange,
         "broker identity conflicts with explicit manifest"
     );
-    ensure!(
+    anyhow::ensure!(
         row.currency.to_ascii_uppercase() == terms.money.currency.code.as_str(),
         "broker settlement currency conflicts with terms"
     );
-    ensure!(
+    anyhow::ensure!(
         row.lot == manifest.mapping.lot_size && Decimal::from(row.lot) == terms.money.lot_size,
         "broker lot size conflicts with terms"
     );
 
     if let Some(expected) = &manifest.isin {
-        ensure!(
+        anyhow::ensure!(
             row.isin.as_ref() == Some(expected),
             "broker ISIN conflicts with manifest"
         );
     }
     let increment = row.min_price_increment.decimal()?;
-    ensure!(
+    anyhow::ensure!(
         increment == terms.money.price_increment
             && Price::from_decimal_dp(increment, manifest.mapping.price_precision)?.as_decimal()
                 == increment,
@@ -282,7 +285,7 @@ fn verify(
             // additionally bind it through the native FX definition before live admission.
             let nominal = row.nominal.as_ref().context("missing FX nominal")?;
             let _: Currency = nominal.currency.to_ascii_uppercase().parse()?;
-            ensure!(
+            anyhow::ensure!(
                 nominal.value.decimal()? == quote_nominal,
                 "FX quote nominal mismatch"
             );
@@ -298,7 +301,7 @@ fn verify(
             check_money(row.nominal.as_ref(), nominal, nominal_currency)?;
         }
         (InstrumentFamily::Future, QuoteConvention::Points { tick_value }) => {
-            ensure!(
+            anyhow::ensure!(
                 row.min_price_increment_amount
                     .as_ref()
                     .context("missing futures monetary tick")?
@@ -309,7 +312,7 @@ fn verify(
             check_derivative(&row, manifest)?;
         }
         (InstrumentFamily::Option, QuoteConvention::CurrencyPerUnit) => {
-            ensure!(
+            anyhow::ensure!(
                 row.payment_type.as_deref() == Some("OPTION_PAYMENT_TYPE_PREMIUM")
                     && row.settlement_type.as_deref()
                         == Some("OPTION_EXECUTION_TYPE_CASH_SETTLEMENT")
@@ -338,22 +341,22 @@ fn verify(
 
 impl VerifiedInstrument {
     pub(crate) fn production_bond_nominal(&self) -> anyhow::Result<Decimal> {
-        ensure!(
+        anyhow::ensure!(
             self.manifest.family == InstrumentFamily::Bond,
             "bond reference required"
         );
         let row = &self.source["instrument"];
         for field in ["floatingCouponFlag", "perpetualFlag", "amortizationFlag"] {
-            ensure!(row[field] == false, "production bond requires fixed terms");
+            anyhow::ensure!(row[field] == false, "production bond requires fixed terms");
         }
         let currency = Currency::RUB();
         let nominal = crate::live_instruments::money(&row["nominal"], currency)?;
         let initial = crate::live_instruments::money(&row["initialNominal"], currency)?;
-        ensure!(
+        anyhow::ensure!(
             nominal > Decimal::ZERO && nominal == initial,
             "production bond requires unchanged RUB nominal"
         );
-        ensure!(
+        anyhow::ensure!(
             self.manifest.mapping.lot_size == 1,
             "production bonds require one security per lot"
         );
@@ -369,15 +372,15 @@ impl VerifiedInstrument {
     /// orders or register an `InstrumentAny` in the engine.
     ///
     /// # Errors
-    /// Rejects non-bonds, changed retained evidence, unsupported bond economics
-    /// and lifecycle dates inconsistent with the observation timestamp.
+    /// Returns an error if it encounters non-bonds, changed retained evidence, unsupported bond
+    /// economics and lifecycle dates inconsistent with the observation timestamp.
     pub fn bond_definition(
         &self,
         book: &TermsBook,
         activation_at: UnixNanos,
         maturity_at: UnixNanos,
-    ) -> anyhow::Result<nautilus_model::instruments::Bond> {
-        ensure!(
+    ) -> anyhow::Result<Bond> {
+        anyhow::ensure!(
             self.manifest.family == InstrumentFamily::Bond,
             "not a verified bond"
         );
@@ -386,18 +389,18 @@ impl VerifiedInstrument {
             self.observed_at,
             self.observed_at,
         )?;
-        ensure!(
+        anyhow::ensure!(
             terms.id == self.terms_id,
             "bond observation terms identity changed"
         );
         let retained = verify(self.source.clone(), &self.manifest, terms, self.observed_at)?;
-        ensure!(
+        anyhow::ensure!(
             retained.min_price_increment == self.min_price_increment,
             "bond observation tick changed"
         );
-        nautilus_model::instruments::Bond::new(
+        Bond::new(
             self.manifest.mapping.instrument,
-            nautilus_model::identifiers::Symbol::from(self.manifest.ticker.as_str()),
+            Symbol::from(self.manifest.ticker.as_str()),
             activation_at,
             maturity_at,
             self.observed_at,
@@ -413,8 +416,8 @@ impl TBankClient {
     /// typed broker endpoint and published native terms.
     ///
     /// # Errors
-    /// Refuses identity drift, unpublished or out-of-date terms, missing monetary
-    /// tick size, invalid lifecycle dates, or a conflicting response.
+    /// Returns an error if it encounters identity drift, unpublished or out-of-date terms,
+    /// missing monetary tick size, invalid lifecycle dates, or a conflicting response.
     pub async fn verify_instrument(
         &self,
         manifest: &InstrumentManifest,

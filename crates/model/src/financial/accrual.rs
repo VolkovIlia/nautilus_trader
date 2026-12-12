@@ -15,7 +15,6 @@
 
 //! Integer day counts for simple fixed coupon accrual. No float year fractions.
 
-use anyhow::ensure;
 use jiff::civil::Date;
 
 /// Explicit supported fixed-coupon day count convention.
@@ -44,7 +43,7 @@ pub(super) fn count_days(
     on: Date,
     end: Date,
 ) -> anyhow::Result<(i64, i64)> {
-    ensure!(
+    anyhow::ensure!(
         start < end && start <= on && on <= end,
         "date outside coupon period"
     );

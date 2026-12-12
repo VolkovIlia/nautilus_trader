@@ -31,11 +31,52 @@ use serde::{
     de::{Error, MapAccess, Unexpected, Visitor, value::MapAccessDeserializer},
     ser::SerializeSeq,
 };
-use serde_json::value::RawValue;
+use serde_json::{Value, value::RawValue};
 use ustr::Ustr;
 
 pub mod decimal;
 pub mod timestamps;
+
+/// Encodes a JSON value using native MessagePack scalars and containers.
+///
+/// Integers must fit in the signed or unsigned 64-bit range. Fractional
+/// values use the MessagePack 64-bit floating-point representation.
+///
+/// # Errors
+///
+/// Returns an error if a value cannot be represented in MessagePack.
+pub fn json_to_msgpack(value: &Value) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+    rmp_serde::to_vec_named(&MsgPackJsonValue(value))
+}
+
+pub(crate) struct MsgPackJsonValue<'a>(pub(crate) &'a Value);
+
+impl Serialize for MsgPackJsonValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Null => serializer.serialize_unit(),
+            Value::Bool(value) => serializer.serialize_bool(*value),
+            Value::String(value) => serializer.serialize_str(value),
+            Value::Number(number) => {
+                if let Some(value) = number.as_u64() {
+                    serializer.serialize_u64(value)
+                } else if let Some(value) = number.as_i64() {
+                    serializer.serialize_i64(value)
+                } else if let Some(value) = number.as_f64().filter(|_| number.is_f64()) {
+                    serializer.serialize_f64(value)
+                } else {
+                    Err(serde::ser::Error::custom(
+                        "JSON number cannot be represented as an i64, u64 or f64",
+                    ))
+                }
+            }
+            Value::Array(values) => serializer.collect_seq(values.iter().map(Self)),
+            Value::Object(values) => {
+                serializer.collect_map(values.iter().map(|(key, value)| (key, Self(value))))
+            }
+        }
+    }
+}
 
 /// Sorted serialization for `AHashSet<T>` where element order must be deterministic.
 ///
@@ -1008,6 +1049,7 @@ mod tests {
         deserialize_optional_decimal_str, deserialize_optional_decimal_token,
         deserialize_optional_decimal_token_borrowed, deserialize_optional_string_to_u64,
         deserialize_string_to_u8, deserialize_string_to_u64, deserialize_vec_decimal_from_str,
+        json_to_msgpack,
         msgpack::{FromMsgPack, ToMsgPack},
         parse_decimal, parse_optional_decimal, serialize_decimal_as_str,
         serialize_optional_decimal_as_str, serialize_vec_decimal_as_str, sorted_hashset,
@@ -1027,6 +1069,15 @@ mod tests {
     }
 
     impl Serializable for SerializableTestStruct {}
+
+    #[rstest]
+    fn test_json_to_msgpack_preserves_nested_numeric_scalars() {
+        let value = json!({ "values": [u64::MAX, i64::MIN, 0.125, null] });
+        let encoded = json_to_msgpack(&value).unwrap();
+        let decoded: serde_json::Value = rmp_serde::from_slice(&encoded).unwrap();
+
+        assert_eq!(decoded, value);
+    }
 
     #[rstest]
     #[case("\"")]

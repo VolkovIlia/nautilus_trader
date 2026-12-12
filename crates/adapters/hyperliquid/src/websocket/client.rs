@@ -3774,14 +3774,21 @@ pub(crate) mod tests {
             let batch =
                 signer.build_submit_orders_reports(&[], HyperliquidExchangeGrouping::Na, response);
 
+            let data = &payload["response"]["data"];
+            let malformed_value = data.get("statuses").unwrap_or(data);
+
             for e in [single.as_ref().unwrap_err(), batch.as_ref().unwrap_err()] {
-                assert!(
-                    fixtures["secrets"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|secret| e.to_string().contains(secret.as_str().unwrap()))
-                );
+                // Serde may omit the raw literal from errors for malformed numbers.
+                // The string fixtures still verify redaction of errors containing private data.
+                if malformed_value.is_string() {
+                    assert!(
+                        fixtures["secrets"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|secret| e.to_string().contains(secret.as_str().unwrap()))
+                    );
+                }
                 expected.push(format!(
                     "Failed to build WebSocket submit report: class=order_status, client_id={}, payload_bytes={payload_bytes}, category=conversion; awaiting WS reconciliation",
                     ws_client.client_id,

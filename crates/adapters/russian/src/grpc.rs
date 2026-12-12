@@ -7,9 +7,9 @@
 //! error the caller must discard the session and obtain a newly acknowledged
 //! consistent snapshot. No account or order RPC is available on this client.
 
-use std::time::Duration;
+use std::{fmt::Debug, time::Duration};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_model::{data::BookOrder, enums::OrderSide};
 use rust_decimal::Decimal;
@@ -134,7 +134,7 @@ fn endpoint(environment: Environment) -> &'static str {
 
 fn request(mapping: &MarketMapping, depth: usize) -> anyhow::Result<wire::Request> {
     mapping.validate()?;
-    ensure!(
+    anyhow::ensure!(
         matches!(depth, 1 | 10 | 20 | 30 | 40 | 50),
         "unsupported T-Bank stream depth"
     );
@@ -151,11 +151,11 @@ fn request(mapping: &MarketMapping, depth: usize) -> anyhow::Result<wire::Reques
 }
 
 fn decimal(q: wire::Quotation) -> anyhow::Result<Decimal> {
-    ensure!(
+    anyhow::ensure!(
         (-999_999_999..=999_999_999).contains(&q.nano),
         "invalid quotation nano"
     );
-    ensure!(
+    anyhow::ensure!(
         q.units == 0 || q.nano == 0 || (q.units > 0) == (q.nano > 0),
         "mixed-sign quotation"
     );
@@ -166,7 +166,7 @@ fn decimal(q: wire::Quotation) -> anyhow::Result<Decimal> {
 }
 
 pub(crate) fn timestamp(t: prost_types::Timestamp) -> anyhow::Result<UnixNanos> {
-    ensure!(
+    anyhow::ensure!(
         t.seconds >= 0 && (0..1_000_000_000).contains(&t.nanos),
         "invalid protobuf timestamp"
     );
@@ -226,7 +226,7 @@ impl Gate {
         response: wire::Response,
         received: UnixNanos,
     ) -> anyhow::Result<Option<MarketSnapshot>> {
-        ensure!(!self.failed, "subscription session has failed");
+        anyhow::ensure!(!self.failed, "subscription session has failed");
         let result = self.accept_inner(response, received);
         if result.is_err() {
             self.failed = true;
@@ -243,15 +243,15 @@ impl Gate {
         let count = usize::from(response.ack.is_some())
             + usize::from(response.book.is_some())
             + usize::from(response.ping.is_some());
-        ensure!(count == 1, "unexpected or ambiguous stream response");
+        anyhow::ensure!(count == 1, "unexpected or ambiguous stream response");
         if let Some(mut ack) = response.ack {
-            ensure!(
+            anyhow::ensure!(
                 self.identity.is_none() && ack.subscriptions.len() == 1,
                 "unexpected acknowledgement"
             );
             let ack = ack.subscriptions.pop().context("missing acknowledgement")?;
             self.mapping.identity(&ack.uid)?;
-            ensure!(
+            anyhow::ensure!(
                 ack.status == SUCCESS
                     && ack.action == SUBSCRIBE
                     && ack.source == EXCHANGE
@@ -268,19 +268,19 @@ impl Gate {
         }
 
         if let Some(book) = response.book {
-            ensure!(
+            anyhow::ensure!(
                 self.identity.is_some(),
                 "snapshot arrived before acknowledgement"
             );
             self.mapping.identity(&book.uid)?;
-            ensure!(
+            anyhow::ensure!(
                 book.consistent
                     && book.source == EXCHANGE
                     && usize::try_from(book.depth)? == self.depth,
                 "inconsistent or mismatched exchange book"
             );
             let event = timestamp(book.time.context("missing snapshot time")?)?;
-            ensure!(
+            anyhow::ensure!(
                 self.last_event.is_none_or(|last| event >= last),
                 "regressed snapshot time"
             );
@@ -349,7 +349,7 @@ where
     Resp: prost::Message + Default + Send + Sync + 'static,
 {
     let raw = token.expose_secret();
-    ensure!(
+    anyhow::ensure!(
         !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_graphic()),
         "invalid API token"
     );
@@ -396,9 +396,9 @@ pub struct BookStream {
     idle_timeout: Duration,
 }
 
-impl std::fmt::Debug for BookStream {
+impl Debug for BookStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BookStream")
+        f.debug_struct(stringify!(BookStream))
             .field("gate", &self.gate)
             .field("idle_timeout", &self.idle_timeout)
             .finish_non_exhaustive()
@@ -410,7 +410,7 @@ impl BookStream {
     /// No production fallback and no execution credentials are used implicitly.
     ///
     /// # Errors
-    /// Returns errors for invalid mapping/token, connection failure, or timeout.
+    /// Returns an error if it encounters invalid mapping/token, connection failure, or timeout.
     pub async fn connect(
         environment: Environment,
         token: SecretString,
@@ -418,7 +418,7 @@ impl BookStream {
         depth: usize,
         timeout_secs: u64,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             (1..=120).contains(&timeout_secs),
             "stream timeout outside 1..=120 seconds"
         );
@@ -442,9 +442,9 @@ impl BookStream {
     /// extend the total wait for a snapshot beyond the configured timeout.
     ///
     /// # Errors
-    /// Invalidates this session permanently on timeout, EOF, or malformed data.
+    /// Returns an error if a timeout, EOF, or malformed data invalidates the session.
     pub async fn next_snapshot(&mut self) -> anyhow::Result<MarketSnapshot> {
-        ensure!(!self.gate.failed, "subscription session has failed");
+        anyhow::ensure!(!self.gate.failed, "subscription session has failed");
         let result = tokio::time::timeout(self.idle_timeout, async {
             loop {
                 let response = self
@@ -473,7 +473,7 @@ impl BookStream {
                 self.gate.identity = None;
 
                 match other {
-                    Ok(Err(error)) => Err(error),
+                    Ok(Err(e)) => Err(e),
                     Err(_) => anyhow::bail!("T-Bank snapshot timeout"),
                     Ok(Ok(_)) => unreachable!(),
                 }

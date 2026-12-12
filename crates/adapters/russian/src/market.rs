@@ -4,7 +4,7 @@
 //! stable trade IDs in this response, so recent trades are not manufactured into
 //! native `TradeTick` identities. Prices remain in the instrument's quote units.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{
     UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
@@ -59,12 +59,12 @@ impl MarketMapping {
 
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         segment(&self.uid)?;
-        ensure!(self.lot_size > 0, "market lot size must be positive");
+        anyhow::ensure!(self.lot_size > 0, "market lot size must be positive");
         Ok(())
     }
 
     pub(crate) fn identity(&self, uid: &str) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             uid == self.uid,
             "T-Bank response UID does not match configured instrument"
         );
@@ -77,7 +77,7 @@ impl MarketMapping {
 
     pub(crate) fn price_decimal(&self, decimal: Decimal) -> anyhow::Result<Price> {
         let price = Price::from_decimal_dp(decimal, self.price_precision)?;
-        ensure!(
+        anyhow::ensure!(
             price.as_decimal() == decimal,
             "price precision would lose information"
         );
@@ -90,13 +90,13 @@ impl MarketMapping {
 
     pub(crate) fn quantity_lots(&self, lots: i64) -> anyhow::Result<Quantity> {
         let lots = u64::try_from(lots).context("negative market quantity")?;
-        ensure!(lots > 0, "market level or trade has zero quantity");
+        anyhow::ensure!(lots > 0, "market level or trade has zero quantity");
         let units = lots
             .checked_mul(u64::from(self.lot_size))
             .context("market quantity overflow")?;
         let value = Decimal::from(units);
         let quantity = Quantity::from_decimal_dp(value, self.size_precision)?;
-        ensure!(
+        anyhow::ensure!(
             quantity.as_decimal() == value,
             "quantity precision would lose information"
         );
@@ -220,7 +220,7 @@ struct WireStatus {
 
 fn timestamp(time: Timestamp, received: UnixNanos) -> anyhow::Result<UnixNanos> {
     let event = try_datetime_to_unix_nanos(time)?;
-    ensure!(
+    anyhow::ensure!(
         event.as_u64() > 0 && event <= received,
         "invalid exchange timestamp"
     );
@@ -238,7 +238,7 @@ fn levels(
         let size = mapping.quantity(&row.quantity)?;
 
         if let Some(previous) = result.last() {
-            ensure!(
+            anyhow::ensure!(
                 if side == OrderSide::Buy {
                     previous.price > price
                 } else {
@@ -260,7 +260,7 @@ fn decode_book(
 ) -> anyhow::Result<MarketSnapshot> {
     let wire: WireBook = serde_json::from_value(value)?;
     mapping.identity(&wire.instrument_uid)?;
-    ensure!(
+    anyhow::ensure!(
         wire.depth == depth && wire.bids.len() <= depth && wire.asks.len() <= depth,
         "book depth does not match request"
     );
@@ -279,22 +279,22 @@ pub(crate) fn native_snapshot(
     event: UnixNanos,
     received: UnixNanos,
 ) -> anyhow::Result<MarketSnapshot> {
-    ensure!(
+    anyhow::ensure!(
         bids.len() <= depth && asks.len() <= depth,
         "snapshot exceeds configured depth"
     );
-    ensure!(
+    anyhow::ensure!(
         event.as_u64() > 0 && event <= received,
         "invalid exchange timestamp"
     );
-    ensure!(
+    anyhow::ensure!(
         bids.windows(2).all(|pair| pair[0].price > pair[1].price)
             && asks.windows(2).all(|pair| pair[0].price < pair[1].price),
         "duplicate or unsorted market levels"
     );
     let quote = match (bids.first(), asks.first()) {
         (Some(bid), Some(ask)) => {
-            ensure!(bid.price < ask.price, "crossed or locked order book");
+            anyhow::ensure!(bid.price < ask.price, "crossed or locked order book");
             Some(QuoteTick::new_checked(
                 mapping.instrument,
                 bid.price,
@@ -329,10 +329,10 @@ fn decode_last(
     received: UnixNanos,
 ) -> anyhow::Result<MarketLastPrice> {
     let mut wire: LastPrices = serde_json::from_value(value)?;
-    ensure!(wire.last_prices.len() == 1, "expected one last price");
+    anyhow::ensure!(wire.last_prices.len() == 1, "expected one last price");
     let row = wire.last_prices.pop().context("last price unavailable")?;
     mapping.identity(&row.instrument_uid)?;
-    ensure!(
+    anyhow::ensure!(
         row.last_price_type == "LAST_PRICE_EXCHANGE",
         "last price source is not exchange"
     );
@@ -355,11 +355,11 @@ fn decode_trades(
     let mut result = Vec::with_capacity(wire.trades.len());
     for row in wire.trades {
         mapping.identity(&row.instrument_uid)?;
-        ensure!(
+        anyhow::ensure!(
             row.time >= from && row.time <= to,
             "trade outside requested interval"
         );
-        ensure!(
+        anyhow::ensure!(
             row.trade_source
                 .as_deref()
                 .is_none_or(|s| s == "TRADE_SOURCE_EXCHANGE"),
@@ -384,14 +384,15 @@ impl TBankClient {
     /// from this endpoint; zero encodes unavailable metadata, not a live sequence.
     ///
     /// # Errors
-    /// Refuses missing timestamps, wrong identity, malformed or crossed books.
+    /// Returns an error if it encounters missing timestamps, wrong identity, malformed or crossed
+    /// books.
     pub async fn order_book(
         &self,
         mapping: &MarketMapping,
         depth: usize,
     ) -> anyhow::Result<MarketSnapshot> {
         mapping.validate()?;
-        ensure!((1..=50).contains(&depth), "snapshot depth must be 1..=50");
+        anyhow::ensure!((1..=50).contains(&depth), "snapshot depth must be 1..=50");
         let value = self
             .post(
                 "MarketDataService",
@@ -410,7 +411,7 @@ impl TBankClient {
     /// Read the latest explicitly exchange-sourced price.
     ///
     /// # Errors
-    /// Refuses missing price, identity mismatch and unsupported source.
+    /// Returns an error if it encounters missing price, identity mismatch and unsupported source.
     pub async fn last_price(&self, mapping: &MarketMapping) -> anyhow::Result<MarketLastPrice> {
         mapping.validate()?;
         let value = self
@@ -427,7 +428,8 @@ impl TBankClient {
     /// The API only guarantees the last hour; this is not a full historical feed.
     ///
     /// # Errors
-    /// Refuses older or future intervals, mismatched identities and invalid trade values.
+    /// Returns an error if it encounters older or future intervals, mismatched identities and
+    /// invalid trade values.
     pub async fn recent_trades(
         &self,
         mapping: &MarketMapping,
@@ -436,7 +438,7 @@ impl TBankClient {
     ) -> anyhow::Result<Vec<AnonymousTrade>> {
         mapping.validate()?;
         let now = get_atomic_clock_realtime().get_time_ns().to_datetime_utc();
-        ensure!(
+        anyhow::ensure!(
             from <= to
                 && to <= now
                 && now.as_nanosecond() - from.as_nanosecond() <= 3_600_000_000_000,
@@ -462,7 +464,7 @@ impl TBankClient {
     /// Read broker trading permissions without inferring availability from a quote.
     ///
     /// # Errors
-    /// Refuses malformed responses or wrong instrument identity.
+    /// Returns an error if it encounters malformed responses or wrong instrument identity.
     pub async fn trading_status(&self, mapping: &MarketMapping) -> anyhow::Result<TradingStatus> {
         mapping.validate()?;
         let wire: WireStatus = serde_json::from_value(
@@ -474,7 +476,7 @@ impl TBankClient {
             .await?,
         )?;
         mapping.identity(&wire.instrument_uid)?;
-        ensure!(!wire.trading_status.is_empty(), "missing trading status");
+        anyhow::ensure!(!wire.trading_status.is_empty(), "missing trading status");
         Ok(TradingStatus {
             instrument: mapping.instrument,
             source_status: wire.trading_status,

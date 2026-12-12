@@ -1,6 +1,6 @@
 //! Broker lot limits for sandbox spot admission and production order previews.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_model::{enums::OrderSide, types::Currency};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -47,7 +47,7 @@ pub(crate) fn verify(
     funding: OrderFunding,
 ) -> anyhow::Result<i64> {
     let limits: Limits = serde_json::from_value(value)?;
-    ensure!(
+    anyhow::ensure!(
         limits.currency.to_ascii_uppercase() == currency.code.as_str(),
         "broker limit currency mismatch"
     );
@@ -72,7 +72,7 @@ pub(crate) fn verify(
     };
     // Omitted proto3 scalar fields represent zero available lots
     let lots = available.as_ref().map(integer).transpose()?.unwrap_or(0);
-    ensure!(
+    anyhow::ensure!(
         lots >= order.lots(),
         "broker {funding:?} lot limit insufficient ({lots} available)"
     );

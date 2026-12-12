@@ -351,7 +351,7 @@ pub trait SimulationModule {
     /// Publish committed mixed observations outside exchange and risk borrows.
     ///
     /// # Errors
-    /// Rejects a failed financial owner.
+    /// Returns an error if it encounters a failed financial owner.
     fn publish_mixed_notifications(&self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -359,7 +359,7 @@ pub trait SimulationModule {
     /// Optional exact financial report for dated futures modules.
     ///
     /// # Errors
-    /// Rejects inconsistent report clocks or financial state.
+    /// Returns an error if it encounters inconsistent report clocks or financial state.
     fn futures_run_report(
         &self,
         _at: UnixNanos,
@@ -383,7 +383,7 @@ pub trait SimulationModule {
     /// static timer registration. Existing modules need not implement it.
     ///
     /// # Errors
-    /// Rejects incompatible run configuration or account registration.
+    /// Returns an error if it encounters incompatible run configuration or account registration.
     fn prepare_portfolio(
         &self,
         _portfolio: &Portfolio,
@@ -397,7 +397,7 @@ pub trait SimulationModule {
     /// Sample opening state after account initialization, before strategy start.
     ///
     /// # Errors
-    /// Rejects invalid opening valuation.
+    /// Returns an error if it encounters invalid opening valuation.
     fn open_portfolio(&self, _portfolio: &Portfolio, _at: UnixNanos) -> anyhow::Result<()> {
         Ok(())
     }
@@ -406,7 +406,7 @@ pub trait SimulationModule {
     /// and after normal timestamp finalization. Called on timer-only timestamps too.
     ///
     /// # Errors
-    /// Rejects missed sampling deadlines or invalid valuation evidence.
+    /// Returns an error if it encounters missed sampling deadlines or invalid valuation evidence.
     fn sample_portfolio(&self, _portfolio: &Portfolio, _at: UnixNanos) -> anyhow::Result<()> {
         Ok(())
     }

@@ -19,7 +19,7 @@ mod audit {
         path::{Path, PathBuf},
     };
 
-    use anyhow::{Context, ensure};
+    use anyhow::Context;
     use jiff::Timestamp;
     use nautilus_model::identifiers::InstrumentId;
     use nautilus_russian::{
@@ -119,7 +119,7 @@ mod audit {
     }
 
     fn bar_mapping(id: InstrumentId, precision: u8, multiplier: u32) -> anyhow::Result<BarMapping> {
-        ensure!(multiplier > 0, "expected positive volume multiplier");
+        anyhow::ensure!(multiplier > 0, "expected positive volume multiplier");
         Ok(BarMapping {
             bar_type: format!("{id}-1-MINUTE-LAST-EXTERNAL").parse()?,
             price_precision: precision,
@@ -137,7 +137,7 @@ mod audit {
     ) -> anyhow::Result<BTreeMap<InstrumentId, Observation>> {
         let from: Timestamp = manifest.start.parse()?;
         let to: Timestamp = manifest.end.parse()?;
-        ensure!(
+        anyhow::ensure!(
             from < to && !manifest.samples.is_empty(),
             "invalid audit window or empty manifest"
         );
@@ -165,14 +165,14 @@ mod audit {
                         to,
                     )?,
                 }),
-                Err(error) => Err(format!("{error:#}")),
+                Err(e) => Err(format!("{e:#}")),
             };
             let iss_history = match iss.history(&security, iss_mapping, from, to, 12).await {
                 Ok(history) => Ok(CandleResult {
                     bars: history.bars.len(),
                     digest: history.persist(directory, &security, iss_mapping, from, to)?,
                 }),
-                Err(error) => Err(format!("{error:#}")),
+                Err(e) => Err(format!("{e:#}")),
             };
             let (rest_book, grpc_book) = if latest_books && sample.tbank_book {
                 let mapping = MarketMapping {
@@ -185,17 +185,11 @@ mod audit {
                 let rest = tbank.order_book(&mapping, 10).await;
                 let grpc = match tbank.book_stream(mapping, 10).await {
                     Ok(mut stream) => stream.next_snapshot().await,
-                    Err(error) => Err(error),
+                    Err(e) => Err(e),
                 };
                 (
-                    Some(
-                        rest.map(BookResult::from)
-                            .map_err(|error| format!("{error:#}")),
-                    ),
-                    Some(
-                        grpc.map(BookResult::from)
-                            .map_err(|error| format!("{error:#}")),
-                    ),
+                    Some(rest.map(BookResult::from).map_err(|e| format!("{e:#}"))),
+                    Some(grpc.map(BookResult::from).map_err(|e| format!("{e:#}"))),
                 )
             } else {
                 (None, None)
@@ -215,7 +209,7 @@ mod audit {
     fn replay(directory: &Path, manifest: &Manifest) -> anyhow::Result<()> {
         let results: BTreeMap<InstrumentId, Observation> =
             serde_json::from_slice(&fs::read(directory.join("market-audit.json"))?)?;
-        ensure!(
+        anyhow::ensure!(
             manifest.samples.keys().eq(results.keys()),
             "sample and result identities differ"
         );
@@ -241,7 +235,7 @@ mod audit {
                     from,
                     to,
                 )?;
-                ensure!(
+                anyhow::ensure!(
                     history.bars.len() == expected.bars,
                     "T-Bank bar count differs for {id}"
                 );
@@ -259,14 +253,14 @@ mod audit {
                     from,
                     to,
                 )?;
-                ensure!(
+                anyhow::ensure!(
                     history.bars.len() == expected.bars,
                     "ISS bar count differs for {id}"
                 );
                 verified += 1;
             }
         }
-        ensure!(
+        anyhow::ensure!(
             verified > 0,
             "no successful historical observations to replay"
         );
@@ -286,7 +280,7 @@ mod audit {
                 Some(flag) if flag == "--books" => true,
                 Some(_) => anyhow::bail!("unknown argument"),
             };
-            ensure!(
+            anyhow::ensure!(
                 args.next().is_none(),
                 "usage: market_audit capture NEW_DIRECTORY MANIFEST TOKEN_FILE [--books]"
             );
@@ -309,7 +303,7 @@ mod audit {
                 serde_json::to_vec_pretty(&results)?,
             )?;
         } else {
-            ensure!(
+            anyhow::ensure!(
                 command == "replay" && args.next().is_none(),
                 "usage: market_audit replay DIRECTORY"
             );

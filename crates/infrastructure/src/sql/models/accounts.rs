@@ -13,13 +13,13 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::str::FromStr;
-
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     enums::AccountType, events::AccountState, identifiers::AccountId, types::Currency,
 };
 use sqlx::{FromRow, Row, postgres::PgRow, types::Json};
+
+use super::read_parsed;
 
 #[derive(Debug)]
 pub struct AccountEventRow(pub AccountState);
@@ -28,7 +28,7 @@ impl<'r> FromRow<'r, PgRow> for AccountEventRow {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
         let event_id = row.try_get::<&str, _>("id").map(UUID4::from)?;
         let account_id = row.try_get::<&str, _>("account_id").map(AccountId::from)?;
-        let account_type = AccountType::from_str(row.try_get::<&str, _>("kind")?).unwrap();
+        let account_type = read_parsed::<AccountType>(row, "kind")?;
         let is_reported = row.try_get::<bool, _>("is_reported")?;
         let ts_event = row.try_get::<&str, _>("ts_event").map(UnixNanos::from)?;
         let ts_init = row.try_get::<&str, _>("ts_init").map(UnixNanos::from)?;

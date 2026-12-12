@@ -55,13 +55,15 @@ jobs:
         run: |
           cargo test --locked -p nautilus-model --lib financial
           cargo test --locked -p nautilus-model --lib test_fee_replacement_requires_canonical_replay
-          cargo test --locked -p nautilus-model --lib test_explicit_fee_correction_preserves_original_and_flip_allocations
+          cargo test --locked -p nautilus-model --lib \
+            test_explicit_fee_correction_preserves_original_and_flip_allocations
           cargo test --locked -p nautilus-model --lib test_deferred_fee_event_rejects_unrelated_monetary_changes
       - name: Bond metadata and cache checks
         run: |
           cargo test --locked -p nautilus-model --lib everdeep_bond
           cargo test --locked -p nautilus-common --lib everdeep_bond
-          cargo test --locked -p nautilus-serialization --features arrow --lib everdeep_bond_arrow_roundtrip -- --list | tee /tmp/bond-arrow-tests.txt
+          cargo test --locked -p nautilus-serialization --features arrow --lib everdeep_bond_arrow_roundtrip -- \
+            --list | tee /tmp/bond-arrow-tests.txt
           grep -F 'everdeep_bond_arrow_roundtrip: test' /tmp/bond-arrow-tests.txt
           cargo test --locked -p nautilus-serialization --features arrow --lib everdeep_bond_arrow_roundtrip
           cargo check --locked -p nautilus-serialization -p nautilus-infrastructure -p nautilus-persistence
@@ -72,7 +74,8 @@ jobs:
       - name: Durable execution fact admission regression
         run: |
           set -o pipefail
-          cargo test --locked -p nautilus-execution --lib failed_execution_fact_barrier_leaves_index_unchanged -- --list | tee /tmp/execution-fact-barrier-tests.txt
+          cargo test --locked -p nautilus-execution --lib failed_execution_fact_barrier_leaves_index_unchanged -- \
+            --list | tee /tmp/execution-fact-barrier-tests.txt
           grep -F 'failed_execution_fact_barrier_leaves_index_unchanged: test' /tmp/execution-fact-barrier-tests.txt
           cargo test --locked -p nautilus-execution --lib failed_execution_fact_barrier_leaves_index_unchanged
           cargo test --locked -p nautilus-execution --lib fact_gated_legacy_reports_cannot_bypass_admission
@@ -87,7 +90,8 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked -p nautilus-portfolio --lib mixed -- --list | tee /tmp/mixed-portfolio-tests.txt
-          grep -F 'mixed_equity_is_continuous_across_clearing_and_security_settlement: test' /tmp/mixed-portfolio-tests.txt
+          grep -F 'mixed_equity_is_continuous_across_clearing_and_security_settlement: test' \
+            /tmp/mixed-portfolio-tests.txt
           grep -F 'mixed_performance_measures_economic_equity_and_sample_risk: test' /tmp/mixed-portfolio-tests.txt
           cargo test --locked -p nautilus-portfolio --lib mixed
       - name: Mixed replay monetary and corporate action invariants
@@ -95,7 +99,8 @@ jobs:
           set -o pipefail
           cargo test --locked -p nautilus-backtest --lib dated_mixed::tests -- --list | tee /tmp/mixed-replay-tests.txt
           grep -F 'mixed_bond_principal_amortizes_basis_and_retires_redeemed_title: test' /tmp/mixed-replay-tests.txt
-          grep -F 'mixed_security_exchange_preserves_basis_and_successor_dividend_title: test' /tmp/mixed-replay-tests.txt
+          grep -F 'mixed_security_exchange_preserves_basis_and_successor_dividend_title: test' \
+            /tmp/mixed-replay-tests.txt
           grep -F 'mixed_stock_split_preserves_basis_cancels_orders_and_resets_depth: test' /tmp/mixed-replay-tests.txt
           grep -F 'mixed_foreign_dividend_values_claim_and_pays_net_withholding: test' /tmp/mixed-replay-tests.txt
           cargo test --locked -p nautilus-backtest --lib dated_mixed::tests
@@ -104,7 +109,8 @@ jobs:
           set -o pipefail
           cargo test --locked -p nautilus-backtest --lib moex_mixed -- --list | tee /tmp/mixed-engine-tests.txt
           grep -F 'moex_mixed_json_replay_samples_and_resets_without_market_data: test' /tmp/mixed-engine-tests.txt
-          grep -F 'moex_mixed_foreign_orders_reconcile_native_wallet_and_report_locks_on_reset: test' /tmp/mixed-engine-tests.txt
+          grep -F 'moex_mixed_foreign_orders_reconcile_native_wallet_and_report_locks_on_reset: test' \
+            /tmp/mixed-engine-tests.txt
           cargo test --locked -p nautilus-backtest --lib moex_mixed
   postgres-fee-recovery:
     runs-on: ubuntu-24.04
@@ -132,20 +138,31 @@ jobs:
       - name: PostgreSQL fee settlement writer failure tests
         run: |
           set -o pipefail
-          cargo test --locked -p nautilus-infrastructure --features postgres --lib fee_settlement -- --list | tee /tmp/postgres-fee-tests.txt
+          cargo test --locked -p nautilus-infrastructure --features postgres --lib fee_settlement -- --list | tee \
+            /tmp/postgres-fee-tests.txt
           grep -F 'test_fee_settlement_fence_rejects_producer_and_prequeued_writes: test' /tmp/postgres-fee-tests.txt
           cargo test --locked -p nautilus-infrastructure --features postgres --lib fee_settlement
       - name: PostgreSQL recovery read fence
-        run: cargo test --locked -p nautilus-infrastructure --features postgres --lib test_recovery_read_drains_predecessors_without_clearing_failure
+        run: |
+          cargo test --locked -p nautilus-infrastructure --features postgres --lib \
+            test_recovery_read_drains_predecessors_without_clearing_failure
       - name: PostgreSQL fee rollback and abrupt process restart
         run: |
           set -o pipefail
-          cargo test --locked -p nautilus-infrastructure --features postgres --test integration test_postgres_fee_settlement_rollback_and_abrupt_restart -- --list | tee /tmp/postgres-fee-integration-tests.txt
-          grep -F 'test_postgres_fee_settlement_rollback_and_abrupt_restart: test' /tmp/postgres-fee-integration-tests.txt
-          cargo test --locked -p nautilus-infrastructure --features postgres --test integration test_postgres_fee_settlement_rollback_and_abrupt_restart -- --nocapture
-          cargo test --locked -p nautilus-infrastructure --features postgres --test integration test_postgres_position_fee_settlement_rollback_and_abrupt_restart -- --list | tee /tmp/postgres-position-fee-tests.txt
-          grep -F 'test_postgres_position_fee_settlement_rollback_and_abrupt_restart: test' /tmp/postgres-position-fee-tests.txt
-          cargo test --locked -p nautilus-infrastructure --features postgres --test integration test_postgres_position_fee_settlement_rollback_and_abrupt_restart -- --nocapture
+          cargo test --locked -p nautilus-infrastructure --features postgres --test integration \
+            test_postgres_fee_settlement_rollback_and_abrupt_restart -- --list | tee \
+            /tmp/postgres-fee-integration-tests.txt
+          grep -F 'test_postgres_fee_settlement_rollback_and_abrupt_restart: test' \
+            /tmp/postgres-fee-integration-tests.txt
+          cargo test --locked -p nautilus-infrastructure --features postgres --test integration \
+            test_postgres_fee_settlement_rollback_and_abrupt_restart -- --nocapture
+          cargo test --locked -p nautilus-infrastructure --features postgres --test integration \
+            test_postgres_position_fee_settlement_rollback_and_abrupt_restart -- --list | tee \
+            /tmp/postgres-position-fee-tests.txt
+          grep -F 'test_postgres_position_fee_settlement_rollback_and_abrupt_restart: test' \
+            /tmp/postgres-position-fee-tests.txt
+          cargo test --locked -p nautilus-infrastructure --features postgres --test integration \
+            test_postgres_position_fee_settlement_rollback_and_abrupt_restart -- --nocapture
   python-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -164,8 +181,8 @@ jobs:
           cargo check --locked -p nautilus-model --features python
           cargo check --locked -p nautilus-backtest --features python
       - name: Python futures strategy end-to-end
-        run: |
-          cargo test --locked -p nautilus-backtest --features python --lib moex_cash_schedule_python_strategy_round_trip -- --list | tee /tmp/python-futures-tests.txt
+        run: |-
+          cargo test --locked -p nautilus-backtest --features python --lib \
+            moex_cash_schedule_python_strategy_round_trip -- --list | tee /tmp/python-futures-tests.txt
           grep -F 'moex_cash_schedule_python_strategy_round_trip: test' /tmp/python-futures-tests.txt
           cargo test --locked -p nautilus-backtest --features python --lib moex_cash_schedule_python_strategy_round_trip
-

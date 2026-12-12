@@ -103,7 +103,8 @@ impl EncodeToRecordBatch for Bond {
 /// Restores structural metadata, not economic authority.
 ///
 /// # Errors
-/// Rejects nulls, malformed payloads, and conflicting identity or timestamps.
+/// Returns an error if it encounters nulls, malformed payloads, and conflicting identity or
+/// timestamps.
 pub fn decode_bond_batch(
     metadata: &HashMap<String, String>,
     batch: &RecordBatch,

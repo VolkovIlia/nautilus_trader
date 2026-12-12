@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::OrderSide,
@@ -12,6 +12,8 @@ use nautilus_model::{
         CashAuthority, ExactMoney, FeeCorrection, FinancialAction, FinancialEvent,
         FinancialProjection, FinancialReceipt, FinancialScope, PositionTreatment, TermsBook,
     },
+    identifiers::ClientId,
+    reports::ExecutionFeeCorrectionDraft,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -74,7 +76,7 @@ impl FeeCorrectionEvidence {
             self.second_costs.clone(),
             self.verified_at,
         )?;
-        ensure!(
+        anyhow::ensure!(
             verified.evidence_sha256 == self.evidence_sha256,
             "retained fee correction evidence digest mismatch"
         );
@@ -114,11 +116,9 @@ impl VerifiedFeeCorrection {
     /// precision. The draft itself cannot authorize live financial writes.
     ///
     /// # Errors
-    /// Rejects invalid native identifiers or inexact fee representations.
-    pub fn native_draft(
-        &self,
-        client_id: nautilus_model::identifiers::ClientId,
-    ) -> anyhow::Result<nautilus_model::reports::ExecutionFeeCorrectionDraft> {
+    /// Returns an error if it encounters invalid native identifiers or inexact fee
+    /// representations.
+    pub fn native_draft(&self, client_id: ClientId) -> anyhow::Result<ExecutionFeeCorrectionDraft> {
         use nautilus_model::{
             identifiers::{AccountId, TradeId},
             reports::{ExecutionFeeChange, ExecutionFeeCorrectionDraft},
@@ -128,7 +128,7 @@ impl VerifiedFeeCorrection {
         let native_money = |amount: ExactMoney| -> anyhow::Result<Money> {
             let decimal = Decimal::try_from_i128_with_scale(amount.amount_nanos, 9)?;
             let money = Money::from_decimal_exact(decimal, amount.currency)?;
-            ensure!(
+            anyhow::ensure!(
                 money.as_decimal() == decimal,
                 "inexact native correction commission"
             );
@@ -168,18 +168,18 @@ impl VerifiedFeeCorrection {
         mut costs: MatchedCosts,
     ) -> anyhow::Result<()> {
         validate_fee_only_cut(&self.review, cut)?;
-        ensure!(
+        anyhow::ensure!(
             cut.observed_at >= self.verified_at,
             "stale correction reconfirmation"
         );
         cut.follows(&self.second)?;
-        ensure!(
+        anyhow::ensure!(
             cut.actual_commission == self.second.actual_commission,
             "broker commission changed since retained correction"
         );
         normalize_costs(&mut costs);
         check_costs(&self.review, cut, &costs)?;
-        ensure!(
+        anyhow::ensure!(
             costs == self.second_costs,
             "broker costs changed since retained correction"
         );
@@ -191,8 +191,8 @@ impl VerifiedFeeCorrection {
     /// remain in the ledger. An exact retry returns the prior receipts.
     ///
     /// # Errors
-    /// Rejects foreign scope, missing original fills, stale fee predecessors,
-    /// conflicting correction IDs or any failed member of the atomic batch.
+    /// Returns an error if it encounters foreign scope, missing original fills, stale fee
+    /// predecessors, conflicting correction IDs or any failed member of the atomic batch.
     pub fn apply_to_research(
         &self,
         projection: &mut FinancialProjection,
@@ -202,7 +202,7 @@ impl VerifiedFeeCorrection {
         first_sequence: u64,
         expected_revision: u64,
     ) -> anyhow::Result<Vec<FinancialReceipt>> {
-        ensure!(
+        anyhow::ensure!(
             scope.environment == "research"
                 && scope.account == self.review.account
                 && projection.scope() == scope
@@ -251,7 +251,7 @@ impl VerifiedFeeCorrection {
             } else {
                 -quantity
             };
-            ensure!(
+            anyhow::ensure!(
                 original_position == position_id
                     && *instrument == order.instrument()
                     && *treatment == PositionTreatment::Spot
@@ -276,7 +276,7 @@ impl VerifiedFeeCorrection {
                     && fee.instrument == order.instrument()
                     && fee.trade_id == change.trade_id
                 {
-                    ensure!(
+                    anyhow::ensure!(
                         fee.supersedes == latest && fee.previous == current,
                         "research correction chain differs from original fill"
                     );
@@ -284,7 +284,7 @@ impl VerifiedFeeCorrection {
                     current = fee.corrected;
                 }
             }
-            ensure!(
+            anyhow::ensure!(
                 current == change.previous,
                 "research fee predecessor differs from verified prior cost"
             );
@@ -322,7 +322,7 @@ pub(crate) fn validate_fee_only_cut(
 ) -> anyhow::Result<()> {
     let order = &review.original_order;
     let prior = &review.retained_observation;
-    ensure!(
+    anyhow::ensure!(
         review.account == order.account()
             && review.request_id == order.request_id()
             && prior.status.is_terminal()
@@ -356,7 +356,7 @@ fn check_costs(
     let actual = cut
         .actual_commission
         .context("missing actual correction commission")?;
-    ensure!(
+    anyhow::ensure!(
         !costs.operation_id.is_empty() && costs.costs.len() == review.retained_stages.len(),
         "incomplete correction cost coverage"
     );
@@ -368,7 +368,7 @@ fn check_costs(
     let mut total = 0_i128;
 
     for cost in &costs.costs {
-        ensure!(
+        anyhow::ensure!(
             remaining.remove(cost.stage.trade_id.as_str()) == Some(&cost.stage)
                 && cost.commission.currency == actual.currency,
             "correction cost identity or currency mismatch"
@@ -377,7 +377,7 @@ fn check_costs(
             .checked_add(cost.commission.amount_nanos)
             .context("correction fee overflow")?;
     }
-    ensure!(
+    anyhow::ensure!(
         remaining.is_empty() && total == actual.amount_nanos,
         "correction cost total mismatch"
     );
@@ -394,18 +394,18 @@ pub(crate) fn verify_fee_correction(
 ) -> anyhow::Result<VerifiedFeeCorrection> {
     validate_fee_only_cut(&review, &first)?;
     validate_fee_only_cut(&review, &second)?;
-    ensure!(
+    anyhow::ensure!(
         first.observed_at <= second.observed_at && second.observed_at <= verified_at,
         "correction verification clock regressed"
     );
     second.follows(&first)?;
-    ensure!(
+    anyhow::ensure!(
         first.actual_commission == second.actual_commission,
         "actual commission changed between verification cuts"
     );
     normalize_costs(&mut first_costs);
     normalize_costs(&mut second_costs);
-    ensure!(
+    anyhow::ensure!(
         first_costs == second_costs,
         "operation costs changed between verification cuts"
     );
@@ -417,14 +417,14 @@ pub(crate) fn verify_fee_correction(
     check_costs(&review, &review.retained_observation, &original)?;
     check_costs(&review, &first, &first_costs)?;
     check_costs(&review, &second, &second_costs)?;
-    ensure!(
+    anyhow::ensure!(
         original.operation_id == second_costs.operation_id,
         "different broker operation requires explicit correction authority"
     );
 
     match &review.contradiction {
         ExecutionConflictEvidence::Observation(candidate) => {
-            ensure!(
+            anyhow::ensure!(
                 candidate.request_id == review.request_id
                     && candidate.venue_order_id == second.venue_order_id
                     && candidate.status == second.status
@@ -441,7 +441,7 @@ pub(crate) fn verify_fee_correction(
         } => {
             let mut candidate = matched.clone();
             normalize_costs(&mut candidate);
-            ensure!(
+            anyhow::ensure!(
                 *request_id == review.request_id && candidate == second_costs,
                 "fresh costs do not corroborate the quarantined candidate"
             );
@@ -453,7 +453,7 @@ pub(crate) fn verify_fee_correction(
     let mut changes = Vec::new();
 
     for (prior, next) in original.costs.iter().zip(&second_costs.costs) {
-        ensure!(
+        anyhow::ensure!(
             prior.stage == next.stage && prior.commission.currency == next.commission.currency,
             "correction changes original execution identity or fee currency"
         );
@@ -466,7 +466,7 @@ pub(crate) fn verify_fee_correction(
             });
         }
     }
-    ensure!(
+    anyhow::ensure!(
         !changes.is_empty() && changes.len() <= 4096,
         "missing or excessive fee correction changes"
     );

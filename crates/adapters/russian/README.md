@@ -22,10 +22,11 @@ supports minute/hour candles only, with UTC windows and receipt-time ts_init.
 It does not establish point-in-time historical availability or replay completeness.
 
 Sources:
-- https://developer.tbank.ru/invest/intro/developer/protocols/
-- https://developer.tbank.ru/invest/services/quotes/marketdata
-- https://docshub.moex.com/docs/protocols/ISS/developer_guide/getting_started
-- https://www.moex.com/a2920
+
+- <https://developer.tbank.ru/invest/intro/developer/protocols/>
+- <https://developer.tbank.ru/invest/services/quotes/marketdata>
+- <https://docshub.moex.com/docs/protocols/ISS/developer_guide/getting_started>
+- <https://www.moex.com/a2920>
 
 Implementation is original, not a port of third-party C# source.
 Register `MoexDataClientFactory` or `TBankDataClientFactory` from the `data` module in a Rust node; each requires explicit bar mappings and UTC request bounds. There is no implicit default routing, live subscription or execution. HTTP connect opens local request admission only.\n\nRun `cargo test -p nautilus-russian` and `cargo test -p nautilus-russian --no-default-features`.
@@ -35,9 +36,10 @@ The V2 wheel exposes `nautilus_trader.adapters.russian` with `RussianBarMapping`
 
 ## Feature flags
 
+- `extension-module` builds the Python extension.
 - `high-precision` uses the high-precision model types by default.
-- `python` exposes the adapter bindings. `extension-module` builds the Python extension.
 - `production-node` enables the native production cycle example and PostgreSQL cache.
+- `python` exposes the adapter bindings.
 
 ## T-Bank current market data
 
@@ -732,14 +734,14 @@ can continue while the local monitor watches the existing accounts.
 
 - [ ] Confirm an executed variation margin debit for `MXZ6-SPBFUT.MOEX` in the
   unfiltered sandbox operation history. The December 11 restart confirmed
-  a flat account, a RUB 299,778.4125 cash balance and RUB −25 of scheduled
+  a flat account, a RUB 299,778.4125 cash balance and RUB -25 of scheduled
   variation margin. The exchange settlement window is December 14, 2026,
-  20:00–20:30 Moscow time.
+  20:00-20:30 Moscow time.
 - [ ] Confirm a positive execution payout for the retained one-lot
   `SR330CX6-SPBOPT.MOEX` position. The December 11 restart confirmed the
   open lot and a RUB 299,946.323175 cash balance. Expiration is December 16
   at 19:00 Moscow time. The exchange settlement window is December 17,
-  20:00–20:30 Moscow time if the put finishes in the money.
+  20:00-20:30 Moscow time if the put finishes in the money.
 - [ ] Run `reconcile` twice per account in fresh LiveNode processes using the
   original journal and PostgreSQL database. Check the broker posting IDs and
   exact RUB changes, zero positions, and no open orders or cash blocks. Replay

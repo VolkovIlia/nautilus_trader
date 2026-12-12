@@ -23,9 +23,9 @@ use std::{
     rc::Rc,
 };
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_common::{
-    cache::Cache,
+    cache::{Cache, MixedOrderMirrorCheckpoint},
     messages::execution::{
         CancelOrder, SubmitOrder,
         bond::{BondCommandClock, BondCommandLane},
@@ -34,28 +34,31 @@ use nautilus_common::{
 };
 use nautilus_core::UnixNanos;
 use nautilus_execution::matching_engine::bond::{
-    BondReplayDepth, preview_cash_futures_liquidation, preview_reserved_futures_slice,
+    BondDepthCheckpoint, BondReplayDepth, preview_cash_futures_liquidation,
+    preview_reserved_futures_slice,
 };
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Data, OrderBookDelta},
-    enums::{InstrumentClass, OptionPremiumStyle},
+    enums::{InstrumentClass, OptionPremiumStyle, OrderSide, OrderStatus},
     events::OrderEventAny,
     financial::{
-        CashAuthority, CashOrderIntent, CashReason, DatedTerms, ExactMoney, FinancialAction,
-        FinancialEvent, FinancialProjection, FinancialScope, FuturesCashMarginStatus,
-        FuturesClearingSchedule, FuturesClearingSession, FuturesOrderIntent,
-        FuturesOrderReservations, FxMarginMark, PositionTreatment, PublishedBondQuote,
-        QuantityUnit, QuoteConvention, Side, TerminalSettlement, TermsBook, VariationFormula,
+        CashAuthority, CashOrderIntent, CashReason, ClearingCheckpoint, DatedTerms, DeliveryTarget,
+        ExactMoney, FinancialAction, FinancialEvent, FinancialPosition, FinancialProjection,
+        FinancialScope, FuturesCashMarginStatus, FuturesClearingSchedule, FuturesClearingSession,
+        FuturesOrderIntent, FuturesOrderReservations, FxMarginMark, OptionKind, PositionTreatment,
+        PublishedBondQuote, QuantityUnit, QuoteConvention, RecoveryHead, RightKind, Side,
+        TerminalSettlement, TermsBook, VariationFormula,
     },
-    identifiers::{AccountId, InstrumentId, Venue},
-    instruments::{Instrument, InstrumentAny},
+    identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue},
+    instruments::{Bond, Instrument, InstrumentAny},
     orders::Order,
     types::{Currency, Money},
 };
 use nautilus_portfolio::{
     Portfolio,
     mixed::{MixedAccountSnapshot, MixedMark, value_account},
+    mixed_performance::MixedPerformance,
 };
 use nautilus_risk::engine::RiskEngine;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
@@ -121,7 +124,7 @@ pub enum MixedRuntimeTreatment {
     Futures(VariationFormula),
     Cash(PositionTreatment),
     Bond {
-        bond: nautilus_model::instruments::Bond,
+        bond: Bond,
         limit: PublishedBondQuote,
         source_sha256: String,
     },
@@ -163,7 +166,7 @@ pub enum MixedCashExpiryContract {
     },
     EuropeanOption {
         treatment: PositionTreatment,
-        kind: nautilus_model::financial::OptionKind,
+        kind: OptionKind,
         strike: Decimal,
         settlement_price: Decimal,
         units_per_contract: Decimal,
@@ -176,7 +179,7 @@ impl MixedCashExpiry {
     fn instruction(
         &self,
         id: &str,
-        position: &nautilus_model::financial::FinancialPosition,
+        position: &FinancialPosition,
     ) -> anyhow::Result<TerminalSettlement> {
         use nautilus_model::financial::{
             ExerciseAction, ExerciseStyle, OptionKind, SettlementMode, TerminalContract,
@@ -186,7 +189,7 @@ impl MixedCashExpiry {
                 formula,
                 settlement_price,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     position.treatment() == PositionTreatment::Futures(*formula),
                     "expiry formula mismatch"
                 );
@@ -204,7 +207,7 @@ impl MixedCashExpiry {
                 underlying_point_value,
                 exercise_fee_per_contract,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     position.treatment() == *treatment,
                     "expiry option treatment mismatch"
                 );
@@ -305,7 +308,7 @@ pub struct MixedFxLiquidationBid {
 
 impl MixedFxLiquidationBid {
     fn validate(&self, rub: Currency) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             !self.id.is_empty()
                 && self.id.len() <= 256
                 && self.id.trim() == self.id
@@ -325,7 +328,7 @@ impl MixedFxLiquidationBid {
             "invalid mixed FX liquidation bid"
         );
         let gross = self.lot.convert_at_rate(rub, self.rub_per_unit)?;
-        ensure!(
+        anyhow::ensure!(
             gross.amount_nanos > self.commission_per_lot.amount_nanos,
             "uneconomic FX bid"
         );
@@ -663,9 +666,9 @@ impl HistoricalMixedReplayConfig {
     /// Decode the versioned RUB configuration without changing engine state.
     ///
     /// # Errors
-    /// Rejects unsupported versions or invalid opening capital strings.
+    /// Returns an error if it encounters unsupported versions or invalid opening capital strings.
     pub fn into_config(self) -> anyhow::Result<MixedReplayConfig> {
-        ensure!(
+        anyhow::ensure!(
             self.schema == "nautilus-historical-mixed-replay/v1",
             "unsupported historical mixed replay schema"
         );
@@ -673,7 +676,7 @@ impl HistoricalMixedReplayConfig {
             .opening_cash_nanos
             .parse::<i128>()
             .context("invalid mixed opening_cash_nanos integer string")?;
-        ensure!(
+        anyhow::ensure!(
             amount_nanos > 0 && amount_nanos.to_string() == self.opening_cash_nanos,
             "opening_cash_nanos must be a canonical positive integer string"
         );
@@ -719,15 +722,15 @@ pub struct MixedStrategyInstrument {
 pub struct MixedStrategyReplayConfig {
     pub schema: String,
     pub historical: HistoricalMixedReplayConfig,
-    pub strategy_id: nautilus_model::identifiers::StrategyId,
-    pub client_id: Option<nautilus_model::identifiers::ClientId>,
+    pub strategy_id: StrategyId,
+    pub client_id: Option<ClientId>,
     pub instruments: Vec<MixedStrategyInstrument>,
 }
 
 #[derive(Debug)]
 pub(crate) struct MixedStrategyEvidence {
     policies: BTreeMap<InstrumentId, (MixedStrategyInstrumentTreatment, MixedAutoMatchPolicy)>,
-    bonds: BTreeMap<InstrumentId, nautilus_model::instruments::Bond>,
+    bonds: BTreeMap<InstrumentId, Bond>,
     settlements: BTreeMap<(InstrumentId, UnixNanos), MixedBondSettlementEvidence>,
 }
 
@@ -736,7 +739,7 @@ impl MixedStrategyReplayConfig {
         self,
         definitions: &[InstrumentAny],
     ) -> anyhow::Result<(MixedReplayConfig, MixedStrategyEvidence)> {
-        ensure!(
+        anyhow::ensure!(
             self.schema == "nautilus-mixed-strategy-replay/v1"
                 && !definitions.is_empty()
                 && definitions.len() <= 4096
@@ -754,13 +757,13 @@ impl MixedStrategyReplayConfig {
                     markets.insert(delta.instrument_id);
                 }
                 MixedReplayAction::EnableAutoMatch(policy) => {
-                    ensure!(
+                    anyhow::ensure!(
                         fees.insert(policy.instrument, policy.clone()).is_none(),
                         "duplicate mixed strategy fee policy"
                     );
                 }
                 MixedReplayAction::BondSettlementEvidence(evidence) => {
-                    ensure!(
+                    anyhow::ensure!(
                         settlements
                             .insert((evidence.instrument, evidence.trade_at), evidence.clone())
                             .is_none(),
@@ -793,7 +796,7 @@ impl MixedStrategyReplayConfig {
             .map(|rule| (rule.instrument, rule.treatment))
             .collect();
         let ids: BTreeSet<_> = definitions.iter().map(Instrument::id).collect();
-        ensure!(
+        anyhow::ensure!(
             ids.len() == definitions.len()
                 && rules.len() == ids.len()
                 && markets == ids
@@ -810,7 +813,7 @@ impl MixedStrategyReplayConfig {
                 .remove(&id)
                 .context("missing mixed strategy fee policy")?;
             let currency = definition.settlement_currency();
-            ensure!(
+            anyhow::ensure!(
                 id.venue == config.venue
                     && fee.fee_per_unit.currency == currency
                     && (currency == config.opening.currency
@@ -825,17 +828,17 @@ impl MixedStrategyReplayConfig {
                 MixedStrategyInstrumentTreatment::Futures(_) => InstrumentClass::Future,
                 MixedStrategyInstrumentTreatment::Bond => InstrumentClass::Bond,
             };
-            ensure!(
+            anyhow::ensure!(
                 definition.instrument_class() == expected,
                 "mixed strategy treatment differs from native definition"
             );
 
             match treatment {
-                MixedStrategyInstrumentTreatment::PremiumOption => ensure!(
+                MixedStrategyInstrumentTreatment::PremiumOption => anyhow::ensure!(
                     definition.premium_style() == Some(OptionPremiumStyle::Upfront),
                     "premium option requires explicit upfront premium style"
                 ),
-                MixedStrategyInstrumentTreatment::MarginedOption(_) => ensure!(
+                MixedStrategyInstrumentTreatment::MarginedOption(_) => anyhow::ensure!(
                     definition.premium_style() == Some(OptionPremiumStyle::FuturesStyle),
                     "margined option requires explicit futures-style premium"
                 ),
@@ -843,13 +846,13 @@ impl MixedStrategyReplayConfig {
             }
 
             if let InstrumentAny::Bond(bond) = definition {
-                ensure!(
+                anyhow::ensure!(
                     settlements.keys().any(|(instrument, _)| *instrument == id),
                     "mixed strategy bond requires published settlement evidence"
                 );
                 bonds.insert(id, bond.clone());
             }
-            ensure!(
+            anyhow::ensure!(
                 config
                     .terms
                     .iter()
@@ -880,13 +883,13 @@ impl MixedStrategyReplayConfig {
             );
             policies.insert(id, (treatment, fee));
         }
-        ensure!(
+        anyhow::ensure!(
             settlements.keys().all(|(id, _)| bonds.contains_key(id)),
             "bond settlement evidence supplied for non-bond strategy instrument"
         );
 
         for mark in config.clearing.iter().flat_map(|session| &session.marks) {
-            ensure!(
+            anyhow::ensure!(
                 matches!(rules.get(&mark.instrument),
                 Some(MixedStrategyInstrumentTreatment::Futures(formula) | MixedStrategyInstrumentTreatment::MarginedOption(formula))
                     if *formula == mark.formula),
@@ -914,9 +917,9 @@ impl MixedStrategyEvidence {
             .policies
             .get(&command.instrument_id)
             .context("unregistered mixed strategy instrument")?;
-        ensure!(policy.at <= at, "mixed strategy fee policy not yet visible");
+        anyhow::ensure!(policy.at <= at, "mixed strategy fee policy not yet visible");
         let quantity = command.order_init.quantity.as_decimal();
-        ensure!(
+        anyhow::ensure!(
             quantity > Decimal::ZERO && quantity.fract().is_zero(),
             "mixed strategy requires positive whole native units"
         );
@@ -947,7 +950,7 @@ impl MixedStrategyEvidence {
                     .settlements
                     .get(&(command.instrument_id, at))
                     .context("missing point-in-time bond settlement publication")?;
-                ensure!(
+                anyhow::ensure!(
                     evidence.available_at <= at,
                     "future bond settlement publication"
                 );
@@ -988,10 +991,9 @@ impl MixedRunReport {
     /// observations but do not claim a successful full-run statistic.
     ///
     /// # Errors
-    /// Rejects inconsistent sample scope, revisions or equity observations.
-    pub fn performance(
-        &self,
-    ) -> anyhow::Result<Option<nautilus_portfolio::mixed_performance::MixedPerformance>> {
+    /// Returns an error if it encounters inconsistent sample scope, revisions or equity
+    /// observations.
+    pub fn performance(&self) -> anyhow::Result<Option<MixedPerformance>> {
         use nautilus_portfolio::mixed_performance::{EquityObservation, analyze};
 
         if !self.complete || self.failed || self.cash_default_nanos.is_some() {
@@ -1001,7 +1003,7 @@ impl MixedRunReport {
             .samples
             .first()
             .context("missing mixed opening sample")?;
-        ensure!(
+        anyhow::ensure!(
             first.revision == 0
                 && self
                     .samples
@@ -1060,8 +1062,8 @@ struct MixedCoreCheckpoint {
     financial: Vec<u8>,
     financial_digest: String,
     revision: u64,
-    clearing: nautilus_model::financial::ClearingCheckpoint,
-    depth: BTreeMap<InstrumentId, nautilus_execution::matching_engine::bond::BondDepthCheckpoint>,
+    clearing: ClearingCheckpoint,
+    depth: BTreeMap<InstrumentId, BondDepthCheckpoint>,
     next_action: usize,
     split_clocks: BTreeMap<InstrumentId, UnixNanos>,
     auto_match: BTreeMap<InstrumentId, MixedAutoMatchPolicy>,
@@ -1086,7 +1088,7 @@ struct MixedRuntimeCheckpoint {
     core_digest: String,
     revision: u64,
     at: UnixNanos,
-    orders: Vec<nautilus_common::cache::MixedOrderMirrorCheckpoint>,
+    orders: Vec<MixedOrderMirrorCheckpoint>,
 }
 
 type MixedRuntimeCache = (Rc<RefCell<Cache>>, Vec<InstrumentId>);
@@ -1135,19 +1137,14 @@ pub struct DatedMixedModule {
     published: Cell<usize>,
     publishing: Cell<bool>,
     #[cfg(unix)]
-    recovery: RefCell<
-        Option<(
-            std::path::PathBuf,
-            Option<nautilus_model::financial::RecoveryHead>,
-        )>,
-    >,
+    recovery: RefCell<Option<(std::path::PathBuf, Option<RecoveryHead>)>>,
     #[cfg(unix)]
     core_head: RefCell<Option<MixedCoreHead>>,
 }
 // Automatic matching fees are quoted per whole native unit. Reject a
 // fractional slice instead of truncating it and understating the fee.
 fn whole_native_units(quantity: Decimal) -> anyhow::Result<i128> {
-    ensure!(
+    anyhow::ensure!(
         quantity > Decimal::ZERO && quantity.fract().is_zero(),
         "automatic matching requires positive whole native units"
     );
@@ -1162,12 +1159,12 @@ fn native(value: ExactMoney) -> anyhow::Result<Money> {
         .mantissa()
         .checked_mul(10_i128.pow(9 - decimal.scale()))
         .context("mixed wallet nanounit overflow")?;
-    ensure!(
+    anyhow::ensure!(
         nanos == value.amount_nanos,
         "inexact mixed wallet conversion"
     );
     let money = Money::from_decimal_exact(decimal, value.currency)?;
-    ensure!(money.as_decimal() == decimal, "inexact mixed wallet amount");
+    anyhow::ensure!(money.as_decimal() == decimal, "inexact mixed wallet amount");
     Ok(money)
 }
 impl State {
@@ -1191,14 +1188,14 @@ impl DatedMixedModule {
     /// Build a bounded replay, preserving input order at equal timestamps.
     ///
     /// # Errors
-    /// Rejects invalid clocks, currency, scope, opening funds or terms.
+    /// Returns an error if it encounters invalid clocks, currency, scope, opening funds or terms.
     pub fn new(mut config: MixedReplayConfig) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             config.opening.currency.code.as_str() == "RUB" && config.opening.amount_nanos > 0,
             "mixed replay requires positive RUB opening capital"
         );
         native(config.opening)?;
-        ensure!(
+        anyhow::ensure!(
             config.actions.len() <= 100_000
                 && config.samples.len() <= 10_000
                 && config.terms.len() <= 100_000
@@ -1209,7 +1206,7 @@ impl DatedMixedModule {
                     .all(|sample| sample.marks.len() <= 4096),
             "mixed replay capacity exceeded"
         );
-        ensure!(
+        anyhow::ensure!(
             config
                 .terms
                 .iter()
@@ -1218,7 +1215,7 @@ impl DatedMixedModule {
                         || matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit))),
             "mixed replay foreign settlement is limited to cash securities"
         );
-        ensure!(
+        anyhow::ensure!(
             !config.actions.iter().any(|action| matches!(
                 action,
                 MixedReplayAction::DividendPayment { .. }
@@ -1284,7 +1281,7 @@ impl DatedMixedModule {
                 } => (dividend, Some(withholding.clone())),
                 _ => continue,
             };
-            ensure!(
+            anyhow::ensure!(
                 dividend_ids.insert(dividend.claim_id.clone())
                     && dividend_cutoffs.insert((
                         dividend.instrument,
@@ -1298,7 +1295,7 @@ impl DatedMixedModule {
                 withholding,
             });
         }
-        ensure!(
+        anyhow::ensure!(
             config.actions.len() + payments.len() <= 100_000,
             "mixed dividend schedule capacity exceeded"
         );
@@ -1323,7 +1320,7 @@ impl DatedMixedModule {
             )
         });
         config.samples.sort_by_key(|sample| sample.at);
-        ensure!(
+        anyhow::ensure!(
             config
                 .samples
                 .windows(2)
@@ -1348,7 +1345,7 @@ impl DatedMixedModule {
                 }
             })
             .collect();
-        ensure!(
+        anyhow::ensure!(
             market_instruments.len() <= 4096
                 && market_instruments.iter().all(|id| id.venue == config.venue
                     && config.terms.iter().any(|terms| terms.instrument == *id)),
@@ -1375,12 +1372,12 @@ impl DatedMixedModule {
         for action in &config.actions {
             deadlines.insert(action.at());
             if let MixedReplayAction::EnableMarginControl(_) = action {
-                ensure!(!margin_policy_seen, "duplicate mixed margin control policy");
+                anyhow::ensure!(!margin_policy_seen, "duplicate mixed margin control policy");
                 margin_policy_seen = true;
             }
 
             if let MixedReplayAction::EnableAutoMatch(policy) = action {
-                ensure!(
+                anyhow::ensure!(
                     market_instruments.contains(&policy.instrument)
                         && automatic.insert(policy.instrument)
                         && config
@@ -1405,7 +1402,7 @@ impl DatedMixedModule {
 
             if let MixedReplayAction::FxLiquidationBid(bid) = action {
                 bid.validate(config.opening.currency)?;
-                ensure!(
+                anyhow::ensure!(
                     fx_bid_ids.insert(bid.id.clone()),
                     "duplicate mixed FX liquidation bid"
                 );
@@ -1414,7 +1411,7 @@ impl DatedMixedModule {
 
             if let MixedReplayAction::FxMarginMark(mark) = action {
                 mark.validate(config.opening.currency)?;
-                ensure!(
+                anyhow::ensure!(
                     fx_margin_publications.insert((mark.currency.code.as_str(), mark.available_at)),
                     "duplicate mixed FX collateral publication"
                 );
@@ -1425,7 +1422,7 @@ impl DatedMixedModule {
             }
 
             if let MixedReplayAction::FxConversion(conversion) = action {
-                ensure!(
+                anyhow::ensure!(
                     !conversion.id.is_empty()
                         && conversion.id.len() <= 256
                         && conversion.id.trim() == conversion.id
@@ -1455,7 +1452,7 @@ impl DatedMixedModule {
             }
 
             if let MixedReplayAction::CashExpiry(expiry) = action {
-                ensure!(
+                anyhow::ensure!(
                     expiry.instrument.venue == config.venue
                         && !expiry.available_at.is_zero()
                         && expiry.available_at <= expiry.at
@@ -1475,7 +1472,7 @@ impl DatedMixedModule {
                     ..
                 } = &expiry.contract
                 {
-                    ensure!(
+                    anyhow::ensure!(
                         matches!(
                             treatment,
                             PositionTreatment::PremiumOption | PositionTreatment::MarginedOption(_)
@@ -1491,7 +1488,7 @@ impl DatedMixedModule {
 
             if let MixedReplayAction::SettleDerivative(settlement) = action {
                 let i = &settlement.instruction;
-                ensure!(
+                anyhow::ensure!(
                     i.instrument.venue == config.venue
                         && !settlement.available_at.is_zero()
                         && settlement.available_at <= settlement.at
@@ -1506,10 +1503,10 @@ impl DatedMixedModule {
                     "invalid or duplicate mixed terminal publication"
                 );
 
-                if let Some(nautilus_model::financial::DeliveryTarget::Currency { currency }) =
+                if let Some(DeliveryTarget::Currency { currency }) =
                     i.delivery.as_ref().map(|delivery| &delivery.target)
                 {
-                    ensure!(
+                    anyhow::ensure!(
                         *currency != config.opening.currency,
                         "foreign delivery cannot target RUB"
                     );
@@ -1518,7 +1515,7 @@ impl DatedMixedModule {
             }
 
             if let MixedReplayAction::BondSettlementEvidence(evidence) = action {
-                ensure!(
+                anyhow::ensure!(
                     market_instruments.contains(&evidence.instrument)
                         && bond_publications.insert((evidence.instrument, evidence.trade_at))
                         && !evidence.available_at.is_zero()
@@ -1539,7 +1536,7 @@ impl DatedMixedModule {
             }
 
             if let MixedReplayAction::ReserveCash(order) = action {
-                ensure!(
+                anyhow::ensure!(
                     order.instrument.venue == config.venue && order.at < order.expires_at,
                     "invalid mixed cash order venue or expiry"
                 );
@@ -1552,11 +1549,11 @@ impl DatedMixedModule {
             | MixedReplayAction::MatchBond { event, .. }
             | MixedReplayAction::MatchCash { event, .. } = action
             {
-                ensure!(
+                anyhow::ensure!(
                     event.scope == scope && event.effective_at == event.available_at,
                     "mixed event scope or availability mismatch"
                 );
-                ensure!(
+                anyhow::ensure!(
                     !matches!(
                         &event.action,
                         FinancialAction::ExternalCash {
@@ -1577,7 +1574,7 @@ impl DatedMixedModule {
             }
 
             if let MixedReplayAction::Reserve(order) = action {
-                ensure!(
+                anyhow::ensure!(
                     order.instrument.venue == config.venue && order.at < order.expires_at,
                     "invalid mixed order venue or expiry"
                 );
@@ -1585,7 +1582,7 @@ impl DatedMixedModule {
         }
         deadlines.extend(config.clearing.iter().map(|session| session.at));
         deadlines.extend(config.samples.iter().map(|sample| sample.at));
-        ensure!(
+        anyhow::ensure!(
             deadlines.len() <= 10_000 && deadlines.iter().all(|at| !at.is_zero()),
             "invalid mixed deadline inventory"
         );
@@ -1612,9 +1609,9 @@ impl DatedMixedModule {
                         .context("unknown attached coupon terms")?;
                     let terms = book.resolve(e.instrument, e.record_at, coupon.available_at)?;
                     let accrual = e.accrual.context("missing coupon accrual publication")?;
-                    ensure!(
+                    anyhow::ensure!(
                         e.instrument.venue == config.venue
-                            && e.kind == nautilus_model::financial::RightKind::Coupon
+                            && e.kind == RightKind::Coupon
                             && !coupon.available_at.is_zero()
                             && coupon.available_at <= e.record_at
                             && e.record_at == e.ex_at
@@ -1651,7 +1648,7 @@ impl DatedMixedModule {
                     );
                 }
                 MixedReplayAction::CorporateResolution(resolution) => {
-                    ensure!(
+                    anyhow::ensure!(
                         resolution.origin.at() < resolution.at
                             && resolution
                                 .next_payment_at
@@ -1674,14 +1671,13 @@ impl DatedMixedModule {
                 MixedReplayAction::SecurityExchange(exchange) => {
                     let old = book.resolve(exchange.source, exchange.at, exchange.available_at)?;
                     let new = book.resolve(exchange.target, exchange.at, exchange.available_at)?;
-                    let (quantity, residual) =
-                        nautilus_model::financial::FinancialPosition::stock_split_title(
-                            exchange.source_quantity,
-                            exchange.numerator,
-                            exchange.denominator,
-                            new.money.quantity_increment,
-                        )?;
-                    ensure!(
+                    let (quantity, residual) = FinancialPosition::stock_split_title(
+                        exchange.source_quantity,
+                        exchange.numerator,
+                        exchange.denominator,
+                        new.money.quantity_increment,
+                    )?;
+                    anyhow::ensure!(
                         exchange.source != exchange.target
                             && exchange.source.venue == config.venue
                             && exchange.target.venue == config.venue
@@ -1712,7 +1708,7 @@ impl DatedMixedModule {
                     );
 
                     if let Some((paid, basis)) = exchange.compensation {
-                        ensure!(
+                        anyhow::ensure!(
                             paid.currency == old.money.currency
                                 && basis.currency == old.money.currency
                                 && paid.amount_nanos > 0
@@ -1724,7 +1720,7 @@ impl DatedMixedModule {
                     }
 
                     if let Some(payment) = &exchange.deferred_payment {
-                        ensure!(
+                        anyhow::ensure!(
                             exchange.compensation.is_some()
                                 && payment.at > exchange.at
                                 && payment.source_sha256.len() == 64
@@ -1742,7 +1738,7 @@ impl DatedMixedModule {
                         buyback.settlement_at,
                         buyback.available_at,
                     )?;
-                    ensure!(
+                    anyhow::ensure!(
                         buyback.instrument.venue == config.venue
                             && !buyback.offer_id.is_empty()
                             && buyback.offer_id.len() <= 460
@@ -1809,7 +1805,7 @@ impl DatedMixedModule {
                         principal.effective_at,
                         principal.available_at,
                     )?;
-                    ensure!(
+                    anyhow::ensure!(
                         principal.instrument.venue == config.venue
                             && !principal.available_at.is_zero()
                             && principal.available_at <= principal.effective_at
@@ -1845,13 +1841,13 @@ impl DatedMixedModule {
                         "invalid or duplicate mixed bond principal publication"
                     );
                     let mut ids = BTreeSet::new();
-                    ensure!(
+                    anyhow::ensure!(
                         principal.payments.len() <= 4096,
                         "principal payment inventory capacity exceeded"
                     );
 
                     for (id, payment) in &principal.payments {
-                        ensure!(
+                        anyhow::ensure!(
                             !id.is_empty()
                                 && ids.insert(id)
                                 && payment.currency == config.opening.currency
@@ -1862,7 +1858,7 @@ impl DatedMixedModule {
                     }
 
                     if let MixedReplayAction::DeferredBondPrincipal { payment, .. } = action {
-                        ensure!(
+                        anyhow::ensure!(
                             payment.at > principal.effective_at
                                 && !principal.payments.is_empty()
                                 && principal
@@ -1883,7 +1879,7 @@ impl DatedMixedModule {
                         .get(&split.previous_terms_id)
                         .context("missing split predecessor")?;
                     let terms = book.resolve(split.instrument, split.at, split.available_at)?;
-                    ensure!(
+                    anyhow::ensure!(
                         split.instrument.venue == config.venue
                             && !split.available_at.is_zero()
                             && split.available_at <= split.at
@@ -1904,13 +1900,13 @@ impl DatedMixedModule {
                             && matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit),
                         "invalid or duplicate mixed stock split publication"
                     );
-                    ensure!(
+                    anyhow::ensure!(
                         split.cash_in_lieu.len() <= 4096,
                         "stock split compensation capacity exceeded"
                     );
 
                     for payment in split.cash_in_lieu.values() {
-                        ensure!(
+                        anyhow::ensure!(
                             payment.currency == terms.money.currency && payment.amount_nanos >= 0,
                             "invalid stock split compensation currency or amount"
                         );
@@ -1925,7 +1921,7 @@ impl DatedMixedModule {
                             },
                             |sum, money| sum.checked_add(*money),
                         )?;
-                        ensure!(
+                        anyhow::ensure!(
                             amount.amount_nanos > 0
                                 && payment.at > split.at
                                 && payment.source_sha256.len() == 64
@@ -1954,7 +1950,7 @@ impl DatedMixedModule {
                         )?
                         .money
                         .currency;
-                    ensure!(
+                    anyhow::ensure!(
                         !withholding.available_at.is_zero()
                             && withholding.available_at <= dividend.payment_at
                             && withholding.tax.currency == currency
@@ -1973,7 +1969,7 @@ impl DatedMixedModule {
 
             if let MixedReplayAction::CashExpiry(expiry) = action {
                 let terms = book.resolve(expiry.instrument, expiry.at, expiry.available_at)?;
-                ensure!(
+                anyhow::ensure!(
                     terms.id == expiry.terms_id
                         && terms.source_sha256 == expiry.source_sha256
                         && book.resolve(expiry.instrument, expiry.at, expiry.at)?.id == terms.id,
@@ -1995,7 +1991,7 @@ impl DatedMixedModule {
             if let MixedReplayAction::SettleDerivative(settlement) = action {
                 let i = &settlement.instruction;
                 let visible = book.resolve(i.instrument, settlement.at, settlement.available_at)?;
-                ensure!(
+                anyhow::ensure!(
                     visible.id == i.terms_id
                         && visible.source_sha256 == settlement.source_sha256
                         && book.resolve(i.instrument, settlement.at, settlement.at)?.id
@@ -2010,18 +2006,18 @@ impl DatedMixedModule {
                     evidence.settlement_at,
                     evidence.available_at,
                 )?;
-                ensure!(
+                anyhow::ensure!(
                     terms.id == evidence.terms_id
                         && matches!(terms.money.quotation, QuoteConvention::CleanPercent { .. }),
                     "mixed bond settlement publication differs from visible terms"
                 );
             }
         }
-        ensure!(
+        anyhow::ensure!(
             coupon_cutoffs.is_disjoint(&principal_cutoffs),
             "coupon and principal require distinct terms boundaries"
         );
-        ensure!(
+        anyhow::ensure!(
             foreign_currencies.len() <= 32,
             "mixed foreign wallet capacity exceeded"
         );
@@ -2090,14 +2086,15 @@ impl DatedMixedModule {
     /// A native strategy runtime still requires a separate recovery protocol.
     ///
     /// # Errors
-    /// Rejects an already opened replay or a directory with an existing head.
+    /// Returns an error if it encounters an already opened replay or a directory with an existing
+    /// head.
     #[cfg(unix)]
     pub fn enable_financial_checkpoints(
         &self,
         directory: std::path::PathBuf,
     ) -> anyhow::Result<()> {
         let state = self.state.borrow();
-        ensure!(
+        anyhow::ensure!(
             !state.opened
                 && !state.failed
                 && state.pending.is_none()
@@ -2106,7 +2103,7 @@ impl DatedMixedModule {
                 && directory.is_dir(),
             "invalid mixed recovery configuration"
         );
-        ensure!(
+        anyhow::ensure!(
             FuturesOrderReservations::read_recovery_head(&directory)?.is_none()
                 && Self::read_core_head(&directory)?.is_none(),
             "mixed checkpoint directory already contains a recovery head"
@@ -2190,11 +2187,12 @@ impl DatedMixedModule {
     /// This does not capture strategy state or native caches.
     ///
     /// # Errors
-    /// Rejects unacknowledged or incomplete boundaries and oversized packages.
+    /// Returns an error if it encounters unacknowledged or incomplete boundaries and oversized
+    /// packages.
     pub fn capture_core_checkpoint(&self, at: UnixNanos) -> anyhow::Result<(Vec<u8>, String)> {
         let state = self.state.borrow();
         let ledger = &state.committed;
-        ensure!(
+        anyhow::ensure!(
             state.opened
                 && !state.failed
                 && state.pending.is_none()
@@ -2254,7 +2252,7 @@ impl DatedMixedModule {
             next_sample,
         };
         let bytes = serde_json::to_vec(&checkpoint)?;
-        ensure!(
+        anyhow::ensure!(
             bytes.len() <= 768 * 1024 * 1024,
             "mixed core checkpoint too large"
         );
@@ -2266,7 +2264,8 @@ impl DatedMixedModule {
     /// simulation. Full resume additionally requires runtime and report state.
     ///
     /// # Errors
-    /// Rejects invalid commitments, configuration, clocks or owner states.
+    /// Returns an error if it encounters invalid commitments, configuration, clocks or owner
+    /// states.
     pub fn verify_core_checkpoint(
         &self,
         bytes: &[u8],
@@ -2285,13 +2284,13 @@ impl DatedMixedModule {
         expected_revision: u64,
         at: UnixNanos,
     ) -> anyhow::Result<(Ledger, Vec<MixedAccountSnapshot>, usize, usize)> {
-        ensure!(
+        anyhow::ensure!(
             bytes.len() <= 768 * 1024 * 1024
                 && blake3::hash(bytes).to_hex().as_str() == expected_digest,
             "mixed core checkpoint size or digest mismatch"
         );
         let checkpoint: MixedCoreCheckpoint = serde_json::from_slice(bytes)?;
-        ensure!(
+        anyhow::ensure!(
             checkpoint.version == 3
                 && checkpoint.at == at
                 && checkpoint.revision == expected_revision
@@ -2305,7 +2304,7 @@ impl DatedMixedModule {
                     .eq(self.market_instruments.iter().copied()),
             "mixed core checkpoint configuration or cursor mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             checkpoint.published <= checkpoint.notifications.len()
                 && checkpoint
                     .notifications
@@ -2372,7 +2371,7 @@ impl DatedMixedModule {
                 _ => {}
             }
         }
-        ensure!(
+        anyhow::ensure!(
             serde_json::to_vec(&checkpoint.auto_match)? == serde_json::to_vec(&policies)?
                 && serde_json::to_vec(&checkpoint.margin_policy)? == serde_json::to_vec(&margin)?
                 && checkpoint
@@ -2387,7 +2386,7 @@ impl DatedMixedModule {
 
         for (id, publication) in &checkpoint.bond_evidence {
             let expected = evidence.get(id).context("unknown restored bond evidence")?;
-            ensure!(
+            anyhow::ensure!(
                 serde_json::to_vec(publication)? == serde_json::to_vec(expected)?,
                 "restored bond evidence differs from configuration"
             );
@@ -2399,7 +2398,7 @@ impl DatedMixedModule {
             expected_revision,
             at,
         )?;
-        ensure!(
+        anyhow::ensure!(
             book.ordered_versions() == self.book.ordered_versions(),
             "mixed core checkpoint terms mismatch"
         );
@@ -2445,7 +2444,7 @@ impl DatedMixedModule {
             margin_calls: checkpoint.margin_calls,
             fx_margin_clock: checkpoint.fx_margin_clock,
         };
-        ensure!(
+        anyhow::ensure!(
             self.next_boundary(&ledger).is_none_or(|next| next > at),
             "restored mixed core has an overdue boundary"
         );
@@ -2466,11 +2465,12 @@ impl DatedMixedModule {
     /// memory and native account restoration remain separate responsibilities.
     ///
     /// # Errors
-    /// Rejects incomplete boundaries, missing cache or unpublished events.
+    /// Returns an error if it encounters incomplete boundaries, missing cache or unpublished
+    /// events.
     pub fn capture_runtime_checkpoint(&self, at: UnixNanos) -> anyhow::Result<(Vec<u8>, String)> {
         let (core, core_digest) = self.capture_core_checkpoint(at)?;
         let state = self.state.borrow();
-        ensure!(
+        anyhow::ensure!(
             self.published.get() == state.committed.notifications.len(),
             "mixed runtime has unpublished notifications"
         );
@@ -2489,7 +2489,7 @@ impl DatedMixedModule {
             orders,
         };
         let bytes = serde_json::to_vec(&package)?;
-        ensure!(
+        anyhow::ensure!(
             bytes.len() <= 1024 * 1024 * 1024,
             "mixed runtime checkpoint too large"
         );
@@ -2500,7 +2500,7 @@ impl DatedMixedModule {
     fn validate_runtime_mirrors(
         &self,
         ledger: &Ledger,
-        mirrors: &[nautilus_common::cache::MixedOrderMirrorCheckpoint],
+        mirrors: &[MixedOrderMirrorCheckpoint],
     ) -> anyhow::Result<()> {
         use nautilus_model::orders::OrderAny;
         let mut active = BTreeSet::new();
@@ -2509,7 +2509,7 @@ impl DatedMixedModule {
         for mirror in mirrors {
             let order = OrderAny::from_events(mirror.events.clone())?;
             let id = order.client_order_id().to_string();
-            ensure!(
+            anyhow::ensure!(
                 seen.insert(id.clone())
                     && order.account_id() == Some(self.account)
                     && self.market_instruments.contains(&order.instrument_id()),
@@ -2521,14 +2521,14 @@ impl DatedMixedModule {
                     .runtime_orders
                     .get(&id)
                     .context("missing active runtime reservation")?;
-                ensure!(
+                anyhow::ensure!(
                     intent.instrument == order.instrument_id(),
                     "mixed runtime instrument mismatch"
                 );
                 active.insert(id);
             }
         }
-        ensure!(
+        anyhow::ensure!(
             active.iter().eq(ledger.runtime_orders.keys()),
             "mixed runtime active mirror set differs from reservations"
         );
@@ -2538,7 +2538,7 @@ impl DatedMixedModule {
     /// Verify a native runtime package without mutating either owner.
     ///
     /// # Errors
-    /// Rejects corrupted packages and inconsistent order mirrors.
+    /// Returns an error if it encounters corrupted packages and inconsistent order mirrors.
     pub fn verify_runtime_checkpoint(
         &self,
         bytes: &[u8],
@@ -2563,18 +2563,18 @@ impl DatedMixedModule {
         usize,
         usize,
     )> {
-        ensure!(
+        anyhow::ensure!(
             bytes.len() <= 1024 * 1024 * 1024 && blake3::hash(bytes).to_hex().as_str() == digest,
             "mixed runtime checkpoint digest or size mismatch"
         );
         let package: MixedRuntimeCheckpoint = serde_json::from_slice(bytes)?;
-        ensure!(
+        anyhow::ensure!(
             package.version == 1 && package.revision == revision && package.at == at,
             "mixed runtime checkpoint metadata mismatch"
         );
         let (ledger, samples, next_sample, published) =
             self.decode_core_checkpoint(&package.core, &package.core_digest, revision, at)?;
-        ensure!(
+        anyhow::ensure!(
             published == ledger.notifications.len(),
             "unpublished recovered notifications"
         );
@@ -2587,7 +2587,8 @@ impl DatedMixedModule {
     /// no cache, financial owner or native account is mutated.
     ///
     /// # Errors
-    /// Rejects invalid packages, nonfresh modules and negative recovered cash.
+    /// Returns an error if it encounters invalid packages, nonfresh modules and negative
+    /// recovered cash.
     pub fn runtime_recovery_wallet(
         &self,
         bytes: &[u8],
@@ -2596,7 +2597,7 @@ impl DatedMixedModule {
         at: UnixNanos,
     ) -> anyhow::Result<IsolatedFuturesWalletUpdate> {
         let state = self.state.try_borrow()?;
-        ensure!(
+        anyhow::ensure!(
             !state.opened
                 && !state.failed
                 && state.pending.is_none()
@@ -2605,7 +2606,7 @@ impl DatedMixedModule {
         );
         let (_, ledger, _, _, _) = self.decode_runtime_checkpoint(bytes, digest, revision, at)?;
         let total = self.cash(&ledger)?;
-        ensure!(
+        anyhow::ensure!(
             total.amount_nanos >= 0,
             "negative recovered mixed native wallet"
         );
@@ -2633,7 +2634,8 @@ impl DatedMixedModule {
     /// strategy state and scheduler have also been restored.
     ///
     /// # Errors
-    /// Rejects inconsistent native wallet or cache state and invalid packages.
+    /// Returns an error if it encounters inconsistent native wallet or cache state and invalid
+    /// packages.
     pub(crate) fn install_runtime_checkpoint(
         &self,
         bytes: &[u8],
@@ -2644,7 +2646,7 @@ impl DatedMixedModule {
         let (package, ledger, samples, next_sample, published) =
             self.decode_runtime_checkpoint(bytes, digest, revision, at)?;
         let mut state = self.state.try_borrow_mut()?;
-        ensure!(
+        anyhow::ensure!(
             !state.opened
                 && !state.failed
                 && state.pending.is_none()
@@ -2653,7 +2655,7 @@ impl DatedMixedModule {
             "mixed runtime recovery requires a fresh module"
         );
         #[cfg(unix)]
-        ensure!(
+        anyhow::ensure!(
             self.recovery.borrow().is_none(),
             "fresh recovery writer required"
         );
@@ -2674,7 +2676,7 @@ impl DatedMixedModule {
                 .map_or(Money::zero(currency), |(i, m)| i.max(m))
                 .min(total);
             let foreign = self.foreign_wallets(&ledger.projection)?;
-            ensure!(
+            anyhow::ensure!(
                 margin.id() == self.account
                     && margin.margins.is_empty()
                     && margin.account_margins.len() == usize::from(expected.is_some())
@@ -2712,7 +2714,8 @@ impl DatedMixedModule {
     /// and never mutates the module. Native engine resume is a separate API.
     ///
     /// # Errors
-    /// Rejects runtime orders, missed samples, invalid checkpoints or cash defaults.
+    /// Returns an error if it encounters runtime orders, missed samples, invalid checkpoints or
+    /// cash defaults.
     pub fn advance_core_checkpoint(
         &self,
         bytes: &[u8],
@@ -2721,20 +2724,20 @@ impl DatedMixedModule {
         at: UnixNanos,
         next_at: UnixNanos,
     ) -> anyhow::Result<(Vec<u8>, String)> {
-        ensure!(
+        anyhow::ensure!(
             self.runtime_cache.borrow().is_none() && next_at > at,
             "scripted core continuation requires an isolated forward clock"
         );
         let (ledger, mut samples, mut next_sample, published) =
             self.decode_core_checkpoint(bytes, expected_digest, expected_revision, at)?;
-        ensure!(
+        anyhow::ensure!(
             ledger.runtime_orders.is_empty() && ledger.notifications.is_empty() && published == 0,
             "strategy runtime checkpoint requires native recovery"
         );
         let next_boundary = self.next_boundary(&ledger);
         let sample_at = self.samples.get(next_sample).map(|sample| sample.at);
         let due = next_boundary.into_iter().chain(sample_at).min();
-        ensure!(
+        anyhow::ensure!(
             due == Some(next_at),
             "core continuation must process the next exact boundary"
         );
@@ -2743,7 +2746,7 @@ impl DatedMixedModule {
         } else {
             ledger
         };
-        ensure!(
+        anyhow::ensure!(
             self.cash(&next)?.amount_nanos >= 0,
             "mixed core continuation cash default"
         );
@@ -2785,7 +2788,8 @@ impl DatedMixedModule {
     /// Only a complete, acknowledged boundary is eligible for publication.
     ///
     /// # Errors
-    /// Rejects inconsistent state, an invalid directory or filesystem failures.
+    /// Returns an error if it encounters inconsistent state, an invalid directory or filesystem
+    /// failures.
     #[cfg(unix)]
     pub fn persist_core_checkpoint(
         &self,
@@ -2811,7 +2815,7 @@ impl DatedMixedModule {
         };
         static NONCE: AtomicU64 = AtomicU64::new(0);
         let dir = fs::File::open(directory)?;
-        ensure!(
+        anyhow::ensure!(
             dir.metadata()?.is_dir(),
             "mixed checkpoint destination must be a directory"
         );
@@ -2831,8 +2835,8 @@ impl DatedMixedModule {
                     .open(&path)
                 {
                     Ok(file) => Some(Ok((path, file))),
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(err) => Some(Err(err)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
                 }
             })
             .context("temporary mixed checkpoint filename exhausted")??;
@@ -2843,14 +2847,14 @@ impl DatedMixedModule {
 
             match fs::hard_link(&temporary, &target) {
                 Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    ensure!(
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    anyhow::ensure!(
                         Self::read_core_checkpoint(directory, digest)? == bytes,
                         "existing mixed checkpoint differs"
                     );
                     fs::File::open(&target)?.sync_all()?;
                 }
-                Err(err) => return Err(err.into()),
+                Err(e) => return Err(e.into()),
             }
             dir.sync_all()?;
             Ok(())
@@ -2871,16 +2875,16 @@ impl DatedMixedModule {
         use std::{fs, io::Read};
         let path = directory.join("mixed-core.head");
         match fs::symlink_metadata(&path) {
-            Ok(meta) => ensure!(
+            Ok(meta) => anyhow::ensure!(
                 meta.file_type().is_file() && meta.len() <= 4096,
                 "invalid mixed core head file"
             ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
         }
         let mut bytes = Vec::new();
         fs::File::open(path)?.take(4097).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 4096, "mixed core head too large");
+        anyhow::ensure!(bytes.len() <= 4096, "mixed core head too large");
         let head: MixedCoreHead = serde_json::from_slice(&bytes)?;
         let valid = |digest: &str| {
             digest.len() == 64
@@ -2888,7 +2892,7 @@ impl DatedMixedModule {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         };
-        ensure!(
+        anyhow::ensure!(
             head.generation > 0
                 && !head.at.is_zero()
                 && valid(&head.digest)
@@ -2927,14 +2931,14 @@ impl DatedMixedModule {
             .open(directory.join("mixed-core.lock"))?;
         lock.lock()?;
         let current = Self::read_core_head(directory)?;
-        ensure!(
+        anyhow::ensure!(
             current.as_ref() == expected,
             "mixed core head compare-and-swap conflict"
         );
         let config_digest = self.core_config_digest()?;
 
         if let Some(prior) = expected {
-            ensure!(
+            anyhow::ensure!(
                 prior.config_digest == config_digest
                     && prior.revision <= revision
                     && prior.at <= at,
@@ -2942,18 +2946,18 @@ impl DatedMixedModule {
             );
 
             if prior.digest == digest {
-                ensure!(
+                anyhow::ensure!(
                     prior.revision == revision && prior.at == at,
                     "mixed core retry metadata mismatch"
                 );
-                ensure!(
+                anyhow::ensure!(
                     Self::read_core_checkpoint(directory, digest)? == bytes,
                     "mixed core retry package mismatch"
                 );
                 fs::File::open(directory)?.sync_all()?;
                 return Ok(prior.clone());
             }
-            ensure!(prior.at < at, "conflicting complete core at same boundary");
+            anyhow::ensure!(prior.at < at, "conflicting complete core at same boundary");
         }
         self.verify_core_checkpoint(bytes, digest, revision, at)?;
         let generation = expected.map_or(Ok(1), |prior| {
@@ -2986,8 +2990,8 @@ impl DatedMixedModule {
                     .open(&path)
                 {
                     Ok(file) => Some(Ok((path, file))),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(error) => Some(Err(error)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
                 }
             })
             .context("temporary mixed core head filename exhausted")??;
@@ -3012,7 +3016,7 @@ impl DatedMixedModule {
     /// from a trusted source independent of this directory.
     ///
     /// # Errors
-    /// Rejects missing, stale, corrupt or incompatible checkpoints.
+    /// Returns an error if it encounters missing, stale, corrupt or incompatible checkpoints.
     #[cfg(unix)]
     pub fn load_latest_core_checkpoint(
         &self,
@@ -3020,7 +3024,7 @@ impl DatedMixedModule {
         minimum_generation: u64,
     ) -> anyhow::Result<(MixedCoreHead, Vec<u8>)> {
         let head = Self::read_core_head(directory)?.context("missing complete mixed core head")?;
-        ensure!(
+        anyhow::ensure!(
             head.generation >= minimum_generation
                 && head.config_digest == self.core_config_digest()?,
             "stale or foreign complete mixed core head"
@@ -3037,23 +3041,23 @@ impl DatedMixedModule {
     /// The financial-only head is not advanced by this offline API.
     ///
     /// # Errors
-    /// Rejects stale generations, unsupported runtime state, missed boundaries,
-    /// cash defaults and persistence errors. A failed fsync after publication
-    /// has an uncertain outcome; reread the head before retrying.
+    /// Returns an error if it encounters stale generations, unsupported runtime state, missed
+    /// boundaries, cash defaults and persistence errors. A failed fsync after publication has an
+    /// uncertain outcome; reread the head before retrying.
     #[cfg(unix)]
     pub fn resume_latest_core_step(
         &self,
         directory: &std::path::Path,
         minimum_generation: u64,
     ) -> anyhow::Result<Option<MixedCoreHead>> {
-        ensure!(
+        anyhow::ensure!(
             self.runtime_cache.borrow().is_none(),
             "offline mixed recovery cannot use native runtime"
         );
         let (head, bytes) = self.load_latest_core_checkpoint(directory, minimum_generation)?;
         let (ledger, _, next_sample, published) =
             self.decode_core_checkpoint(&bytes, &head.digest, head.revision, head.at)?;
-        ensure!(
+        anyhow::ensure!(
             ledger.runtime_orders.is_empty() && ledger.notifications.is_empty() && published == 0,
             "strategy runtime checkpoint requires native recovery"
         );
@@ -3065,7 +3069,7 @@ impl DatedMixedModule {
         let Some(next_at) = due else {
             return Ok(None);
         };
-        ensure!(next_at > head.at, "overdue recovered simulation boundary");
+        anyhow::ensure!(next_at > head.at, "overdue recovered simulation boundary");
         let (next_bytes, digest) =
             self.advance_core_checkpoint(&bytes, &head.digest, head.revision, head.at, next_at)?;
         let next: MixedCoreCheckpoint = serde_json::from_slice(&next_bytes)?;
@@ -3085,7 +3089,8 @@ impl DatedMixedModule {
     /// head available for recovery. No native strategy runtime is resumed.
     ///
     /// # Errors
-    /// Rejects invalid budgets, stale checkpoints and failed replay steps.
+    /// Returns an error if it encounters invalid budgets, stale checkpoints and failed replay
+    /// steps.
     #[cfg(unix)]
     pub fn resume_latest_core(
         &self,
@@ -3093,7 +3098,7 @@ impl DatedMixedModule {
         minimum_generation: u64,
         max_steps: usize,
     ) -> anyhow::Result<(MixedCoreHead, MixedRunReport)> {
-        ensure!(
+        anyhow::ensure!(
             (1..=100_000).contains(&max_steps),
             "invalid mixed recovery step budget"
         );
@@ -3107,7 +3112,7 @@ impl DatedMixedModule {
         let bytes = Self::read_core_checkpoint(directory, &head.digest)?;
         let (ledger, samples, next_sample, published) =
             self.decode_core_checkpoint(&bytes, &head.digest, head.revision, head.at)?;
-        ensure!(
+        anyhow::ensure!(
             ledger.runtime_orders.is_empty() && ledger.notifications.is_empty() && published == 0,
             "strategy runtime checkpoint requires native recovery"
         );
@@ -3130,7 +3135,8 @@ impl DatedMixedModule {
     /// not semantic compatibility; use `verify_core_checkpoint` before resuming.
     ///
     /// # Errors
-    /// Rejects invalid digests, nonregular files, oversized or changed bytes.
+    /// Returns an error if it encounters invalid digests, nonregular files, oversized or changed
+    /// bytes.
     #[cfg(unix)]
     pub fn read_core_checkpoint(
         directory: &std::path::Path,
@@ -3138,7 +3144,7 @@ impl DatedMixedModule {
     ) -> anyhow::Result<Vec<u8>> {
         use std::{fs, io::Read};
         const LIMIT: u64 = 768 * 1024 * 1024;
-        ensure!(
+        anyhow::ensure!(
             digest.len() == 64
                 && digest
                     .bytes()
@@ -3147,7 +3153,7 @@ impl DatedMixedModule {
         );
         let path = directory.join(format!("{digest}.mixed-core"));
         let meta = fs::symlink_metadata(&path)?;
-        ensure!(
+        anyhow::ensure!(
             meta.file_type().is_file() && meta.len() <= LIMIT,
             "invalid mixed core checkpoint file"
         );
@@ -3155,7 +3161,7 @@ impl DatedMixedModule {
         fs::File::open(path)?
             .take(LIMIT + 1)
             .read_to_end(&mut bytes)?;
-        ensure!(
+        anyhow::ensure!(
             u64::try_from(bytes.len())? <= LIMIT
                 && blake3::hash(&bytes).to_hex().as_str() == digest,
             "mixed core checkpoint file digest mismatch"
@@ -3166,7 +3172,7 @@ impl DatedMixedModule {
     /// Opening native wallet balances.
     ///
     /// # Errors
-    /// Rejects amounts outside native money precision.
+    /// Returns an error if it encounters amounts outside native money precision.
     pub fn starting_balances(&self) -> anyhow::Result<Vec<Money>> {
         let mut balances = vec![native(self.opening)?];
         balances.extend(self.foreign_wallets(&self.initial.projection)?);
@@ -3200,7 +3206,7 @@ impl DatedMixedModule {
         cache: Rc<RefCell<Cache>>,
         definitions: Vec<InstrumentAny>,
     ) -> anyhow::Result<Vec<InstrumentId>> {
-        ensure!(
+        anyhow::ensure!(
             self.runtime_cache.borrow().is_none()
                 && !self.state.borrow().opened
                 && self.actions.iter().all(|action| matches!(
@@ -3233,13 +3239,13 @@ impl DatedMixedModule {
             "native mixed mirrors require an exclusive runtime-only replay"
         );
         let ids: BTreeSet<_> = definitions.iter().map(Instrument::id).collect();
-        ensure!(
+        anyhow::ensure!(
             !ids.is_empty() && ids.len() == definitions.len() && ids == self.market_instruments,
             "mixed runtime definitions must cover exactly the replay instruments"
         );
 
         for definition in &definitions {
-            ensure!(
+            anyhow::ensure!(
                 matches!(
                     definition.instrument_class(),
                     InstrumentClass::Spot
@@ -3271,14 +3277,14 @@ impl DatedMixedModule {
                     .context("missing mixed final sample")?
                     .at;
                 if let Some(expiration) = definition.expiration_ns().filter(|at| *at <= end) {
-                    ensure!(
+                    anyhow::ensure!(
                         self.expiries.get(&definition.id()) == Some(&expiration),
                         "mixed derivative expires within run without contract-wide cash expiry"
                     );
                 }
 
                 if let Some(at) = self.expiries.get(&definition.id()) {
-                    ensure!(
+                    anyhow::ensure!(
                         definition.expiration_ns() == Some(*at),
                         "expiry differs from native contract"
                     );
@@ -3290,7 +3296,7 @@ impl DatedMixedModule {
             let mut native = cache.try_borrow_mut()?;
 
             for definition in &definitions {
-                ensure!(
+                anyhow::ensure!(
                     native
                         .instrument(&definition.id())
                         .is_none_or(|prior| prior.same_definition(definition)),
@@ -3301,7 +3307,7 @@ impl DatedMixedModule {
             for definition in definitions {
                 native.add_instrument(definition)?;
             }
-            ensure!(
+            anyhow::ensure!(
                 native.is_isolated_mixed_account(&self.account, &ids),
                 "mixed runtime cache not isolated"
             );
@@ -3320,7 +3326,7 @@ impl DatedMixedModule {
         let Some(order) = ledger.runtime_orders.get(id) else {
             return Ok(());
         };
-        ensure!(
+        anyhow::ensure!(
             ledger.notifications.len() < 100_000,
             "mixed observation capacity exceeded"
         );
@@ -3376,7 +3382,7 @@ impl DatedMixedModule {
     ) -> anyhow::Result<()> {
         // A timer callback may submit when market data arrives. Mandatory
         // clearing, expiry and settlement take priority.
-        ensure!(
+        anyhow::ensure!(
             state.opened
                 && !state.failed
                 && state.pending.is_none()
@@ -3476,7 +3482,7 @@ impl DatedMixedModule {
             .last()
             .context("missing mixed final sample")?
             .at;
-        ensure!(
+        anyhow::ensure!(
             command
                 .order_init
                 .expire_time
@@ -3506,13 +3512,11 @@ impl DatedMixedModule {
                 }
                 MixedRuntimeTreatment::Cash(PositionTreatment::PremiumOption) => {
                     definition.instrument_class() == InstrumentClass::Option
-                        && definition.premium_style()
-                            == Some(nautilus_model::enums::OptionPremiumStyle::Upfront)
+                        && definition.premium_style() == Some(OptionPremiumStyle::Upfront)
                 }
                 MixedRuntimeTreatment::Cash(PositionTreatment::MarginedOption(_)) => {
                     definition.instrument_class() == InstrumentClass::Option
-                        && definition.premium_style()
-                            == Some(nautilus_model::enums::OptionPremiumStyle::FuturesStyle)
+                        && definition.premium_style() == Some(OptionPremiumStyle::FuturesStyle)
                 }
                 MixedRuntimeTreatment::Bond { bond, .. } => {
                     definition.same_definition(&InstrumentAny::Bond(bond.clone()))
@@ -3530,7 +3534,7 @@ impl DatedMixedModule {
                         .balance(terms.money.currency)
                         .context("missing committed foreign wallet")?,
                 })?;
-                ensure!(
+                anyhow::ensure!(
                     matches!(
                         &treatment,
                         MixedRuntimeTreatment::Cash(PositionTreatment::Spot)
@@ -3543,7 +3547,7 @@ impl DatedMixedModule {
                     "foreign mixed strategy wallet drift or unsupported treatment"
                 );
             }
-            ensure!(
+            anyhow::ensure!(
                 compatible
                     && definition.ts_init() <= at
                     && definition.activation_ns().is_none_or(|start| start <= at)
@@ -3556,10 +3560,10 @@ impl DatedMixedModule {
                     && terms.money.quantity_increment == definition.size_increment().as_decimal(),
                 "mixed runtime treatment or native definition mismatch"
             );
-            ensure!(
+            anyhow::ensure!(
                 ids.contains(&command.instrument_id)
                     && cached.init_event() == &command.order_init
-                    && cached.status() == nautilus_model::enums::OrderStatus::Initialized
+                    && cached.status() == OrderStatus::Initialized
                     && cache.position_id(&command.client_order_id).copied() == command.position_id,
                 "mixed native order differs from command"
             );
@@ -3615,7 +3619,7 @@ impl DatedMixedModule {
                 limit,
                 source_sha256,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     limit.settlement_at <= end,
                     "mixed runtime bond settlement exceeds replay end"
                 );
@@ -3671,7 +3675,7 @@ impl DatedMixedModule {
 
         if mirror.is_some() {
             let id = observed.id.clone();
-            ensure!(
+            anyhow::ensure!(
                 next.runtime_orders.insert(id.clone(), observed).is_none(),
                 "duplicate mixed native reservation"
             );
@@ -3712,7 +3716,7 @@ impl DatedMixedModule {
             let order = cache
                 .order_owned(&command.client_order_id)
                 .context("missing mixed native cancel order")?;
-            ensure!(
+            anyhow::ensure!(
                 ids.contains(&command.instrument_id)
                     && command
                         .venue_order_id
@@ -3720,7 +3724,7 @@ impl DatedMixedModule {
                 "mixed native cancel identity mismatch"
             );
         } else {
-            ensure!(
+            anyhow::ensure!(
                 command.venue_order_id.is_none(),
                 "explicit mixed runtime has no native venue order mirror"
             );
@@ -3755,7 +3759,7 @@ impl DatedMixedModule {
         at: UnixNanos,
     ) -> anyhow::Result<IsolatedFuturesWalletUpdate> {
         let cash = self.cash(next)?;
-        ensure!(cash.amount_nanos >= 0, "negative mixed native wallet");
+        anyhow::ensure!(cash.amount_nanos >= 0, "negative mixed native wallet");
         let collateral = next.orders.collateral(&next.projection, &self.book, at)?;
         let (initial_lock, maintenance_lock) = collateral.native_cash_locks()?;
         let initial = native(initial_lock)?;
@@ -3941,7 +3945,7 @@ impl DatedMixedModule {
                         order.side,
                     )
                 };
-                ensure!(slices < 4096, "automatic matching slice budget exceeded");
+                anyhow::ensure!(slices < 4096, "automatic matching slice budget exceeded");
                 slices += 1;
                 let units = whole_native_units(preview.quantity.as_decimal())?;
                 let fee = policy
@@ -3949,7 +3953,7 @@ impl DatedMixedModule {
                     .amount_nanos
                     .checked_mul(units)
                     .context("automatic fee overflow")?;
-                ensure!(
+                anyhow::ensure!(
                     policy.fee_per_unit.currency == fee_bound.currency
                         && units > 0
                         && fee <= fee_bound.amount_nanos,
@@ -4029,7 +4033,7 @@ impl DatedMixedModule {
                         policy.max_age_ns,
                     )?
                 };
-                ensure!(
+                anyhow::ensure!(
                     matched.is_some(),
                     "automatic executable depth changed during matching"
                 );
@@ -4107,7 +4111,7 @@ impl DatedMixedModule {
                 let Some(preview) = depth.preview_bond_slice(&order, at, policy.max_age_ns)? else {
                     break;
                 };
-                ensure!(slices < 4096, "automatic bond slice budget exceeded");
+                anyhow::ensure!(slices < 4096, "automatic bond slice budget exceeded");
                 slices += 1;
                 let qty = preview.quantity.as_decimal();
                 let units = whole_native_units(qty)?;
@@ -4116,7 +4120,7 @@ impl DatedMixedModule {
                     .amount_nanos
                     .checked_mul(units)
                     .context("automatic bond fee overflow")?;
-                ensure!(
+                anyhow::ensure!(
                     units > 0 && fee <= order.fee_bound.amount_nanos,
                     "automatic bond fee exceeds remaining order ceiling"
                 );
@@ -4167,7 +4171,7 @@ impl DatedMixedModule {
                     expected_revision: ledger.projection.revision(),
                     action,
                 };
-                ensure!(
+                anyhow::ensure!(
                     depth
                         .execute(
                             &mut ledger.projection,
@@ -4179,7 +4183,7 @@ impl DatedMixedModule {
                         .is_some(),
                     "automatic bond executable depth changed during matching"
                 );
-                ensure!(
+                anyhow::ensure!(
                     ledger
                         .orders
                         .collateral(&ledger.projection, &self.book, at)?
@@ -4215,7 +4219,7 @@ impl DatedMixedModule {
             return Ok(());
         }
         let automatic = |instrument: InstrumentId| ledger.auto_match.contains_key(&instrument);
-        ensure!(
+        anyhow::ensure!(
             ledger
                 .projection
                 .reserved_bond_orders()
@@ -4262,7 +4266,7 @@ impl DatedMixedModule {
         if before.cash_status() == FuturesCashMarginStatus::Funded {
             return Ok(());
         }
-        ensure!(
+        anyhow::ensure!(
             ledger.margin_calls.len() < 100_000,
             "mixed margin report capacity exceeded"
         );
@@ -4395,7 +4399,7 @@ impl DatedMixedModule {
                     else {
                         break;
                     };
-                    ensure!(fills < 4096, "mixed liquidation slice budget exceeded");
+                    anyhow::ensure!(fills < 4096, "mixed liquidation slice budget exceeded");
                     let quantity = preview.quantity.as_decimal();
                     let units = whole_native_units(quantity)?;
                     let commission = ExactMoney {
@@ -4436,7 +4440,7 @@ impl DatedMixedModule {
                             terms_id: terms.id.clone(),
                             treatment,
                             trade_id,
-                            delta: if preview.side == nautilus_model::enums::OrderSide::Buy {
+                            delta: if preview.side == OrderSide::Buy {
                                 quantity
                             } else {
                                 -quantity
@@ -4468,7 +4472,7 @@ impl DatedMixedModule {
                                 if bid.lot.currency != commission.currency {
                                     continue;
                                 }
-                                ensure!(
+                                anyhow::ensure!(
                                     bid.available_at == at,
                                     "paired FX bid outside execution clock"
                                 );
@@ -4646,7 +4650,7 @@ impl DatedMixedModule {
                 bids.push(bid);
                 continue;
             }
-            ensure!(
+            anyhow::ensure!(
                 bid.available_at == at,
                 "FX liquidation bid outside execution clock"
             );
@@ -4852,7 +4856,7 @@ impl DatedMixedModule {
             else {
                 continue;
             };
-            ensure!(sales < 4096, "bond liquidation budget exceeded");
+            anyhow::ensure!(sales < 4096, "bond liquidation budget exceeded");
             let quantity = preview.quantity.as_decimal();
             let units = whole_native_units(quantity)?;
             let commission = ExactMoney {
@@ -4935,7 +4939,7 @@ impl DatedMixedModule {
             )?
             .money
             .currency;
-        ensure!(
+        anyhow::ensure!(
             ledger.projection.balance(currency).is_some(),
             "missing dividend settlement wallet"
         );
@@ -4944,7 +4948,7 @@ impl DatedMixedModule {
                 .projection
                 .claim(&dividend.claim_id)
                 .context("missing mixed dividend claim")?;
-            ensure!(
+            anyhow::ensure!(
                 !claim.settled()
                     && claim.quantity() >= Decimal::ZERO
                     && claim.currency() == currency,
@@ -4954,7 +4958,7 @@ impl DatedMixedModule {
                 .outstanding()
                 .context("missing mixed dividend amount")?;
             let tax = withholding.map_or(0, |evidence| evidence.tax.amount_nanos);
-            ensure!(
+            anyhow::ensure!(
                 tax <= total
                     && withholding
                         .is_none_or(|evidence| evidence.tax.currency == currency
@@ -4980,10 +4984,10 @@ impl DatedMixedModule {
                 match &event.action {
                     FinancialAction::Fill { position_id, instrument, treatment, trade_id, delta, .. }
                         if *instrument == dividend.instrument => {
-                        ensure!(*treatment == PositionTreatment::Spot, "dividend requires spot title");
+                        anyhow::ensure!(*treatment == PositionTreatment::Spot, "dividend requires spot title");
                         let total = totals.entry(position_id.clone()).or_default();
                         *total = total.checked_add(*delta).context("mixed dividend title overflow")?;
-                        ensure!(*total >= Decimal::ZERO, "short mixed dividend title");
+                        anyhow::ensure!(*total >= Decimal::ZERO, "short mixed dividend title");
                         titles.push(TitleMovement {
                             title_id: trade_id.clone(), position_id: position_id.clone(), quantity: *delta,
                             acquired_basis_nanos: 0, trade_at: event.effective_at,
@@ -4992,7 +4996,7 @@ impl DatedMixedModule {
                     }
                     FinancialAction::SecurityExchange { source_position_id, target_position_id, source, target,
                         source_quantity, target_quantity, .. } if *source == dividend.instrument || *target == dividend.instrument => {
-                        ensure!(event.effective_at < dividend.record_at.min(dividend.ex_at)
+                        anyhow::ensure!(event.effective_at < dividend.record_at.min(dividend.ex_at)
                             && titles.iter().all(|title| title.settled_at <= event.effective_at),
                             "security exchange overlaps dividend cutoff or unsettled title");
                         let (id, delta) = if *source == dividend.instrument {
@@ -5000,7 +5004,7 @@ impl DatedMixedModule {
                         } else { (target_position_id, *target_quantity) };
                         let total = totals.entry(id.clone()).or_default();
                         *total = total.checked_add(delta).context("exchanged dividend title overflow")?;
-                        ensure!(*total >= Decimal::ZERO, "exchanged dividend title underflow");
+                        anyhow::ensure!(*total >= Decimal::ZERO, "exchanged dividend title underflow");
                         titles.push(TitleMovement {
                             title_id: event.event_id.clone(), position_id: id.clone(), quantity: delta,
                             acquired_basis_nanos: 0, trade_at: event.effective_at, settled_at: event.effective_at,
@@ -5011,22 +5015,22 @@ impl DatedMixedModule {
                         // Only an unambiguous successor-basis cutoff is admitted.
                         // A split cannot retroactively re-denominate a detached right,
                         // or silently transform an unsettled pre-split trade.
-                        ensure!(event.effective_at < dividend.record_at.min(dividend.ex_at)
+                        anyhow::ensure!(event.effective_at < dividend.record_at.min(dividend.ex_at)
                             && titles.iter().all(|title| title.settled_at <= event.effective_at),
                             "dividend cutoff overlaps split or unsettled pre-split title");
                         let terms = self.book.get(terms_id).context("missing split title terms")?;
-                        ensure!(terms.instrument == *instrument && terms.money.currency == currency,
+                        anyhow::ensure!(terms.instrument == *instrument && terms.money.currency == currency,
                             "split title terms mismatch");
                         let mut normalized = Vec::new();
 
                         for (id, total) in &mut totals {
                             if total.is_zero() {
-                                ensure!(!cash_in_lieu.contains_key(id), "compensation for flat dividend title");
+                                anyhow::ensure!(!cash_in_lieu.contains_key(id), "compensation for flat dividend title");
                                 continue;
                             }
-                            let (quantity, residual) = nautilus_model::financial::FinancialPosition::stock_split_title(
+                            let (quantity, residual) = FinancialPosition::stock_split_title(
                                 *total, *numerator, *denominator, terms.money.quantity_increment)?;
-                            ensure!(residual == cash_in_lieu.contains_key(id),
+                            anyhow::ensure!(residual == cash_in_lieu.contains_key(id),
                                 "split compensation and dividend title disagree");
                             *total = quantity;
                             if quantity.is_zero() { continue; }
@@ -5051,14 +5055,14 @@ impl DatedMixedModule {
                 .positions()
                 .filter(|(_, position)| position.instrument() == dividend.instrument)
             {
-                ensure!(
+                anyhow::ensure!(
                     position.treatment() == PositionTreatment::Spot
                         && position.currency() == currency
                         && totals.remove(id).unwrap_or_default() == position.quantity(),
                     "mixed dividend journal and retained title disagree"
                 );
             }
-            ensure!(
+            anyhow::ensure!(
                 totals.values().all(Decimal::is_zero),
                 "unreconciled mixed dividend title"
             );
@@ -5108,7 +5112,7 @@ impl DatedMixedModule {
             .projection
             .claim(&dividend.claim_id)
             .context("missing admitted dividend")?;
-        ensure!(
+        anyhow::ensure!(
             claim.quantity() >= Decimal::ZERO && claim.settled() == payment,
             "invalid mixed dividend lifecycle"
         );
@@ -5130,7 +5134,7 @@ impl DatedMixedModule {
                 .projection
                 .claim(&e.claim_id)
                 .context("missing detached coupon")?;
-            ensure!(
+            anyhow::ensure!(
                 !claim.settled()
                     && claim.kind() == RightKind::Coupon
                     && claim.quantity() >= Decimal::ZERO,
@@ -5149,7 +5153,7 @@ impl DatedMixedModule {
                 funding: vec![],
             })
         } else {
-            ensure!(
+            anyhow::ensure!(
                 !ledger.expired.contains(&instrument)
                     && !ledger
                         .projection
@@ -5204,13 +5208,13 @@ impl DatedMixedModule {
                     if quote.instrument != instrument {
                         continue;
                     }
-                    ensure!(
+                    anyhow::ensure!(
                         quote.trade_at < e.ex_at && quote.settlement_at <= e.record_at,
                         "coupon title settlement crosses cutoff"
                     );
                     let total = totals.entry(position_id.clone()).or_default();
                     *total = total.checked_add(*delta).context("coupon title overflow")?;
-                    ensure!(*total >= Decimal::ZERO, "short coupon title");
+                    anyhow::ensure!(*total >= Decimal::ZERO, "short coupon title");
                     last_row.insert(position_id.clone(), titles.len());
                     titles.push(TitleMovement {
                         title_id: trade_id.clone(),
@@ -5230,7 +5234,7 @@ impl DatedMixedModule {
                     if *id != instrument {
                         continue;
                     }
-                    ensure!(
+                    anyhow::ensure!(
                         event.effective_at < e.ex_at,
                         "buyback overlaps coupon cutoff"
                     );
@@ -5238,7 +5242,7 @@ impl DatedMixedModule {
                     *total = total
                         .checked_sub(*quantity)
                         .context("coupon buyback title overflow")?;
-                    ensure!(*total >= Decimal::ZERO, "buyback exceeds coupon title");
+                    anyhow::ensure!(*total >= Decimal::ZERO, "buyback exceeds coupon title");
                     last_row.insert(position_id.clone(), titles.len());
                     titles.push(TitleMovement {
                         title_id: event.event_id.clone(),
@@ -5256,7 +5260,7 @@ impl DatedMixedModule {
                 .positions()
                 .filter(|(_, p)| p.instrument() == instrument)
             {
-                ensure!(
+                anyhow::ensure!(
                     position.treatment() == PositionTreatment::Bond
                         && totals.remove(id).unwrap_or_default() == position.quantity(),
                     "coupon journal and retained title disagree"
@@ -5267,7 +5271,7 @@ impl DatedMixedModule {
                     titles[index].acquired_basis_nanos = position.accrued_basis();
                 }
             }
-            ensure!(
+            anyhow::ensure!(
                 totals.values().all(Decimal::is_zero),
                 "unreconciled coupon title"
             );
@@ -5317,7 +5321,7 @@ impl DatedMixedModule {
         } else {
             &buyback.source_sha256
         };
-        ensure!(
+        anyhow::ensure!(
             !ledger.expired.contains(&instrument)
                 && !ledger
                     .projection
@@ -5412,7 +5416,7 @@ impl DatedMixedModule {
         payment_at: Option<UnixNanos>,
     ) -> anyhow::Result<()> {
         let instrument = principal.instrument;
-        ensure!(
+        anyhow::ensure!(
             !ledger.expired.contains(&instrument)
                 && !ledger
                     .projection
@@ -5429,7 +5433,7 @@ impl DatedMixedModule {
             .map(|(id, _)| id.to_owned())
             .collect();
         let payments: BTreeMap<_, _> = principal.payments.iter().cloned().collect();
-        ensure!(
+        anyhow::ensure!(
             payments.len() == principal.payments.len()
                 && open.len() == payments.len()
                 && open.iter().all(|id| payments.contains_key(id)),
@@ -5530,7 +5534,7 @@ impl DatedMixedModule {
         payment: &MixedCorporatePayment,
         at: UnixNanos,
     ) -> anyhow::Result<()> {
-        ensure!(at == payment.at, "principal payment clock mismatch");
+        anyhow::ensure!(at == payment.at, "principal payment clock mismatch");
         let payments: BTreeMap<_, _> = principal.payments.iter().cloned().collect();
         for (id, paid) in payments {
             let key = serde_json::to_vec(&(
@@ -5572,7 +5576,7 @@ impl DatedMixedModule {
         resolution: &MixedCorporateResolution,
         at: UnixNanos,
     ) -> anyhow::Result<()> {
-        ensure!(at == resolution.at, "corporate resolution clock mismatch");
+        anyhow::ensure!(at == resolution.at, "corporate resolution clock mismatch");
         let exchange_event_id = resolution.origin.event_id(ledger.projection.scope())?;
         let key = serde_json::to_vec(&(ledger.projection.scope(), &exchange_event_id, at))?;
         let sequence = ledger
@@ -5615,7 +5619,7 @@ impl DatedMixedModule {
         let (paid, _) = exchange
             .compensation
             .context("missing corporate payment amount")?;
-        ensure!(at == payment.at, "corporate payment clock mismatch");
+        anyhow::ensure!(at == payment.at, "corporate payment clock mismatch");
         let key = serde_json::to_vec(&(
             ledger.projection.scope(),
             &exchange.source_position_id,
@@ -5655,7 +5659,7 @@ impl DatedMixedModule {
         at: UnixNanos,
     ) -> anyhow::Result<()> {
         let affected = |instrument| instrument == exchange.source || instrument == exchange.target;
-        ensure!(
+        anyhow::ensure!(
             !ledger.expired.contains(&exchange.source)
                 && !ledger.expired.contains(&exchange.target),
             "security exchange crosses retired instrument"
@@ -5733,7 +5737,7 @@ impl DatedMixedModule {
             .deferred_payment
             .as_ref()
             .context("missing split payment evidence")?;
-        ensure!(
+        anyhow::ensure!(
             at == payment.at,
             "split compensation payment clock mismatch"
         );
@@ -5793,8 +5797,8 @@ impl DatedMixedModule {
             let definition = cache
                 .instrument(&split.instrument)
                 .context("missing native split definition")?;
-            ensure!(
-                definition.instrument_class() == nautilus_model::enums::InstrumentClass::Spot
+            anyhow::ensure!(
+                definition.instrument_class() == InstrumentClass::Spot
                     && definition.settlement_currency() == terms.money.currency
                     && definition.price_increment().as_decimal() == terms.money.price_increment
                     && definition.size_increment().as_decimal() == terms.money.quantity_increment,
@@ -5900,7 +5904,7 @@ impl DatedMixedModule {
                         }
                         _ => None,
                     };
-                    ensure!(
+                    anyhow::ensure!(
                         instrument.is_none_or(|id| !self.market_instruments.contains(&id)
                             && self.expiries.get(&id).is_none_or(|end| at < *end)),
                         "depth-backed or expired instrument cannot use direct execution"
@@ -5912,7 +5916,7 @@ impl DatedMixedModule {
                         event.clone(),
                         at,
                     )?;
-                    ensure!(
+                    anyhow::ensure!(
                         receipt.revision > before,
                         "duplicate scheduled financial event"
                     );
@@ -5922,7 +5926,7 @@ impl DatedMixedModule {
                     }
                 }
                 MixedReplayAction::Reserve(order) => {
-                    ensure!(
+                    anyhow::ensure!(
                         self.expiries
                             .get(&order.instrument)
                             .is_none_or(|end| at < *end && order.expires_at <= *end),
@@ -5941,7 +5945,7 @@ impl DatedMixedModule {
                         .orders
                         .order(order_id)
                         .context("missing mixed futures reservation")?;
-                    ensure!(
+                    anyhow::ensure!(
                         !self.market_instruments.contains(&order.instrument),
                         "depth-backed futures execution requires MatchFutures"
                     );
@@ -5968,7 +5972,7 @@ impl DatedMixedModule {
                     next.orders.cancel(order_id, at)?;
                 }
                 MixedReplayAction::MarketDelta(delta) => {
-                    ensure!(
+                    anyhow::ensure!(
                         next.split_clocks
                             .get(&delta.instrument_id)
                             .is_none_or(|split| delta.ts_event >= *split),
@@ -6063,13 +6067,13 @@ impl DatedMixedModule {
                         .apply_mixed_event(&mut next.projection, &self.book, event, at)?;
                 }
                 MixedReplayAction::EnableMarginControl(policy) => {
-                    ensure!(
+                    anyhow::ensure!(
                         next.margin_policy.replace(policy.clone()).is_none(),
                         "margin control already enabled"
                     );
                 }
                 MixedReplayAction::EnableAutoMatch(policy) => {
-                    ensure!(
+                    anyhow::ensure!(
                         next.auto_match
                             .insert(policy.instrument, policy.clone())
                             .is_none(),
@@ -6078,7 +6082,7 @@ impl DatedMixedModule {
                     touched.insert(policy.instrument);
                 }
                 MixedReplayAction::BondSettlementEvidence(evidence) => {
-                    ensure!(
+                    anyhow::ensure!(
                         next.bond_evidence
                             .get(&evidence.instrument)
                             .is_none_or(|prior| prior.trade_at < evidence.trade_at),
@@ -6105,7 +6109,7 @@ impl DatedMixedModule {
                         .order(order_id)
                         .context("missing mixed futures reservation")?
                         .instrument;
-                    ensure!(
+                    anyhow::ensure!(
                         !next.auto_match.contains_key(&instrument),
                         "explicit and automatic futures matching cannot mix"
                     );
@@ -6134,19 +6138,19 @@ impl DatedMixedModule {
                             *max_age_ns,
                         )?
                     };
-                    ensure!(
+                    anyhow::ensure!(
                         result.is_some(),
                         "confirmed futures execution lacks executable depth"
                     );
                 }
                 MixedReplayAction::ReserveCash(order) => {
-                    ensure!(
+                    anyhow::ensure!(
                         self.expiries
                             .get(&order.instrument)
                             .is_none_or(|end| at < *end && order.expires_at <= *end),
                         "cash order exceeds contract expiry"
                     );
-                    ensure!(
+                    anyhow::ensure!(
                         next.depth.contains_key(&order.instrument),
                         "missing cash order L3 book"
                     );
@@ -6164,7 +6168,7 @@ impl DatedMixedModule {
                         .cash_order(order_id)
                         .context("missing mixed cash reservation")?
                         .instrument;
-                    ensure!(
+                    anyhow::ensure!(
                         !next.auto_match.contains_key(&instrument),
                         "explicit and automatic cash matching cannot mix"
                     );
@@ -6181,7 +6185,7 @@ impl DatedMixedModule {
                         at,
                         *max_age_ns,
                     )?;
-                    ensure!(
+                    anyhow::ensure!(
                         matched.is_some(),
                         "confirmed cash execution lacks executable depth"
                     );
@@ -6196,7 +6200,7 @@ impl DatedMixedModule {
                             "mixed bond matching requires reserved execution evidence"
                         ),
                     };
-                    ensure!(
+                    anyhow::ensure!(
                         !next.auto_match.contains_key(&instrument),
                         "explicit and automatic bond matching cannot mix"
                     );
@@ -6211,14 +6215,14 @@ impl DatedMixedModule {
                         at,
                         *max_age_ns,
                     )?;
-                    ensure!(
+                    anyhow::ensure!(
                         matched.is_some(),
                         "confirmed bond execution lacks executable depth"
                     );
                     // The entire ledger and all books are staged together,
                     // so failed cross-asset collateral checks undo consumption.
                     let collateral = next.orders.collateral(&next.projection, &self.book, at)?;
-                    ensure!(
+                    anyhow::ensure!(
                         collateral.available()?.amount_nanos >= 0,
                         "insufficient shared collateral after bond match"
                     );
@@ -6267,7 +6271,7 @@ impl DatedMixedModule {
         }
 
         for expiry in expirations {
-            ensure!(
+            anyhow::ensure!(
                 !next
                     .orders
                     .orders()
@@ -6287,7 +6291,7 @@ impl DatedMixedModule {
                 .map(|(id, _)| id.to_owned())
                 .collect();
             ids.sort_unstable();
-            ensure!(
+            anyhow::ensure!(
                 ids.len() <= 4096,
                 "contract-wide expiry position budget exceeded"
             );
@@ -6325,7 +6329,7 @@ impl DatedMixedModule {
                 next.orders
                     .settle_mixed_derivative(&mut next.projection, &self.book, event, at)?;
             }
-            ensure!(
+            anyhow::ensure!(
                 next.expired.insert(expiry.instrument),
                 "duplicate processed expiry"
             );
@@ -6335,7 +6339,7 @@ impl DatedMixedModule {
         for instrument in touched {
             self.match_automatic(&mut next, instrument, at)?;
         }
-        ensure!(
+        anyhow::ensure!(
             next.projection
                 .next_bond_deadline()
                 .is_none_or(|due| at < due)
@@ -6376,7 +6380,7 @@ impl SimulationModule for DatedMixedModule {
         loop {
             let notification = {
                 let state = self.state.borrow();
-                ensure!(!state.failed, "failed mixed order owner");
+                anyhow::ensure!(!state.failed, "failed mixed order owner");
                 state
                     .committed
                     .notifications
@@ -6450,7 +6454,7 @@ impl SimulationModule for DatedMixedModule {
         streaming: bool,
     ) -> anyhow::Result<()> {
         let state = self.state.borrow();
-        ensure!(
+        anyhow::ensure!(
             !streaming
                 && !state.failed
                 && state.pending.is_none()
@@ -6459,7 +6463,7 @@ impl SimulationModule for DatedMixedModule {
         );
 
         if let Some(at) = state.recovered_at {
-            ensure!(
+            anyhow::ensure!(
                 state.opened
                     && at == start
                     && start < end
@@ -6478,7 +6482,7 @@ impl SimulationModule for DatedMixedModule {
                 "invalid recovered mixed schedule"
             );
         } else {
-            ensure!(
+            anyhow::ensure!(
                 !state.opened && self.deadlines.iter().all(|at| start < *at && *at <= end),
                 "invalid fresh mixed schedule"
             );
@@ -6489,14 +6493,14 @@ impl SimulationModule for DatedMixedModule {
     fn open_portfolio(&self, _: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
         let mut state = self.state.borrow_mut();
         if let Some(recovered_at) = state.recovered_at {
-            ensure!(
+            anyhow::ensure!(
                 state.opened && !state.failed && state.pending.is_none() && at == recovered_at,
                 "invalid mixed recovery opening"
             );
             // Native wallet reconciliation must precede installation.
             return Ok(());
         }
-        ensure!(
+        anyhow::ensure!(
             !state.opened && state.committed.projection.revision() == 0,
             "invalid mixed opening"
         );
@@ -6511,30 +6515,30 @@ impl SimulationModule for DatedMixedModule {
             self.max_mark_age_ns,
         )?;
         #[cfg(unix)]
-        if let Err(error) = self.checkpoint_financial(&state.committed, at) {
+        if let Err(e) = self.checkpoint_financial(&state.committed, at) {
             state.failed = true;
-            return Err(error.context("mixed opening checkpoint failed"));
+            return Err(e.context("mixed opening checkpoint failed"));
         }
         state.samples.push(sample);
         state.opened = true;
         #[cfg(unix)]
-        if let Err(error) = self.checkpoint_complete_core(&state, at) {
+        if let Err(e) = self.checkpoint_complete_core(&state, at) {
             state.failed = true;
-            return Err(error.context("mixed opening core checkpoint failed"));
+            return Err(e.context("mixed opening core checkpoint failed"));
         }
         Ok(())
     }
 
     fn sample_portfolio(&self, _: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
         let mut state = self.state.borrow_mut();
-        ensure!(
+        anyhow::ensure!(
             state.opened && !state.failed && state.pending.is_none(),
             "mixed sample before acknowledgement"
         );
         let Some(sample) = self.samples.get(state.next_sample) else {
             return Ok(());
         };
-        ensure!(at <= sample.at, "missed mixed sample deadline");
+        anyhow::ensure!(at <= sample.at, "missed mixed sample deadline");
         if at != sample.at {
             return Ok(());
         }
@@ -6551,9 +6555,9 @@ impl SimulationModule for DatedMixedModule {
         state.samples.push(value);
         state.next_sample += 1;
         #[cfg(unix)]
-        if let Err(error) = self.checkpoint_complete_core(&state, at) {
+        if let Err(e) = self.checkpoint_complete_core(&state, at) {
             state.failed = true;
-            return Err(error.context("mixed sample core checkpoint failed"));
+            return Err(e.context("mixed sample core checkpoint failed"));
         }
         Ok(())
     }
@@ -6568,7 +6572,7 @@ impl SimulationModule for DatedMixedModule {
         ctx: &ExchangeContext,
     ) -> anyhow::Result<SimulationModuleResult> {
         let mut state = self.state.borrow_mut();
-        ensure!(
+        anyhow::ensure!(
             !state.failed
                 && state.pending.is_none()
                 && ctx.venue == self.venue
@@ -6604,7 +6608,7 @@ impl SimulationModule for DatedMixedModule {
             .map_or(Money::zero(currency), |(i, m)| i.max(m))
             .min(before);
         let foreign = self.foreign_wallets(&state.committed.projection)?;
-        ensure!(
+        anyhow::ensure!(
             margin.id() == self.account
                 && margin.margins.is_empty()
                 && margin.balances().len() == 1 + foreign.len()
@@ -6625,7 +6629,7 @@ impl SimulationModule for DatedMixedModule {
             "mixed wallet drift"
         );
         let due = self.next_boundary(&state.committed);
-        ensure!(
+        anyhow::ensure!(
             due.is_none_or(|due| at <= due),
             "missed mixed replay deadline"
         );
@@ -6660,11 +6664,9 @@ impl SimulationModule for DatedMixedModule {
             anyhow::bail!("mixed wallet acknowledgement failed; reset required");
         }
         let pending = pending.context("missing pending mixed ledger")?;
-        if let Err(error) = self.mirror_pending(&state.committed, &pending, true) {
+        if let Err(e) = self.mirror_pending(&state.committed, &pending, true) {
             state.failed = true;
-            return Err(
-                error.context("mixed wallet applied but order mirror failed; reset required")
-            );
+            return Err(e.context("mixed wallet applied but order mirror failed; reset required"));
         }
         state.committed = pending;
         // The native wallet and mirror have already acknowledged the change.
@@ -6685,11 +6687,9 @@ impl SimulationModule for DatedMixedModule {
                 Ok(())
             };
 
-            if let Err(error) = result {
+            if let Err(e) = result {
                 state.failed = true;
-                return Err(
-                    error.context("mixed wallet applied but checkpoint failed; replay stopped")
-                );
+                return Err(e.context("mixed wallet applied but checkpoint failed; replay stopped"));
             }
         }
         Ok(())
@@ -6697,7 +6697,7 @@ impl SimulationModule for DatedMixedModule {
 
     fn log_diagnostics(&self) -> anyhow::Result<()> {
         let state = self.state.borrow();
-        ensure!(
+        anyhow::ensure!(
             !state.failed
                 && state.pending.is_none()
                 && state.opened
@@ -6717,7 +6717,7 @@ impl SimulationModule for DatedMixedModule {
 
     fn reset(&self) -> anyhow::Result<()> {
         #[cfg(unix)]
-        ensure!(
+        anyhow::ensure!(
             self.recovery
                 .borrow()
                 .as_ref()
@@ -6737,10 +6737,12 @@ mod tests {
         data::order::BookOrder,
         enums::{BookAction, OrderSide},
         financial::{
-            MarginRates, MoneyTerms, PositionTreatment, QuoteConvention, Side, VariationFormula,
+            CouponAccrual, Entitlement, FuturesClearingMark, MarginRates, MoneyTerms,
+            PositionTreatment, QuoteConvention, RightKind, Side, VariationFormula,
         },
         types::{Price, Quantity},
     };
+    use nautilus_portfolio::futures::{FuturesFxMark, FuturesMark};
 
     use super::*;
 
@@ -7273,7 +7275,7 @@ mod tests {
             money(80)
         );
         let mark = |at: u64| {
-            MixedMark::Other(nautilus_portfolio::futures::FuturesMark {
+            MixedMark::Other(FuturesMark {
                 instrument: target,
                 terms_id: "new-terms".into(),
                 source_sha256: "e".repeat(64),
@@ -8258,7 +8260,7 @@ mod tests {
             clearing: vec![FuturesClearingSession {
                 id: "loss".into(),
                 at: 5_u64.into(),
-                marks: vec![nautilus_model::financial::FuturesClearingMark {
+                marks: vec![FuturesClearingMark {
                     instrument: future,
                     terms_id: "future".into(),
                     source_sha256: "a".repeat(64),
@@ -8482,7 +8484,7 @@ mod tests {
             &module.book,
             module.account,
             rub,
-            &[MixedMark::Fx(nautilus_portfolio::futures::FuturesFxMark {
+            &[MixedMark::Fx(FuturesFxMark {
                 currency: usd,
                 source_sha256: "b".repeat(64),
                 observed_at: 3_u64.into(),
@@ -9228,13 +9230,13 @@ mod tests {
         let coupon = super::super::dated_bond_settlement::ScheduledBondCoupon {
             source_sha256: "e".repeat(64),
             available_at: 5_u64.into(),
-            entitlement: nautilus_model::financial::Entitlement {
+            entitlement: Entitlement {
                 claim_id: "coupon".into(),
                 instrument,
-                kind: nautilus_model::financial::RightKind::Coupon,
+                kind: RightKind::Coupon,
                 terms_id: "ex".into(),
                 attached_terms_id: Some("before".into()),
-                accrual: Some(nautilus_model::financial::CouponAccrual {
+                accrual: Some(CouponAccrual {
                     date: "2026-12-09".parse().unwrap(),
                     attached_per_unit: Decimal::from(10),
                     ex_per_unit: Decimal::ZERO,
@@ -9484,7 +9486,7 @@ mod tests {
             clearing: vec![FuturesClearingSession {
                 id: "loss".into(),
                 at: 6_u64.into(),
-                marks: vec![nautilus_model::financial::FuturesClearingMark {
+                marks: vec![FuturesClearingMark {
                     instrument: future,
                     terms_id: "future".into(),
                     source_sha256: "a".repeat(64),
@@ -10002,7 +10004,7 @@ mod tests {
             clearing: vec![FuturesClearingSession {
                 id: "loss".into(),
                 at: 5_u64.into(),
-                marks: vec![nautilus_model::financial::FuturesClearingMark {
+                marks: vec![FuturesClearingMark {
                     instrument: future,
                     terms_id: "future".into(),
                     source_sha256: "a".repeat(64),
@@ -10204,7 +10206,7 @@ mod tests {
             clearing: vec![FuturesClearingSession {
                 id: "loss".into(),
                 at: 5_u64.into(),
-                marks: vec![nautilus_model::financial::FuturesClearingMark {
+                marks: vec![FuturesClearingMark {
                     instrument: future,
                     terms_id: "future".into(),
                     source_sha256: "a".repeat(64),
@@ -10474,7 +10476,7 @@ mod tests {
             clearing: vec![FuturesClearingSession {
                 id: "loss".into(),
                 at: 5_u64.into(),
-                marks: vec![nautilus_model::financial::FuturesClearingMark {
+                marks: vec![FuturesClearingMark {
                     instrument,
                     terms_id: "future".into(),
                     source_sha256: "a".repeat(64),
@@ -10580,7 +10582,7 @@ mod tests {
             settlement_fee_per_contract: Decimal::ONE,
             contract: MixedCashExpiryContract::EuropeanOption {
                 treatment: PositionTreatment::PremiumOption,
-                kind: nautilus_model::financial::OptionKind::Call,
+                kind: OptionKind::Call,
                 strike: Decimal::from(100),
                 settlement_price: Decimal::from(130),
                 units_per_contract: Decimal::ONE,
@@ -10689,10 +10691,10 @@ mod tests {
             3_u64.into(),
             3_u64.into(),
         );
-        let mark = |at: u64, price: i64| nautilus_model::financial::FuturesClearingSession {
+        let mark = |at: u64, price: i64| FuturesClearingSession {
             id: format!("clear-{at}"),
             at: at.into(),
-            marks: vec![nautilus_model::financial::FuturesClearingMark {
+            marks: vec![FuturesClearingMark {
                 instrument,
                 terms_id: "option".into(),
                 source_sha256: "a".repeat(64),

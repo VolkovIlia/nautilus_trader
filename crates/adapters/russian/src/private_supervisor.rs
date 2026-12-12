@@ -10,10 +10,9 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::identifiers::AccountId;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -74,7 +73,7 @@ impl Drop for Lease {
 }
 
 pub(crate) fn supervise(
-    owner: Arc<Mutex<SandboxOrderClient>>,
+    owner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     mut trades: PrivateTradeStream,
     mut orders: PrivateOrderStream,
     financial_streams: Option<(FinancialStream, FinancialStream)>,
@@ -131,14 +130,14 @@ pub(crate) fn supervise(
             result=financial_reader=>result,
         };
 
-        if let Err(error) = result {
-            log::warn!("T-Bank private observation generation invalidated: {error:#}");
+        if let Err(e) = result {
+            log::warn!("T-Bank private observation generation invalidated: {e:#}");
         }
     }
 }
 
 pub(crate) struct RestPrivateRecovery {
-    pub owner: Arc<Mutex<SandboxOrderClient>>,
+    pub owner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     pub health: PrivateHealth,
     pub cancel: CancellationToken,
     pub account: AccountId,
@@ -172,8 +171,8 @@ impl RestPrivateRecovery {
                 result = self.reconnect() => result,
             };
 
-            if let Err(error) = result {
-                log::warn!("T-Bank sandbox private reconnection deferred: {error:#}");
+            if let Err(e) = result {
+                log::warn!("T-Bank sandbox private reconnection deferred: {e:#}");
             }
         }
     }
@@ -207,7 +206,7 @@ impl RestPrivateRecovery {
 
     async fn verify_inventory(&self) -> anyhow::Result<()> {
         let mut owner = self.owner.lock().await;
-        ensure!(
+        anyhow::ensure!(
             owner.account_access().await?.full_access,
             "sandbox full access required"
         );
@@ -240,7 +239,7 @@ impl RestPrivateRecovery {
             }
         }
         let after = owner.account_observation(&self.instruments).await?;
-        ensure!(
+        anyhow::ensure!(
             active == retained && owner.active_requests().await? == active,
             "broker active inventory changed during reconnection"
         );
@@ -257,7 +256,7 @@ impl RestPrivateRecovery {
 }
 
 async fn retain_financial(
-    owner: &Mutex<SandboxOrderClient>,
+    owner: &tokio::sync::Mutex<SandboxOrderClient>,
     health: &PrivateHealth,
     mut stream: FinancialStream,
 ) -> anyhow::Result<()> {

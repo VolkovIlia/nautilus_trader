@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     financial::{
@@ -79,7 +79,7 @@ fn sub(a: i128, b: i128) -> anyhow::Result<i128> {
     a.checked_sub(b).context("bond valuation overflow")
 }
 fn exact(value: ExactMoney, currency: Currency) -> anyhow::Result<i128> {
-    ensure!(
+    anyhow::ensure!(
         value.currency == currency,
         "bond valuation currency mismatch"
     );
@@ -103,8 +103,8 @@ fn exposure(id: InstrumentId) -> BondExposure {
 /// obligations; coupon claims are separate assets. Open orders are not trades.
 ///
 /// # Errors
-/// Rejects wrong scope, mixed books, missing/stale/future marks, unknown coupon
-/// amounts, invalid quote economics or overflowing arithmetic.
+/// Returns an error if it encounters wrong scope, mixed books, missing/stale/future marks,
+/// unknown coupon amounts, invalid quote economics or overflowing arithmetic.
 pub fn value_account(
     projection: &FinancialProjection,
     book: &TermsBook,
@@ -114,14 +114,14 @@ pub fn value_account(
     at: UnixNanos,
     max_age_ns: u64,
 ) -> anyhow::Result<BondAccountSnapshot> {
-    ensure!(
+    anyhow::ensure!(
         projection.scope().account == account.to_string()
             && projection.scope().environment == "backtest"
             && projection.cash_authority() == CashAuthority::Calculated
             && projection.is_single_currency_bond_book(currency),
         "bond valuation requires a single-currency calculated backtest ledger"
     );
-    ensure!(
+    anyhow::ensure!(
         !at.is_zero()
             && projection.last_effective().is_none_or(|last| last <= at)
             && projection
@@ -133,7 +133,7 @@ pub fn value_account(
 
     for mark in marks {
         let quote = &mark.quote;
-        ensure!(
+        anyhow::ensure!(
             quote.instrument == mark.bond.id()
                 && mark.bond.currency() == currency
                 && quote.trade_at <= at
@@ -144,11 +144,11 @@ pub fn value_account(
         );
         mark.bond
             .consideration(book, quote, Decimal::ONE, QuantityUnit::Native)?;
-        ensure!(
+        anyhow::ensure!(
             book.resolve(quote.instrument, at, at)?.id == quote.terms_id,
             "bond mark predates a visible terms revision"
         );
-        ensure!(
+        anyhow::ensure!(
             index.insert(quote.instrument, mark).is_none(),
             "duplicate bond valuation mark"
         );
@@ -161,13 +161,13 @@ pub fn value_account(
         let entry = values.entry(id).or_insert_with(|| exposure(id));
         entry.realized_nanos = add(entry.realized_nanos, position.realized(currency))?;
         let qty = position.quantity();
-        ensure!(qty >= Decimal::ZERO, "short bond position unsupported");
+        anyhow::ensure!(qty >= Decimal::ZERO, "short bond position unsupported");
         if qty.is_zero() {
             continue;
         }
         let mark = index.get(&id).context("missing open bond mark")?;
         used.insert(id);
-        ensure!(
+        anyhow::ensure!(
             position.last_at() <= mark.quote.trade_at,
             "mark predates settled title"
         );
@@ -192,7 +192,7 @@ pub fn value_account(
         let id = pending.quote.instrument;
         let mark = index.get(&id).context("missing unsettled bond mark")?;
         used.insert(id);
-        ensure!(
+        anyhow::ensure!(
             pending.quote.trade_at <= mark.quote.trade_at,
             "mark predates confirmed trade"
         );
@@ -224,19 +224,19 @@ pub fn value_account(
         entry.settlement_cash_nanos = add(entry.settlement_cash_nanos, cash)?;
         entry.unrealized_nanos = add(entry.unrealized_nanos, add(marked, cash)?)?;
     }
-    ensure!(used.len() == index.len(), "unused bond valuation mark");
+    anyhow::ensure!(used.len() == index.len(), "unused bond valuation mark");
     let cash = projection.balance(currency).context("missing bond cash")?;
     let order_reserve = projection.reserved_bond_order_cash(currency)?;
     let settlement_reserve = projection.reserved_bond_cash(currency)?;
     let available = sub(sub(cash, order_reserve)?, settlement_reserve)?;
-    ensure!(available >= 0, "negative free bond cash");
+    anyhow::ensure!(available >= 0, "negative free bond cash");
     let mut receivable = 0;
     let mut coupon_realized = 0;
     let mut coupon_unrealized = 0;
 
     for (_, claim) in projection.claims() {
         let outstanding = claim.outstanding().context("unknown coupon receivable")?;
-        ensure!(
+        anyhow::ensure!(
             claim.funding().iter().all(|money| money.amount_nanos == 0),
             "coupon funding requirements not supported in isolated valuation"
         );

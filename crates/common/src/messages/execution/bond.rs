@@ -15,7 +15,7 @@
 //! Checked translation of native commands to the existing bond collateral ledger.
 //! This is a preparation boundary, not an execution client or order matcher.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{OrderSide, OrderType, TimeInForce},
@@ -56,7 +56,7 @@ impl BondCommandLane {
         strategy: StrategyId,
         client: Option<ClientId>,
     ) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.scope.environment == "backtest"
                 && trader == self.trader_id
                 && strategy == self.strategy_id
@@ -75,7 +75,7 @@ impl BondCommandLane {
             instrument,
             id,
         ))?;
-        ensure!(value.len() <= 512, "bond order identity too long");
+        anyhow::ensure!(value.len() <= 512, "bond order identity too long");
         Ok(value)
     }
 
@@ -87,7 +87,7 @@ impl BondCommandLane {
             instrument,
             id,
         ))?;
-        ensure!(value.len() <= 512, "bond position identity too long");
+        anyhow::ensure!(value.len() <= 512, "bond position identity too long");
         Ok(value)
     }
 
@@ -97,7 +97,7 @@ impl BondCommandLane {
         clock: &BondCommandClock,
         action: FinancialAction,
     ) -> anyhow::Result<FinancialEvent> {
-        ensure!(
+        anyhow::ensure!(
             !clock.at.is_zero()
                 && clock.sequence > 0
                 && clock.source_sha256.len() == 64
@@ -124,8 +124,8 @@ impl BondCommandLane {
     /// The order owner must cancel at expiration before advancing the ledger.
     ///
     /// # Errors
-    /// Rejects mismatched native identity, unsupported order instructions,
-    /// incorrect quotation, fee, quantity, publication or expiration.
+    /// Returns an error if it encounters mismatched native identity, unsupported order
+    /// instructions, incorrect quotation, fee, quantity, publication or expiration.
     pub fn submit_event(
         &self,
         command: &SubmitOrder,
@@ -137,7 +137,7 @@ impl BondCommandLane {
     ) -> anyhow::Result<FinancialEvent> {
         self.check_owner(command.trader_id, command.strategy_id, command.client_id)?;
         let init = &command.order_init;
-        ensure!(
+        anyhow::ensure!(
             command.instrument_id == bond.id()
                 && command.instrument_id == init.instrument_id
                 && command.client_order_id == init.client_order_id
@@ -146,14 +146,14 @@ impl BondCommandLane {
                 && limit.instrument == bond.id(),
             "bond submit identity mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             init.ts_event <= init.ts_init
                 && init.ts_init <= command.ts_init
                 && command.ts_init <= clock.at
                 && limit.trade_at == clock.at,
             "invalid bond submit chronology"
         );
-        ensure!(
+        anyhow::ensure!(
             command.params.is_none()
                 && command.exec_algorithm_id.is_none()
                 && !init.reconciliation
@@ -178,19 +178,19 @@ impl BondCommandLane {
                 && init.exec_spawn_id.is_none(),
             "unsupported native bond instructions"
         );
-        ensure!(
+        anyhow::ensure!(
             init.order_type == OrderType::Limit && init.time_in_force == TimeInForce::Gtd,
             "only explicit GTD limit orders are supported"
         );
         let expiration = init
             .expire_time
             .context("missing explicit bond order expiration")?;
-        ensure!(
+        anyhow::ensure!(
             clock.at < expiration && expiration <= limit.settlement_at,
             "bond order expires outside its settlement window"
         );
         let price = init.price.context("missing bond clean limit price")?;
-        ensure!(
+        anyhow::ensure!(
             price.as_decimal() == limit.clean_percent,
             "native limit differs from published clean quote"
         );
@@ -222,14 +222,15 @@ impl BondCommandLane {
     /// The projection checks that the reservation exists and has not executed.
     ///
     /// # Errors
-    /// Rejects wrong owner, future command clocks and unsupported broker IDs/params.
+    /// Returns an error if it encounters wrong owner, future command clocks and unsupported
+    /// broker IDs/params.
     pub fn cancel_event(
         &self,
         command: &CancelOrder,
         clock: &BondCommandClock,
     ) -> anyhow::Result<FinancialEvent> {
         self.check_owner(command.trader_id, command.strategy_id, command.client_id)?;
-        ensure!(
+        anyhow::ensure!(
             command.ts_init <= clock.at
                 && command.params.is_none()
                 && command.venue_order_id.is_none(),
@@ -249,7 +250,8 @@ impl BondCommandLane {
     /// atomically consume simulated liquidity before committing it.
     ///
     /// # Errors
-    /// Rejects inconsistent instrument, clocks or invalid event identity.
+    /// Returns an error if it encounters inconsistent instrument, clocks or invalid event
+    /// identity.
     #[expect(clippy::too_many_arguments)]
     pub fn execution_event(
         &self,
@@ -261,7 +263,7 @@ impl BondCommandLane {
         commission: ExactMoney,
         clock: &BondCommandClock,
     ) -> anyhow::Result<FinancialEvent> {
-        ensure!(
+        anyhow::ensure!(
             quote.instrument == instrument && quote.trade_at == clock.at,
             "native bond execution identity or clock mismatch"
         );
@@ -280,7 +282,7 @@ impl BondCommandLane {
     /// Returns the financial position identity for an explicit native cycle.
     ///
     /// # Errors
-    /// Rejects an oversized encoded identity.
+    /// Returns an error if it encounters an oversized encoded identity.
     pub fn financial_position_id(
         &self,
         instrument: InstrumentId,
@@ -292,7 +294,7 @@ impl BondCommandLane {
     /// Returns the financial order identity for confirmed execution reconciliation.
     ///
     /// # Errors
-    /// Rejects an oversized encoded identity.
+    /// Returns an error if it encounters an oversized encoded identity.
     pub fn financial_order_id(
         &self,
         instrument: InstrumentId,

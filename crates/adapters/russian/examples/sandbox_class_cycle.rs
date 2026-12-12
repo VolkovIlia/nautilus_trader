@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::OrderSide,
@@ -47,14 +47,14 @@ async fn execute(
     let mapping = &manifest.mapping;
     let verified = client.verify_instrument(manifest, book).await?;
     let status = client.trading_status(mapping).await?;
-    ensure!(
+    anyhow::ensure!(
         status.limit_orders && status.api_trading,
         "broker limit orders unavailable"
     );
     let snapshot = client.order_book(mapping, 1).await?;
     let quote = snapshot.quote.context("two-sided snapshot unavailable")?;
     let at = now();
-    ensure!(
+    anyhow::ensure!(
         at >= quote.ts_event && at.as_u64() - quote.ts_event.as_u64() <= 60_000_000_000,
         "sandbox quote is stale"
     );
@@ -63,7 +63,7 @@ async fn execute(
         OrderSide::Sell => (quote.bid_price, quote.bid_size, "SELL"),
     };
     let lot = Decimal::from(mapping.lot_size);
-    ensure!(available.as_decimal() >= lot, "fresh book lacks one lot");
+    anyhow::ensure!(available.as_decimal() >= lot, "fresh book lacks one lot");
     let terms = book.resolve(mapping.instrument, at, at)?;
     let request = UUID4::new();
     let order = PreparedOrder::prepare(
@@ -80,8 +80,8 @@ async fn execute(
         30_000_000_000,
     )?;
 
-    if let Err(error) = owner.submit(order, 30_000_000_000).await {
-        eprintln!("{label} submission needs recovery: {error:#}");
+    if let Err(e) = owner.submit(order, 30_000_000_000).await {
+        eprintln!("{label} submission needs recovery: {e:#}");
     }
     let mut last = None;
 
@@ -97,7 +97,7 @@ async fn execute(
                         .await
                     {
                         Ok(fill) => return Ok(fill),
-                        Err(error) => last_error = Some(error),
+                        Err(e) => last_error = Some(e),
                     }
                     tokio::time::sleep(Duration::from_millis(700)).await;
                 }
@@ -107,7 +107,7 @@ async fn execute(
                 anyhow::bail!("{label} terminal without fill: {:?}", observation.status);
             }
             Ok(observation) => last = Some(observation),
-            Err(error) => eprintln!("{label} recovery pending: {error:#}"),
+            Err(e) => eprintln!("{label} recovery pending: {e:#}"),
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -120,7 +120,7 @@ async fn execute(
                 .reconcile_terminal_execution(request, &verified, terms, 5)
                 .await;
         }
-        ensure!(
+        anyhow::ensure!(
             final_state.status.is_terminal(),
             "cancellation not confirmed"
         );
@@ -144,11 +144,11 @@ fn replay(
 ) -> anyhow::Result<()> {
     let journal = OrderJournal::reopen(&output.join("orders.journal"), &account.account_id)?;
     let requests = journal.requests();
-    ensure!(requests.len() == 2, "expected exactly two journaled orders");
+    anyhow::ensure!(requests.len() == 2, "expected exactly two journaled orders");
     let source: Value = serde_json::from_slice(&fs::read(input.join("instrument.json"))?)?;
     let operations: Value =
         serde_json::from_slice(&fs::read(output.join("closing-operations.json"))?)?;
-    ensure!(
+    anyhow::ensure!(
         operations["hasNext"] == false,
         "incomplete captured operation history"
     );
@@ -182,7 +182,7 @@ fn replay(
                     && row["type"] == "OPERATION_TYPE_BROKER_FEE"
             })
             .collect::<Vec<_>>();
-        ensure!(fee_debits.len() <= 1, "duplicate captured fee debit");
+        anyhow::ensure!(fee_debits.len() <= 1, "duplicate captured fee debit");
         let replayed = nautilus_russian::reports::sandbox_execution(
             native_account,
             order,
@@ -202,7 +202,7 @@ fn replay(
         // The report UUID describes an emission. The authenticated trade ID is stable.
         captured["fill"]["report_id"] = Value::Null;
         replayed["fill"]["report_id"] = Value::Null;
-        ensure!(
+        anyhow::ensure!(
             captured == replayed,
             "native fill replay differs for {side}"
         );
@@ -225,13 +225,13 @@ async fn main() -> anyhow::Result<()> {
     let action = args
         .next()
         .context("expected sandbox token file or --replay")?;
-    ensure!(
+    anyhow::ensure!(
         args.next().is_none(),
         "usage: sandbox_class_cycle INPUT NEW_OUTPUT TOKEN_FILE"
     );
     let account: Account =
         serde_json::from_reader(BufReader::new(File::open(input.join("account.json"))?))?;
-    ensure!(
+    anyhow::ensure!(
         account.name.starts_with("nautilus-"),
         "dedicated reference account required"
     );

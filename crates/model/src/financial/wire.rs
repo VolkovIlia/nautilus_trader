@@ -16,7 +16,7 @@
 //! Narrow v1 compatibility boundary for sourced MOEX terms.
 //! This is a calculator, not an evidence authenticator or event processor.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
@@ -96,7 +96,7 @@ fn required(value: Option<&str>, name: &str) -> anyhow::Result<Decimal> {
 
 impl Publication {
     fn money(&self) -> anyhow::Result<MoneyTerms> {
-        ensure!(
+        anyhow::ensure!(
             self.version == 1 && self.financial_profile == format!("moex.v1.{}", self.asset),
             "unsupported financial profile"
         );
@@ -148,12 +148,12 @@ impl Publication {
     }
 
     fn admit(&self, request: &Request) -> anyhow::Result<QuantityUnit> {
-        ensure!(
+        anyhow::ensure!(
             self.instrument_id == request.instrument_id,
             "instrument mismatch"
         );
         let _: crate::identifiers::InstrumentId = self.instrument_id.parse()?;
-        ensure!(
+        anyhow::ensure!(
             self.source.content_sha256.len() == 64
                 && self
                     .source
@@ -162,7 +162,7 @@ impl Publication {
                     .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
             "invalid source digest"
         );
-        ensure!(
+        anyhow::ensure!(
             self.effective_from_ns
                 .is_some_and(|start| start <= request.effective_at_ns)
                 && self
@@ -181,7 +181,7 @@ impl Publication {
         if request.unit == "lots" {
             Ok(QuantityUnit::Lots)
         } else {
-            ensure!(request.unit == native_unit, "quantity unit mismatch");
+            anyhow::ensure!(request.unit == native_unit, "quantity unit mismatch");
             Ok(QuantityUnit::Native)
         }
     }
@@ -194,9 +194,10 @@ impl Publication {
 /// bytes; the source digest is validated structurally, not cryptographically.
 ///
 /// # Errors
-/// Rejects malformed or invisible terms, unsupported requests and inexact amounts.
+/// Returns an error if it encounters malformed or invisible terms, unsupported requests and
+/// inexact amounts.
 pub fn calculate_published_terms(terms_json: &str, request_json: &str) -> anyhow::Result<i128> {
-    ensure!(
+    anyhow::ensure!(
         terms_json.len() <= 1_048_576 && request_json.len() <= 65_536,
         "request too large"
     );
@@ -207,14 +208,14 @@ pub fn calculate_published_terms(terms_json: &str, request_json: &str) -> anyhow
     let quantity = decimal(&request.quantity)?;
     let amount = match request.operation.as_str() {
         "consideration" => {
-            ensure!(
+            anyhow::ensure!(
                 request.accrual_date.is_none() && request.side.is_none() && request.kind.is_none(),
                 "unexpected consideration arguments"
             );
             money.consideration(required(request.price.as_deref(), "price")?, quantity, unit)?
         }
         "dirty_bond" => {
-            ensure!(
+            anyhow::ensure!(
                 request.side.is_none() && request.kind.is_none(),
                 "unexpected bond arguments"
             );
@@ -231,7 +232,7 @@ pub fn calculate_published_terms(terms_json: &str, request_json: &str) -> anyhow
                     .bond_consideration(price, quantity, unit, accrued)?
                     .dirty()?
             } else {
-                ensure!(
+                anyhow::ensure!(
                     e.coupon_kind.as_deref() == Some("fixed"),
                     "published ACI is required for a non-fixed coupon"
                 );
@@ -259,7 +260,7 @@ pub fn calculate_published_terms(terms_json: &str, request_json: &str) -> anyhow
             }
         }
         "margin" => {
-            ensure!(
+            anyhow::ensure!(
                 request.price.is_none() && request.accrual_date.is_none(),
                 "unexpected margin arguments"
             );
@@ -273,7 +274,7 @@ pub fn calculate_published_terms(terms_json: &str, request_json: &str) -> anyhow
                 "maintenance" => MarginKind::Maintenance,
                 _ => anyhow::bail!("invalid margin kind"),
             };
-            ensure!(
+            anyhow::ensure!(
                 matches!(terms.asset.as_str(), "future" | "option")
                     || (kind == MarginKind::Maintenance
                         && matches!(terms.asset.as_str(), "share" | "fund" | "fx")),

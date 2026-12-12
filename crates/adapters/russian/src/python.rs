@@ -13,12 +13,13 @@ use nautilus_core::{
 use nautilus_model::{
     data::BarType,
     financial::{DatedTerms, TermsBook},
-    identifiers::{ClientId, Venue},
+    identifiers::{ClientId, InstrumentId, Venue},
 };
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{IntoPyObjectExt, prelude::*};
 use rust_decimal::Decimal;
 
+pub use self::{PyMoexSecurity as PySecurity, PyRussianBarMapping as PyBarMapping};
 use crate::{
     BarMapping,
     data::{TBankDataClientFactory, TBankDataConfig},
@@ -40,13 +41,13 @@ use crate::{
     frozen,
     from_py_object
 )]
-pub struct PyBarMapping {
+pub struct PyRussianBarMapping {
     inner: BarMapping,
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
-impl PyBarMapping {
+impl PyRussianBarMapping {
     #[new]
     fn py_new(
         bar_type: BarType,
@@ -75,13 +76,13 @@ impl PyBarMapping {
     frozen,
     from_py_object
 )]
-pub struct PySecurity {
+pub struct PyMoexSecurity {
     inner: Security,
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
-impl PySecurity {
+impl PyMoexSecurity {
     #[new]
     fn py_new(engine: String, market: String, board: String, secid: String) -> PyResult<Self> {
         let inner = Security {
@@ -123,8 +124,8 @@ impl PyMoexHistoryClient {
     fn bars<'py>(
         &self,
         py: Python<'py>,
-        security: PySecurity,
-        mapping: PyBarMapping,
+        security: PyMoexSecurity,
+        mapping: PyRussianBarMapping,
         start: Timestamp,
         end: Timestamp,
         max_pages: usize,
@@ -177,7 +178,7 @@ impl PyTBankHistoryClient {
         &self,
         py: Python<'py>,
         instrument_id: String,
-        mapping: PyBarMapping,
+        mapping: PyRussianBarMapping,
         start: Timestamp,
         end: Timestamp,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -221,7 +222,7 @@ impl TBankDataClientConfig {
     #[new]
     #[pyo3(signature = (instruments, environment, token, timeout_secs=30))]
     fn new(
-        instruments: Vec<(PyBarMapping, String)>,
+        instruments: Vec<(PyRussianBarMapping, String)>,
         environment: &str,
         token: String,
         timeout_secs: u64,
@@ -238,10 +239,10 @@ impl TBankDataClientConfig {
     }
 
     #[getter]
-    fn instruments(&self) -> Vec<(PyBarMapping, String)> {
+    fn instruments(&self) -> Vec<(PyRussianBarMapping, String)> {
         self.instruments
             .iter()
-            .map(|(mapping, uid)| (PyBarMapping { inner: *mapping }, uid.clone()))
+            .map(|(mapping, uid)| (PyRussianBarMapping { inner: *mapping }, uid.clone()))
             .collect()
     }
 
@@ -300,7 +301,7 @@ struct PyTBankVerifiedInstrument {
 #[pymethods]
 impl PyTBankVerifiedInstrument {
     #[getter]
-    fn instrument_id(&self) -> nautilus_model::identifiers::InstrumentId {
+    fn instrument_id(&self) -> InstrumentId {
         self.inner.manifest.mapping.instrument
     }
 }
@@ -478,8 +479,8 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
         TBANK_CLIENT_ID = *TBANK_CLIENT_ID,
         TBANK_VENUE = *TBANK_VENUE,
     );
-    m.add_class::<PyBarMapping>()?;
-    m.add_class::<PySecurity>()?;
+    m.add_class::<PyRussianBarMapping>()?;
+    m.add_class::<PyMoexSecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
     m.add_class::<PyTBankHistoryClient>()?;
     m.add_class::<TBankDataClientConfig>()?;

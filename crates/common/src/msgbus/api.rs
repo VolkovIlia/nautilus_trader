@@ -1685,7 +1685,7 @@ mod tests {
     #[cfg(feature = "defi")]
     use alloy_primitives::{U256, address};
     use bytes::Bytes;
-    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_core::{UUID4, UnixNanos, serialization::json_to_msgpack};
     #[cfg(feature = "defi")]
     use nautilus_model::defi::{
         AmmType, Chain, Dex, DexType, PoolIdentifier, PoolLiquidityUpdateType, Token,
@@ -3108,7 +3108,7 @@ mod tests {
         envelope["data_type"]["metadata"]["identifier"] = serde_json::json!("shadow");
         let payload = match encoding {
             SerializationEncoding::Json => serde_json::to_vec(&envelope).unwrap(),
-            SerializationEncoding::MsgPack => rmp_serde::to_vec_named(&envelope).unwrap(),
+            SerializationEncoding::MsgPack => json_to_msgpack(&envelope).unwrap(),
             SerializationEncoding::Sbe => unreachable!("custom payloads require JSON or MsgPack"),
         };
 
@@ -3181,7 +3181,7 @@ mod tests {
 
         let payload = match encoding {
             SerializationEncoding::Json => serde_json::to_vec(&envelope).unwrap(),
-            SerializationEncoding::MsgPack => rmp_serde::to_vec_named(&envelope).unwrap(),
+            SerializationEncoding::MsgPack => json_to_msgpack(&envelope).unwrap(),
             SerializationEncoding::Sbe => unreachable!("custom payloads require JSON or MsgPack"),
         };
 
@@ -3230,7 +3230,7 @@ mod tests {
                 serde_json::to_vec(&envelope).expect("JSON envelope must serialize")
             }
             SerializationEncoding::MsgPack => {
-                rmp_serde::to_vec_named(&envelope).expect("MsgPack envelope must serialize")
+                json_to_msgpack(&envelope).expect("MsgPack envelope must serialize")
             }
             SerializationEncoding::Sbe => {
                 unreachable!("schema encodings do not support custom payloads")

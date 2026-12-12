@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
     cache::CacheView,
@@ -29,15 +29,16 @@ use nautilus_model::{
     accounts::{Account, AccountAny, CashAccount, MarginAccount},
     enums::{AccountType, OmsType, OrderSide, PositionSide},
     events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted},
-    identifiers::{AccountId, ClientId, InstrumentId, TraderId, Venue},
+    financial::{DatedTerms, QuantityUnit, TermsBook},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue},
+    instruments::bond::BondOrderEconomics,
     orders::Order,
     position::PositionReplayEvent,
-    reports::{ExecutionMassStatus, PositionStatusReport},
+    reports::{ExecutionMassStatus, FillCommission, PositionStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Quantity},
 };
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::json;
-use tokio::sync::{Mutex, oneshot};
 
 use crate::{
     class_recovery::{ClassCut, ClassScope, clock},
@@ -58,7 +59,7 @@ pub(crate) struct ClassExecutionClient {
     cache: CacheView,
     node_clock: Rc<RefCell<dyn Clock>>,
     client: TBankClient,
-    owner: Arc<Mutex<SandboxOrderClient>>,
+    owner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     scope: ClassScope,
     startup: Option<ExecutionStartupAccount>,
     tasks: TaskGroup,
@@ -79,12 +80,12 @@ impl ClassExecutionClient {
         let [verified] = rc.instruments.as_slice() else {
             anyhow::bail!("one verified instrument per sandbox class account");
         };
-        ensure!(
+        anyhow::ensure!(
             (1..=100).contains(&rc.max_operation_pages)
                 && (1..=120_000_000_000).contains(&config.max_age_ns),
             "invalid class recovery budget"
         );
-        let book = nautilus_model::financial::TermsBook::new(config.terms.clone())?;
+        let book = TermsBook::new(config.terms.clone())?;
         let account = AccountId::new_checked(format!("TBANK_SANDBOX-{}", rc.broker_account))?;
         let owner = SandboxOrderClient::reopen(
             &rc.journal_path,
@@ -100,7 +101,7 @@ impl ClassExecutionClient {
             cache,
             node_clock,
             client,
-            owner: Arc::new(Mutex::new(owner)),
+            owner: Arc::new(tokio::sync::Mutex::new(owner)),
             scope: ClassScope {
                 verified: verified.clone(),
                 book: Arc::new(book),
@@ -128,7 +129,7 @@ impl ClassExecutionClient {
 
         if require_cash {
             let balances = native.balances();
-            ensure!(
+            anyhow::ensure!(
                 balances.len() == cut.balances.len()
                     && cut
                         .balances
@@ -167,8 +168,8 @@ impl ClassExecutionClient {
             pending: RefCell::new(None),
         };
         let callback = Rc::new(move |_| {
-            if let Err(error) = poll.tick() {
-                log::debug!("T-Bank lifecycle refresh deferred: {error:#}");
+            if let Err(e) = poll.tick() {
+                log::debug!("T-Bank lifecycle refresh deferred: {e:#}");
             }
         });
         self.node_clock.try_borrow_mut()?.set_timer(
@@ -207,7 +208,7 @@ fn native_inventory(
     let native = cache
         .account(&account)
         .context("missing scoped native account")?;
-    ensure!(
+    anyhow::ensure!(
         native.account_type() == scope.account_type()
             && !Account::calculated_account_state(&*native)
             && native.base_currency() == scope.base_currency(),
@@ -218,7 +219,7 @@ fn native_inventory(
         cut.verify_evidence(&retained)?;
     }
     let positions = cache.positions(None, None, None, Some(&account), None);
-    ensure!(
+    anyhow::ensure!(
         positions
             .iter()
             .all(|position| position.trader_id == trader
@@ -235,15 +236,15 @@ fn native_inventory(
         });
 
         if units == cut.units {
-            ensure!(closed, "native option settlement is missing");
+            anyhow::ensure!(closed, "native option settlement is missing");
         } else {
-            ensure!(
+            anyhow::ensure!(
                 allow_pending_delivery && !closed && units == delivery.signed_qty,
                 "native option exposure differs from broker settlement"
             );
         }
     } else {
-        ensure!(
+        anyhow::ensure!(
             units == cut.units,
             "native class position differs from broker operations: native={units}, broker={}",
             cut.units
@@ -260,16 +261,13 @@ fn native_inventory(
             OrderEventAny::Filled(fill) if fill.trade_id == fact.trade_id => Some(fill),
             _ => None,
         });
-        ensure!(
+        anyhow::ensure!(
             fills.next().is_some_and(|fill| {
                 fill.last_px == fact.last_px
                     && fill.last_qty == fact.last_qty
                     && fill.ts_event == fact.ts_event
                     && fill.account_id == account
-                    && fill
-                        .commission
-                        .map(nautilus_model::reports::FillCommission::Final)
-                        == Some(fact.commission)
+                    && fill.commission.map(FillCommission::Final) == Some(fact.commission)
             }) && fills.next().is_none(),
             "native class execution or commission differs for {id}"
         );
@@ -277,11 +275,11 @@ fn native_inventory(
     Ok(native.cloned())
 }
 
-type PendingLifecycleCut = oneshot::Receiver<anyhow::Result<ClassCut>>;
+type PendingLifecycleCut = tokio::sync::oneshot::Receiver<anyhow::Result<ClassCut>>;
 
 struct LifecyclePoll {
     cache: CacheView,
-    owner: Arc<Mutex<SandboxOrderClient>>,
+    owner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     client: TBankClient,
     scope: ClassScope,
     trader: TraderId,
@@ -297,16 +295,14 @@ struct LifecyclePoll {
 
 impl LifecyclePoll {
     fn tick(&self) -> anyhow::Result<()> {
-        use tokio::sync::oneshot::error::TryRecvError;
-
         if !self.ready.load(Ordering::Acquire) || self.spawner.cancellation_token().is_cancelled() {
             return Ok(());
         }
         let mut pending = self.pending.borrow_mut();
         if let Some(receiver) = pending.as_mut() {
             match receiver.try_recv() {
-                Err(TryRecvError::Empty) => return Ok(()),
-                Err(TryRecvError::Closed) => *pending = None,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return Ok(()),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => *pending = None,
                 Ok(result) => {
                     *pending = None;
                     return self.publish(&result?);
@@ -318,7 +314,7 @@ impl LifecyclePoll {
             return Ok(());
         }
         self.next.set(now.saturating_add(30_000_000_000));
-        let (send_cut, receive_cut) = oneshot::channel();
+        let (send_cut, receive_cut) = tokio::sync::oneshot::channel();
         let client = self.client.clone();
         let mut scope = self.scope.clone();
         let account = self.account;
@@ -349,7 +345,7 @@ impl LifecyclePoll {
 
     fn publish(&self, cut: &ClassCut) -> anyhow::Result<()> {
         let now = clock().as_u64();
-        ensure!(
+        anyhow::ensure!(
             now.saturating_sub(cut.at.as_u64()) <= self.scope.max_age_ns,
             "stale lifecycle cut"
         );
@@ -425,7 +421,7 @@ async fn futures_margin(
     let row = |key| live_instruments::money(&raw[key], Currency::RUB());
     let buy = row("initialMarginOnBuy")?;
     let sell = row("initialMarginOnSell")?;
-    ensure!(
+    anyhow::ensure!(
         buy > Decimal::ZERO && sell > Decimal::ZERO,
         "futures margin not supplied by broker"
     );
@@ -497,7 +493,7 @@ impl ExecutionClient for ClassExecutionClient {
         Ok(())
     }
     async fn connect(&mut self) -> anyhow::Result<()> {
-        ensure!(!self.connected, "sandbox class client is already connected");
+        anyhow::ensure!(!self.connected, "sandbox class client is already connected");
 
         if !self.tasks.is_open() {
             self.tasks
@@ -530,7 +526,7 @@ impl ExecutionClient for ClassExecutionClient {
             let notional = terms.money.consideration(
                 quote.bid_price.as_decimal().abs(),
                 Decimal::from(mapping.lot_size),
-                nautilus_model::financial::QuantityUnit::Native,
+                QuantityUnit::Native,
             )?;
             let notional = Decimal::try_from_i128_with_scale(notional.amount_nanos, 9)?;
             Some(
@@ -547,19 +543,19 @@ impl ExecutionClient for ClassExecutionClient {
         self.scope.asset_wallet = definition.asset_wallet;
         let mut owner = self.owner.lock().await;
         let access = owner.account_access().await?;
-        ensure!(
+        anyhow::ensure!(
             access.full_access,
             "sandbox class account lacks full access"
         );
         let verified = std::slice::from_ref(&self.scope.verified);
 
         if owner.journal().rest_spot_baseline().is_none() {
-            ensure!(
+            anyhow::ensure!(
                 owner.journal().requests().is_empty(),
                 "missing opening class baseline"
             );
             let inventory = owner.account_observation(verified).await?;
-            ensure!(
+            anyhow::ensure!(
                 inventory.holdings.is_empty(),
                 "sandbox class account must start flat"
             );
@@ -584,7 +580,7 @@ impl ExecutionClient for ClassExecutionClient {
         };
         let cache = self.cache.try_borrow()?;
         if cache.account(&self.account).is_none() {
-            ensure!(
+            anyhow::ensure!(
                 cut.orders.is_empty(),
                 "retained class orders require the original native cache"
             );
@@ -594,7 +590,7 @@ impl ExecutionClient for ClassExecutionClient {
                 positions: vec![],
             });
         } else {
-            ensure!(
+            anyhow::ensure!(
                 cache.instrument(&self.scope.instrument()).is_some(),
                 "retained native instrument missing"
             );
@@ -631,8 +627,8 @@ impl ExecutionClient for ClassExecutionClient {
     fn reported_bond_order_economics(
         &self,
         command: &SubmitOrder,
-    ) -> anyhow::Result<nautilus_model::instruments::bond::BondOrderEconomics> {
-        ensure!(
+    ) -> anyhow::Result<BondOrderEconomics> {
+        anyhow::ensure!(
             self.reported_bond_instrument() == Some(command.instrument_id)
                 && command.trader_id == self.trader
                 && command.client_id.is_none_or(|id| id == self.id)
@@ -645,7 +641,7 @@ impl ExecutionClient for ClassExecutionClient {
             .bond_reference
             .read()
             .map_err(|_| anyhow::anyhow!("bond reference lock poisoned"))?;
-        ensure!(
+        anyhow::ensure!(
             at >= verified.observed_at
                 && at.as_u64() - verified.observed_at.as_u64() <= self.scope.max_age_ns,
             "reported bond accrued interest is stale"
@@ -712,11 +708,11 @@ impl ExecutionClient for ClassExecutionClient {
         Ok(Some(status))
     }
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.ready.load(Ordering::Acquire) && self.tasks.is_empty(),
             "class command lane unavailable"
         );
-        ensure!(
+        anyhow::ensure!(
             cmd.trader_id == self.trader
                 && cmd.instrument_id == self.scope.instrument()
                 && cmd.client_id.is_none_or(|id| id == self.id),
@@ -727,7 +723,7 @@ impl ExecutionClient for ClassExecutionClient {
             .account(&self.account)
             .context("native class account missing")?;
         let order = cache.try_order_owned(&cmd.client_order_id)?;
-        ensure!(
+        anyhow::ensure!(
             cache.client_id(&cmd.client_order_id) == Some(&self.id)
                 && order.instrument_id() == cmd.instrument_id
                 && order.trader_id() == cmd.trader_id
@@ -744,7 +740,7 @@ impl ExecutionClient for ClassExecutionClient {
             .last_event()
             .context("missing native account state")?;
         let positions = cache.positions(None, None, None, Some(&self.account), None);
-        ensure!(
+        anyhow::ensure!(
             positions
                 .iter()
                 .all(|p| p.trader_id == self.trader && p.instrument_id == self.scope.instrument()),
@@ -767,7 +763,7 @@ impl ExecutionClient for ClassExecutionClient {
             let prepared = async {
                 let cut = scope.reconcile(&client, &mut owner, account).await?;
                 cut.verify_evidence(&native_state)?;
-                ensure!(
+                anyhow::ensure!(
                     cut.units == native_units
                         && cut.balances.len() == native_cash.len()
                         && cut
@@ -781,8 +777,8 @@ impl ExecutionClient for ClassExecutionClient {
             .await;
             let order = match prepared {
                 Ok(order) => order,
-                Err(error) => {
-                    log::warn!("T-Bank class admission withheld: {error:#}");
+                Err(e) => {
+                    log::warn!("T-Bank class admission withheld: {e:#}");
                     let at = clock();
                     let event = OrderDenied::new(
                         cmd.trader_id,
@@ -800,7 +796,7 @@ impl ExecutionClient for ClassExecutionClient {
             };
             let request = order.request_id();
             let result = async {
-                if let Err(error) = owner
+                if let Err(e) = owner
                     .submit_after_admission(order, scope.max_age_ns, |at| {
                         let submitted = OrderSubmitted::new(
                             cmd.trader_id,
@@ -819,28 +815,28 @@ impl ExecutionClient for ClassExecutionClient {
                     })
                     .await
                 {
-                    log::warn!("T-Bank class submission needs recovery: {error:#}");
+                    log::warn!("T-Bank class submission needs recovery: {e:#}");
                 }
                 publish_order(&client, &mut owner, &scope, account, id, request, &sender).await
             }
             .await;
 
-            if let Err(error) = result {
+            if let Err(e) = result {
                 ready.store(false, Ordering::Release);
-                log::warn!("T-Bank class execution requires reconciliation: {error:#}");
+                log::warn!("T-Bank class execution requires reconciliation: {e:#}");
             }
         })?;
         Ok(())
     }
     fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             cmd.instrument_id == self.scope.instrument(),
             "class query instrument mismatch"
         );
         self.schedule_order(cmd.client_order_id, false)
     }
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             cmd.instrument_id == self.scope.instrument() && cmd.trader_id == self.trader,
             "class cancel scope mismatch"
         );
@@ -849,12 +845,8 @@ impl ExecutionClient for ClassExecutionClient {
 }
 
 impl ClassExecutionClient {
-    fn schedule_order(
-        &self,
-        order: nautilus_model::identifiers::ClientOrderId,
-        cancel: bool,
-    ) -> anyhow::Result<()> {
-        ensure!(
+    fn schedule_order(&self, order: ClientOrderId, cancel: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
             self.connected && self.tasks.is_empty(),
             "class command lane unavailable"
         );
@@ -880,8 +872,8 @@ impl ClassExecutionClient {
             }
             .await;
 
-            if let Err(error) = result {
-                log::warn!("T-Bank class order refresh withheld: {error:#}");
+            if let Err(e) = result {
+                log::warn!("T-Bank class order refresh withheld: {e:#}");
             }
         })?;
         Ok(())
@@ -895,7 +887,7 @@ async fn prepare(
     command: &SubmitOrder,
     cut: &ClassCut,
 ) -> anyhow::Result<PreparedOrder> {
-    ensure!(
+    anyhow::ensure!(
         owner
             .journal()
             .request_for_client(command.client_order_id)
@@ -908,7 +900,7 @@ async fn prepare(
         .await?;
     let mapping = &verified.manifest.mapping;
     let status = client.trading_status(mapping).await?;
-    ensure!(
+    anyhow::ensure!(
         status.api_trading && status.limit_orders,
         "broker limit orders unavailable"
     );
@@ -922,7 +914,7 @@ async fn prepare(
         at,
         scope.max_age_ns,
     )?;
-    ensure!(
+    anyhow::ensure!(
         order.lots() == 1
             && matches!(
                 order.instruction(),
@@ -932,7 +924,7 @@ async fn prepare(
     );
     let units = Decimal::from(mapping.lot_size);
     if order.side() == OrderSide::Sell {
-        ensure!(cut.units >= units, "class sale exceeds confirmed holdings");
+        anyhow::ensure!(cut.units >= units, "class sale exceeds confirmed holdings");
     } else {
         let raw = client
             .post(
@@ -949,7 +941,7 @@ async fn prepare(
         } else {
             "buyLimits"
         };
-        ensure!(
+        anyhow::ensure!(
             raw["currency"]
                 .as_str()
                 .is_some_and(|code| code.eq_ignore_ascii_case("RUB"))
@@ -964,11 +956,9 @@ async fn prepare(
             .free
             .as_decimal();
         let price = order.native_price().context("missing scoped order limit")?;
-        let notional = terms.money.consideration(
-            price,
-            units,
-            nautilus_model::financial::QuantityUnit::Native,
-        )?;
+        let notional = terms
+            .money
+            .consideration(price, units, QuantityUnit::Native)?;
         let notional = Decimal::try_from_i128_with_scale(notional.amount_nanos, 9)?.abs();
         let required = match verified.manifest.family {
             InstrumentFamily::Bond => Decimal::try_from_i128_with_scale(
@@ -982,9 +972,9 @@ async fn prepare(
             }
             _ => notional + notional * Decimal::new(5, 4),
         };
-        ensure!(available >= required, "insufficient scoped sandbox cash");
+        anyhow::ensure!(available >= required, "insufficient scoped sandbox cash");
     }
-    ensure!(
+    anyhow::ensure!(
         owner.active_requests().await?.is_empty(),
         "broker inventory changed before class submission"
     );
@@ -993,11 +983,11 @@ async fn prepare(
 
 fn bond_economics(
     verified: &crate::provider::VerifiedInstrument,
-    terms: &nautilus_model::financial::DatedTerms,
+    terms: &DatedTerms,
     side: OrderSide,
     quantity: Decimal,
     price: Decimal,
-) -> anyhow::Result<nautilus_model::instruments::bond::BondOrderEconomics> {
+) -> anyhow::Result<BondOrderEconomics> {
     use nautilus_model::{
         financial::{ExactMoney, QuantityUnit},
         instruments::bond::BondOrderEconomics,
@@ -1005,7 +995,7 @@ fn bond_economics(
 
     let accrued =
         live_instruments::money(&verified.source["instrument"]["aciValue"], Currency::RUB())?;
-    ensure!(
+    anyhow::ensure!(
         accrued >= Decimal::ZERO && price > Decimal::ZERO,
         "invalid broker bond quotation"
     );
@@ -1105,7 +1095,7 @@ async fn publish_order(
                 )?;
                 return send(sender, ExecutionEvent::Account(state));
             }
-            Err(error) => last = Some(error),
+            Err(e) => last = Some(e),
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }

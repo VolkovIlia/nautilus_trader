@@ -15,7 +15,7 @@
 
 //! Checked translation of native commands into an isolated futures order lane.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::{OrderSide, OrderType, TimeInForce},
@@ -45,14 +45,15 @@ impl FuturesCommandLane {
             instrument,
             id,
         ))?;
-        ensure!(key.len() <= 480, "futures order identity too long");
+        anyhow::ensure!(key.len() <= 480, "futures order identity too long");
         Ok(key)
     }
 
     /// Translate a native explicit-position GTD limit instruction. No defaults
     /// are inferred for terms, variation formula or fees.
     /// # Errors
-    /// Rejects unsupported instructions, wrong ownership, clocks and terms.
+    /// Returns an error if it encounters unsupported instructions, wrong ownership, clocks and
+    /// terms.
     pub fn submit_intent(
         &self,
         command: &SubmitOrder,
@@ -62,7 +63,7 @@ impl FuturesCommandLane {
         now: UnixNanos,
     ) -> anyhow::Result<FuturesOrderIntent> {
         let order = self.limit_intent(command, book, formula, fee_bound, now)?;
-        ensure!(
+        anyhow::ensure!(
             matches!(
                 book.resolve(order.instrument, now, now)?.money.quotation,
                 QuoteConvention::Points { .. }
@@ -75,7 +76,8 @@ impl FuturesCommandLane {
     /// Translate a native stock, premium-option or margined-option GTD limit instruction.
     ///
     /// # Errors
-    /// Rejects unsupported instructions, wrong ownership, clocks or terms.
+    /// Returns an error if it encounters unsupported instructions, wrong ownership, clocks or
+    /// terms.
     pub fn submit_cash_intent(
         &self,
         command: &SubmitOrder,
@@ -101,7 +103,7 @@ impl FuturesCommandLane {
             PositionTreatment::MarginedOption(_) => matches!(quote, QuoteConvention::Points { .. }),
             _ => false,
         };
-        ensure!(
+        anyhow::ensure!(
             compatible,
             "invalid cash or option instrument treatment or quotation"
         );
@@ -130,7 +132,7 @@ impl FuturesCommandLane {
         now: UnixNanos,
     ) -> anyhow::Result<FuturesOrderIntent> {
         let init = &command.order_init;
-        ensure!(
+        anyhow::ensure!(
             command.trader_id == self.trader_id
                 && command.strategy_id == self.strategy_id
                 && command.client_id == self.client_id
@@ -140,14 +142,14 @@ impl FuturesCommandLane {
                 && init.client_order_id == command.client_order_id,
             "futures command ownership mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             !now.is_zero()
                 && init.ts_event <= init.ts_init
                 && init.ts_init <= command.ts_init
                 && command.ts_init <= now,
             "invalid futures command clock"
         );
-        ensure!(
+        anyhow::ensure!(
             init.order_type == OrderType::Limit
                 && init.time_in_force == TimeInForce::Gtd
                 && command.params.is_none()
@@ -175,7 +177,7 @@ impl FuturesCommandLane {
             "unsupported native futures instructions"
         );
         let expires_at = init.expire_time.context("missing futures expiration")?;
-        ensure!(now < expires_at, "expired futures instruction");
+        anyhow::ensure!(now < expires_at, "expired futures instruction");
         let position = command
             .position_id
             .context("explicit futures position cycle required")?;
@@ -186,12 +188,12 @@ impl FuturesCommandLane {
             command.instrument_id,
             position,
         ))?;
-        ensure!(
+        anyhow::ensure!(
             position_id.len() <= 480,
             "futures position identity too long"
         );
         let terms = book.resolve(command.instrument_id, now, now)?;
-        ensure!(
+        anyhow::ensure!(
             terms.money.currency == fee_bound.currency && fee_bound.amount_nanos >= 0,
             "invalid dated limit fee ceiling"
         );
@@ -216,9 +218,10 @@ impl FuturesCommandLane {
 
     /// Translate cancellation without interpreting a broker acknowledgement.
     /// # Errors
-    /// Rejects mismatched owner, clock or unsupported cancellation flags.
+    /// Returns an error if it encounters mismatched owner, clock or unsupported cancellation
+    /// flags.
     pub fn cancel_key(&self, command: &CancelOrder, now: UnixNanos) -> anyhow::Result<String> {
-        ensure!(
+        anyhow::ensure!(
             !now.is_zero()
                 && command.ts_init <= now
                 && command.trader_id == self.trader_id

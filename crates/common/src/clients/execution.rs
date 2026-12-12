@@ -24,13 +24,16 @@ use nautilus_core::{DurationNanos, Params, UnixNanos, time::get_atomic_clock_rea
 use nautilus_model::{
     accounts::AccountAny,
     enums::{LiquiditySide, OmsType},
+    events::AccountState,
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
     },
-    instruments::InstrumentAny,
+    instruments::{InstrumentAny, bond::BondOrderEconomics},
     orders::OrderAny,
+    position::Position,
     reports::{
-        ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
+        ExecutionFeeCorrectionDraft, ExecutionFillFact, ExecutionMassStatus, FillReport,
+        OrderStatusReport, PositionStatusReport, mass_status::OptionDelivery,
     },
     types::{AccountBalance, MarginBalance, Money, Price, Quantity},
 };
@@ -50,7 +53,7 @@ use crate::messages::execution::{
 pub struct ExecutionStartupAccount {
     pub account: AccountAny,
     pub instruments: Vec<InstrumentAny>,
-    pub positions: Vec<nautilus_model::position::Position>,
+    pub positions: Vec<Position>,
 }
 
 /// Journal-scoped recovery from one broker observation pass. It never asserts
@@ -60,7 +63,7 @@ pub struct RetainedExecutionRecovery {
     pub orders: Option<Vec<OrderStatusReport>>,
     pub facts: Vec<ExecutionFillFact>,
     /// Account-scoped option payouts confirmed by the same broker cut.
-    pub option_deliveries: Vec<nautilus_model::reports::mass_status::OptionDelivery>,
+    pub option_deliveries: Vec<OptionDelivery>,
 }
 
 /// Default maximum absolute position difference tolerated during reconciliation.
@@ -511,10 +514,10 @@ pub trait ExecutionClient {
     /// None means unsupported or no retained conflict.
     ///
     /// # Errors
-    /// Returns an error when the retained correction cannot be verified.
+    /// Returns an error if the retained correction cannot be verified.
     async fn refresh_retained_execution_fee_correction(
         &self,
-    ) -> anyhow::Result<Option<nautilus_model::reports::ExecutionFeeCorrectionDraft>> {
+    ) -> anyhow::Result<Option<ExecutionFeeCorrectionDraft>> {
         Ok(None)
     }
 
@@ -522,7 +525,7 @@ pub trait ExecutionClient {
     /// journal observation pass. The default preserves facts-only clients.
     ///
     /// # Errors
-    /// Returns an error when the retained recovery evidence cannot be collected.
+    /// Returns an error if the retained recovery evidence cannot be collected.
     async fn generate_retained_execution_recovery(
         &self,
     ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
@@ -559,21 +562,16 @@ pub trait ExecutionClient {
     /// Returns dated clean and accrued consideration for the client's configured bond.
     ///
     /// # Errors
-    /// Rejects missing or stale broker terms or an out-of-scope order.
-    fn reported_bond_order_economics(
-        &self,
-        _: &SubmitOrder,
-    ) -> anyhow::Result<nautilus_model::instruments::bond::BondOrderEconomics> {
+    /// Returns an error if it encounters missing or stale broker terms or an out-of-scope order.
+    fn reported_bond_order_economics(&self, _: &SubmitOrder) -> anyhow::Result<BondOrderEconomics> {
         anyhow::bail!("broker-reported bond admission unavailable")
     }
 
     /// Returns an authoritative cash update after retained startup executions have been applied.
     ///
     /// # Errors
-    /// Returns an error when the account scope or cash reconciliation fails.
-    async fn generate_startup_cash_state(
-        &self,
-    ) -> anyhow::Result<Option<nautilus_model::events::AccountState>> {
+    /// Returns an error if the account scope or cash reconciliation fails.
+    async fn generate_startup_cash_state(&self) -> anyhow::Result<Option<AccountState>> {
         Ok(None)
     }
 
@@ -584,7 +582,7 @@ pub trait ExecutionClient {
     /// of complete account history and does not authorize trading startup.
     ///
     /// # Errors
-    /// Returns an error when the supported recovery scope cannot be verified.
+    /// Returns an error if the supported recovery scope cannot be verified.
     async fn verify_retained_financial_state(&self) -> anyhow::Result<bool> {
         Ok(false)
     }

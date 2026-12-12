@@ -4,12 +4,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_common::cache::Cache;
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    enums::AccountType,
+    enums::{AccountType, OrderStatus},
     events::{AccountState, OrderEventAny, OrderFilled},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, TraderId,
@@ -28,17 +28,17 @@ use crate::{
 // Do not apply an absolute broker cash observation to a locally calculated
 // account: that would mix authorities and could double-count cash deltas.
 pub(crate) fn reported_rub_balance(account: &AccountAny) -> anyhow::Result<AccountBalance> {
-    ensure!(
+    anyhow::ensure!(
         matches!(account, AccountAny::Cash(_)) && !Account::calculated_account_state(account),
         "broker refresh requires a reported-only native cash account"
     );
     let balances = account.balances();
-    ensure!(balances.len() == 1, "one native RUB wallet required");
+    anyhow::ensure!(balances.len() == 1, "one native RUB wallet required");
     let balance = balances
         .into_values()
         .next()
         .context("missing native RUB wallet")?;
-    ensure!(
+    anyhow::ensure!(
         balance.currency.code.as_str() == "RUB"
             && account.base_currency() == Some(balance.currency),
         "native cash account currency mismatch"
@@ -48,7 +48,7 @@ pub(crate) fn reported_rub_balance(account: &AccountAny) -> anyhow::Result<Accou
 
 pub(crate) fn verify_reported_cash_account(account: &AccountAny) -> anyhow::Result<()> {
     let balance = reported_rub_balance(account)?;
-    ensure!(
+    anyhow::ensure!(
         balance.locked.as_decimal().is_zero() && balance.total == balance.free,
         "native cash account is not an unencumbered RUB wallet"
     );
@@ -73,11 +73,11 @@ pub(crate) fn reported_cash_event(
     let prior = account
         .last_event()
         .context("native account has no state event")?;
-    ensure!(
+    anyhow::ensure!(
         at >= prior.ts_event && at >= prior.ts_init,
         "broker cash observation predates native account state"
     );
-    ensure!(
+    anyhow::ensure!(
         current.currency == balance.currency,
         "cash refresh changes account currency"
     );
@@ -170,7 +170,7 @@ pub(crate) fn spot_position_quantities(
     let mut unverified = HashSet::new();
 
     for position in rows {
-        ensure!(
+        anyhow::ensure!(
             position.trader_id == trader && position.account_id == account_id,
             "foreign position in sandbox account"
         );
@@ -178,7 +178,7 @@ pub(crate) fn spot_position_quantities(
         if position.signed_qty.is_zero() {
             continue;
         }
-        ensure!(
+        anyhow::ensure!(
             position.signed_qty > rust_decimal::Decimal::ZERO,
             "short spot position unsupported"
         );
@@ -197,7 +197,7 @@ pub(crate) fn spot_position_quantities(
                 entry.insert(position.signed_qty);
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
-                ensure!(
+                anyhow::ensure!(
                     scoped && !unverified.contains(&instrument),
                     "split position lacks native ownership evidence"
                 );
@@ -259,12 +259,12 @@ pub(crate) fn verify_buy_reservation(
     buys: &[(UUID4, i128)],
     blocked_nanos: i128,
 ) -> anyhow::Result<Option<BuyReservationEvidence>> {
-    ensure!(blocked_nanos >= 0, "negative broker cash reservation");
+    anyhow::ensure!(blocked_nanos >= 0, "negative broker cash reservation");
     let mut ids = HashSet::with_capacity(buys.len());
     let mut notional = 0_i128;
 
     for (id, amount) in buys {
-        ensure!(
+        anyhow::ensure!(
             *amount > 0 && ids.insert(*id),
             "invalid or duplicate active buy reservation"
         );
@@ -275,7 +275,7 @@ pub(crate) fn verify_buy_reservation(
 
     match buys {
         [] => {
-            ensure!(
+            anyhow::ensure!(
                 blocked_nanos == 0,
                 "blocked cash without a retained active buy"
             );
@@ -284,7 +284,7 @@ pub(crate) fn verify_buy_reservation(
         [(request_id, remaining)] => {
             // A conservative cash-only limit recovery cannot certify a reserve
             // below its remaining limit notional. Excess is not fee authority.
-            ensure!(
+            anyhow::ensure!(
                 blocked_nanos >= notional,
                 "observed cash reserve below remaining buy limit notional"
             );
@@ -314,7 +314,7 @@ pub(crate) fn verify_native_active_recovery(
     broker: &crate::accounts::AccountObservation,
 ) -> anyhow::Result<()> {
     let journal = owner.journal();
-    ensure!(
+    anyhow::ensure!(
         broker.account == journal.account(),
         "active recovery broker account mismatch"
     );
@@ -343,7 +343,7 @@ pub(crate) fn verify_native_active_recovery(
                 })
                 .context("unverified active native instrument")?;
             let facts = owner.retained_execution_facts(id, instrument)?;
-            ensure!(
+            anyhow::ensure!(
                 verify_active_fact_prefix(&order, trader, &report, &facts)?,
                 "active broker order {order_id} is not fully reflected in native cache"
             );
@@ -362,11 +362,11 @@ pub(crate) fn verify_native_cash_cut(
     after: &NativeRecoveryInventory,
     broker: &AccountBalance,
 ) -> anyhow::Result<()> {
-    ensure!(
+    anyhow::ensure!(
         before == after,
         "native financial inventory changed during broker recovery"
     );
-    ensure!(
+    anyhow::ensure!(
         &after.cash == broker,
         "native and broker recovery cash balances disagree"
     );
@@ -374,7 +374,7 @@ pub(crate) fn verify_native_cash_cut(
 }
 
 fn match_fill_identity(actual: &OrderFilled, expected: &FillReport) -> anyhow::Result<()> {
-    ensure!(
+    anyhow::ensure!(
         actual.account_id == expected.account_id
             && actual.instrument_id == expected.instrument_id
             && Some(actual.client_order_id) == expected.client_order_id
@@ -391,7 +391,7 @@ fn match_fill_identity(actual: &OrderFilled, expected: &FillReport) -> anyhow::R
 
 fn match_fill(actual: &OrderFilled, expected: &FillReport) -> anyhow::Result<()> {
     match_fill_identity(actual, expected)?;
-    ensure!(
+    anyhow::ensure!(
         actual.commission == Some(expected.commission),
         "native execution commission differs from retained actual cost"
     );
@@ -409,7 +409,7 @@ fn inspect_deferred_position_fragments<'a>(
     fragments: impl IntoIterator<Item = &'a OrderFilled>,
 ) -> anyhow::Result<bool> {
     match_fill_identity(actual, expected)?;
-    ensure!(
+    anyhow::ensure!(
         actual.commission.is_none(),
         "deferred proof requires an originally unknown fee"
     );
@@ -418,7 +418,7 @@ fn inspect_deferred_position_fragments<'a>(
     let mut retained = Vec::with_capacity(2);
 
     for fragment in fragments {
-        ensure!(
+        anyhow::ensure!(
             (fragment.event_id == actual.event_id
                 || fragment.causation_id == Some(actual.event_id))
                 && seen.insert(fragment.event_id)
@@ -434,24 +434,24 @@ fn inspect_deferred_position_fragments<'a>(
                 && fragment.ts_event == actual.ts_event,
             "deferred position fragment identity or causation mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             fragment.last_qty.non_zero(),
             "zero deferred execution fragment"
         );
         quantity = quantity
             .checked_add(fragment.last_qty)
             .context("deferred quantity overflow")?;
-        ensure!(retained.len() < 2, "ambiguous deferred execution fragments");
+        anyhow::ensure!(retained.len() < 2, "ambiguous deferred execution fragments");
         retained.push(fragment);
     }
-    ensure!(
+    anyhow::ensure!(
         !retained.is_empty() && quantity == expected.last_qty,
         "deferred position quantity differs from broker"
     );
 
     let verify = |fragment: &OrderFilled, allocated: Money| -> anyhow::Result<bool> {
         if let Some(posted) = fragment.commission {
-            ensure!(
+            anyhow::ensure!(
                 posted == allocated,
                 "deferred fragment commission differs from native allocation"
             );
@@ -471,7 +471,7 @@ fn inspect_deferred_position_fragments<'a>(
             } else {
                 (*b, *a)
             };
-            ensure!(
+            anyhow::ensure!(
                 first.event_id == actual.event_id && second.causation_id == Some(actual.event_id),
                 "deferred flip lacks closing/opening provenance"
             );
@@ -482,7 +482,7 @@ fn inspect_deferred_position_fragments<'a>(
                 second.position_id,
                 second.event_id,
             )?;
-            ensure!(
+            anyhow::ensure!(
                 closing.last_qty == first.last_qty && opening.last_qty == second.last_qty,
                 "deferred flip allocation quantity mismatch"
             );
@@ -505,7 +505,7 @@ fn verify_deferred_position_fragments<'a>(
     expected: &FillReport,
     fragments: impl IntoIterator<Item = &'a OrderFilled>,
 ) -> anyhow::Result<()> {
-    ensure!(
+    anyhow::ensure!(
         inspect_deferred_position_fragments(actual, expected, fragments)?,
         "deferred position fee is still unknown"
     );
@@ -523,7 +523,7 @@ fn match_fill_with_cache(
     let account = cache
         .account(&actual.account_id)
         .context("deferred recovery account missing")?;
-    ensure!(
+    anyhow::ensure!(
         matches!(&*account, AccountAny::Cash(_)) && !account.calculated_account_state(),
         "deferred recovery requires reported-only native cash account"
     );
@@ -559,16 +559,16 @@ pub(crate) fn capture_retained_orders(
     for id in requests {
         let intent = journal.order(id).context("missing retained intent")?;
         let order_id = intent.client_order_id();
-        ensure!(
+        anyhow::ensure!(
             ids.insert(order_id),
             "duplicate retained client order identity"
         );
-        ensure!(
+        anyhow::ensure!(
             new_order != Some(order_id),
             "new command already has a retained broker intent"
         );
         let order = cache.try_order_owned(&order_id)?;
-        ensure!(
+        anyhow::ensure!(
             cache.client_id(&order_id) == Some(&client)
                 && order.trader_id() == trader
                 && order.account_id() == Some(account)
@@ -589,14 +589,13 @@ pub(crate) fn capture_retained_orders(
             && order.trader_id() == trader
             && matches!(
                 order.status(),
-                nautilus_model::enums::OrderStatus::Initialized
-                    | nautilus_model::enums::OrderStatus::Released
+                OrderStatus::Initialized | OrderStatus::Released
             )
             && order.venue_order_id().is_none()
             && order.filled_qty().is_zero();
         let local_terminal =
             order.is_closed() && order.venue_order_id().is_none() && order.filled_qty().is_zero();
-        ensure!(
+        anyhow::ensure!(
             local_candidate || local_terminal,
             "native account order {order_id} lacks retained broker intent"
         );
@@ -620,7 +619,7 @@ impl RecoveryFeeEvidence {
         let mut result = Self::default();
 
         for (_, order) in snapshots {
-            ensure!(
+            anyhow::ensure!(
                 order.account_id() == Some(account),
                 "foreign order in recovery evidence"
             );
@@ -636,11 +635,11 @@ impl RecoveryFeeEvidence {
                 let native = cache
                     .account(&account)
                     .context("deferred recovery account missing")?;
-                ensure!(
+                anyhow::ensure!(
                     matches!(&*native, AccountAny::Cash(_)) && !native.calculated_account_state(),
                     "deferred recovery requires reported-only native cash account"
                 );
-                ensure!(
+                anyhow::ensure!(
                     fill.account_id == account
                         && fill.client_order_id == order.client_order_id()
                         && fill.instrument_id == order.instrument_id(),
@@ -657,7 +656,7 @@ impl RecoveryFeeEvidence {
                             .cloned(),
                     );
                 }
-                ensure!(
+                anyhow::ensure!(
                     result
                         .fragments
                         .insert((fill.client_order_id, fill.trade_id), fragments)
@@ -702,7 +701,7 @@ impl RecoveryFeeEvidence {
         report: &OrderStatusReport,
         fills: &[FillReport],
     ) -> anyhow::Result<(bool, bool)> {
-        ensure!(
+        anyhow::ensure!(
             report.order_status.is_closed(),
             "terminal recovery report required"
         );
@@ -737,14 +736,14 @@ impl RecoveryFeeEvidence {
         trader: TraderId,
         snapshots: &[(UUID4, OrderAny)],
     ) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             journal.requests().len() == snapshots.len(),
             "retained order inventory changed"
         );
         journal.verify_private_inventory()?;
         let mut seen = HashSet::with_capacity(snapshots.len());
         for (id, order) in snapshots {
-            ensure!(seen.insert(*id), "duplicate native order snapshot");
+            anyhow::ensure!(seen.insert(*id), "duplicate native order snapshot");
             self.verify_order_applied(journal, account, trader, *id, order)?;
         }
         Ok(())
@@ -756,7 +755,7 @@ fn verify_order_report_identity(
     trader: TraderId,
     report: &OrderStatusReport,
 ) -> anyhow::Result<()> {
-    ensure!(
+    anyhow::ensure!(
         order.account_id() == Some(report.account_id)
             && order.trader_id() == trader
             && Some(order.client_order_id()) == report.client_order_id
@@ -784,11 +783,11 @@ pub(crate) fn verify_active_fact_prefix(
     facts: &[ExecutionFillFact],
 ) -> anyhow::Result<bool> {
     verify_order_report_identity(order, trader, report)?;
-    ensure!(
+    anyhow::ensure!(
         report.order_status.is_open(),
         "active recovery requires an open broker order"
     );
-    ensure!(
+    anyhow::ensure!(
         !order.is_closed(),
         "closed native order conflicts with active broker order"
     );
@@ -797,7 +796,7 @@ pub(crate) fn verify_active_fact_prefix(
 
     for fact in facts {
         fact.validate()?;
-        ensure!(
+        anyhow::ensure!(
             fact.account_id == report.account_id
                 && fact.instrument_id == report.instrument_id
                 && fact.venue_order_id == report.venue_order_id
@@ -805,7 +804,7 @@ pub(crate) fn verify_active_fact_prefix(
                 && Some(fact.order_side) == report.order_side,
             "execution fact outside active order scope"
         );
-        ensure!(
+        anyhow::ensure!(
             by_id.insert(fact.trade_id, fact).is_none(),
             "duplicate active execution fact"
         );
@@ -813,7 +812,7 @@ pub(crate) fn verify_active_fact_prefix(
             .checked_add(fact.last_qty.as_decimal())
             .context("broker fill quantity overflow")?;
     }
-    ensure!(
+    anyhow::ensure!(
         observed == report.filled_qty.as_decimal(),
         "active broker execution prefix incomplete"
     );
@@ -836,7 +835,7 @@ pub(crate) fn verify_active_fact_prefix(
             _ => {}
         }
     }
-    ensure!(
+    anyhow::ensure!(
         applied == order.filled_qty().as_decimal(),
         "native active fill event total differs from order"
     );
@@ -847,7 +846,7 @@ pub(crate) fn verify_active_fact_prefix(
 }
 
 fn verify_active_fill(actual: &OrderFilled, expected: &ExecutionFillFact) -> anyhow::Result<()> {
-    ensure!(
+    anyhow::ensure!(
         actual.account_id == expected.account_id
             && actual.instrument_id == expected.instrument_id
             && Some(actual.client_order_id) == expected.client_order_id
@@ -862,13 +861,13 @@ fn verify_active_fill(actual: &OrderFilled, expected: &ExecutionFillFact) -> any
 
     match expected.commission {
         FillCommission::Unknown | FillCommission::Provisional(_) => {
-            ensure!(
+            anyhow::ensure!(
                 actual.commission.is_none(),
                 "native active fill contains an unverified final fee"
             );
         }
         FillCommission::Final(fee) => {
-            ensure!(
+            anyhow::ensure!(
                 actual.commission == Some(fee),
                 "native active fill final fee differs"
             );
@@ -891,7 +890,7 @@ fn verify_report_prefix_with(
     let mut reported = rust_decimal::Decimal::ZERO;
 
     for fill in fills {
-        ensure!(
+        anyhow::ensure!(
             fill.account_id == report.account_id
                 && fill.instrument_id == report.instrument_id
                 && fill.client_order_id == report.client_order_id
@@ -900,7 +899,7 @@ fn verify_report_prefix_with(
                 && fill.last_qty.non_zero(),
             "expected trade outside recovered order scope"
         );
-        ensure!(
+        anyhow::ensure!(
             by_id.insert(fill.trade_id, fill).is_none(),
             "duplicate expected trade"
         );
@@ -908,7 +907,7 @@ fn verify_report_prefix_with(
             .checked_add(fill.last_qty.as_decimal())
             .context("broker fill quantity overflow")?;
     }
-    ensure!(
+    anyhow::ensure!(
         reported == report.filled_qty.as_decimal(),
         "broker execution prefix incomplete"
     );
@@ -931,14 +930,14 @@ fn verify_report_prefix_with(
             _ => {}
         }
     }
-    ensure!(
+    anyhow::ensure!(
         applied == order.filled_qty().as_decimal(),
         "native fill event total differs from order"
     );
     // Native OrderRejected does not carry a venue order ID. Do not invent
     // an acceptance solely to satisfy the broker's rejected-order alias.
     let venue_matches = order.venue_order_id() == Some(report.venue_order_id)
-        || (report.order_status == nautilus_model::enums::OrderStatus::Rejected
+        || (report.order_status == OrderStatus::Rejected
             && report.filled_qty.is_zero()
             && fills.is_empty()
             && order.venue_order_id().is_none());
@@ -946,7 +945,7 @@ fn verify_report_prefix_with(
         && order.filled_qty() == report.filled_qty
         && order.status() == report.order_status
         && venue_matches;
-    ensure!(
+    anyhow::ensure!(
         !order.is_closed() || complete,
         "closed native order conflicts with broker state"
     );
@@ -979,7 +978,7 @@ fn verify_order_applied_with(
         .order(id)
         .context("native snapshot lacks retained intent")?;
     let obs = journal.latest(id).context("unknown submission outcome")?;
-    ensure!(
+    anyhow::ensure!(
         obs.status.is_terminal(),
         "active retained order requires active recovery"
     );
@@ -992,7 +991,7 @@ fn verify_order_applied_with(
             .context("actual costs not retained")?;
         fill_reports(account, intent, obs, matched)?
     };
-    ensure!(
+    anyhow::ensure!(
         verify_report_prefix_with(order, trader, &report, &expected, verify)?,
         "confirmed broker state has not been applied to native order and position"
     );

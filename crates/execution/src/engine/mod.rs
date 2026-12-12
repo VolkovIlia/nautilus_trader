@@ -65,8 +65,9 @@ use nautilus_common::{
     messages::{
         ExecutionReport,
         execution::{
-            BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, ModifyOrder,
-            QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList, TradingCommand,
+            BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder,
+            EXECUTION_FACT_TOPIC, ExecutionFactBatch, ModifyOrder, QueryAccount, QueryOrder,
+            SubmitOrder, SubmitOrderList, TradingCommand,
         },
     },
     msgbus::{
@@ -84,15 +85,17 @@ use nautilus_core::{
     datetime::{mins_to_secs, secs_to_nanos},
 };
 use nautilus_model::{
-    accounts::Account,
+    accounts::{Account, AccountAny},
     data::InstrumentClose,
     enums::{
-        AccountType, ContingencyType, OmsType, OrderStatus, OrderType, PositionSide, TimeInForce,
+        AccountType, ContingencyType, InstrumentClass, OmsType, OrderStatus, OrderType,
+        PositionAdjustmentType, PositionSide, TimeInForce,
     },
     events::{
-        OrderAccepted, OrderCancelDenied, OrderDenied, OrderDeniedReason, OrderEvent,
-        OrderEventAny, OrderFillVoided, OrderFilled, OrderInitialized, OrderModifyDenied,
-        OrderUpdated, PositionChanged, PositionClosed, PositionEvent, PositionOpened,
+        OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderDenied, OrderDeniedReason,
+        OrderEvent, OrderEventAny, OrderFillVoided, OrderFilled, OrderInitialized,
+        OrderModifyDenied, OrderUpdated, PositionAdjusted, PositionChanged, PositionClosed,
+        PositionEvent, PositionOpened,
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
@@ -102,7 +105,10 @@ use nautilus_model::{
     orderbook::own::{OwnBookOrder, OwnOrderBook, should_handle_own_book_order},
     orders::{FILL_REPORT_ORDER_TAG, Order, OrderAny, OrderError},
     position::{Position, PositionFillOutcome, PositionReplayEvent},
-    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{
+        ExecutionFeeCorrectionFact, ExecutionFillFact, ExecutionMassStatus, FillReport,
+        OrderStatusReport, PositionStatusReport, mass_status::OptionDelivery,
+    },
     types::{Money, Quantity},
 };
 use position::CorrectedPosition;
@@ -564,8 +570,8 @@ impl ExecutionEngine {
     /// Check the live execution fact durability contract before connecting clients.
     ///
     /// # Errors
-    /// Rejects live fact-gated clients without a synchronous durable backing.
-    /// In-memory simulation remains available outside live startup.
+    /// Returns an error if it encounters live fact-gated clients without a synchronous durable
+    /// backing. In-memory simulation remains available outside live startup.
     pub fn validate_live_execution_fact_backing(&self) -> anyhow::Result<()> {
         if let Some(client) = self
             .clients
@@ -1058,7 +1064,7 @@ impl ExecutionEngine {
             // Restoration only reads canonical durable state; no write-back
             // until an actual execution is admitted or retried.
             restored.admit_with(
-                &nautilus_common::messages::execution::ExecutionFactBatch {
+                &ExecutionFactBatch {
                     client_id,
                     facts: vec![fact],
                 },
@@ -1126,8 +1132,8 @@ impl ExecutionEngine {
                 self.reconcile_fill_report(fill_report);
             }
             ExecutionReport::Facts(batch) => {
-                if let Err(error) = self.observe_execution_facts(batch) {
-                    log::warn!("Execution fact batch rejected: {error:#}");
+                if let Err(e) = self.observe_execution_facts(batch) {
+                    log::warn!("Execution fact batch rejected: {e:#}");
                 }
             }
             ExecutionReport::OrderWithFills(order_report, fills) => {
@@ -1147,11 +1153,9 @@ impl ExecutionEngine {
     /// supported open equity cycle without recording an estimated commission.
     ///
     /// # Errors
-    /// Rejects an unregistered source, foreign account, or invalid batch.
-    pub fn observe_execution_facts(
-        &mut self,
-        batch: &nautilus_common::messages::execution::ExecutionFactBatch,
-    ) -> anyhow::Result<()> {
+    /// Returns an error if it encounters an unregistered source, foreign account, or invalid
+    /// batch.
+    pub fn observe_execution_facts(&mut self, batch: &ExecutionFactBatch) -> anyhow::Result<()> {
         self.admit_execution_facts(batch)?;
 
         // Retry authoritative observations even if the observation index has
@@ -1170,10 +1174,7 @@ impl ExecutionEngine {
         Ok(())
     }
 
-    fn admit_execution_facts(
-        &mut self,
-        batch: &nautilus_common::messages::execution::ExecutionFactBatch,
-    ) -> anyhow::Result<()> {
+    fn admit_execution_facts(&mut self, batch: &ExecutionFactBatch) -> anyhow::Result<()> {
         batch.validate()?;
         let client = self
             .clients
@@ -1192,10 +1193,7 @@ impl ExecutionEngine {
         })?;
 
         if !delta.facts.is_empty() {
-            msgbus::publish_any(
-                nautilus_common::messages::execution::EXECUTION_FACT_TOPIC.into(),
-                &delta,
-            );
+            msgbus::publish_any(EXECUTION_FACT_TOPIC.into(), &delta);
         }
 
         Ok(())
@@ -1207,12 +1205,12 @@ impl ExecutionEngine {
     /// or routing the returned facts as ordinary observations.
     ///
     /// # Errors
-    /// Rejects unregistered sources, foreign scopes, missing account receipts
-    /// and batches inconsistent with independently retained execution facts.
+    /// Returns an error if it encounters unregistered sources, foreign scopes, missing account
+    /// receipts and batches inconsistent with independently retained execution facts.
     pub fn inspect_retained_execution_fee_correction(
         &self,
-        records: &[nautilus_model::reports::ExecutionFeeCorrectionFact],
-    ) -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
+        records: &[ExecutionFeeCorrectionFact],
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
         let first = records
             .first()
             .ok_or_else(|| anyhow::anyhow!("empty retained fee correction"))?;
@@ -1241,11 +1239,12 @@ impl ExecutionEngine {
     /// does not authorize applying a correction or opening trading.
     ///
     /// # Errors
-    /// Rejects missing or inconsistent broker proof and financial records.
+    /// Returns an error if it encounters missing or inconsistent broker proof and financial
+    /// records.
     pub async fn verify_refreshed_execution_fee_correction(
         &self,
-        records: &[nautilus_model::reports::ExecutionFeeCorrectionFact],
-    ) -> anyhow::Result<Vec<nautilus_model::reports::ExecutionFillFact>> {
+        records: &[ExecutionFeeCorrectionFact],
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
         let first = records
             .first()
             .ok_or_else(|| anyhow::anyhow!("empty retained fee correction"))?;
@@ -1257,7 +1256,7 @@ impl ExecutionEngine {
             .refresh_retained_execution_fee_correction()
             .await?
             .ok_or_else(|| anyhow::anyhow!("missing independently refreshed broker correction"))?;
-        nautilus_model::reports::ExecutionFeeCorrectionFact::verify_draft_batch(&draft, records)?;
+        ExecutionFeeCorrectionFact::verify_draft_batch(&draft, records)?;
         self.inspect_retained_execution_fee_correction(records)
     }
 
@@ -1272,11 +1271,12 @@ impl ExecutionEngine {
     /// This check does not establish complete account coverage or permit trading.
     ///
     /// # Errors
-    /// Rejects missing, conflicting or out-of-scope execution observations.
+    /// Returns an error if it encounters missing, conflicting or out-of-scope execution
+    /// observations.
     pub fn verify_retained_execution_source(
         &self,
         client_id: ClientId,
-        facts: &[nautilus_model::reports::ExecutionFillFact],
+        facts: &[ExecutionFillFact],
     ) -> anyhow::Result<()> {
         let client = self.clients.get(&client_id).ok_or_else(|| {
             anyhow::anyhow!("execution fact source {client_id} is not registered")
@@ -1295,13 +1295,13 @@ impl ExecutionEngine {
     /// No new orders, inferred fills, or order amendments are admitted here.
     ///
     /// # Errors
-    /// Rejects inconsistent order identity, cumulative quantity, source
+    /// Returns an error if it encounters inconsistent order identity, cumulative quantity, source
     /// ownership or a failed native acceptance transition.
     pub fn recover_retained_order_acceptance(
         &mut self,
         client_id: ClientId,
         reports: &[OrderStatusReport],
-        facts: &[nautilus_model::reports::ExecutionFillFact],
+        facts: &[ExecutionFillFact],
     ) -> anyhow::Result<()> {
         self.verify_retained_execution_source(client_id, facts)?;
         let client = self
@@ -1477,13 +1477,13 @@ impl ExecutionEngine {
     /// does not prove complete account history or remove startup fences.
     ///
     /// # Errors
-    /// Rejects inconsistent journal coverage, native ownership, quantity or
-    /// unresolved execution/commission evidence. Earlier valid fills may
-    /// already have been applied if a later native application fails.
+    /// Returns an error if it encounters inconsistent journal coverage, native ownership,
+    /// quantity or unresolved execution/commission evidence. Earlier valid fills may already have
+    /// been applied if a later native application fails.
     pub fn recover_retained_execution_source(
         &mut self,
         client_id: ClientId,
-        mut facts: Vec<nautilus_model::reports::ExecutionFillFact>,
+        mut facts: Vec<ExecutionFillFact>,
     ) -> anyhow::Result<()> {
         use ExecutionFactApplicationState::{Applied, FeePending, Pending, Settled};
         use nautilus_model::reports::FillCommission;
@@ -1587,7 +1587,7 @@ impl ExecutionEngine {
         // full-source validation precedes all bounded observation batches.
         facts.sort_by_key(|fact| fact.ts_event);
         for chunk in facts.chunks(4096) {
-            let batch = nautilus_common::messages::execution::ExecutionFactBatch {
+            let batch = ExecutionFactBatch {
                 client_id,
                 facts: chunk.to_vec(),
             };
@@ -1625,8 +1625,8 @@ impl ExecutionEngine {
     /// never synthesized: only real fills may complete an order.
     ///
     /// # Errors
-    /// Rejects unverified terminal quantities, ownership conflicts, unresolved
-    /// fees, corrections or an unsupported native lifecycle transition.
+    /// Returns an error if it encounters unverified terminal quantities, ownership conflicts,
+    /// unresolved fees, corrections or an unsupported native lifecycle transition.
     pub fn recover_retained_order_terminal(
         &mut self,
         client_id: ClientId,
@@ -1868,7 +1868,7 @@ impl ExecutionEngine {
     fn restore_archived_equity_fills(
         &self,
         client_id: ClientId,
-        facts: &[nautilus_model::reports::ExecutionFillFact],
+        facts: &[ExecutionFillFact],
     ) -> anyhow::Result<()> {
         use nautilus_model::reports::FillCommission;
 
@@ -1927,7 +1927,7 @@ impl ExecutionEngine {
                     || position.replay_events.len() != position.events.len()
                     || fills.len() <= position.events.len()
                     || !cache.account(&position.account_id).is_some_and(|account| {
-                        matches!(&*account, nautilus_model::accounts::AccountAny::Cash(_))
+                        matches!(&*account, AccountAny::Cash(_))
                             && !account.calculated_account_state()
                     })
                 {
@@ -2005,7 +2005,7 @@ impl ExecutionEngine {
     /// requested execution client and registered account.
     ///
     /// # Errors
-    /// Rejects incomplete or incorrectly scoped broker reports.
+    /// Returns an error if it encounters incomplete or incorrectly scoped broker reports.
     pub fn validate_execution_fact_mass_status(
         &self,
         client_id: ClientId,
@@ -2059,14 +2059,14 @@ impl ExecutionEngine {
                     continue;
                 }
                 Pending | FeePending => {
-                    let batch = nautilus_common::messages::execution::ExecutionFactBatch {
+                    let batch = ExecutionFactBatch {
                         client_id,
                         facts: vec![fact.clone()],
                     };
 
-                    if let Err(error) = self.admit_execution_facts(&batch) {
+                    if let Err(e) = self.admit_execution_facts(&batch) {
                         log::error!(
-                            "Recovered execution {} durable admission failed: {error:#}",
+                            "Recovered execution {} durable admission failed: {e:#}",
                             fact.trade_id
                         );
                         break;
@@ -2093,7 +2093,8 @@ impl ExecutionEngine {
     /// All candidates are validated before updating the cache.
     ///
     /// # Errors
-    /// Rejects replay inconsistencies rather than changing trading exposure.
+    /// Returns an error if it encounters replay inconsistencies rather than changing trading
+    /// exposure.
     pub fn repair_recovered_financial_projections(&self) -> anyhow::Result<()> {
         use ExecutionFactApplicationState::{FeePending, Settled};
         let mut ids = std::collections::HashSet::new();
@@ -2170,8 +2171,8 @@ impl ExecutionEngine {
     /// inconsistent. A nonfinal broker fee alone is not a startup failure.
     ///
     /// # Errors
-    /// Returns an error for unresolved execution quantity, source ownership,
-    /// or an authoritative commission that has not been applied.
+    /// Returns an error if it encounters unresolved execution quantity, source ownership, or an
+    /// authoritative commission that has not been applied.
     pub fn verify_recovered_execution_facts(&self) -> anyhow::Result<()> {
         use ExecutionFactApplicationState::{Applied, FeePending, Pending, Settled};
         use nautilus_model::reports::FillCommission;
@@ -2217,7 +2218,7 @@ impl ExecutionEngine {
     pub fn execution_fact_application_state(
         &self,
         client_id: ClientId,
-        fact: &nautilus_model::reports::ExecutionFillFact,
+        fact: &ExecutionFillFact,
     ) -> ExecutionFactApplicationState {
         use ExecutionFactApplicationState::{Applied, FeePending, Pending, Settled};
         use nautilus_model::reports::FillCommission;
@@ -2337,11 +2338,7 @@ impl ExecutionEngine {
         }
     }
 
-    fn apply_retained_execution_fact(
-        &mut self,
-        client_id: ClientId,
-        fact: &nautilus_model::reports::ExecutionFillFact,
-    ) {
+    fn apply_retained_execution_fact(&mut self, client_id: ClientId, fact: &ExecutionFillFact) {
         let Ok(report) = fact.clone().into_final_report() else {
             self.apply_observed_quantity_without_fee(client_id, fact);
             return;
@@ -2370,8 +2367,8 @@ impl ExecutionEngine {
         if ready {
             // The canonical fact already passed durable admission.
             self.reconcile_verified_fill_report(&report);
-        } else if let Err(error) = self.finalize_observed_position_fee(client_id, &report) {
-            log::warn!("Deferred execution fee reconciliation: {error:#}");
+        } else if let Err(e) = self.finalize_observed_position_fee(client_id, &report) {
+            log::warn!("Deferred execution fee reconciliation: {e:#}");
         }
     }
 
@@ -2380,7 +2377,7 @@ impl ExecutionEngine {
     fn apply_observed_quantity_without_fee(
         &mut self,
         client_id: ClientId,
-        fact: &nautilus_model::reports::ExecutionFillFact,
+        fact: &ExecutionFillFact,
     ) {
         let fill = {
             let cache = self.cache.borrow();
@@ -2413,15 +2410,12 @@ impl ExecutionEngine {
 
             if !matches!(instrument, InstrumentAny::Equity(_))
                 || !cache.account(&fact.account_id).is_some_and(|account| {
-                    matches!(
-                        &*account,
-                        nautilus_model::accounts::AccountAny::Cash(_)
-                            | nautilus_model::accounts::AccountAny::Margin(_)
-                    ) && if account.calculated_account_state() {
-                        !cache.has_backing()
-                    } else {
-                        cache.supports_atomic_position_fee_settlement()
-                    }
+                    matches!(&*account, AccountAny::Cash(_) | AccountAny::Margin(_))
+                        && if account.calculated_account_state() {
+                            !cache.has_backing()
+                        } else {
+                            cache.supports_atomic_position_fee_settlement()
+                        }
                 })
             {
                 // Calculated accounts can settle deferred fees in memory.
@@ -2434,8 +2428,8 @@ impl ExecutionEngine {
                 match cache.hedging_flip_position_ids(order_id) {
                     Ok(Some(ids)) => Some(ids[1]),
                     Ok(None) => cache.position_id(&order_id).copied(),
-                    Err(error) => {
-                        log::warn!("Cannot route deferred-fee hedging fill: {error}");
+                    Err(e) => {
+                        log::warn!("Cannot route deferred-fee hedging fill: {e}");
                         return;
                     }
                 }
@@ -2680,13 +2674,7 @@ impl ExecutionEngine {
             .cache
             .borrow()
             .account(&report.account_id)
-            .is_some_and(|account| {
-                matches!(
-                    &*account,
-                    nautilus_model::accounts::AccountAny::Cash(_)
-                        | nautilus_model::accounts::AccountAny::Margin(_)
-                )
-            })
+            .is_some_and(|account| matches!(&*account, AccountAny::Cash(_) | AccountAny::Margin(_)))
         {
             return Ok(());
         }
@@ -2926,13 +2914,13 @@ impl ExecutionEngine {
             self.create_position_state_snapshot(position, false);
         }
         let ts_init = self.clock.borrow().timestamp_ns();
-        let event = nautilus_model::events::PositionAdjusted::new(
+        let event = PositionAdjusted::new(
             position.trader_id,
             position.strategy_id,
             position.instrument_id,
             position.id,
             position.account_id,
-            nautilus_model::enums::PositionAdjustmentType::Commission,
+            PositionAdjustmentType::Commission,
             None,
             None,
             Some(Ustr::from(reason)),
@@ -3440,11 +3428,8 @@ impl ExecutionEngine {
     /// Replayed fills update their orders only when a cached synthetic correction already covers
     /// them. Standalone reports check all strategies for the instrument and account.
     pub fn reconcile_fill_report(&mut self, report: &FillReport) {
-        if let Err(error) = self.verify_fact_backed_reports(None, std::slice::from_ref(report)) {
-            log::warn!(
-                "Legacy fill report rejected for {}: {error:#}",
-                report.trade_id
-            );
+        if let Err(e) = self.verify_fact_backed_reports(None, std::slice::from_ref(report)) {
+            log::warn!("Legacy fill report rejected for {}: {e:#}", report.trade_id);
             return;
         }
         self.reconcile_verified_fill_report(report);
@@ -3671,8 +3656,7 @@ impl ExecutionEngine {
         }
 
         if let Some(client_id) = source {
-            let batch =
-                nautilus_common::messages::execution::ExecutionFactBatch { client_id, facts };
+            let batch = ExecutionFactBatch { client_id, facts };
             self.admit_execution_facts(&batch)?;
         }
         Ok(())
@@ -3760,9 +3744,9 @@ impl ExecutionEngine {
         fills: &[FillReport],
         is_snapshot: bool,
     ) {
-        if let Err(error) = self.verify_fact_backed_reports(Some(report), fills) {
+        if let Err(e) = self.verify_fact_backed_reports(Some(report), fills) {
             log::warn!(
-                "Legacy order/fill bundle rejected for {}: {error:#}",
+                "Legacy order/fill bundle rejected for {}: {e:#}",
                 report.venue_order_id
             );
             return;
@@ -4255,16 +4239,18 @@ impl ExecutionEngine {
     /// Register an isolated dated bond cancellation route.
     ///
     /// # Errors
-    /// Rejects missing/non-bond instruments and duplicate registration.
+    /// Returns an error if it encounters missing/non-bond instruments and duplicate registration.
     pub fn register_bond_cancel_route(
         &mut self,
         instrument: InstrumentId,
         route: BondCancelRoute,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.cache.borrow().instrument(&instrument).is_some_and(
-                |i| i.instrument_class() == nautilus_model::enums::InstrumentClass::Bond
-            ) && !self.bond_cancel_routes.contains_key(&instrument)
+            self.cache
+                .borrow()
+                .instrument(&instrument)
+                .is_some_and(|i| i.instrument_class() == InstrumentClass::Bond)
+                && !self.bond_cancel_routes.contains_key(&instrument)
                 && !self.has_mixed_cancel_route(instrument),
             "invalid or duplicate bond cancel route"
         );
@@ -4309,9 +4295,11 @@ impl ExecutionEngine {
         route: BondCancelRoute,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.cache.borrow().instrument(&instrument).is_some_and(
-                |i| i.instrument_class() == nautilus_model::enums::InstrumentClass::Future
-            ) && !self.futures_cancel_routes.contains_key(&instrument)
+            self.cache
+                .borrow()
+                .instrument(&instrument)
+                .is_some_and(|i| i.instrument_class() == InstrumentClass::Future)
+                && !self.futures_cancel_routes.contains_key(&instrument)
                 && !self.has_mixed_cancel_route(instrument),
             "invalid or duplicate futures cancel route"
         );
@@ -4326,7 +4314,7 @@ impl ExecutionEngine {
     /// Register the exclusive mixed financial cancellation owner.
     ///
     /// # Errors
-    /// Rejects missing/unsupported instruments or conflicting routes.
+    /// Returns an error if it encounters missing/unsupported instruments or conflicting routes.
     pub fn register_mixed_cancel_route(
         &mut self,
         instrument: InstrumentId,
@@ -4372,20 +4360,19 @@ impl ExecutionEngine {
             return;
         }
         let now = self.clock.borrow().timestamp_ns();
-        let event =
-            OrderEventAny::CancelRejected(nautilus_model::events::OrderCancelRejected::new(
-                order.trader_id(),
-                order.strategy_id(),
-                order.instrument_id(),
-                order.client_order_id(),
-                reason.into(),
-                UUID4::new(),
-                now,
-                now,
-                false,
-                order.venue_order_id(),
-                order.account_id(),
-            ));
+        let event = OrderEventAny::CancelRejected(OrderCancelRejected::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            reason.into(),
+            UUID4::new(),
+            now,
+            now,
+            false,
+            order.venue_order_id(),
+            order.account_id(),
+        ));
 
         if self
             .update_cached_order(order.client_order_id(), &event, false)
@@ -4405,8 +4392,8 @@ impl ExecutionEngine {
         if let TradingCommand::CancelOrder(cmd) = &command
             && let Some(route) = self.mixed_cancel_routes.get(&cmd.instrument_id)
         {
-            if let Err(error) = route(cmd) {
-                self.reject_bond_cancel(cmd, &format!("{error:#}"));
+            if let Err(e) = route(cmd) {
+                self.reject_bond_cancel(cmd, &format!("{e:#}"));
             }
             return;
         }
@@ -4470,8 +4457,8 @@ impl ExecutionEngine {
         if let TradingCommand::CancelOrder(cmd) = &command
             && let Some(route) = self.futures_cancel_routes.get(&cmd.instrument_id)
         {
-            if let Err(error) = route(cmd) {
-                self.reject_bond_cancel(cmd, &format!("{error:#}"));
+            if let Err(e) = route(cmd) {
+                self.reject_bond_cancel(cmd, &format!("{e:#}"));
             }
             return;
         }
@@ -4481,9 +4468,7 @@ impl ExecutionEngine {
                 .cache
                 .borrow()
                 .instrument(&cmd.instrument_id)
-                .is_some_and(|i| {
-                    i.instrument_class() == nautilus_model::enums::InstrumentClass::Bond
-                }),
+                .is_some_and(|i| i.instrument_class() == InstrumentClass::Bond),
             _ => false,
         };
 
@@ -4502,8 +4487,8 @@ impl ExecutionEngine {
                 .get(&cmd.instrument_id)
                 .ok_or_else(|| anyhow::anyhow!("No dated bond cancel route"))
                 .and_then(|route| route(cmd));
-            if let Err(error) = result {
-                self.reject_bond_cancel(cmd, &format!("{error:#}"));
+            if let Err(e) = result {
+                self.reject_bond_cancel(cmd, &format!("{e:#}"));
             }
             return;
         }
@@ -5682,7 +5667,7 @@ impl ExecutionEngine {
                 );
             }
         }
-        self.admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+        self.admit_execution_facts(&ExecutionFactBatch {
             client_id,
             facts: vec![fact],
         })?;
@@ -5705,8 +5690,8 @@ impl ExecutionEngine {
     ) {
         let applied = match self.verify_fact_gated_event(event, &application, allow_nonfinal) {
             Ok(()) => self.apply_order_event(event, application),
-            Err(error) => {
-                log::warn!("Fact-gated native event rejected: {error:#}");
+            Err(e) => {
+                log::warn!("Fact-gated native event rejected: {e:#}");
                 false
             }
         };
@@ -5740,7 +5725,7 @@ impl ExecutionEngine {
                 .borrow()
                 .instrument(&event.instrument_id())
                 .is_some_and(|instrument| {
-                    instrument.instrument_class() == nautilus_model::enums::InstrumentClass::Bond
+                    instrument.instrument_class() == InstrumentClass::Bond
                         && !self.is_reported_bond(event.instrument_id(), event.account_id())
                 }))
             && !matches!(
@@ -7784,12 +7769,12 @@ impl ExecutionEngine {
             if self.clients.get(&status.client_id).is_some_and(|adapter| {
                 adapter.client.reported_option_instrument() == Some(delivery.close.instrument_id)
             }) {
-                if let Err(error) = self.recover_reported_option_delivery(
+                if let Err(e) = self.recover_reported_option_delivery(
                     status.client_id,
                     status.account_id,
                     delivery,
                 ) {
-                    log::warn!("Broker option settlement refused: {error:#}");
+                    log::warn!("Broker option settlement refused: {e:#}");
                 }
                 continue;
             }
@@ -7806,13 +7791,13 @@ impl ExecutionEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error for an unowned payout, inconsistent native exposure, a
+    /// Returns an error if it encounters an unowned payout, inconsistent native exposure, a
     /// conflicting replay, or a failed position settlement.
     pub fn recover_reported_option_delivery(
         &self,
         client_id: ClientId,
         account_id: AccountId,
-        delivery: &nautilus_model::reports::mass_status::OptionDelivery,
+        delivery: &OptionDelivery,
     ) -> anyhow::Result<()> {
         use nautilus_model::enums::{InstrumentCloseType, OptionPremiumStyle, SettlementType};
 
@@ -8257,7 +8242,7 @@ mod tests {
         accounts::CashAccount,
         enums::{LiquiditySide, OrderSide, OrderType, PositionSide},
         events::{
-            OrderFillVoided,
+            OrderFillVoided, OrderPendingCancel, OrderPendingUpdate,
             order::spec::{OrderCanceledSpec, OrderFillVoidedSpec, OrderFilledSpec},
         },
         identifiers::{AccountId, ClientOrderId, TradeId, VenueOrderId},
@@ -9198,7 +9183,7 @@ mod tests {
         let mut pending = fact.clone();
         pending.commission = FillCommission::Unknown;
         engine
-            .admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            .admit_execution_facts(&ExecutionFactBatch {
                 client_id,
                 facts: vec![pending],
             })
@@ -9218,7 +9203,7 @@ mod tests {
         );
 
         engine
-            .admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            .admit_execution_facts(&ExecutionFactBatch {
                 client_id,
                 facts: vec![fact],
             })
@@ -9333,7 +9318,7 @@ mod tests {
         let mut pending = fact.clone();
         pending.commission = FillCommission::Unknown;
         engine
-            .admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            .admit_execution_facts(&ExecutionFactBatch {
                 client_id,
                 facts: vec![pending],
             })
@@ -9350,7 +9335,7 @@ mod tests {
         );
 
         engine
-            .admit_execution_facts(&nautilus_common::messages::execution::ExecutionFactBatch {
+            .admit_execution_facts(&ExecutionFactBatch {
                 client_id,
                 facts: vec![fact],
             })
@@ -9521,8 +9506,8 @@ mod tests {
         let order = engine.cache.borrow().order(&order_id).unwrap().cloned();
         let at = order.ts_last();
         let pending = match initial {
-            OrderStatus::PendingCancel => Some(OrderEventAny::PendingCancel(
-                nautilus_model::events::OrderPendingCancel::new(
+            OrderStatus::PendingCancel => {
+                Some(OrderEventAny::PendingCancel(OrderPendingCancel::new(
                     order.trader_id(),
                     order.strategy_id(),
                     order.instrument_id(),
@@ -9533,10 +9518,10 @@ mod tests {
                     at,
                     false,
                     Some(venue_order_id),
-                ),
-            )),
-            OrderStatus::PendingUpdate => Some(OrderEventAny::PendingUpdate(
-                nautilus_model::events::OrderPendingUpdate::new(
+                )))
+            }
+            OrderStatus::PendingUpdate => {
+                Some(OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
                     order.trader_id(),
                     order.strategy_id(),
                     order.instrument_id(),
@@ -9547,8 +9532,8 @@ mod tests {
                     at,
                     false,
                     Some(venue_order_id),
-                ),
-            )),
+                )))
+            }
             _ => None,
         };
 

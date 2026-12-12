@@ -24,7 +24,7 @@ use std::{
     rc::Rc,
 };
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_common::{
     cache::Cache,
     messages::execution::{CancelOrder, SubmitOrder, futures::FuturesCommandLane},
@@ -37,18 +37,21 @@ use nautilus_execution::matching_engine::bond::{
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Data, OrderBookDelta, OrderBookDeltas},
+    enums::OrderStatus,
     financial::{
         CashAuthority, DatedTerms, DeferredOptionFill, DeliveryConvention, DeliveryTarget,
         ExactMoney, ExerciseAction, FinancialAction, FinancialEvent, FinancialProjection,
         FinancialScope, FuturesCashMarginStatus, FuturesClearingResult, FuturesClearingSchedule,
         FuturesClearingSession, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations,
-        OptionKind, PhysicalDelivery, PositionTreatment, PremiumFunding, QuoteConvention,
-        SettlementMode, Side, TerminalContract, TerminalSettlement, TermsBook, VariationFormula,
+        OptionKind, PhysicalDelivery, PositionTreatment, PremiumFunding, QuantityUnit,
+        QuoteConvention, SettlementMode, Side, TerminalContract, TerminalSettlement, TermsBook,
+        VariationFormula,
     },
-    identifiers::{AccountId, InstrumentId, Venue},
+    identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue},
     instruments::FuturesContract,
+    orderbook::OrderBook,
     orders::Order,
-    types::Money,
+    types::{Currency, Money},
 };
 use nautilus_portfolio::{
     Portfolio,
@@ -167,14 +170,14 @@ struct FuturesSampleSchedule {
 impl FuturesEquitySampling {
     fn prepare(&self, start: UnixNanos, end: UnixNanos) -> anyhow::Result<()> {
         const DAY: u64 = 86_400_000_000_000;
-        ensure!(
+        anyhow::ensure!(
             !start.is_zero() && start < end,
             "futures sampling requires explicit nonempty run window"
         );
         let mut deadlines = Vec::new();
         let mut next = (start.as_u64() - start.as_u64() % DAY).checked_add(DAY);
         while let Some(at) = next.filter(|at| *at < end.as_u64()) {
-            ensure!(deadlines.len() < 9_999, "futures sampling budget exceeded");
+            anyhow::ensure!(deadlines.len() < 9_999, "futures sampling budget exceeded");
             deadlines.push(UnixNanos::from(at));
             next = at.checked_add(DAY);
         }
@@ -210,7 +213,7 @@ impl FuturesEquitySampling {
                     .checked_sub(1)
                     .and_then(|i| series.get(i))
                     .context("no visible FX mark")?;
-                ensure!(
+                anyhow::ensure!(
                     at.as_u64() - mark.observed_at.as_u64() <= self.max_age_ns,
                     "stale FX mark"
                 );
@@ -243,7 +246,7 @@ impl FuturesEquitySampling {
                     .checked_sub(1)
                     .and_then(|i| series.get(i))
                     .context("no visible futures valuation mark")?;
-                ensure!(
+                anyhow::ensure!(
                     at.as_u64() - mark.observed_at.as_u64() <= self.max_age_ns,
                     "stale futures sampling mark"
                 );
@@ -310,7 +313,7 @@ pub struct FuturesSampledDrawdown {
 impl FuturesSampledDrawdown {
     fn push(previous: Option<&Self>, at: UnixNanos, equity: i128) -> anyhow::Result<Self> {
         if let Some(previous) = previous {
-            ensure!(
+            anyhow::ensure!(
                 at > previous.last_at,
                 "non-increasing futures equity sample clock"
             );
@@ -565,8 +568,8 @@ pub struct FuturesStrategyFeePolicy {
 }
 
 impl FuturesStrategyFeePolicy {
-    pub(crate) fn validate(&self, currency: nautilus_model::types::Currency) -> anyhow::Result<()> {
-        ensure!(
+    pub(crate) fn validate(&self, currency: Currency) -> anyhow::Result<()> {
+        anyhow::ensure!(
             !self.available_at.is_zero()
                 && !self.effective_from.is_zero()
                 && self.effective_from < self.effective_to
@@ -588,7 +591,7 @@ impl FuturesStrategyFeePolicy {
     }
 
     fn fee(&self, quantity: Decimal) -> anyhow::Result<ExactMoney> {
-        ensure!(
+        anyhow::ensure!(
             quantity > Decimal::ZERO && quantity.fract().is_zero(),
             "strategy fee requires positive whole contracts"
         );
@@ -613,7 +616,7 @@ impl FuturesStrategyFeePolicy {
             .order_init
             .expire_time
             .context("missing futures expiration")?;
-        ensure!(
+        anyhow::ensure!(
             self.visible(at) && expiry <= self.effective_to,
             "futures fee policy not visible or does not cover order lifetime"
         );
@@ -663,7 +666,7 @@ impl FuturesReplayEvidence for FuturesStrategyFeePolicy {
         preview: &FuturesFillPreview,
         at: UnixNanos,
     ) -> anyhow::Result<Option<FuturesReplayFillEvidence>> {
-        ensure!(
+        anyhow::ensure!(
             order.formula == self.formula,
             "futures strategy formula changed"
         );
@@ -686,8 +689,8 @@ impl FuturesReplayEvidence for FuturesStrategyFeePolicy {
 pub struct FuturesStrategyReplayConfig {
     pub schema: String,
     pub historical: HistoricalFuturesReplayConfig,
-    pub strategy_id: nautilus_model::identifiers::StrategyId,
-    pub client_id: Option<nautilus_model::identifiers::ClientId>,
+    pub strategy_id: StrategyId,
+    pub client_id: Option<ClientId>,
     pub max_depth_age_ns: u64,
     pub fee_policy: FuturesStrategyFeePolicy,
     #[serde(default)]
@@ -705,7 +708,7 @@ impl FuturesStrategyReplayConfig {
         Money,
         Rc<FuturesStrategyFeePolicy>,
     )> {
-        ensure!(
+        anyhow::ensure!(
             self.schema == "nautilus-futures-strategy-replay/v1"
                 && self.historical.venue == contract.id.venue
                 && self.historical.fills.is_empty()
@@ -782,9 +785,10 @@ impl HistoricalFuturesReplayConfig {
     /// Build a fresh, isolated native replay before changing engine state.
     ///
     /// # Errors
-    /// Rejects unsupported schema, foreign terms and invalid replay evidence.
+    /// Returns an error if it encounters unsupported schema, foreign terms and invalid replay
+    /// evidence.
     pub(crate) fn build(self) -> anyhow::Result<(DatedFuturesClearingModule, Money)> {
-        ensure!(
+        anyhow::ensure!(
             self.schema == "nautilus-historical-futures-replay/v1",
             "unsupported historical futures replay schema"
         );
@@ -793,7 +797,7 @@ impl HistoricalFuturesReplayConfig {
             .opening_cash_nanos
             .parse::<i128>()
             .context("invalid opening_cash_nanos integer string")?;
-        ensure!(self.terms.len() <= 100_000 && self.sessions.len() <= 10_000
+        anyhow::ensure!(self.terms.len() <= 100_000 && self.sessions.len() <= 10_000
             && self.terms.iter().all(|terms| {
                 let physical_delivery = self.expiry_settlements.iter().any(|e| matches!(
                     e.delivery.as_ref().map(|d| &d.target),
@@ -876,7 +880,7 @@ impl HistoricalFuturesReplayConfig {
 fn native_money(value: ExactMoney) -> anyhow::Result<Money> {
     let decimal = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
     let money = Money::from_decimal_exact(decimal, value.currency)?;
-    ensure!(
+    anyhow::ensure!(
         money.as_decimal() == decimal,
         "inexact native futures wallet amount"
     );
@@ -902,7 +906,8 @@ impl DatedFuturesClearingModule {
     /// Build a deterministic replay from explicit historical fills and marks.
     /// At a shared timestamp, fills precede clearing in supplied fill order.
     /// # Errors
-    /// Rejects invalid scope, clocks, duplicate trade IDs or foreign instruments.
+    /// Returns an error if it encounters invalid scope, clocks, duplicate trade IDs or foreign
+    /// instruments.
     pub fn new(
         venue: Venue,
         account: AccountId,
@@ -912,12 +917,12 @@ impl DatedFuturesClearingModule {
         mut fills: Vec<ScheduledFuturesFill>,
         sessions: Vec<FuturesClearingSession>,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             opening.currency.code.as_str() == "RUB" && opening.amount_nanos >= 0,
             "nonnegative RUB opening cash required"
         );
         native_money(opening)?;
-        ensure!(
+        anyhow::ensure!(
             fills.len() <= 10_000,
             "futures fill inventory limit exceeded"
         );
@@ -932,7 +937,7 @@ impl DatedFuturesClearingModule {
         // Stable sort preserves explicit source ordering for simultaneous fills.
         fills.sort_by_key(|fill| fill.at);
         for fill in &fills {
-            ensure!(
+            anyhow::ensure!(
                 !fill.id.is_empty()
                     && fill.id.len() <= 480
                     && ids.insert(fill.id.as_str())
@@ -944,7 +949,7 @@ impl DatedFuturesClearingModule {
                 "invalid scheduled futures fill"
             );
             let terms = book.resolve(fill.instrument, fill.at, fill.available_at)?;
-            ensure!(
+            anyhow::ensure!(
                 terms.id == fill.terms_id
                     && terms.money.currency == opening.currency
                     && matches!(terms.money.quotation, QuoteConvention::Points { .. }),
@@ -954,7 +959,7 @@ impl DatedFuturesClearingModule {
         }
 
         for session in &sessions {
-            ensure!(
+            anyhow::ensure!(
                 session
                     .marks
                     .iter()
@@ -1021,7 +1026,8 @@ impl DatedFuturesClearingModule {
     /// be linked to one unique reserved order. Expiry precedes actions, actions
     /// precede fills, and clearing follows fills at a common timestamp.
     /// # Errors
-    /// Rejects inconsistent order/fill links, clocks, and venue ownership.
+    /// Returns an error if it encounters inconsistent order/fill links, clocks, and venue
+    /// ownership.
     pub fn with_order_schedule(
         self,
         actions: Vec<ScheduledFuturesOrderAction>,
@@ -1036,14 +1042,15 @@ impl DatedFuturesClearingModule {
     /// reservations and a strict reduction of the existing position.
     ///
     /// # Errors
-    /// Rejects missing, unknown or overlapping fill links and invalid schedules.
+    /// Returns an error if it encounters missing, unknown or overlapping fill links and invalid
+    /// schedules.
     pub fn with_order_schedule_and_liquidations(
         mut self,
         mut actions: Vec<ScheduledFuturesOrderAction>,
         fill_orders: BTreeMap<String, String>,
         liquidation_fills: BTreeSet<String>,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             self.order_actions.is_empty()
                 && self.fill_orders.is_empty()
                 && self.liquidation_fills.is_empty()
@@ -1055,7 +1062,7 @@ impl DatedFuturesClearingModule {
                 && self.state.borrow().committed.next_order_action == 0,
             "invalid or repeated futures order schedule"
         );
-        ensure!(
+        anyhow::ensure!(
             fill_orders.len().checked_add(liquidation_fills.len()) == Some(self.fills.len())
                 && self
                     .fills
@@ -1068,10 +1075,10 @@ impl DatedFuturesClearingModule {
         let mut deadlines: BTreeSet<_> = self.deadlines.iter().copied().collect();
 
         for action in &actions {
-            ensure!(!action.at().is_zero(), "invalid futures order deadline");
+            anyhow::ensure!(!action.at().is_zero(), "invalid futures order deadline");
             deadlines.insert(action.at());
             if let ScheduledFuturesOrderAction::Reserve(order) = action {
-                ensure!(
+                anyhow::ensure!(
                     order.instrument.venue == self.venue
                         && order.at < order.expires_at
                         && self
@@ -1087,7 +1094,7 @@ impl DatedFuturesClearingModule {
             }
         }
         let mut linked = HashSet::new();
-        ensure!(
+        anyhow::ensure!(
             fill_orders
                 .values()
                 .all(|id| ids.contains(id) && linked.insert(id)),
@@ -1105,13 +1112,13 @@ impl DatedFuturesClearingModule {
     /// expiring contract. No synthetic closing trade or book liquidity is used.
     ///
     /// # Errors
-    /// Rejects inconsistent terms, source clocks, duplicate contracts, or
-    /// any confirmed fill or scheduled reservation beyond the contract expiry.
+    /// Returns an error if it encounters inconsistent terms, source clocks, duplicate contracts,
+    /// or any confirmed fill or scheduled reservation beyond the contract expiry.
     pub fn with_expiry_settlements(
         mut self,
         mut settlements: Vec<ScheduledFuturesExpiry>,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             self.expiry_settlements.is_empty()
                 && settlements.len() <= 10_000
                 && self.state.borrow().committed.projection.revision() == 0,
@@ -1125,7 +1132,7 @@ impl DatedFuturesClearingModule {
             let terms = self
                 .book
                 .resolve(expiry.instrument, expiry.at, expiry.available_at)?;
-            ensure!(
+            anyhow::ensure!(
                 expiry.instrument.venue == self.venue
                     && !expiry.at.is_zero()
                     && !expiry.available_at.is_zero()
@@ -1159,15 +1166,13 @@ impl DatedFuturesClearingModule {
                     }),
                 "invalid sourced futures expiry"
             );
-            terms.money.consideration(
-                expiry.price,
-                Decimal::ONE,
-                nautilus_model::financial::QuantityUnit::Native,
-            )?;
+            terms
+                .money
+                .consideration(expiry.price, Decimal::ONE, QuantityUnit::Native)?;
 
             if let Some(delivery) = &expiry.delivery {
                 if let DeliveryTarget::Currency { currency } = &delivery.target {
-                    ensure!(
+                    anyhow::ensure!(
                         *currency != self.opening.currency
                             && delivery.convention == DeliveryConvention::StrikeBasis
                             && delivery.units_per_contract > Decimal::ZERO
@@ -1191,7 +1196,7 @@ impl DatedFuturesClearingModule {
                 let underlying = self
                     .book
                     .resolve(*instrument, expiry.at, expiry.available_at)?;
-                ensure!(
+                anyhow::ensure!(
                     *instrument != expiry.instrument
                         && instrument.venue == self.venue
                         && !position_id.is_empty()
@@ -1220,7 +1225,7 @@ impl DatedFuturesClearingModule {
                 underlying.money.consideration(
                     delivery.basis_price,
                     delivery.units_per_contract,
-                    nautilus_model::financial::QuantityUnit::Native,
+                    QuantityUnit::Native,
                 )?;
             }
             deadlines.insert(expiry.at);
@@ -1265,7 +1270,7 @@ impl DatedFuturesClearingModule {
         mut fills: Vec<ScheduledOptionFill>,
         mut settlements: Vec<ScheduledOptionSettlement>,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             self.option_fills.is_empty()
                 && self.option_settlements.is_empty()
                 && self.matching.is_none()
@@ -1283,7 +1288,7 @@ impl DatedFuturesClearingModule {
 
         for f in &fills {
             let terms = self.book.resolve(f.instrument, f.at, f.at)?;
-            ensure!(
+            anyhow::ensure!(
                 f.instrument.venue == self.venue
                     && !f.at.is_zero()
                     && f.at < f.cutoff
@@ -1325,14 +1330,12 @@ impl DatedFuturesClearingModule {
                         if *instrument == f.instrument || position_id == &f.position_id)),
                 "invalid historical option fill"
             );
-            terms.money.consideration(
-                f.price,
-                f.delta,
-                nautilus_model::financial::QuantityUnit::Native,
-            )?;
+            terms
+                .money
+                .consideration(f.price, f.delta, QuantityUnit::Native)?;
 
             if let Some(premium) = &f.deferred_premium {
-                ensure!(
+                anyhow::ensure!(
                     f.treatment == PositionTreatment::PremiumOption
                         && premium.payment_at > f.at
                         && !premium.claim_id.is_empty()
@@ -1352,7 +1355,7 @@ impl DatedFuturesClearingModule {
                 deadlines.insert(premium.payment_at);
             }
             let identity = (f.instrument, f.treatment, f.cutoff);
-            ensure!(
+            anyhow::ensure!(
                 *cycles.entry(f.position_id.clone()).or_insert(identity) == identity
                     && *contracts
                         .entry(f.instrument)
@@ -1385,7 +1388,7 @@ impl DatedFuturesClearingModule {
                 anyhow::bail!("option schedule requires option terminal instruction");
             };
             let terms = self.book.resolve(i.instrument, s.at, s.available_at)?;
-            ensure!(
+            anyhow::ensure!(
                 !s.at.is_zero()
                     && !s.available_at.is_zero()
                     && s.available_at <= s.at
@@ -1420,7 +1423,7 @@ impl DatedFuturesClearingModule {
                         anyhow::bail!("option delivery requires a position target");
                     };
                     let underlying = self.book.resolve(*instrument, s.at, s.available_at)?;
-                    ensure!(
+                    anyhow::ensure!(
                         target == instrument
                             && *instrument != i.instrument
                             && instrument.venue == self.venue
@@ -1440,7 +1443,7 @@ impl DatedFuturesClearingModule {
 
                     match treatment {
                         PositionTreatment::Spot => {
-                            ensure!(
+                            anyhow::ensure!(
                                 expiry.is_none()
                                     && delivery.convention == DeliveryConvention::StrikeBasis
                                     && delivery.basis_price == strike
@@ -1458,7 +1461,7 @@ impl DatedFuturesClearingModule {
                         PositionTreatment::Futures(formula) => {
                             let expiry_at =
                                 expiry.context("delivered futures expiry is required")?;
-                            ensure!(
+                            anyhow::ensure!(
                                 expiry_at > s.at
                                     && matches!(
                                         underlying.money.quotation,
@@ -1489,7 +1492,7 @@ impl DatedFuturesClearingModule {
                     underlying.money.consideration(
                         delivery.basis_price,
                         units_per_contract,
-                        nautilus_model::financial::QuantityUnit::Native,
+                        QuantityUnit::Native,
                     )?;
                 }
                 _ => anyhow::bail!("unsupported option settlement mode or missing delivery"),
@@ -1514,14 +1517,14 @@ impl DatedFuturesClearingModule {
     /// `BacktestEngine::register_futures_market_replay` before adding data.
     ///
     /// # Errors
-    /// Rejects mixed confirmed fills and simulated executions.
+    /// Returns an error if it encounters mixed confirmed fills and simulated executions.
     pub fn with_market_matching(
         mut self,
         instrument: InstrumentId,
         max_age_ns: u64,
         evidence: Rc<dyn FuturesReplayEvidence>,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             instrument.venue == self.venue
                 && self.matching.is_none()
                 && self.fills.is_empty()
@@ -1565,7 +1568,7 @@ impl DatedFuturesClearingModule {
     /// funded/initial-only deficits never trigger this policy.
     ///
     /// # Errors
-    /// Requires an isolated market replay configuration.
+    /// Returns an error if the market replay configuration is not isolated.
     pub fn with_market_liquidation(mut self) -> anyhow::Result<Self> {
         self.matching
             .as_mut()
@@ -1583,18 +1586,18 @@ impl DatedFuturesClearingModule {
             .matching
             .as_ref()
             .context("futures market matching is disabled")?;
-        ensure!(
+        anyhow::ensure!(
             contract.id == config.instrument
                 && contract.currency == self.opening.currency
                 && contract.ts_event <= contract.ts_init
                 && contract.activation_ns < contract.expiration_ns,
             "invalid native futures replay contract"
         );
-        ensure!(
+        anyhow::ensure!(
             !config.partial || contract.lot_size.as_decimal() == Decimal::ONE,
             "partial futures matching currently requires one-contract lots"
         );
-        ensure!(
+        anyhow::ensure!(
             self.expiry_settlements
                 .iter()
                 .all(|expiry| expiry.instrument == contract.id
@@ -1605,7 +1608,7 @@ impl DatedFuturesClearingModule {
         for action in &self.order_actions {
             if let ScheduledFuturesOrderAction::Reserve(order) = action {
                 let terms = self.book.resolve(contract.id, order.at, order.at)?;
-                ensure!(
+                anyhow::ensure!(
                     contract.ts_init <= order.at
                         && contract.activation_ns <= order.at
                         && order.expires_at <= contract.expiration_ns
@@ -1622,7 +1625,7 @@ impl DatedFuturesClearingModule {
 
     pub(crate) fn attach_runtime_contract(&self, contract: FuturesContract) -> anyhow::Result<()> {
         self.validate_market_contract(&contract)?;
-        ensure!(
+        anyhow::ensure!(
             self.order_actions.is_empty()
                 && self.fills.is_empty()
                 && self.runtime_contract.borrow().is_none(),
@@ -1637,7 +1640,7 @@ impl DatedFuturesClearingModule {
         let contract = contract
             .as_ref()
             .context("missing futures runtime contract")?;
-        ensure!(
+        anyhow::ensure!(
             self.runtime_cache.borrow().is_none()
                 && !self.runtime_open.get()
                 && cache
@@ -1701,7 +1704,7 @@ impl DatedFuturesClearingModule {
         if self.runtime_contract.borrow().is_none() {
             return Ok(());
         }
-        ensure!(
+        anyhow::ensure!(
             state.notifications.len() < 100_000,
             "futures observation capacity exceeded"
         );
@@ -1733,7 +1736,7 @@ impl DatedFuturesClearingModule {
     ) -> anyhow::Result<Vec<FuturesOrderNotification>> {
         let state = self.state.borrow();
         let cursor = usize::try_from(after)?;
-        ensure!(
+        anyhow::ensure!(
             cursor <= state.committed.notifications.len(),
             "futures notification cursor ahead of state"
         );
@@ -1764,7 +1767,7 @@ impl DatedFuturesClearingModule {
         loop {
             let notification = {
                 let state = self.state.borrow();
-                ensure!(!state.failed, "failed futures observation owner");
+                anyhow::ensure!(!state.failed, "failed futures observation owner");
                 state
                     .committed
                     .notifications
@@ -1785,12 +1788,12 @@ impl DatedFuturesClearingModule {
     }
 
     fn check_runtime_clock(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<()> {
-        ensure!(self.runtime_open.get(), "runtime futures lane is not open");
-        ensure!(
+        anyhow::ensure!(self.runtime_open.get(), "runtime futures lane is not open");
+        anyhow::ensure!(
             self.next_boundary(state).is_none_or(|due| at < due),
             "process due futures clearing or expiry before runtime command"
         );
-        ensure!(
+        anyhow::ensure!(
             state.last_market_match.is_none_or(|last| last < at),
             "runtime command cannot change a finalized market timestamp"
         );
@@ -1878,7 +1881,7 @@ impl DatedFuturesClearingModule {
             .state
             .try_borrow_mut()
             .context("futures state is borrowed")?;
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "futures acknowledgement unresolved"
         );
@@ -1893,23 +1896,23 @@ impl DatedFuturesClearingModule {
             let cached = cache
                 .order_owned(&command.client_order_id)
                 .context("missing futures native order mirror")?;
-            ensure!(
+            anyhow::ensure!(
                 cached.init_event() == &command.order_init
-                    && cached.status() == nautilus_model::enums::OrderStatus::Initialized
+                    && cached.status() == OrderStatus::Initialized
                     && cache.position_id(&command.client_order_id).copied() == command.position_id,
                 "futures native order mirror differs from submit command"
             );
         }
         let order = lane.submit_intent(command, &self.book, formula, fee_bound, at)?;
         let terms = self.book.resolve(contract.id, at, at)?;
-        ensure!(
+        anyhow::ensure!(
             self.expiry_settlements
                 .iter()
                 .all(|expiry| expiry.instrument != order.instrument
                     || (order.expires_at <= expiry.at && order.formula == expiry.formula)),
             "order contradicts configured futures expiry"
         );
-        ensure!(
+        anyhow::ensure!(
             order.instrument == contract.id
                 && contract.ts_init <= at
                 && contract.activation_ns <= at
@@ -1942,7 +1945,7 @@ impl DatedFuturesClearingModule {
             .state
             .try_borrow_mut()
             .context("futures state is borrowed")?;
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "futures acknowledgement unresolved"
         );
@@ -1951,7 +1954,7 @@ impl DatedFuturesClearingModule {
         let contract = contract
             .as_ref()
             .context("runtime futures lane not registered")?;
-        ensure!(
+        anyhow::ensure!(
             command.instrument_id == contract.id,
             "foreign futures cancellation"
         );
@@ -1965,7 +1968,7 @@ impl DatedFuturesClearingModule {
             let order = cache
                 .order_owned(&command.client_order_id)
                 .context("missing futures order mirror")?;
-            ensure!(
+            anyhow::ensure!(
                 order.venue_order_id() == Some(venue_order),
                 "futures cancellation venue ID mismatch"
             );
@@ -1987,7 +1990,7 @@ impl DatedFuturesClearingModule {
         now: UnixNanos,
     ) -> anyhow::Result<()> {
         let mut state = self.state.borrow_mut();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "futures acknowledgement unresolved"
         );
@@ -2005,7 +2008,7 @@ impl DatedFuturesClearingModule {
         now: UnixNanos,
     ) -> anyhow::Result<()> {
         let mut state = self.state.borrow_mut();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "futures acknowledgement unresolved"
         );
@@ -2024,7 +2027,7 @@ impl DatedFuturesClearingModule {
 
     /// Snapshot of the executable simulated book, not the authoritative feed.
     #[must_use]
-    pub fn executable_book(&self) -> Option<nautilus_model::orderbook::OrderBook> {
+    pub fn executable_book(&self) -> Option<OrderBook> {
         self.state
             .borrow()
             .committed
@@ -2144,7 +2147,7 @@ impl DatedFuturesClearingModule {
                 if position.quantity().is_zero() {
                     break;
                 }
-                ensure!(
+                anyhow::ensure!(
                     position.instrument() == config.instrument,
                     "foreign liquidation position"
                 );
@@ -2175,9 +2178,9 @@ impl DatedFuturesClearingModule {
                     blocked.insert(id.clone(), FuturesLiquidationStop::MissingExecutionEvidence);
                     break;
                 };
-                ensure!(slices < 4096, "futures liquidation slice budget exceeded");
+                anyhow::ensure!(slices < 4096, "futures liquidation slice budget exceeded");
                 slices += 1;
-                ensure!(
+                anyhow::ensure!(
                     !evidence.available_at.is_zero()
                         && evidence.available_at <= at
                         && !evidence.trade_id.is_empty()
@@ -2215,7 +2218,7 @@ impl DatedFuturesClearingModule {
                         commission: evidence.commission,
                     },
                 };
-                ensure!(
+                anyhow::ensure!(
                     depth
                         .execute_futures_liquidation(
                             &mut state.reservations,
@@ -2268,7 +2271,7 @@ impl DatedFuturesClearingModule {
 
         for original in orders {
             while let Some(order) = state.reservations.order(&original.id).cloned() {
-                ensure!(
+                anyhow::ensure!(
                     order.instrument == config.instrument,
                     "foreign futures reservation"
                 );
@@ -2287,9 +2290,9 @@ impl DatedFuturesClearingModule {
                 let Some(evidence) = config.evidence.execution(&order, &preview, at)? else {
                     break;
                 };
-                ensure!(slices < 4096, "futures matching slice budget exceeded");
+                anyhow::ensure!(slices < 4096, "futures matching slice budget exceeded");
                 slices += 1;
-                ensure!(
+                anyhow::ensure!(
                     !evidence.available_at.is_zero()
                         && evidence.available_at <= at
                         && !evidence.trade_id.is_empty()
@@ -2347,7 +2350,7 @@ impl DatedFuturesClearingModule {
                         config.max_age_ns,
                     )?
                 };
-                ensure!(
+                anyhow::ensure!(
                     matched.is_some(),
                     "futures executable depth changed during staged match"
                 );
@@ -2396,7 +2399,7 @@ impl DatedFuturesClearingModule {
         fx_marks: Vec<FuturesFxMark>,
         max_age_ns: u64,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             self.equity_sampling.is_none()
                 && marks.len() <= 1_000_000
                 && fx_marks.len() <= 1_000_000,
@@ -2405,7 +2408,7 @@ impl DatedFuturesClearingModule {
         let mut index: BTreeMap<InstrumentId, Vec<FuturesMark>> = BTreeMap::new();
 
         for mark in marks {
-            ensure!(
+            anyhow::ensure!(
                 mark.instrument.venue == self.venue
                     && !mark.observed_at.is_zero()
                     && mark.observed_at <= mark.available_at
@@ -2419,7 +2422,7 @@ impl DatedFuturesClearingModule {
             let terms = self
                 .book
                 .resolve(mark.instrument, mark.observed_at, mark.available_at)?;
-            ensure!(
+            anyhow::ensure!(
                 terms.id == mark.terms_id
                     && terms.money.currency == self.opening.currency
                     && matches!(
@@ -2433,7 +2436,7 @@ impl DatedFuturesClearingModule {
 
         for series in index.values_mut() {
             series.sort_unstable_by_key(|mark| mark.observed_at);
-            ensure!(
+            anyhow::ensure!(
                 series
                     .windows(2)
                     .all(|pair| pair[0].observed_at < pair[1].observed_at
@@ -2444,7 +2447,7 @@ impl DatedFuturesClearingModule {
         let mut fx_index: BTreeMap<String, Vec<FuturesFxMark>> = BTreeMap::new();
 
         for mark in fx_marks {
-            ensure!(
+            anyhow::ensure!(
                 mark.currency != self.opening.currency
                     && mark.rub_per_unit > Decimal::ZERO
                     && self.initial.projection.balance(mark.currency).is_some()
@@ -2465,7 +2468,7 @@ impl DatedFuturesClearingModule {
 
         for series in fx_index.values_mut() {
             series.sort_unstable_by_key(|mark| mark.observed_at);
-            ensure!(
+            anyhow::ensure!(
                 series
                     .windows(2)
                     .all(|pair| pair[0].observed_at < pair[1].observed_at
@@ -2495,7 +2498,7 @@ impl DatedFuturesClearingModule {
     ) -> anyhow::Result<FuturesAccountSnapshot> {
         let (projection, reservations) = {
             let state = self.state.borrow();
-            ensure!(
+            anyhow::ensure!(
                 !state.failed && state.pending.is_none(),
                 "futures acknowledgement unresolved"
             );
@@ -2554,7 +2557,7 @@ impl DatedFuturesClearingModule {
         let after = state
             .reservations
             .collateral(&state.projection, &self.book, at)?;
-        ensure!(
+        anyhow::ensure!(
             state.margin_calls.len() < 10_000,
             "futures margin call history capacity exceeded"
         );
@@ -2574,10 +2577,11 @@ impl DatedFuturesClearingModule {
     /// for the unacknowledged default journal.
     ///
     /// # Errors
-    /// Rejects invalid report clocks and arithmetic/collateral failures.
+    /// Returns an error if it encounters invalid report clocks and arithmetic/collateral
+    /// failures.
     pub fn run_report(&self, at: UnixNanos) -> anyhow::Result<FuturesRunReport> {
         let state = self.state.borrow();
-        ensure!(
+        anyhow::ensure!(
             state.pending.is_none(),
             "futures acknowledgement unresolved"
         );
@@ -2698,7 +2702,7 @@ impl DatedFuturesClearingModule {
         })();
         let (valuation, valuation_error) = match valuation_result {
             Ok(value) => (Some(value), None),
-            Err(error) => (None, Some(format!("{error:#}"))),
+            Err(e) => (None, Some(format!("{e:#}"))),
         };
         let mut sampled_drawdown = self
             .equity_sampling
@@ -2885,7 +2889,7 @@ impl DatedFuturesClearingModule {
                     state
                         .reservations
                         .collateral(&state.projection, &self.book, at)?;
-                ensure!(
+                anyhow::ensure!(
                     collateral.cash_status() == FuturesCashMarginStatus::Funded,
                     "insufficient cash or option margin for exposure increase"
                 );
@@ -2971,14 +2975,14 @@ impl DatedFuturesClearingModule {
 
                 match treatment {
                     PositionTreatment::Spot => {
-                        ensure!(
+                        anyhow::ensure!(
                             prior.is_none_or(|p| p.instrument() == *instrument
                                 && p.treatment() == PositionTreatment::Spot
                                 && p.financial_origin().is_some()),
                             "option delivery conflicts with retained security position"
                         );
                         let available = prior.map_or(Decimal::ZERO, |p| p.quantity());
-                        ensure!(
+                        anyhow::ensure!(
                             available
                                 .checked_add(quantity)
                                 .is_some_and(|q| q >= Decimal::ZERO),
@@ -2986,7 +2990,7 @@ impl DatedFuturesClearingModule {
                         );
                     }
                     PositionTreatment::Futures(_) => {
-                        ensure!(
+                        anyhow::ensure!(
                             prior.is_none(),
                             "option delivery requires fresh futures cycle"
                         );
@@ -3015,7 +3019,7 @@ impl DatedFuturesClearingModule {
                 action: FinancialAction::SettleDerivative(i.clone()),
             };
             state.projection.apply(&self.book, event)?;
-            ensure!(
+            anyhow::ensure!(
                 state
                     .projection
                     .is_futures_delivery_book(self.opening.currency),
@@ -3029,7 +3033,7 @@ impl DatedFuturesClearingModule {
             .get(state.next_option_cutoff)
             .filter(|(due, _)| *due == at)
         {
-            ensure!(
+            anyhow::ensure!(
                 state
                     .projection
                     .position(id)
@@ -3047,7 +3051,7 @@ impl DatedFuturesClearingModule {
             .get(state.next_expiry_settlement)
             .filter(|expiry| expiry.at == at)
         {
-            ensure!(
+            anyhow::ensure!(
                 !state
                     .reservations
                     .orders()
@@ -3070,7 +3074,7 @@ impl DatedFuturesClearingModule {
                     .projection
                     .position(&id)
                     .context("missing expiry position")?;
-                ensure!(
+                anyhow::ensure!(
                     position.treatment() == PositionTreatment::Futures(expiry.formula),
                     "expiry formula differs from retained position"
                 );
@@ -3085,7 +3089,7 @@ impl DatedFuturesClearingModule {
                             .balance(*currency)
                             .context("missing initialized foreign wallet")?;
                         let units = Decimal::try_from_i128_with_scale(available, 9)?;
-                        ensure!(
+                        anyhow::ensure!(
                             units
                                 .checked_add(amount)
                                 .is_some_and(|q| q >= Decimal::ZERO),
@@ -3102,7 +3106,7 @@ impl DatedFuturesClearingModule {
                             anyhow::bail!("unsupported futures delivery");
                         };
                         let prior = state.projection.position(position_id);
-                        ensure!(
+                        anyhow::ensure!(
                             prior.is_none_or(|p| p.instrument() == *instrument
                                 && p.treatment() == PositionTreatment::Spot
                                 && p.financial_origin().is_some()),
@@ -3113,7 +3117,7 @@ impl DatedFuturesClearingModule {
                             .checked_mul(delivery.units_per_contract)
                             .context("delivery quantity overflow")?;
                         let available = prior.map_or(Decimal::ZERO, |p| p.quantity());
-                        ensure!(
+                        anyhow::ensure!(
                             available
                                 .checked_add(quantity)
                                 .is_some_and(|q| q >= Decimal::ZERO),
@@ -3330,7 +3334,7 @@ impl SimulationModule for DatedFuturesClearingModule {
         let Some(sampling) = &self.equity_sampling else {
             return Ok(());
         };
-        ensure!(
+        anyhow::ensure!(
             !streaming && self.state.borrow().committed.projection.revision() == 0,
             "futures sampling requires fresh non-streaming run"
         );
@@ -3342,12 +3346,12 @@ impl SimulationModule for DatedFuturesClearingModule {
         if let Some(sampling) = &self.equity_sampling {
             {
                 let schedule = sampling.schedule.borrow();
-                ensure!(
+                anyhow::ensure!(
                     schedule.start == Some(at) && !schedule.opened,
                     "invalid futures opening sample"
                 );
             }
-            ensure!(
+            anyhow::ensure!(
                 portfolio.clock().borrow().timestamp_ns() == at,
                 "futures portfolio clock mismatch"
             );
@@ -3367,16 +3371,16 @@ impl SimulationModule for DatedFuturesClearingModule {
         };
         {
             let schedule = sampling.schedule.borrow();
-            ensure!(schedule.opened, "missing opening futures valuation");
+            anyhow::ensure!(schedule.opened, "missing opening futures valuation");
             let Some(due) = schedule.deadlines.get(schedule.next).copied() else {
                 return Ok(());
             };
-            ensure!(at <= due, "missed futures valuation deadline");
+            anyhow::ensure!(at <= due, "missed futures valuation deadline");
             if at < due {
                 return Ok(());
             }
         }
-        ensure!(
+        anyhow::ensure!(
             portfolio.clock().borrow().timestamp_ns() == at,
             "futures portfolio clock mismatch"
         );
@@ -3410,11 +3414,11 @@ impl SimulationModule for DatedFuturesClearingModule {
         ctx: &ExchangeContext,
     ) -> anyhow::Result<SimulationModuleResult> {
         let mut state = self.state.borrow_mut();
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "futures acknowledgement unresolved"
         );
-        ensure!(
+        anyhow::ensure!(
             ctx.venue == self.venue
                 && ctx.instruments.is_empty()
                 && ctx.matching_engines.is_empty()
@@ -3443,7 +3447,7 @@ impl SimulationModule for DatedFuturesClearingModule {
         };
         let prior_margin = state.committed.native_margin;
         let foreign = self.foreign_wallets(&state.committed.projection)?;
-        ensure!(
+        anyhow::ensure!(
             margin.id() == self.account
                 && margin.margins.is_empty()
                 && margin.account_margins.len() == usize::from(prior_margin.is_some())
@@ -3455,7 +3459,7 @@ impl SimulationModule for DatedFuturesClearingModule {
             let actual = margin
                 .balance(Some(expected.currency))
                 .context("missing native foreign wallet")?;
-            ensure!(
+            anyhow::ensure!(
                 actual.total == expected && actual.free == expected && actual.locked.is_zero(),
                 "native futures foreign wallet drift"
             );
@@ -3476,7 +3480,7 @@ impl SimulationModule for DatedFuturesClearingModule {
         let required = prior_margin.map_or(Money::zero(currency), |(initial, maintenance)| {
             initial.max(maintenance)
         });
-        ensure!(
+        anyhow::ensure!(
             margin
                 .account_margin(&currency)
                 .map(|m| (m.initial, m.maintenance))
@@ -3487,7 +3491,7 @@ impl SimulationModule for DatedFuturesClearingModule {
             "native futures wallet drift"
         );
         let due = self.next_boundary(&state.committed);
-        ensure!(
+        anyhow::ensure!(
             due.is_none_or(|due| at <= due),
             "missed futures replay deadline"
         );
@@ -3513,11 +3517,9 @@ impl SimulationModule for DatedFuturesClearingModule {
             anyhow::bail!("native futures cash adjustment failed; reset required");
         }
 
-        if let Err(error) = self.mirror_pending(&state.committed, &next, true) {
+        if let Err(e) = self.mirror_pending(&state.committed, &next, true) {
             state.failed = true;
-            return Err(
-                error.context("futures wallet applied but order mirror failed; reset required")
-            );
+            return Err(e.context("futures wallet applied but order mirror failed; reset required"));
         }
         state.committed = next;
         Ok(())
@@ -3526,11 +3528,11 @@ impl SimulationModule for DatedFuturesClearingModule {
     fn log_diagnostics(&self) -> anyhow::Result<()> {
         self.runtime_open.set(false);
         let state = self.state.borrow();
-        ensure!(
+        anyhow::ensure!(
             state.cash_default.is_none(),
             "futures cash default; run did not complete successfully"
         );
-        ensure!(
+        anyhow::ensure!(
             !state.failed && state.pending.is_none(),
             "unresolved futures acknowledgement"
         );

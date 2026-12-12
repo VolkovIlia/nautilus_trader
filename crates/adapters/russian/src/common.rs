@@ -1,4 +1,4 @@
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
@@ -23,15 +23,15 @@ impl BarMapping {
     /// Validates the supported bar specification and returns its length in minutes.
     pub fn minutes(self) -> anyhow::Result<usize> {
         let spec = self.bar_type.spec();
-        ensure!(
+        anyhow::ensure!(
             self.bar_type.is_standard() && self.bar_type.is_externally_aggregated(),
             "expected a standard external bar type"
         );
-        ensure!(
+        anyhow::ensure!(
             spec.price_type == PriceType::Last,
             "only LAST bars are supported"
         );
-        ensure!(
+        anyhow::ensure!(
             self.volume_multiplier > Decimal::ZERO,
             "volume multiplier must be positive"
         );
@@ -61,7 +61,7 @@ impl BarMapping {
         self.minutes()?;
         let price = |value: Decimal| -> anyhow::Result<Price> {
             let p = Price::from_decimal_dp(value, self.price_precision)?;
-            ensure!(
+            anyhow::ensure!(
                 p.as_decimal() == value,
                 "price precision would lose information"
             );
@@ -71,12 +71,12 @@ impl BarMapping {
             .checked_mul(self.volume_multiplier)
             .context("volume overflow")?;
         let quantity = Quantity::from_decimal_dp(volume, self.size_precision)?;
-        ensure!(
+        anyhow::ensure!(
             quantity.as_decimal() == volume,
             "quantity precision would lose information"
         );
         let end = try_datetime_to_unix_nanos(end)?;
-        ensure!(end <= received, "candle has not closed at receipt time");
+        anyhow::ensure!(end <= received, "candle has not closed at receipt time");
         Bar::new_checked(
             self.bar_type,
             price(prices[0])?,
@@ -146,7 +146,7 @@ pub(crate) fn retry_delay(
 }
 
 pub(crate) fn transport(timeout_secs: u64) -> anyhow::Result<HttpClient> {
-    ensure!(
+    anyhow::ensure!(
         (1..=120).contains(&timeout_secs),
         "timeout outside 1..=120 seconds"
     );
@@ -164,7 +164,7 @@ pub(crate) fn transport(timeout_secs: u64) -> anyhow::Result<HttpClient> {
 }
 
 pub(crate) fn segment(s: &str) -> anyhow::Result<()> {
-    ensure!(
+    anyhow::ensure!(
         !s.is_empty()
             && s.len() <= 128
             && s.bytes()
@@ -176,7 +176,7 @@ pub(crate) fn segment(s: &str) -> anyhow::Result<()> {
 }
 
 pub(crate) fn ordered(bars: &[Bar]) -> anyhow::Result<()> {
-    ensure!(
+    anyhow::ensure!(
         bars.windows(2)
             .all(|pair| pair[0].ts_event < pair[1].ts_event),
         "duplicate or out-of-order bars"

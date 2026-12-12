@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
 
@@ -120,11 +120,11 @@ fn funding(values: &[ExactMoney], settled: bool) -> anyhow::Result<()> {
     let mut currencies = HashSet::new();
 
     for v in values {
-        ensure!(
+        anyhow::ensure!(
             v.amount_nanos >= 0 && currencies.insert(v.currency),
             "invalid funding requirement"
         );
-        ensure!(
+        anyhow::ensure!(
             !settled || v.amount_nanos == 0,
             "settled claim retains funding"
         );
@@ -137,29 +137,29 @@ pub(super) fn title_totals(
     increment: Decimal,
     at: UnixNanos,
 ) -> anyhow::Result<BTreeMap<String, (Decimal, i128)>> {
-    ensure!(
+    anyhow::ensure!(
         identity(&e.claim_id) && identity(&e.calendar_id),
         "invalid claim/calendar identity"
     );
-    ensure!(
+    anyhow::ensure!(
         e.record_at.max(e.ex_at) <= at
             && at <= e.payment_at
             && e.title_complete_through >= e.record_at,
         "incomplete title coverage or invalid chronology"
     );
-    ensure!(increment > Decimal::ZERO, "invalid quantity increment");
+    anyhow::ensure!(increment > Decimal::ZERO, "invalid quantity increment");
     let mut seen = HashSet::new();
     let mut totals: BTreeMap<String, (Decimal, i128)> = BTreeMap::new();
 
     for row in &e.titles {
-        ensure!(
+        anyhow::ensure!(
             identity(&row.title_id)
                 && identity(&row.position_id)
                 && seen.insert(row.title_id.as_str()),
             "invalid or duplicate title identity"
         );
-        ensure!(row.trade_at <= row.settled_at, "settlement precedes trade");
-        ensure!(
+        anyhow::ensure!(row.trade_at <= row.settled_at, "settlement precedes trade");
+        anyhow::ensure!(
             e.kind == RightKind::Coupon || row.acquired_basis_nanos == 0,
             "dividend cannot detach acquisition basis"
         );
@@ -185,13 +185,13 @@ impl FinancialClaim {
         available: UnixNanos,
     ) -> anyhow::Result<Self> {
         funding(&e.funding, false)?;
-        ensure!(
+        anyhow::ensure!(
             e.amount_per_unit.is_none() == e.unavailable_reason.is_some(),
             "right availability reason mismatch"
         );
 
         if let Some(reason) = &e.unavailable_reason {
-            ensure!(identity(reason), "invalid unavailable reason");
+            anyhow::ensure!(identity(reason), "invalid unavailable reason");
         }
         let mut quantity = Decimal::ZERO;
         let mut basis = 0_i128;
@@ -203,7 +203,7 @@ impl FinancialClaim {
         let total = e
             .amount_per_unit
             .map(|amount| {
-                ensure!(amount >= Decimal::ZERO, "negative right per unit");
+                anyhow::ensure!(amount >= Decimal::ZERO, "negative right per unit");
                 scaled(&[amount, quantity], &[], 9)
             })
             .transpose()?;
@@ -282,43 +282,43 @@ impl FinancialClaim {
         at: UnixNanos,
         available: UnixNanos,
     ) -> anyhow::Result<(Self, ExactMoney)> {
-        ensure!(
+        anyhow::ensure!(
             p.instrument == self.instrument && p.kind == self.kind,
             "payment right mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             at >= self.payment_at && at >= self.last_effective && available >= self.last_available,
             "payment chronology mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             p.paid.unsigned_abs() <= p.total.unsigned_abs()
                 && (p.paid == 0 || p.paid.signum() == p.total.signum()),
             "payment exceeds signed right"
         );
-        ensure!(
+        anyhow::ensure!(
             p.total == 0
                 || (!self.quantity.is_zero() && (p.total < 0) == self.quantity.is_sign_negative()),
             "entitlement sign mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             p.tax >= 0 && (!p.final_payment || p.paid == p.total),
             "invalid tax/final payment"
         );
         funding(&p.funding, p.final_payment)?;
         if let Some(prior) = &p.supersedes {
-            ensure!(
+            anyhow::ensure!(
                 self.last_payment.as_ref() == Some(prior),
                 "correction predecessor mismatch"
             );
         } else {
-            ensure!(
+            anyhow::ensure!(
                 !self.settled
                     && p.paid.unsigned_abs() >= self.paid.unsigned_abs()
                     && (self.paid == 0 || self.paid.signum() == p.paid.signum())
                     && p.tax >= self.tax,
                 "payment reversal requires correction"
             );
-            ensure!(
+            anyhow::ensure!(
                 self.total.is_none_or(|t| t == p.total),
                 "total change requires correction"
             );

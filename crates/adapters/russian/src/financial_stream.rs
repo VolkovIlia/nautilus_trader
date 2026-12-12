@@ -3,9 +3,13 @@
 //! Initial positions, incremental positions and portfolio valuations remain
 //! distinct payloads. An absent amount never becomes an observed zero.
 
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    fmt::{Debug, Display},
+    time::Duration,
+};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::{
     UUID4, UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime,
 };
@@ -189,14 +193,14 @@ mod wire {
 }
 
 fn identity(s: &str) -> anyhow::Result<()> {
-    ensure!(
+    anyhow::ensure!(
         !s.is_empty() && s.len() <= 128 && s.trim() == s && !s.chars().any(char::is_control),
         "invalid financial stream identity"
     );
     Ok(())
 }
 fn nanos(units: i64, nano: i32) -> anyhow::Result<i128> {
-    ensure!(
+    anyhow::ensure!(
         (-999_999_999..=999_999_999).contains(&nano)
             && (units == 0 || nano == 0 || (units > 0) == (nano > 0)),
         "invalid financial quotation"
@@ -214,7 +218,7 @@ fn monies(rows: &[wire::Money]) -> anyhow::Result<Vec<ExactMoney>> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let m = money(row)?;
-        ensure!(
+        anyhow::ensure!(
             seen.insert(m.currency),
             "duplicate financial stream currency"
         );
@@ -327,7 +331,7 @@ fn validate_holdings(rows: &[StreamHolding]) -> anyhow::Result<()> {
     for h in rows {
         identity(&h.instrument)?;
         identity(&h.position)?;
-        ensure!(
+        anyhow::ensure!(
             uids.insert(&h.instrument)
                 && positions.insert(&h.position)
                 && h.blocked >= 0
@@ -341,7 +345,7 @@ fn validate_money(rows: &[ExactMoney], nonnegative: bool) -> anyhow::Result<()> 
     let mut seen = HashSet::new();
 
     for row in rows {
-        ensure!(
+        anyhow::ensure!(
             seen.insert(row.currency) && (!nonnegative || row.amount_nanos >= 0),
             "duplicate or invalid financial amount"
         );
@@ -352,7 +356,7 @@ impl FinancialObservation {
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         identity(&self.account)?;
         identity(&self.stream_id)?;
-        ensure!(
+        anyhow::ensure!(
             self.ordinal > 0 && self.received_at.as_u64() > 0,
             "invalid financial observation clock"
         );
@@ -373,14 +377,14 @@ impl FinancialObservation {
                 holdings,
                 effective_at,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     effective_at.as_u64() > 0 && *effective_at <= self.received_at,
                     "invalid position update clock"
                 );
                 let mut seen = HashSet::new();
 
                 for w in wallets {
-                    ensure!(
+                    anyhow::ensure!(
                         w.available.currency == w.blocked.currency
                             && seen.insert(w.available.currency)
                             && w.blocked.amount_nanos >= 0,
@@ -396,7 +400,7 @@ impl FinancialObservation {
                     identity(&row.instrument)?;
                     identity(&row.position)?;
                     identity(&row.instrument_type)?;
-                    ensure!(
+                    anyhow::ensure!(
                         uids.insert(&row.instrument)
                             && positions.insert(&row.position)
                             && row.blocked_lots_nanos.is_none_or(|n| n >= 0),
@@ -428,7 +432,7 @@ impl Gate {
         }
     }
     fn tick(&mut self) -> anyhow::Result<()> {
-        ensure!(!self.failed, "financial session invalidated");
+        anyhow::ensure!(!self.failed, "financial session invalidated");
         self.ordinal = self
             .ordinal
             .checked_add(1)
@@ -436,7 +440,7 @@ impl Gate {
         Ok(())
     }
     fn ack(&mut self, ack: wire::Ack) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.stream.is_none()
                 && ack.accounts.len() == 1
                 && ack.accounts[0].account == self.account
@@ -448,12 +452,12 @@ impl Gate {
         Ok(())
     }
     fn ping(&self, ping: &wire::Ping, received: UnixNanos) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.stream.as_ref() == Some(&ping.stream),
             "financial heartbeat identity mismatch"
         );
         let at = timestamp(ping.time.context("missing financial heartbeat clock")?)?;
-        ensure!(
+        anyhow::ensure!(
             at.as_u64() > 0 && at <= received,
             "invalid financial heartbeat clock"
         );
@@ -465,7 +469,7 @@ impl Gate {
         payload: FinancialPayload,
         received_at: UnixNanos,
     ) -> anyhow::Result<FinancialObservation> {
-        ensure!(account == self.account, "financial stream account mismatch");
+        anyhow::ensure!(account == self.account, "financial stream account mismatch");
         let result = FinancialObservation {
             session: self.session,
             ordinal: self.ordinal,
@@ -486,7 +490,7 @@ impl Gate {
         received: UnixNanos,
     ) -> anyhow::Result<Option<FinancialObservation>> {
         self.tick()?;
-        ensure!(
+        anyhow::ensure!(
             usize::from(r.ack.is_some())
                 + usize::from(r.ping.is_some())
                 + usize::from(r.initial.is_some())
@@ -544,7 +548,7 @@ impl Gate {
         received: UnixNanos,
     ) -> anyhow::Result<Option<FinancialObservation>> {
         self.tick()?;
-        ensure!(
+        anyhow::ensure!(
             usize::from(r.ack.is_some())
                 + usize::from(r.ping.is_some())
                 + usize::from(r.portfolio.is_some())
@@ -600,7 +604,7 @@ async fn receive<T: 'static>(stream: &mut Streaming<T>) -> anyhow::Result<T> {
 #[derive(Debug)]
 pub(crate) struct MissingInitialSnapshot;
 
-impl std::fmt::Display for MissingInitialSnapshot {
+impl Display for MissingInitialSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("acknowledged financial stream sent heartbeats without an initial snapshot")
     }
@@ -615,9 +619,9 @@ pub struct FinancialStream {
     initial_snapshot_deadline: Option<tokio::time::Instant>,
     gate: Gate,
 }
-impl std::fmt::Debug for FinancialStream {
+impl Debug for FinancialStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FinancialStream")
+        f.debug_struct(stringify!(FinancialStream))
             .field("failed", &self.gate.failed)
             .finish_non_exhaustive()
     }
@@ -631,7 +635,7 @@ impl FinancialStream {
         positions: bool,
     ) -> anyhow::Result<Self> {
         segment(&account)?;
-        ensure!(
+        anyhow::ensure!(
             (1..=120).contains(&timeout_secs),
             "invalid financial stream timeout"
         );
@@ -685,26 +689,26 @@ impl FinancialStream {
         self.gate.stream = None;
     }
     pub(crate) async fn acknowledge(&mut self) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.gate.stream.is_none() && !self.gate.failed,
             "invalid financial ACK state"
         );
         let result = async {
             if let Some(stream) = &mut self.positions {
                 let r = receive(stream).await?;
-                ensure!(r.ack.is_some(), "first positions response must acknowledge");
+                anyhow::ensure!(r.ack.is_some(), "first positions response must acknowledge");
                 let _ = self
                     .gate
                     .positions(r, get_atomic_clock_realtime().get_time_ns())?;
             } else {
                 let r =
                     receive(self.portfolio.as_mut().context("portfolio stream absent")?).await?;
-                ensure!(r.ack.is_some(), "first portfolio response must acknowledge");
+                anyhow::ensure!(r.ack.is_some(), "first portfolio response must acknowledge");
                 let _ = self
                     .gate
                     .portfolio(r, get_atomic_clock_realtime().get_time_ns())?;
             }
-            ensure!(
+            anyhow::ensure!(
                 self.gate.stream.is_some(),
                 "financial acknowledgement missing"
             );
@@ -720,7 +724,7 @@ impl FinancialStream {
     /// Read one normalized payload; heartbeats do not invent financial data.
     /// Dropping the pending read requires discarding the stream.
     pub async fn next_observation(&mut self) -> anyhow::Result<FinancialObservation> {
-        ensure!(!self.gate.failed, "financial stream invalidated");
+        anyhow::ensure!(!self.gate.failed, "financial stream invalidated");
         let result = if let Some(deadline) = self.initial_snapshot_deadline {
             match tokio::time::timeout_at(deadline, self.read_observation()).await {
                 Ok(Ok(observation))

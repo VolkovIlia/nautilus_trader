@@ -15,7 +15,7 @@
 
 //! Explicit derivative terminal instructions; source authentication belongs to the caller.
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
 
@@ -132,16 +132,16 @@ impl TerminalSettlement {
         terms: MoneyTerms,
         at: UnixNanos,
     ) -> anyhow::Result<TerminalAmounts> {
-        ensure!(
+        anyhow::ensure!(
             !self.authorization_id.is_empty()
                 && self.authorization_id.trim() == self.authorization_id,
             "missing terminal authorization"
         );
-        ensure!(
+        anyhow::ensure!(
             pos.instrument() == self.instrument && !pos.quantity().is_zero(),
             "terminal position mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             self.settlement_fee_per_contract >= Decimal::ZERO,
             "negative terminal fee"
         );
@@ -154,9 +154,9 @@ impl TerminalSettlement {
         );
 
         if lapse {
-            ensure!(self.delivery.is_none(), "lapse cannot deliver");
+            anyhow::ensure!(self.delivery.is_none(), "lapse cannot deliver");
         } else {
-            ensure!(
+            anyhow::ensure!(
                 match (self.mode, self.delivery.as_ref().map(|d| &d.target)) {
                     (SettlementMode::Cash, None) => true,
                     (
@@ -179,7 +179,7 @@ impl TerminalSettlement {
                 expiry,
                 settlement_price,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     matches!(pos.treatment(), PositionTreatment::Futures(_))
                         && expiry <= at
                         && at == self.settlement_at,
@@ -207,14 +207,14 @@ impl TerminalSettlement {
                 underlying_point_value,
                 exercise_fee_per_contract,
             } => {
-                ensure!(
+                anyhow::ensure!(
                     matches!(
                         pos.treatment(),
                         PositionTreatment::PremiumOption | PositionTreatment::MarginedOption(_)
                     ),
                     "option instruction requires option position"
                 );
-                ensure!(
+                anyhow::ensure!(
                     decision_at <= at
                         && units_per_contract > Decimal::ZERO
                         && underlying_point_value > Decimal::ZERO
@@ -223,7 +223,7 @@ impl TerminalSettlement {
                 );
 
                 if action == ExerciseAction::Lapse {
-                    ensure!(
+                    anyhow::ensure!(
                         decision_at >= cutoff
                             && at == self.settlement_at
                             && self.delivery.is_none(),
@@ -235,7 +235,7 @@ impl TerminalSettlement {
                         delivery_quantity: None,
                     });
                 }
-                ensure!(
+                anyhow::ensure!(
                     pos.opened_at() <= decision_at
                         && decision_at <= cutoff
                         && if style == ExerciseStyle::European {
@@ -245,7 +245,7 @@ impl TerminalSettlement {
                         },
                     "exercise timing mismatch"
                 );
-                ensure!(
+                anyhow::ensure!(
                     (q > Decimal::ZERO && action == ExerciseAction::Exercise)
                         || (q < Decimal::ZERO && action == ExerciseAction::Assignment),
                     "exercise direction mismatch"
@@ -261,7 +261,7 @@ impl TerminalSettlement {
                 let diff = quantity_mul(quantity_add(settlement_price, -strike)?, sign)?;
                 let mut payoff_difference = diff.max(Decimal::ZERO);
                 let deliver = if let Some(d) = &self.delivery {
-                    ensure!(
+                    anyhow::ensure!(
                         d.units_per_contract == units_per_contract
                             && d.underlying_point_value == underlying_point_value,
                         "delivery economics mismatch"
@@ -269,11 +269,14 @@ impl TerminalSettlement {
 
                     match d.convention {
                         DeliveryConvention::StrikeBasis => {
-                            ensure!(d.basis_price == strike, "delivery strike basis mismatch");
+                            anyhow::ensure!(
+                                d.basis_price == strike,
+                                "delivery strike basis mismatch"
+                            );
                             payoff_difference = Decimal::ZERO;
                         }
                         DeliveryConvention::FuturesBasis => {
-                            ensure!(
+                            anyhow::ensure!(
                                 d.basis_price == settlement_price
                                     && matches!(
                                         &d.target,
@@ -308,7 +311,7 @@ impl TerminalSettlement {
         };
 
         if let Some(d) = &self.delivery {
-            ensure!(
+            anyhow::ensure!(
                 d.units_per_contract > Decimal::ZERO && d.underlying_point_value > Decimal::ZERO,
                 "invalid physical delivery factors"
             );
@@ -340,7 +343,7 @@ pub(super) fn validate_delivery(
             QuoteConvention::CurrencyPerUnit,
             DeliveryConvention::StrikeBasis,
         ) => {
-            ensure!(
+            anyhow::ensure!(
                 expiry.is_none()
                     && d.underlying_point_value == Decimal::ONE
                     && d.basis_price >= Decimal::ZERO,
@@ -348,11 +351,11 @@ pub(super) fn validate_delivery(
             );
         }
         (PositionTreatment::Futures(_), QuoteConvention::Points { tick_value }, _) => {
-            ensure!(
+            anyhow::ensure!(
                 expiry.is_some_and(|t| t > at),
                 "delivered future already expired or expiry unavailable"
             );
-            ensure!(
+            anyhow::ensure!(
                 scaled(
                     &[d.underlying_point_value, terms.price_increment],
                     &[tick_value],
@@ -372,7 +375,7 @@ pub(super) fn currency_delivery(
     settlement: Currency,
     quantity: Decimal,
 ) -> anyhow::Result<[ExactMoney; 2]> {
-    ensure!(
+    anyhow::ensure!(
         currency != settlement
             && d.convention == DeliveryConvention::StrikeBasis
             && d.underlying_point_value == Decimal::ONE

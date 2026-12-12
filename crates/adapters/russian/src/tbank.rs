@@ -1,10 +1,10 @@
 //! T-Bank Invest read-only historical data using the official REST endpoint.
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Display};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
-use nautilus_model::data::Bar;
+use nautilus_model::{data::Bar, financial::TermsBook, identifiers::AccountId};
 use nautilus_network::http::HttpClient;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -81,14 +81,14 @@ fn take_archive_bytes<'a>(rest: &mut &'a [u8], len: usize) -> anyhow::Result<&'a
 #[cfg(unix)]
 fn take_archive_field<'a>(rest: &mut &'a [u8], limit: usize) -> anyhow::Result<&'a [u8]> {
     let len = u32::from_le_bytes(take_archive_bytes(rest, 4)?.try_into()?) as usize;
-    ensure!(len <= limit, "T-Bank archive field exceeds budget");
+    anyhow::ensure!(len <= limit, "T-Bank archive field exceeds budget");
     take_archive_bytes(rest, len)
 }
 
 #[cfg(unix)]
 fn read_archive(directory: &std::path::Path, digest: &str) -> anyhow::Result<Vec<u8>> {
     use std::{fs, io::Read};
-    ensure!(
+    anyhow::ensure!(
         digest.len() == 64
             && digest
                 .bytes()
@@ -97,7 +97,7 @@ fn read_archive(directory: &std::path::Path, digest: &str) -> anyhow::Result<Vec
     );
     let path = directory.join(format!("{digest}.tbhist"));
     let meta = fs::symlink_metadata(&path)?;
-    ensure!(
+    anyhow::ensure!(
         meta.file_type().is_file() && meta.len() <= MAX_ARCHIVE_BYTES as u64,
         "invalid T-Bank archive file"
     );
@@ -105,7 +105,7 @@ fn read_archive(directory: &std::path::Path, digest: &str) -> anyhow::Result<Vec
     fs::File::open(path)?
         .take(MAX_ARCHIVE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(
+    anyhow::ensure!(
         bytes.len() <= MAX_ARCHIVE_BYTES && evidence_digest(&bytes) == digest,
         "T-Bank archive digest mismatch"
     );
@@ -153,13 +153,13 @@ impl CandleHistory {
             bytes.extend_from_slice(&page.received_at.as_u64().to_le_bytes());
             append_archive_field(&mut bytes, &page.bytes)?;
         }
-        ensure!(
+        anyhow::ensure!(
             bytes.len() <= MAX_ARCHIVE_BYTES,
             "T-Bank archive exceeds budget"
         );
         let digest = evidence_digest(&bytes);
         let dir = fs::File::open(directory)?;
-        ensure!(
+        anyhow::ensure!(
             dir.metadata()?.is_dir(),
             "T-Bank archive destination must be a directory"
         );
@@ -179,8 +179,8 @@ impl CandleHistory {
                     .open(&path)
                 {
                     Ok(file) => Some(Ok((path, file))),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(error) => Some(Err(error)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
                 }
             })
             .context("T-Bank archive temporary filename exhausted")??;
@@ -191,13 +191,13 @@ impl CandleHistory {
 
             match fs::hard_link(&temporary, &target) {
                 Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    ensure!(
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    anyhow::ensure!(
                         read_archive(directory, &digest)? == bytes,
                         "existing T-Bank archive differs"
                     );
                 }
-                Err(error) => return Err(error.into()),
+                Err(e) => return Err(e.into()),
             }
             dir.sync_all()?;
             Ok(())
@@ -222,7 +222,7 @@ impl CandleHistory {
     ) -> anyhow::Result<Self> {
         let bytes = read_archive(directory, digest)?;
         let mut rest = bytes.as_slice();
-        ensure!(
+        anyhow::ensure!(
             take_archive_bytes(&mut rest, 8)? == b"TBHIST01",
             "invalid T-Bank archive version"
         );
@@ -236,13 +236,13 @@ impl CandleHistory {
             from.to_string(),
             to.to_string(),
         ))?;
-        ensure!(
+        anyhow::ensure!(
             take_archive_field(&mut rest, 4096)? == expected,
             "T-Bank archive request mismatch"
         );
         let count = u32::from_le_bytes(take_archive_bytes(&mut rest, 4)?.try_into()?) as usize;
         let windows = history_windows(mapping, from, to, count)?;
-        ensure!(
+        anyhow::ensure!(
             windows.len() == count,
             "T-Bank archive window count mismatch"
         );
@@ -255,17 +255,17 @@ impl CandleHistory {
             let received_at = UnixNanos::from(u64::from_le_bytes(
                 take_archive_bytes(&mut rest, 8)?.try_into()?,
             ));
-            ensure!(!received_at.is_zero(), "invalid T-Bank receipt clock");
+            anyhow::ensure!(!received_at.is_zero(), "invalid T-Bank receipt clock");
             let body = take_archive_field(&mut rest, 32 * 1024 * 1024)?;
             total = total
                 .checked_add(body.len())
                 .context("T-Bank archive size overflow")?;
-            ensure!(
+            anyhow::ensure!(
                 total <= MAX_HISTORY_BYTES,
                 "T-Bank evidence budget exceeded"
             );
             bars.extend(decode(body, mapping, start, end, received_at)?);
-            ensure!(
+            anyhow::ensure!(
                 bars.len() <= 1_000_000,
                 "T-Bank history bar budget exceeded"
             );
@@ -280,7 +280,7 @@ impl CandleHistory {
                 bytes: body.to_vec(),
             });
         }
-        ensure!(rest.is_empty(), "trailing T-Bank archive bytes");
+        anyhow::ensure!(rest.is_empty(), "trailing T-Bank archive bytes");
         ordered(&bars)?;
         Ok(Self { bars, evidence })
     }
@@ -298,7 +298,7 @@ impl CandleHistory {
         segment(instrument)?;
         let windows = history_windows(mapping, from, to, self.evidence.len())?;
         let period = interval(mapping.minutes()?)?;
-        ensure!(
+        anyhow::ensure!(
             windows.len() == self.evidence.len(),
             "missing T-Bank history evidence"
         );
@@ -306,7 +306,7 @@ impl CandleHistory {
         let mut bars = Vec::new();
 
         for ((start, end), page) in windows.into_iter().zip(&self.evidence) {
-            ensure!(
+            anyhow::ensure!(
                 page.environment == environment
                     && page.instrument == instrument
                     && page.interval == period
@@ -320,18 +320,18 @@ impl CandleHistory {
             total = total
                 .checked_add(page.bytes.len())
                 .context("T-Bank evidence size overflow")?;
-            ensure!(
+            anyhow::ensure!(
                 total <= MAX_HISTORY_BYTES,
                 "T-Bank evidence budget exceeded"
             );
             bars.extend(decode(&page.bytes, mapping, start, end, page.received_at)?);
-            ensure!(
+            anyhow::ensure!(
                 bars.len() <= 1_000_000,
                 "T-Bank history bar budget exceeded"
             );
         }
         ordered(&bars)?;
-        ensure!(
+        anyhow::ensure!(
             bars == self.bars,
             "T-Bank normalized history differs from evidence"
         );
@@ -369,11 +369,11 @@ pub(crate) fn integer(value: &Value) -> anyhow::Result<i64> {
 impl Quotation {
     pub(crate) fn decimal(&self) -> anyhow::Result<Decimal> {
         let units = self.units.as_ref().map(integer).transpose()?.unwrap_or(0);
-        ensure!(
+        anyhow::ensure!(
             (-999_999_999..=999_999_999).contains(&self.nano),
             "invalid quotation nano"
         );
-        ensure!(
+        anyhow::ensure!(
             units == 0 || self.nano == 0 || (units > 0) == (self.nano > 0),
             "mixed-sign quotation"
         );
@@ -426,7 +426,7 @@ fn decode(
     let mut previous = None;
 
     for candle in serde_json::from_slice::<Response>(body)?.candles {
-        ensure!(
+        anyhow::ensure!(
             previous.is_none_or(|p| candle.time > p),
             "duplicate/out-of-order T-Bank rows"
         );
@@ -442,7 +442,7 @@ fn decode(
             continue;
         }
         let lots = integer(&candle.volume)?;
-        ensure!(lots >= 0, "negative candle volume");
+        anyhow::ensure!(lots >= 0, "negative candle volume");
         out.push(mapping.convert(
             [
                 candle.open.decimal()?,
@@ -469,11 +469,11 @@ fn history_windows(
 ) -> anyhow::Result<Vec<(Timestamp, Timestamp)>> {
     let minutes = mapping.minutes()?;
     interval(minutes)?;
-    ensure!(
+    anyhow::ensure!(
         mapping.volume_multiplier.fract().is_zero(),
         "lot size must be integral"
     );
-    ensure!(
+    anyhow::ensure!(
         from < to && (1..=1000).contains(&max_requests),
         "invalid T-Bank history range or budget"
     );
@@ -484,7 +484,7 @@ fn history_windows(
     let mut windows = Vec::new();
 
     while cursor < end {
-        ensure!(
+        anyhow::ensure!(
             windows.len() < max_requests,
             "T-Bank history request budget exhausted"
         );
@@ -495,7 +495,7 @@ fn history_windows(
         } else {
             (cursor + span).div_euclid(step) * step
         };
-        ensure!(next > cursor, "invalid T-Bank history partition");
+        anyhow::ensure!(next > cursor, "invalid T-Bank history partition");
         windows.push((
             Timestamp::from_nanosecond(cursor)?,
             Timestamp::from_nanosecond(next)?,
@@ -533,10 +533,11 @@ pub struct DatedCandleWindow {
 /// normalizing the entire candle using the wrong specification.
 ///
 /// # Errors
-/// Rejects missing/ambiguous terms, off-grid changes and exhausted budgets.
+/// Returns an error if it encounters missing/ambiguous terms, off-grid changes and exhausted
+/// budgets.
 pub fn dated_history_windows(
     mapping: BarMapping,
-    book: &nautilus_model::financial::TermsBook,
+    book: &TermsBook,
     from: Timestamp,
     to: Timestamp,
     max_requests: usize,
@@ -575,7 +576,7 @@ pub fn dated_history_windows(
     for pair in boundaries.windows(2) {
         let terms = book.resolve(instrument, pair[0], pair[0])?;
         let money = terms.money;
-        ensure!(
+        anyhow::ensure!(
             money.lot_size.fract().is_zero(),
             "dated T-Bank lot size must be integral"
         );
@@ -589,7 +590,7 @@ pub fn dated_history_windows(
         dated.size_precision = dated
             .size_precision
             .max(u8::try_from(money.quantity_increment.normalize().scale())?);
-        ensure!(
+        anyhow::ensure!(
             Price::from_decimal_dp(money.price_increment, dated.price_precision)?.as_decimal()
                 == money.price_increment
                 && Quantity::from_decimal_dp(money.quantity_increment, dated.size_precision)?
@@ -605,7 +606,7 @@ pub fn dated_history_windows(
                 prior.to = segment_to;
                 continue;
             }
-            ensure!(
+            anyhow::ensure!(
                 segment_from.as_nanosecond().rem_euclid(step) == 0,
                 "dated terms change inside a candle"
             );
@@ -702,13 +703,13 @@ impl TradingScheduleEvidence {
         static NONCE: AtomicU64 = AtomicU64::new(0);
         self.days()?;
         let bytes = serde_json::to_vec(self)?;
-        ensure!(
+        anyhow::ensure!(
             bytes.len() <= 40 * 1024 * 1024,
             "schedule archive exceeds budget"
         );
         let digest = evidence_digest(&bytes);
         let dir = fs::File::open(directory)?;
-        ensure!(
+        anyhow::ensure!(
             dir.metadata()?.is_dir(),
             "schedule archive destination is not a directory"
         );
@@ -728,8 +729,8 @@ impl TradingScheduleEvidence {
                     .open(&path)
                 {
                     Ok(file) => Some(Ok((path, file))),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(error) => Some(Err(error)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
                 }
             })
             .context("schedule archive temporary filename exhausted")??;
@@ -740,16 +741,16 @@ impl TradingScheduleEvidence {
 
             match fs::hard_link(&temporary, &target) {
                 Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let retained =
                         Self::load(directory, &digest, self.environment, &self.exchange)?;
-                    ensure!(
+                    anyhow::ensure!(
                         serde_json::to_vec(&retained)? == bytes,
                         "existing schedule archive differs"
                     );
                     fs::File::open(&target)?.sync_all()?;
                 }
-                Err(error) => return Err(error.into()),
+                Err(e) => return Err(e.into()),
             }
             dir.sync_all()?;
             Ok(())
@@ -772,7 +773,7 @@ impl TradingScheduleEvidence {
         use std::{fs, io::Read};
         const LIMIT: u64 = 40 * 1024 * 1024;
         segment(exchange)?;
-        ensure!(
+        anyhow::ensure!(
             digest.len() == 64
                 && digest
                     .bytes()
@@ -781,7 +782,7 @@ impl TradingScheduleEvidence {
         );
         let path = directory.join(format!("{digest}.tbschedule"));
         let meta = fs::symlink_metadata(&path)?;
-        ensure!(
+        anyhow::ensure!(
             meta.file_type().is_file() && meta.len() <= LIMIT,
             "invalid schedule archive file"
         );
@@ -789,12 +790,12 @@ impl TradingScheduleEvidence {
         fs::File::open(path)?
             .take(LIMIT + 1)
             .read_to_end(&mut bytes)?;
-        ensure!(
+        anyhow::ensure!(
             u64::try_from(bytes.len())? <= LIMIT && evidence_digest(&bytes) == digest,
             "schedule archive digest mismatch"
         );
         let evidence: Self = serde_json::from_slice(&bytes)?;
-        ensure!(
+        anyhow::ensure!(
             evidence.environment == environment && evidence.exchange == exchange,
             "schedule archive scope mismatch"
         );
@@ -806,7 +807,7 @@ impl TradingScheduleEvidence {
     /// Original bytes retain legacy start/end fields even if intervals are absent.
     pub fn days(&self) -> anyhow::Result<Vec<ScheduleDay>> {
         segment(&self.exchange)?;
-        ensure!(
+        anyhow::ensure!(
             self.from < self.to
                 && !self.received_at.is_zero()
                 && self.bytes.len() <= 8 * 1024 * 1024
@@ -814,7 +815,7 @@ impl TradingScheduleEvidence {
             "invalid T-Bank schedule evidence"
         );
         let response: ScheduleResponse = serde_json::from_slice(&self.bytes)?;
-        ensure!(
+        anyhow::ensure!(
             response.exchanges.len() == 1,
             "unexpected T-Bank schedule exchange inventory"
         );
@@ -823,11 +824,11 @@ impl TradingScheduleEvidence {
             .into_iter()
             .next()
             .context("missing schedule exchange")?;
-        ensure!(
+        anyhow::ensure!(
             exchange.exchange == self.exchange && exchange.days.len() <= 8,
             "T-Bank schedule identity or day budget mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             exchange
                 .days
                 .windows(2)
@@ -836,13 +837,13 @@ impl TradingScheduleEvidence {
         );
 
         for day in &exchange.days {
-            ensure!(
+            anyhow::ensure!(
                 day.intervals.len() <= 128,
                 "T-Bank schedule interval budget exceeded"
             );
 
             for interval in &day.intervals {
-                ensure!(
+                anyhow::ensure!(
                     !interval.kind.is_empty()
                         && interval.kind.len() <= 128
                         && interval.interval.start_ts < interval.interval.end_ts,
@@ -879,7 +880,7 @@ fn business_error(service: &str, method: &str, status: u16, bytes: &[u8]) -> Opt
     }
 }
 
-impl std::fmt::Display for TBankHttpStatus {
+impl Display for TBankHttpStatus {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "T-Bank HTTP {}", self.0)
     }
@@ -957,17 +958,12 @@ impl TBankClient {
         self.environment
     }
 
-    pub(crate) fn scoped_account(
-        &self,
-        account: &str,
-    ) -> anyhow::Result<nautilus_model::identifiers::AccountId> {
+    pub(crate) fn scoped_account(&self, account: &str) -> anyhow::Result<AccountId> {
         let issuer = match self.environment {
             Environment::Sandbox => "TBANK_SANDBOX",
             Environment::Production => "TBANK_PRODUCTION",
         };
-        Ok(nautilus_model::identifiers::AccountId::new_checked(
-            format!("{issuer}-{account}"),
-        )?)
+        Ok(AccountId::new_checked(format!("{issuer}-{account}"))?)
     }
 
     /// Routes a durable order intent. Production mutations are separate from the generic REST client.
@@ -1009,7 +1005,7 @@ impl TBankClient {
         timeout_secs: u64,
     ) -> anyhow::Result<Self> {
         let raw = token.expose_secret();
-        ensure!(
+        anyhow::ensure!(
             !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_graphic()),
             "invalid API token"
         );
@@ -1032,7 +1028,7 @@ impl TBankClient {
     /// Opens a fixed-depth acknowledged exchange book session on the same environment.
     ///
     /// # Errors
-    /// Returns errors for invalid input, TLS or RPC failure.
+    /// Returns an error if it encounters invalid input, TLS or RPC failure.
     pub async fn book_stream(
         &self,
         mapping: crate::market::MarketMapping,
@@ -1134,7 +1130,7 @@ impl TBankClient {
         let day_ns = 86_400_000_000_000_i128;
         // Admit the current UTC day and a bounded forward horizon; the
         // provider may enforce a narrower calendar-day boundary.
-        ensure!(
+        anyhow::ensure!(
             from < to
                 && from.as_nanosecond() >= now_ns.div_euclid(day_ns) * day_ns
                 && to.as_nanosecond() <= now_ns + 7 * day_ns
@@ -1173,7 +1169,7 @@ impl TBankClient {
     /// instruments outside the broker's base list. Indicatives have no status filter.
     ///
     /// # Errors
-    /// Returns an error on request failure or if the response exceeds the catalog budget.
+    /// Returns an error if the request fails or the response exceeds the catalog budget.
     pub async fn instrument_catalog(&self, kind: InstrumentKind) -> anyhow::Result<Value> {
         let response = self
             .post_bytes_with_limit(
@@ -1200,11 +1196,11 @@ impl TBankClient {
     ) -> anyhow::Result<Vec<Bar>> {
         segment(instrument)?;
         let period = interval(mapping.minutes()?)?;
-        ensure!(
+        anyhow::ensure!(
             from < to && to.as_nanosecond() - from.as_nanosecond() <= 43_200_000_000_000,
             "T-Bank range must be positive and at most 12 hours"
         );
-        ensure!(
+        anyhow::ensure!(
             mapping.volume_multiplier.fract().is_zero(),
             "lot size must be integral"
         );
@@ -1248,8 +1244,9 @@ impl TBankClient {
     /// specification change before calling this method.
     ///
     /// # Errors
-    /// Rejects invalid ranges, exhausted request budgets and inconsistent bars.
-    /// Empty exchange sessions are allowed; this does not certify gap-free data.
+    /// Returns an error if it encounters invalid ranges, exhausted request budgets and
+    /// inconsistent bars. Empty exchange sessions are allowed; this does not certify gap-free
+    /// data.
     pub async fn bars_range(
         &self,
         instrument: &str,
@@ -1264,14 +1261,14 @@ impl TBankClient {
 
         for (start, end) in windows {
             let bars = self.bars(instrument, mapping, start, end).await?;
-            ensure!(
+            anyhow::ensure!(
                 all.len() + bars.len() <= 1_000_000,
                 "T-Bank history bar budget exceeded"
             );
 
             if let (Some(previous), Some(next)) = (all.last(), bars.first()) {
                 let previous: &Bar = previous;
-                ensure!(
+                anyhow::ensure!(
                     previous.ts_event < next.ts_event,
                     "overlapping T-Bank history windows"
                 );
@@ -1288,7 +1285,7 @@ impl TBankClient {
         &self,
         instrument: &str,
         mapping: BarMapping,
-        book: &nautilus_model::financial::TermsBook,
+        book: &TermsBook,
         from: Timestamp,
         to: Timestamp,
         max_requests: usize,
@@ -1309,26 +1306,26 @@ impl TBankClient {
                     .checked_add(page.bytes.len())
                     .context("dated evidence size overflow")?;
             }
-            ensure!(
+            anyhow::ensure!(
                 total <= MAX_HISTORY_BYTES,
                 "dated T-Bank evidence budget exceeded"
             );
             count = count
                 .checked_add(history.bars.len())
                 .context("dated history size overflow")?;
-            ensure!(
+            anyhow::ensure!(
                 count <= 1_000_000,
                 "dated T-Bank history bar budget exceeded"
             );
 
             for bar in &history.bars {
-                ensure!(
+                anyhow::ensure!(
                     previous.is_none_or(|at| at < bar.ts_event),
                     "dated T-Bank bars overlap"
                 );
 
                 for price in [bar.open, bar.high, bar.low, bar.close] {
-                    ensure!(
+                    anyhow::ensure!(
                         price.as_decimal().checked_rem(window.price_increment)
                             == Some(Decimal::ZERO),
                         "historical T-Bank price is off published tick grid"
@@ -1385,8 +1382,8 @@ impl TBankClient {
                 to,
             );
         }
-        ensure!(!offline, "offline T-Bank historical cache miss");
-        ensure!(
+        anyhow::ensure!(!offline, "offline T-Bank historical cache miss");
+        anyhow::ensure!(
             to.as_nanosecond() <= i128::from(get_atomic_clock_realtime().get_time_ns().as_u64()),
             "cannot cache an unfinished T-Bank history range"
         );
@@ -1428,7 +1425,7 @@ impl TBankClient {
         cache: &crate::history_cache::HistoryCache,
         instrument: &str,
         mapping: BarMapping,
-        book: &nautilus_model::financial::TermsBook,
+        book: &TermsBook,
         from: Timestamp,
         to: Timestamp,
         max_requests: usize,
@@ -1458,26 +1455,26 @@ impl TBankClient {
                     .checked_add(page.bytes.len())
                     .context("T-Bank evidence size overflow")?;
             }
-            ensure!(
+            anyhow::ensure!(
                 total <= MAX_HISTORY_BYTES,
                 "cached dated T-Bank evidence budget exceeded"
             );
             count = count
                 .checked_add(history.bars.len())
                 .context("T-Bank history size overflow")?;
-            ensure!(
+            anyhow::ensure!(
                 count <= 1_000_000,
                 "cached dated T-Bank bar budget exceeded"
             );
 
             for bar in &history.bars {
-                ensure!(
+                anyhow::ensure!(
                     previous.is_none_or(|at| at < bar.ts_event),
                     "cached dated T-Bank bars overlap"
                 );
 
                 for price in [bar.open, bar.high, bar.low, bar.close] {
-                    ensure!(
+                    anyhow::ensure!(
                         price.as_decimal().checked_rem(window.price_increment)
                             == Some(Decimal::ZERO),
                         "cached T-Bank price is off published tick grid"
@@ -1511,12 +1508,12 @@ impl TBankClient {
             total = total
                 .checked_add(page.bytes.len())
                 .context("T-Bank evidence size overflow")?;
-            ensure!(
+            anyhow::ensure!(
                 total <= MAX_HISTORY_BYTES,
                 "T-Bank evidence budget exceeded"
             );
             bars.extend(decode(&page.bytes, mapping, start, end, page.received_at)?);
-            ensure!(
+            anyhow::ensure!(
                 bars.len() <= 1_000_000,
                 "T-Bank history bar budget exceeded"
             );
@@ -1556,7 +1553,7 @@ impl TBankClient {
         order_intent: bool,
     ) -> anyhow::Result<Vec<u8>> {
         let (class, read_only) = request_policy(service, method);
-        ensure!(
+        anyhow::ensure!(
             self.environment != Environment::Production
                 || order_intent
                 || (read_only && service != "SandboxService"),
@@ -1622,7 +1619,7 @@ impl TBankClient {
             )
             .into());
         }
-        ensure!(
+        anyhow::ensure!(
             response.body.len() <= max_response_bytes,
             "T-Bank response exceeds byte budget"
         );

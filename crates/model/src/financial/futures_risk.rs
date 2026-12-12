@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
 
@@ -119,7 +119,7 @@ impl FuturesCollateral {
     // requirement, subtraction can only underflow, never overflow above MAX.
     fn maintenance_gap_key(self) -> anyhow::Result<(bool, i128)> {
         let required = self.maintenance_required()?;
-        ensure!(
+        anyhow::ensure!(
             required.currency == self.cash.currency && required.amount_nanos >= 0,
             "invalid maintenance requirement"
         );
@@ -133,7 +133,7 @@ impl FuturesCollateral {
     }
 
     fn improves_maintenance_over(self, before: Self) -> anyhow::Result<bool> {
-        ensure!(
+        anyhow::ensure!(
             self.cash.currency == before.cash.currency,
             "maintenance currency mismatch"
         );
@@ -200,7 +200,7 @@ impl FxMarginMark {
     /// Returns an error if the operation encounters invalid currency, publication timestamps,
     /// rates, haircuts, or source identifiers.
     pub fn validate(&self, rub: Currency) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             self.currency != rub
                 && rub.code.as_str() == "RUB"
                 && !self.observed_at.is_zero()
@@ -336,7 +336,7 @@ fn discounted_fx_nanos(
 ) -> anyhow::Result<i128> {
     use ruint::aliases::U512;
 
-    ensure!(
+    anyhow::ensure!(
         balance >= 0
             && rate > Decimal::ZERO
             && accepted >= Decimal::ZERO
@@ -364,7 +364,7 @@ fn discounted_fx_nanos(
         * U512::from(10_u128.pow(accepted.scale()))
         * U512::from(step.unsigned_abs());
     let result = (numerator / denominator) * U512::from(step.unsigned_abs());
-    ensure!(
+    anyhow::ensure!(
         result <= U512::from(i128::MAX.unsigned_abs()),
         "FX collateral overflow"
     );
@@ -389,7 +389,7 @@ impl FuturesOrderReservations {
     /// Returns an error if the operation encounters an invalid financial scope or a currency other
     /// than RUB.
     pub fn new(scope: FinancialScope, currency: Currency) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             scope.environment == "backtest"
                 && valid_id(&scope.dataset)
                 && valid_id(&scope.account)
@@ -427,7 +427,8 @@ impl FuturesOrderReservations {
     /// of these bytes. This API does not provide durable storage itself.
     ///
     /// # Errors
-    /// Rejects inconsistent ledgers, expired orders and oversized checkpoints.
+    /// Returns an error if it encounters inconsistent ledgers, expired orders and oversized
+    /// checkpoints.
     pub fn capture_checkpoint(
         &self,
         projection: &FinancialProjection,
@@ -452,7 +453,7 @@ impl FuturesOrderReservations {
             fx_margin_marks: self.fx_margin_marks.clone(),
         };
         let bytes = serde_json::to_vec(&checkpoint)?;
-        ensure!(
+        anyhow::ensure!(
             bytes.len() <= MAX_RESERVATION_CHECKPOINT_BYTES,
             "reservation checkpoint too large"
         );
@@ -468,7 +469,8 @@ impl FuturesOrderReservations {
     /// are restored together. Cash and margin are recomputed, not trusted.
     ///
     /// # Errors
-    /// Rejects corrupt, noncanonical, mismatched or inconsistent checkpoints.
+    /// Returns an error if it encounters corrupt, noncanonical, mismatched or inconsistent
+    /// checkpoints.
     pub fn restore_checkpoint(
         bytes: &[u8],
         expected_digest: &str,
@@ -476,18 +478,18 @@ impl FuturesOrderReservations {
         book: &TermsBook,
         at: UnixNanos,
     ) -> anyhow::Result<Self> {
-        ensure!(
+        anyhow::ensure!(
             bytes.len() <= MAX_RESERVATION_CHECKPOINT_BYTES
                 && blake3::hash(bytes).to_hex().as_str() == expected_digest,
             "reservation checkpoint size or digest mismatch"
         );
         let checkpoint: ReservationCheckpoint = serde_json::from_slice(bytes)?;
-        ensure!(
+        anyhow::ensure!(
             serde_json::to_vec(&checkpoint)? == bytes,
             "noncanonical reservation checkpoint"
         );
         let financial = super::capture_financial_archive(projection, book)?;
-        ensure!(
+        anyhow::ensure!(
             checkpoint.version == RESERVATION_CHECKPOINT_VERSION
                 && checkpoint.financial_digest == financial.blake3
                 && checkpoint.financial_revision == financial.revision
@@ -495,7 +497,7 @@ impl FuturesOrderReservations {
                 && checkpoint.at == at,
             "reservation checkpoint financial identity or clock mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             checkpoint
                 .open
                 .len()
@@ -523,7 +525,7 @@ impl FuturesOrderReservations {
                     .map(|(key, order)| (key, &order.id, &order.position_id)),
             )
         {
-            ensure!(
+            anyhow::ensure!(
                 key == id
                     && owner.seen.contains(id)
                     && active_ids.insert(id)
@@ -535,7 +537,7 @@ impl FuturesOrderReservations {
 
         for (key, mark) in &checkpoint.fx_margin_marks {
             mark.validate(owner.currency)?;
-            ensure!(
+            anyhow::ensure!(
                 owner.mixed_cash
                     && key == mark.currency.code.as_str()
                     && mark.available_at <= at
@@ -558,7 +560,8 @@ impl FuturesOrderReservations {
     /// method performs no filesystem operations.
     ///
     /// # Errors
-    /// Rejects inconsistent state, expired orders and oversized packages.
+    /// Returns an error if it encounters inconsistent state, expired orders and oversized
+    /// packages.
     pub fn capture_recovery_package(
         &self,
         projection: &FinancialProjection,
@@ -571,7 +574,7 @@ impl FuturesOrderReservations {
             .checked_add(financial.bytes.len())
             .and_then(|n| n.checked_add(reservations.len()))
             .context("recovery package size overflow")?;
-        ensure!(size <= MAX_RECOVERY_BYTES, "recovery package too large");
+        anyhow::ensure!(size <= MAX_RECOVERY_BYTES, "recovery package too large");
         let mut bytes = Vec::with_capacity(size);
         bytes.extend_from_slice(RECOVERY_MAGIC);
         bytes.extend_from_slice(&u64::try_from(financial.bytes.len())?.to_le_bytes());
@@ -589,8 +592,8 @@ impl FuturesOrderReservations {
     /// must come from an independent trusted checkpoint, not package contents.
     ///
     /// # Errors
-    /// Rejects corrupt framing, unknown versions, trailing data, stale or
-    /// mismatched commitments and invalid reconstructed state.
+    /// Returns an error if it encounters corrupt framing, unknown versions, trailing data, stale
+    /// or mismatched commitments and invalid reconstructed state.
     pub fn restore_recovery_package(
         bytes: &[u8],
         expected_digest: &str,
@@ -598,18 +601,18 @@ impl FuturesOrderReservations {
         expected_revision: u64,
         at: UnixNanos,
     ) -> anyhow::Result<(FinancialProjection, TermsBook, Self)> {
-        ensure!(
+        anyhow::ensure!(
             (RECOVERY_HEADER_BYTES..=MAX_RECOVERY_BYTES).contains(&bytes.len())
                 && blake3::hash(bytes).to_hex().as_str() == expected_digest,
             "recovery package size or digest mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             &bytes[..8] == RECOVERY_MAGIC,
             "unknown recovery package version"
         );
         let financial_len = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into()?))?;
         let reservation_len = usize::try_from(u64::from_le_bytes(bytes[16..24].try_into()?))?;
-        ensure!(
+        anyhow::ensure!(
             financial_len <= 128 * 1024 * 1024
                 && reservation_len <= MAX_RESERVATION_CHECKPOINT_BYTES,
             "recovery component too large"
@@ -617,7 +620,7 @@ impl FuturesOrderReservations {
         let boundary = RECOVERY_HEADER_BYTES
             .checked_add(financial_len)
             .context("financial recovery boundary overflow")?;
-        ensure!(
+        anyhow::ensure!(
             boundary.checked_add(reservation_len) == Some(bytes.len()),
             "recovery package framing mismatch"
         );
@@ -648,7 +651,8 @@ impl FuturesOrderReservations {
     /// at its final name. This is not a multi-writer latest-pointer protocol.
     ///
     /// # Errors
-    /// Rejects inconsistent state, filesystem failures or mismatched existing data.
+    /// Returns an error if it encounters inconsistent state, filesystem failures or mismatched
+    /// existing data.
     #[cfg(unix)]
     pub fn persist_recovery_package(
         &self,
@@ -667,7 +671,7 @@ impl FuturesOrderReservations {
 
         let (bytes, digest) = self.capture_recovery_package(projection, book, at)?;
         let dir = fs::File::open(directory)?;
-        ensure!(
+        anyhow::ensure!(
             dir.metadata()?.is_dir(),
             "recovery destination is not a directory"
         );
@@ -684,8 +688,8 @@ impl FuturesOrderReservations {
                     .open(&path)
                 {
                     Ok(file) => Some(Ok((path, file))),
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(err) => Some(Err(err)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
                 }
             })
             .context("temporary recovery filename exhausted")??;
@@ -697,12 +701,12 @@ impl FuturesOrderReservations {
 
             match fs::hard_link(&temporary, &target) {
                 Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let existing = Self::read_recovery_bytes(directory, &digest)?;
-                    ensure!(existing == bytes, "existing recovery package differs");
+                    anyhow::ensure!(existing == bytes, "existing recovery package differs");
                     fs::File::open(&target)?.sync_all()?;
                 }
-                Err(err) => return Err(err.into()),
+                Err(e) => return Err(e.into()),
             }
             dir.sync_all()?;
             Ok(())
@@ -717,7 +721,7 @@ impl FuturesOrderReservations {
     #[cfg(unix)]
     fn read_recovery_bytes(directory: &std::path::Path, digest: &str) -> anyhow::Result<Vec<u8>> {
         use std::io::Read;
-        ensure!(
+        anyhow::ensure!(
             digest.len() == 64
                 && digest
                     .bytes()
@@ -725,19 +729,19 @@ impl FuturesOrderReservations {
             "invalid recovery digest"
         );
         let path = directory.join(format!("{digest}.recovery"));
-        ensure!(
+        anyhow::ensure!(
             std::fs::symlink_metadata(&path)?.file_type().is_file(),
             "recovery package must be a regular file"
         );
         let file = std::fs::File::open(path)?;
-        ensure!(
+        anyhow::ensure!(
             file.metadata()?.len() <= u64::try_from(MAX_RECOVERY_BYTES)?,
             "recovery file too large"
         );
         let mut bytes = Vec::new();
         file.take(u64::try_from(MAX_RECOVERY_BYTES)? + 1)
             .read_to_end(&mut bytes)?;
-        ensure!(
+        anyhow::ensure!(
             bytes.len() <= MAX_RECOVERY_BYTES && blake3::hash(&bytes).to_hex().as_str() == digest,
             "recovery file size or digest mismatch"
         );
@@ -750,8 +754,8 @@ impl FuturesOrderReservations {
     /// A failed compare-and-swap leaves only an unreferenced immutable package.
     ///
     /// # Errors
-    /// Rejects regressing clocks or revisions, changed scope and divergent
-    /// financial history. Does not publish a mutable latest pointer.
+    /// Returns an error if it encounters regressing clocks or revisions, changed scope and
+    /// divergent financial history. Does not publish a mutable latest pointer.
     #[cfg(unix)]
     pub fn prepare_recovery_head(
         &self,
@@ -762,7 +766,7 @@ impl FuturesOrderReservations {
         prior: Option<&RecoveryHead>,
     ) -> anyhow::Result<RecoveryHead> {
         let generation = if let Some(head) = prior {
-            ensure!(
+            anyhow::ensure!(
                 &head.scope == projection.scope()
                     && head.generation > 0
                     && head.revision <= projection.revision()
@@ -778,12 +782,12 @@ impl FuturesOrderReservations {
             )?;
             let (_, _, opening, events) = projection.replay_parts();
             let (_, _, previous_opening, previous_events) = previous.replay_parts();
-            ensure!(
+            anyhow::ensure!(
                 opening == previous_opening && events.starts_with(&previous_events),
                 "recovery history diverges from trusted head"
             );
             let versions = book.ordered_versions();
-            ensure!(
+            anyhow::ensure!(
                 previous_book
                     .ordered_versions()
                     .iter()
@@ -823,7 +827,8 @@ impl FuturesOrderReservations {
     /// remain necessary to detect rollback of the entire directory.
     ///
     /// # Errors
-    /// Rejects stale writers, divergent history, malformed heads and I/O errors.
+    /// Returns an error if it encounters stale writers, divergent history, malformed heads and
+    /// I/O errors.
     #[cfg(unix)]
     pub fn commit_recovery_head(
         &self,
@@ -849,7 +854,7 @@ impl FuturesOrderReservations {
             .open(directory.join("recovery.lock"))?;
         lock.lock()?;
         let current = Self::read_recovery_head(directory)?;
-        ensure!(
+        anyhow::ensure!(
             current.as_ref() == expected,
             "recovery head compare-and-swap conflict"
         );
@@ -858,7 +863,7 @@ impl FuturesOrderReservations {
             return Ok(candidate);
         }
         let bytes = serde_json::to_vec(&candidate)?;
-        ensure!(bytes.len() <= 4096, "recovery head too large");
+        anyhow::ensure!(bytes.len() <= 4096, "recovery head too large");
         let (temporary, mut file) = (0..128)
             .find_map(|_| {
                 let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
@@ -870,8 +875,8 @@ impl FuturesOrderReservations {
                     .open(&path)
                 {
                     Ok(file) => Some(Ok((path, file))),
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(err) => Some(Err(err)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e)),
                 }
             })
             .context("temporary head filename exhausted")??;
@@ -895,24 +900,25 @@ impl FuturesOrderReservations {
     /// This is not an independent anti-rollback commitment.
     ///
     /// # Errors
-    /// Rejects malformed or oversized head records and filesystem errors.
+    /// Returns an error if it encounters malformed or oversized head records and filesystem
+    /// errors.
     #[cfg(unix)]
     pub fn read_recovery_head(directory: &std::path::Path) -> anyhow::Result<Option<RecoveryHead>> {
         use std::{fs, io::Read};
         let path = directory.join("recovery.head");
         match fs::symlink_metadata(&path) {
-            Ok(meta) => ensure!(
+            Ok(meta) => anyhow::ensure!(
                 meta.file_type().is_file() && meta.len() <= 4096,
                 "invalid recovery head file"
             ),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
         }
         let mut bytes = Vec::new();
         fs::File::open(path)?.take(4097).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 4096, "recovery head too large");
+        anyhow::ensure!(bytes.len() <= 4096, "recovery head too large");
         let head: RecoveryHead = serde_json::from_slice(&bytes)?;
-        ensure!(
+        anyhow::ensure!(
             head.generation > 0
                 && !head.at.is_zero()
                 && head.digest.len() == 64
@@ -934,8 +940,8 @@ impl FuturesOrderReservations {
     /// method never discovers deletion candidates automatically.
     ///
     /// # Errors
-    /// Rejects stale heads, invalid digests, protected packages and I/O errors.
-    /// A filesystem failure may leave a subset of the requested files removed.
+    /// Returns an error if it encounters stale heads, invalid digests, protected packages and I/O
+    /// errors. A filesystem failure may leave a subset of the requested files removed.
     #[cfg(unix)]
     pub fn prune_recovery_packages(
         directory: &std::path::Path,
@@ -952,7 +958,7 @@ impl FuturesOrderReservations {
             .mode(0o600)
             .open(directory.join("recovery.lock"))?;
         lock.lock()?;
-        ensure!(
+        anyhow::ensure!(
             Self::read_recovery_head(directory)?.as_ref() == Some(expected),
             "recovery prune compare-and-swap conflict"
         );
@@ -964,7 +970,7 @@ impl FuturesOrderReservations {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         };
-        ensure!(
+        anyhow::ensure!(
             protected.iter().all(|digest| valid_digest(digest)),
             "invalid protected recovery digest"
         );
@@ -973,7 +979,7 @@ impl FuturesOrderReservations {
         let mut paths = Vec::new();
 
         for digest in candidates {
-            ensure!(
+            anyhow::ensure!(
                 valid_digest(digest)
                     && digest != &expected.digest
                     && !protected.contains(digest.as_str())
@@ -983,23 +989,23 @@ impl FuturesOrderReservations {
             let path = directory.join(format!("{digest}.recovery"));
             match fs::symlink_metadata(&path) {
                 Ok(meta) => {
-                    ensure!(
+                    anyhow::ensure!(
                         meta.file_type().is_file(),
                         "recovery deletion candidate is not a regular file"
                     );
                     paths.push(path);
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
         }
         let dir = fs::File::open(directory)?;
         let mut removed = 0;
 
         for path in paths {
-            if let Err(err) = fs::remove_file(path) {
+            if let Err(e) = fs::remove_file(path) {
                 dir.sync_all()?;
-                return Err(err.into());
+                return Err(e.into());
             }
             removed += 1;
         }
@@ -1010,7 +1016,7 @@ impl FuturesOrderReservations {
     /// Restore the exact generation selected by a trusted durable owner.
     ///
     /// # Errors
-    /// Rejects a stale generation or any invalid package.
+    /// Returns an error if it encounters a stale generation or any invalid package.
     #[cfg(unix)]
     pub fn load_recovery_head(
         directory: &std::path::Path,
@@ -1018,7 +1024,7 @@ impl FuturesOrderReservations {
         minimum_generation: u64,
         expected_scope: &FinancialScope,
     ) -> anyhow::Result<(FinancialProjection, TermsBook, Self)> {
-        ensure!(
+        anyhow::ensure!(
             head.generation > 0
                 && head.generation >= minimum_generation
                 && &head.scope == expected_scope,
@@ -1037,7 +1043,7 @@ impl FuturesOrderReservations {
     /// Never scan the directory to guess the latest financial state.
     ///
     /// # Errors
-    /// Rejects missing, corrupt, stale or incompatible packages.
+    /// Returns an error if it encounters missing, corrupt, stale or incompatible packages.
     #[cfg(unix)]
     pub fn load_recovery_package(
         directory: &std::path::Path,
@@ -1061,7 +1067,7 @@ impl FuturesOrderReservations {
         projection: &FinancialProjection,
         at: UnixNanos,
     ) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             projection.scope() == &self.scope
                 && projection.cash_authority() == CashAuthority::Calculated
                 && if self.mixed_cash {
@@ -1071,7 +1077,7 @@ impl FuturesOrderReservations {
                 },
             "futures reservation scope or financial inventory mismatch"
         );
-        ensure!(
+        anyhow::ensure!(
             !at.is_zero()
                 && self.last_at.is_none_or(|last| last <= at)
                 && projection.last_effective().is_none_or(|last| last <= at),
@@ -1094,14 +1100,14 @@ impl FuturesOrderReservations {
     ) -> anyhow::Result<()> {
         self.check(projection, now)?;
         mark.validate(self.currency)?;
-        ensure!(
+        anyhow::ensure!(
             self.mixed_cash
                 && mark.available_at == now
                 && projection.balance(mark.currency).is_some(),
             "FX collateral requires a declared mixed wallet and publication clock"
         );
         let key = mark.currency.code.to_string();
-        ensure!(
+        anyhow::ensure!(
             self.fx_margin_marks.get(&key).is_none_or(
                 |prior| prior.available_at < now && prior.observed_at <= mark.observed_at
             ),
@@ -1132,7 +1138,7 @@ impl FuturesOrderReservations {
                 .context("missing FX collateral wallet")?
                 .checked_sub(reserved)
                 .context("FX cash reserve overflow")?;
-            ensure!(balance >= 0, "negative free foreign collateral wallet");
+            anyhow::ensure!(balance >= 0, "negative free foreign collateral wallet");
             let precision = u32::from(self.currency.precision).min(9);
             let nanos = discounted_fx_nanos(
                 balance,
@@ -1156,12 +1162,12 @@ impl FuturesOrderReservations {
         order: &FuturesOrderIntent,
         at: UnixNanos,
     ) -> anyhow::Result<ExactMoney> {
-        ensure!(
+        anyhow::ensure!(
             order.at <= at && at < order.expires_at,
             "expired or future futures reservation"
         );
         let terms = book.resolve(order.instrument, at, at)?;
-        ensure!(
+        anyhow::ensure!(
             terms.id == order.terms_id
                 && terms.source_sha256 == order.source_sha256
                 && terms.money.currency == self.currency
@@ -1169,7 +1175,7 @@ impl FuturesOrderReservations {
             "missing or changed futures order terms"
         );
         let money = terms.money;
-        ensure!(
+        anyhow::ensure!(
             order.quantity > Decimal::ZERO
                 && order
                     .quantity
@@ -1203,7 +1209,7 @@ impl FuturesOrderReservations {
     /// Uses the same dated economics as order admission and collateral.
     ///
     /// # Errors
-    /// Rejects invalid terms, clocks or unfunded foreign reservations.
+    /// Returns an error if it encounters invalid terms, clocks or unfunded foreign reservations.
     pub fn foreign_cash_reserves(
         &self,
         projection: &FinancialProjection,
@@ -1229,7 +1235,7 @@ impl FuturesOrderReservations {
         }
 
         for reserve in reserves.values() {
-            ensure!(
+            anyhow::ensure!(
                 projection
                     .balance(reserve.currency)
                     .is_some_and(|balance| balance >= reserve.amount_nanos),
@@ -1268,7 +1274,7 @@ impl FuturesOrderReservations {
                     && p.quantity() < Decimal::ZERO))
         }) {
             let terms = book.resolve(p.instrument(), at, at)?;
-            ensure!(
+            anyhow::ensure!(
                 terms.money.currency == self.currency
                     && (matches!(terms.money.quotation, QuoteConvention::Points { .. })
                         || (p.treatment() == PositionTreatment::PremiumOption
@@ -1372,9 +1378,9 @@ impl FuturesOrderReservations {
         event: FinancialEvent,
         now: UnixNanos,
     ) -> anyhow::Result<FinancialReceipt> {
-        ensure!(self.mixed_cash, "mixed cash admission not enabled");
+        anyhow::ensure!(self.mixed_cash, "mixed cash admission not enabled");
         self.check(projection, now)?;
-        ensure!(
+        anyhow::ensure!(
             event.effective_at == now && event.available_at == now,
             "mixed cash event clock mismatch"
         );
@@ -1387,7 +1393,7 @@ impl FuturesOrderReservations {
                 ..
             } => {
                 let terms = book.resolve(*instrument, now, now)?;
-                ensure!(
+                anyhow::ensure!(
                     terms.money.currency == self.currency
                         || (*treatment == PositionTreatment::Spot
                             && matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
@@ -1396,7 +1402,7 @@ impl FuturesOrderReservations {
                             && projection.balance(terms.money.currency).is_some()),
                     "foreign settlement requires funded long-only spot and local commission"
                 );
-                ensure!(
+                anyhow::ensure!(
                     !matches!(treatment, PositionTreatment::Futures(_))
                         && !self.open.values().any(|o| &o.position_id == position_id)
                         && !self
@@ -1408,7 +1414,7 @@ impl FuturesOrderReservations {
                 false
             }
             FinancialAction::DeferredOptionFill(f) => {
-                ensure!(
+                anyhow::ensure!(
                     !self.open.values().any(|o| o.position_id == f.position_id)
                         && !self
                             .cash_open
@@ -1419,7 +1425,7 @@ impl FuturesOrderReservations {
                 false
             }
             FinancialAction::ReserveBondBuyback { instrument, .. } => {
-                ensure!(
+                anyhow::ensure!(
                     !self.open.values().any(|o| o.instrument == *instrument)
                         && !self.cash_open.values().any(|o| o.instrument == *instrument),
                     "cancel conflicting orders before issuer acceptance"
@@ -1432,7 +1438,7 @@ impl FuturesOrderReservations {
                 commission,
                 ..
             } => {
-                ensure!(
+                anyhow::ensure!(
                     paid.currency == self.currency
                         && commission.currency == self.currency
                         && paid.amount_nanos > 0
@@ -1458,7 +1464,7 @@ impl FuturesOrderReservations {
                 amount: paid,
                 ..
             } => {
-                ensure!(
+                anyhow::ensure!(
                     paid.currency == self.currency
                         && paid.amount_nanos >= 0
                         && !self
@@ -1482,7 +1488,7 @@ impl FuturesOrderReservations {
             FinancialAction::ResolveCorporateCompensation {
                 paid, written_off, ..
             } => {
-                ensure!(
+                anyhow::ensure!(
                     paid.amount_nanos >= 0
                         && written_off.amount_nanos >= 0
                         && paid.currency == written_off.currency
@@ -1492,14 +1498,14 @@ impl FuturesOrderReservations {
                 true
             }
             FinancialAction::PayCorporateCompensation { paid, .. } => {
-                ensure!(
+                anyhow::ensure!(
                     paid.amount_nanos > 0 && projection.balance(paid.currency).is_some(),
                     "corporate receipt requires a declared cash wallet"
                 );
                 true
             }
             FinancialAction::SecurityExchange { source, target, .. } => {
-                ensure!(
+                anyhow::ensure!(
                     !self
                         .open
                         .values()
@@ -1513,7 +1519,7 @@ impl FuturesOrderReservations {
                 true
             }
             FinancialAction::StockSplit { instrument, .. } => {
-                ensure!(
+                anyhow::ensure!(
                     !self
                         .open
                         .values()
@@ -1558,7 +1564,7 @@ impl FuturesOrderReservations {
         } else {
             false
         };
-        ensure!(
+        anyhow::ensure!(
             recovery || dividend_recovery || collateral.available()?.amount_nanos >= 0,
             "insufficient shared cash collateral"
         );
@@ -1573,7 +1579,8 @@ impl FuturesOrderReservations {
     /// must remain fully funded and cannot create short stock or negative foreign cash.
     ///
     /// # Errors
-    /// Rejects inconsistent scope, clocks, active reservations, delivery or collateral.
+    /// Returns an error if it encounters inconsistent scope, clocks, active reservations,
+    /// delivery or collateral.
     pub fn settle_mixed_derivative(
         &mut self,
         projection: &mut FinancialProjection,
@@ -1581,9 +1588,9 @@ impl FuturesOrderReservations {
         event: FinancialEvent,
         now: UnixNanos,
     ) -> anyhow::Result<FinancialReceipt> {
-        ensure!(self.mixed_cash, "mixed terminal settlement not enabled");
+        anyhow::ensure!(self.mixed_cash, "mixed terminal settlement not enabled");
         self.check(projection, now)?;
-        ensure!(
+        anyhow::ensure!(
             event.effective_at == now && event.available_at == now,
             "mixed terminal event clock mismatch"
         );
@@ -1596,14 +1603,14 @@ impl FuturesOrderReservations {
                 instrument,
                 ..
             }) => {
-                ensure!(
+                anyhow::ensure!(
                     *instrument != instruction.instrument,
                     "self delivery unsupported"
                 );
                 Some(position_id.as_str())
             }
             Some(super::DeliveryTarget::Currency { currency }) => {
-                ensure!(
+                anyhow::ensure!(
                     *currency != self.currency && projection.balance(*currency).is_some(),
                     "mixed currency delivery requires a declared foreign wallet"
                 );
@@ -1614,7 +1621,7 @@ impl FuturesOrderReservations {
         let conflicts = |position: &str, instrument: InstrumentId| {
             instrument == instruction.instrument || delivery_position == Some(position)
         };
-        ensure!(
+        anyhow::ensure!(
             !self
                 .open
                 .values()
@@ -1628,12 +1635,12 @@ impl FuturesOrderReservations {
         let physical = instruction.delivery.is_some();
         let mut staged = projection.clone();
         let receipt = staged.apply(book, event)?;
-        ensure!(
+        anyhow::ensure!(
             receipt.revision > projection.revision(),
             "duplicate mixed terminal transition"
         );
         let collateral = self.collateral(&staged, book, now)?;
-        ensure!(
+        anyhow::ensure!(
             !physical || collateral.available()?.amount_nanos >= 0,
             "insufficient shared collateral after physical delivery"
         );
@@ -1656,7 +1663,7 @@ impl FuturesOrderReservations {
         now: UnixNanos,
     ) -> anyhow::Result<FuturesCollateral> {
         self.check(projection, now)?;
-        ensure!(
+        anyhow::ensure!(
             order.at == now
                 && valid_id(&order.id)
                 && valid_id(&order.position_id)
@@ -1674,7 +1681,7 @@ impl FuturesOrderReservations {
         );
         self.order_margin(book, &order, now)?;
         if let Some(position) = projection.position(&order.position_id) {
-            ensure!(
+            anyhow::ensure!(
                 position.instrument() == order.instrument
                     && position.treatment() == PositionTreatment::Futures(order.formula)
                     && !position.quantity().is_zero(),
@@ -1682,7 +1689,7 @@ impl FuturesOrderReservations {
             );
             let next = quantity_add(position.quantity(), signed(order.side, order.quantity))
                 .context("futures order quantity not exactly representable")?;
-            ensure!(
+            anyhow::ensure!(
                 next.is_zero() || next.is_sign_negative() == position.quantity().is_sign_negative(),
                 "futures position flip requires explicit split"
             );
@@ -1692,7 +1699,7 @@ impl FuturesOrderReservations {
         staged.open.insert(order.id.clone(), order);
         staged.last_at = Some(now);
         let collateral = staged.collateral(projection, book, now)?;
-        ensure!(
+        anyhow::ensure!(
             collateral.available()?.amount_nanos >= 0,
             "insufficient futures order collateral"
         );
@@ -1707,7 +1714,7 @@ impl FuturesOrderReservations {
         order: &CashOrderIntent,
         at: UnixNanos,
     ) -> anyhow::Result<ExactMoney> {
-        ensure!(
+        anyhow::ensure!(
             self.mixed_cash
                 && order.at <= at
                 && at < order.expires_at
@@ -1721,7 +1728,7 @@ impl FuturesOrderReservations {
         );
         let terms = book.resolve(order.instrument, at, at)?;
         let money = terms.money;
-        ensure!(
+        anyhow::ensure!(
             terms.id == order.terms_id
                 && terms.source_sha256 == order.source_sha256
                 && (money.currency == self.currency
@@ -1750,7 +1757,7 @@ impl FuturesOrderReservations {
         );
         let value = money.consideration(order.limit, order.quantity, QuantityUnit::Native)?;
         let title = if let Some(position) = projection.position(&order.position_id) {
-            ensure!(
+            anyhow::ensure!(
                 position.instrument() == order.instrument
                     && position.treatment() == order.treatment
                     && position.currency() == money.currency
@@ -1763,17 +1770,17 @@ impl FuturesOrderReservations {
         };
         let final_qty = quantity_add(title, signed(order.side, order.quantity))
             .context("cash order quantity not exactly representable")?;
-        ensure!(
+        anyhow::ensure!(
             title.is_zero()
                 || final_qty.is_zero()
                 || title.is_sign_negative() == final_qty.is_sign_negative(),
             "cash order position flip requires explicit split"
         );
-        ensure!(
+        anyhow::ensure!(
             order.treatment != PositionTreatment::Spot || final_qty >= Decimal::ZERO,
             "insufficient settled long title"
         );
-        ensure!(
+        anyhow::ensure!(
             !projection
                 .reserved_bond_orders()
                 .any(|(_, o)| o.position_id == order.position_id)
@@ -1826,7 +1833,8 @@ impl FuturesOrderReservations {
     /// Reserve purchase cash, fees, settled sale title or derivative margin.
     ///
     /// # Errors
-    /// Rejects inconsistent order identity, title, terms, clock or shared collateral.
+    /// Returns an error if it encounters inconsistent order identity, title, terms, clock or
+    /// shared collateral.
     pub fn reserve_cash(
         &mut self,
         projection: &FinancialProjection,
@@ -1835,7 +1843,7 @@ impl FuturesOrderReservations {
         now: UnixNanos,
     ) -> anyhow::Result<FuturesCollateral> {
         self.check(projection, now)?;
-        ensure!(
+        anyhow::ensure!(
             order.at == now
                 && valid_id(&order.id)
                 && valid_id(&order.position_id)
@@ -1857,7 +1865,7 @@ impl FuturesOrderReservations {
         staged.cash_open.insert(order.id.clone(), order);
         staged.last_at = Some(now);
         let collateral = staged.collateral(projection, book, now)?;
-        ensure!(
+        anyhow::ensure!(
             collateral.available()?.amount_nanos >= 0,
             "insufficient shared cash order collateral"
         );
@@ -1878,7 +1886,8 @@ impl FuturesOrderReservations {
     /// Execute reserved cash order with an actual fee, including full-cash deferred option premiums.
     ///
     /// # Errors
-    /// Rejects mismatched evidence, duplicate executions or insufficient collateral.
+    /// Returns an error if it encounters mismatched evidence, duplicate executions or
+    /// insufficient collateral.
     pub fn execute_cash_order(
         &mut self,
         projection: &mut FinancialProjection,
@@ -1929,7 +1938,7 @@ impl FuturesOrderReservations {
             };
         let qty = delta.abs();
         let terms = book.resolve(order.instrument, now, now)?;
-        ensure!(
+        anyhow::ensure!(
             event.effective_at == now
                 && event.available_at == now
                 && position_id == &order.position_id
@@ -1959,7 +1968,7 @@ impl FuturesOrderReservations {
         );
         let mut staged_projection = projection.clone();
         let receipt = staged_projection.apply(book, event)?;
-        ensure!(
+        anyhow::ensure!(
             receipt.revision > projection.revision(),
             "duplicate cash order execution"
         );
@@ -1976,7 +1985,7 @@ impl FuturesOrderReservations {
             staged.cash_open.remove(id);
         }
         staged.last_at = Some(now);
-        ensure!(
+        anyhow::ensure!(
             staged
                 .collateral(&staged_projection, book, now)?
                 .available()?
@@ -1995,11 +2004,11 @@ impl FuturesOrderReservations {
     /// Returns an error if the operation encounters an unknown reservation or a regressing
     /// financial clock.
     pub fn cancel(&mut self, id: &str, now: UnixNanos) -> anyhow::Result<()> {
-        ensure!(
+        anyhow::ensure!(
             !now.is_zero() && self.last_at.is_none_or(|last| last <= now),
             "out-of-order futures cancellation"
         );
-        ensure!(
+        anyhow::ensure!(
             self.open.remove(id).is_some() || self.cash_open.remove(id).is_some(),
             "unknown order reservation"
         );
@@ -2034,7 +2043,7 @@ impl FuturesOrderReservations {
     /// # Errors
     /// Returns an error if the operation encounters a missing or regressing financial clock.
     pub fn expire(&mut self, now: UnixNanos) -> anyhow::Result<Vec<String>> {
-        ensure!(
+        anyhow::ensure!(
             !now.is_zero() && self.last_at.is_none_or(|last| last <= now),
             "out-of-order futures expiration"
         );
@@ -2065,8 +2074,8 @@ impl FuturesOrderReservations {
     /// The matching owner must separately stage actual executable liquidity.
     ///
     /// # Errors
-    /// Rejects funded/initial-only deficits, risk increases, flips, stale terms,
-    /// mismatched evidence or duplicate trades. Financial state is atomic.
+    /// Returns an error if it encounters funded/initial-only deficits, risk increases, flips,
+    /// stale terms, mismatched evidence or duplicate trades. Financial state is atomic.
     pub fn execute_cash_liquidation(
         &mut self,
         projection: &mut FinancialProjection,
@@ -2084,7 +2093,8 @@ impl FuturesOrderReservations {
     /// An uneconomic slice returns None without changing state or liquidity.
     ///
     /// # Errors
-    /// Rejects inconsistent execution evidence or an unauthorized reduction.
+    /// Returns an error if it encounters inconsistent execution evidence or an unauthorized
+    /// reduction.
     pub fn try_execute_cash_liquidation(
         &mut self,
         projection: &mut FinancialProjection,
@@ -2093,14 +2103,14 @@ impl FuturesOrderReservations {
         now: UnixNanos,
     ) -> anyhow::Result<Option<FinancialReceipt>> {
         self.check(projection, now)?;
-        ensure!(
+        anyhow::ensure!(
             self.open.is_empty()
                 && self.cash_open.is_empty()
                 && projection.reserved_bond_orders().next().is_none(),
             "cancel all active orders before liquidation"
         );
         let before = self.collateral(projection, book, now)?;
-        ensure!(
+        anyhow::ensure!(
             matches!(
                 before.cash_status(),
                 FuturesCashMarginStatus::MaintenanceDeficit | FuturesCashMarginStatus::NegativeCash
@@ -2129,7 +2139,7 @@ impl FuturesOrderReservations {
         let foreign_spot = self.mixed_cash
             && *treatment == PositionTreatment::Spot
             && position.currency() != self.currency;
-        ensure!(
+        anyhow::ensure!(
             event.effective_at == now
                 && event.available_at == now
                 && position.instrument() == *instrument
@@ -2168,7 +2178,7 @@ impl FuturesOrderReservations {
         );
 
         if cash_asset {
-            ensure!(
+            anyhow::ensure!(
                 *price > Decimal::ZERO,
                 "nonpositive cash asset liquidation price"
             );
@@ -2176,12 +2186,12 @@ impl FuturesOrderReservations {
         let settlement_currency = commission.currency;
         let mut staged = projection.clone();
         let receipt = staged.apply(book, event)?;
-        ensure!(
+        anyhow::ensure!(
             receipt.revision > projection.revision(),
             "duplicate liquidation"
         );
         let after = self.collateral(&staged, book, now)?;
-        ensure!(
+        anyhow::ensure!(
             after.position_initial.amount_nanos <= before.position_initial.amount_nanos
                 && after.position_maintenance.amount_nanos
                     <= before.position_maintenance.amount_nanos,
@@ -2232,7 +2242,8 @@ impl FuturesOrderReservations {
     /// and maintenance coverage improve. The caller owns both liquidity bounds.
     ///
     /// # Errors
-    /// Rejects inconsistent clocks, currencies, title or execution evidence.
+    /// Returns an error if it encounters inconsistent clocks, currencies, title or execution
+    /// evidence.
     pub fn try_execute_foreign_spot_fx_liquidation(
         &mut self,
         projection: &mut FinancialProjection,
@@ -2241,19 +2252,19 @@ impl FuturesOrderReservations {
         conversion: FinancialEvent,
         now: UnixNanos,
     ) -> anyhow::Result<Option<FinancialReceipt>> {
-        ensure!(
+        anyhow::ensure!(
             self.mixed_cash,
             "paired liquidation requires mixed cash accounting"
         );
         self.check(projection, now)?;
-        ensure!(
+        anyhow::ensure!(
             self.open.is_empty()
                 && self.cash_open.is_empty()
                 && projection.reserved_bond_orders().next().is_none(),
             "cancel open orders before paired liquidation"
         );
         let before = self.collateral(projection, book, now)?;
-        ensure!(
+        anyhow::ensure!(
             matches!(
                 before.cash_status(),
                 FuturesCashMarginStatus::MaintenanceDeficit | FuturesCashMarginStatus::NegativeCash
@@ -2287,7 +2298,7 @@ impl FuturesOrderReservations {
             .context("missing paired liquidation position")?;
         let terms = book.resolve(*instrument, now, now)?;
         let currency = position.currency();
-        ensure!(
+        anyhow::ensure!(
             sale.effective_at == now
                 && sale.available_at == now
                 && conversion.effective_at == now
@@ -2340,12 +2351,12 @@ impl FuturesOrderReservations {
             .context("missing paired foreign wallet")?;
         let mut staged = projection.clone();
         let sold = staged.apply(book, sale)?;
-        ensure!(
+        anyhow::ensure!(
             sold.revision > projection.revision(),
             "duplicate paired spot sale"
         );
         let receipt = staged.apply(book, conversion)?;
-        ensure!(receipt.revision > sold.revision, "duplicate paired FX sale");
+        anyhow::ensure!(receipt.revision > sold.revision, "duplicate paired FX sale");
         let after = self.collateral(&staged, book, now)?;
         let improves_maintenance = after.improves_maintenance_over(before)?;
         if after.cash.amount_nanos <= before.cash.amount_nanos
@@ -2369,7 +2380,8 @@ impl FuturesOrderReservations {
     /// FX collateral credit; rejected sales leave the journal unchanged.
     ///
     /// # Errors
-    /// Rejects inconsistent evidence, clocks, ownership or margin state.
+    /// Returns an error if it encounters inconsistent evidence, clocks, ownership or margin
+    /// state.
     pub fn try_execute_fx_liquidation(
         &mut self,
         projection: &mut FinancialProjection,
@@ -2377,19 +2389,19 @@ impl FuturesOrderReservations {
         event: FinancialEvent,
         now: UnixNanos,
     ) -> anyhow::Result<Option<FinancialReceipt>> {
-        ensure!(
+        anyhow::ensure!(
             self.mixed_cash,
             "FX liquidation requires mixed cash accounting"
         );
         self.check(projection, now)?;
-        ensure!(
+        anyhow::ensure!(
             self.open.is_empty()
                 && self.cash_open.is_empty()
                 && projection.reserved_bond_orders().next().is_none(),
             "cancel open orders before FX liquidation"
         );
         let before = self.collateral(projection, book, now)?;
-        ensure!(
+        anyhow::ensure!(
             matches!(
                 before.cash_status(),
                 FuturesCashMarginStatus::MaintenanceDeficit | FuturesCashMarginStatus::NegativeCash
@@ -2404,7 +2416,7 @@ impl FuturesOrderReservations {
         else {
             anyhow::bail!("expected executed FX sale");
         };
-        ensure!(
+        anyhow::ensure!(
             event.effective_at == now
                 && event.available_at == now
                 && foreign.currency != self.currency
@@ -2430,7 +2442,7 @@ impl FuturesOrderReservations {
         }
         let mut staged = projection.clone();
         let receipt = staged.apply(book, event)?;
-        ensure!(
+        anyhow::ensure!(
             receipt.revision > projection.revision(),
             "duplicate forced FX sale"
         );
@@ -2449,7 +2461,7 @@ impl FuturesOrderReservations {
     /// must be covered by current cash. No borrowing or new risk is admitted.
     ///
     /// # Errors
-    /// Rejects inconsistent clocks, execution evidence, or ownership.
+    /// Returns an error if it encounters inconsistent clocks, execution evidence, or ownership.
     pub fn try_reserve_bond_liquidation(
         &mut self,
         projection: &mut FinancialProjection,
@@ -2457,19 +2469,19 @@ impl FuturesOrderReservations {
         event: FinancialEvent,
         now: UnixNanos,
     ) -> anyhow::Result<Option<FinancialReceipt>> {
-        ensure!(
+        anyhow::ensure!(
             self.mixed_cash,
             "bond liquidation requires mixed cash accounting"
         );
         self.check(projection, now)?;
-        ensure!(
+        anyhow::ensure!(
             self.open.is_empty()
                 && self.cash_open.is_empty()
                 && projection.reserved_bond_orders().next().is_none(),
             "cancel open orders before bond liquidation"
         );
         let before = self.collateral(projection, book, now)?;
-        ensure!(
+        anyhow::ensure!(
             before.cash_status() == FuturesCashMarginStatus::MaintenanceDeficit,
             "delayed bond liquidation requires nonnegative cash and a maintenance breach"
         );
@@ -2486,7 +2498,7 @@ impl FuturesOrderReservations {
         let position = projection
             .position(position_id)
             .context("missing liquidation bond title")?;
-        ensure!(
+        anyhow::ensure!(
             event.effective_at == now
                 && event.available_at == now
                 && quote.trade_at == now
@@ -2510,7 +2522,7 @@ impl FuturesOrderReservations {
             return Ok(None);
         }
         let terms = book.resolve(quote.instrument, now, now)?;
-        ensure!(
+        anyhow::ensure!(
             delta
                 .abs()
                 .checked_rem(terms.money.lot_size)
@@ -2532,12 +2544,12 @@ impl FuturesOrderReservations {
         let commission = *commission;
         let mut staged = projection.clone();
         let receipt = staged.apply(book, event)?;
-        ensure!(
+        anyhow::ensure!(
             receipt.revision > projection.revision(),
             "duplicate forced bond sale"
         );
         let after = self.collateral(&staged, book, now)?;
-        ensure!(
+        anyhow::ensure!(
             after.cash == before.cash
                 && after.bond_settlement_reserve
                     == before.bond_settlement_reserve.checked_add(commission)?,
@@ -2570,7 +2582,8 @@ impl FuturesOrderReservations {
     /// and directional collateral for the remaining native contracts.
     /// Full fills retain the separate strict execute API.
     /// # Errors
-    /// Rejects invalid size, stale terms, limit, commission and cash deficits.
+    /// Returns an error if it encounters invalid size, stale terms, limit, commission and cash
+    /// deficits.
     pub fn execute_partial(
         &mut self,
         projection: &mut FinancialProjection,
@@ -2610,7 +2623,7 @@ impl FuturesOrderReservations {
         };
         let quantity = delta.abs();
         let terms = book.resolve(order.instrument, now, now)?;
-        ensure!(
+        anyhow::ensure!(
             quantity > Decimal::ZERO
                 && quantity
                     .checked_rem(terms.money.lot_size)
@@ -2622,7 +2635,7 @@ impl FuturesOrderReservations {
                 },
             "invalid futures execution quantity"
         );
-        ensure!(
+        anyhow::ensure!(
             event.effective_at == now
                 && event.available_at == now
                 && position_id == &order.position_id
@@ -2642,7 +2655,7 @@ impl FuturesOrderReservations {
         // Recompute the position direction on every slice: an unrelated
         // writer may have changed the cycle since reservation.
         if let Some(position) = projection.position(&order.position_id) {
-            ensure!(
+            anyhow::ensure!(
                 position.instrument() == order.instrument
                     && position.treatment() == PositionTreatment::Futures(order.formula)
                     && !position.quantity().is_zero(),
@@ -2650,7 +2663,7 @@ impl FuturesOrderReservations {
             );
             let next_qty = quantity_add(position.quantity(), *delta)
                 .context("futures fill quantity not exactly representable")?;
-            ensure!(
+            anyhow::ensure!(
                 next_qty.is_zero()
                     || next_qty.is_sign_negative() == position.quantity().is_sign_negative(),
                 "futures position flip requires explicit split"
@@ -2661,7 +2674,7 @@ impl FuturesOrderReservations {
                     .context("futures remainder not exactly representable")?;
                 let final_qty = quantity_add(next_qty, signed(order.side, remainder))
                     .context("futures final quantity not exactly representable")?;
-                ensure!(
+                anyhow::ensure!(
                     !next_qty.is_zero()
                         && (final_qty.is_zero()
                             || final_qty.is_sign_negative() == next_qty.is_sign_negative()),
@@ -2672,7 +2685,7 @@ impl FuturesOrderReservations {
         let fee_used = commission.amount_nanos.max(0);
         let mut staged_projection = projection.clone();
         let receipt = staged_projection.apply(book, event)?;
-        ensure!(
+        anyhow::ensure!(
             receipt.revision > projection.revision(),
             "duplicate futures execution"
         );
@@ -2693,7 +2706,7 @@ impl FuturesOrderReservations {
             staged.open.remove(id);
         }
         staged.last_at = Some(now);
-        ensure!(
+        anyhow::ensure!(
             staged
                 .collateral(&staged_projection, book, now)?
                 .available()?

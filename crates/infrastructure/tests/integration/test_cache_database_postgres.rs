@@ -38,7 +38,7 @@ mod serial_tests {
         clock::VirtualClock,
         enums::Environment,
         live::get_runtime,
-        messages::execution::SubmitOrder,
+        messages::execution::{ExecutionFactBatch, SubmitOrder},
         signal::Signal,
         testing::wait_until_async,
     };
@@ -93,6 +93,9 @@ mod serial_tests {
         },
         orders::{Order, OrderAny, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
         position::Position,
+        reports::{
+            ExecutionFeeChange, ExecutionFeeCorrectionDraft, ExecutionFillFact, FillCommission,
+        },
         types::{AccountBalance, Currency, Money, Price, Quantity},
     };
     use nautilus_persistence::test_data::RustTestCustomData;
@@ -4133,7 +4136,7 @@ mod serial_tests {
             instrument.id(),
             trade_id,
         );
-        let mut fact = nautilus_model::reports::ExecutionFillFact {
+        let mut fact = ExecutionFillFact {
             account_id,
             instrument_id: instrument.id(),
             venue_order_id: source.venue_order_id,
@@ -4141,7 +4144,7 @@ mod serial_tests {
             order_side: source.order_side,
             last_qty: source.last_qty,
             last_px: source.last_px,
-            commission: nautilus_model::reports::FillCommission::Unknown,
+            commission: FillCommission::Unknown,
             liquidity_side: source.liquidity_side,
             client_order_id: Some(client_order_id),
             venue_position_id: source.position_id,
@@ -4200,7 +4203,7 @@ mod serial_tests {
             trader.as_str().len()
         );
         let unknown = fact.clone();
-        fact.commission = nautilus_model::reports::FillCommission::Final(fee);
+        fact.commission = FillCommission::Final(fee);
         fact.ts_init = UnixNanos::from(4);
         let error = DatabaseQueries::add(
             &database.pool,
@@ -4228,7 +4231,7 @@ mod serial_tests {
             "{error:#}"
         );
 
-        let authoritative = nautilus_common::messages::execution::ExecutionFactBatch {
+        let authoritative = ExecutionFactBatch {
             client_id: client,
             facts: vec![fact.clone()],
         };
@@ -4247,8 +4250,7 @@ mod serial_tests {
             .await
             .unwrap();
         let mut changed_fee = fact.clone();
-        changed_fee.commission =
-            nautilus_model::reports::FillCommission::Final(Money::from("6 USD"));
+        changed_fee.commission = FillCommission::Final(Money::from("6 USD"));
         let error = DatabaseQueries::add(
             &database.pool,
             storage_key.clone(),
@@ -4299,7 +4301,7 @@ mod serial_tests {
             trader.as_str().len()
         );
         assert!(new_key < storage_key);
-        let rejected = nautilus_common::messages::execution::ExecutionFactBatch {
+        let rejected = ExecutionFactBatch {
             client_id: client,
             facts: vec![changed_fee, new_fact],
         };
@@ -4827,14 +4829,14 @@ mod serial_tests {
         if calculated {
             // A prepared correction event cannot enter durable history via
             // an ordinary queued account update. Activation is still fenced.
-            let draft = nautilus_model::reports::ExecutionFeeCorrectionDraft {
+            let draft = ExecutionFeeCorrectionDraft {
                 client_id: ClientId::from("PG-FEE-CLIENT"),
                 account_id,
                 instrument_id: InstrumentAny::CurrencyPair(audusd_sim()).id(),
                 client_order_id,
                 evidence_sha256: "c".repeat(64),
                 verified_at: UnixNanos::from(5),
-                changes: vec![nautilus_model::reports::ExecutionFeeChange {
+                changes: vec![ExecutionFeeChange {
                     trade_id,
                     previous: fee,
                     corrected: Money::from("8 USD"),
@@ -4873,12 +4875,9 @@ mod serial_tests {
                     .fetch_one(&database.pool)
                     .await
                     .unwrap();
-            let original: (ClientId, nautilus_model::reports::ExecutionFillFact) =
+            let original: (ClientId, ExecutionFillFact) =
                 serde_json::from_slice(&original_bytes).unwrap();
-            assert_eq!(
-                original.1.commission,
-                nautilus_model::reports::FillCommission::Final(fee)
-            );
+            assert_eq!(original.1.commission, FillCommission::Final(fee));
             let count: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM general WHERE starts_with(id, $1)")
                     .bind(&fact_prefix)
@@ -7206,17 +7205,17 @@ mod serial_tests {
             "kind" => (
                 "UPDATE account_event SET kind = 'INVALID'".to_string(),
                 "UPDATE account_event SET kind = 'CASH'".to_string(),
-                None,
+                "Invalid kind".to_string(),
             ),
             "client_id" => (
                 "ALTER TABLE order_event RENAME COLUMN client_id TO client_id_test".to_string(),
                 "ALTER TABLE order_event RENAME COLUMN client_id_test TO client_id".to_string(),
-                Some("column \"client_id\" does not exist".to_string()),
+                "column \"client_id\" does not exist".to_string(),
             ),
             missing => (
                 format!("ALTER TABLE {missing} RENAME TO engine_reload_test"),
                 format!("ALTER TABLE engine_reload_test RENAME TO {missing}"),
-                Some(format!("relation \"{missing}\" does not exist")),
+                format!("relation \"{missing}\" does not exist"),
             ),
         };
 
@@ -7232,15 +7231,7 @@ mod serial_tests {
 
         let error = result.unwrap_err();
 
-        match expected_error {
-            Some(expected) => assert!(format!("{error:#}").contains(&expected), "{error:#}"),
-            None => assert!(
-                error
-                    .downcast_ref::<tokio::task::JoinError>()
-                    .unwrap()
-                    .is_panic()
-            ),
-        }
+        assert!(format!("{error:#}").contains(&expected_error), "{error:#}");
 
         assert_entirely_equal(&*cache.borrow().account(&account.id()).unwrap(), &account);
 

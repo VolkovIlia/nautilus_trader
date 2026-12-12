@@ -12,18 +12,20 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
-
-
-"""Screen MOEX signals in BacktestNode and evaluate the frozen winner."""
+"""
+Screen MOEX signals in BacktestNode and evaluate the frozen winner.
+"""
 
 import argparse
 import json
+from collections.abc import Iterator
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from statistics import mean
 from statistics import median
+from typing import Any
 
 from weekly_catalog import bar_type
 from weekly_strategy import MOSCOW
@@ -64,15 +66,24 @@ SIGNALS = (
 )
 
 
-def instant(day, hour=0):
+def instant(day, hour=0) -> datetime:
+    """
+    Parse the given calendar date and hour in the Moscow time zone.
+    """
     return datetime.fromisoformat(day).replace(hour=hour, tzinfo=MOSCOW)
 
 
-def ns(date):
+def ns(date) -> int:
+    """
+    Convert the time to Unix nanoseconds at whole-second precision.
+    """
     return int(date.timestamp()) * 1_000_000_000
 
 
-def weeks(first, count):
+def weeks(first, count) -> Iterator[tuple[str, str]]:
+    """
+    Yield the Monday and Friday dates for consecutive research weeks.
+    """
     monday = datetime.fromisoformat(first).date()
     for offset in range(count):
         start = monday + timedelta(weeks=offset)
@@ -83,7 +94,10 @@ TRAIN = tuple(weeks("2026-08-03", 12))
 HOLDOUT = (*weeks("2026-10-26", 6), ("2026-12-07", "2026-12-10"))
 
 
-def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None):
+def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None) -> dict[str, Any]:
+    """
+    Run and report one strategy configuration for a calendar window.
+    """
     start, end = window
     symbol = InstrumentId.from_str(instrument)
     instrument_bars = bar_type(symbol)
@@ -129,7 +143,7 @@ def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None):
             slow=slow,
             first_trade=ns(instant(start)),
             final_exit=ns(instant(end, 16)),
-        )
+        ),
     )
 
     node = BacktestNode(configs=[run])
@@ -143,6 +157,8 @@ def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None):
         cache = node.get_engine_cache(run.id)
         portfolio = node.get_engine_portfolio(run.id)
         account = portfolio.account(Venue("MOEX"))
+        if account is None:
+            raise RuntimeError("MOEX cash account is missing from the backtest")
         actual = account.balance_total(RUB).as_decimal()
 
         if (
@@ -156,7 +172,7 @@ def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None):
         if path is not None:
             node.generate_fills_report(run.id).to_csv(path / f"{start}-fills.csv")
             node.generate_account_report(run.id, Venue("MOEX")).to_csv(
-                path / f"{start}-account.csv"
+                path / f"{start}-account.csv",
             )
             node.generate_positions_report(run.id).to_csv(path / f"{start}-positions.csv")
 
@@ -188,17 +204,23 @@ def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None):
         node.dispose()
 
 
-def write(path, value):
+def write(path, value) -> None:
+    """
+    Write a formatted JSON research report.
+    """
     with path.open("x", encoding="utf-8") as file:
         json.dump(value, file, indent=2)
         file.write("\n")
 
 
-def research(data, reports, instruments):
+def research(data, reports, instruments) -> None:
+    """
+    Rank candidates on training weeks and evaluate them on held-out data.
+    """
     fees = Decimal("0.0010")
     reports.mkdir(mode=0o700, exist_ok=True)
     catalog = data / "catalog"
-    rankings = []
+    rankings: list[dict[str, Any]] = []
 
     for instrument in instruments:
         for signal, fast, slow in SIGNALS:
@@ -207,8 +229,8 @@ def research(data, reports, instruments):
                     run_fold(catalog, instrument, signal, fast, slow, window, fees)
                     for window in TRAIN
                 ]
-            except RuntimeError as err:
-                print("excluded", instrument, signal, fast, slow, err, flush=True)
+            except RuntimeError as e:
+                print("excluded", instrument, signal, fast, slow, e, flush=True)
                 continue
             net = [Decimal(fold["net_pnl_rub"]) for fold in folds]
 
@@ -308,7 +330,7 @@ if __name__ == "__main__":
                 32,
                 TRAIN[0],
                 Decimal("0.0005"),
-            )
+            ),
         )
     else:
         research(args.data, args.reports, universe)
