@@ -39,6 +39,7 @@ mod serial_tests {
         enums::Environment,
         live::get_runtime,
         messages::execution::{ExecutionFactBatch, SubmitOrder},
+        msgbus::{self, switchboard::get_quotes_topic},
         signal::Signal,
         testing::wait_until_async,
     };
@@ -63,7 +64,7 @@ mod serial_tests {
         },
         enums::{
             CurrencyType, InstrumentCloseType, OmsType, OrderSide, OrderStatus, OrderType,
-            TriggerType,
+            TimeInForce, TriggerType,
         },
         events::{
             OrderCanceled, OrderEmulated, OrderEventAny, OrderFilled, OrderSnapshot,
@@ -80,7 +81,7 @@ mod serial_tests {
             Symbol, TradeId, TraderId, VenueOrderId, stubs::account_id,
         },
         instruments::{
-            FuturesSpread, Instrument, InstrumentAny, OptionSpread, SyntheticInstrument,
+            Equity, FuturesSpread, Instrument, InstrumentAny, OptionSpread, SyntheticInstrument,
             stubs::{
                 audusd_sim, betting, binary_option, cfd_gold, commodity_gold,
                 crypto_future_btcusdt, crypto_futures_spread_btc_deribit,
@@ -215,6 +216,155 @@ mod serial_tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_live_node_reactivates_moex_stop_after_process_loss() {
+        const CHILD: &str = "NAUTILUS_POSTGRES_STOP_CHILD";
+        let test_name = stringify!(test_live_node_reactivates_moex_stop_after_process_loss);
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env("NAUTILUS_WORKER_THREADS", "1");
+        let Ok(role) = std::env::var(CHILD) else {
+            command.env(CHILD, "recover");
+            run_postgres_test_in_schema(command, test_name)
+                .await
+                .unwrap();
+            return;
+        };
+
+        let trader = TraderId::from("PG-STOP-001");
+        let client = ClientId::from("TBANK");
+        let id = InstrumentId::from("SBER-TQBR.MOEX");
+        let key = ClientOrderId::from("O-PG-MOEX-001");
+        let mut node = LiveNode::builder(trader, Environment::Live)
+            .unwrap()
+            .with_delay_post_stop_secs(0)
+            .with_exec_engine_config(LiveExecutionEngineConfig {
+                reconciliation: false,
+                load_cache: true,
+                ..Default::default()
+            })
+            .with_cache_database_factory(Box::new(PostgresCacheConfig::default()))
+            .build()
+            .unwrap();
+        let cache = node.kernel().cache();
+        let emulator = node.kernel().order_emulator.emulator();
+
+        if role == "write" {
+            node.start().await.unwrap();
+            let equity = Equity::builder()
+                .instrument_id(id)
+                .raw_symbol(Symbol::from("SBER"))
+                .currency(Currency::RUB())
+                .lot_size(Quantity::from(10))
+                .price_precision(2)
+                .price_increment(Price::from("0.01"))
+                .ts_event(UnixNanos::default())
+                .ts_init(UnixNanos::default())
+                .build()
+                .unwrap();
+            cache.borrow_mut().add_currency(Currency::RUB()).unwrap();
+            cache
+                .borrow_mut()
+                .add_instrument(InstrumentAny::Equity(equity))
+                .unwrap();
+            let order = OrderTestBuilder::new(OrderType::StopLimit)
+                .trader_id(trader)
+                .instrument_id(id)
+                .client_order_id(key)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(20))
+                .time_in_force(TimeInForce::Day)
+                .emulation_trigger(TriggerType::BidAsk)
+                .trigger_price(Price::from("100.00"))
+                .price(Price::from("100.25"))
+                .build();
+            let submit =
+                SubmitOrder::from_order(&order, trader, Some(client), None, UUID4::new(), 1.into());
+            cache
+                .borrow_mut()
+                .add_order(order, None, Some(client), false)
+                .unwrap();
+            emulator.borrow_mut().handle_submit_order(&submit);
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            panic!("writer survived the recovery deadline");
+        }
+
+        // Kill the writer only once an independent reader sees the durable hold.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let reader = get_test_pg_cache_database_for_trader(trader).await.unwrap();
+        let mut writer = command
+            .env(CHILD, "write")
+            .args(["--exact", &format!("{module}::{test_name}"), "--nocapture"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        wait_until_async(
+            || async {
+                reader
+                    .load_order(&key)
+                    .await
+                    .unwrap()
+                    .is_some_and(|o| o.status() == OrderStatus::Emulated)
+            },
+            Duration::from_secs(8),
+        )
+        .await;
+        writer.kill().await.unwrap();
+        node.start().await.unwrap();
+        assert_eq!(cache.borrow().client_id(&key), Some(&client));
+        assert_eq!(emulator.borrow().subscribed_quotes(), vec![id]);
+        assert_eq!(
+            emulator.borrow().get_submit_order_commands()[&key].client_id,
+            Some(client)
+        );
+
+        for (ts, ask) in [(1, "99.99"), (2, "100.00"), (3, "100.01")] {
+            let quote = QuoteTick::new(
+                id,
+                Price::from("99.90"),
+                Price::from(ask),
+                Quantity::from(20),
+                Quantity::from(20),
+                ts.into(),
+                ts.into(),
+            );
+            msgbus::publish_quote(get_quotes_topic(id), &quote);
+            let order = cache.borrow().order_owned(&key).unwrap();
+            if ts == 1 {
+                assert_eq!(order.status(), OrderStatus::Emulated);
+            } else {
+                assert_eq!(order.status(), OrderStatus::Released);
+                assert_eq!(order.order_type(), OrderType::Limit);
+                assert_eq!(order.quantity(), Quantity::from(20));
+                assert_eq!(order.price(), Some(Price::from("100.25")));
+                assert_eq!(order.time_in_force(), TimeInForce::Day);
+                assert_eq!(
+                    order
+                        .events_ref()
+                        .iter()
+                        .filter(|e| matches!(e, OrderEventAny::Released(_)))
+                        .count(),
+                    1
+                );
+            }
+        }
+        let released = cache.borrow().order_owned(&key).unwrap();
+        assert_eq!(released.trigger_instrument_id(), Some(id));
+        wait_until_async(
+            || async {
+                reader
+                    .load_order(&key)
+                    .await
+                    .unwrap()
+                    .is_some_and(|o| o.status() == OrderStatus::Released)
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_entirely_equal(&reader.load_order(&key).await.unwrap().unwrap(), &released);
+        node.stop().await.unwrap();
+        node.dispose();
     }
 
     async fn recover_postgres_cache_on_current_thread() {
