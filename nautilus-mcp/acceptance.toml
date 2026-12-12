@@ -1,0 +1,67 @@
+baseline = "8188ad76ee"
+classes = ["share", "fund", "bond", "currency", "metal", "future", "option", "structured_note", "dfa", "indicative"]
+environments = ["sandbox", "production"]
+statuses = ["implemented", "tested", "sandbox_verified", "production_verified", "broker_unsupported", "pending_external_event"]
+python_exports = [
+    "TBANK", "TBANK_CLIENT_ID", "TBANK_VENUE", "MoexHistoryClient", "MoexSecurity",
+    "RussianBarMapping", "TBankDataClientConfig", "TBankDataClientFactory", "TBankHistoryClient",
+    "TBankSandboxExecutionClientConfig", "TBankSandboxExecutionClientFactory",
+    "TBankVerifiedInstrument", "verify_tbank_sandbox_instrument",
+]
+
+# Each operation is a separate acceptance target. Absence of evidence leaves a gap.
+[workflow]
+system = ["version", "capabilities", "configuration"]
+instruments = ["search", "resolve", "specification", "schedule"]
+market = ["bars", "quotes", "depth", "trades", "status", "subscriptions", "gap_repair", "index", "last_price"]
+catalog = ["import", "export", "coverage", "quality"]
+research = ["data", "hypothesis", "split", "walk_forward"]
+backtest = ["create", "run", "stop", "result", "compare"]
+optimization = ["grid", "sensitivity", "stability"]
+strategy = ["register", "configure", "start", "pause", "stop"]
+node = ["start", "stop", "diagnostics", "recovery"]
+accounts = ["list", "balance", "margin", "limits"]
+orders = ["preview", "market", "limit", "stop_loss", "take_profit", "stop_limit", "trailing_stop", "modify", "cancel", "cancel_all", "batch_cancel", "list", "linked", "algorithm", "status", "fills", "concurrent"]
+positions = ["list", "close", "long", "short"]
+portfolio = ["value", "allocation", "pnl", "exposure"]
+risk = ["limits", "margin", "leverage", "halt", "cancel_owned"]
+derivatives = ["chain", "greeks", "variation_margin", "exercise", "expiry", "delivery"]
+corporate_actions = ["coupon", "dividend", "amortization", "redemption", "tax"]
+reconciliation = ["orders", "fills", "cash", "positions", "restart", "replay", "collateral"]
+reports = ["broker", "strategy", "commissions"]
+monitoring = ["metrics", "logs", "alerts"]
+sandbox = ["create", "fund", "close", "scenarios"]
+
+# Adapter entry points are implementation evidence only, never account authorization.
+[native]
+"instruments.search" = ["TBankClient.instrument_catalog", "Shares", "Etfs", "Bonds", "Currencies", "Futures", "Options", "StructuredNotes", "Dfas", "Indicatives"]
+"instruments.specification" = ["InstrumentManifest", "ShareBy", "EtfBy", "BondBy", "CurrencyBy", "FutureBy", "OptionBy"]
+"instruments.schedule" = ["TBankClient.trading_schedule", "TradingSchedules"]
+"market.bars" = ["DataClient.request_bars", "GetCandles"]
+"market.quotes" = ["DataClient.subscribe_quotes", "MarketDataServerSideStream"]
+"market.depth" = ["DataClient.subscribe_book_depth", "GetOrderBook", "MarketDataServerSideStream"]
+"market.trades" = ["TBankClient.recent_trades", "GetLastTrades"]
+"market.status" = ["TBankClient.trading_status", "GetTradingStatus"]
+"market.subscriptions" = ["DataClient.subscribe_bars", "MarketDataServerSideStream"]
+"accounts.list" = ["TBankClient", "GetAccounts", "GetSandboxAccounts"]
+"accounts.balance" = ["ExecutionClient.query_account", "GetPortfolio", "GetSandboxPortfolio", "PortfolioStream"]
+"accounts.margin" = ["TBankClient", "GetMarginAttributes", "GetFuturesMargin"]
+"accounts.limits" = ["TBankClient", "GetWithdrawLimits", "GetSandboxWithdrawLimits"]
+"orders.preview" = ["TBankClient", "GetMaxLots", "GetSandboxMaxLots", "GetOrderPrice"]
+"orders.market" = ["ExecutionClient.submit_order", "PostOrder", "PostSandboxOrder"]
+"orders.limit" = ["ExecutionClient.submit_order", "PostOrder", "PostSandboxOrder"]
+"orders.modify" = ["ExecutionClient.modify_order", "ReplaceOrder", "ReplaceSandboxOrder"]
+"orders.cancel" = ["ExecutionClient.cancel_order", "CancelOrder", "CancelSandboxOrder"]
+"orders.status" = ["ExecutionClient.query_order", "GetOrderState", "GetSandboxOrderState", "OrderStateStream"]
+"orders.fills" = ["ExecutionClient.generate_fill_reports", "TradesStream"]
+"positions.list" = ["ExecutionClient.generate_position_status_reports", "GetPositions", "GetSandboxPositions", "PositionsStream"]
+"reconciliation.orders" = ["ExecutionClient.generate_order_status_reports", "GetOrders", "GetSandboxOrders", "GetStopOrders", "GetSandboxStopOrders"]
+"reconciliation.fills" = ["ExecutionClient.generate_retained_execution_facts", "GetOperationsByCursor", "GetSandboxOperationsByCursor"]
+"reports.broker" = ["TBankClient", "GetBrokerReport"]
+"market.last_price" = ["TBankClient.last_price", "GetLastPrices"]
+
+[pending]
+"corporate_actions.coupon" = "Real coupon credit"
+"derivatives.variation_margin" = "Real variation margin debit"
+"derivatives.expiry" = "Real option expiry"
+"derivatives.delivery" = "Real delivery settlement"
