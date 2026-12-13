@@ -2276,12 +2276,32 @@ mod model_tests {
             globals
                 .set_item("mixed_account", AccountId::from("MOEX-001"))
                 .unwrap();
+            globals
+                .set_item("other_account", AccountId::from("OTHER-001"))
+                .unwrap();
             globals.set_item("expected_equity", equity_nanos).unwrap();
             globals.set_item("expected_pnl", pnl).unwrap();
             py.run(
                 c_str!(
                     r#"
+def check_quantities(strategy):
+    assert strategy.opening_times == [1]
+    if getattr(strategy, "restored", False):
+        assert strategy.opening_quantities == [1] * 4
+    else:
+        assert strategy.opening_quantities == [0] * 4
+        assert strategy.fill_quantities == [1] * 4
+
 def check_mixed_portfolio(portfolio):
+    assert not portfolio.is_completely_net_flat()
+    assert not portfolio.is_completely_net_flat(mixed_account)
+    assert portfolio.is_completely_net_flat(other_account)
+    for instrument in instruments:
+        assert portfolio.net_position(instrument) == 1
+        assert portfolio.net_position(instrument, mixed_account) == 1
+        assert portfolio.is_net_long(instrument, mixed_account)
+        assert not portfolio.is_net_short(instrument)
+        assert portfolio.is_net_flat(instrument, other_account)
     samples = portfolio.snapshots(mixed_account)
     assert [sample.ts_event for sample in samples] == [1, 10]
     assert samples[0].is_registration and not samples[1].is_registration
@@ -2292,8 +2312,10 @@ def check_mixed_portfolio(portfolio):
 class MixedStrategy(Strategy):
     def on_start(self):
         self.opening_times = [s.ts_event for s in self.portfolio.snapshots(mixed_account)]
+        self.opening_quantities = [self.portfolio.net_position(i) for i in instruments]
         if not getattr(self, "restored", False):
             self.fills = []
+            self.fill_quantities = []
             self.accepted = []
             self.clock.set_time_alert_ns("submit", 3)
 
@@ -2316,6 +2338,7 @@ class MixedStrategy(Strategy):
         self.accepted.append(str(event.instrument_id))
 
     def on_order_filled(self, event):
+        self.fill_quantities.append(self.portfolio.net_position(event.instrument_id, mixed_account))
         self.fills.append(str(event.trade_id))
 
 strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
@@ -2328,7 +2351,12 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
             let strategy = globals.get_item("strategy").unwrap().unwrap();
             engine.py_add_strategy(&strategy).unwrap();
             engine.py_run(Some(1), Some(10), None, false).unwrap();
-            py.run(c_str!("assert strategy.opening_times == [1]\ncheck_mixed_portfolio(strategy.portfolio)"), Some(&globals), None).unwrap();
+            py.run(
+                c_str!("check_quantities(strategy)\ncheck_mixed_portfolio(strategy.portfolio)"),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
             let accepted: Vec<String> = strategy.getattr("accepted").unwrap().extract().unwrap();
             let fills: Vec<String> = strategy.getattr("fills").unwrap().extract().unwrap();
             assert_eq!(accepted.len(), 4);
@@ -2425,7 +2453,12 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
             let recovered_wire: serde_json::Value =
                 serde_json::from_str(&recovered.py_mixed_run_reports_json().unwrap()).unwrap();
             assert_eq!(recovered_wire, wire);
-            py.run(c_str!("assert recovered_strategy.opening_times == [1]\ncheck_mixed_portfolio(recovered_strategy.portfolio)"), Some(&globals), None).unwrap();
+            py.run(
+                c_str!("check_quantities(recovered_strategy)\ncheck_mixed_portfolio(recovered_strategy.portfolio)"),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
             assert_eq!(
                 recovered_strategy
                     .getattr("accepted")
@@ -2479,6 +2512,7 @@ def check_scheduled(node, strategy, name):
     assert result.run_config_id == name
     assert json.loads(result.summary["mixed_run_reports_json"]) == json.loads(expected)
     assert strategy.fills == expected_fills
+    check_quantities(strategy)
     assert result.stats_pnls["RUB"]["PnL (total)"] == int(expected_pnl) / 10**9
 
 for invalid_config in (

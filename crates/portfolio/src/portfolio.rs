@@ -48,7 +48,8 @@ use nautilus_model::{
     },
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
     financial::{
-        CashReason, FinancialAction, FinancialProjection, FuturesOrderReservations, TermsBook,
+        CashAuthority, CashReason, FinancialAction, FinancialProjection, FuturesOrderReservations,
+        TermsBook,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -82,6 +83,8 @@ struct PortfolioState {
     snapshot_processed_revisions: AHashMap<PositionId, u64>,
     snapshot_account_ids: AHashMap<PositionId, AccountId>,
     net_positions: IndexMap<InstrumentId, Decimal>,
+    mixed_position_owners: AHashMap<InstrumentId, AccountId>,
+    mixed_position_revisions: AHashMap<AccountId, (String, u64)>,
     pending_calcs: AHashSet<InstrumentId>,
     bar_close_prices: AHashMap<InstrumentId, Price>,
     last_prices: AHashMap<(InstrumentId, PositionSide), Price>,
@@ -222,6 +225,8 @@ impl PortfolioState {
             snapshot_processed_revisions: AHashMap::new(),
             snapshot_account_ids: AHashMap::new(),
             net_positions: IndexMap::new(),
+            mixed_position_owners: AHashMap::new(),
+            mixed_position_revisions: AHashMap::new(),
             pending_calcs: AHashSet::new(),
             bar_close_prices: AHashMap::new(),
             last_prices: AHashMap::new(),
@@ -251,6 +256,8 @@ impl PortfolioState {
     fn reset(&mut self) {
         log::debug!("RESETTING");
         self.net_positions.clear();
+        self.mixed_position_owners.clear();
+        self.mixed_position_revisions.clear();
         self.unrealized_pnls.clear();
         self.recorded_closes.clear();
         self.processed_fill_voids.clear();
@@ -2503,6 +2510,146 @@ impl Portfolio {
                 None
             }
         }
+    }
+
+    /// Update trade-date net quantities from an acknowledged mixed account.
+    /// Pending bond trades affect exposure until title moves at settlement.
+    /// The financial ledger remains the sole writer of balances and collateral.
+    ///
+    /// # Errors
+    /// Returns an error if scope, clock, instrument ownership or quantities are invalid.
+    pub fn sync_mixed_positions(
+        &self,
+        account: AccountId,
+        projection: &FinancialProjection,
+    ) -> anyhow::Result<()> {
+        let now = self.clock.borrow().timestamp_ns();
+        anyhow::ensure!(
+            projection.scope().environment == "backtest"
+                && projection.scope().account == account.to_string()
+                && projection.cash_authority() == CashAuthority::Calculated
+                && projection.last_effective().is_none_or(|at| at <= now),
+            "invalid mixed position scope or clock"
+        );
+        let mut next = IndexMap::new();
+        let settled = projection
+            .positions()
+            .map(|(_, p)| (p.instrument(), p.quantity()));
+        let pending = projection
+            .pending_bond_fills()
+            .map(|fill| (fill.quote.instrument, fill.delta));
+
+        for (instrument, quantity) in settled.chain(pending) {
+            anyhow::ensure!(
+                instrument.venue == account.get_issuer(),
+                "mixed position venue mismatch"
+            );
+            let total = next.entry(instrument).or_insert(Decimal::ZERO);
+            *total = total
+                .checked_add(quantity)
+                .ok_or_else(|| anyhow::anyhow!("mixed net position overflow"))?;
+        }
+        let mut state = self.inner.borrow_mut();
+        anyhow::ensure!(
+            state.mixed_snapshot_accounts.contains(&account)
+                && state.mixed_position_revisions.get(&account).is_none_or(
+                    |(dataset, revision)| {
+                        *dataset == projection.scope().dataset && *revision < projection.revision()
+                    }
+                )
+                && next
+                    .keys()
+                    .all(|id| match state.mixed_position_owners.get(id) {
+                        Some(owner) => *owner == account,
+                        None => state.net_positions.get(id).is_none_or(Decimal::is_zero),
+                    }),
+            "mixed position ownership or revision mismatch"
+        );
+        let prior: Vec<_> = state
+            .mixed_position_owners
+            .iter()
+            .filter_map(|(id, owner)| (*owner == account).then_some(*id))
+            .collect();
+
+        state.mixed_position_revisions.insert(
+            account,
+            (projection.scope().dataset.clone(), projection.revision()),
+        );
+
+        for id in prior {
+            state.mixed_position_owners.remove(&id);
+            state.net_positions.swap_remove(&id);
+        }
+
+        for (id, quantity) in next {
+            if !quantity.is_zero() {
+                state.mixed_position_owners.insert(id, account);
+                state.net_positions.insert(id, quantity);
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the signed trade-date quantity, optionally restricted to one account.
+    ///
+    /// # Errors
+    /// Returns an error if combining positions exceeds decimal bounds.
+    pub fn net_position_for_account(
+        &self,
+        instrument_id: &InstrumentId,
+        account_id: Option<&AccountId>,
+    ) -> anyhow::Result<Decimal> {
+        let state = self.inner.borrow();
+
+        if let Some(owner) = state.mixed_position_owners.get(instrument_id) {
+            return Ok(if account_id.is_none_or(|id| id == owner) {
+                state
+                    .net_positions
+                    .get(instrument_id)
+                    .copied()
+                    .ok_or_else(|| anyhow::anyhow!("missing mixed net position"))?
+            } else {
+                Decimal::ZERO
+            });
+        }
+        self.cache
+            .borrow()
+            .positions_open(None, Some(instrument_id), None, account_id, None)
+            .iter()
+            .try_fold(Decimal::ZERO, |total, position| {
+                total
+                    .checked_add(position.signed_decimal_qty())
+                    .ok_or_else(|| anyhow::anyhow!("net position exceeds Decimal bounds"))
+            })
+    }
+
+    /// Return whether all instrument nets in the selected accounts are zero.
+    ///
+    /// # Errors
+    /// Returns an error if combining positions exceeds decimal bounds.
+    pub fn is_completely_net_flat_for_account(
+        &self,
+        account_id: Option<&AccountId>,
+    ) -> anyhow::Result<bool> {
+        if self
+            .inner
+            .borrow()
+            .mixed_position_owners
+            .values()
+            .any(|owner| account_id.is_none_or(|id| id == owner))
+        {
+            return Ok(false);
+        }
+        let cache = self.cache.borrow();
+        let mut nets = IndexMap::new();
+
+        for position in cache.positions_open(None, None, None, account_id, None) {
+            let total = nets.entry(position.instrument_id).or_insert(Decimal::ZERO);
+            *total = total
+                .checked_add(position.signed_decimal_qty())
+                .ok_or_else(|| anyhow::anyhow!("net position exceeds Decimal bounds"))?;
+        }
+        Ok(nets.values().all(Decimal::is_zero))
     }
 
     #[must_use]

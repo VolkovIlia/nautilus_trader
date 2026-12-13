@@ -729,34 +729,15 @@ impl PyPortfolio {
     ) -> PyResult<Decimal> {
         self.0
             .borrow()
-            .cache()
-            .borrow()
-            .positions_open(None, Some(instrument_id), None, account_id, None)
-            .iter()
-            .try_fold(Decimal::ZERO, |total, position| {
-                total
-                    .checked_add(position.signed_decimal_qty())
-                    .ok_or_else(|| to_pyruntime_err("net position exceeds Decimal bounds"))
-            })
+            .net_position_for_account(instrument_id, account_id)
+            .map_err(to_pyruntime_err)
     }
 
     fn is_completely_net_flat_for_account(&self, account_id: Option<&AccountId>) -> PyResult<bool> {
-        let portfolio = self.0.borrow();
-        let cache = portfolio.cache().borrow();
-        let mut net_positions: IndexMap<InstrumentId, Decimal> = IndexMap::new();
-
-        for position in cache.positions_open(None, None, None, account_id, None) {
-            let total = net_positions
-                .entry(position.instrument_id)
-                .or_insert(Decimal::ZERO);
-            *total = total
-                .checked_add(position.signed_decimal_qty())
-                .ok_or_else(|| to_pyruntime_err("net position exceeds Decimal bounds"))?;
-        }
-
-        Ok(net_positions
-            .values()
-            .all(|quantity| *quantity == Decimal::ZERO))
+        self.0
+            .borrow()
+            .is_completely_net_flat_for_account(account_id)
+            .map_err(to_pyruntime_err)
     }
 }
 

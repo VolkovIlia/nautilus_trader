@@ -7168,6 +7168,20 @@ mod tests {
             let account = AccountId::from("MOEX-001");
             {
                 let portfolio = engine.kernel.portfolio.borrow();
+                assert_eq!(portfolio.net_position(&instrument), Decimal::ONE);
+                assert!(portfolio.is_net_long(&instrument));
+                assert!(!portfolio.is_completely_net_flat());
+                assert_eq!(
+                    portfolio
+                        .net_position_for_account(&instrument, Some(&account))
+                        .unwrap(),
+                    Decimal::ONE
+                );
+                assert!(
+                    portfolio
+                        .is_completely_net_flat_for_account(Some(&AccountId::from("OTHER-001")))
+                        .unwrap()
+                );
                 let samples = portfolio.snapshots(&account);
                 assert_eq!(samples.len(), 2);
                 assert!(samples[0].is_registration);
@@ -7226,6 +7240,7 @@ mod tests {
                 assert_eq!(latest.total_equity, expected);
             }
             engine.reset().unwrap();
+            assert!(engine.kernel.portfolio.borrow().is_completely_net_flat());
             assert!(
                 engine
                     .kernel

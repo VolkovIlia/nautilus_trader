@@ -1135,6 +1135,7 @@ pub struct DatedMixedModule {
     initial: Ledger,
     state: RefCell<State>,
     runtime_cache: RefCell<Option<MixedRuntimeCache>>,
+    portfolio: RefCell<Option<Portfolio>>,
     published: Cell<usize>,
     publishing: Cell<bool>,
     #[cfg(unix)]
@@ -2070,6 +2071,7 @@ impl DatedMixedModule {
             state: RefCell::new(State::new(initial.clone())),
             initial,
             runtime_cache: RefCell::new(None),
+            portfolio: RefCell::new(None),
             published: Cell::new(0),
             publishing: Cell::new(false),
             #[cfg(unix)]
@@ -6506,7 +6508,10 @@ impl SimulationModule for DatedMixedModule {
                 "invalid fresh mixed schedule"
             );
         }
-        portfolio.register_mixed_snapshot_account(self.account)
+        portfolio.register_mixed_snapshot_account(self.account)?;
+        portfolio.sync_mixed_positions(self.account, &state.committed.projection)?;
+        *self.portfolio.borrow_mut() = Some(portfolio.clone_shallow());
+        Ok(())
     }
 
     fn open_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
@@ -6695,7 +6700,17 @@ impl SimulationModule for DatedMixedModule {
             state.failed = true;
             return Err(e.context("mixed wallet applied but order mirror failed; reset required"));
         }
+        let changed = state.committed.projection.revision() != pending.projection.revision();
         state.committed = pending;
+
+        if changed
+            && let Some(portfolio) = self.portfolio.borrow().as_ref()
+            && let Err(e) =
+                portfolio.sync_mixed_positions(self.account, &state.committed.projection)
+        {
+            state.failed = true;
+            return Err(e.context("mixed position sync failed after wallet acknowledgement"));
+        }
         // The native wallet and mirror have already acknowledged the change.
         // On persistence failure stop the replay; never roll back only one owner.
         #[cfg(unix)]
@@ -6751,6 +6766,7 @@ impl SimulationModule for DatedMixedModule {
                 .is_none_or(|(_, head)| head.is_none()),
             "checkpointed mixed replay requires a fresh module and directory"
         );
+        self.portfolio.borrow_mut().take();
         *self.state.borrow_mut() = State::new(self.initial.clone());
         self.published.set(0);
         self.publishing.set(false);
@@ -6772,6 +6788,20 @@ mod tests {
     use nautilus_portfolio::futures::{FuturesFxMark, FuturesMark};
 
     use super::*;
+
+    fn position_portfolio(account: AccountId, now: u64) -> Portfolio {
+        use nautilus_common::clock::VirtualClock;
+
+        let clock = VirtualClock::new();
+        clock.set_time(now.into());
+        let portfolio = Portfolio::new(
+            Rc::new(RefCell::new(clock)),
+            Rc::new(RefCell::new(Cache::new(None, None))),
+            None,
+        );
+        portfolio.register_mixed_snapshot_account(account).unwrap();
+        portfolio
+    }
 
     #[rstest::rstest]
     fn mixed_dividend_uses_settled_cutoff_and_survives_sale() {
@@ -8819,6 +8849,21 @@ mod tests {
             redeemed.projection.balance(currency),
             Some(money(519).amount_nanos)
         );
+        let portfolio = position_portfolio(module.account, 8);
+        portfolio
+            .sync_mixed_positions(module.account, &amortized.projection)
+            .unwrap();
+        assert_eq!(portfolio.net_position(&instrument), Decimal::from(2));
+        portfolio
+            .sync_mixed_positions(module.account, &redeemed.projection)
+            .unwrap();
+        assert!(portfolio.is_net_flat(&instrument));
+        assert!(
+            portfolio
+                .sync_mixed_positions(module.account, &amortized.projection)
+                .is_err()
+        );
+        assert!(portfolio.is_completely_net_flat());
         assert!(redeemed.expired.contains(&instrument));
         let repeated = module.stage(&amortized, 8_u64.into()).unwrap();
         assert_eq!(
@@ -9594,6 +9639,21 @@ mod tests {
         );
         assert_eq!(module.next_boundary(&sold), Some(8_u64.into()));
         let recovered = module.stage(&sold, 8_u64.into()).unwrap();
+        let portfolio = position_portfolio(module.account, 6);
+        portfolio
+            .sync_mixed_positions(module.account, &opened.projection)
+            .unwrap();
+        assert_eq!(portfolio.net_position(&bond_id), Decimal::ONE);
+        assert!(
+            portfolio
+                .sync_mixed_positions(module.account, &recovered.projection)
+                .is_err()
+        );
+        assert_eq!(portfolio.net_position(&bond_id), Decimal::ONE);
+        portfolio
+            .sync_mixed_positions(module.account, &sold.projection)
+            .unwrap();
+        assert!(portfolio.is_net_flat(&bond_id));
         assert_eq!(
             recovered.projection.balance(currency),
             Some(money(306).amount_nanos)
@@ -9781,6 +9841,21 @@ mod tests {
         );
         assert_eq!(settled.projection.reserved_bond_cash(currency).unwrap(), 0);
         assert_eq!(settled.projection.revision(), 5);
+        let portfolio = position_portfolio(module.account, 8);
+
+        for (ledger, expected) in [(&no_aci, 0), (&partial, 1), (&filled, 2), (&settled, 2)] {
+            portfolio
+                .sync_mixed_positions(module.account, &ledger.projection)
+                .unwrap();
+            assert_eq!(portfolio.net_position(&instrument), Decimal::from(expected));
+            assert_eq!(portfolio.is_completely_net_flat(), expected == 0);
+        }
+        assert!(
+            portfolio
+                .sync_mixed_positions(module.account, &settled.projection)
+                .is_err()
+        );
+        assert_eq!(portfolio.net_position(&instrument), Decimal::from(2));
         assert!(module.next_boundary(&settled).is_none());
     }
 

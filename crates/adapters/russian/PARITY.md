@@ -275,6 +275,16 @@ Between samples, `build_snapshot` returns no current valuation. Use
 the freshness budget set the stale flag and identify the affected
 instruments or currencies.
 
+A strategy can read `self.portfolio.net_position(instrument_id, account_id)`
+inside `on_order_filled`. The unfiltered call and long, short and flat checks
+use the same signed quantities. Rust exposes `Portfolio::net_position` and
+`Portfolio::net_position_for_account`. Quantity changes become visible on
+acknowledgement of the financial wallet, before order notifications and
+independently of scheduled valuation. A pending bond purchase increases
+exposure and a sale reduces it while cash and legal title remain subject to
+settlement. Recovery restores the committed quantities before strategy
+startup. This integration does not create generic cache position cycles.
+
 Ending equity includes marked assets, pending settlement, claims and FX.
 Native balances and margin locks stay separate. The analyzer counts
 translated foreign cash once and keeps other venues' balances in their
