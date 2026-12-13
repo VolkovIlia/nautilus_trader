@@ -248,3 +248,49 @@ fn test_submit_orders_reject_invalid_notional_limit(mut engine: RiskEngine) {
         );
     }
 }
+
+#[rstest]
+#[case(TradingState::Active, TradingState::Reducing)]
+#[case(TradingState::Halted, TradingState::Halted)]
+fn test_dated_checkpoint_keeps_stricter_limits(
+    mut engine: RiskEngine,
+    #[case] initial: TradingState,
+    #[case] expected: TradingState,
+) {
+    let stock = InstrumentId::from("STOCK.MOEX");
+    let bond = InstrumentId::from("BOND.MOEX");
+    engine.trading_state = TradingState::Reducing;
+    engine.set_max_notional_per_order(stock, dec!(100));
+    engine.set_max_notional_per_order(bond, dec!(50));
+    assert!(engine.throttler_submit.try_reserve(2));
+    assert!(engine.dated_checkpoint(1).is_err());
+    let saved = engine.dated_checkpoint(2).unwrap();
+
+    engine.reset();
+    engine.trading_state = initial;
+    engine.set_max_notional_per_order(stock, dec!(90));
+    engine.set_max_notional_per_order(bond, dec!(60));
+    let admitted = [UnixNanos::from(0_u64); 2];
+    let mut invalid = saved.clone();
+    invalid.max_order_submit = RateLimit::new(1, nautilus_core::DurationNanos::from_secs(1));
+    assert!(
+        engine
+            .restore_dated_checkpoint(Some(&invalid), &admitted)
+            .is_err()
+    );
+    assert!(
+        engine
+            .restore_dated_checkpoint(Some(&saved), &admitted[..1])
+            .is_err()
+    );
+    assert_eq!(engine.trading_state(), initial);
+    assert_eq!(engine.throttler_submit.sent_count(), 0);
+    engine
+        .restore_dated_checkpoint(Some(&saved), &admitted)
+        .unwrap();
+    assert_eq!(engine.trading_state(), expected);
+    assert_eq!(engine.max_notional_per_order()[&stock], dec!(90));
+    assert_eq!(engine.max_notional_per_order()[&bond], dec!(50));
+    assert!(engine.throttler_submit.try_reserve(98));
+    assert!(!engine.throttler_submit.try_reserve(1));
+}

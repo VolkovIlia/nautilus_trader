@@ -43,6 +43,7 @@ use nautilus_common::{
         start_component, stop_component, with_component_registry,
     },
     enums::{ComponentState, ComponentTrigger, Environment},
+    factories::order::OrderFactory,
     logging::RECV,
     messages::execution::TradingCommand,
     msgbus,
@@ -88,7 +89,19 @@ type BacktestResetFn = fn(Ustr) -> anyhow::Result<()>;
 type ComponentStateLoadFn = fn(Ustr, PersistedComponentState) -> anyhow::Result<()>;
 type ComponentStateSaveFn = fn(Ustr) -> anyhow::Result<PersistedComponentState>;
 
+/// Native order generator state for one strategy at a backtest boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BacktestOrderCounts {
+    strategy_id: StrategyId,
+    client_orders: usize,
+    order_lists: usize,
+}
+
+type BacktestFactoryFn = fn(Ustr) -> anyhow::Result<Rc<RefCell<OrderFactory>>>;
+
 struct BacktestResetCallbacks {
+    factory: Option<BacktestFactoryFn>,
     check: Option<BacktestResetFn>,
     reset: BacktestResetFn,
 }
@@ -578,6 +591,12 @@ impl Trader {
         self.backtest_reset_callbacks.insert(
             ComponentId::from(strategy_id),
             BacktestResetCallbacks {
+                factory: Some(|id| {
+                    let Some(entry) = ActorEntry::<T>::find(&id) else {
+                        anyhow::bail!("Strategy {id} not found for order factory checkpoint");
+                    };
+                    Ok(entry.step(|strategy| strategy.order_factory_rc())?)
+                }),
                 check: Some(Self::check_backtest_strategy_reset::<T>),
                 reset: Self::reset_backtest_strategy::<T>,
             },
@@ -881,6 +900,7 @@ impl Trader {
             ComponentId::from(exec_algorithm_id),
             BacktestResetCallbacks {
                 check: None,
+                factory: None,
                 reset: Self::reset_backtest_exec_algorithm::<T>,
             },
         );
@@ -1915,6 +1935,80 @@ impl Trader {
         } else {
             anyhow::bail!("Failed to save component state: {}", errors.join("; "))
         }
+    }
+
+    fn backtest_order_factory(&self, id: StrategyId) -> anyhow::Result<Rc<RefCell<OrderFactory>>> {
+        let factory = self
+            .backtest_reset_callbacks
+            .get(&ComponentId::from(id))
+            .and_then(|callbacks| callbacks.factory)
+            .ok_or_else(|| anyhow::anyhow!("Missing order factory callback for {id}"))?;
+        factory(id.inner())
+    }
+
+    /// Capture strategy factory counters, including IDs generated but never submitted.
+    ///
+    /// # Errors
+    /// Returns an error if a registered strategy or its factory is unavailable.
+    pub fn backtest_order_counts(&self) -> anyhow::Result<Vec<BacktestOrderCounts>> {
+        self.strategy_ids
+            .iter()
+            .map(|&id| {
+                let factory = self.backtest_order_factory(id)?;
+                let factory = factory.try_borrow()?;
+                Ok(BacktestOrderCounts {
+                    strategy_id: id,
+                    client_orders: factory.client_order_id_count(),
+                    order_lists: factory.order_list_id_count(),
+                })
+            })
+            .collect()
+    }
+
+    /// Restore native counters into fresh factories before strategy load and startup.
+    ///
+    /// # Errors
+    /// Returns an error if it encounters conflicting registrations, borrowed or used factories,
+    /// or counters without space for the next ID.
+    pub fn restore_backtest_order_counts(
+        &self,
+        saved: &[BacktestOrderCounts],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.is_running()
+                && self
+                    .strategy_ids
+                    .iter()
+                    .copied()
+                    .eq(saved.iter().map(|s| s.strategy_id)),
+            "backtest order factory registration mismatch"
+        );
+        let factories = saved
+            .iter()
+            .map(|s| self.backtest_order_factory(s.strategy_id))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut guards = factories
+            .iter()
+            .map(|factory| factory.try_borrow_mut())
+            .collect::<Result<Vec<_>, _>>()?;
+        anyhow::ensure!(
+            guards
+                .iter()
+                .zip(saved)
+                .all(|(factory, state)| factory.trader_id() == self.trader_id
+                    && factory.strategy_id() == state.strategy_id
+                    && factory.client_order_id_count() == 0
+                    && factory.order_list_id_count() == 0
+                    && state.client_orders < usize::MAX
+                    && state.order_lists < usize::MAX),
+            "invalid backtest order factory state"
+        );
+
+        for (factory, state) in guards.iter_mut().zip(saved) {
+            factory.set_client_order_id_count(state.client_orders);
+            factory.set_order_list_id_count(state.order_lists);
+        }
+        Ok(())
     }
 
     /// Capture explicit strategy-owned state without requiring a cache database.
@@ -6388,6 +6482,49 @@ class StateComponent:
         // Deregistration is exact: an unrelated component sharing the registry survives
         assert!(get_component(&retained_id.inner()).is_some());
         assert!(actor_exists(&retained_id.inner()));
+    }
+
+    #[rstest]
+    fn test_backtest_order_counts_validate_all_factories_before_restore() {
+        let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
+            create_trader_components();
+        let mut trader = Trader::new(
+            TraderId::test_default(),
+            UUID4::new(),
+            Environment::Backtest,
+            clock_factory,
+            cache,
+            portfolio,
+        );
+        let ids = [StrategyId::from("Alpha-001"), StrategyId::from("Beta-002")];
+
+        for (index, id) in ids.iter().enumerate() {
+            trader
+                .add_strategy(TestStrategy::new(StrategyConfig {
+                    strategy_id: Some(*id),
+                    ..Default::default()
+                }))
+                .unwrap();
+            let factory = trader.backtest_order_factory(*id).unwrap();
+            let mut factory = factory.borrow_mut();
+            factory.set_client_order_id_count(index + 3);
+            factory.set_order_list_id_count(index + 7);
+        }
+        let counts = trader.backtest_order_counts().unwrap();
+        trader.reset_backtest_state().unwrap();
+        let empty = trader.backtest_order_counts().unwrap();
+        let mut bad = counts.clone();
+        bad[1].client_orders = usize::MAX;
+        assert!(trader.restore_backtest_order_counts(&bad).is_err());
+        assert_eq!(trader.backtest_order_counts().unwrap(), empty);
+        let second = trader.backtest_order_factory(ids[1]).unwrap();
+        let lock = second.borrow();
+        assert!(trader.restore_backtest_order_counts(&counts).is_err());
+        drop(lock);
+        assert_eq!(trader.backtest_order_counts().unwrap(), empty);
+        trader.restore_backtest_order_counts(&counts).unwrap();
+        assert_eq!(trader.backtest_order_counts().unwrap(), counts);
+        assert!(trader.restore_backtest_order_counts(&counts).is_err());
     }
 
     #[rstest]

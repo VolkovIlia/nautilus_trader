@@ -309,7 +309,22 @@ Individual closed-trade statistics still require native position cycles.
 Recovery reinstates the committed sample history before strategy startup
 without sending past events again. Reset clears that history.
 
-Choose a scheduled timestamp after settlement for capture. An unreached
+Capture at a scheduled boundary after due settlement and notification
+delivery. Working and partially filled GTD orders can remain open.
+Recovery reconciles their scoped order and position identifiers, original
+instructions, event histories and remaining quantities with reservations.
+Only future fills trigger new callbacks.
+
+Version 2 saves order and order-list generator counts per strategy, including
+unused IDs. It restores these before the strategy load hook. The native
+risk engine rebuilds the rolling submission window from accepted orders.
+Keep the same submission rate on restart. The stricter trading state and
+lower per-instrument notional limits apply if the new configuration differs.
+Version 1 lacks generator counters and risk settings. Its admission history
+still counts against the configured rate. Use a new capture before relying
+on deterministic ID continuity or restoration of dynamic limits.
+
+An unreached
 timestamp returns `None`. Persist the checkpoint bytes and retain the digest,
 revision and timestamp independently. For a fresh node use the same replay,
 inventory, trader and strategy ID, set `start` to the captured timestamp,

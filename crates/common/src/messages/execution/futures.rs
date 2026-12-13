@@ -23,7 +23,7 @@ use nautilus_model::{
         CashOrderIntent, ExactMoney, FuturesOrderIntent, PositionTreatment, QuoteConvention, Side,
         TermsBook, VariationFormula,
     },
-    identifiers::{ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId},
+    identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId},
 };
 
 use super::{CancelOrder, SubmitOrder};
@@ -37,7 +37,15 @@ pub struct FuturesCommandLane {
 }
 
 impl FuturesCommandLane {
-    fn order_key(&self, instrument: InstrumentId, id: ClientOrderId) -> anyhow::Result<String> {
+    /// Return the scoped order key used by native mixed and futures reservations.
+    ///
+    /// # Errors
+    /// Returns an error if the identity cannot be encoded within the lane limit.
+    pub fn financial_order_id(
+        &self,
+        instrument: InstrumentId,
+        id: ClientOrderId,
+    ) -> anyhow::Result<String> {
         let key = serde_json::to_string(&(
             self.trader_id,
             self.strategy_id,
@@ -47,6 +55,29 @@ impl FuturesCommandLane {
         ))?;
         anyhow::ensure!(key.len() <= 480, "futures order identity too long");
         Ok(key)
+    }
+
+    /// Return the scoped position key used by native mixed and futures reservations.
+    ///
+    /// # Errors
+    /// Returns an error if the identity cannot be encoded within the lane limit.
+    pub fn financial_position_id(
+        &self,
+        instrument: InstrumentId,
+        position: PositionId,
+    ) -> anyhow::Result<String> {
+        let position_id = serde_json::to_string(&(
+            self.trader_id,
+            self.strategy_id,
+            self.client_id,
+            instrument,
+            position,
+        ))?;
+        anyhow::ensure!(
+            position_id.len() <= 480,
+            "futures position identity too long"
+        );
+        Ok(position_id)
     }
 
     /// Translate a native explicit-position GTD limit instruction. No defaults
@@ -181,24 +212,14 @@ impl FuturesCommandLane {
         let position = command
             .position_id
             .context("explicit futures position cycle required")?;
-        let position_id = serde_json::to_string(&(
-            self.trader_id,
-            self.strategy_id,
-            self.client_id,
-            command.instrument_id,
-            position,
-        ))?;
-        anyhow::ensure!(
-            position_id.len() <= 480,
-            "futures position identity too long"
-        );
+        let position_id = self.financial_position_id(command.instrument_id, position)?;
         let terms = book.resolve(command.instrument_id, now, now)?;
         anyhow::ensure!(
             terms.money.currency == fee_bound.currency && fee_bound.amount_nanos >= 0,
             "invalid dated limit fee ceiling"
         );
         Ok(FuturesOrderIntent {
-            id: self.order_key(command.instrument_id, command.client_order_id)?,
+            id: self.financial_order_id(command.instrument_id, command.client_order_id)?,
             position_id,
             instrument: command.instrument_id,
             terms_id: terms.id.clone(),
@@ -230,6 +251,6 @@ impl FuturesCommandLane {
                 && command.params.is_none(),
             "invalid futures cancellation identity or clock"
         );
-        self.order_key(command.instrument_id, command.client_order_id)
+        self.financial_order_id(command.instrument_id, command.client_order_id)
     }
 }

@@ -376,6 +376,40 @@ where
         (self.output_send)(msg);
     }
 
+    /// Rebuild a fresh reservation-only throttler from chronological admissions.
+    /// No output or timer is triggered. Rejected requests do not consume capacity.
+    ///
+    /// # Errors
+    /// Returns an error if it encounters an occupied throttler, unordered or future timestamps,
+    /// or a history exceeding the configured rolling window.
+    pub fn restore_reservations(&mut self, admitted: &[UnixNanos]) -> anyhow::Result<()> {
+        let now = self.clock.borrow().timestamp_ns();
+        let limit = self.limit();
+        let interval = self.interval_ns();
+        anyhow::ensure!(
+            self.recv_count == 0
+                && self.sent_count == 0
+                && self.timestamps.is_empty()
+                && self.buffer.is_empty()
+                && !self.is_limiting,
+            "reservation recovery requires a fresh throttler"
+        );
+        anyhow::ensure!(
+            admitted.is_sorted()
+                && admitted.last().is_none_or(|ts| *ts <= now)
+                && admitted
+                    .iter()
+                    .zip(admitted.iter().skip(limit))
+                    .all(|(first, next)| next.saturating_duration_since(*first) >= interval),
+            "invalid admission history for throttler window"
+        );
+        self.timestamps
+            .extend(admitted.iter().rev().take(limit).copied());
+        self.recv_count = admitted.len();
+        self.sent_count = admitted.len();
+        Ok(())
+    }
+
     /// Reserves capacity for `count` messages without sending callbacks.
     ///
     /// Returns `false` when the current window cannot accept all messages. No partial
@@ -886,6 +920,31 @@ mod tests {
         assert_eq!(throttler.used(), 0.6);
         assert_eq!(throttler.recv_count, 3);
         assert_eq!(throttler.sent_count, 3);
+    }
+
+    #[rstest]
+    fn test_restore_reservations_preserves_rolling_boundary(
+        test_throttler_buffered: TestThrottler,
+    ) {
+        let clock = &test_throttler_buffered.clock;
+        clock.borrow().set_time(11_u64.into());
+        let throttler = test_throttler_buffered.get_throttler();
+
+        for invalid in [vec![2_u64, 1], vec![12], vec![2, 3, 4, 5, 6, 11]] {
+            let history = invalid.into_iter().map(UnixNanos::from).collect::<Vec<_>>();
+            assert!(throttler.restore_reservations(&history).is_err());
+            assert_eq!(throttler.sent_count(), 0);
+        }
+        let history = [1_u64, 2, 2, 3, 4, 11].map(UnixNanos::from);
+        throttler.restore_reservations(&history).unwrap();
+        assert_eq!(throttler.sent_count(), 6);
+        assert!(throttler.restore_reservations(&[]).is_err());
+        assert_eq!(throttler.delta_next(), DurationNanos::new(1));
+        assert_eq!(timer_count_with_prefix(throttler, "buffer_timer"), 0);
+        assert!(!throttler.try_reserve(1));
+        clock.borrow().set_time(12_u64.into());
+        assert!(throttler.try_reserve(2));
+        assert!(!throttler.try_reserve(1));
     }
 
     #[rstest]

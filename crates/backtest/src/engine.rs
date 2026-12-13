@@ -67,7 +67,11 @@ use nautilus_model::{
 };
 use nautilus_portfolio::portfolio::is_snapshot_timer;
 use nautilus_risk::engine::RiskEngine;
-use nautilus_system::{config::NautilusKernelConfig, kernel::NautilusKernel, trader::Trader};
+use nautilus_system::{
+    config::NautilusKernelConfig,
+    kernel::NautilusKernel,
+    trader::{BacktestOrderCounts, Trader},
+};
 use nautilus_trading::{
     ExecutionAlgorithm, ExecutionAlgorithmNative,
     strategy::{Strategy, StrategyNative},
@@ -103,6 +107,20 @@ struct MixedStrategyCheckpoint {
     runtime: Vec<u8>,
     runtime_digest: String,
     strategies: MixedStrategyMemory,
+    #[serde(default)]
+    order_counts: Option<Vec<BacktestOrderCounts>>,
+}
+
+impl MixedStrategyCheckpoint {
+    fn validate(&self, at: UnixNanos, revision: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!((self.version, &self.order_counts), (1, None) | (2, Some(_)))
+                && self.at == at
+                && self.revision == revision,
+            "mixed strategy checkpoint metadata mismatch"
+        );
+        Ok(())
+    }
 }
 
 /// Explicit strategy-side handle for an isolated dated futures venue.
@@ -837,9 +855,11 @@ impl BacktestEngine {
             venue.borrow().contains_module(&handle),
             "mixed runtime module not installed"
         );
-        let ids = runtime
-            .module
-            .attach_runtime_cache(self.kernel.cache.clone(), definitions)?;
+        let ids = runtime.module.attach_runtime_cache(
+            self.kernel.cache.clone(),
+            Rc::downgrade(&self.kernel.risk_engine),
+            definitions,
+        )?;
         self.kernel
             .portfolio
             .borrow()
@@ -917,7 +937,12 @@ impl BacktestEngine {
         let at = self.kernel.clock.try_borrow()?.timestamp_ns();
         let (bytes, digest) = runtime.capture_checkpoint()?;
         runtime.verify_checkpoint(&bytes, &digest, revision, at)?;
+        let counts = self.kernel.trader.try_borrow()?.backtest_order_counts()?;
         let strategies = Trader::capture_backtest_strategy_state(&self.kernel.trader)?;
+        anyhow::ensure!(
+            self.kernel.trader.try_borrow()?.backtest_order_counts()? == counts,
+            "strategy save callback changed order factory counters"
+        );
         anyhow::ensure!(
             data_cmd_queue_is_empty() && trading_cmd_queue_is_empty(),
             "strategy save callback queued commands"
@@ -928,7 +953,8 @@ impl BacktestEngine {
             "strategy save callback changed mixed runtime"
         );
         let package = MixedStrategyCheckpoint {
-            version: 1,
+            version: 2,
+            order_counts: Some(counts),
             at,
             revision,
             runtime: bytes,
@@ -970,10 +996,7 @@ impl BacktestEngine {
             "mixed strategy checkpoint size or digest mismatch"
         );
         let package: MixedStrategyCheckpoint = serde_json::from_slice(bytes)?;
-        anyhow::ensure!(
-            package.version == 1 && package.at == at && package.revision == revision,
-            "mixed strategy checkpoint metadata mismatch"
-        );
+        package.validate(at, revision)?;
         self.run_recovered_mixed_runtime_inner(
             runtime,
             &package.runtime,
@@ -982,7 +1005,7 @@ impl BacktestEngine {
             at,
             end,
             run_config_id,
-            Some(package.strategies),
+            Some((package.strategies, package.order_counts)),
         )
     }
 
@@ -999,7 +1022,7 @@ impl BacktestEngine {
         at: UnixNanos,
         end: UnixNanos,
         run_config_id: Option<String>,
-        strategy_memory: Option<MixedStrategyMemory>,
+        strategy_memory: Option<(MixedStrategyMemory, Option<Vec<BacktestOrderCounts>>)>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.run_id.is_none()
@@ -1019,7 +1042,7 @@ impl BacktestEngine {
             let ids = trader.strategy_ids();
             anyhow::ensure!(
                 match &strategy_memory {
-                    Some(states) => ids.iter().eq(states.iter().map(|(id, _)| id)),
+                    Some((states, _)) => ids.iter().eq(states.iter().map(|(id, _)| id)),
                     None => ids.is_empty(),
                 },
                 "mixed strategy recovery registration mismatch"
@@ -1072,7 +1095,14 @@ impl BacktestEngine {
                 }
                 engine.set_scheduled_module_timers(at)?;
 
-                if let Some(states) = strategy_memory {
+                if let Some((states, counts)) = strategy_memory {
+                    if let Some(counts) = counts {
+                        engine
+                            .kernel
+                            .trader
+                            .try_borrow()?
+                            .restore_backtest_order_counts(&counts)?;
+                    }
                     Trader::restore_backtest_strategy_state(&engine.kernel.trader, states)?;
                     anyhow::ensure!(
                         data_cmd_queue_is_empty() && trading_cmd_queue_is_empty(),
@@ -1282,10 +1312,7 @@ impl BacktestEngine {
             "mixed recovery input size or digest mismatch"
         );
         let package: MixedStrategyCheckpoint = serde_json::from_slice(bytes)?;
-        anyhow::ensure!(
-            package.version == 1 && package.at == at && package.revision == revision,
-            "mixed strategy checkpoint metadata mismatch"
-        );
+        package.validate(at, revision)?;
         anyhow::ensure!(
             self.run_id.is_none()
                 && self.venues.is_empty()
@@ -1320,7 +1347,7 @@ impl BacktestEngine {
                 at,
                 end,
                 None,
-                Some(package.strategies),
+                Some((package.strategies, package.order_counts)),
             )
         })();
 

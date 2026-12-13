@@ -1952,6 +1952,7 @@ mod model_tests {
             futures::FuturesMark,
             mixed::{MixedAccountSnapshot, MixedMark},
         };
+        use nautilus_risk::engine::config::RiskEngineConfig;
         use nautilus_trading::python::strategy::PyStrategy;
         use rust_decimal::Decimal;
 
@@ -2528,6 +2529,35 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
                     py.get_type::<crate::config::BacktestRunConfig>(),
                 )
                 .unwrap();
+            let mut working = config.clone();
+            working
+                .historical
+                .actions
+                .push(MixedReplayAction::MarketDelta(OrderBookDelta::new(
+                    stock,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Sell, Price::from("99"), Quantity::from(1), 2),
+                    0,
+                    2,
+                    5_u64.into(),
+                    5_u64.into(),
+                )));
+            globals
+                .set_item("working_json", serde_json::to_string(&working).unwrap())
+                .unwrap();
+            globals
+                .set_item(
+                    "BacktestEngineConfig",
+                    py.get_type::<BacktestEngineConfig>(),
+                )
+                .unwrap();
+            globals
+                .set_item("RiskEngineConfig", py.get_type::<RiskEngineConfig>())
+                .unwrap();
+            globals
+                .set_item("new_cycle", PositionId::from("MIX-P-NEW"))
+                .unwrap();
+            globals.set_item("two", Quantity::from(2)).unwrap();
             globals.set_item("config_json", &config_json).unwrap();
             globals.set_item("expected", wire.to_string()).unwrap();
             globals.set_item("expected_fills", fills).unwrap();
@@ -2593,6 +2623,67 @@ else:
     raise AssertionError("corrupt checkpoint accepted")
 finally:
     node.dispose()
+
+class WorkingStrategy(MixedStrategy):
+    def on_start(self):
+        super().on_start()
+        self.fill_quantities = []
+        self.fill_pnls = []
+        self.denials = []
+        self.clock.set_time_alert_ns("extra", 5)
+
+    def on_order_denied(self, event):
+        self.denials.append(str(event.reason))
+
+    def on_time_event(self, event):
+        if event.name == "extra":
+            order = self.order_factory.limit(instruments[0], buy, quantity, prices[0],
+                time_in_force=gtd, expire_time=7)
+            self.extra_id = str(order.client_order_id)
+            self.submit_order(order, position_id=new_cycle)
+            return
+        # Exercise a gap between generated IDs and actual submissions.
+        self.order_factory.limit(instruments[0], buy, quantity, prices[0], time_in_force=gtd, expire_time=7)
+        for i, (instrument, position, price) in enumerate(zip(instruments, positions, prices)):
+            order = self.order_factory.limit(instrument, buy, two if i == 0 else quantity, price,
+                time_in_force=gtd, expire_time=7)
+            self.submit_order(order, position_id=position)
+
+def run_working(name, start, capacity, **kwargs):
+    config = BacktestRunConfig(
+        id=name, venues=[], data=[], start=start, end=10, raise_exception=True,
+        engine=BacktestEngineConfig(risk_engine=RiskEngineConfig(max_order_submit_rate=f"{capacity}/00:00:01")),
+        mixed_strategy=(working_json, definitions), dispose_on_completion=False, **kwargs,
+    )
+    node = BacktestNode([config])
+    node.build()
+    strategy = WorkingStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+    node.add_strategy(name, strategy)
+    result, = node.run()
+    assert len(strategy.accepted) == capacity
+    assert len(strategy.fills) == len(set(strategy.fills)) == 5
+    if capacity == 4:
+        assert len(strategy.denials) == 1 and "exceeded mixed submission rate" in strategy.denials[0], strategy.denials
+    else:
+        assert not strategy.denials
+    assert strategy.fill_quantities[-1] == 2
+    assert strategy.portfolio.net_position(instruments[0]) == 2
+    return node, strategy, json.loads(result.summary["mixed_run_reports_json"])
+
+for boundary, opening, remaining, capacity in ((3, [0] * 4, 5, 4), (4, [1] * 4, 1, 5), (4, [1] * 4, 1, 4)):
+    node, initial, baseline = run_working("active", 1, capacity, mixed_checkpoint_at=boundary)
+    saved, fingerprint = node.take_mixed_strategy_checkpoint("active")
+    revision = json.loads(saved)["revision"]
+    node.dispose()
+    node, resumed, replayed = run_working("continued", boundary, capacity,
+        mixed_resume=(saved, fingerprint, revision))
+    assert resumed.opening_quantities == opening
+    assert len(resumed.fill_quantities) == remaining
+    assert resumed.extra_id == initial.extra_id
+    assert resumed.fills == initial.fills
+    assert replayed == baseline
+    node.dispose()
+
 "#
                 ),
                 Some(&globals),

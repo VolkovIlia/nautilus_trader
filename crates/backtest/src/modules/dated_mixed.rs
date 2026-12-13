@@ -60,7 +60,7 @@ use nautilus_portfolio::{
     mixed::{MixedAccountSnapshot, MixedMark, value_account},
     mixed_performance::MixedPerformance,
 };
-use nautilus_risk::engine::RiskEngine;
+use nautilus_risk::engine::{DatedRiskCheckpoint, RiskEngine};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Serialize};
 
@@ -1053,6 +1053,61 @@ struct Ledger {
     margin_calls: Vec<MixedMarginCall>,
     fx_margin_clock: Option<UnixNanos>,
 }
+
+// The original intent retains the submitted quantity. Only the financial
+// reservation shrinks as executions arrive.
+fn validate_remaining_reservation(
+    ledger: &Ledger,
+    intent: &FuturesOrderIntent,
+    leaves: Decimal,
+) -> anyhow::Result<()> {
+    let key = &intent.id;
+    let valid = match (
+        ledger.orders.order(key),
+        ledger.orders.cash_order(key),
+        ledger.projection.reserved_bond_order(key),
+    ) {
+        (Some(order), None, None) => {
+            order.instrument == intent.instrument
+                && order.position_id == intent.position_id
+                && order.side == intent.side
+                && order.quantity == leaves
+                && order.limit == intent.limit
+                && order.expires_at == intent.expires_at
+                && order.formula == intent.formula
+                && order.terms_id == intent.terms_id
+        }
+        (None, Some(order), None) => {
+            order.instrument == intent.instrument
+                && order.position_id == intent.position_id
+                && order.side == intent.side
+                && order.quantity == leaves
+                && order.limit == intent.limit
+                && order.expires_at == intent.expires_at
+                && order.terms_id == intent.terms_id
+        }
+        (None, None, Some(order)) => {
+            order.limit.instrument == intent.instrument
+                && order.position_id == intent.position_id
+                && order.delta
+                    == if intent.side == Side::Buy {
+                        leaves
+                    } else {
+                        -leaves
+                    }
+                && order.limit.clean_percent == intent.limit
+                && order.expires_at == Some(intent.expires_at)
+                && order.limit.terms_id == intent.terms_id
+        }
+        _ => false,
+    };
+    anyhow::ensure!(
+        leaves > Decimal::ZERO && valid,
+        "mixed order differs from remaining reservation"
+    );
+    Ok(())
+}
+
 /// Authenticated recovery material for the financial and market owners at
 /// one completed simulation boundary. This is not a strategy/process image.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1091,9 +1146,16 @@ struct MixedRuntimeCheckpoint {
     revision: u64,
     at: UnixNanos,
     orders: Vec<MixedOrderMirrorCheckpoint>,
+    #[serde(default)]
+    risk: Option<DatedRiskCheckpoint>,
 }
 
-type MixedRuntimeCache = (Rc<RefCell<Cache>>, Vec<InstrumentId>);
+#[derive(Debug)]
+struct MixedRuntimeCache {
+    cache: Rc<RefCell<Cache>>,
+    ids: Vec<InstrumentId>,
+    risk: std::rc::Weak<RefCell<RiskEngine>>,
+}
 
 /// Local pointer to a complete scripted simulation checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2510,13 +2572,22 @@ impl DatedMixedModule {
             "mixed runtime has unpublished notifications"
         );
         let mirror = self.runtime_cache.borrow();
-        let (cache, ids) = mirror.as_ref().context("missing mixed runtime cache")?;
+        let MixedRuntimeCache { cache, ids, risk } =
+            mirror.as_ref().context("missing mixed runtime cache")?;
         let orders = cache
             .try_borrow()?
             .capture_mixed_order_mirrors(self.account, ids)?;
         self.validate_runtime_mirrors(&state.committed, &orders)?;
+        let admitted = state
+            .committed
+            .notifications
+            .iter()
+            .filter(|n| matches!(n.event, OrderEventAny::Accepted(_)))
+            .count();
+        let risk = risk.upgrade().context("missing mixed risk engine")?;
         let package = MixedRuntimeCheckpoint {
-            version: 1,
+            version: 2,
+            risk: Some(risk.try_borrow()?.dated_checkpoint(admitted)?),
             core,
             core_digest,
             revision: state.committed.projection.revision(),
@@ -2539,33 +2610,69 @@ impl DatedMixedModule {
     ) -> anyhow::Result<()> {
         use nautilus_model::orders::OrderAny;
         let mut active = BTreeSet::new();
-        let mut seen = BTreeSet::new();
+        let mut histories = BTreeMap::new();
+
+        for notification in &ledger.notifications {
+            histories
+                .entry(notification.event.client_order_id())
+                .or_insert_with(Vec::new)
+                .push(&notification.event);
+        }
 
         for mirror in mirrors {
             let order = OrderAny::from_events(mirror.events.clone())?;
-            let id = order.client_order_id().to_string();
+            let id = order.client_order_id();
+            let history = histories
+                .remove(&id)
+                .context("unknown or duplicate mixed order mirror")?;
             anyhow::ensure!(
-                seen.insert(id.clone())
-                    && order.account_id() == Some(self.account)
-                    && self.market_instruments.contains(&order.instrument_id()),
-                "mixed runtime mirror identity mismatch"
+                order.account_id() == Some(self.account)
+                    && self.market_instruments.contains(&order.instrument_id())
+                    && mirror.events.iter().skip(1).eq(history),
+                "mixed runtime mirror identity or history mismatch"
             );
 
             if !order.is_closed() {
+                let owner = FuturesCommandLane {
+                    trader_id: order.trader_id(),
+                    strategy_id: order.strategy_id(),
+                    client_id: mirror.client_id,
+                };
+                let key = owner.financial_order_id(order.instrument_id(), id)?;
+                let position = mirror
+                    .position_id
+                    .context("missing mixed mirror position")?;
+                let cycle = owner.financial_position_id(order.instrument_id(), position)?;
                 let intent = ledger
                     .runtime_orders
-                    .get(&id)
+                    .get(&key)
                     .context("missing active runtime reservation")?;
+                let side = match order.order_side() {
+                    OrderSide::Buy => Side::Buy,
+                    OrderSide::Sell => Side::Sell,
+                };
                 anyhow::ensure!(
-                    intent.instrument == order.instrument_id(),
-                    "mixed runtime instrument mismatch"
+                    intent.instrument == order.instrument_id()
+                        && intent.position_id == cycle
+                        && intent.side == side
+                        && intent.quantity == order.quantity().as_decimal()
+                        && order
+                            .price()
+                            .is_some_and(|price| price.as_decimal() == intent.limit)
+                        && order.expire_time() == Some(intent.expires_at)
+                        && matches!(
+                            order.status(),
+                            OrderStatus::Accepted | OrderStatus::PartiallyFilled
+                        ),
+                    "mixed runtime order differs from accepted intent"
                 );
-                active.insert(id);
+                validate_remaining_reservation(ledger, intent, order.leaves_qty().as_decimal())?;
+                active.insert(key);
             }
         }
         anyhow::ensure!(
-            active.iter().eq(ledger.runtime_orders.keys()),
-            "mixed runtime active mirror set differs from reservations"
+            histories.is_empty() && active.iter().eq(ledger.runtime_orders.keys()),
+            "mixed runtime mirrors differ from recorded orders"
         );
         Ok(())
     }
@@ -2604,7 +2711,9 @@ impl DatedMixedModule {
         );
         let package: MixedRuntimeCheckpoint = serde_json::from_slice(bytes)?;
         anyhow::ensure!(
-            package.version == 1 && package.revision == revision && package.at == at,
+            matches!((package.version, &package.risk), (1, None) | (2, Some(_)))
+                && package.revision == revision
+                && package.at == at,
             "mixed runtime checkpoint metadata mismatch"
         );
         let (ledger, samples, next_sample, published) =
@@ -2695,7 +2804,8 @@ impl DatedMixedModule {
             "fresh recovery writer required"
         );
         let mirror = self.runtime_cache.try_borrow()?;
-        let (cache, ids) = mirror.as_ref().context("missing mixed runtime cache")?;
+        let MixedRuntimeCache { cache, ids, risk } =
+            mirror.as_ref().context("missing mixed runtime cache")?;
         let mut cache = cache.try_borrow_mut()?;
         {
             let account = cache
@@ -2733,6 +2843,17 @@ impl DatedMixedModule {
                 "recovered mixed wallet does not match checkpoint"
             );
         }
+        let admitted: Vec<_> = ledger
+            .notifications
+            .iter()
+            .filter_map(|n| match &n.event {
+                OrderEventAny::Accepted(event) => Some(event.ts_event),
+                _ => None,
+            })
+            .collect();
+        let risk = risk.upgrade().context("missing mixed risk engine")?;
+        risk.try_borrow_mut()?
+            .restore_dated_checkpoint(package.risk.as_ref(), &admitted)?;
         cache.restore_mixed_order_mirrors(self.account, ids, &package.orders)?;
         state.committed = ledger;
         state.samples = samples;
@@ -3260,6 +3381,7 @@ impl DatedMixedModule {
     pub(crate) fn attach_runtime_cache(
         &self,
         cache: Rc<RefCell<Cache>>,
+        risk: std::rc::Weak<RefCell<RiskEngine>>,
         definitions: Vec<InstrumentAny>,
     ) -> anyhow::Result<Vec<InstrumentId>> {
         anyhow::ensure!(
@@ -3368,7 +3490,11 @@ impl DatedMixedModule {
                 "mixed runtime cache not isolated"
             );
         }
-        *self.runtime_cache.borrow_mut() = Some((cache, ids.clone()));
+        *self.runtime_cache.borrow_mut() = Some(MixedRuntimeCache {
+            cache,
+            ids: ids.clone(),
+            risk,
+        });
         Ok(ids)
     }
 
@@ -3404,7 +3530,7 @@ impl DatedMixedModule {
 
     fn mirror_pending(&self, prior: &Ledger, next: &Ledger, apply: bool) -> anyhow::Result<()> {
         let mirror = self.runtime_cache.borrow();
-        let Some((cache, ids)) = mirror.as_ref() else {
+        let Some(MixedRuntimeCache { cache, ids, .. }) = mirror.as_ref() else {
             return Ok(());
         };
         let events: Vec<OrderEventAny> = next
@@ -3550,7 +3676,7 @@ impl DatedMixedModule {
             "mixed runtime order expiry exceeds replay or contract end"
         );
         let mirror = self.runtime_cache.borrow();
-        if let Some((cache, ids)) = mirror.as_ref() {
+        if let Some(MixedRuntimeCache { cache, ids, .. }) = mirror.as_ref() {
             let cache = cache.try_borrow()?;
             let cached = cache
                 .order_owned(&command.client_order_id)
@@ -3737,7 +3863,7 @@ impl DatedMixedModule {
             );
             self.observe(&mut next, &id, at, Transition::Accepted)?;
         }
-        let allowed = mirror.as_ref().map(|(_, ids)| ids.as_slice());
+        let allowed = mirror.as_ref().map(|mirror| mirror.ids.as_slice());
         let update = self.wallet_update(&state.committed, &mut next, at)?;
         risk.admit_mixed_runtime_order(
             self.account,
@@ -3767,7 +3893,7 @@ impl DatedMixedModule {
             .context("mixed state is borrowed")?;
         self.check_runtime(&state, command.instrument_id, at)?;
         let mirror = self.runtime_cache.borrow();
-        if let Some((cache, ids)) = mirror.as_ref() {
+        if let Some(MixedRuntimeCache { cache, ids, .. }) = mirror.as_ref() {
             let cache = cache.try_borrow()?;
             let order = cache
                 .order_owned(&command.client_order_id)
@@ -5848,7 +5974,7 @@ impl DatedMixedModule {
     ) -> anyhow::Result<()> {
         let terms = self.book.resolve(split.instrument, at, at)?;
 
-        if let Some((cache, _)) = self.runtime_cache.borrow().as_ref() {
+        if let Some(MixedRuntimeCache { cache, .. }) = self.runtime_cache.borrow().as_ref() {
             let cache = cache.try_borrow()?;
             let definition = cache
                 .instrument(&split.instrument)
@@ -6417,7 +6543,7 @@ impl SimulationModule for DatedMixedModule {
         self.runtime_cache
             .borrow()
             .as_ref()
-            .map(|(_, ids)| ids.clone())
+            .map(|mirror| mirror.ids.clone())
     }
 
     fn publish_mixed_notifications(&self) -> anyhow::Result<()> {

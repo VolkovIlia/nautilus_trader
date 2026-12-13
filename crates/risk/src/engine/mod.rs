@@ -17,7 +17,7 @@
 
 pub mod config;
 
-use std::{cell::RefCell, fmt::Debug, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, fmt::Debug, rc::Rc};
 
 use ahash::AHashMap;
 use config::RiskEngineConfig;
@@ -36,7 +36,7 @@ use nautilus_common::{
     msgbus,
     msgbus::{MessagingSwitchboard, TypedHandler, TypedIntoHandler, get_message_bus},
     runner::{TradingCommandMessage, try_get_trading_cmd_sender},
-    throttler::Throttler,
+    throttler::{RateLimit, Throttler},
 };
 use nautilus_core::{UUID4, UnixNanos, WeakCell};
 use nautilus_execution::trailing::{
@@ -69,6 +69,17 @@ type SubmitCommandFn = Box<dyn Fn(TradingCommand)>;
 type ModifyOrderFn = Box<dyn Fn(ModifyOrder)>;
 /// Explicit backtest-owned dated bond admission route.
 pub type BondSubmitRoute = Rc<dyn Fn(&mut RiskEngine, &SubmitOrder) -> anyhow::Result<()>>;
+
+/// Effective controls for a dedicated backtest using synchronous dated reservations.
+/// Admission times are reconstructed from the acknowledged order journal.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatedRiskCheckpoint {
+    trading_state: TradingState,
+    max_order_submit: RateLimit,
+    max_notional_per_order: BTreeMap<InstrumentId, Decimal>,
+    admitted: usize,
+}
 
 /// Central risk management engine that validates and controls trading operations.
 ///
@@ -945,6 +956,63 @@ impl RiskEngine {
         );
         *reservations = staged;
         Ok(result)
+    }
+
+    /// Capture the effective submission limits of a dedicated dated runtime.
+    ///
+    /// # Errors
+    /// Returns an error if other orders share the submission budget.
+    pub fn dated_checkpoint(&self, admitted: usize) -> anyhow::Result<DatedRiskCheckpoint> {
+        anyhow::ensure!(
+            self.throttler_submit.sent_count() == admitted
+                && self.throttler_submit.qsize() == 0
+                && self.reservations.is_empty(),
+            "dated risk budget differs from acknowledged orders"
+        );
+        Ok(DatedRiskCheckpoint {
+            trading_state: self.trading_state,
+            max_order_submit: self.throttler_submit.rate_limit(),
+            max_notional_per_order: self
+                .max_notional_per_order
+                .iter()
+                .map(|(k, v)| (*k, *v))
+                .collect(),
+            admitted,
+        })
+    }
+
+    /// Restore the submission window before strategy startup. Keep the more
+    /// restrictive trading state and per-instrument ceilings. Legacy packages
+    /// supply only the admission history and use the configured limits.
+    ///
+    /// # Errors
+    /// Returns an error if it encounters conflicting rate limits, incomplete history or a
+    /// nonfresh submission budget.
+    pub fn restore_dated_checkpoint(
+        &mut self,
+        checkpoint: Option<&DatedRiskCheckpoint>,
+        admitted: &[UnixNanos],
+    ) -> anyhow::Result<()> {
+        if let Some(saved) = checkpoint {
+            anyhow::ensure!(
+                saved.max_order_submit == self.throttler_submit.rate_limit()
+                    && saved.admitted == admitted.len(),
+                "dated risk submission limit or admission count mismatch"
+            );
+        }
+        self.throttler_submit.restore_reservations(admitted)?;
+
+        if let Some(saved) = checkpoint {
+            for (&id, &limit) in &saved.max_notional_per_order {
+                self.max_notional_per_order
+                    .entry(id)
+                    .and_modify(|current| *current = (*current).min(limit))
+                    .or_insert(limit);
+            }
+            // Restore silently, without replaying historical state-change callbacks.
+            self.trading_state = self.trading_state.max(saved.trading_state);
+        }
+        Ok(())
     }
 
     /// Check the native risk budget before committing a staged mixed-wallet order.
