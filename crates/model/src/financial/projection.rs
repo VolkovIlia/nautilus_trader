@@ -453,7 +453,7 @@ fn bond_fill_terms<'a>(
     };
     let QuoteConvention::CleanPercent {
         nominal: settlement_nominal,
-        nominal_currency: settlement_currency,
+        nominal_currency: settlement_nominal_currency,
         ..
     } = terms.money.quotation
     else {
@@ -462,8 +462,9 @@ fn bond_fill_terms<'a>(
     anyhow::ensure!(
         trade_nominal > Decimal::ZERO
             && settlement_nominal > Decimal::ZERO
-            && nominal_currency == terms.money.currency
-            && settlement_currency == terms.money.currency
+            && nominal_currency == settlement_nominal_currency
+            && (nominal_currency == terms.money.currency
+                || (trade_terms.effective_to.is_some() && terms.effective_to.is_some()))
             && trade_terms.money.currency == terms.money.currency
             && trade_terms.money.price_increment == terms.money.price_increment
             && trade_terms.money.quantity_increment == Decimal::ONE
@@ -3017,13 +3018,21 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn everdeep_bond_clock_expires_orders_and_settles_confirmed_fills_atomically() {
+    #[case::domestic(rub(), None, None, 2_000_000_000_000, 1_194_660_000_000)]
+    #[case::foreign(usd(), Some(Decimal::new(125, 2)), Some(10_u64.into()), 2_006_680_000_000, 1_003_340_000_000)]
+    fn everdeep_bond_clock_expires_orders_and_settles_confirmed_fills_atomically(
+        #[case] nominal_currency: Currency,
+        #[case] nominal_fx: Option<Decimal>,
+        #[case] effective_to: Option<UnixNanos>,
+        #[case] opening_balance: i128,
+        #[case] expected_balance: i128,
+    ) {
         use crate::{identifiers::Symbol, instruments::Bond};
         let book = TermsBook::new(vec![DatedTerms {
             id: "bond".into(),
             instrument: id(),
             effective_from: 1_u64.into(),
-            effective_to: None,
+            effective_to,
             available_at: 1_u64.into(),
             source_sha256: "a".repeat(64),
             supersedes: None,
@@ -3034,8 +3043,8 @@ mod tests {
                 price_increment: Decimal::new(1, 2),
                 quotation: QuoteConvention::CleanPercent {
                     nominal: Decimal::from(800),
-                    nominal_currency: rub(),
-                    nominal_fx: None,
+                    nominal_currency,
+                    nominal_fx,
                 },
                 margin: MarginRates::default(),
             },
@@ -3055,7 +3064,7 @@ mod tests {
         let mut p = FinancialProjection::new(
             scope(),
             CashAuthority::Calculated,
-            vec![money(rub(), 2_000_000_000_000)],
+            vec![money(rub(), opening_balance)],
         )
         .unwrap();
         let quote = super::super::PublishedBondQuote {
@@ -3099,6 +3108,10 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(
+            p.reserved_bond_cash(rub()).unwrap(),
+            opening_balance - expected_balance
+        );
         assert_eq!(p.next_bond_deadline(), Some(5_u64.into()));
         assert!(p.advance_bond_deadline(&book, 4_u64.into()).is_err());
         assert!(p.advance_bond_deadline(&book, 6_u64.into()).is_err());
@@ -3113,7 +3126,7 @@ mod tests {
         assert!(receipts[0].calculated_effects.is_empty());
         assert!(p.reserved_bond_order("order").is_none());
         assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 0);
-        assert_eq!(p.balance(rub()), Some(1_194_660_000_000));
+        assert_eq!(p.balance(rub()), Some(expected_balance));
         assert_eq!(
             p.position("fill-position").unwrap().quantity(),
             Decimal::ONE

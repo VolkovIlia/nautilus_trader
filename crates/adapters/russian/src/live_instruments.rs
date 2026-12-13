@@ -7,7 +7,9 @@ use nautilus_model::{
     enums::{AssetClass, ExerciseStyle, OptionKind, OptionPremiumStyle, SettlementType},
     financial::{QuantityUnit, QuoteConvention, TermsBook},
     identifiers::Symbol,
-    instruments::{Commodity, CurrencyPair, FuturesContract, InstrumentAny, OptionContract},
+    instruments::{
+        BondMaturity, Commodity, CurrencyPair, FuturesContract, InstrumentAny, OptionContract,
+    },
     types::{Currency, Price, Quantity},
 };
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -31,6 +33,7 @@ struct Reference {
     style: Option<String>,
     placement_date: Option<jiff::Timestamp>,
     maturity_date: Option<jiff::Timestamp>,
+    perpetual_flag: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -168,11 +171,18 @@ pub(crate) fn definition(
                 )
             }
         }
-        InstrumentFamily::Bond => InstrumentAny::Bond(verified.bond_definition(
-            book,
-            date(row.placement_date)?,
-            date(row.maturity_date)?,
-        )?),
+        InstrumentFamily::Bond => {
+            let maturity = match (row.perpetual_flag, row.maturity_date) {
+                (Some(true), None) => BondMaturity::Perpetual,
+                (Some(true), Some(_)) => anyhow::bail!("perpetual bond has a maturity date"),
+                (_, end) => BondMaturity::Dated(date(end)?),
+            };
+            InstrumentAny::Bond(verified.bond_with_maturity(
+                book,
+                date(row.placement_date)?,
+                maturity,
+            )?)
+        }
         InstrumentFamily::Future => {
             let QuoteConvention::Points { tick_value } = terms.money.quotation else {
                 anyhow::bail!("future requires point-based terms");
@@ -314,10 +324,16 @@ pub(crate) fn spot_instrument(
             verified.observed_at,
         )?;
         anyhow::ensure!(
-            terms.money.currency == currency,
+            terms.money.currency == currency
+                && matches!(terms.money.quotation, QuoteConvention::CleanPercent { nominal_currency, .. } if nominal_currency == currency),
             "bond execution currency mismatch"
         );
-        return Ok(definition(verified, book, None)?.instrument);
+        let instrument = definition(verified, book, None)?.instrument;
+        anyhow::ensure!(
+            matches!(&instrument, InstrumentAny::Bond(bond) if bond.maturity_at().is_some()),
+            "perpetual bond execution unsupported"
+        );
+        return Ok(instrument);
     }
     let mapping = &manifest.mapping;
     let equity = Equity::builder()
@@ -448,6 +464,15 @@ pub(crate) async fn current_definition(
     book: &TermsBook,
     purpose: DefinitionPurpose,
 ) -> anyhow::Result<MarketDefinition> {
+    if verified.manifest.family == InstrumentFamily::Bond
+        && matches!(purpose, DefinitionPurpose::Execution { .. })
+    {
+        return Ok(MarketDefinition {
+            instrument: spot_instrument(verified, Currency::RUB(), Some(book))?,
+            asset_wallet: None,
+        });
+    }
+
     if verified.manifest.family != InstrumentFamily::Future {
         return definition(verified, book, None);
     }

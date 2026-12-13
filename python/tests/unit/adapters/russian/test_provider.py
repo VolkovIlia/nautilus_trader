@@ -35,6 +35,7 @@ from nautilus_trader.execution import OrderEmulatorConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveNodeConfig
 from nautilus_trader.model import AccountType
+from nautilus_trader.model import Bond
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import Commodity
@@ -77,6 +78,89 @@ SHARE = {
     "lot": 10,
     "minPriceIncrement": {"nano": 10_000_000},
 }
+
+
+def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> None:
+    """
+    Reject stale FX, future accruals and requests before catalog observation.
+    """
+    row = {k: v for k, v in SHARE.items() if k != "shareType"} | {
+        "ticker": "TEST",
+        "classCode": "TQCB",
+        "bondType": "BOND_TYPE_UNSPECIFIED",
+        "nominal": {"currency": "usd", "units": "1000"},
+        "placementDate": "1970-01-01T00:00:00.000000001Z",
+        "maturityDate": "1971-01-01T00:00:00Z",
+    }
+    listings = json.dumps([["bond", row]])
+
+    publication = {
+        "id": "fx-v1",
+        "instrument": "TEST-TQCB.MOEX",
+        "effective_from": 10,
+        "effective_to": 120,
+        "available_at": 80,
+        "source_sha256": "a" * 64,
+        "money": {
+            "currency": "RUB",
+            "lot_size": "10",
+            "quantity_increment": "1",
+            "price_increment": "0.01",
+            "margin": {},
+            "quotation": {
+                "CleanPercent": {
+                    "nominal": "1000",
+                    "nominal_currency": "USD",
+                    "nominal_fx": "90.25",
+                },
+            },
+        },
+    }
+
+    terms = json.dumps([publication])
+    with pytest.raises(ValueError, match="missing dated"):
+        TBankInstrumentProvider.from_listings(listings, 100)
+
+    for invalid in [{"available_at": 101}, {"effective_to": 100}, {"instrument": "OTHER.MOEX"}]:
+        with pytest.raises(ValueError, match=r"missing published terms|missing dated"):
+            TBankInstrumentProvider.from_listings(
+                listings,
+                100,
+                bond_terms_json=json.dumps([publication | invalid]),
+            )
+    provider = TBankInstrumentProvider.from_listings(listings, 100, bond_terms_json=terms)
+    instrument_id = provider.mappings[0][0]
+    source = json.dumps({"instrument": row})
+
+    for at in (99, 120):
+        with pytest.raises(ValueError, match=r"predates catalog|missing published terms"):
+            provider.load_reference(instrument_id, source, at)
+    bond = provider.load_reference(instrument_id, source, 101)
+    assert isinstance(bond, Bond)
+    assert bond.nominal_currency == Currency.from_str("USD")
+    assert bond.quote_currency == Currency.from_str("RUB")
+    restored = Bond.from_json(bond.to_json(), terms)
+
+    quote = {
+        "instrument": str(instrument_id),
+        "terms_id": "fx-v1",
+        "trade_at": 102,
+        "settlement_at": 110,
+        "available_at": 102,
+        "accrual_source_sha256": "b" * 64,
+        "clean_percent": "99",
+        "accrued_per_bond": "12.34",
+    }
+
+    assert restored.consideration_nanos(terms, json.dumps(quote), Decimal(10)) == (
+        893_475_000_000_000,
+        123_400_000_000,
+        893_598_400_000_000,
+    )
+
+    for change in ({"available_at": 103}, {"settlement_at": 120}):
+        with pytest.raises(ValueError, match=r"quotation chronology|missing published terms"):
+            restored.consideration_nanos(terms, json.dumps(quote | change), Decimal(10))
 
 
 def currency_listing(code: str, nominal: int) -> dict:

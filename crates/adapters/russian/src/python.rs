@@ -184,11 +184,17 @@ impl PyTBankHistoryClient {
 
     /// Discover a mixed MOEX provider from ordered pairs of family and board-qualified ID.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
+    #[pyo3(signature = (selections, *, bond_terms_json=None))]
     fn moex_instruments<'py>(
         &self,
         py: Python<'py>,
         selections: Vec<(String, InstrumentId)>,
+        bond_terms_json: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let terms = bond_terms_json
+            .map(parse_terms)
+            .transpose()?
+            .unwrap_or_default();
         let selections = selections
             .into_iter()
             .map(|(family, id)| {
@@ -200,7 +206,7 @@ impl PyTBankHistoryClient {
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let universe = client
-                .moex_instruments(&selections)
+                .moex_instruments_with_bond_terms(&selections, terms)
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok(PyTBankInstrumentProvider { universe })
@@ -356,10 +362,23 @@ impl PyTBankInstrumentProvider {
 
     /// Build a data provider from JSON pairs of family and raw MOEX listing.
     #[staticmethod]
-    fn from_listings(listings_json: &str, observed_at_ns: u64) -> PyResult<Self> {
+    #[pyo3(signature = (listings_json, observed_at_ns, *, bond_terms_json=None))]
+    fn from_listings(
+        listings_json: &str,
+        observed_at_ns: u64,
+        bond_terms_json: Option<&str>,
+    ) -> PyResult<Self> {
+        let terms = bond_terms_json
+            .map(parse_terms)
+            .transpose()?
+            .unwrap_or_default();
         let rows: Vec<_> = serde_json::from_str(listings_json).map_err(to_pyvalue_err)?;
-        let universe = TBankInstrumentUniverse::from_listings(&rows, observed_at_ns.into())
-            .map_err(to_pyvalue_err)?;
+        let universe = TBankInstrumentUniverse::from_listings_with_bond_terms(
+            &rows,
+            observed_at_ns.into(),
+            terms,
+        )
+        .map_err(to_pyvalue_err)?;
         Ok(Self { universe })
     }
 

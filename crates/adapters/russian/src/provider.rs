@@ -19,7 +19,7 @@ use nautilus_model::{
     data::QuoteTick,
     financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
     identifiers::{InstrumentId, Symbol},
-    instruments::{Bond, Equity, InstrumentAny},
+    instruments::{Bond, BondMaturity, Equity, InstrumentAny},
     types::{Currency, Price},
 };
 use rust_decimal::Decimal;
@@ -453,6 +453,22 @@ impl VerifiedInstrument {
         activation_at: UnixNanos,
         maturity_at: UnixNanos,
     ) -> anyhow::Result<Bond> {
+        self.bond_with_maturity(book, activation_at, BondMaturity::Dated(maturity_at))
+    }
+
+    pub(crate) fn bond_with_maturity(
+        &self,
+        book: &TermsBook,
+        activation_at: UnixNanos,
+        maturity_at: BondMaturity,
+    ) -> anyhow::Result<Bond> {
+        let perpetual = self.source["instrument"]["perpetualFlag"]
+            .as_bool()
+            .unwrap_or(false);
+        anyhow::ensure!(
+            perpetual == (maturity_at == BondMaturity::Perpetual),
+            "bond maturity disagrees with perpetual flag"
+        );
         anyhow::ensure!(
             self.manifest.family == InstrumentFamily::Bond,
             "not a verified bond"
@@ -471,7 +487,7 @@ impl VerifiedInstrument {
             retained.min_price_increment == self.min_price_increment,
             "bond observation tick changed"
         );
-        Bond::new(
+        Bond::new_with_maturity(
             self.manifest.mapping.instrument,
             Symbol::from(self.manifest.ticker.as_str()),
             activation_at,
@@ -492,6 +508,19 @@ impl TBankClient {
     pub async fn moex_instruments(
         &self,
         selections: &[(InstrumentFamily, InstrumentId)],
+    ) -> anyhow::Result<TBankInstrumentUniverse> {
+        self.moex_instruments_with_bond_terms(selections, Vec::new())
+            .await
+    }
+
+    /// Discover a mixed selection with bounded publications for foreign bond principal.
+    ///
+    /// # Errors
+    /// Returns an error if listings are ambiguous or terms are missing, stale or mismatched.
+    pub async fn moex_instruments_with_bond_terms(
+        &self,
+        selections: &[(InstrumentFamily, InstrumentId)],
+        bond_terms: Vec<DatedTerms>,
     ) -> anyhow::Result<TBankInstrumentUniverse> {
         let mut ids = HashSet::new();
         anyhow::ensure!(!selections.is_empty(), "empty instrument selection");
@@ -527,7 +556,11 @@ impl TBankClient {
                 ))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        TBankInstrumentUniverse::from_listings(&ordered, get_atomic_clock_realtime().get_time_ns())
+        TBankInstrumentUniverse::from_listings_with_bond_terms(
+            &ordered,
+            get_atomic_clock_realtime().get_time_ns(),
+            bond_terms,
+        )
     }
 
     /// Resolve board-qualified MOEX shares from one complete Shares response.
@@ -598,7 +631,11 @@ fn select_listings(rows: &[Value], ids: &[InstrumentId]) -> anyhow::Result<Vec<V
 fn listing_details(family: InstrumentFamily, row: &Value) -> Value {
     match family {
         InstrumentFamily::Currency => row["nominal"]["currency"].clone(),
-        InstrumentFamily::Bond => json!([row["placementDate"], row["maturityDate"]]),
+        InstrumentFamily::Bond => json!([
+            row["placementDate"],
+            row["maturityDate"],
+            row["perpetualFlag"]
+        ]),
         InstrumentFamily::Future => json!([row["basicAsset"], row["assetType"]]),
         InstrumentFamily::Option => json!([
             row["basicAsset"],
@@ -620,7 +657,7 @@ pub struct TBankInstrumentUniverse {
     manifests: Vec<InstrumentManifest>,
     book: Arc<TermsBook>,
     positions: HashMap<InstrumentId, usize>,
-    listing_details: HashMap<InstrumentId, Value>,
+    listing_details: HashMap<InstrumentId, (UnixNanos, Value)>,
 }
 
 impl TBankInstrumentUniverse {
@@ -702,6 +739,29 @@ impl TBankInstrumentUniverse {
         rows: &[(InstrumentFamily, Value)],
         observed_at: UnixNanos,
     ) -> anyhow::Result<Self> {
+        Self::from_listings_with_bond_terms(rows, observed_at, Vec::new())
+    }
+
+    /// Supply one independently sourced publication per foreign-nominal bond.
+    /// The catalog establishes identity and the grid, never an FX rate.
+    ///
+    /// # Errors
+    /// Returns an error if listings are invalid or terms are missing, expired, ambiguous or unrelated.
+    pub fn from_listings_with_bond_terms(
+        rows: &[(InstrumentFamily, Value)],
+        observed_at: UnixNanos,
+        bond_terms: Vec<DatedTerms>,
+    ) -> anyhow::Result<Self> {
+        let mut foreign = HashMap::new();
+
+        for terms in bond_terms {
+            anyhow::ensure!(
+                terms.effective_to.is_some()
+                    && terms.money.quantity_increment == Decimal::ONE
+                    && foreign.insert(terms.instrument, terms).is_none(),
+                "expected one bounded publication per foreign-nominal bond"
+            );
+        }
         let mut selections = Vec::with_capacity(rows.len());
         let mut publications = Vec::with_capacity(rows.len());
 
@@ -771,23 +831,32 @@ impl TBankInstrumentUniverse {
                         .decimal()?,
                 },
             };
-            publications.push(DatedTerms {
-                id: reference.uid,
-                instrument,
-                effective_from: observed_at,
-                effective_to: None,
-                available_at: observed_at,
-                source_sha256: evidence_digest(&serde_json::to_vec(row)?),
-                supersedes: None,
-                money: MoneyTerms {
-                    currency: reference.currency.to_ascii_uppercase().parse()?,
-                    lot_size: Decimal::from(reference.lot),
-                    quantity_increment: Decimal::ONE,
-                    price_increment: tick,
-                    quotation,
-                    margin: MarginRates::default(),
-                },
-            });
+            let currency = reference.currency.to_ascii_uppercase().parse()?;
+            let publication = if matches!(quotation, QuoteConvention::CleanPercent { nominal_currency, .. } if nominal_currency != currency)
+            {
+                foreign
+                    .remove(&instrument)
+                    .context("missing dated foreign-nominal bond terms")?
+            } else {
+                DatedTerms {
+                    id: reference.uid,
+                    instrument,
+                    effective_from: observed_at,
+                    effective_to: None,
+                    available_at: observed_at,
+                    source_sha256: evidence_digest(&serde_json::to_vec(row)?),
+                    supersedes: None,
+                    money: MoneyTerms {
+                        currency,
+                        lot_size: Decimal::from(reference.lot),
+                        quantity_increment: Decimal::ONE,
+                        price_increment: tick,
+                        quotation,
+                        margin: MarginRates::default(),
+                    },
+                }
+            };
+            publications.push(publication);
             selections.push(InstrumentManifest {
                 mapping,
                 family: *family,
@@ -811,13 +880,14 @@ impl TBankInstrumentUniverse {
                     .transpose()?,
             });
         }
+        anyhow::ensure!(foreign.is_empty(), "unused foreign-nominal bond terms");
         let mut universe = Self::new(selections, Arc::new(TermsBook::new(publications)?))?;
 
         for (manifest, (_, row)) in universe.manifests.iter().zip(rows) {
             manifest.verify_reference(json!({"instrument":row}), &universe.book, observed_at)?;
             universe.listing_details.insert(
                 manifest.mapping.instrument,
-                listing_details(manifest.family, row),
+                (observed_at, listing_details(manifest.family, row)),
             );
         }
         Ok(universe)
@@ -825,7 +895,14 @@ impl TBankInstrumentUniverse {
 
     fn check_listing(&self, verified: &VerifiedInstrument) -> anyhow::Result<()> {
         let manifest = &verified.manifest;
-        if let Some(expected) = self.listing_details.get(&manifest.mapping.instrument) {
+
+        if let Some((observed_at, expected)) =
+            self.listing_details.get(&manifest.mapping.instrument)
+        {
+            anyhow::ensure!(
+                verified.observed_at >= *observed_at,
+                "reference predates catalog observation"
+            );
             verified.check_details(expected)?;
         }
         Ok(())
@@ -1232,6 +1309,126 @@ pub(crate) mod tests {
         assert_eq!(provider.store().count(), 1);
         assert!(provider.store().contains(&id));
         assert!(!provider.store().is_initialized());
+    }
+
+    #[tokio::test]
+    async fn perpetual_bond_requires_positive_evidence_and_has_no_expiry() {
+        let mut row = listing();
+        row.as_object_mut().unwrap().remove("shareType");
+        row["bondType"] = json!("BOND_TYPE_UNSPECIFIED");
+        row["nominal"] = json!({"currency":"rub","units":"1000"});
+        row["placementDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        let at = UnixNanos::from(20_u64);
+        let id = InstrumentId::from("SBER-TQBR.MOEX");
+        let build = |row: &Value| {
+            TBankInstrumentUniverse::from_listings(&[(InstrumentFamily::Bond, row.clone())], at)
+                .unwrap()
+        };
+        assert!(
+            build(&row)
+                .load_reference(id, json!({"instrument":row}), at)
+                .is_err()
+        );
+        row["perpetualFlag"] = json!(true);
+        let universe = build(&row);
+        let source = json!({"instrument":row});
+        let verified = universe.archived_reference(id, source.clone(), at).unwrap();
+        assert!(
+            live_instruments::spot_instrument(&verified, Currency::RUB(), Some(&universe.book))
+                .is_err()
+        );
+        let client =
+            TBankClient::new(Environment::Sandbox, "test-token".to_owned().into(), 1).unwrap();
+        assert!(
+            live_instruments::current_definition(
+                &client,
+                &verified,
+                &universe.book,
+                live_instruments::DefinitionPurpose::Execution { max_age_ns: 10 }
+            )
+            .await
+            .is_err()
+        );
+        let InstrumentAny::Bond(bond) = universe.load_reference(id, source, at).unwrap() else {
+            panic!("expected a bond");
+        };
+        assert_eq!(bond.maturity_at(), None);
+        let restored: Bond = serde_json::from_value(serde_json::to_value(&bond).unwrap()).unwrap();
+        assert_eq!(restored, bond);
+        restored.validate_definition(&universe.book).unwrap();
+        row["maturityDate"] = json!("1971-01-01T00:00:00Z");
+        assert!(
+            build(&row)
+                .load_reference(id, json!({"instrument":row}), at)
+                .is_err()
+        );
+        row["perpetualFlag"] = json!(false);
+        assert!(
+            universe
+                .load_reference(id, json!({"instrument":row}), at)
+                .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    fn foreign_bond_catalog_requires_matching_visible_terms_and_blocks_execution() {
+        let mut row = listing();
+        row.as_object_mut().unwrap().remove("shareType");
+        row["bondType"] = json!("BOND_TYPE_UNSPECIFIED");
+        row["nominal"] = json!({"currency":"usd","units":"1000"});
+        row["placementDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        row["maturityDate"] = json!("1971-01-01T00:00:00Z");
+        let at = UnixNanos::from(20_u64);
+        let id = InstrumentId::from("SBER-TQBR.MOEX");
+        let mut fx = terms();
+        fx.instrument = id;
+        fx.effective_to = Some(21_u64.into());
+        fx.money.quotation = QuoteConvention::CleanPercent {
+            nominal: Decimal::from(1000),
+            nominal_currency: Currency::USD(),
+            nominal_fx: Some(Decimal::from(90)),
+        };
+        let build = |publications| {
+            TBankInstrumentUniverse::from_listings_with_bond_terms(
+                &[(InstrumentFamily::Bond, row.clone())],
+                at,
+                publications,
+            )
+        };
+        assert!(build(vec![]).is_err());
+        assert!(build(vec![fx.clone(), fx.clone()]).is_err());
+        assert!(
+            build(vec![DatedTerms {
+                effective_to: None,
+                ..fx.clone()
+            }])
+            .is_err()
+        );
+        assert!(
+            build(vec![DatedTerms {
+                available_at: 21_u64.into(),
+                ..fx.clone()
+            }])
+            .is_err()
+        );
+        let universe = build(vec![fx]).unwrap();
+        assert!(universe.historical_terms().is_none());
+        let source = json!({"instrument":row});
+        let verified = universe.archived_reference(id, source.clone(), at).unwrap();
+        assert!(
+            live_instruments::spot_instrument(&verified, Currency::RUB(), Some(&universe.book))
+                .is_err()
+        );
+        assert!(
+            universe
+                .load_reference(id, source.clone(), 21_u64.into())
+                .is_err()
+        );
+        let InstrumentAny::Bond(bond) = universe.load_reference(id, source, at).unwrap() else {
+            panic!("expected a bond");
+        };
+        assert_eq!(bond.currency(), Currency::RUB());
+        assert_eq!(bond.nominal_currency(), Currency::USD());
     }
 
     #[rstest::rstest]

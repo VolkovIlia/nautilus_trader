@@ -88,7 +88,10 @@ class TBankHistoryClient:
         cls, environment: str, token: str, timeout_secs: int = 30
     ) -> TBankHistoryClient: ...
     def moex_instruments(
-        self, selections: typing.Sequence[tuple[str, model.InstrumentId]]
+        self,
+        selections: typing.Sequence[tuple[str, model.InstrumentId]],
+        *,
+        bond_terms_json: str | None = None,
     ) -> typing.Awaitable[TBankInstrumentProvider]: ...
     def position_status_reports(
         self, account: str, provider: TBankInstrumentProvider, max_age_ns: int
@@ -118,7 +121,9 @@ class TBankInstrumentProvider:
         cls, manifests: typing.Sequence[str], terms_json: str
     ) -> TBankInstrumentProvider: ...
     @staticmethod
-    def from_listings(listings_json: str, observed_at_ns: int) -> TBankInstrumentProvider: ...
+    def from_listings(
+        listings_json: str, observed_at_ns: int, *, bond_terms_json: str | None = None
+    ) -> TBankInstrumentProvider: ...
     @staticmethod
     def from_shares(
         shares_json: str, observed_at_ns: int

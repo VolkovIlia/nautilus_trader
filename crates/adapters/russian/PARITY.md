@@ -86,6 +86,39 @@ and lot size. For retained snapshots, use
 with a JSON array of pairs of family name and raw catalog row.
 The Rust equivalent is `TBankInstrumentUniverse::from_listings`.
 
+Foreign-nominal bonds require an independent dated publication per selected
+bond. Pass a JSON array of [DatedTerms](../../model/src/financial/terms.rs)
+as the keyword argument `bond_terms_json` to either Python discovery method.
+The Rust entry points are `moex_instruments_with_bond_terms` and
+`from_listings_with_bond_terms`. Each publication must cover the observation,
+include a finite end and match both currencies, principal, tick and lot.
+The caller authenticates the publication and the conversion convention.
+Supply decimal values as strings. A current catalog cannot establish historical
+coverage or a settlement rate.
+
+[Bond](../../model/src/instruments/bond.rs) retains the principal currency
+across revisions. Python `Bond.consideration_nanos(terms_json, quote_json, quantity)`
+takes a serialized `PublishedBondQuote` and a Decimal quantity in securities.
+It returns clean, accrued and dirty settlement amounts in nanounits.
+The clean amount uses the settlement publication visible at trade time.
+Accrued interest per security is already in settlement currency.
+The financial projection supports reservation, settlement and archive replay
+within a publication. Changes of publication on an open position and
+foreign principal payments still require explicit lifecycle transitions.
+
+A perpetual listing requires `perpetualFlag=true` and no maturity date.
+Rust `Bond::maturity_at()` now returns `Option<UnixNanos>` and Python
+`maturity_at` returns an integer or `None`. Dated bonds retain their
+timestamp encoding. The broker execution clients reject perpetual and
+foreign-nominal bonds pending support for their cash flows and reconciliation.
+
+On the 2026-12-12 retained T-Bank Bonds snapshot, replay of the 1,599
+API-tradable MOEX rows produced 1,591 native definitions, including 26
+perpetuals. Five had reached their stated maturity and three PSAU rows
+lacked a tick. The 172 foreign-nominal rows (111 USD, 49 CNY, 10 EUR,
+2 CHF) all failed without FX terms. Their positive valuation checks used
+synthetic FX and accrued interest. These results cover structural replay only.
+
 For a currency quoted per 100 base units, a native quantity of 10,000
 at a displayed price of 18.4525 costs 1,845.25 RUB before fees.
 The native multiplier is 0.01. The currency pair's

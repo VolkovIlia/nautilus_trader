@@ -61,7 +61,7 @@ pub use crate::instruments::{
     any::InstrumentAny,
     betting::BettingInstrument,
     binary_option::BinaryOption,
-    bond::{Bond, BondOrderEconomics},
+    bond::{Bond, BondMaturity, BondOrderEconomics},
     cfd::Cfd,
     commodity::Commodity,
     crypto_future::CryptoFuture,

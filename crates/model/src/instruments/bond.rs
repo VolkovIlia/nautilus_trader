@@ -33,6 +33,23 @@ use crate::{
     types::{Currency, Money, Price, Quantity},
 };
 
+/// Contractual maturity. Preserve the original timestamp encoding for dated bonds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BondMaturity {
+    Perpetual,
+    #[serde(untagged)]
+    Dated(UnixNanos),
+}
+
+impl BondMaturity {
+    fn contains(self, at: UnixNanos) -> bool {
+        match self {
+            Self::Perpetual => true,
+            Self::Dated(end) => at < end,
+        }
+    }
+}
+
 /// A dated bond definition, independent of changing outstanding nominal.
 /// No default calendar, current accrued interest or redemption price is inferred.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,10 +66,12 @@ pub struct Bond {
     id: InstrumentId,
     raw_symbol: Symbol,
     currency: Currency,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nominal_currency: Option<Currency>,
     lot_size: Decimal,
     price_increment: Price,
     activation_at: UnixNanos,
-    maturity_at: UnixNanos,
+    maturity_at: BondMaturity,
     effective_at: UnixNanos,
     available_at: UnixNanos,
 }
@@ -65,10 +84,11 @@ struct BondWire {
     id: InstrumentId,
     raw_symbol: Symbol,
     currency: Currency,
+    nominal_currency: Option<Currency>,
     lot_size: Decimal,
     price_increment: Price,
     activation_at: UnixNanos,
-    maturity_at: UnixNanos,
+    maturity_at: BondMaturity,
     effective_at: UnixNanos,
     available_at: UnixNanos,
 }
@@ -81,6 +101,7 @@ impl TryFrom<BondWire> for Bond {
             id: wire.id,
             raw_symbol: wire.raw_symbol,
             currency: wire.currency,
+            nominal_currency: wire.nominal_currency.filter(|c| *c != wire.currency),
             lot_size: wire.lot_size,
             price_increment: wire.price_increment,
             activation_at: wire.activation_at,
@@ -124,7 +145,7 @@ impl BondOrderEconomics {
 }
 
 impl Bond {
-    /// Constructs a checked same-currency fixed-income definition from
+    /// Constructs a checked fixed-income definition from
     /// independently sourced lifecycle dates and a published terms version.
     ///
     /// # Errors
@@ -141,13 +162,33 @@ impl Bond {
         price_precision: u8,
         book: &TermsBook,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            !activation_at.is_zero()
-                && activation_at <= effective_at
-                && effective_at < maturity_at
-                && available_at < maturity_at,
-            "invalid bond lifecycle"
-        );
+        Self::new_with_maturity(
+            id,
+            raw_symbol,
+            activation_at,
+            BondMaturity::Dated(maturity_at),
+            effective_at,
+            available_at,
+            price_precision,
+            book,
+        )
+    }
+
+    /// Build a bond with a dated maturity or an explicit perpetual designation.
+    ///
+    /// # Errors
+    /// Returns an error if the lifecycle or grid is invalid or terms are unavailable.
+    #[expect(clippy::too_many_arguments)]
+    pub fn new_with_maturity(
+        id: InstrumentId,
+        raw_symbol: Symbol,
+        activation_at: UnixNanos,
+        maturity_at: BondMaturity,
+        effective_at: UnixNanos,
+        available_at: UnixNanos,
+        price_precision: u8,
+        book: &TermsBook,
+    ) -> anyhow::Result<Self> {
         let terms = book.resolve(id, effective_at, available_at)?;
         let money = terms.money;
         let QuoteConvention::CleanPercent {
@@ -158,9 +199,10 @@ impl Bond {
         else {
             anyhow::bail!("bond requires clean-percent quotation");
         };
+        anyhow::ensure!(nominal > Decimal::ZERO, "positive bond nominal required");
         anyhow::ensure!(
-            nominal > Decimal::ZERO && nominal_currency == money.currency,
-            "positive same-currency bond nominal required"
+            nominal_currency == money.currency || terms.effective_to.is_some(),
+            "foreign bond nominal requires bounded FX terms"
         );
         anyhow::ensure!(
             money.quantity_increment == Decimal::ONE && money.lot_size.fract().is_zero(),
@@ -175,6 +217,7 @@ impl Bond {
             id,
             raw_symbol,
             currency: money.currency,
+            nominal_currency: (nominal_currency != money.currency).then_some(nominal_currency),
             lot_size: money.lot_size,
             price_increment: increment,
             activation_at,
@@ -190,8 +233,8 @@ impl Bond {
         anyhow::ensure!(
             !self.activation_at.is_zero()
                 && self.activation_at <= self.effective_at
-                && self.effective_at < self.maturity_at
-                && self.available_at < self.maturity_at,
+                && self.maturity_at.contains(self.effective_at)
+                && self.maturity_at.contains(self.available_at),
             "invalid bond lifecycle"
         );
         anyhow::ensure!(
@@ -218,7 +261,7 @@ impl Bond {
     /// economics.
     pub fn validate_definition(&self, book: &TermsBook) -> anyhow::Result<()> {
         self.validate_structure()?;
-        let rebuilt = Self::new(
+        let rebuilt = Self::new_with_maturity(
             self.id,
             self.raw_symbol,
             self.activation_at,
@@ -250,9 +293,18 @@ impl Bond {
         self.currency
     }
 
+    /// Currency of outstanding principal. Legacy definitions used settlement currency.
     #[must_use]
-    pub const fn maturity_at(&self) -> UnixNanos {
-        self.maturity_at
+    pub fn nominal_currency(&self) -> Currency {
+        self.nominal_currency.unwrap_or(self.currency)
+    }
+
+    #[must_use]
+    pub const fn maturity_at(&self) -> Option<UnixNanos> {
+        match self.maturity_at {
+            BondMaturity::Dated(at) => Some(at),
+            BondMaturity::Perpetual => None,
+        }
     }
 
     #[must_use]
@@ -287,7 +339,7 @@ impl Bond {
                 && self.activation_at <= quote.trade_at
                 && self.effective_at <= quote.trade_at
                 && quote.trade_at <= quote.settlement_at
-                && quote.settlement_at < self.maturity_at
+                && self.maturity_at.contains(quote.settlement_at)
                 && quantity > Decimal::ZERO,
             "bond quote outside instrument identity or lifecycle"
         );
@@ -305,7 +357,8 @@ impl Bond {
             };
             anyhow::ensure!(
                 nominal > Decimal::ZERO
-                    && nominal_currency == self.currency
+                    && nominal_currency == self.nominal_currency()
+                    && (nominal_currency == money.currency || terms.effective_to.is_some())
                     && money.currency == self.currency
                     && money.lot_size == self.lot_size
                     && money.quantity_increment == Decimal::ONE
@@ -509,6 +562,36 @@ impl Bond {
     }
 
     #[getter]
+    #[pyo3(name = "nominal_currency")]
+    fn py_nominal_currency(&self) -> Currency {
+        self.nominal_currency()
+    }
+
+    /// Return clean, accrued and dirty amounts in settlement currency nanounits.
+    /// Quantity is in individual bonds. Accrued interest is already in settlement currency.
+    #[pyo3(name = "consideration_nanos")]
+    fn py_consideration_nanos(
+        &self,
+        terms_json: &str,
+        quote_json: &str,
+        quantity: Decimal,
+    ) -> pyo3::PyResult<(i128, i128, i128)> {
+        use nautilus_core::python::to_pyvalue_err;
+        let book = TermsBook::new(serde_json::from_str(terms_json).map_err(to_pyvalue_err)?)
+            .map_err(to_pyvalue_err)?;
+        let quote = serde_json::from_str(quote_json).map_err(to_pyvalue_err)?;
+        let value = self
+            .consideration(&book, &quote, quantity, QuantityUnit::Native)
+            .map_err(to_pyvalue_err)?;
+        let dirty = value.dirty().map_err(to_pyvalue_err)?;
+        Ok((
+            value.clean.amount_nanos,
+            value.accrued.amount_nanos,
+            dirty.amount_nanos,
+        ))
+    }
+
+    #[getter]
     #[pyo3(name = "lot_size")]
     fn py_lot_size(&self) -> Decimal {
         self.lot_size
@@ -522,8 +605,8 @@ impl Bond {
 
     #[getter]
     #[pyo3(name = "maturity_at")]
-    fn py_maturity_at(&self) -> u64 {
-        self.maturity_at.as_u64()
+    fn py_maturity_at(&self) -> Option<u64> {
+        self.maturity_at().map(|at| at.as_u64())
     }
 
     #[getter]
@@ -669,6 +752,88 @@ mod tests {
                 },
             },
         }
+    }
+
+    #[rstest::rstest]
+    fn foreign_nominal_reprices_only_with_visible_settlement_terms() {
+        let mut original = terms();
+        original.money.quotation = QuoteConvention::CleanPercent {
+            nominal: d("1000"),
+            nominal_currency: Currency::USD(),
+            nominal_fx: Some(d("90")),
+        };
+        let mut revised = DatedTerms {
+            id: "v2".into(),
+            effective_from: 20_u64.into(),
+            effective_to: Some(30_u64.into()),
+            available_at: 19_u64.into(),
+            ..original.clone()
+        };
+        revised.money.quotation = QuoteConvention::CleanPercent {
+            nominal: d("800"),
+            nominal_currency: Currency::USD(),
+            nominal_fx: Some(d("90.25")),
+        };
+        let book = TermsBook::new(vec![original.clone(), revised.clone()]).unwrap();
+        let bond = Bond::new(
+            original.instrument,
+            Symbol::from("OFZ"),
+            1_u64.into(),
+            100_u64.into(),
+            2_u64.into(),
+            2_u64.into(),
+            2,
+            &book,
+        )
+        .unwrap();
+        let mut definition = serde_json::to_value(&bond).unwrap();
+        let restored: Bond = serde_json::from_value(definition.clone()).unwrap();
+        assert_eq!(bond, restored);
+        assert_eq!(bond.nominal_currency(), Currency::USD());
+        definition
+            .as_object_mut()
+            .unwrap()
+            .remove("nominal_currency");
+        let substituted: Bond = serde_json::from_value(definition).unwrap();
+        assert!(substituted.validate_definition(&book).is_err());
+        let quote = PublishedBondQuote {
+            instrument: original.instrument,
+            terms_id: revised.id.clone(),
+            trade_at: 19_u64.into(),
+            settlement_at: 20_u64.into(),
+            available_at: 18_u64.into(),
+            accrual_source_sha256: "b".repeat(64),
+            clean_percent: d("99"),
+            accrued_per_bond: d("12.34"),
+        };
+        let fee = ExactMoney {
+            currency: bond.currency(),
+            amount_nanos: 1_000_000_000,
+        };
+        let buy = restored
+            .order_economics(&book, &quote, OrderSide::Buy, d("10"), fee)
+            .unwrap();
+        assert_eq!(buy.consideration.clean.amount_nanos, 714_780_000_000_000);
+        assert_eq!(buy.consideration.accrued.amount_nanos, 123_400_000_000);
+        assert_eq!(buy.cash_required.amount_nanos, 714_904_400_000_000);
+        let early = PublishedBondQuote {
+            trade_at: 18_u64.into(),
+            ..quote.clone()
+        };
+        assert!(
+            bond.consideration(&book, &early, Decimal::ONE, QuantityUnit::Lots)
+                .is_err()
+        );
+        revised.money.quotation = QuoteConvention::CleanPercent {
+            nominal: d("800"),
+            nominal_currency: Currency::EUR(),
+            nominal_fx: Some(d("90.25")),
+        };
+        let changed = TermsBook::new(vec![original, revised]).unwrap();
+        assert!(
+            bond.consideration(&changed, &quote, Decimal::ONE, QuantityUnit::Lots)
+                .is_err()
+        );
     }
 
     #[rstest::rstest]
@@ -870,6 +1035,11 @@ mod tests {
         )
         .unwrap();
         let value = serde_json::to_value(&bond).unwrap();
+        assert_eq!(value["maturity_at"], serde_json::json!(100));
+        assert!(value.get("nominal_currency").is_none());
+        let mut missing = value.clone();
+        missing.as_object_mut().unwrap().remove("maturity_at");
+        assert!(serde_json::from_value::<Bond>(missing).is_err());
         let restored: Bond = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(restored, bond);
         restored.validate_definition(&book).unwrap();
