@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Context;
-use nautilus_core::UnixNanos;
+use nautilus_core::{DurationNanos, UnixNanos};
 use rust_decimal::Decimal;
 
 use super::{
@@ -340,6 +340,84 @@ struct PositionRecord {
     terms_id: String,
 }
 
+impl PositionRecord {
+    // A new FX fixing changes the settlement value, never the existing cost basis.
+    // A supersession can detach a coupon even when the principal is unchanged.
+    fn check_bond_terms(
+        &self,
+        book: &TermsBook,
+        quote: &super::PublishedBondQuote,
+        known_at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.state.treatment() == PositionTreatment::Bond
+                && self.state.instrument() == quote.instrument,
+            "bond position identity mismatch"
+        );
+
+        let end = quote
+            .settlement_at
+            .checked_add(DurationNanos::new(1))
+            .context("bond settlement clock overflow")?;
+        self.check_bond_history(book, &quote.terms_id, end, known_at)
+    }
+
+    // The last covered instant is settlement for a fill, or the instant
+    // immediately preceding detachment or principal repayment for a right.
+    fn check_bond_history(
+        &self,
+        book: &TermsBook,
+        target: &str,
+        end: UnixNanos,
+        known_at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let origin = book
+            .get(&self.terms_id)
+            .context("missing settled bond terms")?;
+
+        if self.terms_id == target
+            && matches!(origin.money.quotation, QuoteConvention::CleanPercent { nominal_currency, .. } if nominal_currency == origin.money.currency)
+        {
+            return Ok(());
+        }
+        let versions =
+            book.require_coverage(self.state.instrument(), self.state.last_at(), end, known_at)?;
+        anyhow::ensure!(
+            versions.first().is_some_and(|v| v.id == self.terms_id)
+                && versions.last().is_some_and(|v| v.id == target),
+            "bond terms history disagrees with settled position"
+        );
+
+        for pair in versions.windows(2) {
+            let (prior, next) = (pair[0], pair[1]);
+            let mut expected = prior.money;
+            let (
+                QuoteConvention::CleanPercent {
+                    nominal_currency,
+                    nominal_fx,
+                    ..
+                },
+                QuoteConvention::CleanPercent {
+                    nominal_fx: fixing, ..
+                },
+            ) = (&mut expected.quotation, next.money.quotation)
+            else {
+                anyhow::bail!("bond terms changed instrument family");
+            };
+            *nominal_fx = fixing;
+            anyhow::ensure!(
+                *nominal_currency != prior.money.currency
+                    && prior.effective_to == Some(next.effective_from)
+                    && next.effective_to.is_some()
+                    && next.supersedes.is_none()
+                    && expected == next.money,
+                "apply bond lifecycle transitions before changing terms"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Immutable pending execution; cash and title are reserved but not posted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingBondFill {
@@ -613,6 +691,32 @@ impl FinancialProjection {
         self.positions
             .iter()
             .map(|(id, record)| (id.as_str(), &record.state))
+    }
+
+    /// Verify that a mark can revalue settled title without skipping a lifecycle event.
+    ///
+    /// # Errors
+    /// Returns an error if the position is unknown or its terms history is inconsistent.
+    pub fn validate_bond_mark(
+        &self,
+        book: &TermsBook,
+        position_id: &str,
+        quote: &super::PublishedBondQuote,
+    ) -> anyhow::Result<()> {
+        let record = self
+            .positions
+            .get(position_id)
+            .context("unknown bond position")?;
+        anyhow::ensure!(
+            quote.trade_at == quote.settlement_at
+                && record.state.last_at() <= quote.trade_at
+                && book
+                    .resolve(quote.instrument, quote.trade_at, quote.trade_at)?
+                    .id
+                    == quote.terms_id,
+            "bond mark outside position or publication clock"
+        );
+        record.check_bond_terms(book, quote, quote.trade_at)
     }
 
     /// Retained detached claims, including paid rights.
@@ -1377,10 +1481,7 @@ impl FinancialProjection {
                 );
 
                 if let Some(record) = self.positions.get(position_id) {
-                    anyhow::ensure!(
-                        record.terms_id == terms.id,
-                        "unprocessed bond terms transition"
-                    );
+                    record.check_bond_terms(book, limit, limit.trade_at)?;
                 }
                 prior.prepare_fill(
                     terms.money,
@@ -1509,10 +1610,8 @@ impl FinancialProjection {
                     "aggregate bond sales exceed untendered settled title or cross issuer settlement"
                 );
                 // Validate the intended position transition without advancing the real ledger.
-                // A prior position must already use the selected terms; corporate actions
-                // crossing an outstanding execution are deliberately unsupported.
                 if let Some(record) = self.positions.get(position_id) {
-                    anyhow::ensure!(record.terms_id == terms.id, "pending bond terms transition");
+                    record.check_bond_terms(book, quote, quote.trade_at)?;
                 }
                 prior.prepare_fill(
                     terms.money,
@@ -1589,10 +1688,11 @@ impl FinancialProjection {
                 );
 
                 if let Some(record) = self.positions.get(position_id) {
-                    anyhow::ensure!(
-                        record.terms_id == terms.id,
-                        "apply pending coupon/principal transitions before bond settlement"
-                    );
+                    record.check_bond_terms(book, quote, quote.trade_at)?;
+
+                    if event.available_at != quote.trade_at {
+                        record.check_bond_terms(book, quote, event.available_at)?;
+                    }
                 }
                 let prior = self.positions.get(position_id).map_or(&empty, |r| &r.state);
                 anyhow::ensure!(
@@ -2084,7 +2184,7 @@ impl FinancialProjection {
                     .get(position_id)
                     .context("unknown principal position")?;
                 anyhow::ensure!(
-                    prior.state.instrument() == *instrument && &prior.terms_id == previous_terms_id,
+                    prior.state.instrument() == *instrument,
                     "principal predecessor mismatch"
                 );
                 let terms = book.resolve(*instrument, event.effective_at, event.available_at)?;
@@ -2096,6 +2196,16 @@ impl FinancialProjection {
                 anyhow::ensure!(
                     old.instrument == *instrument && old.available_at <= event.available_at,
                     "invalid prior terms evidence"
+                );
+                prior.check_bond_history(
+                    book,
+                    previous_terms_id,
+                    event.effective_at,
+                    event.available_at,
+                )?;
+                anyhow::ensure!(
+                    terms.is_bond_principal_reduction_from(old, event.effective_at),
+                    "invalid bond principal transition"
                 );
                 let (state, effect) = prior.state.prepare_principal(
                     old.money,
@@ -2309,6 +2419,10 @@ impl FinancialProjection {
                             before > Decimal::ZERO
                                 && before == after
                                 && old_currency == new_currency
+                                && (old_currency == terms.money.currency
+                                    || (attached.effective_to == Some(event.effective_at)
+                                        && terms.effective_from == event.effective_at
+                                        && terms.effective_to.is_some()))
                                 && attached.money.currency == terms.money.currency
                                 && attached.money.lot_size == terms.money.lot_size
                                 && attached.money.quantity_increment
@@ -2333,9 +2447,15 @@ impl FinancialProjection {
                                 .get(id)
                                 .context("missing coupon title position")?;
                             anyhow::ensure!(
-                                pos.state.instrument() == e.instrument && &pos.terms_id == prior_id,
+                                pos.state.instrument() == e.instrument,
                                 "coupon title position/terms mismatch"
                             );
+                            pos.check_bond_history(
+                                book,
+                                prior_id,
+                                event.effective_at,
+                                event.available_at,
+                            )?;
                             let state =
                                 pos.state
                                     .detach_accrual(*quantity, *basis, event.effective_at)?;

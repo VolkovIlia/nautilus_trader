@@ -1835,10 +1835,7 @@ impl DatedMixedModule {
                             && terms.money.currency == config.opening.currency
                             && old.money.lot_size == terms.money.lot_size
                             && old.money.quantity_increment == terms.money.quantity_increment
-                            && matches!((old.money.quotation, terms.money.quotation),
-                            (QuoteConvention::CleanPercent { nominal: before, nominal_currency: a, .. },
-                             QuoteConvention::CleanPercent { nominal: after, nominal_currency: b, .. })
-                             if before > after && a == config.opening.currency && b == config.opening.currency),
+                            && terms.is_bond_principal_reduction_from(old, principal.effective_at),
                         "invalid or duplicate mixed bond principal publication"
                     );
                     let mut ids = BTreeSet::new();
@@ -8799,6 +8796,41 @@ mod tests {
             redeemed.projection.committed_events(),
             repeated.projection.committed_events()
         );
+
+        // A foreign principal releases historical cost proportionally. The
+        // payment inventory supplies actual RUB cash independently of FX.
+        let mut foreign = config.clone();
+
+        for (terms, (end, nominal, rate)) in
+            foreign
+                .terms
+                .iter_mut()
+                .zip([(6_u64, 100, 100), (8, 60, 110), (9, 0, 120)])
+        {
+            terms.effective_to = Some(end.into());
+            terms.money.quotation = QuoteConvention::CleanPercent {
+                nominal: Decimal::new(nominal, 2),
+                nominal_currency: Currency::USD(),
+                nominal_fx: Some(Decimal::from(rate)),
+            };
+        }
+        let foreign = DatedMixedModule::new(foreign).unwrap();
+        let bought_fx = foreign.stage(&foreign.initial, 4_u64.into()).unwrap();
+        let partial_fx = foreign.stage(&bought_fx, 6_u64.into()).unwrap();
+        let redeemed_fx = foreign.stage(&partial_fx, 8_u64.into()).unwrap();
+        assert_eq!(
+            partial_fx
+                .projection
+                .position("bond")
+                .unwrap()
+                .clean_basis(),
+            money(108).amount_nanos
+        );
+        assert_eq!(
+            redeemed_fx.projection.balance(currency),
+            Some(money(519).amount_nanos)
+        );
+        assert!(redeemed_fx.expired.contains(&instrument));
 
         // Both nominal transitions may precede cash settlement. No payable
         // amount is available as trading collateral before its due boundary.

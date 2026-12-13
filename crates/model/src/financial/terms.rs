@@ -451,6 +451,38 @@ pub struct DatedTerms {
     pub money: MoneyTerms,
 }
 
+impl DatedTerms {
+    /// Check contractual principal continuity separately from the sourced cash payment.
+    /// Foreign principal requires adjacent bounded fixings and an explicit successor.
+    #[must_use]
+    pub fn is_bond_principal_reduction_from(&self, prior: &Self, at: UnixNanos) -> bool {
+        let (
+            QuoteConvention::CleanPercent {
+                nominal: before,
+                nominal_currency: old,
+                ..
+            },
+            QuoteConvention::CleanPercent {
+                nominal: after,
+                nominal_currency: new,
+                ..
+            },
+        ) = (prior.money.quotation, self.money.quotation)
+        else {
+            return false;
+        };
+        prior.instrument == self.instrument
+            && prior.money.currency == self.money.currency
+            && old == new
+            && before > after
+            && (new == self.money.currency
+                || (at == self.effective_from
+                    && prior.effective_to == Some(self.effective_from)
+                    && self.effective_to.is_some()
+                    && self.supersedes.as_ref() == Some(&prior.id)))
+    }
+}
+
 /// Resolves terms only from publications visible at the supplied information clock.
 #[derive(Debug)]
 pub struct TermsBook {
@@ -592,11 +624,31 @@ impl TermsBook {
         available: UnixNanos,
     ) -> anyhow::Result<Vec<&DatedTerms>> {
         anyhow::ensure!(start < end, "empty coverage window");
-        let mut boundaries = vec![start];
-        for v in self
+        // A series of adjacent daily fixings can cover a long-lived position.
+        // Resolve each boundary individually only when revisions overlap.
+        let mut visible: Vec<_> = self
             .publications(instrument)
-            .filter(|v| v.available_at <= available)
+            .filter(|v| {
+                v.available_at <= available
+                    && v.effective_from < end
+                    && v.effective_to.is_none_or(|to| start < to)
+            })
+            .collect();
+        visible.sort_unstable_by_key(|v| v.effective_from);
+
+        if visible.first().is_some_and(|v| v.effective_from <= start)
+            && visible
+                .last()
+                .is_some_and(|v| v.effective_to.is_none_or(|to| end <= to))
+            && visible
+                .windows(2)
+                .all(|pair| pair[0].effective_to == Some(pair[1].effective_from))
         {
+            return Ok(visible);
+        }
+        let mut boundaries = vec![start];
+
+        for v in visible {
             if start < v.effective_from && v.effective_from < end {
                 boundaries.push(v.effective_from);
             }

@@ -156,7 +156,7 @@ pub fn value_account(
     let mut values = BTreeMap::new();
     let mut used = HashSet::new();
 
-    for (_, position) in projection.positions() {
+    for (position_id, position) in projection.positions() {
         let id = position.instrument();
         let entry = values.entry(id).or_insert_with(|| exposure(id));
         entry.realized_nanos = add(entry.realized_nanos, position.realized(currency))?;
@@ -167,10 +167,7 @@ pub fn value_account(
         }
         let mark = index.get(&id).context("missing open bond mark")?;
         used.insert(id);
-        anyhow::ensure!(
-            position.last_at() <= mark.quote.trade_at,
-            "mark predates settled title"
-        );
+        projection.validate_bond_mark(book, position_id, &mark.quote)?;
         let value = exact(
             mark.bond
                 .consideration(book, &mark.quote, qty, QuantityUnit::Native)?
@@ -292,6 +289,243 @@ mod tests {
     };
 
     use super::*;
+
+    #[rstest::rstest]
+    fn foreign_bond_revalues_across_fixings_and_realizes_only_on_settlement() {
+        use nautilus_model::financial::{
+            FuturesOrderReservations, capture_financial_archive, restore_financial_archive,
+        };
+
+        use crate::mixed::{self, MixedMark};
+
+        let currency = Currency::RUB();
+        let instrument = InstrumentId::from("BOND.MOEX");
+        let account = AccountId::from("MOEX-001");
+        let scope = FinancialScope {
+            dataset: "foreign-bond".into(),
+            environment: "backtest".into(),
+            account: account.to_string(),
+        };
+        let terms = |id: &str, from: u64, to: u64, rate: u32| DatedTerms {
+            id: id.into(),
+            instrument,
+            effective_from: from.into(),
+            effective_to: Some(to.into()),
+            available_at: from.into(),
+            source_sha256: format!("{rate:064x}"),
+            supersedes: None,
+            money: MoneyTerms {
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2),
+                margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::TEN,
+                    nominal_currency: Currency::USD(),
+                    nominal_fx: Some(Decimal::from(rate)),
+                },
+            },
+        };
+        let first = terms("first", 1, 5, 90);
+        let middle = terms("middle", 5, 7, 91);
+        let last = terms("last", 7, 12, 92);
+        let history =
+            |intermediate| TermsBook::new(vec![first.clone(), intermediate, last.clone()]).unwrap();
+        let book = history(middle.clone());
+        let bond = Bond::new(
+            instrument,
+            Symbol::from("BOND"),
+            1_u64.into(),
+            100_u64.into(),
+            1_u64.into(),
+            1_u64.into(),
+            2,
+            &book,
+        )
+        .unwrap();
+        let money = |rub: i128| ExactMoney {
+            currency,
+            amount_nanos: rub * 1_000_000_000,
+        };
+        let mut projection =
+            FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(2000)])
+                .unwrap();
+        let quote = |id: &str, trade: u64, settlement: u64| PublishedBondQuote {
+            instrument,
+            terms_id: id.into(),
+            trade_at: trade.into(),
+            settlement_at: settlement.into(),
+            available_at: trade.into(),
+            accrual_source_sha256: "b".repeat(64),
+            clean_percent: Decimal::from(100),
+            accrued_per_bond: Decimal::from(5),
+        };
+        let event = |seq: u64, at: u64, action| FinancialEvent {
+            scope: scope.clone(),
+            event_id: format!("bond-{seq}"),
+            source_sha256: "c".repeat(64),
+            effective_at: at.into(),
+            available_at: at.into(),
+            sequence: seq,
+            expected_revision: seq - 1,
+            action,
+        };
+        projection
+            .apply(
+                &book,
+                event(
+                    1,
+                    4,
+                    FinancialAction::SettledBondFill {
+                        position_id: "p".into(),
+                        trade_id: "buy".into(),
+                        quote: quote("first", 2, 4),
+                        delta: Decimal::ONE,
+                        commission: money(1),
+                    },
+                ),
+            )
+            .unwrap();
+        let mark = BondMark {
+            bond: bond.clone(),
+            quote: quote("last", 7, 7),
+        };
+        let value = |book: &TermsBook| {
+            value_account(
+                &projection,
+                book,
+                account,
+                currency,
+                std::slice::from_ref(&mark),
+                7_u64.into(),
+                0,
+            )
+        };
+        let snapshot = value(&book).unwrap();
+        assert_eq!(snapshot.unrealized_nanos, money(20).amount_nanos);
+        assert_eq!(snapshot.realized_nanos, money(-1).amount_nanos);
+        assert_eq!(snapshot.equity_nanos, money(2019).amount_nanos);
+        let owner = FuturesOrderReservations::new_mixed_cash(scope.clone(), currency).unwrap();
+        let mixed = mixed::value_account(
+            &projection,
+            &owner,
+            &book,
+            account,
+            currency,
+            &[MixedMark::Bond(mark.clone())],
+            7_u64.into(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(mixed.equity_nanos, snapshot.equity_nanos);
+        assert_eq!(mixed.unrealized_nanos, snapshot.unrealized_nanos);
+        let order = event(
+            2,
+            7,
+            FinancialAction::ReserveBondOrder {
+                order_id: "sell".into(),
+                position_id: "p".into(),
+                bond,
+                limit: quote("last", 7, 10),
+                delta: -Decimal::ONE,
+                fee_bound: money(1),
+                expires_at: None,
+            },
+        );
+        let mut amortization = middle.clone();
+        amortization.money.quotation = QuoteConvention::CleanPercent {
+            nominal: Decimal::from(9),
+            nominal_currency: Currency::USD(),
+            nominal_fx: Some(Decimal::from(91)),
+        };
+
+        for invalid in [
+            amortization,
+            DatedTerms {
+                effective_from: 6_u64.into(),
+                ..middle.clone()
+            },
+            DatedTerms {
+                available_at: 8_u64.into(),
+                ..middle.clone()
+            },
+            DatedTerms {
+                supersedes: Some(first.id.clone()),
+                ..middle.clone()
+            },
+        ] {
+            let broken = history(invalid);
+            assert!(value(&broken).is_err());
+            let mut staged = projection.clone();
+            assert!(staged.apply(&broken, order.clone()).is_err());
+            assert_eq!(staged.revision(), 1);
+            assert_eq!(staged.balance(currency), Some(money(1094).amount_nanos));
+        }
+        // An expired temporary revision cannot be hidden behind matching endpoint IDs.
+        let temporary = TermsBook::new(vec![
+            DatedTerms {
+                effective_to: last.effective_to,
+                ..first.clone()
+            },
+            DatedTerms {
+                supersedes: Some(first.id.clone()),
+                ..middle
+            },
+        ])
+        .unwrap();
+        assert!(
+            projection
+                .validate_bond_mark(&temporary, "p", &quote("first", 7, 7))
+                .is_err()
+        );
+        projection.apply(&book, order).unwrap();
+        projection
+            .apply(
+                &book,
+                event(
+                    3,
+                    8,
+                    FinancialAction::ExecuteReservedBondOrder {
+                        order_id: "sell".into(),
+                        trade_id: "sale".into(),
+                        quote: quote("last", 8, 10),
+                        commission: money(1),
+                    },
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            projection.position("p").unwrap().clean_basis(),
+            money(900).amount_nanos
+        );
+        let archive = capture_financial_archive(&projection, &book).unwrap();
+        let (mut restored, retained) = restore_financial_archive(
+            &archive.bytes,
+            &archive.blake3,
+            &scope,
+            CashAuthority::Calculated,
+            3,
+        )
+        .unwrap();
+        restored
+            .advance_bond_deadline(&retained, 10_u64.into())
+            .unwrap();
+        let closed = value_account(
+            &restored,
+            &retained,
+            account,
+            currency,
+            &[],
+            10_u64.into(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(closed.cash_nanos, money(2018).amount_nanos);
+        assert_eq!(closed.realized_nanos, money(18).amount_nanos);
+        assert_eq!(closed.unrealized_nanos, 0);
+        assert_eq!(closed.exposures[0].settled_quantity, Decimal::ZERO);
+    }
 
     #[rstest::rstest]
     fn everdeep_bond_portfolio_equity_continuous_across_settlement() {

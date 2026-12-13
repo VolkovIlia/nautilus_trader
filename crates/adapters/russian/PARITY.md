@@ -102,9 +102,26 @@ takes a serialized `PublishedBondQuote` and a Decimal quantity in securities.
 It returns clean, accrued and dirty settlement amounts in nanounits.
 The clean amount uses the settlement publication visible at trade time.
 Accrued interest per security is already in settlement currency.
-The financial projection supports reservation, settlement and archive replay
-within a publication. Changes of publication on an open position and
-foreign principal payments still require explicit lifecycle transitions.
+
+For historical replay, supply consecutive, bounded `DatedTerms` in the
+strategy replay configuration. A new FX fixing has its own ID, no
+`supersedes` link and unchanged non-FX economics. The projection checks
+all intervening terms for order reservations, fills and settlement. Both
+[isolated](../../portfolio/src/bond.rs) and [mixed](../../portfolio/src/mixed.rs)
+portfolio marks use that history. FX changes revalue open title while
+preserving acquisition cost. Gaps, future publications and skipped lifecycle
+events invalidate the transition. A reserved order keeps its original
+settlement terms through execution.
+
+Coupon detachment, amortization and redemption require explicit successor
+publications. For foreign principal, end the prior fixing at the event and
+start the successor at that instant. Supply actual settlement-currency cash
+for each position in `ScheduledBondPrincipal.payments`. The outstanding
+principal ratio determines the cost basis released. The backtest posts the
+supplied amount once, without applying a second conversion. The
+[Python strategy replay test](../../backtest/src/python/engine.rs) covers
+a four-asset account with a new fixing after settlement, reset and recovery.
+Live settlement sources and broker reconciliation for these cases remain open.
 
 A perpetual listing requires `perpetualFlag=true` and no maturity date.
 Rust `Bond::maturity_at()` now returns `Option<UnixNanos>` and Python

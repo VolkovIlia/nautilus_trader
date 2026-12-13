@@ -299,7 +299,7 @@ pub fn value_account(
     };
     let mut positions: Vec<_> = projection.positions().collect();
     positions.sort_unstable_by_key(|(id, _)| *id);
-    for (_, position) in positions {
+    for (position_id, position) in positions {
         // Preserve actual fee currencies, including those on closed cycles.
         // PnL is translated at observation FX, not historical RUB cost basis.
         let mut realized: Vec<_> = position.realized_money().collect();
@@ -318,10 +318,7 @@ pub fn value_account(
 
         match (*mark, position.treatment()) {
             (MixedMark::Bond(m), PositionTreatment::Bond) => {
-                anyhow::ensure!(
-                    position.last_at() <= m.quote.trade_at,
-                    "bond mark predates title"
-                );
+                projection.validate_bond_mark(book, position_id, &m.quote)?;
                 let value = m
                     .bond
                     .consideration(book, &m.quote, qty, QuantityUnit::Native)?;

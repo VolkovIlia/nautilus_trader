@@ -42,7 +42,7 @@ use nautilus_model::{
     financial::{
         CashAuthority, ClaimPayment, DatedTerms, Entitlement, ExactMoney, FinancialAction,
         FinancialClaim, FinancialEvent, FinancialPosition, FinancialProjection, FinancialScope,
-        PublishedBondQuote, QuantityUnit, QuoteConvention, RightKind, TermsBook,
+        PublishedBondQuote, QuantityUnit, RightKind, TermsBook,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, Venue},
     instruments::{Bond, InstrumentAny},
@@ -311,11 +311,8 @@ impl DatedBondSettlementModule {
                 "principal publication mismatch"
             );
             anyhow::ensure!(
-                matches!((old.money.quotation, terms.money.quotation),
-                (QuoteConvention::CleanPercent { nominal: before, nominal_currency: a, .. },
-                 QuoteConvention::CleanPercent { nominal: after, nominal_currency: b, .. })
-                    if before > after && a == self.currency && b == self.currency),
-                "principal requires a same-currency nominal reduction"
+                terms.is_bond_principal_reduction_from(old, principal.effective_at),
+                "principal requires a consistent nominal reduction"
             );
             principal.payments.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             anyhow::ensure!(
@@ -2353,6 +2350,81 @@ mod tests {
                 .unwrap();
         }
         amount
+    }
+
+    #[rstest::rstest]
+    fn foreign_bond_rolls_fixings_before_coupon_and_principal_without_rebasing() {
+        let (opening, mut terms, execution, mut coupon, mut principals) = lifecycle_fixture();
+        let quotation = |nominal: u32, rate: u32| QuoteConvention::CleanPercent {
+            nominal: Decimal::from(nominal),
+            nominal_currency: Currency::USD(),
+            nominal_fx: Some(Decimal::from(rate)),
+        };
+        let fixing = |prior: &DatedTerms, id: &str, from: u64, rate| DatedTerms {
+            id: id.into(),
+            effective_from: from.into(),
+            available_at: from.into(),
+            source_sha256: format!("{rate:064x}"),
+            supersedes: None,
+            money: MoneyTerms {
+                quotation: quotation(8, rate),
+                ..prior.money
+            },
+            ..prior.clone()
+        };
+        let attached = fixing(&terms[0], "attached-fx", 5, 101);
+        let ex = fixing(&terms[1], "ex-fx", 9, 104);
+        terms[0].money.quotation = quotation(8, 100);
+        terms[0].effective_to = Some(attached.effective_from);
+        terms[1].supersedes = Some(attached.id.clone());
+        terms[1].money.quotation = quotation(8, 102);
+        terms[1].effective_to = Some(ex.effective_from);
+        terms[2].supersedes = Some(ex.id.clone());
+        terms[2].money.quotation = quotation(6, 105);
+        terms[3].money.quotation = quotation(0, 110);
+        terms[3].effective_to = Some(13_u64.into());
+        coupon.entitlement.attached_terms_id = Some(attached.id.clone());
+        principals[0].previous_terms_id = ex.id.clone();
+        principals[0].payments[0].1.amount_nanos = 420_000_000_000;
+        principals[1].payments[0].1.amount_nanos = 1_320_000_000_000;
+        terms.extend([attached, ex]);
+        let build = |publications| {
+            DatedBondSettlementModule::new(
+                Venue::from("MOEX"),
+                AccountId::from("MOEX-001"),
+                "fixture".into(),
+                opening,
+                publications,
+                vec![execution.clone()],
+            )
+            .unwrap()
+            .with_lifecycle(vec![coupon.clone()], principals.clone())
+        };
+        let mut wrong = terms.clone();
+        wrong[2].money.quotation = QuoteConvention::CleanPercent {
+            nominal: Decimal::from(6),
+            nominal_currency: Currency::EUR(),
+            nominal_fx: Some(Decimal::from(105)),
+        };
+        assert!(build(wrong).is_err());
+        let module = build(terms).unwrap();
+        assert_eq!(commit_boundary(&module, 2), Decimal::ZERO);
+        assert_eq!(commit_boundary(&module, 4), Decimal::new(-160_968, 2));
+        assert_eq!(commit_boundary(&module, 6), Decimal::ZERO);
+        assert_eq!(commit_boundary(&module, 8), Decimal::new(2468, 2));
+        assert_eq!(commit_boundary(&module, 10), Decimal::from(420));
+        assert_eq!(
+            module.position("position").unwrap().clean_basis(),
+            1_188_000_000_000
+        );
+        assert_eq!(commit_boundary(&module, 12), Decimal::from(1320));
+        let position = module.position("position").unwrap();
+        assert_eq!(position.quantity(), Decimal::ZERO);
+        assert_eq!(position.realized(opening.currency), 155_000_000_000);
+        assert_eq!(
+            module.state.borrow().projection.balance(opening.currency),
+            Some(2_155_000_000_000)
+        );
     }
 
     #[rstest::rstest]

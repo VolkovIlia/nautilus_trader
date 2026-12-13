@@ -1928,7 +1928,15 @@ mod model_tests {
     };
 
     #[rstest]
-    fn moex_mixed_python_strategy_four_asset_classes() {
+    #[case::domestic(false, "100000000000", "105000000000", "1121000000000", "121000000000")]
+    #[case::foreign(true, "125000000000", "130000000000", "1146000000000", "146000000000")]
+    fn moex_mixed_python_strategy_four_asset_classes(
+        #[case] foreign: bool,
+        #[case] clean: &str,
+        #[case] dirty: &str,
+        #[case] equity_nanos: &str,
+        #[case] pnl: &str,
+    ) {
         use nautilus_model::{
             data::{OrderBookDelta, order::BookOrder},
             enums::{AssetClass, BookAction, OptionKind, OrderSide, TimeInForce},
@@ -1984,23 +1992,30 @@ mod model_tests {
                 margin,
             },
         };
-        let terms = vec![
+        let bond_quote = |rate| QuoteConvention::CleanPercent {
+            nominal: if foreign {
+                Decimal::ONE
+            } else {
+                Decimal::from(100)
+            },
+            nominal_currency: if foreign { Currency::USD() } else { currency },
+            nominal_fx: foreign.then_some(Decimal::from(rate)),
+        };
+        let mut bond_terms = term("bond", bond_id, bond_quote(100_u32), MarginRates::default());
+        let mark_terms = if foreign {
+            bond_terms.effective_to = Some(9_u64.into());
+            "bond-fixing"
+        } else {
+            "bond"
+        };
+        let mut terms = vec![
             term(
                 "stock",
                 stock,
                 QuoteConvention::CurrencyPerUnit,
                 MarginRates::default(),
             ),
-            term(
-                "bond",
-                bond_id,
-                QuoteConvention::CleanPercent {
-                    nominal: Decimal::from(100),
-                    nominal_currency: currency,
-                    nominal_fx: None,
-                },
-                MarginRates::default(),
-            ),
+            bond_terms,
             term(
                 "future",
                 future,
@@ -2021,6 +2036,21 @@ mod model_tests {
                 MarginRates::default(),
             ),
         ];
+
+        if foreign {
+            terms.push(DatedTerms {
+                effective_from: 9_u64.into(),
+                effective_to: Some(12_u64.into()),
+                available_at: 9_u64.into(),
+                source_sha256: "f".repeat(64),
+                ..term(
+                    mark_terms,
+                    bond_id,
+                    bond_quote(125_u32),
+                    MarginRates::default(),
+                )
+            });
+        }
         let book = TermsBook::new(terms.clone()).unwrap();
         let equity = Equity::builder()
             .instrument_id(stock)
@@ -2187,7 +2217,7 @@ mod model_tests {
                             bond: bond.clone(),
                             quote: PublishedBondQuote {
                                 instrument: bond_id,
-                                terms_id: "bond".into(),
+                                terms_id: mark_terms.into(),
                                 trade_at: 10_u64.into(),
                                 settlement_at: 10_u64.into(),
                                 available_at: 10_u64.into(),
@@ -2307,10 +2337,10 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
             assert_eq!(report["revision"], "7");
             let final_sample = &report["samples"][1];
             assert_eq!(final_sample["cash_nanos"], "881000000000");
-            assert_eq!(final_sample["equity_nanos"], "1121000000000");
+            assert_eq!(final_sample["equity_nanos"], equity_nanos);
             assert_eq!(final_sample["required_collateral_nanos"], "150000000000");
-            assert_eq!(final_sample["settled_bond_value_nanos"], "105000000000");
-            assert_eq!(final_sample["settled_bond_clean_nanos"], "100000000000");
+            assert_eq!(final_sample["settled_bond_value_nanos"], dirty);
+            assert_eq!(final_sample["settled_bond_clean_nanos"], clean);
             assert_eq!(final_sample["settled_bond_accrued_nanos"], "5000000000");
             let mut sample = engine.0.mixed_run_reports().remove(0).samples.remove(1);
             let mut legacy = serde_json::to_value(&sample).unwrap();
@@ -2322,7 +2352,7 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
             sample.settled_bond_value_nanos += 1;
             assert!(!sample.bond_values_reconcile());
             assert_eq!(final_sample["premium_option_value_nanos"], "25000000000");
-            assert_eq!(report["performance"]["pnl_nanos"], "121000000000");
+            assert_eq!(report["performance"]["pnl_nanos"], pnl);
             let (checkpoint, digest) = engine.py_take_mixed_strategy_checkpoint(py).unwrap();
             let envelope: serde_json::Value =
                 serde_json::from_slice(pyo3::types::PyBytesMethods::as_bytes(&checkpoint)).unwrap();
