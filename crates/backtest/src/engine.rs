@@ -40,7 +40,7 @@ use nautilus_common::{
         logging_clock_set_static_time,
     },
     messages::execution::{
-        CancelOrder, ModifyOrder, SubmitOrder, bond::BondCommandLane, futures::FuturesCommandLane,
+        CancelOrder, SubmitOrder, bond::BondCommandLane, futures::FuturesCommandLane,
     },
     msgbus::{self, MessagingSwitchboard},
     runner::{
@@ -84,6 +84,7 @@ use crate::{
     data_iterator::BacktestDataIterator,
     exchange::{SettlementScope, SimulatedExchange},
     execution_client::BacktestExecutionClient,
+    modules::dated_mixed::MixedRuntimeInstruction,
     result::{
         BacktestResult, CanonicalBacktestResult, CanonicalBacktestState, CanonicalDiagnostic,
         CanonicalDiagnosticCode, CanonicalRunOutcome,
@@ -314,12 +315,14 @@ impl MixedRuntimeCommands {
         venue.set_clock_time(now);
         let update = {
             let mut risk = risk.try_borrow_mut()?;
-            self.module.stage_runtime_submit(
+            self.module.stage_runtime_instructions(
                 &mut risk,
                 &self.lane,
-                command,
-                None,
-                (treatment, fee_bound),
+                &[MixedRuntimeInstruction {
+                    command: command.clone(),
+                    modification: None,
+                    evidence: (treatment, fee_bound),
+                }],
                 now,
             )?
         };
@@ -330,12 +333,7 @@ impl MixedRuntimeCommands {
     fn submit_from_risk(
         &self,
         risk: &mut RiskEngine,
-        command: &SubmitOrder,
-        modification: Option<&ModifyOrder>,
-        evidence: (
-            crate::modules::dated_mixed::MixedRuntimeTreatment,
-            ExactMoney,
-        ),
+        instructions: &[MixedRuntimeInstruction<'_>],
     ) -> anyhow::Result<()> {
         let now = risk.clock().try_borrow()?.timestamp_ns();
         let exchange = self
@@ -345,14 +343,9 @@ impl MixedRuntimeCommands {
         let venue = exchange.try_borrow_mut()?;
         venue.check_callback_error()?;
         venue.set_clock_time(now);
-        let update = self.module.stage_runtime_submit(
-            risk,
-            &self.lane,
-            command,
-            modification,
-            evidence,
-            now,
-        )?;
+        let update = self
+            .module
+            .stage_runtime_instructions(risk, &self.lane, instructions, now)?;
         self.commit(&venue, &update)
     }
 
@@ -1189,7 +1182,14 @@ impl BacktestEngine {
                     id,
                     Rc::new(move |risk, cmd| {
                         let at = risk.clock().try_borrow()?.timestamp_ns();
-                        submit.submit_from_risk(risk, cmd, None, source(cmd, at)?)
+                        submit.submit_from_risk(
+                            risk,
+                            &[MixedRuntimeInstruction {
+                                command: cmd.clone(),
+                                modification: None,
+                                evidence: source(cmd, at)?,
+                            }],
+                        )
                     }),
                 )?;
             let modify = runtime.clone();
@@ -1197,13 +1197,22 @@ impl BacktestEngine {
             self.kernel
                 .risk_engine
                 .borrow_mut()
-                .register_mixed_modify_route(
+                .register_mixed_modifications_route(
                     id,
-                    Rc::new(move |risk, cmd| {
+                    Rc::new(move |risk, changes| {
                         let at = risk.clock().try_borrow()?.timestamp_ns();
-                        let projected = modify.module.project_modification(cmd)?;
-                        let economics = source(&projected, at)?;
-                        modify.submit_from_risk(risk, &projected, Some(cmd), economics)
+                        let mut instructions = Vec::with_capacity(changes.len());
+
+                        for change in changes {
+                            let command = modify.module.project_modification(change)?;
+                            let evidence = source(&command, at)?;
+                            instructions.push(MixedRuntimeInstruction {
+                                command,
+                                modification: Some(change),
+                                evidence,
+                            });
+                        }
+                        modify.submit_from_risk(risk, &instructions)
                     }),
                 )?;
             let cancel = runtime.clone();

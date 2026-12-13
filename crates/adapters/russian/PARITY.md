@@ -428,13 +428,33 @@ cached venue ID. An unknown outcome blocks new admission. A restart
 never resends the replacement. Repeated resizing has local tests for both
 account scopes and still needs broker confirmation.
 
-Mixed replay supports changes to unfilled stock, option and futures
-limits in active trading. It recomputes fees, monetary notional and
-collateral before changing the wallet or publishing `OrderUpdated`.
-The simulation retains its venue ID, resets priority time and preserves
-the original expiry. A denial leaves the accepted reservation intact.
-Bond and partially filled orders require separate cancellation and a new
-order after reconciliation.
+Mixed replay accepts `Strategy.modify_order` and `Strategy.modify_orders`
+for working stock, option and futures limits in active trading. For a
+partially filled order, pass the new total quantity including prior fills.
+The new total must exceed the executed quantity. The per-order risk ceiling
+uses the full revised notional. Reservations and fee estimates cover the
+remaining quantity. The venue ID and expiry stay unchanged. A successful
+change resets priority time. Bonds still require cancellation and a new order.
+
+Use distinct order IDs for one instrument and one client per batch. For example,
+a Python strategy can reprice one limit and resize a second limit together.
+
+```python
+self.modify_orders(
+    [
+        (first.client_order_id, None, revised_price, None),
+        (second.client_order_id, revised_total, None, None),
+    ]
+)
+```
+
+The simulator stages changes in request order. Each intermediate reservation
+must fit the available collateral. The risk engine reserves one modification
+slot per child in the same window as single changes. A failed admission
+preserves the original orders and consumes no slots. One wallet acknowledgement
+precedes all successful `OrderUpdated` events. A checkpoint restores the
+confirmed changes, remaining reservations and rate usage. This batch behavior
+applies to the mixed backtest. The broker limitations above still apply.
 
 ## Exchange sessions
 

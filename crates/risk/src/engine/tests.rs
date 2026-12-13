@@ -327,3 +327,109 @@ fn test_mixed_modify_checkpoint_restores_both_budgets_atomically(mut engine: Ris
         saved
     );
 }
+
+#[rstest]
+#[case::same_scope("valid")]
+#[case::foreign_client("client")]
+#[case::different_timestamp("clock")]
+#[case::duplicate_command("command")]
+#[case::legacy_owner("legacy")]
+fn test_mixed_batch_routing_is_exclusive(mut engine: RiskEngine, #[case] scenario: &str) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let id = instrument.id();
+    engine
+        .cache
+        .borrow_mut()
+        .add_instrument(instrument)
+        .unwrap();
+    let mut changes = Vec::new();
+
+    for name in ["O-001", "O-002"] {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from(name))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100"))
+            .price(Price::from("1.00000"))
+            .build();
+        changes.push(ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            id,
+            order.client_order_id(),
+            None,
+            Some(Quantity::from("200")),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ));
+        engine
+            .cache
+            .borrow_mut()
+            .add_order(order, None, None, true)
+            .unwrap();
+    }
+
+    match scenario {
+        "client" => changes[1].client_id = Some(ClientId::from("OTHER")),
+        "clock" => changes[1].ts_init = UnixNanos::from(1),
+        "command" => changes[1].command_id = changes[0].command_id,
+        _ => {}
+    }
+    let batch = BatchModifyOrders::new(
+        changes[0].trader_id,
+        None,
+        changes[0].strategy_id,
+        id,
+        changes.clone(),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+    let (handler, saved) = get_typed_into_message_saving_handler::<OrderEventAny>(None);
+    msgbus::register_order_event_endpoint(MessagingSwitchboard::exec_engine_process(), handler);
+    engine
+        .register_mixed_submit_route(id, Rc::new(|_, _| unreachable!()))
+        .unwrap();
+    let routed = Rc::new(RefCell::new(Vec::new()));
+
+    if scenario == "legacy" {
+        engine
+            .register_mixed_modify_route(id, Rc::new(|_, _| unreachable!()))
+            .unwrap();
+    } else {
+        let received = Rc::clone(&routed);
+        engine
+            .register_mixed_modifications_route(
+                id,
+                Rc::new(move |_, commands| {
+                    received.borrow_mut().push(commands.to_vec());
+                    Ok(())
+                }),
+            )
+            .unwrap();
+    }
+    engine.execute(TradingCommand::ModifyOrders(batch));
+    let events = saved.get_messages();
+
+    if scenario == "valid" {
+        assert!(events.is_empty());
+        assert_eq!(*routed.borrow(), vec![changes]);
+    } else {
+        assert!(routed.borrow().is_empty());
+        assert_eq!(events.len(), changes.len());
+
+        for (event, change) in events.iter().zip(changes) {
+            let OrderEventAny::ModifyDenied(denied) = event else {
+                panic!("expected modification denial");
+            };
+            assert_eq!(denied.client_order_id, change.client_order_id);
+            assert_eq!(denied.causation_id, Some(change.command_id));
+        }
+    }
+}

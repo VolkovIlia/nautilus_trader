@@ -5306,11 +5306,10 @@ impl Cache {
 
             if let OrderEventAny::Updated(update) = event {
                 anyhow::ensure!(
-                    update.quantity.is_positive()
+                    update.quantity > snapshot.filled_qty()
                         && update.price.is_some()
                         && update.venue_order_id.is_some()
                         && update.venue_order_id == snapshot.venue_order_id()
-                        && snapshot.filled_qty().is_zero()
                         && snapshot.is_pending_update()
                         && matches!(snapshot.last_event(), OrderEventAny::PendingUpdate(pending)
                             if pending.causation_id.is_some() && pending.causation_id == update.causation_id),

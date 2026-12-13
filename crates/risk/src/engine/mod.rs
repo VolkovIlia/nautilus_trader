@@ -19,7 +19,7 @@ pub mod config;
 
 use std::{cell::RefCell, collections::BTreeMap, fmt::Debug, rc::Rc};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use config::RiskEngineConfig;
 use indexmap::IndexMap;
 use nautilus_common::{
@@ -73,6 +73,10 @@ pub type BondSubmitRoute = Rc<dyn Fn(&mut RiskEngine, &SubmitOrder) -> anyhow::R
 /// Synchronous modification route for a registered mixed backtest.
 pub type MixedModifyRoute = Rc<dyn Fn(&mut RiskEngine, &ModifyOrder) -> anyhow::Result<()>>;
 
+/// One synchronous admission for all changes to a mixed instrument.
+pub type MixedModificationsRoute =
+    Rc<dyn Fn(&mut RiskEngine, &[ModifyOrder]) -> anyhow::Result<()>>;
+
 /// Effective controls for a dedicated backtest using synchronous dated reservations.
 /// Admission times are reconstructed from the acknowledged order journal.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -106,7 +110,7 @@ pub struct RiskEngine {
     bond_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     futures_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     mixed_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
-    mixed_modify_routes: AHashMap<InstrumentId, MixedModifyRoute>,
+    mixed_modify_routes: AHashMap<InstrumentId, MixedModificationsRoute>,
     command_count: u64,
     event_count: u64,
 }
@@ -705,6 +709,26 @@ impl RiskEngine {
         instrument: InstrumentId,
         route: MixedModifyRoute,
     ) -> anyhow::Result<()> {
+        self.register_mixed_modifications_route(
+            instrument,
+            Rc::new(move |risk, changes| {
+                let [change] = changes else {
+                    anyhow::bail!("mixed route supports individual modifications only");
+                };
+                route(risk, change)
+            }),
+        )
+    }
+
+    /// Register a single owner for individual and batch modifications.
+    ///
+    /// # Errors
+    /// Returns an error if the submit owner is missing or a modify route already exists.
+    pub fn register_mixed_modifications_route(
+        &mut self,
+        instrument: InstrumentId,
+        route: MixedModificationsRoute,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.has_mixed_submit_route(instrument)
                 && !self.mixed_modify_routes.contains_key(&instrument),
@@ -1169,13 +1193,50 @@ impl RiskEngine {
         notional: ExactMoney,
         allowed: &[InstrumentId],
     ) -> anyhow::Result<()> {
+        self.admit_mixed_runtime_modifications(
+            account_id,
+            instrument,
+            at,
+            prior,
+            &[notional],
+            allowed,
+        )
+    }
+
+    /// Validate each replacement against the original wallet, then reserve
+    /// the entire batch in the same rate window as individual modifications.
+    ///
+    /// # Errors
+    /// Returns an error if the batch is empty, trading is inactive, economics are invalid or
+    /// the rate limit is exceeded.
+    pub fn admit_mixed_runtime_modifications(
+        &mut self,
+        account_id: AccountId,
+        instrument: InstrumentId,
+        at: UnixNanos,
+        prior: &FuturesCollateral,
+        notionals: &[ExactMoney],
+        allowed: &[InstrumentId],
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.trading_state == TradingState::Active,
             "mixed modifications require active trading"
         );
-        self.validate_mixed_budget(account_id, instrument, at, prior, notional, Some(allowed))?;
+        // One instrument and one ceiling. Checking the largest replacement
+        // avoids scanning the isolated account once per child.
+        let largest = notionals
+            .iter()
+            .max_by_key(|value| value.amount_nanos)
+            .ok_or_else(|| anyhow::anyhow!("empty mixed modification batch"))?;
         anyhow::ensure!(
-            self.throttler_modify.try_reserve(1),
+            notionals
+                .iter()
+                .all(|value| value.amount_nanos > 0 && value.currency == largest.currency),
+            "invalid mixed modification notionals"
+        );
+        self.validate_mixed_budget(account_id, instrument, at, prior, *largest, Some(allowed))?;
+        anyhow::ensure!(
+            self.throttler_modify.try_reserve(notionals.len()),
             "exceeded mixed modification rate"
         );
         Ok(())
@@ -1632,7 +1693,7 @@ impl RiskEngine {
             .cloned()
         {
             if self.validate_modify_order(&command)
-                && let Err(e) = route(self, &command)
+                && let Err(e) = route(self, std::slice::from_ref(&command))
             {
                 let order = Self::get_existing_order(&self.cache, &command);
                 self.deny_modify_order(
@@ -1668,7 +1729,53 @@ impl RiskEngine {
         self.throttler_modify.send(command);
     }
 
+    fn handle_mixed_modifications(
+        &mut self,
+        command: &BatchModifyOrders,
+        route: &MixedModificationsRoute,
+    ) {
+        let mut ids = AHashSet::new();
+        let mut commands = AHashSet::new();
+        let valid = !command.modifies.is_empty()
+            && command.params.is_none()
+            && command.modifies.iter().all(|change| {
+                change.instrument_id == command.instrument_id
+                    && change.trader_id == command.trader_id
+                    && change.strategy_id == command.strategy_id
+                    && change.client_id == command.client_id
+                    && change.ts_init == command.ts_init
+                    && change.params.is_none()
+                    && ids.insert(change.client_order_id)
+                    && commands.insert(change.command_id)
+            });
+        let reason = if valid {
+            if !self.validate_batch_modify_orders(command) {
+                return;
+            }
+            let Err(e) = route(self, &command.modifies) else {
+                return;
+            };
+            format!("Mixed batch modification failed: {e:#}")
+        } else {
+            "Invalid mixed modification batch".to_string()
+        };
+
+        for change in &command.modifies {
+            let order = Self::get_existing_order(&self.cache, change);
+            self.deny_modify_order(order.as_ref(), change, &reason);
+        }
+    }
+
     fn handle_batch_modify_orders(&mut self, command: BatchModifyOrders) {
+        if let Some(route) = self
+            .mixed_modify_routes
+            .get(&command.instrument_id)
+            .cloned()
+        {
+            self.handle_mixed_modifications(&command, &route);
+            return;
+        }
+
         if command
             .modifies
             .iter()

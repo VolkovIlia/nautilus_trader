@@ -2788,6 +2788,28 @@ assert closer.portfolio.total_pnls()[reporting_currency].as_decimal() == cash_ou
                 .unwrap();
             globals.set_item("lower_price", Price::from("98")).unwrap();
             globals.set_item("two", Quantity::from(2)).unwrap();
+            globals.set_item("three", Quantity::from(3)).unwrap();
+            let mut partial = working.clone();
+
+            for (instrument, price) in [(future, "99"), (option, "19")] {
+                partial
+                    .historical
+                    .actions
+                    .push(MixedReplayAction::MarketDelta(OrderBookDelta::new(
+                        instrument,
+                        BookAction::Add,
+                        BookOrder::new(OrderSide::Sell, Price::from(price), Quantity::from(1), 2),
+                        0,
+                        2,
+                        5_u64.into(),
+                        5_u64.into(),
+                    )));
+            }
+            globals
+                .set_item("partial_json", serde_json::to_string(&partial).unwrap())
+                .unwrap();
+            globals.set_item("option_price", Price::from("19")).unwrap();
+            globals.set_item("six", Quantity::from(6)).unwrap();
             globals.set_item("config_json", &config_json).unwrap();
             globals.set_item("expected", wire.to_string()).unwrap();
             globals.set_item("expected_fills", fills).unwrap();
@@ -2969,6 +2991,162 @@ for mode in ("single", "batch", "all"):
         assert initial.fills == resumed.fills
         assert replayed == baseline
         node.dispose()
+
+class BatchStrategy(MixedStrategy):
+    def on_start(self):
+        super().on_start()
+        self.updated = []
+        self.denied = []
+        self.fill_quantities = []
+        self.fill_pnls = []
+        if not getattr(self, "restored", False):
+            self.clock.set_time_alert_ns("batch", 4)
+        if self.clock.timestamp_ns() < 5:
+            self.clock.set_time_alert_ns("single", 5)
+
+    def on_time_event(self, event):
+        if event.name == "submit":
+            for position in (positions[0], new_cycle):
+                order = self.order_factory.limit(instruments[0], buy, quantity, lower_price, **duration(7))
+                self.submit_order(order, position_id=position)
+            return
+        first, second = sorted(self.cache.orders_open(instrument_id=instruments[0]), key=lambda o: str(o.client_order_id))
+        if event.name == "batch":
+            target = first if self.mode == "duplicate" else second
+            self.modify_orders([
+                (first.client_order_id, six if self.mode == "collateral" else None, resting_price, None),
+                (target.client_order_id, six if self.mode == "collateral" else two, None, None),
+            ])
+        elif self.mode == "accepted":
+            assert first.price == resting_price and second.quantity == two
+            self.modify_order(first.client_order_id, price=lower_price)
+        else:
+            assert first.price == second.price == lower_price
+            assert first.quantity == second.quantity == quantity
+            self.modify_order(first.client_order_id, price=resting_price)
+
+    def on_order_updated(self, event):
+        self.updated.append((event.ts_event, event.quantity, event.price))
+
+    def on_order_modify_denied(self, event):
+        self.denied.append((event.ts_event, str(event.reason)))
+
+def run_batch(mode, start, **kwargs):
+    rate = 1 if mode == "rate" else 2
+    maximum = {"notional": 150, "collateral": 600}.get(mode, 200)
+    risk = RiskEngineConfig(max_order_modify_rate=f"{rate}/00:00:01",
+        max_notional_per_order={str(instruments[0]): maximum})
+    config = BacktestRunConfig(
+        id="batch", venues=[], data=[], start=start, end=10, raise_exception=True,
+        engine=BacktestEngineConfig(risk_engine=risk),
+        mixed_strategy=(working_json, definitions), dispose_on_completion=False, **kwargs,
+    )
+    node = BacktestNode([config])
+    node.build()
+    strategy = BatchStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+    strategy.mode = mode
+    node.add_strategy("batch", strategy)
+    result, = node.run()
+    if mode == "accepted":
+        updates = [(4, quantity, resting_price), (4, two, lower_price)]
+        denials = [5]
+        reason = "exceeded mixed modification rate"
+    else:
+        updates = [(5, quantity, resting_price)]
+        denials = [4, 4]
+        reason = {"rate": "exceeded mixed modification rate", "notional": "maximum monetary notional",
+                  "collateral": "insufficient shared cash order collateral",
+                  "duplicate": "Invalid mixed modification batch"}[mode]
+    assert strategy.updated == [item for item in updates if item[0] > start], strategy.updated
+    assert [t for t, _ in strategy.denied] == [t for t in denials if t > start], strategy.denied
+    assert all(reason in message for _, message in strategy.denied), strategy.denied
+    assert len(strategy.accepted) == 2 and len(strategy.fills) == 1
+    assert strategy.portfolio.net_position(instruments[0]) == 1
+    return node, strategy, json.loads(result.summary["mixed_run_reports_json"])
+
+for mode in ("accepted", "notional", "rate", "duplicate", "collateral"):
+    for boundary in (4, 5):
+        node, initial, baseline = run_batch(mode, 1, mixed_checkpoint_at=boundary)
+        saved, fingerprint = node.take_mixed_strategy_checkpoint("batch")
+        node.dispose()
+        node, resumed, replayed = run_batch(mode, boundary, mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
+        assert initial.fills == resumed.fills
+        assert replayed == baseline
+        node.dispose()
+
+class PartialStrategy(MixedStrategy):
+    def on_start(self):
+        super().on_start()
+        self.updated = []
+        self.denied = []
+        self.expired = []
+        self.fill_quantities = []
+        self.fill_pnls = []
+        if self.clock.timestamp_ns() < 5:
+            self.clock.set_time_alert_ns("amend", 5)
+
+    def on_time_event(self, event):
+        if event.name == "submit":
+            order = self.order_factory.limit(instruments[self.index], buy, two, prices[self.index], **duration(7))
+            self.submit_order(order, position_id=positions[self.index])
+            return
+        order, = self.cache.orders_open(instrument_id=instruments[self.index])
+        assert order.filled_qty == order.leaves_qty == quantity
+        self.modify_order(order.client_order_id,
+            quantity=quantity if self.mode == "filled" else three, price=self.revised_price)
+
+    def on_order_modify_denied(self, event):
+        self.denied.append(str(event.reason))
+
+    def on_order_updated(self, event):
+        order = self.cache.order(event.client_order_id)
+        self.updated.append((event.quantity, order.filled_qty, order.leaves_qty, order.price))
+
+    def on_order_expired(self, event):
+        order = self.cache.order(event.client_order_id)
+        self.expired.append((event.ts_event, order.quantity, order.filled_qty, order.leaves_qty))
+
+def run_partial(index, mode, start, **kwargs):
+    maximum = {0: 250, 2: 2500, 3: 50}[index] if mode == "ceiling" else 3000
+    risk = RiskEngineConfig(max_notional_per_order={str(instruments[index]): maximum})
+    config = BacktestRunConfig(
+        id="partial", venues=[], data=[], start=start, end=10, raise_exception=True,
+        engine=BacktestEngineConfig(risk_engine=risk),
+        mixed_strategy=(partial_json, definitions), dispose_on_completion=False, **kwargs,
+    )
+    node = BacktestNode([config])
+    node.build()
+    strategy = PartialStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+    strategy.mode = mode
+    strategy.index = index
+    strategy.revised_price = option_price if index == 3 else resting_price
+    node.add_strategy("partial", strategy)
+    result, = node.run()
+    if mode == "accepted":
+        assert strategy.updated == ([(three, quantity, two, strategy.revised_price)] if start < 5 else []), strategy.updated
+        assert not strategy.denied
+        assert strategy.expired == [(7, three, two, quantity)], strategy.expired
+    else:
+        assert not strategy.updated and not strategy.expired
+        if start < 5:
+            reason = "maximum monetary notional" if mode == "ceiling" else "exceed already filled quantity"
+            assert len(strategy.denied) == 1 and reason in strategy.denied[0], strategy.denied
+        else:
+            assert not strategy.denied
+    assert len(strategy.accepted) == 1 and len(set(strategy.fills)) == len(strategy.fills) == 2
+    assert strategy.portfolio.net_position(instruments[index]) == 2
+    return node, strategy, json.loads(result.summary["mixed_run_reports_json"])
+
+for index in (0, 2, 3):
+    for mode in ("accepted", "ceiling", "filled"):
+        for boundary in (4, 5):
+            node, initial, baseline = run_partial(index, mode, 1, mixed_checkpoint_at=boundary)
+            saved, fingerprint = node.take_mixed_strategy_checkpoint("partial")
+            node.dispose()
+            node, resumed, replayed = run_partial(index, mode, boundary, mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
+            assert initial.fills == resumed.fills
+            assert replayed == baseline
+            node.dispose()
 
 class ResizeStrategy(MixedStrategy):
     def on_start(self):
