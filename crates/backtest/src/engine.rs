@@ -7231,10 +7231,66 @@ mod tests {
                         .is_err()
                 );
                 assert!(restored.snapshots(&account).is_empty());
+                let mut altered = exact[1].clone();
+                altered.at = end;
+                altered
+                    .instrument_values
+                    .as_mut()
+                    .unwrap()
+                    .get_mut(&instrument)
+                    .unwrap()
+                    .unrealized_nanos += 1;
+                assert!(
+                    restored
+                        .restore_mixed_snapshots(&[(&exact[0], &[]), (&altered, final_mark)])
+                        .is_err()
+                );
+                assert!(restored.snapshots(&account).is_empty());
+                assert!(restored.total_pnl(&instrument).is_none());
                 exact[1].at = end;
                 restored
                     .restore_mixed_snapshots(&[(&exact[0], &[]), (&exact[1], final_mark)])
                     .unwrap();
+                assert_eq!(
+                    restored.realized_pnl(&instrument),
+                    Some(Money::from("0 RUB"))
+                );
+                assert_eq!(
+                    restored.unrealized_pnl(&instrument),
+                    Some(Money::from("20 RUB"))
+                );
+                assert_eq!(restored.total_pnl(&instrument), Some(Money::from("20 RUB")));
+                let exposure = Money::from("120 RUB");
+                assert_eq!(
+                    restored.net_exposure(&instrument, None, None, None),
+                    Some(exposure)
+                );
+                assert_eq!(
+                    restored
+                        .net_exposures(&instrument.venue, Some(&account), None)
+                        .unwrap()[&currency],
+                    exposure
+                );
+                assert_eq!(
+                    restored.mark_values(&instrument.venue, None)[&currency],
+                    exposure
+                );
+                assert_eq!(
+                    restored.equity(&instrument.venue, None)[&currency],
+                    Money::from("1020 RUB")
+                );
+                assert!(
+                    restored
+                        .total_pnl_for_account(
+                            &instrument,
+                            None,
+                            Some(&account),
+                            Some(Currency::USD())
+                        )
+                        .is_none()
+                );
+                let totals = restored.total_pnls(&venue, Some(&account), None).unwrap();
+                assert_eq!(totals[&currency], Money::from("20 RUB"));
                 let latest = restored.build_snapshot(&account).unwrap();
                 assert_eq!(latest.is_stale, carried);
                 assert_eq!(latest.total_equity, expected);

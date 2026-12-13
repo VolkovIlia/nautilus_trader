@@ -2279,6 +2279,11 @@ mod model_tests {
             globals
                 .set_item("other_account", AccountId::from("OTHER-001"))
                 .unwrap();
+            globals.set_item("reporting_currency", currency).unwrap();
+            globals.set_item("mixed_venue", venue).unwrap();
+            globals
+                .set_item("bond_gain", if foreign { 35 } else { 10 })
+                .unwrap();
             globals.set_item("expected_equity", equity_nanos).unwrap();
             globals.set_item("expected_pnl", pnl).unwrap();
             py.run(
@@ -2291,6 +2296,7 @@ def check_quantities(strategy):
     else:
         assert strategy.opening_quantities == [0] * 4
         assert strategy.fill_quantities == [1] * 4
+        assert strategy.fill_pnls == [None] * 4
 
 def check_mixed_portfolio(portfolio):
     assert not portfolio.is_completely_net_flat()
@@ -2302,6 +2308,21 @@ def check_mixed_portfolio(portfolio):
         assert portfolio.is_net_long(instrument, mixed_account)
         assert not portfolio.is_net_short(instrument)
         assert portfolio.is_net_flat(instrument, other_account)
+    for instrument, realized, unrealized in zip(instruments, [-1, -1, 99, -1], [10, bond_gain, 0, 5]):
+        assert portfolio.realized_pnl(instrument, mixed_account).as_decimal() == realized
+        assert portfolio.unrealized_pnl(instrument).as_decimal() == unrealized
+        assert portfolio.total_pnl(instrument).as_decimal() == realized + unrealized
+    assert portfolio.unrealized_pnl(instruments[1], price=prices[1]) is None
+    assert portfolio.realized_pnls()[reporting_currency].as_decimal() == 96
+    assert portfolio.unrealized_pnls(account_id=mixed_account)[reporting_currency].as_decimal() == 15 + bond_gain
+    assert portfolio.total_pnls()[reporting_currency].as_decimal() * 10**9 == int(expected_pnl)
+    marks = [110, 95 + bond_gain, 1100, 25]
+    assert [portfolio.net_exposure(i).as_decimal() for i in instruments] == marks
+    assert portfolio.net_exposures()[reporting_currency].as_decimal() == sum(marks)
+    assert portfolio.mark_values()[reporting_currency].as_decimal() == sum(marks)
+    equity = portfolio.equity(venue=mixed_venue)
+    assert equity == portfolio.equity(account_id=mixed_account)
+    assert equity[reporting_currency].as_decimal() * 10**9 == int(expected_equity)
     samples = portfolio.snapshots(mixed_account)
     assert [sample.ts_event for sample in samples] == [1, 10]
     assert samples[0].is_registration and not samples[1].is_registration
@@ -2316,6 +2337,7 @@ class MixedStrategy(Strategy):
         if not getattr(self, "restored", False):
             self.fills = []
             self.fill_quantities = []
+            self.fill_pnls = []
             self.accepted = []
             self.clock.set_time_alert_ns("submit", 3)
 
@@ -2339,6 +2361,7 @@ class MixedStrategy(Strategy):
 
     def on_order_filled(self, event):
         self.fill_quantities.append(self.portfolio.net_position(event.instrument_id, mixed_account))
+        self.fill_pnls.append(self.portfolio.total_pnl(event.instrument_id))
         self.fills.append(str(event.trade_id))
 
 strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
@@ -2385,11 +2408,31 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
             assert_eq!(final_sample["settled_bond_value_nanos"], dirty);
             assert_eq!(final_sample["settled_bond_clean_nanos"], clean);
             assert_eq!(final_sample["settled_bond_accrued_nanos"], "5000000000");
+            assert_eq!(
+                final_sample["instrument_values"]["FUT.MOEX"]["signed_notional_nanos"],
+                "1100000000000"
+            );
+            assert_eq!(
+                final_sample["instrument_values"]["FUT.MOEX"]["realized_nanos"],
+                "99000000000"
+            );
             let mut sample = engine.0.mixed_run_reports().remove(0).samples.remove(1);
             let mut legacy = serde_json::to_value(&sample).unwrap();
             legacy.as_object_mut().unwrap().remove("bond_values");
+            legacy.as_object_mut().unwrap().remove("instrument_values");
             let restored: MixedAccountSnapshot = serde_json::from_value(legacy).unwrap();
             assert!(restored.bond_values.is_none());
+            assert!(restored.instrument_values.is_none());
+            assert!(restored.pnls_reconcile());
+            assert!(sample.pnls_reconcile());
+            sample
+                .instrument_values
+                .as_mut()
+                .unwrap()
+                .get_mut(&future)
+                .unwrap()
+                .realized_nanos += 1;
+            assert!(!sample.pnls_reconcile());
             assert_eq!(restored.equity_nanos, sample.equity_nanos);
             assert!(sample.bond_values_reconcile());
             sample.settled_bond_value_nanos += 1;

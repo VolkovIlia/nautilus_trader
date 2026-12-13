@@ -285,6 +285,22 @@ exposure and a sale reduces it while cash and legal title remain subject to
 settlement. Recovery restores the committed quantities before strategy
 startup. This integration does not create generic cache position cycles.
 
+At a scheduled valuation, standard Rust and Python portfolio queries expose
+realized, unrealized and total PnL by instrument and account in RUB.
+`net_exposure` uses the magnitude of the signed instrument value and
+`net_exposures` sums those magnitudes. `mark_values` sums signed values,
+including accrued interest on bonds and derivative notionals. `equity`
+includes the financial result of futures without adding their notional.
+The report stores `instrument_values` as decimal strings in RUB nanounits.
+Currency-level corporate losses reduce account realized PnL. FX on cash
+is reported separately and included in equity.
+
+Queries require the current observation timestamp and financial revision.
+A fill invalidates an earlier valuation even at the same timestamp.
+Instrument PnL and exposure are unavailable for older samples without
+a breakdown. Price overrides and alternate reporting currencies are
+unsupported for this valuation.
+
 Ending equity includes marked assets, pending settlement, claims and FX.
 Native balances and margin locks stay separate. The analyzer counts
 translated foreign cash once and keeps other venues' balances in their

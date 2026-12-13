@@ -244,7 +244,7 @@ impl PyPortfolio {
     ) -> PyResult<Py<PyDict>> {
         self.validate_query_scope(venue.as_ref(), account_id.as_ref())?;
         let Some(venue) = venue else {
-            let venues = self.position_venues(false, account_id.as_ref());
+            let venues = self.valuation_venues(false, account_id.as_ref());
             return self.aggregate_currency_maps(py, venues, |portfolio, venue| {
                 portfolio.realized_pnls(venue, account_id.as_ref(), target_currency)
             });
@@ -268,7 +268,7 @@ impl PyPortfolio {
     ) -> PyResult<Py<PyDict>> {
         self.validate_query_scope(venue.as_ref(), account_id.as_ref())?;
         let Some(venue) = venue else {
-            let venues = self.position_venues(true, account_id.as_ref());
+            let venues = self.valuation_venues(true, account_id.as_ref());
             return self.aggregate_currency_maps(py, venues, |portfolio, venue| {
                 portfolio.unrealized_pnls(venue, account_id.as_ref(), target_currency)
             });
@@ -293,7 +293,7 @@ impl PyPortfolio {
         self.validate_query_scope(venue.as_ref(), account_id.as_ref())?;
         let Some(venue) = venue else {
             // Closed-only venues still contribute realized PnL.
-            let venues = self.position_venues(false, account_id.as_ref());
+            let venues = self.valuation_venues(false, account_id.as_ref());
             return self.aggregate_currency_maps(py, venues, |portfolio, venue| {
                 portfolio.total_pnls(venue, account_id.as_ref(), target_currency)
             });
@@ -339,7 +339,7 @@ impl PyPortfolio {
     ) -> PyResult<Py<PyDict>> {
         self.validate_query_scope(venue.as_ref(), account_id.as_ref())?;
         let Some(venue) = venue else {
-            let venues = self.position_venues(true, account_id.as_ref());
+            let venues = self.valuation_venues(true, account_id.as_ref());
             return self.aggregate_currency_maps(py, venues, |portfolio, venue| {
                 Some(portfolio.mark_values(venue, account_id.as_ref()))
             });
@@ -617,6 +617,16 @@ impl PyPortfolio {
         self.with_account_for_query(venue, account_id, read)
     }
 
+    fn valuation_venues(&self, open_only: bool, account_id: Option<&AccountId>) -> Vec<Venue> {
+        let mut venues = self.position_venues(open_only, account_id);
+        for venue in self.0.borrow().mixed_valuation_venues(account_id) {
+            if !venues.contains(&venue) {
+                venues.push(venue);
+            }
+        }
+        venues
+    }
+
     fn position_venues(&self, open_only: bool, account_id: Option<&AccountId>) -> Vec<Venue> {
         let portfolio = self.0.borrow();
         let cache = portfolio.cache().borrow();
@@ -663,7 +673,7 @@ impl PyPortfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> PyResult<Option<Py<PyDict>>> {
-        let venues = self.position_venues(true, account_id);
+        let venues = self.valuation_venues(true, account_id);
         if venues.is_empty() {
             let valid_scope = match account_id {
                 Some(account_id) => self.account_exists(*account_id)?,

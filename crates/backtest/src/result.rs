@@ -88,6 +88,13 @@ pub(crate) fn mixed_reports_json(
             "detached_rights_value_nanos": s.detached_rights_value_nanos.to_string(),
             "corporate_receivables_nanos": s.corporate_receivables_nanos.to_string(),
             "corporate_losses_nanos": s.corporate_losses_nanos.to_string(),
+            "instrument_values": s.instrument_values.as_ref().map(|rows| rows.iter().map(|(id, pnl)| (
+                id.to_string(), json!({
+                    "signed_notional_nanos": pnl.signed_notional_nanos.to_string(),
+                    "realized_nanos": pnl.realized_nanos.to_string(),
+                    "unrealized_nanos": pnl.unrealized_nanos.to_string(),
+                })
+            )).collect::<Map<_, _>>()),
             "unsettled_variation_nanos": s.unsettled_variation_nanos.to_string(),
             "realized_nanos": s.realized_nanos.to_string(), "unrealized_nanos": s.unrealized_nanos.to_string(),
         })).collect::<Vec<_>>();

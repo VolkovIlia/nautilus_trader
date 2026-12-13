@@ -54,6 +54,16 @@ pub struct MixedBondValues {
     pub pending_accrued_nanos: i128,
 }
 
+/// Trade-date exposure and cumulative PnL across cycles, in reporting-currency nanounits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedInstrumentValue {
+    /// Signed mark value, including dirty bond value and derivative notional.
+    pub signed_notional_nanos: i128,
+    pub realized_nanos: i128,
+    pub unrealized_nanos: i128,
+}
+
 /// Values are signed nanounits. Cash locks are not equity expenses.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +95,10 @@ pub struct MixedAccountSnapshot {
     pub corporate_receivables_nanos: i128,
     /// Cumulative corporate write-offs translated at the observation FX rate.
     pub corporate_losses_nanos: i128,
+    /// Absent on older checkpoints. Currency-level write-offs and FX cash flows
+    /// have no unique instrument attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_values: Option<BTreeMap<InstrumentId, MixedInstrumentValue>>,
     pub unsettled_variation_nanos: i128,
     pub realized_nanos: i128,
     pub unrealized_nanos: i128,
@@ -92,6 +106,17 @@ pub struct MixedAccountSnapshot {
 }
 
 impl MixedAccountSnapshot {
+    /// Reconcile instrument contributions and account-level corporate write-offs.
+    #[must_use]
+    pub fn pnls_reconcile(&self) -> bool {
+        self.instrument_values.as_ref().is_none_or(|rows| {
+            pnl_totals(rows, self.corporate_losses_nanos).is_ok_and(|total| {
+                total.realized_nanos == self.realized_nanos
+                    && total.unrealized_nanos == self.unrealized_nanos
+            })
+        })
+    }
+
     /// Check the marked dirty totals when the checkpoint provides their components.
     #[must_use]
     pub fn bond_values_reconcile(&self) -> bool {
@@ -121,6 +146,20 @@ fn exact(money: ExactMoney, currency: Currency) -> anyhow::Result<i128> {
         "mixed valuation currency mismatch"
     );
     Ok(money.amount_nanos)
+}
+
+fn pnl_totals(
+    rows: &BTreeMap<InstrumentId, MixedInstrumentValue>,
+    losses: i128,
+) -> anyhow::Result<MixedInstrumentValue> {
+    let mut total = MixedInstrumentValue::default();
+
+    for row in rows.values() {
+        add(&mut total.realized_nanos, row.realized_nanos)?;
+        add(&mut total.unrealized_nanos, row.unrealized_nanos)?;
+    }
+    total.realized_nanos = sub(total.realized_nanos, losses)?;
+    Ok(total)
 }
 
 /// Mark the entire calculated financial ledger, including pending bond trades
@@ -292,20 +331,23 @@ pub fn value_account(
         detached_rights_value_nanos: 0,
         corporate_receivables_nanos: 0,
         corporate_losses_nanos: 0,
+        instrument_values: None,
         unsettled_variation_nanos: 0,
         realized_nanos: 0,
         unrealized_nanos: 0,
         equity_nanos: collateral.cash.amount_nanos,
     };
+    let mut pnls = BTreeMap::<InstrumentId, MixedInstrumentValue>::new();
     let mut positions: Vec<_> = projection.positions().collect();
     positions.sort_unstable_by_key(|(id, _)| *id);
     for (position_id, position) in positions {
+        let contribution = pnls.entry(position.instrument()).or_default();
         // Preserve actual fee currencies, including those on closed cycles.
         // PnL is translated at observation FX, not historical RUB cost basis.
         let mut realized: Vec<_> = position.realized_money().collect();
         realized.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
         for money in realized {
-            add(&mut out.realized_nanos, translate(money)?)?;
+            add(&mut contribution.realized_nanos, translate(money)?)?;
         }
         let qty = position.quantity();
         if qty.is_zero() {
@@ -330,12 +372,11 @@ pub fn value_account(
                     &mut bonds.settled_accrued_nanos,
                     exact(value.accrued, currency)?,
                 )?;
+                let dirty = exact(value.dirty()?, currency)?;
+                add(&mut out.settled_bond_value_nanos, dirty)?;
+                add(&mut contribution.signed_notional_nanos, dirty)?;
                 add(
-                    &mut out.settled_bond_value_nanos,
-                    exact(value.dirty()?, currency)?,
-                )?;
-                add(
-                    &mut out.unrealized_nanos,
+                    &mut contribution.unrealized_nanos,
                     exact(m.bond.unrealized(book, &m.quote, position)?, currency)?,
                 )?;
             }
@@ -352,6 +393,12 @@ pub fn value_account(
                     "unsupported foreign settlement treatment"
                 );
                 let pnl = translate(position.unrealized(terms.money, at, m.price, None)?)?;
+                let notional = translate(terms.money.consideration(
+                    m.price,
+                    qty,
+                    QuantityUnit::Native,
+                )?)?;
+                add(&mut contribution.signed_notional_nanos, notional)?;
 
                 match treatment {
                     PositionTreatment::Spot => {
@@ -359,25 +406,10 @@ pub fn value_account(
                             matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit),
                             "invalid spot quotation"
                         );
-                        add(
-                            &mut out.spot_value_nanos,
-                            translate(terms.money.consideration(
-                                m.price,
-                                qty,
-                                QuantityUnit::Native,
-                            )?)?,
-                        )?;
+                        add(&mut out.spot_value_nanos, notional)?;
                     }
                     PositionTreatment::PremiumOption => {
-                        add(
-                            &mut out.premium_option_value_nanos,
-                            exact(
-                                terms
-                                    .money
-                                    .consideration(m.price, qty, QuantityUnit::Native)?,
-                                currency,
-                            )?,
-                        )?;
+                        add(&mut out.premium_option_value_nanos, notional)?;
                     }
                     PositionTreatment::Futures(formula)
                     | PositionTreatment::MarginedOption(formula) => {
@@ -386,7 +418,7 @@ pub fn value_account(
                     }
                     PositionTreatment::Bond => anyhow::bail!("bond requires dated ACI mark"),
                 }
-                add(&mut out.unrealized_nanos, pnl)?;
+                add(&mut contribution.unrealized_nanos, pnl)?;
             }
             _ => anyhow::bail!("mixed mark treatment mismatch"),
         }
@@ -430,6 +462,7 @@ pub fn value_account(
             &mut bonds.pending_accrued_nanos,
             signed_value(mark_value.accrued)?,
         )?;
+        let contribution = pnls.entry(fill.quote.instrument).or_default();
         let signed = signed_value(mark_value.dirty()?)?;
         let consideration = exact(
             fill.quote
@@ -439,9 +472,10 @@ pub fn value_account(
         )?;
         let cash = sub(sub(0, consideration)?, exact(fill.commission, currency)?)?;
         add(&mut out.pending_bond_value_nanos, signed)?;
+        add(&mut contribution.signed_notional_nanos, signed)?;
         add(&mut out.pending_bond_cash_nanos, cash)?;
         add(
-            &mut out.unrealized_nanos,
+            &mut contribution.unrealized_nanos,
             signed
                 .checked_add(cash)
                 .context("pending bond PnL overflow")?,
@@ -455,6 +489,7 @@ pub fn value_account(
             .outstanding()
             .context("unknown detached right amount")?;
         let currency = claim.currency();
+        let contribution = pnls.entry(claim.instrument()).or_default();
         add(
             &mut out.detached_rights_value_nanos,
             translate(ExactMoney {
@@ -463,14 +498,14 @@ pub fn value_account(
             })?,
         )?;
         add(
-            &mut out.realized_nanos,
+            &mut contribution.realized_nanos,
             translate(ExactMoney {
                 currency,
                 amount_nanos: claim.realized(),
             })?,
         )?;
         add(
-            &mut out.unrealized_nanos,
+            &mut contribution.unrealized_nanos,
             translate(ExactMoney {
                 currency,
                 amount_nanos: sub(value, claim.outstanding_basis())?,
@@ -485,7 +520,10 @@ pub fn value_account(
     for loss in projection.corporate_losses() {
         add(&mut out.corporate_losses_nanos, translate(loss)?)?;
     }
-    out.realized_nanos = sub(out.realized_nanos, out.corporate_losses_nanos)?;
+    let totals = pnl_totals(&pnls, out.corporate_losses_nanos)?;
+    out.realized_nanos = totals.realized_nanos;
+    out.unrealized_nanos = totals.unrealized_nanos;
+    out.instrument_values = Some(pnls);
     let mut fx_flows: Vec<_> = projection.fx_cash_flows().collect();
     fx_flows.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
     for money in fx_flows {
@@ -653,6 +691,11 @@ mod tests {
         assert_eq!(value.equity_nanos, money(rub, 990).amount_nanos);
         assert_eq!(value.realized_nanos, money(rub, -10).amount_nanos);
         assert_eq!(value.unrealized_nanos, 0);
+        assert!(value.pnls_reconcile());
+        assert_eq!(
+            value.instrument_values.as_ref().unwrap()[&instrument].realized_nanos,
+            money(rub, -10).amount_nanos
+        );
         assert_eq!(
             value.equity_nanos - money(rub, 1000).amount_nanos,
             value.realized_nanos
@@ -901,6 +944,11 @@ mod tests {
             before.pending_bond_value_nanos
         );
         assert_eq!(components.pending_accrued_nanos, 1_250_000_000);
+        let at_trade = &before.instrument_values.as_ref().unwrap()[&bond];
+        assert_eq!(
+            marked.instrument_values.as_ref().unwrap()[&bond].unrealized_nanos,
+            at_trade.unrealized_nanos + 1_250_000_000
+        );
         assert_eq!(
             marked.pending_bond_value_nanos,
             components.pending_clean_nanos + components.pending_accrued_nanos
@@ -1004,6 +1052,11 @@ mod tests {
         .unwrap();
         assert_eq!(settled.equity_nanos, before.equity_nanos);
         assert_eq!(settled.pending_bond_cash_nanos, 0);
+        let at_settlement = &settled.instrument_values.as_ref().unwrap()[&bond];
+        assert_eq!(
+            at_settlement.realized_nanos + at_settlement.unrealized_nanos,
+            at_trade.realized_nanos + at_trade.unrealized_nanos
+        );
         owner
             .apply_mixed_event(
                 &mut projection,

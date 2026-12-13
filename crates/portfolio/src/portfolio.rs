@@ -19,7 +19,7 @@ mod mixed_snapshots;
 
 use std::{
     cell::{OnceCell, RefCell},
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     convert::Infallible,
     fmt::Debug,
     rc::Rc,
@@ -59,7 +59,8 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-use crate::{config::PortfolioConfig, manager::AccountsManager};
+use self::mixed_snapshots::MixedMetric;
+use crate::{config::PortfolioConfig, manager::AccountsManager, mixed::MixedInstrumentValue};
 
 // Sized for post-run backtest analysis (e.g. ~11 days at 1s cadence, or years
 // at per-minute cadence), long-lived live deployments should consume snapshots
@@ -102,6 +103,7 @@ struct PortfolioState {
     portfolio_snapshots: AHashMap<AccountId, VecDeque<PortfolioSnapshot>>,
     bond_snapshot_accounts: AHashSet<AccountId>,
     mixed_snapshot_accounts: AHashSet<AccountId>,
+    mixed_instrument_values: AHashMap<AccountId, BTreeMap<InstrumentId, MixedInstrumentValue>>,
     dated_futures_observation_accounts: AHashMap<AccountId, InstrumentId>,
     dated_mixed_observation_accounts: AHashMap<AccountId, AHashSet<InstrumentId>>,
     dated_snapshot_revisions: AHashMap<AccountId, u64>,
@@ -244,6 +246,7 @@ impl PortfolioState {
             portfolio_snapshots: AHashMap::new(),
             bond_snapshot_accounts: AHashSet::new(),
             mixed_snapshot_accounts: AHashSet::new(),
+            mixed_instrument_values: AHashMap::new(),
             dated_futures_observation_accounts: AHashMap::new(),
             dated_mixed_observation_accounts: AHashMap::new(),
             dated_snapshot_revisions: AHashMap::new(),
@@ -282,6 +285,7 @@ impl PortfolioState {
         self.equity_curve_accounts.clear();
         self.equity_curve_finalized = false;
         self.portfolio_snapshots.clear();
+        self.mixed_instrument_values.clear();
         self.dated_snapshot_revisions.clear();
         // Explicit account registration is configuration retained across backtest resets.
         self.pre_position_fill_events.clear();
@@ -289,6 +293,24 @@ impl PortfolioState {
         self.analyzer.reset();
         self.initialized = false;
         log::debug!("READY");
+    }
+
+    fn current_dated_snapshot(
+        &self,
+        account: AccountId,
+        now: UnixNanos,
+    ) -> Option<&PortfolioSnapshot> {
+        let event = self.portfolio_snapshots.get(&account)?.back()?;
+        // A fill may commit at the observation timestamp after sampling.
+        if event.ts_event != now
+            || self
+                .mixed_position_revisions
+                .get(&account)
+                .is_some_and(|(_, rev)| self.dated_snapshot_revisions.get(&account) != Some(rev))
+        {
+            return None;
+        }
+        Some(event)
     }
 
     fn recorded_realized_pnls(&self) -> AHashMap<Currency, Vec<(PositionId, UnixNanos, f64)>> {
@@ -1217,6 +1239,10 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<IndexMap<Currency, Money>> {
+        if let Some(ids) = self.mixed_accounts(*venue, account_id) {
+            return self.mixed_totals(&ids, target_currency, MixedMetric::Unrealized);
+        }
+
         let (unrealized_pnls, unpriced) =
             self.unrealized_pnls_with_missing(*venue, account_id, target_currency)?;
 
@@ -1285,6 +1311,10 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<IndexMap<Currency, Money>> {
+        if let Some(ids) = self.mixed_accounts(*venue, account_id) {
+            return self.mixed_totals(&ids, target_currency, MixedMetric::Realized);
+        }
+
         let instrument_ids = {
             let cache = self.cache.borrow();
             let positions = cache.positions(Some(venue), None, None, account_id, None);
@@ -1318,6 +1348,10 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<IndexMap<Currency, Money>> {
+        if let Some(ids) = self.mixed_accounts(*venue, account_id) {
+            return self.mixed_totals(&ids, target_currency, MixedMetric::Exposure);
+        }
+
         let cache = self.cache.borrow();
 
         if let Some(id) = account_id
@@ -1377,6 +1411,19 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<Money> {
+        if let Some(ids) = self.mixed_accounts(instrument_id.venue, account_id) {
+            // An isolated price cannot replace dated FX, settlement and accrual evidence.
+            if price.is_some() {
+                return None;
+            }
+            return self.mixed_value(
+                &ids,
+                Some(*instrument_id),
+                target_currency,
+                MixedMetric::Unrealized,
+            );
+        }
+
         let use_cache = price.is_none() && account_id.is_none() && target_currency.is_none();
         if use_cache {
             let has_open_position = !self
@@ -1422,6 +1469,15 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<Money> {
+        if let Some(ids) = self.mixed_accounts(instrument_id.venue, account_id) {
+            return self.mixed_value(
+                &ids,
+                Some(*instrument_id),
+                target_currency,
+                MixedMetric::Realized,
+            );
+        }
+
         self.ensure_snapshot_pnls_cached_for(instrument_id);
         self.aggregate_realized_pnl_by_account(instrument_id, account_id, target_currency)
     }
@@ -1486,6 +1542,12 @@ impl Portfolio {
         venue: &Venue,
         account_id: Option<&AccountId>,
     ) -> IndexMap<Currency, Money> {
+        if let Some(ids) = self.mixed_accounts(*venue, account_id) {
+            return self
+                .mixed_totals(&ids, None, MixedMetric::Mark)
+                .unwrap_or_default();
+        }
+
         self.mark_values_with_mode(*venue, account_id, MarkValueMode::Gross)
     }
 
@@ -1509,6 +1571,12 @@ impl Portfolio {
         venue: &Venue,
         account_id: Option<&AccountId>,
     ) -> IndexMap<Currency, Money> {
+        if let Some(ids) = self.mixed_accounts(*venue, account_id) {
+            return self
+                .mixed_totals(&ids, None, MixedMetric::Equity)
+                .unwrap_or_default();
+        }
+
         let (mut equity, is_margin) = {
             let cache = self.cache.borrow();
             let account = match account_id {
@@ -1597,10 +1665,7 @@ impl Portfolio {
             return self
                 .inner
                 .borrow()
-                .portfolio_snapshots
-                .get(&account_id)
-                .and_then(|ring| ring.back())
-                .filter(|snapshot| snapshot.ts_event == now)
+                .current_dated_snapshot(account_id, now)
                 .cloned();
         }
         let account_id = &account_id;
@@ -2308,6 +2373,19 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<Money> {
+        if let Some(ids) = self.mixed_accounts(instrument_id.venue, account_id) {
+            // An isolated price cannot replace dated FX, settlement and accrual evidence.
+            if price.is_some() {
+                return None;
+            }
+            return self.mixed_value(
+                &ids,
+                Some(*instrument_id),
+                target_currency,
+                MixedMetric::Exposure,
+            );
+        }
+
         let cache = self.cache.borrow();
 
         let instrument = if let Some(instrument) = cache.instrument(instrument_id) {
@@ -6404,6 +6482,42 @@ mod tests {
             UnixNanos::from(seq),
             UnixNanos::from(seq),
         )
+    }
+
+    #[rstest]
+    fn mixed_fill_invalidates_same_timestamp_valuation_without_erasing_history() {
+        let mut portfolio = Portfolio::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::new(RefCell::new(Cache::new(None, None))),
+            None,
+        );
+        let mut event = mk_snapshot(0);
+        let id = AccountId::from("MOEX-001");
+        event.account_id = id;
+        event.account_type = AccountType::Margin;
+        event.total_equity = vec![Money::from("100 RUB")];
+        {
+            let mut state = portfolio.inner.borrow_mut();
+            state.mixed_snapshot_accounts.insert(id);
+            state.dated_snapshot_revisions.insert(id, 1);
+            state
+                .mixed_position_revisions
+                .insert(id, ("dataset".into(), 1));
+            push_bounded(&mut state.portfolio_snapshots, id, event, 2);
+        }
+        assert!(portfolio.build_snapshot(&id).is_some());
+        assert_eq!(
+            portfolio.equity(&id.get_issuer(), None)[&Currency::RUB()],
+            Money::from("100 RUB")
+        );
+        portfolio
+            .inner
+            .borrow_mut()
+            .mixed_position_revisions
+            .insert(id, ("dataset".into(), 2));
+        assert!(portfolio.build_snapshot(&id).is_none());
+        assert!(portfolio.equity(&id.get_issuer(), None).is_empty());
+        assert_eq!(portfolio.snapshots(&id).len(), 1);
     }
 
     #[rstest]

@@ -18,6 +18,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
+use indexmap::IndexMap;
 use nautilus_analysis::analyzer::PortfolioAnalyzer;
 use nautilus_common::msgbus;
 use nautilus_core::UUID4;
@@ -26,13 +27,22 @@ use nautilus_model::{
     enums::AccountType,
     events::PortfolioSnapshot,
     financial::ExactMoney,
-    identifiers::AccountId,
+    identifiers::{AccountId, InstrumentId, Venue},
     types::{AccountBalance, Currency, MarginBalance, Money},
 };
 use rust_decimal::Decimal;
 
 use super::{Portfolio, SNAPSHOT_BUFFER_CAP};
 use crate::mixed::{MixedAccountSnapshot, MixedMark};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum MixedMetric {
+    Realized,
+    Unrealized,
+    Exposure,
+    Mark,
+    Equity,
+}
 
 fn native(value: ExactMoney) -> anyhow::Result<Money> {
     let decimal = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
@@ -111,8 +121,13 @@ fn snapshot(
             && cash.currency == currency
             && initial.currency == currency
             && maintenance.currency == currency
-            && sample.bond_values_reconcile(),
-        "invalid mixed snapshot currency or bond values"
+            && sample.bond_values_reconcile()
+            && sample.pnls_reconcile()
+            && sample.instrument_values.as_ref().is_none_or(|rows| {
+                rows.keys()
+                    .all(|id| id.venue == sample.account.get_issuer())
+            }),
+        "invalid mixed snapshot currency, bond values or PnL"
     );
     let locked = initial.max(maintenance).min(cash);
     let mut balances = vec![balance(cash, locked)?];
@@ -313,6 +328,13 @@ impl Portfolio {
             prior = Some(sample.at);
             revision = Some(sample.revision);
         }
+        let last = samples.last().context("missing mixed samples")?.0;
+
+        if let Some(rows) = &last.instrument_values {
+            state.mixed_instrument_values.insert(id, rows.clone());
+        } else {
+            state.mixed_instrument_values.remove(&id);
+        }
         let publish = (!restore).then(|| events[0].clone());
         state
             .dated_snapshot_revisions
@@ -330,6 +352,114 @@ impl Portfolio {
             msgbus::publish_portfolio_snapshot(format!("events.portfolio.{id}").into(), &event);
         }
         Ok(())
+    }
+
+    pub(super) fn mixed_accounts(
+        &self,
+        venue: Venue,
+        account: Option<&AccountId>,
+    ) -> Option<Vec<AccountId>> {
+        let mut ids: Vec<_> = self
+            .inner
+            .borrow()
+            .mixed_snapshot_accounts
+            .iter()
+            .filter(|id| id.get_issuer() == venue && account.is_none_or(|filter| filter == *id))
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        (!ids.is_empty()).then_some(ids)
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn mixed_valuation_venues(&self, account: Option<&AccountId>) -> Vec<Venue> {
+        let mut venues: Vec<_> = self
+            .inner
+            .borrow()
+            .mixed_snapshot_accounts
+            .iter()
+            .filter(|id| account.is_none_or(|filter| filter == *id))
+            .map(AccountId::get_issuer)
+            .collect();
+        venues.sort_unstable();
+        venues
+    }
+
+    pub(super) fn mixed_totals(
+        &self,
+        accounts: &[AccountId],
+        target: Option<Currency>,
+        metric: MixedMetric,
+    ) -> Option<IndexMap<Currency, Money>> {
+        let value = self.mixed_value(accounts, None, target, metric)?;
+
+        if matches!(metric, MixedMetric::Exposure) && value.is_zero() {
+            return Some(IndexMap::new());
+        }
+        Some(IndexMap::from([(value.currency, value)]))
+    }
+
+    pub(super) fn mixed_value(
+        &self,
+        accounts: &[AccountId],
+        instrument: Option<InstrumentId>,
+        target: Option<Currency>,
+        metric: MixedMetric,
+    ) -> Option<Money> {
+        let state = self.inner.borrow();
+        let currency = Currency::RUB();
+        let now = self.clock.borrow().timestamp_ns();
+        let mut total = Money::zero(currency);
+        let mut found = false;
+
+        if target.is_some_and(|c| c != currency) {
+            return None;
+        }
+
+        for account in accounts {
+            let event = state.current_dated_snapshot(*account, now)?;
+            let value = if let Some(id) = instrument {
+                let Some(row) = state.mixed_instrument_values.get(account)?.get(&id) else {
+                    continue;
+                };
+                let amount_nanos = match metric {
+                    MixedMetric::Realized => row.realized_nanos,
+                    MixedMetric::Unrealized => row.unrealized_nanos,
+                    MixedMetric::Exposure => row.signed_notional_nanos.checked_abs()?,
+                    MixedMetric::Equity | MixedMetric::Mark => return None,
+                };
+                native(ExactMoney {
+                    currency,
+                    amount_nanos,
+                })
+                .ok()?
+            } else {
+                match metric {
+                    MixedMetric::Equity => *event.total_equity.first()?,
+                    MixedMetric::Realized => *event.realized_pnls.first()?,
+                    MixedMetric::Unrealized => *event.unrealized_pnls.first()?,
+                    MixedMetric::Exposure | MixedMetric::Mark => {
+                        let rows = state.mixed_instrument_values.get(account)?;
+                        let amount_nanos = rows.values().try_fold(0_i128, |sum, row| {
+                            let signed = row.signed_notional_nanos;
+                            sum.checked_add(if matches!(metric, MixedMetric::Exposure) {
+                                signed.checked_abs()?
+                            } else {
+                                signed
+                            })
+                        })?;
+                        native(ExactMoney {
+                            currency,
+                            amount_nanos,
+                        })
+                        .ok()?
+                    }
+                }
+            };
+            total = total.checked_add(value)?;
+            found = true;
+        }
+        found.then_some(total)
     }
 
     pub(super) fn apply_mixed_equity(

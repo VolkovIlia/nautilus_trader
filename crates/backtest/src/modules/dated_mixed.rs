@@ -1014,6 +1014,7 @@ impl MixedRunReport {
                     .iter()
                     .all(|sample| sample.account == self.account
                         && sample.bond_values_reconcile()
+                        && sample.pnls_reconcile()
                         && sample.currency == first.currency)
                 && self
                     .samples
@@ -2340,7 +2341,8 @@ impl DatedMixedModule {
                     .all(|sample| sample.account == self.account
                         && sample.currency == self.opening.currency
                         && sample.at <= at
-                        && sample.revision <= expected_revision)
+                        && sample.revision <= expected_revision
+                        && sample.pnls_reconcile())
                 && checkpoint
                     .samples
                     .windows(2)
@@ -2402,6 +2404,39 @@ impl DatedMixedModule {
             book.ordered_versions() == self.book.ordered_versions(),
             "mixed core checkpoint terms mismatch"
         );
+        // A digest authenticates the bytes against the supplied reference.
+        // Recompute any valuation that could become visible as current on resume.
+        if let Some(last) = checkpoint.samples.last()
+            && last.at == at
+            && last.revision == expected_revision
+        {
+            let marks = checkpoint
+                .next_sample
+                .checked_sub(1)
+                .map_or(&[][..], |index| self.samples[index].marks.as_slice());
+            let mut computed = value_account(
+                &projection,
+                &orders,
+                &book,
+                self.account,
+                self.opening.currency,
+                marks,
+                at,
+                self.max_mark_age_ns,
+            )?;
+            // Older checkpoints lack one or both optional breakdowns.
+            if last.bond_values.is_none() {
+                computed.bond_values = None;
+            }
+
+            if last.instrument_values.is_none() {
+                computed.instrument_values = None;
+            }
+            anyhow::ensure!(
+                &computed == last,
+                "restored mixed valuation differs from ledger"
+            );
+        }
         let mut clearing = self.initial.clearing.clone();
         clearing.restore_checkpoint(&checkpoint.clearing, &projection, &book, at)?;
         let depth = checkpoint
@@ -10903,7 +10938,11 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn mixed_automatic_matching_generates_partial_fills_from_visible_depth() {
+    #[case(false)]
+    #[case(true)]
+    fn mixed_automatic_matching_generates_partial_fills_from_visible_depth(
+        #[case] sample_close: bool,
+    ) {
         let venue = Venue::from("MOEX");
         let currency: Currency = "RUB".parse().unwrap();
         let instrument = InstrumentId::from("STOCK.MOEX");
@@ -10959,7 +10998,22 @@ mod tests {
             opening: money(300),
             terms: vec![terms],
             clearing: vec![],
-            samples: vec![],
+            samples: if sample_close {
+                vec![MixedSample {
+                    at: 5_u64.into(),
+                    marks: vec![MixedMark::Other(FuturesMark {
+                        instrument,
+                        terms_id: "stock".into(),
+                        source_sha256: "a".repeat(64),
+                        observed_at: 5_u64.into(),
+                        available_at: 5_u64.into(),
+                        price: Decimal::from(95),
+                        formula: VariationFormula::PriceDifferenceCurrentPointValue,
+                    })],
+                }]
+            } else {
+                vec![]
+            },
             max_mark_age_ns: 0,
             actions: vec![
                 MixedReplayAction::EnableAutoMatch(MixedAutoMatchPolicy {
@@ -11192,6 +11246,33 @@ mod tests {
             public_resumed.projection.balance(currency),
             Some(money(113).amount_nanos)
         );
+
+        if sample_close {
+            let mut changed: MixedCoreCheckpoint = serde_json::from_slice(&final_bytes).unwrap();
+            let last = changed.samples.last_mut().unwrap();
+            last.instrument_values
+                .as_mut()
+                .unwrap()
+                .get_mut(&instrument)
+                .unwrap()
+                .signed_notional_nanos += 1;
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            let error = module
+                .verify_core_checkpoint(&bytes, &digest, 2, 5_u64.into())
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("restored mixed valuation differs from ledger")
+            );
+            changed.samples.last_mut().unwrap().instrument_values = None;
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            module
+                .verify_core_checkpoint(&bytes, &digest, 2, 5_u64.into())
+                .unwrap();
+        }
         assert_eq!(module.state.borrow().committed.projection.revision(), 1);
         let resumed = module.stage(&recovered, 4_u64.into()).unwrap();
         let resumed = module.stage(&resumed, 5_u64.into()).unwrap();
