@@ -50,6 +50,7 @@ from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderReleased
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderStatus
+from nautilus_trader.model import OrderType
 from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
@@ -284,6 +285,93 @@ def test_production_configuration_rejects_empty_scope(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="empty production order scope"):
         TBankProductionExecutionClientConfig.verify("test", "test-token", path, [], "[]", [])
     assert not path.exists()
+
+
+class _CashBracket(Strategy):
+    equity: Equity
+    execution_client: ClientId
+    submitted: bool
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.equity.id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        if self.submitted:
+            return
+
+        self.submitted = True
+        orders = self.order_factory.bracket(
+            instrument_id=quote.instrument_id,
+            order_side=OrderSide.BUY,
+            quantity=Quantity.from_str("20"),
+            time_in_force=TimeInForce.DAY,
+            contingency_type=ContingencyType.OCO,
+            emulation_trigger=TriggerType.BID_ASK,
+            tp_order_type=OrderType.MARKET_IF_TOUCHED,
+            tp_trigger_price=Price.from_str("102.00"),
+            tp_time_in_force=TimeInForce.DAY,
+            tp_post_only=False,
+            sl_trigger_price=Price.from_str("98.00"),
+            sl_time_in_force=TimeInForce.DAY,
+        )
+        self.submit_order_list(orders, client_id=self.execution_client)
+
+
+@pytest.mark.parametrize("bid", ["98.00", "102.00"])
+def test_provider_equity_cash_bracket_closes_only_its_entry(bid: str) -> None:
+    """
+    Run the native entry and its two protective orders across a full price reversal.
+    """
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    rub = Currency.from_str("RUB")
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            bypass_logging=True,
+            emulator=OrderEmulatorConfig(serialize_oco_releases=True),
+        ),
+    )
+
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(5000), rub)],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        strategy = _CashBracket(StrategyConfig())
+        strategy.equity = equity
+        strategy.execution_client = ClientId("MOEX")
+        strategy.submitted = False
+        engine.add_strategy(strategy)
+        size = Quantity.from_str("100")
+        ticks = []
+        reverse = "102.00" if bid == "98.00" else "98.00"
+        for ts, level in [(1000, "99.99"), (2000, bid), (3000, reverse)]:
+            ask = Price.from_str(str(Decimal(level) + Decimal("0.01")))
+            ticks.append(QuoteTick(equity.id, Price.from_str(level), ask, size, size, ts, ts))
+        engine.add_data(ticks)
+        engine.run()
+        orders = engine.cache.orders()
+        assert len(orders) == 3
+        (parent,) = (o for o in orders if o.contingency_type == ContingencyType.OTO)
+        exits = [o for o in orders if o.parent_order_id == parent.client_order_id]
+        (closed,) = (o for o in exits if o.status == OrderStatus.FILLED)
+        (canceled,) = (o for o in exits if o.status == OrderStatus.CANCELED)
+        assert parent.status == OrderStatus.FILLED
+        assert parent.filled_qty.as_decimal() == 20
+        assert closed.filled_qty == parent.filled_qty
+        assert closed.is_reduce_only
+        assert closed.position_id == parent.position_id
+        assert closed.ts_closed == 2000
+        assert canceled.ts_closed == 2000
+        assert not engine.cache.positions_open()
+        assert not any(isinstance(event, OrderReleased) for event in canceled.events())
+    finally:
+        engine.dispose()
 
 
 class _PairedEntry(Strategy):

@@ -60,6 +60,28 @@ pub(crate) fn resolve_local_release(
         return Ok(None);
     }
 
+    let release = validate_local_release(command, cached)?;
+
+    if command.order_init.contingency_type == Some(ContingencyType::Oco) {
+        anyhow::ensure!(
+            environment == Environment::Sandbox,
+            "local OCO release requires sandbox"
+        );
+        verify_local_oco(cache, cached, client)?;
+        // OrderManager owns the contingency in the native cache. The broker
+        // receives just the released leg, never a synthetic second order.
+        command.order_init.contingency_type = None;
+        command.order_init.order_list_id = None;
+        command.order_init.linked_order_ids = None;
+    }
+    command.order_init.trigger_instrument_id = None;
+    Ok(Some(release))
+}
+
+pub(crate) fn validate_local_release(
+    command: &SubmitOrder,
+    cached: &OrderAny,
+) -> anyhow::Result<UUID4> {
     let [
         OrderEventAny::Initialized(original),
         ..,
@@ -71,6 +93,9 @@ pub(crate) fn resolve_local_release(
     };
     anyhow::ensure!(
         cached.status() == OrderStatus::Released
+            && cached.venue_order_id().is_none()
+            && cached.filled_qty().is_zero()
+            && cached.emulation_trigger().is_none()
             && original.emulation_trigger.is_some()
             && original.event_id != transformed.event_id
             && original.trader_id == command.trader_id
@@ -91,14 +116,6 @@ pub(crate) fn resolve_local_release(
         "cached release differs from command"
     );
 
-    if transformed.contingency_type == Some(ContingencyType::Oco) {
-        anyhow::ensure!(
-            environment == Environment::Sandbox,
-            "local OCO release requires sandbox"
-        );
-        verify_local_oco(cache, cached, client)?;
-    }
-
     if let Some(trigger) = transformed.trigger_instrument_id {
         anyhow::ensure!(
             transformed.order_type == OrderType::Limit
@@ -109,17 +126,8 @@ pub(crate) fn resolve_local_release(
                 && cached.trigger_instrument_id() == Some(trigger),
             "released trigger instrument mismatch"
         );
-        command.order_init.trigger_instrument_id = None;
     }
-
-    if transformed.contingency_type == Some(ContingencyType::Oco) {
-        // OrderManager owns the contingency in the native cache. The broker
-        // receives just the released leg, never a synthetic second order.
-        command.order_init.contingency_type = None;
-        command.order_init.order_list_id = None;
-        command.order_init.linked_order_ids = None;
-    }
-    Ok(Some(release.event_id))
+    Ok(release.event_id)
 }
 
 // Both members must still be identifiable from their events after restart.
@@ -1529,6 +1537,228 @@ pub(crate) mod tests {
             assert_eq!(body["orderType"], "ORDER_TYPE_MARKET");
             assert!(body.get("price").is_none());
         }
+    }
+
+    #[rstest::rstest]
+    #[case::stop("98.00", 1, false, false)]
+    #[case::take("102.00", 2, false, false)]
+    #[case::restart("98.00", 1, true, false)]
+    #[case::partial_active("98.00", 1, false, true)]
+    #[case::partial_canceled_restart("98.00", 1, true, true)]
+    fn cash_bracket_preserves_native_ownership(
+        #[case] bid: &str,
+        #[case] leg: usize,
+        #[case] restart: bool,
+        #[case] partial: bool,
+    ) {
+        use nautilus_common::{factories::OrderFactory, messages::execution::SubmitOrderList};
+        use nautilus_execution::order_emulator::config::OrderEmulatorConfig;
+        use nautilus_model::{
+            enums::OmsType,
+            identifiers::{PositionId, StrategyId, TraderId, VenueOrderId},
+            orders::{OrderList, stubs::TestOrderEventStubs},
+            position::Position,
+        };
+
+        use crate::{bracket::resolve_cash_order, order_journal::OrderJournal};
+
+        let (verified, terms) = fixture();
+        let id = terms.instrument;
+        let client = ClientId::from("TBANK");
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = moex_cache(&verified, client);
+        let mut factory = OrderFactory::new(
+            TraderId::from("TRADER-001"),
+            StrategyId::from("BRACKET-001"),
+            None,
+            None,
+            clock.clone(),
+            false,
+            true,
+        );
+        let orders = factory
+            .bracket()
+            .instrument_id(id)
+            .order_side(OrderSide::Buy)
+            .quantity(Quantity::from(20))
+            .time_in_force(TimeInForce::Day)
+            .sl_time_in_force(TimeInForce::Day)
+            .tp_time_in_force(TimeInForce::Day)
+            .emulation_trigger(TriggerType::BidAsk)
+            .contingency_type(ContingencyType::Oco)
+            .tp_order_type(OrderType::MarketIfTouched)
+            .tp_post_only(false)
+            .tp_trigger_price(Price::from("102.00"))
+            .sl_trigger_price(Price::from("98.00"))
+            .call();
+        let list = OrderList::from_orders(&orders, 0.into());
+        let command = SubmitOrderList::new(
+            orders[0].trader_id(),
+            Some(client),
+            orders[0].strategy_id(),
+            list.clone(),
+            orders.iter().map(|o| o.init_event().clone()).collect(),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        );
+        cache.borrow_mut().add_order_list(list).unwrap();
+
+        for order in &orders {
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, Some(client), false)
+                .unwrap();
+        }
+        let (handler, execution) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let risk = Rc::new(RefCell::new(RiskEngine::new(
+            RiskEngineConfig::default(),
+            portfolio,
+            clock.clone(),
+            cache.clone(),
+        )));
+        RiskEngine::register_msgbus_handlers(&risk);
+        let policy = OrderEmulatorConfig::builder()
+            .serialize_oco_releases(true)
+            .build();
+        let mut emulator = OrderEmulator::with_config(clock.clone(), cache.clone(), policy.clone());
+        let quote = |bid: &str| {
+            let tick = QuoteTick::new(
+                id,
+                Price::from(bid),
+                Price::from("102.10"),
+                Quantity::from(40),
+                Quantity::from(40),
+                10.into(),
+                10.into(),
+            );
+            cache.borrow_mut().add_quote(tick).unwrap();
+            tick
+        };
+        emulator.on_quote_tick(quote("100.00"));
+        emulator.execute(TradingCommand::SubmitOrderList(command));
+        let messages = execution.get_messages();
+        let [TradingCommand::SubmitOrder(entry)] = messages.as_slice() else {
+            panic!("expected a single entry, received {messages:?}")
+        };
+        let mut wire = entry.clone();
+        let parent = &orders[0];
+        let resolve = |cmd: &mut SubmitOrder, journal: &OrderJournal, env| {
+            let order = cache.borrow().order_owned(&cmd.client_order_id).unwrap();
+            resolve_cash_order(cmd, &order, &cache.borrow(), client, account, env, journal)
+        };
+        assert!(resolve(&mut entry.clone(), &journal, Environment::Production).is_err());
+        let mut foreign = entry.clone();
+        foreign.client_id = Some(ClientId::from("OTHER"));
+        assert!(resolve(&mut foreign, &journal, Environment::Sandbox).is_err());
+        assert_eq!(
+            resolve(&mut wire, &journal, Environment::Sandbox).unwrap(),
+            None
+        );
+        let prepared =
+            PreparedOrder::from_command("account", &wire, &verified, &terms, 11.into(), 10)
+                .unwrap();
+        assert_eq!(prepared.side(), OrderSide::Buy);
+        journal.admit_submit(prepared).unwrap();
+        let submitted = TestOrderEventStubs::submitted(parent, account);
+        cache.borrow_mut().update_order(&submitted).unwrap();
+        let accepted = TestOrderEventStubs::accepted(parent, account, VenueOrderId::from("V-1"));
+        cache.borrow_mut().update_order(&accepted).unwrap();
+        let accepted = cache
+            .borrow()
+            .order_owned(&parent.client_order_id())
+            .unwrap();
+        let instrument =
+            crate::live_instruments::spot_instrument(&verified, Currency::RUB(), None).unwrap();
+        let position_id = PositionId::from("P-ENTRY");
+        let fill = TestOrderEventStubs::filled(
+            &accepted,
+            &instrument,
+            None,
+            Some(position_id),
+            Some(Price::from("100.00")),
+            Some(Quantity::from(if partial { 10 } else { 20 })),
+            None,
+            Some(Money::zero(Currency::RUB())),
+            None,
+            Some(account),
+        );
+        cache.borrow_mut().update_order(&fill).unwrap();
+        let position = Position::new(&instrument, fill.clone().into());
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+
+        if restart && partial {
+            let cancel =
+                TestOrderEventStubs::canceled(&accepted, account, accepted.venue_order_id());
+            cache.borrow_mut().update_order(&cancel).unwrap();
+        }
+
+        if restart {
+            emulator.on_dispose();
+            drop(journal);
+            journal = OrderJournal::reopen(&path, "account").unwrap();
+            emulator = OrderEmulator::with_config(clock, cache.clone(), policy);
+            emulator.on_start().unwrap();
+        } else {
+            emulator.on_event(&fill);
+        }
+        let tick = quote(bid);
+        emulator.on_quote_tick(tick);
+        emulator.on_quote_tick(tick);
+        let messages = execution.get_messages();
+        let [_, TradingCommand::SubmitOrder(exit)] = messages.as_slice() else {
+            panic!("expected just one protective release, received {messages:?}")
+        };
+        assert_eq!(exit.client_order_id, orders[leg].client_order_id());
+        assert_eq!(exit.position_id, Some(position_id));
+        assert!(exit.order_init.reduce_only);
+        assert!(resolve(&mut exit.clone(), &journal, Environment::Production).is_err());
+        let mut detached = exit.clone();
+        detached.position_id = None;
+        assert!(resolve(&mut detached, &journal, Environment::Sandbox).is_err());
+        let empty = OrderJournal::create(&dir.path().join("empty.jsonl"), "account").unwrap();
+        assert!(resolve(&mut exit.clone(), &empty, Environment::Sandbox).is_err());
+        let mut wire = exit.clone();
+
+        if partial && !restart {
+            assert!(resolve(&mut wire, &journal, Environment::Sandbox).is_err());
+            return;
+        }
+
+        assert!(
+            resolve(&mut wire, &journal, Environment::Sandbox)
+                .unwrap()
+                .is_some()
+        );
+        let prepared =
+            PreparedOrder::from_command("account", &wire, &verified, &terms, 11.into(), 10)
+                .unwrap();
+        assert_eq!(prepared.side(), OrderSide::Sell);
+        let body = prepared.request_body().unwrap();
+        assert_eq!(body["quantity"], if partial { "1" } else { "2" });
+        assert_eq!(body["confirmMarginTrade"], false);
+        assert!(
+            cache
+                .borrow()
+                .order(&exit.client_order_id)
+                .unwrap()
+                .is_reduce_only()
+        );
     }
 
     #[rstest::rstest]

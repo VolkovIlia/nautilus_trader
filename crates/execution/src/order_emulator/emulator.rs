@@ -324,7 +324,7 @@ impl OrderEmulator {
     }
 
     fn reactivate_order(&mut self, client_order_id: ClientOrderId) {
-        let Some(order) = self.cache.borrow().order_owned(&client_order_id) else {
+        let Some(mut order) = self.cache.borrow().order_owned(&client_order_id) else {
             return;
         };
 
@@ -341,6 +341,15 @@ impl OrderEmulator {
             self.dispatch_manager_actions(actions);
             return;
         }
+
+        let (mut position_id, mut client_id) = {
+            let cache = self.cache.borrow();
+
+            (
+                cache.position_id(&client_order_id).copied(),
+                cache.client_id(&client_order_id).copied(),
+            )
+        };
 
         if let Some(parent_order_id) = order.parent_order_id() {
             let parent_order = self.cache.borrow().order_owned(&parent_order_id);
@@ -359,22 +368,33 @@ impl OrderEmulator {
                 return;
             }
 
-            if parent_order.is_some_and(|parent| {
-                parent.contingency_type() == Some(ContingencyType::Oto)
-                    && (parent.is_active_local() || parent.filled_qty() == Quantity::zero(0))
-            }) {
-                return; // Process contingency order later once parent triggered
+            if let Some(parent) = parent_order
+                && parent.contingency_type() == Some(ContingencyType::Oto)
+            {
+                let parent_position = self.manager.oto_parent_position_id(&parent);
+                let parent_client = self.cache.borrow().client_id(&parent_order_id).copied();
+
+                if parent.strategy_id() != order.strategy_id()
+                    || parent.trader_id() != order.trader_id()
+                    || !parent
+                        .linked_order_ids()
+                        .is_some_and(|ids| ids.contains(&client_order_id))
+                    || position_id
+                        .zip(parent_position)
+                        .is_some_and(|(a, b)| a != b)
+                    || client_id.zip(parent_client).is_some_and(|(a, b)| a != b)
+                {
+                    log::error!("Conflicting OTO parent route for {client_order_id}");
+                    return;
+                }
+                position_id = position_id.or(parent_position);
+                client_id = client_id.or(parent_client);
+
+                if !self.restore_oto_quantity(&parent, &mut order, position_id) {
+                    return;
+                }
             }
         }
-
-        let (position_id, client_id) = {
-            let cache = self.cache.borrow();
-
-            (
-                cache.position_id(&client_order_id).copied(),
-                cache.client_id(&client_order_id).copied(),
-            )
-        };
 
         let command = SubmitOrder::new(
             order.trader_id(),
@@ -393,6 +413,59 @@ impl OrderEmulator {
 
         self.manager.cache_submit_order_command(command.clone());
         self.handle_submit_order(&command);
+    }
+
+    fn restore_oto_quantity(
+        &mut self,
+        parent: &OrderAny,
+        order: &mut OrderAny,
+        position_id: Option<PositionId>,
+    ) -> bool {
+        // A venue parent will not be reactivated by this emulator. Its
+        // first fill must still wake the waiting children after restart.
+        self.check_monitoring(order.strategy_id(), position_id);
+
+        if parent.is_active_local() {
+            return false;
+        }
+        let filled = match parent.exec_spawn_id() {
+            Some(spawn_id) => self
+                .cache
+                .borrow()
+                .exec_spawn_total_filled_qty(&spawn_id, false),
+            None => Some(parent.filled_qty()),
+        };
+        let Some(filled) = filled.filter(Quantity::is_positive) else {
+            return false;
+        };
+        let Some(target) =
+            self.manager
+                .position_adjusted_oto_quantity(parent, order, filled, position_id)
+        else {
+            return false;
+        };
+
+        if target.is_zero() {
+            if parent.is_closed() {
+                let actions = self.manager.cancel_order(order);
+                self.dispatch_manager_actions(actions);
+            }
+            return false;
+        }
+
+        // A later explicit resize must not be increased just because the node
+        // restarted. A smaller exposure still caps the order before matching.
+        let target =
+            if order.ts_last() >= parent.ts_last() && order.status() == OrderStatus::Emulated {
+                target.min(order.quantity())
+            } else {
+                target
+            };
+
+        if order.quantity() != target {
+            self.update_order(order, target);
+        }
+        order.quantity() == target
     }
 
     fn should_cancel_reactivated_child(&self, parent: &OrderAny) -> bool {
@@ -6748,6 +6821,150 @@ mod tests {
         ParentOrder,
         ClosedOrders,
         Position,
+    }
+
+    #[rstest]
+    #[case::waiting_for_fill(false, false, Some("CLIENT"), 10)]
+    #[case::fill_saved_before_activation(true, false, Some("CLIENT"), 10)]
+    #[case::fill_saved_before_resize(true, true, Some("CLIENT"), 10)]
+    #[case::missing_route(true, false, None, 10)]
+    #[case::conflicting_route(true, true, Some("OTHER"), 10)]
+    #[case::later_reduction(true, true, Some("CLIENT"), 5)]
+    fn test_recover_oto_child_at_partial_fill(
+        instrument: CryptoPerpetual,
+        #[case] fill_before_restart: bool,
+        #[case] held: bool,
+        #[case] child_client: Option<&str>,
+        #[case] expected: u64,
+    ) {
+        let (_, cache, emulator) = create_emulator();
+        let _events = register_risk_event_handler("RiskEngine.process.oto_recovery");
+        let risk = register_risk_command_handler("RiskEngine.queue_execute.oto_recovery");
+        let client = ClientId::from("CLIENT");
+        let parent_id = ClientOrderId::from("O-ENTRY");
+        let child_id = ClientOrderId::from("O-PROTECT");
+        let position_id = PositionId::from("P-ENTRY");
+        let parent = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(parent_id)
+            .side(OrderSide::Buy)
+            .price(Price::from("5000.00"))
+            .quantity(Quantity::from(20))
+            .contingency_type(ContingencyType::Oto)
+            .linked_order_ids(vec![child_id])
+            .submit(true)
+            .build();
+        let mut child = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(instrument.id())
+            .client_order_id(child_id)
+            .side(OrderSide::Sell)
+            .trigger_price(Price::from("4900.00"))
+            .quantity(Quantity::from(20))
+            .emulation_trigger(TriggerType::BidAsk)
+            .parent_order_id(parent_id)
+            .reduce_only(true)
+            .build();
+
+        if held {
+            child
+                .apply(OrderEventAny::Emulated(OrderEmulated::new(
+                    child.trader_id(),
+                    child.strategy_id(),
+                    child.instrument_id(),
+                    child_id,
+                    UUID4::new(),
+                    0.into(),
+                    0.into(),
+                )))
+                .unwrap();
+        }
+        let instrument_any = InstrumentAny::CryptoPerpetual(instrument.clone());
+        let fill = OrderFilledTestBuilder::new(&parent, &instrument_any)
+            .trade_id(TradeId::from("T-ENTRY"))
+            .position_id(position_id)
+            .last_qty(Quantity::from(10))
+            .last_px(Price::from("5000.00"))
+            .ts_event(1.into())
+            .build();
+        cache
+            .borrow_mut()
+            .add_instrument(instrument_any.clone())
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(parent, None, Some(client), false)
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(child, None, child_client.map(ClientId::from), false)
+            .unwrap();
+
+        if !fill_before_restart {
+            emulator.borrow_mut().on_start().unwrap();
+            assert!(emulator.borrow().get_submit_order_commands().is_empty());
+        }
+        cache.borrow_mut().update_order(&fill).unwrap();
+        let position = Position::new(&instrument_any, fill.clone().into());
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+
+        if expected == 5 {
+            let child = cache.borrow().order_owned(&child_id).unwrap();
+            let update = OrderUpdated::new(
+                child.trader_id(),
+                child.strategy_id(),
+                child.instrument_id(),
+                child_id,
+                Quantity::from(5),
+                UUID4::new(),
+                2.into(),
+                2.into(),
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            );
+            cache
+                .borrow_mut()
+                .update_order(&OrderEventAny::Updated(update))
+                .unwrap();
+        }
+
+        if fill_before_restart {
+            emulator.borrow_mut().on_start().unwrap();
+        } else {
+            msgbus::publish_order_event(get_event_order_topic(fill.strategy_id()), &fill);
+        }
+
+        if child_client == Some("OTHER") {
+            assert!(emulator.borrow().get_submit_order_commands().is_empty());
+            emulator.borrow_mut().on_quote_tick(create_quote_tick(
+                &instrument,
+                "4899.00",
+                "4900.00",
+            ));
+            assert!(risk.get_messages().is_empty());
+            return;
+        }
+        let child = cache.borrow().order_owned(&child_id).unwrap();
+        assert_eq!(child.status(), OrderStatus::Emulated);
+        assert_eq!(child.quantity(), Quantity::from(expected));
+        let tick = create_quote_tick(&instrument, "4899.00", "4900.00");
+        emulator.borrow_mut().on_quote_tick(tick);
+        emulator.borrow_mut().on_quote_tick(tick);
+        let commands = risk.get_messages();
+        let [TradingCommand::SubmitOrder(command)] = commands.as_slice() else {
+            panic!("expected exactly one protective release");
+        };
+        assert_eq!(command.position_id, Some(position_id));
+        assert_eq!(command.client_id, Some(client));
+        assert_eq!(command.order_init.quantity, Quantity::from(expected));
+        assert!(command.order_init.reduce_only);
     }
 
     #[rstest]

@@ -37,7 +37,7 @@ use nautilus_core::{
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
     accounts::AccountAny,
-    enums::{AccountType, OmsType, OrderSide, OrderStatus},
+    enums::{AccountType, ContingencyType, OmsType, OrderStatus},
     events::{
         AccountState, OrderDenied, OrderEventAny, OrderModifyRejected, OrderSubmitted, OrderUpdated,
     },
@@ -1163,6 +1163,7 @@ impl ExecutionClient for TBankReconciliationClient {
         let financial_source = self
             .financial_source
             .context("financial source unavailable")?;
+        let bracket_entry = cmd.order_init.contingency_type == Some(ContingencyType::Oto);
         let (local_positions, prior_orders, local_cash, fee_evidence, release_id) = {
             let owner = self
                 .inner
@@ -1179,13 +1180,6 @@ impl ExecutionClient for TBankReconciliationClient {
             anyhow::ensure!(balances.len() == 1, "one native RUB wallet required");
             let local_cash = *balances.values().next().context("native balance absent")?;
             let order = cache.try_order_owned(&cmd.client_order_id)?;
-            let release_id = crate::orders::resolve_local_release(
-                &mut cmd,
-                &order,
-                &cache,
-                self.id,
-                owner.environment(),
-            )?;
             anyhow::ensure!(
                 matches!(
                     order.status(),
@@ -1201,34 +1195,20 @@ impl ExecutionClient for TBankReconciliationClient {
                     && order.price() == cmd.order_init.price
                     && order.time_in_force() == cmd.order_init.time_in_force
                     && !order.is_post_only()
-                    && !order.is_reduce_only()
+                    && order.is_reduce_only() == cmd.order_init.reduce_only
                     && !order.is_quote_quantity(),
                 "native cached order differs from command"
             );
 
-            if let Some(position_id) = cmd.position_id {
-                let position = cache
-                    .position(&position_id)
-                    .context("target position missing")?;
-                let opening = owner
-                    .journal()
-                    .request_for_client(position.opening_order_id)
-                    .and_then(|request| owner.journal().order(request))
-                    .context("target position was not opened by a retained sandbox order")?;
-                anyhow::ensure!(
-                    cmd.order_init.order_side == OrderSide::Sell
-                        && position.trader_id == cmd.trader_id
-                        && position.strategy_id == cmd.strategy_id
-                        && position.account_id == self.account
-                        && position.instrument_id == cmd.instrument_id
-                        && opening.instrument() == cmd.instrument_id
-                        && position.signed_qty >= cmd.order_init.quantity.as_decimal(),
-                    "targeted sandbox sale exceeds the owned native position"
-                );
-                // The engine retains the native position routing. The broker
-                // request operates on fungible holdings in this cash account.
-                cmd.position_id = None;
-            }
+            let release_id = crate::bracket::resolve_cash_order(
+                &mut cmd,
+                &order,
+                &cache,
+                self.id,
+                self.account,
+                owner.environment(),
+                owner.journal(),
+            )?;
             let positions = crate::recovery::sandbox_position_quantities(
                 owner.journal(),
                 &cache,
@@ -1305,7 +1285,7 @@ impl ExecutionClient for TBankReconciliationClient {
                         owner.verify_production_buy_cost(&order, broker_cash.free).await?;
                         financial_source.verify_inventory(owner.journal(), &after, false)?;
                         after.verify_positions(&local_positions)?;
-                        owner.verify_cash_session(&manifest.mapping,&order,release_id.is_some()).await?;
+                        owner.verify_cash_session(&manifest.mapping,&order,bracket_entry || release_id.is_some()).await?;
                         anyhow::ensure!(health.is_healthy(),"private stream generation lost during admission");
                         Ok::<_,anyhow::Error>((order,after))
                     }.await;

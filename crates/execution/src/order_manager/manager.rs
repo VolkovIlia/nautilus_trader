@@ -796,7 +796,7 @@ impl OrderManager {
         })
     }
 
-    fn oto_parent_position_id(&self, order: &OrderAny) -> Option<PositionId> {
+    pub(crate) fn oto_parent_position_id(&self, order: &OrderAny) -> Option<PositionId> {
         if let Some(position_id) = order.position_id() {
             return Some(position_id);
         }
@@ -816,7 +816,7 @@ impl OrderManager {
             })
     }
 
-    fn position_adjusted_oto_quantity(
+    pub(crate) fn position_adjusted_oto_quantity(
         &self,
         parent_order: &OrderAny,
         child_order: &OrderAny,

@@ -20,7 +20,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
 | Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) has dated valuations and isolated financial routes.                                                                                         | Extend the dated bond breakdown from backtest results to live reports. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                         |
 | Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) handles historical and forward bars. The supervised broker example retains lifecycle and probe hooks.                     | Run identical strategy configuration apart from clock, data, account and execution bindings on all three environments. Include open orders and positions across restart.                                 |
-| OrderEmulator      | [Native release checks](src/orders.rs) cover stops, touched orders, local sandbox OCO pairs, replay of held orders and risk denial.                                                       | Prove local OCO acceptance and restart against sandbox. Production OCO, parent-child orders and broker-side lists remain unsupported.                                                                    |
+| OrderEmulator      | [Native release checks](src/orders.rs) cover local OCO pairs, [cash brackets](src/bracket.rs), partial OTO recovery, stops and risk denial.                                               | Prove local OCO and bracket acceptance and restart against sandbox. Production contingent orders, OUO and broker-side lists remain unsupported.                                                          |
 | LiveNode           | Native data and execution factories are registered for Rust and Python. Production requires live mode, risk checks and startup reconciliation.                                            | Verify long-running operation on the candidate build, resubscription, shared persistent state and account recovery under real failure conditions.                                                        |
 
 ## Native data configuration
@@ -246,6 +246,50 @@ Rust tests restore held legs from events and exercise partial fills,
 conflicting links and simultaneous triggers. The backtest crosses the
 triggers on successive quotes and in a single gap. Broker acceptance and restart with a live
 leg are still unverified. Production rejects these pairs.
+
+### Cash brackets in sandbox
+
+Use the native order factory and the same emulator policy as above with
+an explicit client route. The [Python test](../../../python/tests/unit/adapters/russian/test_provider.py)
+exercises both exits in BacktestEngine. For a flat share or fund instrument
+the following strategy method submits a long-only bracket.
+
+```python
+def enter(self, instrument_id, quantity, stop_price, target_price, execution_client):
+    orders = self.order_factory.bracket(
+        instrument_id=instrument_id,
+        order_side=OrderSide.BUY,
+        quantity=quantity,
+        time_in_force=TimeInForce.DAY,
+        contingency_type=ContingencyType.OCO,
+        emulation_trigger=TriggerType.BID_ASK,
+        tp_order_type=OrderType.MARKET_IF_TOUCHED,
+        tp_trigger_price=target_price,
+        tp_time_in_force=TimeInForce.DAY,
+        tp_post_only=False,
+        sl_trigger_price=stop_price,
+        sl_time_in_force=TimeInForce.DAY,
+    )
+    self.submit_order_list(orders, client_id=execution_client)
+```
+
+The market buy triggers two local reduce-only orders. Both require the node
+and feed. OrderManager sizes the exits from the filled units. On startup,
+OrderEmulator resumes monitoring an unfilled parent and checks the current
+position before reactivating a protective order. A conflicting route prevents
+reactivation. The cash client verifies the parent, reciprocal links, opening
+journal entry, account, strategy and remaining units before preparing a
+market sale. The native cache retains the reduce-only flag. The broker request
+uses own holdings with margin consent disabled.
+
+The broker must confirm exchange trading for entry and exit. The single active
+order restriction still applies. An exit triggered while the entry is active,
+while costs are unresolved or before cash reconciliation can be denied.
+A denied exit can leave a position unprotected. A partial exit fill cancels
+the sibling and can leave residual exposure. Reconcile the position and
+orders before further action. Broker execution and recovery of this bracket
+remain unverified. Production and the single-instrument class clients reject
+this route.
 
 ## Execution boundaries
 
