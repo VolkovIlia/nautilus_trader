@@ -535,6 +535,15 @@ impl OrderEmulator {
         let actions = self.manager.handle_event(event);
         self.dispatch_manager_actions(actions);
 
+        if self.config.require_closed_oto_parent
+            && matches!(
+                event,
+                OrderEventAny::Filled(_) | OrderEventAny::Canceled(_) | OrderEventAny::Expired(_)
+            )
+        {
+            self.recheck_oto_children(event.client_order_id());
+        }
+
         if let Some(order) = self.cache.borrow().order(&event.client_order_id())
             && order.is_closed()
             && let Some(matching_core) = self.matching_cores.get_mut(&order.instrument_id())
@@ -545,6 +554,46 @@ impl OrderEmulator {
         // else: Order not in cache yet
 
         self.drain_pending_messages();
+    }
+
+    // A terminal fill or cancellation can arrive without another market tick.
+    // Re-evaluate the current price after the manager has resized the children.
+    fn recheck_oto_children(&mut self, parent_id: ClientOrderId) {
+        let children = {
+            let cache = self.cache.borrow();
+            let Some(parent) = cache.order(&parent_id) else {
+                return;
+            };
+
+            if !parent.is_closed() || parent.contingency_type() != Some(ContingencyType::Oto) {
+                return;
+            }
+            let Some(ids) = parent.linked_order_ids() else {
+                return;
+            };
+            ids.iter()
+                .filter_map(|id| {
+                    let child = cache.order(id)?;
+                    (child.parent_order_id() == Some(parent_id) && child.is_emulated()).then(|| {
+                        (
+                            *id,
+                            child
+                                .trigger_instrument_id()
+                                .unwrap_or(child.instrument_id()),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for (id, instrument_id) in children {
+            if let Some(core) = self.matching_cores.get(&instrument_id)
+                && let Some(order) = core.get_order(id)
+                && let Some(action) = match_emulated_order(core, order)
+            {
+                self.dispatch_match_action(action);
+            }
+        }
     }
 
     fn drain_pending_messages(&mut self) {
@@ -1455,6 +1504,39 @@ impl OrderEmulator {
         action
     }
 
+    fn oto_parent_ready(&self, order: &OrderAny) -> bool {
+        let Some(parent_id) = order.parent_order_id() else {
+            return true;
+        };
+        let cache = self.cache.borrow();
+        let Some(parent) = cache.order(&parent_id) else {
+            return false;
+        };
+
+        if parent.contingency_type() != Some(ContingencyType::Oto) {
+            return true;
+        }
+
+        if !parent.is_closed()
+            || parent.strategy_id() != order.strategy_id()
+            || parent.trader_id() != order.trader_id()
+            || !parent
+                .linked_order_ids()
+                .is_some_and(|ids| ids.contains(&order.client_order_id()))
+        {
+            return false;
+        }
+        let Some(spawn_id) = parent.exec_spawn_id() else {
+            return parent.filled_qty().is_positive();
+        };
+        cache
+            .exec_spawn_total_leaves_qty(&spawn_id, true)
+            .is_none_or(|qty| qty.is_zero())
+            && cache
+                .exec_spawn_total_filled_qty(&spawn_id, false)
+                .is_some_and(|qty| qty.is_positive())
+    }
+
     fn release_order(&mut self, client_order_id: ClientOrderId, release_type: ReleaseType) {
         let kind = match release_type {
             ReleaseType::Limit => "limit",
@@ -1465,6 +1547,10 @@ impl OrderEmulator {
             log::error!("Cannot fill {kind} order: order {client_order_id} not found in cache");
             return;
         };
+
+        if self.config.require_closed_oto_parent && !self.oto_parent_ready(&order) {
+            return;
+        }
 
         let action = self.oco_action(&order);
 
@@ -2172,7 +2258,7 @@ mod tests {
             AggressorSide, OmsType, OrderSide, OrderType, TimeInForce, TrailingOffsetType,
             TriggerType,
         },
-        events::OrderFilled,
+        events::{OrderExpired, OrderFilled},
         identifiers::{
             AccountId, ClientId, ClientOrderId, OrderListId, StrategyId, Symbol, TradeId, TraderId,
             VenueOrderId,
@@ -6824,20 +6910,24 @@ mod tests {
     }
 
     #[rstest]
-    #[case::waiting_for_fill(false, false, Some("CLIENT"), 10)]
-    #[case::fill_saved_before_activation(true, false, Some("CLIENT"), 10)]
-    #[case::fill_saved_before_resize(true, true, Some("CLIENT"), 10)]
-    #[case::missing_route(true, false, None, 10)]
-    #[case::conflicting_route(true, true, Some("OTHER"), 10)]
-    #[case::later_reduction(true, true, Some("CLIENT"), 5)]
+    #[case::waiting_for_fill(false, false, Some("CLIENT"), 10, false)]
+    #[case::fill_saved_before_activation(true, false, Some("CLIENT"), 10, false)]
+    #[case::fill_saved_before_resize(true, true, Some("CLIENT"), 10, false)]
+    #[case::missing_route(true, false, None, 10, false)]
+    #[case::conflicting_route(true, true, Some("OTHER"), 10, false)]
+    #[case::later_reduction(true, true, Some("CLIENT"), 5, false)]
+    #[case::expire_after_restart(true, true, Some("CLIENT"), 10, true)]
+    #[case::expire_after_first_fill(false, false, Some("CLIENT"), 10, true)]
     fn test_recover_oto_child_at_partial_fill(
         instrument: CryptoPerpetual,
         #[case] fill_before_restart: bool,
         #[case] held: bool,
         #[case] child_client: Option<&str>,
         #[case] expected: u64,
+        #[case] defer: bool,
     ) {
         let (_, cache, emulator) = create_emulator();
+        emulator.borrow_mut().config.require_closed_oto_parent = defer;
         let _events = register_risk_event_handler("RiskEngine.process.oto_recovery");
         let risk = register_risk_command_handler("RiskEngine.queue_execute.oto_recovery");
         let client = ClientId::from("CLIENT");
@@ -6957,6 +7047,27 @@ mod tests {
         let tick = create_quote_tick(&instrument, "4899.00", "4900.00");
         emulator.borrow_mut().on_quote_tick(tick);
         emulator.borrow_mut().on_quote_tick(tick);
+
+        if defer {
+            assert!(risk.get_messages().is_empty());
+            let parent = cache.borrow().order_owned(&parent_id).unwrap();
+            let expired = OrderEventAny::Expired(OrderExpired::new(
+                parent.trader_id(),
+                parent.strategy_id(),
+                parent.instrument_id(),
+                parent_id,
+                UUID4::new(),
+                3.into(),
+                3.into(),
+                false,
+                parent.venue_order_id(),
+                parent.account_id(),
+            ));
+            cache.borrow_mut().update_order(&expired).unwrap();
+            msgbus::publish_order_event(get_event_order_topic(expired.strategy_id()), &expired);
+            assert_eq!(risk.get_messages().len(), 1);
+            emulator.borrow_mut().on_quote_tick(tick);
+        }
         let commands = risk.get_messages();
         let [TradingCommand::SubmitOrder(command)] = commands.as_slice() else {
             panic!("expected exactly one protective release");

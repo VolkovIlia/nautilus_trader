@@ -260,7 +260,9 @@ def test_native_data_provider_factory(serialize: bool) -> None:
     trader = TraderId.from_str("TESTER-001")
     builder = LiveNode.builder("MOEX-PROVIDER", trader, Environment.SANDBOX)
     if serialize:
-        builder = builder.with_emulator_config(OrderEmulatorConfig(serialize_oco_releases=True))
+        builder = builder.with_emulator_config(
+            OrderEmulatorConfig(serialize_oco_releases=True, require_closed_oto_parent=True),
+        )
     node = (
         builder.with_reconciliation(False)
         .add_data_client(None, TBankDataClientFactory(), config)
@@ -318,19 +320,27 @@ class _CashBracket(Strategy):
 
 
 @pytest.mark.parametrize("bid", ["98.00", "102.00"])
-def test_provider_equity_cash_bracket_closes_only_its_entry(bid: str) -> None:
+@pytest.mark.parametrize("require_closed", [False, True])
+def test_provider_equity_cash_bracket_closes_only_its_entry(bid: str, require_closed: bool) -> None:
     """
     Run the native entry and its two protective orders across a full price reversal.
     """
     _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
     rub = Currency.from_str("RUB")
 
-    engine = BacktestEngine(
-        BacktestEngineConfig(
-            bypass_logging=True,
-            emulator=OrderEmulatorConfig(serialize_oco_releases=True),
-        ),
+    policy = OrderEmulatorConfig(
+        serialize_oco_releases=True,
+        require_closed_oto_parent=require_closed,
     )
+
+    config = BacktestEngineConfig(bypass_logging=True, emulator=policy)
+    live_config = LiveNodeConfig(emulator=policy)
+    assert config.emulator is not None
+    assert config.emulator.require_closed_oto_parent is require_closed
+    assert live_config.emulator is not None
+    assert live_config.emulator.require_closed_oto_parent is require_closed
+    assert not OrderEmulatorConfig().require_closed_oto_parent
+    engine = BacktestEngine(config)
 
     try:
         engine.add_venue(

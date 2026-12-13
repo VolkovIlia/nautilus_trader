@@ -1540,27 +1540,36 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
-    #[case::stop("98.00", 1, false, false)]
-    #[case::take("102.00", 2, false, false)]
-    #[case::restart("98.00", 1, true, false)]
-    #[case::partial_active("98.00", 1, false, true)]
-    #[case::partial_canceled_restart("98.00", 1, true, true)]
+    #[case::stop("98.00", 1, false, false, None, false)]
+    #[case::take("102.00", 2, false, false, None, false)]
+    #[case::restart("98.00", 1, true, false, None, false)]
+    #[case::partial_active("98.00", 1, false, true, None, false)]
+    #[case::partial_canceled_restart("98.00", 1, true, true, None, false)]
+    #[case::defer_stop("98.00", 1, false, true, Some("98.00"), false)]
+    #[case::defer_take_after_restart("102.00", 2, true, true, Some("102.00"), false)]
+    #[case::stop_already_crossed("98.00", 1, true, false, Some("98.00"), false)]
+    #[case::price_recovers("98.00", 1, false, true, Some("100.00"), false)]
+    #[case::second_fill("102.00", 2, false, true, Some("102.00"), true)]
     fn cash_bracket_preserves_native_ownership(
         #[case] bid: &str,
         #[case] leg: usize,
         #[case] restart: bool,
         #[case] partial: bool,
+        #[case] terminal_bid: Option<&str>,
+        #[case] complete: bool,
     ) {
         use nautilus_common::{factories::OrderFactory, messages::execution::SubmitOrderList};
         use nautilus_execution::order_emulator::config::OrderEmulatorConfig;
         use nautilus_model::{
             enums::OmsType,
-            identifiers::{PositionId, StrategyId, TraderId, VenueOrderId},
+            identifiers::{PositionId, StrategyId, TradeId, TraderId, VenueOrderId},
             orders::{OrderList, stubs::TestOrderEventStubs},
             position::Position,
         };
 
         use crate::{bracket::resolve_cash_order, order_journal::OrderJournal};
+
+        let defer = terminal_bid.is_some();
 
         let (verified, terms) = fixture();
         let id = terms.instrument;
@@ -1632,6 +1641,7 @@ pub(crate) mod tests {
         RiskEngine::register_msgbus_handlers(&risk);
         let policy = OrderEmulatorConfig::builder()
             .serialize_oco_releases(true)
+            .require_closed_oto_parent(defer)
             .build();
         let mut emulator = OrderEmulator::with_config(clock.clone(), cache.clone(), policy.clone());
         let quote = |bid: &str| {
@@ -1702,7 +1712,7 @@ pub(crate) mod tests {
             .add_position(&position, OmsType::Netting)
             .unwrap();
 
-        if restart && partial {
+        if restart && partial && !defer {
             let cancel =
                 TestOrderEventStubs::canceled(&accepted, account, accepted.venue_order_id());
             cache.borrow_mut().update_order(&cancel).unwrap();
@@ -1712,12 +1722,62 @@ pub(crate) mod tests {
             emulator.on_dispose();
             drop(journal);
             journal = OrderJournal::reopen(&path, "account").unwrap();
+
+            if defer {
+                quote(bid);
+            }
             emulator = OrderEmulator::with_config(clock, cache.clone(), policy);
             emulator.on_start().unwrap();
         } else {
             emulator.on_event(&fill);
         }
         let tick = quote(bid);
+        if defer && partial {
+            emulator.on_quote_tick(tick);
+            emulator.on_quote_tick(tick);
+            assert_eq!(execution.get_messages().len(), 1);
+
+            for child in &orders[1..] {
+                let held = cache
+                    .borrow()
+                    .order_owned(&child.client_order_id())
+                    .unwrap();
+                assert!(held.is_emulated());
+                assert_eq!(held.quantity(), Quantity::from(10));
+            }
+            emulator.on_quote_tick(quote(terminal_bid.unwrap()));
+            let terminal = if complete {
+                TestOrderEventStubs::filled(
+                    &accepted,
+                    &instrument,
+                    Some(TradeId::from("SECOND")),
+                    Some(position_id),
+                    Some(Price::from("100.00")),
+                    Some(Quantity::from(10)),
+                    None,
+                    Some(Money::zero(Currency::RUB())),
+                    None,
+                    Some(account),
+                )
+            } else {
+                TestOrderEventStubs::canceled(&accepted, account, accepted.venue_order_id())
+            };
+            cache.borrow_mut().update_order(&terminal).unwrap();
+            if complete {
+                cache
+                    .borrow_mut()
+                    .update_position_from_fill(position_id, &terminal.clone().into())
+                    .unwrap();
+            }
+            emulator.on_event(&terminal);
+        }
+
+        if let Some(price) = terminal_bid {
+            assert_eq!(
+                execution.get_messages().len(),
+                if price == bid { 2 } else { 1 }
+            );
+        }
         emulator.on_quote_tick(tick);
         emulator.on_quote_tick(tick);
         let messages = execution.get_messages();
@@ -1735,7 +1795,7 @@ pub(crate) mod tests {
         assert!(resolve(&mut exit.clone(), &empty, Environment::Sandbox).is_err());
         let mut wire = exit.clone();
 
-        if partial && !restart {
+        if partial && !restart && !defer {
             assert!(resolve(&mut wire, &journal, Environment::Sandbox).is_err());
             return;
         }
@@ -1750,7 +1810,10 @@ pub(crate) mod tests {
                 .unwrap();
         assert_eq!(prepared.side(), OrderSide::Sell);
         let body = prepared.request_body().unwrap();
-        assert_eq!(body["quantity"], if partial { "1" } else { "2" });
+        assert_eq!(
+            body["quantity"],
+            if partial && !complete { "1" } else { "2" }
+        );
         assert_eq!(body["confirmMarginTrade"], false);
         assert!(
             cache

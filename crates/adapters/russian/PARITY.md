@@ -249,8 +249,24 @@ leg are still unverified. Production rejects these pairs.
 
 ### Cash brackets in sandbox
 
-Use the native order factory and the same emulator policy as above with
-an explicit client route. The [Python test](../../../python/tests/unit/adapters/russian/test_provider.py)
+For accounts that admit one active order at a time, enable both options
+in the emulator configuration for backtest and live nodes.
+
+```python
+policy = OrderEmulatorConfig(serialize_oco_releases=True, require_closed_oto_parent=True)
+backtest = BacktestEngineConfig(emulator=policy)
+live = LiveNodeConfig(emulator=policy)
+```
+
+In Rust, add `.require_closed_oto_parent(true)` to the emulator builder above.
+This setting applies to all locally emulated OTO children on the node and
+defaults to false. During a partial entry, both exits track the filled quantity
+locally. Neither can sell until the parent closes. The position remains exposed
+during this interval. When the remaining entry fills, expires or is canceled,
+the emulator checks the latest price again. It does not replay a trigger that
+has since cleared. An active entry is never canceled automatically by this policy.
+
+Use the native order factory with an explicit client route. The [Python test](../../../python/tests/unit/adapters/russian/test_provider.py)
 exercises both exits in BacktestEngine. For a flat share or fund instrument
 the following strategy method submits a long-only bracket.
 
@@ -283,8 +299,9 @@ market sale. The native cache retains the reduce-only flag. The broker request
 uses own holdings with margin consent disabled.
 
 The broker must confirm exchange trading for entry and exit. The single active
-order restriction still applies. An exit triggered while the entry is active,
-while costs are unresolved or before cash reconciliation can be denied.
+order restriction still applies. Without the parent check, an exit
+triggered while the entry is active can be denied. Even with both options
+enabled, unresolved costs or a pending cash reconciliation can prevent admission.
 A denied exit can leave a position unprotected. A partial exit fill cancels
 the sibling and can leave residual exposure. Reconcile the position and
 orders before further action. Broker execution and recovery of this bracket

@@ -35,4 +35,8 @@ pub struct OrderEmulatorConfig {
     #[serde(default)]
     #[builder(default)]
     pub serialize_oco_releases: bool,
+    /// Only release local OTO children after their parent has closed with a fill.
+    #[serde(default)]
+    #[builder(default)]
+    pub require_closed_oto_parent: bool,
 }

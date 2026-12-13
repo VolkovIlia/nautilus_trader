@@ -244,9 +244,14 @@ class OrderEmulatorConfig:
     @property
     def serialize_oco_releases(self) -> bool: ...
     @property
+    def require_closed_oto_parent(self) -> bool: ...
+    @property
     def debug(self) -> bool: ...
     def __new__(
-        cls, debug: bool | None = None, serialize_oco_releases: bool | None = None
+        cls,
+        debug: bool | None = None,
+        serialize_oco_releases: bool | None = None,
+        require_closed_oto_parent: bool | None = None,
     ) -> OrderEmulatorConfig: ...
 
 @typing.final

@@ -194,11 +194,16 @@ impl ExecutionEngineConfig {
 impl OrderEmulatorConfig {
     /// Configuration for `OrderEmulator` instances.
     #[new]
-    #[pyo3(signature = (debug = None, serialize_oco_releases = None))]
-    fn py_new(debug: Option<bool>, serialize_oco_releases: Option<bool>) -> Self {
+    #[pyo3(signature = (debug = None, serialize_oco_releases = None, require_closed_oto_parent = None))]
+    fn py_new(
+        debug: Option<bool>,
+        serialize_oco_releases: Option<bool>,
+        require_closed_oto_parent: Option<bool>,
+    ) -> Self {
         Self::builder()
             .maybe_debug(debug)
             .maybe_serialize_oco_releases(serialize_oco_releases)
+            .maybe_require_closed_oto_parent(require_closed_oto_parent)
             .build()
     }
 
@@ -206,6 +211,12 @@ impl OrderEmulatorConfig {
     #[pyo3(name = "serialize_oco_releases")]
     const fn py_serialize_oco_releases(&self) -> bool {
         self.serialize_oco_releases
+    }
+
+    #[getter]
+    #[pyo3(name = "require_closed_oto_parent")]
+    const fn py_require_closed_oto_parent(&self) -> bool {
+        self.require_closed_oto_parent
     }
 
     #[getter]
