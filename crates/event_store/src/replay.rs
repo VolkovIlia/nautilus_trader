@@ -2966,6 +2966,13 @@ mod tests {
             &[],
         ),
         cache_mutation(
+            // Client registration reinstalls the check. Readiness is evaluated
+            // against the recovered account and the current connection.
+            "set_order_release_check",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
+        cache_mutation(
             // Reapplied by strategy OMS registration on every node start
             "set_strategy_oms_type",
             CacheMutationRecoveryClass::SnapshotOwned,

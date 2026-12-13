@@ -1604,6 +1604,10 @@ pub(crate) mod tests {
                 .borrow()
                 .can_release_order(Some(ClientId::from("OTHER")), &order)
         );
+        cache.borrow_mut().clear_index();
+        assert!(!cache.borrow().can_release_order(Some(client), &order));
+        cache.borrow_mut().reset();
+        assert!(!cache.borrow().can_release_order(Some(client), &order));
         engine.deregister_client(client).unwrap();
         assert!(cache.borrow().can_release_order(Some(client), &order));
         drop(OrderJournal::reopen(&path, "account").unwrap());
