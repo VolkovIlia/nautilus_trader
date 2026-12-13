@@ -912,8 +912,14 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
         ) => (RequestClass::Market, true),
         (
             "InstrumentsService",
-            "TradingSchedules" | "ShareBy" | "BondBy" | "EtfBy" | "FutureBy" | "CurrencyBy"
-            | "OptionBy",
+            "TradingSchedules"
+            | "ShareBy"
+            | "BondBy"
+            | "EtfBy"
+            | "FutureBy"
+            | "CurrencyBy"
+            | "OptionBy"
+            | "GetAccruedInterests",
         ) => (RequestClass::Reference, true),
         ("InstrumentsService", method)
             if InstrumentKind::ALL
@@ -2016,6 +2022,7 @@ mod tests {
             ("SandboxService", "GetSandboxOrderPrice"),
             ("OrdersService", "GetOrderPrice"),
             ("InstrumentsService", "BondBy"),
+            ("InstrumentsService", "GetAccruedInterests"),
             ("InstrumentsService", "Bonds"),
         ] {
             assert!(retry_discovery_transport(

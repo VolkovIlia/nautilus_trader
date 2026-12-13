@@ -119,8 +119,45 @@ Keep accrued interest separate. In sandbox observations on 2026-12-13,
 `GetSandboxOrderPrice` returned 11.84 labeled RUB for one bond. For
 RU000A0ZYWZ2, the corresponding values were 2.51 USD per bond and
 251 labeled RUB per 100-bond lot. The provider does not import these
-estimates as settlement-currency accrued interest. A valuation still
-requires independently sourced accrued interest per bond.
+estimates as settlement-currency accrued interest.
+
+For a current indicative mark, provide a clean price in percent. The
+example uses a hypothetical par price. Save the original snapshot, terms
+and listing together for authenticated replay.
+
+```python
+from decimal import Decimal
+
+instrument_id = provider.mappings[0][0]
+snapshot = await client.bond_accrual_snapshot(provider, instrument_id)
+bond, quote_json = provider.bond_mark(instrument_id, snapshot, Decimal("100"))
+amounts = bond.consideration_nanos(terms_json, quote_json, Decimal(provider.mappings[0][4]))
+```
+
+Rust exposes [TBankClient::bond_accrual_snapshot and
+TBankInstrumentUniverse::bond_mark](src/provider/accrual.rs). The latter
+replays the retained responses offline and returns a native `Bond` and
+`PublishedBondQuote`. The two reads must complete within 120 seconds on
+one Moscow date under unchanged terms. The mark becomes available at
+the second response, never at the start of the calendar day.
+
+[GetAccruedInterests](https://developer.tbank.ru/invest/services/instruments/methods)
+returns an untagged value. Require one matching day and outstanding
+nominal, then compare the amount per security against `BondBy.aciValue`
+in nominal currency converted exactly to RUB at the dated rate. Reject
+rounding differences, missing amounts and expired terms. A matching
+value supports a valuation at capture time only. Future settlement,
+historical publication times and actual coupon cash still require
+separate evidence.
+
+On 2026-12-13 the sandbox calendar agreed exactly for 154 of 172
+foreign-nominal bonds from the retained MOEX selection (94/111 USD,
+48/49 CNY, 10/10 EUR, 2/2 CHF) and for the RUB control SU26238RMFS4.
+The check used a hypothetical clean price of 100 percent for one lot.
+Sixteen conversions disagreed with the calendar, including RU000A0ZYX28
+with 251.692848 RUB expected and zero reported. Two additional conversions
+required sub-nanounit rounding. All 18 marks were rejected. These
+observations establish neither trade eligibility nor coupon receipt.
 
 For independently sourced terms, pass one [DatedTerms](../../model/src/financial/terms.rs)
 publication per foreign-nominal bond in a JSON array as `bond_terms_json`

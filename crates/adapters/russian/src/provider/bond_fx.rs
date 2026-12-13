@@ -233,7 +233,7 @@ mod tests {
     use nautilus_model::financial::QuantityUnit;
 
     use super::*;
-    use crate::provider::{TBankInstrumentProvider, tests::listing};
+    use crate::provider::{BondAccrualSnapshot, TBankInstrumentProvider, tests::listing};
 
     fn bond() -> Value {
         let mut row = listing();
@@ -267,6 +267,59 @@ mod tests {
             10_u64.into(),
             20_u64.into(),
         )
+    }
+
+    #[rstest::rstest]
+    fn calendar_requires_exact_per_security_accrual_in_settlement_currency() {
+        let mut row = bond();
+        row["aciValue"] = json!({"currency":"usd","units":"2","nano":510_000_000});
+        let fx = decode(&row, &preview(), Environment::Sandbox).unwrap();
+        let id = fx.instrument;
+        let mut universe = TBankInstrumentUniverse::from_listings_with_bond_terms(
+            &[(InstrumentFamily::Bond, row.clone())],
+            11_u64.into(),
+            vec![fx],
+        )
+        .unwrap();
+        universe.broker_fx_environment = Some(Environment::Sandbox);
+        let source = json!({
+            "environment":"Sandbox", "uid":row["uid"],
+            "started_at":11,"reference_at":12,"available_at":13,
+            "reference":{"instrument":row},
+            "calendar":{"accruedInterests":[{
+                "date":"1970-01-01T00:00:00Z",
+                "nominal":{"units":"100"},
+                "value":{"units":"207","nano":812_187_000}
+            }]}
+        });
+        let mark = |data: Value| {
+            let snapshot: BondAccrualSnapshot = serde_json::from_value(data).unwrap();
+            universe.bond_mark(id, &snapshot, Decimal::from(100))
+        };
+        let (bond, quote) = mark(source.clone()).unwrap();
+        let result = bond
+            .consideration(&universe.book, &quote, Decimal::ONE, QuantityUnit::Lots)
+            .unwrap();
+        assert_eq!(result.dirty().unwrap().amount_nanos, 848_718_218_700_000);
+
+        for (path, replacement) in [
+            ("/environment", json!("Production")),
+            ("/reference/instrument/aciValue/currency", json!("rub")),
+            ("/calendar/accruedInterests/0/nominal/units", json!("1000")),
+            (
+                "/calendar/accruedInterests/0/value/nano",
+                json!(810_000_000),
+            ),
+            (
+                "/calendar/accruedInterests/0/date",
+                json!("1970-01-02T00:00:00Z"),
+            ),
+            ("/calendar/accruedInterests", json!([{}, {}])),
+        ] {
+            let mut changed = source.clone();
+            *changed.pointer_mut(path).unwrap() = replacement;
+            assert!(mark(changed).is_err(), "{path}");
+        }
     }
 
     #[rstest::rstest]

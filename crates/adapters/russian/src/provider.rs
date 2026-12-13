@@ -3,6 +3,7 @@
 //! Current broker metadata is evidence of current terms, not historical terms.
 //! The caller supplies independently retained and authenticated publications.
 
+mod accrual;
 mod bond_fx;
 
 use std::{
@@ -10,6 +11,7 @@ use std::{
     sync::Arc,
 };
 
+pub use accrual::BondAccrualSnapshot;
 use anyhow::Context;
 use async_trait::async_trait;
 use jiff::Timestamp;

@@ -17,7 +17,7 @@ use nautilus_model::{
     data::{BarType, QuoteTick},
     financial::{DatedTerms, TermsBook},
     identifiers::{ClientId, InstrumentId, Venue},
-    instruments::Equity,
+    instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
 };
 use nautilus_system::get_global_pyo3_registry;
@@ -228,6 +228,24 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Capture today's `BondBy` and `GetAccruedInterests` responses for `provider.bond_mark`.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str]", imports = ("typing",)))]
+    fn bond_accrual_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        provider: PyTBankInstrumentProvider,
+        instrument_id: InstrumentId,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let snapshot = client
+                .bond_accrual_snapshot(&provider.universe, instrument_id)
+                .await
+                .map_err(to_pyruntime_err)?;
+            serde_json::to_string(&snapshot).map_err(to_pyvalue_err)
+        })
+    }
+
     /// Read native net position reports after verifying the complete account universe twice.
     /// Supply the maximum inventory observation age in nanoseconds.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.PositionStatusReport]]", imports = ("typing", "nautilus_trader.model")))]
@@ -430,6 +448,22 @@ impl PyTBankInstrumentProvider {
             TBankInstrumentUniverse::from_shares(rows, observed_at_ns.into())
                 .map_err(to_pyvalue_err)?;
         Ok((Self { universe }, equities))
+    }
+
+    /// Reconcile both accrual sources and return a native bond and indicative quote JSON.
+    #[gen_stub(override_return_type(type_repr = "tuple[nautilus_trader.model.Bond, str]", imports = ("nautilus_trader.model",)))]
+    fn bond_mark(
+        &self,
+        instrument_id: InstrumentId,
+        snapshot_json: &str,
+        clean_percent: Decimal,
+    ) -> PyResult<(Bond, String)> {
+        let snapshot = serde_json::from_str(snapshot_json).map_err(to_pyvalue_err)?;
+        let (bond, quote) = self
+            .universe
+            .bond_mark(instrument_id, &snapshot, clean_percent)
+            .map_err(to_pyvalue_err)?;
+        Ok((bond, serde_json::to_string(&quote).map_err(to_pyvalue_err)?))
     }
 
     /// Build a native instrument from an archived broker response without network access.

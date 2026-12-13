@@ -163,6 +163,36 @@ def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> Non
     assert bond.quote_currency == Currency.from_str("RUB")
     restored = Bond.from_json(bond.to_json(), terms)
 
+    snapshot = {
+        "environment": "Sandbox",
+        "uid": row["uid"],
+        "started_at": 100,
+        "reference_at": 101,
+        "available_at": 102,
+        "reference": {"instrument": row | {"aciValue": {"currency": "usd", "units": "2"}}},
+        "calendar": {
+            "accruedInterests": [
+                {
+                    "date": "1970-01-01T00:00:00Z",
+                    "nominal": {"units": "1000"},
+                    "value": {"units": "180", "nano": 500_000_000},
+                },
+            ],
+        },
+    }
+
+    marked, mark_json = provider.bond_mark(instrument_id, json.dumps(snapshot), Decimal(99))
+    assert json.loads(mark_json)["trade_at"] == 102
+    assert marked.consideration_nanos(terms, mark_json, Decimal(10)) == (
+        893_475_000_000_000,
+        1_805_000_000_000,
+        895_280_000_000_000,
+    )
+
+    for change in ({"available_at": 100}, {"available_at": 120}, {"uid": "another"}):
+        with pytest.raises(ValueError, match=r"chronology|missing published terms|identity"):
+            provider.bond_mark(instrument_id, json.dumps(snapshot | change), Decimal(99))
+
     quote = {
         "instrument": str(instrument_id),
         "terms_id": "fx-v1",

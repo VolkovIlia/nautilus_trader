@@ -2,6 +2,7 @@
 # ruff: noqa: E501
 
 import datetime
+import decimal
 import os
 import pathlib
 import typing
@@ -95,6 +96,9 @@ class TBankHistoryClient:
         broker_fx_account: str | None = None,
         max_fx_age_ns: int | None = None,
     ) -> typing.Awaitable[TBankInstrumentProvider]: ...
+    def bond_accrual_snapshot(
+        self, provider: TBankInstrumentProvider, instrument_id: model.InstrumentId
+    ) -> typing.Awaitable[str]: ...
     def position_status_reports(
         self, account: str, provider: TBankInstrumentProvider, max_age_ns: int
     ) -> typing.Awaitable[list[model.PositionStatusReport]]: ...
@@ -132,6 +136,9 @@ class TBankInstrumentProvider:
     def from_shares(
         shares_json: str, observed_at_ns: int
     ) -> tuple[TBankInstrumentProvider, list[model.Equity]]: ...
+    def bond_mark(
+        self, instrument_id: model.InstrumentId, snapshot_json: str, clean_percent: decimal.Decimal
+    ) -> tuple[model.Bond, str]: ...
     def load_reference(
         self, instrument_id: model.InstrumentId, source_json: str, observed_at_ns: int
     ) -> (
