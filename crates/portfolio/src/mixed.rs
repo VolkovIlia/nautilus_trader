@@ -184,6 +184,40 @@ pub fn value_account(
     at: UnixNanos,
     max_age_ns: u64,
 ) -> anyhow::Result<MixedAccountSnapshot> {
+    value_account_with_inventory(
+        projection,
+        reservations,
+        book,
+        account,
+        currency,
+        marks,
+        at,
+        max_age_ns,
+        None,
+    )
+}
+
+/// Value the ledger with a predeclared strategy universe. Scheduled marks for
+/// flat instruments in the inventory are validated even when no fill occurred.
+/// Independent FX marks must still correspond to an actual translation.
+///
+/// # Errors
+/// Returns an error if valuation fails or an unused mark lies outside the inventory.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends the exact valuation with the strategy inventory"
+)]
+pub fn value_account_with_inventory(
+    projection: &FinancialProjection,
+    reservations: &FuturesOrderReservations,
+    book: &TermsBook,
+    account: AccountId,
+    currency: Currency,
+    marks: &[MixedMark],
+    at: UnixNanos,
+    max_age_ns: u64,
+    inventory: Option<&BTreeSet<InstrumentId>>,
+) -> anyhow::Result<MixedAccountSnapshot> {
     anyhow::ensure!(
         projection.scope().account == account.to_string()
             && projection.scope().environment == "backtest"
@@ -265,6 +299,9 @@ pub fn value_account(
                 let terms = book.resolve(m.instrument, m.observed_at, m.available_at)?;
                 anyhow::ensure!(
                     terms.id == m.terms_id
+                        && m.price
+                            .checked_rem(terms.money.price_increment)
+                            .is_some_and(|v| v.is_zero())
                         && book.resolve(m.instrument, at, at)?.id == terms.id
                         && (terms.money.currency == currency
                             || matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit))
@@ -481,7 +518,12 @@ pub fn value_account(
                 .context("pending bond PnL overflow")?,
         )?;
     }
-    anyhow::ensure!(index.values().all(|(_, used)| *used), "unused mixed mark");
+    anyhow::ensure!(
+        index
+            .iter()
+            .all(|(id, (_, used))| *used || inventory.is_some_and(|ids| ids.contains(id))),
+        "unused mixed mark"
+    );
     let mut claims: Vec<_> = projection.claims().collect();
     claims.sort_unstable_by_key(|(id, _)| *id);
     for (_, claim) in claims {
@@ -684,6 +726,40 @@ mod tests {
             0,
         )
         .unwrap();
+        let flat_mark = MixedMark::Other(FuturesMark {
+            instrument,
+            terms_id: "stock".into(),
+            source_sha256: "d".repeat(64),
+            observed_at: 3_u64.into(),
+            available_at: 3_u64.into(),
+            price: Decimal::TEN,
+            formula: VariationFormula::PriceDifferenceCurrentPointValue,
+        });
+        let mut scheduled = vec![marks[0].clone(), flat_mark.clone()];
+        let inventory = BTreeSet::from([instrument]);
+        let evaluate = |marks: &[MixedMark], ids| {
+            value_account_with_inventory(
+                &projection,
+                &owner,
+                &book,
+                account,
+                rub,
+                marks,
+                3_u64.into(),
+                0,
+                ids,
+            )
+        };
+        assert!(evaluate(&scheduled, None).is_err());
+        assert_eq!(evaluate(&scheduled, Some(&inventory)).unwrap(), value);
+        scheduled.push(flat_mark);
+        assert!(evaluate(&scheduled, Some(&inventory)).is_err());
+        scheduled.pop();
+
+        if let MixedMark::Other(mark) = &mut scheduled[1] {
+            mark.available_at = 4_u64.into();
+        }
+        assert!(evaluate(&scheduled, Some(&inventory)).is_err());
         assert_eq!(
             projection.position("stock").unwrap().quantity(),
             Decimal::ZERO

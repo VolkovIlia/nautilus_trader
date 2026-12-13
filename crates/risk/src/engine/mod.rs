@@ -1031,9 +1031,61 @@ impl RiskEngine {
         allowed: Option<&[InstrumentId]>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.trading_state == TradingState::Active
-                && self.clock.borrow().timestamp_ns() == at
-                && notional.amount_nanos > 0,
+            self.trading_state == TradingState::Active,
+            "invalid mixed runtime risk state or economics"
+        );
+        self.reserve_mixed_budget(account_id, instrument, at, &prior, notional, allowed)
+    }
+
+    /// Admit a staged reduce-only order against the original committed cycle.
+    /// The caller must enforce title and collateral reservations before this call.
+    ///
+    /// # Errors
+    /// Returns an error if it encounters halted trading, risk increases, foreign ownership,
+    /// mismatched wallet state or exhausted monetary or rate limits.
+    pub fn admit_mixed_runtime_reduction(
+        &mut self,
+        command: &SubmitOrder,
+        projection: &FinancialProjection,
+        at: UnixNanos,
+        prior: &FuturesCollateral,
+        notional: ExactMoney,
+        allowed: Option<&[InstrumentId]>,
+    ) -> anyhow::Result<()> {
+        use nautilus_common::messages::execution::futures::FuturesCommandLane;
+        anyhow::ensure!(
+            self.trading_state != TradingState::Halted
+                && projection.scope().environment == "backtest",
+            "mixed reduction requires enabled simulated trading"
+        );
+        let account_id = AccountId::new_checked(&projection.scope().account)?;
+        let lane = FuturesCommandLane {
+            trader_id: command.trader_id,
+            strategy_id: command.strategy_id,
+            client_id: command.client_id,
+        };
+        lane.validate_reduction(command, projection)?;
+        self.reserve_mixed_budget(
+            account_id,
+            command.instrument_id,
+            at,
+            prior,
+            notional,
+            allowed,
+        )
+    }
+
+    fn reserve_mixed_budget(
+        &mut self,
+        account_id: AccountId,
+        instrument: InstrumentId,
+        at: UnixNanos,
+        prior: &FuturesCollateral,
+        notional: ExactMoney,
+        allowed: Option<&[InstrumentId]>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.clock.borrow().timestamp_ns() == at && notional.amount_nanos > 0,
             "invalid mixed runtime risk state or economics"
         );
 

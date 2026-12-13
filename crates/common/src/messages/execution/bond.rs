@@ -153,12 +153,13 @@ impl BondCommandLane {
                 && limit.trade_at == clock.at,
             "invalid bond submit chronology"
         );
+        // Bond sales reserve only settled, unencumbered long title.
         anyhow::ensure!(
             command.params.is_none()
                 && command.exec_algorithm_id.is_none()
                 && !init.reconciliation
                 && !init.post_only
-                && !init.reduce_only
+                && (!init.reduce_only || init.order_side == OrderSide::Sell)
                 && !init.quote_quantity
                 && init.activation_price.is_none()
                 && init.trigger_price.is_none()

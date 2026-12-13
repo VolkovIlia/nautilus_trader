@@ -324,8 +324,7 @@ Version 1 lacks generator counters and risk settings. Its admission history
 still counts against the configured rate. Use a new capture before relying
 on deterministic ID continuity or restoration of dynamic limits.
 
-An unreached
-timestamp returns `None`. Persist the checkpoint bytes and retain the digest,
+An unreached timestamp returns `None`. Persist the checkpoint bytes and retain the digest,
 revision and timestamp independently. For a fresh node use the same replay,
 inventory, trader and strategy ID, set `start` to the captured timestamp,
 omit `mixed_checkpoint_at` and pass `mixed_resume=(checkpoint, digest, revision)`.
@@ -333,6 +332,25 @@ Rust accepts `MixedStrategyResume` and exposes the captured bytes and digest
 on the engine. Implement strategy save and load hooks and restore future
 timers and subscriptions at startup. The current strategy route supports
 explicit-position GTD limits. It requires the scheduled input schema.
+
+### Reducing exposure during a scheduled replay
+
+Use `engine.set_trading_state(TradingState.REDUCING)` or, after building
+a node, `node.set_trading_state(run_config_id, TradingState.REDUCING)`.
+Inspect `engine.trading_state` or `node.get_trading_state(run_config_id)`.
+Rust callers can use `engine.kernel().risk_engine` on the selected engine.
+
+Submit a GTD limit with `reduce_only=True` and the original `position_id`.
+The mixed route checks the strategy, instrument, side and remaining size of
+that cycle. Existing title, collateral, rate and monetary limits still apply.
+Pending bond purchases cannot fund a sale before settlement. A halted
+engine denies new submissions. Cancels remain available in either state.
+
+The strategy can declare marks for its registered instruments before
+knowing which trades will fill. Valid scheduled security marks for flat
+instruments do not add exposure. All supplied marks retain their time,
+terms and duplicate checks. Independent FX marks still require an actual
+conversion.
 
 ## Exchange sessions
 

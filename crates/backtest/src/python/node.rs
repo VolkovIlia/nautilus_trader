@@ -23,7 +23,10 @@ use nautilus_common::{actor::data_actor::ImportableActorConfig, python::cache::P
 #[cfg(feature = "examples")]
 use nautilus_core::python::to_pytype_err;
 use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
-use nautilus_model::identifiers::{AccountId, ActorId, StrategyId, Venue};
+use nautilus_model::{
+    enums::TradingState,
+    identifiers::{AccountId, ActorId, StrategyId, Venue},
+};
 use nautilus_portfolio::python::PyPortfolio;
 #[cfg(feature = "examples")]
 use nautilus_trading::examples::strategies::{
@@ -145,6 +148,29 @@ impl BacktestNode {
     #[pyo3(name = "get_engine_portfolio")]
     fn py_get_engine_portfolio(&self, run_config_id: &str) -> PyResult<PyPortfolio> {
         Ok(engine_portfolio(self.require_engine(run_config_id)?))
+    }
+
+    /// Return the trading state for a built run configuration.
+    ///
+    /// # Errors
+    /// Returns an error if the engine is missing or its risk state is unavailable.
+    #[pyo3(name = "get_trading_state")]
+    fn py_get_trading_state(&self, run_config_id: &str) -> PyResult<TradingState> {
+        let risk = &self.require_engine(run_config_id)?.kernel().risk_engine;
+        Ok(risk.try_borrow().map_err(to_pyruntime_err)?.trading_state())
+    }
+
+    /// Set the trading state for a built run configuration.
+    ///
+    /// # Errors
+    /// Returns an error if the engine is missing or its risk state is unavailable.
+    #[pyo3(name = "set_trading_state")]
+    fn py_set_trading_state(&self, run_config_id: &str, state: TradingState) -> PyResult<()> {
+        let risk = &self.require_engine(run_config_id)?.kernel().risk_engine;
+        risk.try_borrow_mut()
+            .map_err(to_pyruntime_err)?
+            .set_trading_state(state);
+        Ok(())
     }
 
     /// Generates an orders report for the given run config engine.

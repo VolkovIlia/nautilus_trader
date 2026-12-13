@@ -57,7 +57,7 @@ use nautilus_model::{
 };
 use nautilus_portfolio::{
     Portfolio,
-    mixed::{MixedAccountSnapshot, MixedMark, value_account},
+    mixed::{MixedAccountSnapshot, MixedMark, value_account, value_account_with_inventory},
     mixed_performance::MixedPerformance,
 };
 use nautilus_risk::engine::{DatedRiskCheckpoint, RiskEngine};
@@ -2476,7 +2476,7 @@ impl DatedMixedModule {
                 .next_sample
                 .checked_sub(1)
                 .map_or(&[][..], |index| self.samples[index].marks.as_slice());
-            let mut computed = value_account(
+            let mut computed = value_account_with_inventory(
                 &projection,
                 &orders,
                 &book,
@@ -2485,6 +2485,7 @@ impl DatedMixedModule {
                 marks,
                 at,
                 self.max_mark_age_ns,
+                self.valuation_inventory(),
             )?;
             // Older checkpoints lack one or both optional breakdowns.
             if last.bond_values.is_none() {
@@ -2601,6 +2602,13 @@ impl DatedMixedModule {
         );
         let digest = blake3::hash(&bytes).to_hex().to_string();
         Ok((bytes, digest))
+    }
+
+    fn valuation_inventory(&self) -> Option<&BTreeSet<InstrumentId>> {
+        self.runtime_cache
+            .borrow()
+            .is_some()
+            .then_some(&self.market_instruments)
     }
 
     fn validate_runtime_mirrors(
@@ -3758,7 +3766,14 @@ impl DatedMixedModule {
         let mut next = state.committed.clone();
         let (notional, observed) = match treatment {
             MixedRuntimeTreatment::Futures(formula) => {
-                let order = lane.submit_intent(command, &self.book, formula, fee_bound, at)?;
+                let order = lane.submit_mixed_intent(
+                    command,
+                    Some(&next.projection),
+                    &self.book,
+                    PositionTreatment::Futures(formula),
+                    fee_bound,
+                    at,
+                )?;
                 let terms = self.book.resolve(order.instrument, at, at)?;
                 let notional =
                     terms
@@ -3769,24 +3784,29 @@ impl DatedMixedModule {
                 (notional, order)
             }
             MixedRuntimeTreatment::Cash(treatment) => {
-                let order =
-                    lane.submit_cash_intent(command, &self.book, treatment, fee_bound, at)?;
+                let order = lane.submit_mixed_intent(
+                    command,
+                    Some(&next.projection),
+                    &self.book,
+                    treatment,
+                    fee_bound,
+                    at,
+                )?;
                 let terms = self.book.resolve(order.instrument, at, at)?;
                 let notional =
                     terms
                         .money
                         .consideration(order.limit, order.quantity, QuantityUnit::Native)?;
-                next.orders
-                    .reserve_cash(&next.projection, &self.book, order.clone(), at)?;
-                (
-                    notional,
-                    FuturesOrderIntent {
-                        id: order.id,
-                        position_id: order.position_id,
+                next.orders.reserve_cash(
+                    &next.projection,
+                    &self.book,
+                    CashOrderIntent {
+                        id: order.id.clone(),
+                        position_id: order.position_id.clone(),
                         instrument: order.instrument,
-                        terms_id: order.terms_id,
-                        source_sha256: order.source_sha256,
-                        formula: VariationFormula::PriceDifferenceCurrentPointValue,
+                        terms_id: order.terms_id.clone(),
+                        source_sha256: order.source_sha256.clone(),
+                        treatment,
                         side: order.side,
                         quantity: order.quantity,
                         limit: order.limit,
@@ -3794,7 +3814,9 @@ impl DatedMixedModule {
                         at: order.at,
                         expires_at: order.expires_at,
                     },
-                )
+                    at,
+                )?;
+                (notional, order)
             }
             MixedRuntimeTreatment::Bond {
                 bond,
@@ -3865,14 +3887,26 @@ impl DatedMixedModule {
         }
         let allowed = mirror.as_ref().map(|mirror| mirror.ids.as_slice());
         let update = self.wallet_update(&state.committed, &mut next, at)?;
-        risk.admit_mixed_runtime_order(
-            self.account,
-            command.instrument_id,
-            at,
-            prior,
-            notional,
-            allowed,
-        )?;
+
+        if command.order_init.reduce_only {
+            risk.admit_mixed_runtime_reduction(
+                command,
+                &state.committed.projection,
+                at,
+                &prior,
+                notional,
+                allowed,
+            )?;
+        } else {
+            risk.admit_mixed_runtime_order(
+                self.account,
+                command.instrument_id,
+                at,
+                prior,
+                notional,
+                allowed,
+            )?;
+        }
         state.pending = Some(next);
         #[cfg(unix)]
         {
@@ -6734,7 +6768,7 @@ impl SimulationModule for DatedMixedModule {
         if at != sample.at {
             return Ok(());
         }
-        let value = value_account(
+        let value = value_account_with_inventory(
             &state.committed.projection,
             &state.committed.orders,
             &self.book,
@@ -6743,6 +6777,7 @@ impl SimulationModule for DatedMixedModule {
             &sample.marks,
             at,
             self.max_mark_age_ns,
+            self.valuation_inventory(),
         )?;
         state.samples.push(value);
         state.next_sample += 1;

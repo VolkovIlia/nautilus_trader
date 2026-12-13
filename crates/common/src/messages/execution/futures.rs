@@ -20,11 +20,12 @@ use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::{OrderSide, OrderType, TimeInForce},
     financial::{
-        CashOrderIntent, ExactMoney, FuturesOrderIntent, PositionTreatment, QuoteConvention, Side,
-        TermsBook, VariationFormula,
+        CashOrderIntent, ExactMoney, FinancialProjection, FuturesOrderIntent, PositionTreatment,
+        QuoteConvention, Side, TermsBook, VariationFormula,
     },
     identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId},
 };
+use rust_decimal::Decimal;
 
 use super::{CancelOrder, SubmitOrder};
 
@@ -93,15 +94,14 @@ impl FuturesCommandLane {
         fee_bound: ExactMoney,
         now: UnixNanos,
     ) -> anyhow::Result<FuturesOrderIntent> {
-        let order = self.limit_intent(command, book, formula, fee_bound, now)?;
-        anyhow::ensure!(
-            matches!(
-                book.resolve(order.instrument, now, now)?.money.quotation,
-                QuoteConvention::Points { .. }
-            ),
-            "invalid futures quotation"
-        );
-        Ok(order)
+        self.submit_mixed_intent(
+            command,
+            None,
+            book,
+            PositionTreatment::Futures(formula),
+            fee_bound,
+            now,
+        )
     }
 
     /// Translate a native stock, premium-option or margined-option GTD limit instruction.
@@ -117,27 +117,11 @@ impl FuturesCommandLane {
         fee_bound: ExactMoney,
         now: UnixNanos,
     ) -> anyhow::Result<CashOrderIntent> {
-        let order = self.limit_intent(
-            command,
-            book,
-            VariationFormula::PriceDifferenceCurrentPointValue,
-            fee_bound,
-            now,
-        )?;
-        let quote = book.resolve(order.instrument, now, now)?.money.quotation;
-        let compatible = match treatment {
-            PositionTreatment::Spot => matches!(quote, QuoteConvention::CurrencyPerUnit),
-            PositionTreatment::PremiumOption => matches!(
-                quote,
-                QuoteConvention::CurrencyPerUnit | QuoteConvention::Points { .. }
-            ),
-            PositionTreatment::MarginedOption(_) => matches!(quote, QuoteConvention::Points { .. }),
-            _ => false,
-        };
         anyhow::ensure!(
-            compatible,
-            "invalid cash or option instrument treatment or quotation"
+            !matches!(treatment, PositionTreatment::Futures(_)),
+            "unexpected futures treatment"
         );
+        let order = self.submit_mixed_intent(command, None, book, treatment, fee_bound, now)?;
         Ok(CashOrderIntent {
             id: order.id,
             position_id: order.position_id,
@@ -152,6 +136,91 @@ impl FuturesCommandLane {
             at: order.at,
             expires_at: order.expires_at,
         })
+    }
+
+    /// Translate a non-bond limit. Reduce-only requires an open cycle. The caller
+    /// must still reserve the order against the same projection before admission.
+    ///
+    /// # Errors
+    /// Returns an error if it encounters an incompatible quotation, cycle, owner, or instruction.
+    pub fn submit_mixed_intent(
+        &self,
+        command: &SubmitOrder,
+        projection: Option<&FinancialProjection>,
+        book: &TermsBook,
+        treatment: PositionTreatment,
+        fee_bound: ExactMoney,
+        now: UnixNanos,
+    ) -> anyhow::Result<FuturesOrderIntent> {
+        let quote = book
+            .resolve(command.instrument_id, now, now)?
+            .money
+            .quotation;
+        let formula = match (treatment, quote) {
+            (PositionTreatment::Futures(formula), QuoteConvention::Points { .. }) => formula,
+            (
+                PositionTreatment::Spot | PositionTreatment::PremiumOption,
+                QuoteConvention::CurrencyPerUnit,
+            )
+            | (
+                PositionTreatment::PremiumOption | PositionTreatment::MarginedOption(_),
+                QuoteConvention::Points { .. },
+            ) => VariationFormula::PriceDifferenceCurrentPointValue,
+            _ => anyhow::bail!("invalid order treatment or quotation"),
+        };
+        let order = self.limit_intent(command, book, formula, fee_bound, now)?;
+
+        if command.order_init.reduce_only {
+            let projection = projection.context("reduce-only requires a dated position")?;
+            self.validate_reduction(command, projection)?;
+            anyhow::ensure!(
+                projection
+                    .position(&order.position_id)
+                    .is_some_and(|p| p.treatment() == treatment),
+                "reduce-only position treatment mismatch"
+            );
+        }
+        Ok(order)
+    }
+
+    /// Check the exact strategy-owned cycle before a mixed reduce-only reservation.
+    ///
+    /// # Errors
+    /// Returns an error if it encounters missing title, increases, flips or owner mismatches.
+    pub fn validate_reduction(
+        &self,
+        command: &SubmitOrder,
+        projection: &FinancialProjection,
+    ) -> anyhow::Result<()> {
+        let init = &command.order_init;
+        let id = command
+            .position_id
+            .context("missing reduce-only position")?;
+        let key = self.financial_position_id(command.instrument_id, id)?;
+        let position = projection
+            .position(&key)
+            .context("missing reduce-only cycle")?;
+        let quantity = init.quantity.as_decimal();
+        let held = position.quantity();
+        anyhow::ensure!(
+            init.reduce_only
+                && self.trader_id == command.trader_id
+                && self.strategy_id == command.strategy_id
+                && self.client_id == command.client_id
+                && init.trader_id == command.trader_id
+                && init.strategy_id == command.strategy_id
+                && init.client_order_id == command.client_order_id
+                && init.instrument_id == command.instrument_id
+                && position.instrument() == command.instrument_id
+                && quantity > Decimal::ZERO
+                && quantity <= held.abs()
+                && match init.order_side {
+                    OrderSide::Sell => held > Decimal::ZERO,
+                    OrderSide::Buy => held < Decimal::ZERO,
+                },
+            "reduce-only order does not reduce the identified mixed position"
+        );
+        Ok(())
     }
 
     fn limit_intent(
@@ -187,7 +256,6 @@ impl FuturesCommandLane {
                 && command.exec_algorithm_id.is_none()
                 && !init.reconciliation
                 && !init.post_only
-                && !init.reduce_only
                 && !init.quote_quantity
                 && init.activation_price.is_none()
                 && init.trigger_price.is_none()

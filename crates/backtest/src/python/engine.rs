@@ -46,7 +46,7 @@ use nautilus_model::{
         InstrumentStatus, MarkPriceUpdate, OptionGreeks, OrderBookDelta, OrderBookDeltas,
         OrderBookDepth, QuoteTick, TradeTick,
     },
-    enums::{AccountType, BookType, OmsType, OtoTriggerMode},
+    enums::{AccountType, BookType, OmsType, OtoTriggerMode, TradingState},
     identifiers::{AccountId, ActorId, ClientId, ExecAlgorithmId, InstrumentId, TraderId, Venue},
     instruments::InstrumentAny,
     python::{
@@ -919,6 +919,34 @@ impl PyBacktestEngine {
     #[pyo3(name = "portfolio")]
     fn py_portfolio(&self) -> PyPortfolio {
         engine_portfolio(&self.0)
+    }
+
+    /// Returns the current trading state of the native risk engine.
+    #[getter]
+    #[pyo3(name = "trading_state")]
+    fn py_trading_state(&self) -> PyResult<TradingState> {
+        Ok(self
+            .0
+            .kernel()
+            .risk_engine
+            .try_borrow()
+            .map_err(to_pyruntime_err)?
+            .trading_state())
+    }
+
+    /// Set the native trading state. A stricter saved state takes precedence on recovery.
+    ///
+    /// # Errors
+    /// Returns an error if the risk engine is already borrowed.
+    #[pyo3(name = "set_trading_state")]
+    fn py_set_trading_state(&self, state: TradingState) -> PyResult<()> {
+        self.0
+            .kernel()
+            .risk_engine
+            .try_borrow_mut()
+            .map_err(to_pyruntime_err)?
+            .set_trading_state(state);
+        Ok(())
     }
 
     /// Generates an orders report as a pandas `DataFrame`.
@@ -1939,7 +1967,7 @@ mod model_tests {
     ) {
         use nautilus_model::{
             data::{OrderBookDelta, order::BookOrder},
-            enums::{AssetClass, BookAction, OptionKind, OrderSide, TimeInForce},
+            enums::{AssetClass, BookAction, OptionKind, OrderSide, TimeInForce, TradingState},
             financial::{
                 DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession, MarginRates,
                 MoneyTerms, PublishedBondQuote, QuoteConvention, TermsBook, VariationFormula,
@@ -2154,6 +2182,35 @@ mod model_tests {
                 1,
                 4_u64.into(),
                 4_u64.into(),
+            )));
+        }
+        let exit_index = actions.len();
+        actions.push(MixedReplayAction::BondSettlementEvidence(
+            MixedBondSettlementEvidence {
+                instrument: bond_id,
+                terms_id: mark_terms.into(),
+                trade_at: 9_u64.into(),
+                settlement_at: 10_u64.into(),
+                available_at: 9_u64.into(),
+                accrual_source_sha256: "e".repeat(64),
+                accrued_per_bond: Decimal::from(5),
+            },
+        ));
+
+        for (instrument, price) in [
+            (stock, "110"),
+            (bond_id, "100"),
+            (future, "110"),
+            (option, "25"),
+        ] {
+            actions.push(MixedReplayAction::MarketDelta(OrderBookDelta::new(
+                instrument,
+                BookAction::Add,
+                BookOrder::new(OrderSide::Buy, Price::from(price), Quantity::from(1), 2),
+                0,
+                2,
+                9_u64.into(),
+                9_u64.into(),
             )));
         }
         let mark = |instrument, id: &str, price: i64| {
@@ -2520,6 +2577,117 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
                 fills
             );
             recovered.py_dispose();
+            globals.set_item("sell", OrderSide::Sell).unwrap();
+            globals.set_item("twice", Quantity::from(2)).unwrap();
+            globals
+                .set_item("active_state", TradingState::Active)
+                .unwrap();
+            globals
+                .set_item("wrong_position", PositionId::from("MIX-P-WRONG"))
+                .unwrap();
+            py.run(
+                c_str!(
+                    r#"
+class ExitStrategy(MixedStrategy):
+    def on_start(self):
+        super().on_start()
+        self.denied = []
+        self.fill_quantities = []
+        self.fill_pnls = []
+        self.clock.set_time_alert_ns("exit", 9)
+
+    def on_order_denied(self, event):
+        self.denied.append(str(event.reason))
+
+    def submit_limit(self, index, side, size, cycle, reduce):
+        order = self.order_factory.limit(instruments[index], side, size, prices[index],
+            time_in_force=gtd, expire_time=10, reduce_only=reduce)
+        self.submit_order(order, position_id=cycle)
+
+    def on_time_event(self, event):
+        self.submit_limit(0, buy, quantity, positions[0], True)
+        self.submit_limit(0, sell, twice, positions[0], True)
+        self.submit_limit(0, sell, quantity, wrong_position, True)
+        self.submit_limit(0, sell, quantity, positions[0], False)
+        for i, cycle in enumerate(positions):
+            self.submit_limit(i, sell, quantity, cycle, True)
+        self.submit_limit(0, sell, quantity, positions[0], True)
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+
+            for state in [TradingState::Reducing, TradingState::Halted] {
+                let mut exit = super::PyBacktestEngine(
+                    BacktestEngine::new(BacktestEngineConfig::default()).unwrap(),
+                );
+                exit.py_set_trading_state(state).unwrap();
+                assert_eq!(exit.py_trading_state().unwrap(), state);
+                py.run(
+                    c_str!(
+                        "closer = ExitStrategy(type('Cfg', (), {'strategy_id': 'PY-MIX-001'})())"
+                    ),
+                    Some(&globals),
+                    None,
+                )
+                .unwrap();
+                let closer = globals.get_item("closer").unwrap().unwrap();
+                exit.py_add_strategy(&closer).unwrap();
+                exit.py_run_recovered_mixed_strategy_json(
+                    py,
+                    &config_json,
+                    globals
+                        .get_item("definitions")
+                        .unwrap()
+                        .unwrap()
+                        .extract()
+                        .unwrap(),
+                    &checkpoint,
+                    &digest,
+                    revision,
+                    4,
+                    10,
+                )
+                .unwrap();
+                assert_eq!(exit.py_trading_state().unwrap(), state);
+                let denied: Vec<String> = closer.getattr("denied").unwrap().extract().unwrap();
+                let count = if state == TradingState::Reducing {
+                    4
+                } else {
+                    0
+                };
+                assert_eq!(denied.len(), 9 - count, "{denied:?}");
+                assert_eq!(closer.getattr("fills").unwrap().len().unwrap(), 4 + count);
+                assert_eq!(
+                    closer.getattr("accepted").unwrap().len().unwrap(),
+                    4 + count
+                );
+
+                if count > 0 {
+                    py.run(
+                        c_str!(r#"
+assert closer.fill_quantities == [0] * 4
+assert closer.portfolio.is_completely_net_flat()
+assert not closer.portfolio.net_exposures()
+cash_out = closer.portfolio.equity(account_id=mixed_account)[reporting_currency]
+assert cash_out.as_decimal() * 10**9 == int(expected_equity) - 4 * 10**9
+assert closer.portfolio.total_pnls()[reporting_currency].as_decimal() == cash_out.as_decimal() - 1000
+"#),
+                        Some(&globals),
+                        None,
+                    ).unwrap();
+                } else {
+                    py.run(
+                        c_str!("check_mixed_portfolio(closer.portfolio)"),
+                        Some(&globals),
+                        None,
+                    )
+                    .unwrap();
+                }
+                exit.py_dispose();
+            }
             globals
                 .set_item("BacktestNode", py.get_type::<crate::node::BacktestNode>())
                 .unwrap();
@@ -2529,7 +2697,28 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
                     py.get_type::<crate::config::BacktestRunConfig>(),
                 )
                 .unwrap();
+            let mut short = config.clone();
+
+            for action in &mut short.historical.actions {
+                if let MixedReplayAction::MarketDelta(delta) = action
+                    && delta.instrument_id == future
+                {
+                    delta.order.side = Some(if delta.sequence == 1 {
+                        OrderSide::Buy
+                    } else {
+                        OrderSide::Sell
+                    });
+                }
+            }
+            globals
+                .set_item("short_json", serde_json::to_string(&short).unwrap())
+                .unwrap();
+            globals.set_item("close_limit", Price::from("110")).unwrap();
+            globals
+                .set_item("reducing", TradingState::Reducing)
+                .unwrap();
             let mut working = config.clone();
+            working.historical.actions.truncate(exit_index);
             working
                 .historical
                 .actions
@@ -2624,6 +2813,49 @@ else:
 finally:
     node.dispose()
 
+class ShortStrategy(MixedStrategy):
+    def on_start(self):
+        super().on_start()
+        self.fill_quantities = []
+        self.fill_pnls = []
+        self.clock.set_time_alert_ns("cover", 9)
+
+    def on_time_event(self, event):
+        closing = event.name == "cover"
+        order = self.order_factory.limit(instruments[2], buy if closing else sell, quantity,
+            close_limit if closing else prices[2], time_in_force=gtd,
+            expire_time=10 if closing else 7, reduce_only=closing)
+        self.submit_order(order, position_id=positions[2])
+
+def run_short(start, **kwargs):
+    config = BacktestRunConfig(
+        id="short", venues=[], data=[], start=start, end=10, raise_exception=True,
+        mixed_strategy=(short_json, definitions), dispose_on_completion=False, **kwargs,
+    )
+    node = BacktestNode([config])
+    node.build()
+    if "mixed_resume" in kwargs:
+        node.set_trading_state("short", reducing)
+    strategy = ShortStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+    node.add_strategy("short", strategy)
+    result, = node.run()
+    assert len(strategy.accepted) == len(strategy.fills) == 2
+    assert strategy.portfolio.is_completely_net_flat()
+    assert strategy.portfolio.equity(account_id=mixed_account)[reporting_currency].as_decimal() == 898
+    return node, strategy, json.loads(result.summary["mixed_run_reports_json"])
+
+node, short, expected_short = run_short(1, mixed_checkpoint_at=4)
+assert short.fill_quantities == [-1, 0]
+saved, fingerprint = node.take_mixed_strategy_checkpoint("short")
+node.dispose()
+node, covered, replayed = run_short(4, mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
+assert node.get_trading_state("short") == reducing
+assert covered.opening_quantities == [0, 0, -1, 0]
+assert covered.fill_quantities == [0]
+assert covered.fills == short.fills
+assert replayed == expected_short
+node.dispose()
+
 class WorkingStrategy(MixedStrategy):
     def on_start(self):
         super().on_start()
@@ -2657,6 +2889,8 @@ def run_working(name, start, capacity, **kwargs):
     )
     node = BacktestNode([config])
     node.build()
+    node.set_trading_state(name, active_state)
+    assert node.get_trading_state(name) == active_state
     strategy = WorkingStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
     node.add_strategy(name, strategy)
     result, = node.run()
