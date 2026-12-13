@@ -5,7 +5,7 @@ use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_model::{data::Bar, financial::TermsBook, identifiers::AccountId};
-use nautilus_network::http::HttpClient;
+use nautilus_network::http::{HttpClient, HttpClientError};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -934,6 +934,7 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
             | "GetSandboxWithdrawLimits"
             | "GetSandboxAccounts"
             | "GetSandboxStopOrders"
+            | "GetSandboxOrderPrice"
             | "GetSandboxMaxLots",
         ) => (RequestClass::Execution, true),
         ("UsersService", "GetAccounts" | "GetMarginAttributes")
@@ -951,6 +952,27 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
         ("InstrumentsService", _) => (RequestClass::Reference, false),
         _ => (RequestClass::Execution, false),
     }
+}
+
+// A dropped discovery read may be repeated once. Never repeat an order
+// intent or an unknown operation, including on an ambiguous timeout.
+fn retry_discovery_transport(
+    service: &str,
+    method: &str,
+    order_intent: bool,
+    retries: u32,
+    error: &HttpClientError,
+) -> bool {
+    let (class, read_only) = request_policy(service, method);
+    !order_intent
+        && read_only
+        && retries == 0
+        && (class == RequestClass::Reference
+            || matches!(method, "GetOrderPrice" | "GetSandboxOrderPrice"))
+        && matches!(
+            error,
+            HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_)
+        )
 }
 
 impl TBankClient {
@@ -1596,8 +1618,17 @@ impl TBankClient {
                     None,
                     None,
                 )
-                .await
-                .map_err(|_| anyhow::anyhow!("T-Bank transport failure"))?;
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(e) if retry_discovery_transport(service, method, order_intent, retries, &e) => {
+                    retries += 1;
+                    // Keep the execution pacer available for cancellation while this read waits.
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    continue;
+                }
+                Err(_) => anyhow::bail!("T-Bank transport failure"),
+            };
 
             if matches!(response.status.as_u16(), 429 | 503) {
                 // Apply shared backpressure even for a non-retryable command.
@@ -1977,6 +2008,51 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn discovery_transport_retry_excludes_mutations_and_repeated_failures() {
+        let dropped = HttpClientError::TransportError("connection closed".into());
+        let timeout = HttpClientError::TimeoutError("timeout".into());
+
+        for (service, method) in [
+            ("SandboxService", "GetSandboxOrderPrice"),
+            ("OrdersService", "GetOrderPrice"),
+            ("InstrumentsService", "BondBy"),
+            ("InstrumentsService", "Bonds"),
+        ] {
+            assert!(retry_discovery_transport(
+                service, method, false, 0, &dropped
+            ));
+            assert!(retry_discovery_transport(
+                service, method, false, 0, &timeout
+            ));
+            assert!(!retry_discovery_transport(
+                service, method, true, 0, &timeout
+            ));
+            assert!(!retry_discovery_transport(
+                service, method, false, 1, &dropped
+            ));
+            assert!(!retry_discovery_transport(
+                service,
+                method,
+                false,
+                0,
+                &HttpClientError::Error("invalid response".into())
+            ));
+        }
+
+        for (service, method) in [
+            ("SandboxService", "PostSandboxOrder"),
+            ("OrdersService", "ReplaceOrder"),
+            ("OrdersService", "CancelOrder"),
+            ("OperationsService", "GetBrokerReport"),
+            ("InstrumentsService", "UnknownMethod"),
+        ] {
+            assert!(!retry_discovery_transport(
+                service, method, false, 0, &timeout
+            ));
+        }
+    }
+
+    #[rstest::rstest]
     fn retries_are_explicitly_read_only() {
         assert_eq!(
             request_policy("MarketDataService", "GetCandles"),
@@ -2006,6 +2082,7 @@ mod tests {
 
         for method in [
             "GetSandboxOrderState",
+            "GetSandboxOrderPrice",
             "GetSandboxOrders",
             "GetSandboxOperationsByCursor",
             "GetSandboxPortfolio",

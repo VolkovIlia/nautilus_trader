@@ -3,6 +3,8 @@
 //! Current broker metadata is evidence of current terms, not historical terms.
 //! The caller supplies independently retained and authenticated publications.
 
+mod bond_fx;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -31,7 +33,7 @@ use crate::{
     common::segment,
     live_instruments,
     market::MarketMapping,
-    tbank::{InstrumentKind, Quotation, TBankClient, evidence_digest},
+    tbank::{Environment, InstrumentKind, Quotation, TBankClient, evidence_digest},
 };
 
 /// Endpoint family is explicit rather than guessed from ticker or FIGI.
@@ -522,18 +524,40 @@ impl TBankClient {
         selections: &[(InstrumentFamily, InstrumentId)],
         bond_terms: Vec<DatedTerms>,
     ) -> anyhow::Result<TBankInstrumentUniverse> {
+        let ordered = self.moex_listings(selections, false).await?;
+        TBankInstrumentUniverse::from_listings_with_bond_terms(
+            &ordered,
+            get_atomic_clock_realtime().get_time_ns(),
+            bond_terms,
+        )
+    }
+
+    async fn moex_listings(
+        &self,
+        selections: &[(InstrumentFamily, InstrumentId)],
+        direct_bonds: bool,
+    ) -> anyhow::Result<Vec<(InstrumentFamily, Value)>> {
         let mut ids = HashSet::new();
         anyhow::ensure!(!selections.is_empty(), "empty instrument selection");
-        for (_, id) in selections {
+        for (family, id) in selections {
             anyhow::ensure!(
                 id.venue.as_str() == "MOEX" && ids.insert(*id),
                 "invalid or duplicate MOEX instrument"
             );
+
+            if direct_bonds && *family == InstrumentFamily::Bond {
+                bond_fx::ticker_and_board(id)?;
+            }
         }
         let mut rows = HashMap::new();
 
         for (family, id) in selections {
             if rows.contains_key(id) {
+                continue;
+            }
+
+            if direct_bonds && *family == InstrumentFamily::Bond {
+                rows.insert(*id, self.bond_listing(id).await?);
                 continue;
             }
             let requested = selections
@@ -547,7 +571,7 @@ impl TBankClient {
             let selected = select_listings(listings, &requested)?;
             rows.extend(requested.into_iter().zip(selected));
         }
-        let ordered = selections
+        selections
             .iter()
             .map(|(family, id)| {
                 Ok((
@@ -555,12 +579,7 @@ impl TBankClient {
                     rows.remove(id).context("missing selected listing")?,
                 ))
             })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        TBankInstrumentUniverse::from_listings_with_bond_terms(
-            &ordered,
-            get_atomic_clock_realtime().get_time_ns(),
-            bond_terms,
-        )
+            .collect()
     }
 
     /// Resolve board-qualified MOEX shares from one complete Shares response.
@@ -658,6 +677,7 @@ pub struct TBankInstrumentUniverse {
     book: Arc<TermsBook>,
     positions: HashMap<InstrumentId, usize>,
     listing_details: HashMap<InstrumentId, (UnixNanos, Value)>,
+    broker_fx_environment: Option<Environment>,
 }
 
 impl TBankInstrumentUniverse {
@@ -695,6 +715,7 @@ impl TBankInstrumentUniverse {
             book,
             positions,
             listing_details: HashMap::new(),
+            broker_fx_environment: None,
         })
     }
 
@@ -958,6 +979,7 @@ impl TBankInstrumentUniverse {
         &self,
         client: &TBankClient,
     ) -> anyhow::Result<Vec<VerifiedInstrument>> {
+        self.check_fx_environment(client)?;
         let mut verified = Vec::with_capacity(self.manifests.len());
 
         for manifest in &self.manifests {
@@ -1019,6 +1041,7 @@ impl TBankInstrumentProvider {
 
     // Stage the whole selection before replacing any cached definition.
     pub(crate) async fn refresh(&mut self, ids: Option<&[InstrumentId]>) -> anyhow::Result<()> {
+        self.universe.check_fx_environment(&self.client)?;
         let manifests = match ids {
             Some(ids) => self.universe.select(ids)?,
             None => self.universe.manifests.iter().collect(),
@@ -1111,7 +1134,6 @@ impl InstrumentProvider for TBankInstrumentProvider {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::tbank::Environment;
 
     pub(crate) fn manifest() -> InstrumentManifest {
         InstrumentManifest {

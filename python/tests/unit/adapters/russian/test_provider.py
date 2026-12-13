@@ -80,6 +80,24 @@ SHARE = {
 }
 
 
+def test_broker_fx_requires_explicit_account_age_and_single_source() -> None:
+    """
+    Reject ambiguous or incomplete FX sources before starting network I/O.
+    """
+    history = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(ValueError, match="broker_fx_account"):
+        history.moex_instruments([], broker_fx_account="account")
+    with pytest.raises(ValueError, match="broker_fx_account"):
+        history.moex_instruments([], max_fx_age_ns=10)
+    with pytest.raises(ValueError, match="without bond_terms_json"):
+        history.moex_instruments(
+            [],
+            bond_terms_json="[]",
+            broker_fx_account="account",
+            max_fx_age_ns=10,
+        )
+
+
 def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> None:
     """
     Reject stale FX, future accruals and requests before catalog observation.
@@ -129,6 +147,10 @@ def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> Non
                 bond_terms_json=json.dumps([publication | invalid]),
             )
     provider = TBankInstrumentProvider.from_listings(listings, 100, bond_terms_json=terms)
+    retained = json.loads(provider.bond_terms_json)
+    assert len(retained) == 1
+    assert retained[0]["id"] == "fx-v1"
+    assert retained[0]["money"]["quotation"]["CleanPercent"]["nominal_fx"] == "90.25"
     instrument_id = provider.mappings[0][0]
     source = json.dumps({"instrument": row})
 

@@ -184,13 +184,22 @@ impl PyTBankHistoryClient {
 
     /// Discover a mixed MOEX provider from ordered pairs of family and board-qualified ID.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
-    #[pyo3(signature = (selections, *, bond_terms_json=None))]
+    #[pyo3(signature = (selections, *, bond_terms_json=None, broker_fx_account=None, max_fx_age_ns=None))]
     fn moex_instruments<'py>(
         &self,
         py: Python<'py>,
         selections: Vec<(String, InstrumentId)>,
         bond_terms_json: Option<&str>,
+        broker_fx_account: Option<String>,
+        max_fx_age_ns: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if broker_fx_account.is_some() != max_fx_age_ns.is_some()
+            || (broker_fx_account.is_some() && bond_terms_json.is_some())
+        {
+            return Err(to_pyvalue_err(
+                "supply broker_fx_account and max_fx_age_ns together, without bond_terms_json",
+            ));
+        }
         let terms = bond_terms_json
             .map(parse_terms)
             .transpose()?
@@ -205,10 +214,16 @@ impl PyTBankHistoryClient {
             .collect::<PyResult<Vec<_>>>()?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let universe = client
-                .moex_instruments_with_bond_terms(&selections, terms)
-                .await
-                .map_err(to_pyruntime_err)?;
+            let universe = if let Some((account, age)) = broker_fx_account.zip(max_fx_age_ns) {
+                client
+                    .moex_instruments_with_broker_fx(&selections, &account, age)
+                    .await
+            } else {
+                client
+                    .moex_instruments_with_bond_terms(&selections, terms)
+                    .await
+            }
+            .map_err(to_pyruntime_err)?;
             Ok(PyTBankInstrumentProvider { universe })
         })
     }
@@ -380,6 +395,12 @@ impl PyTBankInstrumentProvider {
         )
         .map_err(to_pyvalue_err)?;
         Ok(Self { universe })
+    }
+
+    /// Selected bond terms for point-in-time valuation, including FX observation times.
+    #[getter]
+    fn bond_terms_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.universe.bond_terms()).map_err(to_pyvalue_err)
     }
 
     /// Native ID, broker UID, price precision, size precision and lot size in selection order.

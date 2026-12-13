@@ -86,9 +86,45 @@ and lot size. For retained snapshots, use
 with a JSON array of pairs of family name and raw catalog row.
 The Rust equivalent is `TBankInstrumentUniverse::from_listings`.
 
-Foreign-nominal bonds require an independent dated publication per selected
-bond. Pass a JSON array of [DatedTerms](../../model/src/financial/terms.rs)
-as the keyword argument `bond_terms_json` to either Python discovery method.
+For current estimates of foreign principal in RUB, supply the broker account
+and a freshness budget to the native provider. This requires access to the
+broker's price estimation method.
+
+```python
+provider = await client.moex_instruments(
+    [("bond", InstrumentId.from_str("RU000A10C3M0-TQCB.MOEX"))],
+    broker_fx_account=account_id,
+    max_fx_age_ns=30_000_000_000,
+)
+bonds = await provider.load("sandbox", token)
+terms_json = provider.bond_terms_json
+```
+
+Rust exposes `TBankClient::moex_instruments_with_broker_fx` and
+`TBankInstrumentUniverse::bond_terms`. The [provider](src/provider/bond_fx.rs)
+resolves each bond by ticker and board through
+[BondBy](https://developer.tbank.ru/invest/api/instruments-service-bond-by)
+and checks the exchange and native identity. It reads `extraBond.nominalConversionRate` from
+[GetSandboxOrderPrice](https://developer.tbank.ru/invest/api/sandbox-service-get-sandbox-order-price)
+or [GetOrderPrice](https://developer.tbank.ru/invest/services/orders/methods)
+for each foreign-nominal bond. A one-lot, 100 RUB per security reference
+price checks the response currency and total clean amount. The provider
+submits no order. The age budget starts before catalog discovery and
+cannot exceed 120 seconds. Each observation becomes visible on receipt.
+Refresh the selection when it expires. Broker observations are bound to
+the selected environment and grant no historical or execution authority.
+
+Keep accrued interest separate. In sandbox observations on 2026-12-13,
+`BondBy` for RU000A10C3M0 reported 11.84 USD per bond while
+`GetSandboxOrderPrice` returned 11.84 labeled RUB for one bond. For
+RU000A0ZYWZ2, the corresponding values were 2.51 USD per bond and
+251 labeled RUB per 100-bond lot. The provider does not import these
+estimates as settlement-currency accrued interest. A valuation still
+requires independently sourced accrued interest per bond.
+
+For independently sourced terms, pass one [DatedTerms](../../model/src/financial/terms.rs)
+publication per foreign-nominal bond in a JSON array as `bond_terms_json`
+to either discovery method. This input is exclusive with broker FX discovery.
 The Rust entry points are `moex_instruments_with_bond_terms` and
 `from_listings_with_bond_terms`. Each publication must cover the observation,
 include a finite end and match both currencies, principal, tick and lot.
@@ -135,6 +171,12 @@ perpetuals. Five had reached their stated maturity and three PSAU rows
 lacked a tick. The 172 foreign-nominal rows (111 USD, 49 CNY, 10 EUR,
 2 CHF) all failed without FX terms. Their positive valuation checks used
 synthetic FX and accrued interest. These results cover structural replay only.
+
+On 2026-12-13, read-only sandbox discovery returned broker conversion
+rates and native bond definitions for all 172 API-tradable MOEX rows with
+foreign principal and RUB settlement, including 16 perpetuals. The valuation
+check used a test price of 100 percent and zero accrued interest. These
+observations cover discovery and clean valuation, with no order or fill.
 
 For a currency quoted per 100 base units, a native quantity of 10,000
 at a displayed price of 18.4525 costs 1,845.25 RUB before fees.

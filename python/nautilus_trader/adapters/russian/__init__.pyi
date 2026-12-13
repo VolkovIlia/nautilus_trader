@@ -92,6 +92,8 @@ class TBankHistoryClient:
         selections: typing.Sequence[tuple[str, model.InstrumentId]],
         *,
         bond_terms_json: str | None = None,
+        broker_fx_account: str | None = None,
+        max_fx_age_ns: int | None = None,
     ) -> typing.Awaitable[TBankInstrumentProvider]: ...
     def position_status_reports(
         self, account: str, provider: TBankInstrumentProvider, max_age_ns: int
@@ -115,6 +117,8 @@ class TBankHistoryClient:
 
 @typing.final
 class TBankInstrumentProvider:
+    @property
+    def bond_terms_json(self) -> str: ...
     @property
     def mappings(self) -> list[tuple[model.InstrumentId, str, int, int, int]]: ...
     def __new__(
