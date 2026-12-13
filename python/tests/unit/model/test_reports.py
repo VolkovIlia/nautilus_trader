@@ -248,6 +248,36 @@ def test_position_status_report_properties_and_roundtrip(audusd_id: InstrumentId
     assert restored == report
 
 
+@pytest.mark.parametrize(
+    ("side", "quantity", "signed"),
+    [
+        (PositionSide.LONG, "10.75", "10.75"),
+        (PositionSide.SHORT, "10.75", "-10.75"),
+        (PositionSide.FLAT, "0.00", "0"),
+    ],
+)
+def test_position_report_exact_signed_quantity(
+    audusd_id: InstrumentId,
+    side: PositionSide,
+    quantity: str,
+    signed: str,
+) -> None:
+    """
+    Expose the native signed quantity consistently before and after serialization.
+    """
+    report = PositionStatusReport(
+        account_id=AccountId("SIM-001"),
+        instrument_id=audusd_id,
+        position_side=side,
+        quantity=Quantity.from_str(quantity),
+        ts_last=10,
+        ts_init=20,
+    )
+
+    assert report.signed_decimal_qty == Decimal(signed)
+    assert PositionStatusReport.from_dict(report.to_dict()).signed_decimal_qty == Decimal(signed)
+
+
 def test_position_status_report_avg_px_open_metadata_roundtrip(audusd_id: InstrumentId) -> None:
     """
     Test position status report average entry metadata survives a dict roundtrip.

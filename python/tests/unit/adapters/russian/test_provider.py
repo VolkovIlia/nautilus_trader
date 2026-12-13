@@ -24,6 +24,7 @@ import pytest
 
 from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
+from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
@@ -182,6 +183,19 @@ def test_archived_future_requires_matching_quote_and_both_margin_sides() -> None
     row["initialMarginOnSell"] = {"currency": "usd", "units": "15"}
     with pytest.raises(ValueError, match="currency mismatch"):
         provider.load_futures_reference(json.dumps({"instrument": row}), 101, quote)
+
+
+@pytest.mark.asyncio
+async def test_position_reports_require_scope_and_age_before_broker_io() -> None:
+    """
+    Reject malformed account scope or a zero observation budget before sending requests.
+    """
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    client = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(RuntimeError, match="observation budget"):
+        await client.position_status_reports("account", provider, 0)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.position_status_reports("../other", provider, 1_000_000_000)
 
 
 def test_provider_round_trip(tmp_path: Path) -> None:

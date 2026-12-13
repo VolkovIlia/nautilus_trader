@@ -14,7 +14,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | InstrumentProvider | [TBankInstrumentProvider](src/provider.rs) implements ordered load, load by ID and full configured refresh using InstrumentStore. Mixed selections cover six MOEX families.               | Detect corporate-action revisions, source dated nominal FX for cross-currency bonds and test refresh across listing changes.                                                                             |
 | DataClient         | [TBankDataClientFactory](src/data.rs) publishes verified instruments at connect and answers current instrument requests. Bars, L2 snapshots and quotes use the native data channel.       | Add definition updates, push status, trades with source identity semantics, index streams and continuous candle repair. The public trade feed lacks stable venue trade IDs.                              |
-| ExecutionClient    | [Cash client](src/execution_client.rs) supports scoped submission, limited replacement, cancellation and recovery. [Other products](src/class_execution.rs) have narrower sandbox routes. | Exercise partial fills and command timeouts with multiple open instruments. Complete standard lists, amendments and independent historical reports. Prove simultaneous account recovery across families. |
+| ExecutionClient    | [Cash](src/execution_client.rs) and [class sandbox](src/class_execution.rs) clients support native order, fill and position queries and scoped cancellation. Cash replacement is limited. | Exercise partial fills and command timeouts with multiple open instruments. Complete standard lists, amendments and independent historical reports. Prove simultaneous account recovery across families. |
 | BacktestEngine     | [Engine](../../backtest/src/engine.rs) hosts settlement, clearing and mixed strategy routes. Equity replay uses the ordinary simulated exchange.                                          | Make dated instruments selectable through the normal venue setup. Verify partials, matching, clearing, expiry and corrections without caller-managed cash writers.                                       |
 | BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs.                                                               | Validate the scheduled strategy across research folds and support catalog-driven streaming of dated inputs.                                                                                              |
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
@@ -207,6 +207,33 @@ reconnecting. A restart with the same unresolved release keeps the block.
 Never resubmit a stop based solely on a missing local acknowledgement.
 
 ## Execution boundaries
+
+For a read-only position snapshot, pass the broker account ID and a provider
+covering the account's entire securities and derivatives inventory to Python's
+`TBankHistoryClient` or the equivalent universe to Rust's `TBankClient`.
+
+```python
+reports = await client.position_status_reports(account, provider, max_age_ns=30_000_000_000)
+for report in reports:
+    print(report.instrument_id, report.signed_decimal_qty)
+```
+
+The client verifies the instruments and requires two consistent observations
+of broker positions and portfolio within the age budget. Signed decimal units
+include blocked holdings. An absent holding yields a flat report for its
+configured instrument. Wallet balances are accounted for separately.
+
+LiveNode's open-order lookback includes resting orders accepted before the
+window. Historical snapshots and complete external order history are unavailable.
+Cash bulk fill queries require a verified opening baseline and reconciliation
+of subsequent trades. Venue-specific queries use retained order identity.
+Fill windows include both endpoints. A selected trade with unresolved fees
+cannot produce a final fill report. Partial execution facts preserve pending fees.
+
+Class sandbox accounts remain scoped to one instrument. Position and fill
+queries require a reconciled account with no active orders. Single, batch
+and cancel-all requests validate ownership before sending cancellations.
+A batch does not guarantee atomic cancellation at the broker.
 
 Python's `TBankProductionExecutionClientConfig.verify` is asynchronous and
 uses the production reference service. Supply the entire account inventory

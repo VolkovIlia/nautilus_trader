@@ -123,6 +123,13 @@ impl PositionStatusReport {
         self.quantity
     }
 
+    /// Signed native quantity, positive for long and negative for short positions.
+    #[getter]
+    #[pyo3(name = "signed_decimal_qty")]
+    const fn py_signed_decimal_qty(&self) -> Decimal {
+        self.signed_decimal_qty
+    }
+
     #[getter]
     #[pyo3(name = "avg_px_open")]
     const fn py_avg_px_open(&self) -> Option<Decimal> {

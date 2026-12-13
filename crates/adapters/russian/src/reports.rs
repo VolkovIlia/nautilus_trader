@@ -6,12 +6,15 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
 use jiff::Timestamp;
-use nautilus_core::datetime::try_datetime_to_unix_nanos;
+use nautilus_common::messages::execution::{
+    GenerateFillReports, GenerateOrderStatusReports, GeneratePositionStatusReports,
+};
+use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
-    enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
+    enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     financial::{DatedTerms, ExactMoney, QuantityUnit, QuoteConvention},
-    identifiers::{AccountId, TradeId, VenueOrderId},
-    reports::{ExecutionFillFact, FillReport, OrderStatusReport},
+    identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
+    reports::{ExecutionFillFact, FillReport, OrderStatusReport, PositionStatusReport},
     types::{Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -25,6 +28,117 @@ use crate::{
     provider::{InstrumentFamily, VerifiedInstrument},
     tbank::{Quotation, integer},
 };
+
+pub(crate) fn validate_open_order_query(cmd: &GenerateOrderStatusReports) -> anyhow::Result<()> {
+    // LiveNode supplies a lookback for its open-order check. A current broker
+    // snapshot includes resting orders even if accepted before that lookback.
+    anyhow::ensure!(
+        cmd.params.is_none()
+            && cmd.open_only
+            && cmd.end.is_none()
+            && cmd.start.is_none_or(|start| start <= cmd.ts_init),
+        "only current open-order snapshots are available"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_fill_query(
+    cmd: &GenerateFillReports,
+    instruments: &[VerifiedInstrument],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cmd.params.is_none()
+            && cmd
+                .start
+                .zip(cmd.end)
+                .is_none_or(|(start, end)| start <= end),
+        "invalid T-Bank fill query parameters or window"
+    );
+    anyhow::ensure!(
+        !instruments.is_empty()
+            && cmd
+                .instrument_id
+                .is_none_or(|id| instruments
+                    .iter()
+                    .any(|item| item.manifest.mapping.instrument == id)),
+        "fill request outside configured instrument scope"
+    );
+    Ok(())
+}
+
+pub(crate) fn selected_fills(
+    cmd: &GenerateFillReports,
+    account: AccountId,
+    facts: Vec<ExecutionFillFact>,
+) -> anyhow::Result<Vec<FillReport>> {
+    let mut seen = HashSet::new();
+    let mut reports = Vec::new();
+
+    for fact in facts {
+        anyhow::ensure!(
+            fact.account_id == account && seen.insert((fact.instrument_id, fact.trade_id)),
+            "foreign account or duplicate execution in T-Bank fill query"
+        );
+
+        if cmd.instrument_id.is_none_or(|id| id == fact.instrument_id)
+            && cmd
+                .venue_order_id
+                .is_none_or(|id| id == fact.venue_order_id)
+            && cmd.start.is_none_or(|at| fact.ts_event >= at)
+            && cmd.end.is_none_or(|at| fact.ts_event <= at)
+        {
+            reports.push(fact.into_final_report()?);
+        }
+    }
+    reports.sort_unstable_by_key(|row| (row.ts_event, row.instrument_id, row.trade_id));
+    Ok(reports)
+}
+
+pub(crate) fn validate_position_query(
+    cmd: &GeneratePositionStatusReports,
+    instruments: &[VerifiedInstrument],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cmd.start.is_none() && cmd.end.is_none() && cmd.params.is_none(),
+        "only current T-Bank position snapshots are available"
+    );
+    anyhow::ensure!(
+        !instruments.is_empty()
+            && cmd
+                .instrument_id
+                .is_none_or(|id| instruments
+                    .iter()
+                    .any(|item| item.manifest.mapping.instrument == id)),
+        "position request outside configured instrument scope"
+    );
+    Ok(())
+}
+
+// Native net positions are signed units. Neither a lot conversion nor an
+// acquisition price can be inferred from a current account observation.
+pub(crate) fn position_report(
+    account: AccountId,
+    instrument: InstrumentId,
+    precision: u8,
+    units: Decimal,
+    at: UnixNanos,
+) -> anyhow::Result<PositionStatusReport> {
+    let side = if units.is_zero() {
+        PositionSide::Flat
+    } else if units.is_sign_negative() {
+        PositionSide::Short
+    } else {
+        PositionSide::Long
+    };
+    let quantity = Quantity::from_decimal_dp(units.abs(), precision)?;
+    anyhow::ensure!(
+        quantity.as_decimal() == units.abs(),
+        "inexact broker position quantity"
+    );
+    Ok(PositionStatusReport::new(
+        account, instrument, side, quantity, at, at, None, None, None,
+    ))
+}
 
 fn quantity(order: &PreparedOrder, lots: i64) -> anyhow::Result<Quantity> {
     let value = Decimal::from(order.native_units(lots)?);
@@ -1025,6 +1139,99 @@ pub fn fill_reports(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[rstest::rstest]
+    fn live_open_order_lookback_requires_an_interval_including_now() {
+        let now = UnixNanos::from(20_u64);
+        let mut cmd = GenerateOrderStatusReports::new(
+            nautilus_core::UUID4::new(),
+            now,
+            true,
+            None,
+            Some(15_u64.into()),
+            None,
+            None,
+            None,
+        );
+        validate_open_order_query(&cmd).unwrap();
+        cmd.end = Some(19_u64.into());
+        assert!(validate_open_order_query(&cmd).is_err());
+        cmd.end = None;
+        cmd.start = Some(21_u64.into());
+        assert!(validate_open_order_query(&cmd).is_err());
+        cmd.start = None;
+        cmd.open_only = false;
+        assert!(validate_open_order_query(&cmd).is_err());
+    }
+
+    #[rstest::rstest]
+    fn short_position_preserves_signed_units_and_rejects_rounding() {
+        let account = AccountId::from("TBANK_SANDBOX-a");
+        let id = InstrumentId::from("SBER.MOEX");
+        let at = UnixNanos::from(10_u64);
+        let report = position_report(account, id, 0, Decimal::from(-30), at).unwrap();
+        assert_eq!(report.position_side, PositionSide::Short);
+        assert_eq!(report.signed_decimal_qty, Decimal::from(-30));
+        assert_eq!(report.quantity.as_decimal(), Decimal::from(30));
+        assert!(position_report(account, id, 0, Decimal::new(1, 1), at).is_err());
+    }
+
+    #[rstest::rstest]
+    fn fill_query_requires_final_fees_for_selected_executions_only() {
+        use nautilus_core::UUID4;
+        use nautilus_model::reports::FillCommission;
+
+        let account = AccountId::from("TBANK_SANDBOX-a");
+        let id = InstrumentId::from("SBER.MOEX");
+        let at = UnixNanos::from(10_u64);
+        let venue = VenueOrderId::from("broker-order");
+        let mut cmd = GenerateFillReports::new(
+            UUID4::new(),
+            at,
+            Some(id),
+            Some(venue),
+            Some(at),
+            Some(at),
+            None,
+            None,
+        );
+        let fact = ExecutionFillFact {
+            account_id: account,
+            instrument_id: id,
+            venue_order_id: venue,
+            trade_id: TradeId::from("b"),
+            order_side: OrderSide::Buy,
+            last_qty: Quantity::from(20),
+            last_px: Price::from("100.01"),
+            commission: FillCommission::Final(
+                Money::from_decimal_exact(Decimal::new(25, 2), Currency::RUB()).unwrap(),
+            ),
+            liquidity_side: LiquiditySide::NoLiquiditySide,
+            client_order_id: None,
+            venue_position_id: None,
+            ts_event: at,
+            ts_init: at,
+        };
+        let mut pending = fact.clone();
+        pending.trade_id = TradeId::from("a");
+        pending.ts_event = 9_u64.into();
+        pending.commission = FillCommission::Unknown;
+        let rows = selected_fills(&cmd, account, vec![fact.clone(), pending.clone()]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].commission.as_decimal(), Decimal::new(25, 2));
+        assert!(selected_fills(&cmd, account, vec![fact.clone(), fact.clone()]).is_err());
+        cmd.start = None;
+        assert!(selected_fills(&cmd, account, vec![fact.clone(), pending.clone()]).is_err());
+        pending.venue_order_id = VenueOrderId::from("other");
+        assert_eq!(
+            selected_fills(&cmd, account, vec![fact.clone(), pending.clone()])
+                .unwrap()
+                .len(),
+            1
+        );
+        pending.account_id = AccountId::from("TBANK_SANDBOX-b");
+        assert!(selected_fills(&cmd, account, vec![fact, pending]).is_err());
+    }
+
     #[rstest::rstest]
     fn cumulative_partial_prefix_is_monotonic_and_order_independent() {
         let money = ExactMoney {

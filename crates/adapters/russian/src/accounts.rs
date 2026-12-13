@@ -8,7 +8,8 @@ use anyhow::Context;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     financial::ExactMoney,
-    identifiers::InstrumentId,
+    identifiers::{AccountId, InstrumentId},
+    reports::PositionStatusReport,
     types::{AccountBalance, Currency, Money},
 };
 use rust_decimal::Decimal;
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::{
     common::segment,
-    provider::{InstrumentFamily, VerifiedInstrument},
+    provider::{InstrumentFamily, TBankInstrumentUniverse, VerifiedInstrument},
     tbank::{Quotation, TBankClient, integer},
 };
 
@@ -531,6 +532,61 @@ impl AccountObservation {
         Ok(())
     }
 
+    pub(crate) fn security_position_reports(
+        &self,
+        account: AccountId,
+        instruments: &[VerifiedInstrument],
+        requested: Option<InstrumentId>,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        anyhow::ensure!(
+            account.get_issuers_id() == self.account,
+            "position account mismatch"
+        );
+        let mut holdings = HashMap::new();
+
+        for holding in &self.holdings {
+            anyhow::ensure!(
+                holdings.insert(holding.instrument, holding).is_none(),
+                "duplicate holding"
+            );
+        }
+        let mut reports = Vec::new();
+
+        for item in instruments {
+            let mapping = &item.manifest.mapping;
+            anyhow::ensure!(
+                item.manifest.family != InstrumentFamily::Currency,
+                "wallet positions require class reconciliation"
+            );
+            let units = if let Some(holding) = holdings.remove(&mapping.instrument) {
+                anyhow::ensure!(
+                    holding.uid == mapping.uid
+                        && holding.position_uid == item.manifest.position_uid
+                        && holding.terms_id == item.terms_id,
+                    "broker position identity mismatch"
+                );
+                Decimal::from(holding.quantity)
+            } else {
+                Decimal::ZERO
+            };
+
+            if requested.is_none_or(|id| id == mapping.instrument) {
+                reports.push(crate::reports::position_report(
+                    account,
+                    mapping.instrument,
+                    mapping.size_precision,
+                    units,
+                    self.portfolio_window.received_at,
+                )?);
+            }
+        }
+        anyhow::ensure!(
+            holdings.is_empty() && !reports.is_empty(),
+            "incomplete position scope"
+        );
+        Ok(reports)
+    }
+
     /// Match nonzero native quantities exactly. No inferred historical basis is created.
     pub fn verify_positions(&self, local: &HashMap<InstrumentId, Decimal>) -> anyhow::Result<()> {
         let observed: HashMap<_, _> = self
@@ -879,6 +935,39 @@ impl TBankClient {
         Ok(())
     }
 
+    /// Read current security and derivative positions for a complete account universe.
+    /// The provider is reverified before comparing two independent inventory reads.
+    /// Currency wallets require separate delivery and cash evidence.
+    ///
+    /// # Errors
+    /// Returns an error if identities, quantities, freshness or inventory coverage disagree.
+    pub async fn position_status_reports(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        segment(account)?;
+        anyhow::ensure!(max_age_ns > 0, "missing position observation budget");
+        let verified = universe.verify_all(self).await?;
+        self.position_snapshot(account, &verified, None, max_age_ns)
+            .await
+    }
+
+    pub(crate) async fn position_snapshot(
+        &self,
+        account: &str,
+        verified: &[VerifiedInstrument],
+        requested: Option<InstrumentId>,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        let id = self.scoped_account(account)?;
+        let before = self.account_observation(account, verified).await?;
+        let after = self.account_observation(account, verified).await?;
+        before.verify_convergence(&after, now(), max_age_ns, max_age_ns)?;
+        after.security_position_reports(id, verified, requested)
+    }
+
     pub(crate) async fn account_observation(
         &self,
         account: &str,
@@ -1099,6 +1188,76 @@ mod tests {
         assert!(verify_portfolio_blocked_units(true, Some(&ten), 10).is_err());
         assert!(verify_portfolio_blocked_units(false, None, 0).is_ok());
     }
+    #[rstest::rstest]
+    fn broker_position_reports_include_locks_and_explicit_flat_rows() {
+        use nautilus_model::enums::PositionSide;
+
+        let account = AccountId::from("TBANK_SANDBOX-a");
+        let share = VerifiedInstrument {
+            manifest: crate::provider::tests::manifest(),
+            terms_id: "terms".into(),
+            min_price_increment: Decimal::new(1, 2),
+            observed_at: 1_u64.into(),
+            api_trade_available: true,
+            buy_available: true,
+            sell_available: true,
+            source: Value::Null,
+        };
+        let mut fund = share.clone();
+        fund.manifest.mapping.instrument = InstrumentId::from("TPAY.MOEX");
+        fund.manifest.mapping.uid = "fund".into();
+        fund.manifest.position_uid = "fund-position".into();
+        fund.manifest.family = InstrumentFamily::Fund;
+        let fund_id = fund.manifest.mapping.instrument;
+        let mut instruments = vec![share, fund];
+        let positions = json!({"accountId":"a","securities":[{
+            "instrumentUid":"uid","positionUid":"position","balance":"20","blocked":"10"
+        }]});
+        let portfolio = json!({"accountId":"a","positions":[{
+            "instrumentUid":"uid","positionUid":"position","instrumentType":"share",
+            "quantity":{"units":"30"},"blockedLots":{"units":"10"}
+        }]});
+        let snapshot = decode(
+            "a",
+            positions,
+            portfolio,
+            &instruments,
+            (window(1, 2), window(2, 3)),
+        )
+        .unwrap();
+        let reports = snapshot
+            .security_position_reports(account, &instruments, None)
+            .unwrap();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].position_side, PositionSide::Long);
+        assert_eq!(reports[0].signed_decimal_qty, Decimal::from(30));
+        assert_eq!(reports[0].ts_last, UnixNanos::from(3_u64));
+        assert!(reports[0].avg_px_open.is_none());
+        assert_eq!(reports[1].position_side, PositionSide::Flat);
+        assert_eq!(reports[1].instrument_id, fund_id);
+        let selected = snapshot
+            .security_position_reports(account, &instruments, Some(fund_id))
+            .unwrap();
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0].quantity.is_zero());
+        assert!(
+            snapshot
+                .security_position_reports(AccountId::from("TBANK_SANDBOX-b"), &instruments, None)
+                .is_err()
+        );
+        assert!(
+            snapshot
+                .security_position_reports(account, &instruments[1..], Some(fund_id))
+                .is_err()
+        );
+        instruments[1].manifest.family = InstrumentFamily::Currency;
+        assert!(
+            snapshot
+                .security_position_reports(account, &instruments, None)
+                .is_err()
+        );
+    }
+
     #[rstest::rstest]
     fn funded_inventory_requires_exact_native_positions() {
         let mut observation = decode(

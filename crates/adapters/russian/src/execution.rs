@@ -1,6 +1,6 @@
 //! Journaled T-Bank order RPCs for sandbox and scoped production execution.
 
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -13,8 +13,8 @@ use nautilus_model::{
     enums::OrderSide,
     events::OrderSubmitted,
     financial::{DatedTerms, FinancialProjection, FinancialReceipt, TermsBook},
-    identifiers::{AccountId, InstrumentId, StrategyId},
-    reports::{ExecutionFillFact, FillReport, OrderStatusReport},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
+    reports::{ExecutionFillFact, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money},
 };
 use serde::Deserialize;
@@ -443,6 +443,10 @@ impl SandboxOrderClient {
             .latest(request_id)
             .context("missing retained observation")?;
         let stages = self.journal.complete_execution_prefix(request_id)?;
+        let private = self.journal.private_trades_for(request_id)?;
+        if !private.is_empty() {
+            crate::reports::verify_private_spot(order, &stages, &private, verified)?;
+        }
         let account = self.client.scoped_account(self.journal.account())?;
         crate::reports::execution_fill_facts(
             account,
@@ -590,6 +594,17 @@ impl SandboxOrderClient {
     /// Read access for the configured sandbox account, without changing account state.
     pub async fn account_access(&self) -> anyhow::Result<crate::accounts::AccountAccess> {
         self.client.account_access(self.journal.account()).await
+    }
+
+    pub(crate) async fn position_snapshot(
+        &self,
+        verified: &[crate::provider::VerifiedInstrument],
+        requested: Option<InstrumentId>,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        self.client
+            .position_snapshot(self.journal.account(), verified, requested, max_age_ns)
+            .await
     }
 
     /// Collect two explicit broker inventory sources for reconciliation.
@@ -1563,6 +1578,71 @@ impl SandboxOrderClient {
         Ok(obs)
     }
 
+    pub(crate) fn retained_request(
+        &self,
+        client: Option<ClientOrderId>,
+        venue: Option<VenueOrderId>,
+    ) -> anyhow::Result<UUID4> {
+        anyhow::ensure!(
+            client.is_some() || venue.is_some(),
+            "explicit order identity required"
+        );
+        let j = self.journal();
+        let c = client
+            .map(|id| {
+                j.request_for_client(id)
+                    .context("client request not retained")
+            })
+            .transpose()?;
+        let v = venue
+            .map(|id| {
+                j.request_for_venue(id.as_str())
+                    .context("venue alias not retained")
+            })
+            .transpose()?;
+        anyhow::ensure!(
+            c.is_none() || v.is_none() || c == v,
+            "client and venue identity conflict"
+        );
+        c.or(v).context("unknown original request")
+    }
+    // GetOrders covers active orders only. Query it both before and after
+    // recovering retained orders; unknown or changing inventory is an error.
+    pub(crate) async fn collect_orders(
+        &mut self,
+        account: AccountId,
+        open_only: bool,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        self.reconcile_replacement().await?;
+        let before = self.active_requests().await?;
+        let mut active = HashSet::new();
+        let mut reports = Vec::new();
+
+        // Periodic checks should not re-query the entire terminal history.
+        // Startup still verifies every retained request.
+        let requests = if open_only {
+            self.journal().pending()
+        } else {
+            self.journal().requests()
+        };
+
+        for id in requests {
+            let report = self.recover_report(account, id).await?;
+            if report.order_status.is_open() {
+                active.insert(id.to_string());
+            } else if open_only {
+                continue;
+            }
+            reports.push(report);
+        }
+        let after = self.active_requests().await?;
+        anyhow::ensure!(
+            before == after && after == active,
+            "active broker inventory incomplete or changed"
+        );
+        Ok(reports)
+    }
+
     /// Recover the original order and construct a native status report.
     /// Its last clock is receipt time, not an invented execution timestamp.
     pub async fn recover_report(
@@ -1591,15 +1671,6 @@ impl SandboxOrderClient {
         verified: &crate::provider::VerifiedInstrument,
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
         self.recover(request_id).await?;
-        let order = self
-            .journal
-            .order(request_id)
-            .context("unknown original request")?;
-        let stages = self.journal.complete_execution_prefix(request_id)?;
-        let private = self.journal.private_trades_for(request_id)?;
-        if !private.is_empty() {
-            crate::reports::verify_private_spot(order, &stages, &private, verified)?;
-        }
         self.retained_execution_facts(request_id, verified)
     }
 

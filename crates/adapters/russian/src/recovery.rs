@@ -835,23 +835,10 @@ fn verify_order_report_identity(
     Ok(())
 }
 
-// Validate an active native order against a complete broker execution prefix.
-// Missing final fees remain unknown; a local fill must not invent a fee.
-pub(crate) fn verify_active_fact_prefix(
-    order: &OrderAny,
-    trader: TraderId,
+pub(crate) fn broker_fact_prefix<'a>(
     report: &OrderStatusReport,
-    facts: &[ExecutionFillFact],
-) -> anyhow::Result<bool> {
-    verify_order_report_identity(order, trader, report)?;
-    anyhow::ensure!(
-        report.order_status.is_open(),
-        "active recovery requires an open broker order"
-    );
-    anyhow::ensure!(
-        !order.is_closed(),
-        "closed native order conflicts with active broker order"
-    );
+    facts: &'a [ExecutionFillFact],
+) -> anyhow::Result<HashMap<TradeId, &'a ExecutionFillFact>> {
     let mut by_id = HashMap::with_capacity(facts.len());
     let mut observed = rust_decimal::Decimal::ZERO;
 
@@ -877,6 +864,27 @@ pub(crate) fn verify_active_fact_prefix(
         observed == report.filled_qty.as_decimal(),
         "active broker execution prefix incomplete"
     );
+    Ok(by_id)
+}
+
+// Validate an active native order against a complete broker execution prefix.
+// Missing final fees remain unknown; a local fill must not invent a fee.
+pub(crate) fn verify_active_fact_prefix(
+    order: &OrderAny,
+    trader: TraderId,
+    report: &OrderStatusReport,
+    facts: &[ExecutionFillFact],
+) -> anyhow::Result<bool> {
+    verify_order_report_identity(order, trader, report)?;
+    anyhow::ensure!(
+        report.order_status.is_open(),
+        "active recovery requires an open broker order"
+    );
+    anyhow::ensure!(
+        !order.is_closed(),
+        "closed native order conflicts with active broker order"
+    );
+    let mut by_id = broker_fact_prefix(report, facts)?;
     let mut applied = rust_decimal::Decimal::ZERO;
 
     for event in order.events() {

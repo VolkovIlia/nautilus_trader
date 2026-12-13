@@ -14,8 +14,8 @@ use nautilus_model::{
     },
     instruments::{Instrument, InstrumentAny},
     position::Position,
-    reports::ExecutionFillFact,
-    types::{Money as NativeMoney, Price, Quantity},
+    reports::{ExecutionFillFact, FillCommission},
+    types::{Currency, Money as NativeMoney, Price, Quantity},
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -116,8 +116,6 @@ impl ReconciledSpotHistory {
         facts: &[ExecutionFillFact],
         active_orders: &HashSet<VenueOrderId>,
     ) -> anyhow::Result<()> {
-        use nautilus_model::reports::FillCommission;
-
         anyhow::ensure!(
             self.account == next.account
                 && self.opened_at == next.opened_at
@@ -263,35 +261,21 @@ impl ReconciledSpotHistory {
         Ok(())
     }
 
-    /// Materialize account-scoped Nautilus positions using confirmed fills.
-    ///
-    /// Position objects include the original broker trade IDs, event times,
-    /// order identity and actual commission. They are staged in memory.
-    ///
-    /// # Errors
-    /// Returns an error if any required evidence is missing, including complete order evidence,
-    /// native RUB instrument definitions, and exact representations of all prices, quantities and
-    /// commissions.
-    pub fn native_positions(
-        &self,
-        trader_id: TraderId,
-        instruments: &HashMap<InstrumentId, InstrumentAny>,
-    ) -> anyhow::Result<Vec<Position>> {
-        let account_id = AccountId::new_checked(format!("TBANK_SANDBOX-{}", self.account))?;
-        self.native_positions_for_account(account_id, trader_id, instruments)
-    }
-
-    pub(crate) fn native_positions_for_account(
+    // Opening position replay and bulk fill queries must use identical source
+    // IDs, native units, prices and allocations of broker-reported commissions.
+    fn opening_facts(
         &self,
         account_id: AccountId,
-        trader_id: TraderId,
-        instruments: &HashMap<InstrumentId, InstrumentAny>,
-    ) -> anyhow::Result<Vec<Position>> {
+        precision: impl Fn(&HistoricalSpotExecution) -> anyhow::Result<(u8, u8)>,
+    ) -> anyhow::Result<Vec<(ExecutionFillFact, OrderType)>> {
+        anyhow::ensure!(
+            account_id.get_issuers_id() == self.account,
+            "opening account mismatch"
+        );
         anyhow::ensure!(
             self.orders.len() == self.executions.len(),
             "historical order evidence incomplete"
         );
-        let strategy_id = StrategyId::from("EXTERNAL");
         let mut ordered = Vec::new();
 
         for execution in &self.executions {
@@ -319,9 +303,96 @@ impl ReconciledSpotHistory {
         ordered.sort_unstable_by_key(|(trade, execution, _, _)| {
             (trade.at, execution.instrument_id, trade.id)
         });
-        let mut positions = HashMap::<InstrumentId, Position>::new();
+        let mut facts = Vec::with_capacity(ordered.len());
 
         for (trade, execution, order, fee_nanos) in ordered {
+            let (size_precision, price_precision) = precision(execution)?;
+            let units = Decimal::from(trade.units);
+            let qty = Quantity::from_decimal_dp(units, size_precision)?;
+            let exact = Decimal::try_from_i128_with_scale(trade.price_nanos, 9)?;
+            let price = Price::from_decimal_dp(exact, price_precision)?;
+            anyhow::ensure!(
+                qty.as_decimal() == units && price.as_decimal() == exact,
+                "inexact historical fill"
+            );
+            let fee = NativeMoney::from_decimal_exact(
+                Decimal::try_from_i128_with_scale(fee_nanos, 9)?,
+                Currency::RUB(),
+            )?;
+            let fact = ExecutionFillFact {
+                account_id,
+                instrument_id: execution.instrument_id,
+                venue_order_id: order.venue_order_id,
+                trade_id: trade.id,
+                order_side: execution.side,
+                last_qty: qty,
+                last_px: price,
+                commission: FillCommission::Final(fee),
+                liquidity_side: LiquiditySide::NoLiquiditySide,
+                client_order_id: Some(ClientOrderId::new_checked(&order.request_id)?),
+                venue_position_id: None,
+                ts_event: trade.at,
+                ts_init: self.as_of,
+            };
+            fact.validate()?;
+            facts.push((fact, order.order_type));
+        }
+        Ok(facts)
+    }
+
+    pub(crate) fn opening_execution_facts(
+        &self,
+        account: AccountId,
+        instruments: &[VerifiedInstrument],
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        let facts = self.opening_facts(account, |execution| {
+            let item = instruments
+                .iter()
+                .find(|item| item.manifest.mapping.instrument == execution.instrument_id)
+                .context("missing verified historical instrument")?;
+            anyhow::ensure!(
+                matches!(
+                    item.manifest.family,
+                    InstrumentFamily::Share | InstrumentFamily::Fund
+                ) && execution.bond_cash.is_none()
+                    || item.manifest.family == InstrumentFamily::Bond
+                        && execution.bond_cash.is_some(),
+                "invalid opening instrument family"
+            );
+            Ok((
+                item.manifest.mapping.size_precision,
+                item.manifest.mapping.price_precision,
+            ))
+        })?;
+        Ok(facts.into_iter().map(|(fact, _)| fact).collect())
+    }
+
+    /// Materialize account-scoped Nautilus positions using confirmed fills.
+    ///
+    /// Position objects include the original broker trade IDs, event times,
+    /// order identity and actual commission. They are staged in memory.
+    ///
+    /// # Errors
+    /// Returns an error if any required evidence is missing, including complete order evidence,
+    /// native RUB instrument definitions, and exact representations of all prices, quantities and
+    /// commissions.
+    pub fn native_positions(
+        &self,
+        trader_id: TraderId,
+        instruments: &HashMap<InstrumentId, InstrumentAny>,
+    ) -> anyhow::Result<Vec<Position>> {
+        let account_id = AccountId::new_checked(format!("TBANK_SANDBOX-{}", self.account))?;
+        self.native_positions_for_account(account_id, trader_id, instruments)
+    }
+
+    pub(crate) fn native_positions_for_account(
+        &self,
+        account_id: AccountId,
+        trader_id: TraderId,
+        instruments: &HashMap<InstrumentId, InstrumentAny>,
+    ) -> anyhow::Result<Vec<Position>> {
+        let strategy_id = StrategyId::from("EXTERNAL");
+        let facts = self.opening_facts(account_id, |execution| {
             let id = execution.instrument_id;
             let instrument = instruments
                 .get(&id)
@@ -336,23 +407,24 @@ impl ReconciledSpotHistory {
                     && currency.code.as_str() == "RUB",
                 "invalid native historical equity definition"
             );
-            let units = Decimal::from(trade.units);
-            let qty = Quantity::from_decimal_dp(units, instrument.size_precision())?;
-            let exact = Decimal::try_from_i128_with_scale(trade.price_nanos, 9)?;
-            let price = Price::from_decimal_dp(exact, instrument.price_precision())?;
-            anyhow::ensure!(
-                qty.as_decimal() == units && price.as_decimal() == exact,
-                "inexact historical fill"
-            );
-            let fee = NativeMoney::from_decimal_exact(
-                Decimal::try_from_i128_with_scale(fee_nanos, 9)?,
-                currency,
-            )?;
+            Ok((instrument.size_precision(), instrument.price_precision()))
+        })?;
+        let mut positions = HashMap::<InstrumentId, Position>::new();
+
+        for (fact, order_type) in facts {
+            let id = fact.instrument_id;
+            let instrument = instruments
+                .get(&id)
+                .context("native historical instrument missing")?;
+            let units = fact.last_qty.as_decimal();
+            let FillCommission::Final(fee) = fact.commission else {
+                anyhow::bail!("missing opening commission");
+            };
             let mut digest = Sha256::new();
             for component in [
                 account_id.as_str(),
-                order.venue_order_id.as_str(),
-                trade.id.as_str(),
+                fact.venue_order_id.as_str(),
+                fact.trade_id.as_str(),
             ] {
                 digest.update(u64::try_from(component.len())?.to_be_bytes());
                 digest.update(component.as_bytes());
@@ -362,19 +434,20 @@ impl ReconciledSpotHistory {
                 trader_id,
                 strategy_id,
                 id,
-                ClientOrderId::new_checked(&order.request_id)?,
-                order.venue_order_id,
+                fact.client_order_id
+                    .context("missing opening client order ID")?,
+                fact.venue_order_id,
                 account_id,
-                trade.id,
-                execution.side,
-                order.order_type,
-                qty,
-                price,
-                currency,
+                fact.trade_id,
+                fact.order_side,
+                order_type,
+                fact.last_qty,
+                fact.last_px,
+                fee.currency,
                 LiquiditySide::NoLiquiditySide,
                 event_id,
-                trade.at,
-                trade.at,
+                fact.ts_event,
+                fact.ts_event,
                 true,
                 Some(external_netting_position_id(id, account_id)),
                 Some(fee),
@@ -383,16 +456,16 @@ impl ReconciledSpotHistory {
 
             if let Some(position) = positions.get_mut(&id) {
                 anyhow::ensure!(
-                    execution.side == OrderSide::Buy || position.signed_qty >= units,
+                    fact.order_side == OrderSide::Buy || position.signed_qty >= units,
                     "historical position would become short"
                 );
                 position.try_apply(&fill)?;
             } else {
                 anyhow::ensure!(
-                    execution.side == OrderSide::Buy,
+                    fact.order_side == OrderSide::Buy,
                     "historical sell has no opening position"
                 );
-                let position = if execution.bond_cash.is_some() {
+                let position = if matches!(instrument, InstrumentAny::Bond(_)) {
                     Position::from_reported_bond_fill(instrument, fill)?
                 } else {
                     Position::new_checked(instrument, fill)?

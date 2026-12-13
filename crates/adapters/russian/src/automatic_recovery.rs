@@ -349,11 +349,6 @@ impl AutoRecovery {
                         let verified=instruments.iter().find(|v|v.manifest.mapping.instrument==order.instrument())
                             .context("missing verified execution instrument")?;
                         if !obs.status.is_terminal(){
-                            let stages=owner.journal().complete_execution_prefix(*id)?;
-                            let private=owner.journal().private_trades_for(*id)?;
-                            if !private.is_empty(){
-                                crate::reports::verify_private_spot(order,&stages,&private,verified)?;
-                            }
                             let facts=owner.retained_execution_facts(*id,verified)?;
                             let complete=recovery::verify_active_fact_prefix(cached,trader,&report,&facts)?;
                             anyhow::ensure!(health.is_healthy(),"private generation changed during partial recovery");

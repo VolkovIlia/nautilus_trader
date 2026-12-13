@@ -19,7 +19,11 @@ use nautilus_common::{
     live::{runner::try_get_exec_event_sender, sender::EventSender},
     messages::{
         ExecutionEvent,
-        execution::{CancelOrder, ExecutionFactBatch, ExecutionReport, QueryOrder, SubmitOrder},
+        execution::{
+            BatchCancelOrders, CancelAllOrders, CancelOrder, ExecutionFactBatch, ExecutionReport,
+            GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
+            GeneratePositionStatusReports, QueryOrder, SubmitOrder,
+        },
     },
     timer::TimeEventCallback,
 };
@@ -27,15 +31,19 @@ use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_live::task::{TaskGroup, TaskSpawner};
 use nautilus_model::{
     accounts::{Account, AccountAny, CashAccount, MarginAccount},
-    enums::{AccountType, OmsType, OrderSide, PositionSide},
+    enums::{AccountType, OmsType, OrderSide},
     events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted},
     financial::{DatedTerms, QuantityUnit, TermsBook},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue},
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue, VenueOrderId,
+    },
     instruments::{Instrument, bond::BondOrderEconomics},
     orders::Order,
     position::PositionReplayEvent,
-    reports::{ExecutionMassStatus, FillCommission, OrderStatusReport, PositionStatusReport},
-    types::{AccountBalance, Currency, MarginBalance, Quantity},
+    reports::{
+        ExecutionMassStatus, FillCommission, FillReport, OrderStatusReport, PositionStatusReport,
+    },
+    types::{AccountBalance, Currency, MarginBalance},
 };
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -43,7 +51,10 @@ use serde_json::json;
 use crate::{
     class_recovery::{ClassCut, ClassScope, clock},
     execution::SandboxOrderClient,
-    execution_client::TBankSandboxExecutionConfig,
+    execution_client::{
+        TBankReconciliationClient, TBankSandboxExecutionConfig, cancel_all_targets,
+        validate_cancel_batch, validate_cancel_targets,
+    },
     live_instruments,
     orders::{OrderInstruction, PreparedOrder},
     provider::{InstrumentFamily, VerifiedInstrument},
@@ -184,6 +195,24 @@ impl ClassExecutionClient {
             Some(TimeEventCallback::from(callback as Rc<dyn Fn(_)>)),
             Some(false),
             Some(false),
+        )
+    }
+
+    fn check_report_scope(&self, instrument: Option<InstrumentId>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.connected && instrument.is_none_or(|id| id == self.scope.instrument()),
+            "disconnected or mismatched class report scope"
+        );
+        Ok(())
+    }
+
+    fn position_report(&self, cut: &ClassCut) -> anyhow::Result<PositionStatusReport> {
+        reports::position_report(
+            self.account,
+            self.scope.instrument(),
+            self.scope.verified.manifest.mapping.size_precision,
+            cut.units,
+            cut.at,
         )
     }
 
@@ -440,6 +469,9 @@ impl ExecutionClient for ClassExecutionClient {
     fn requires_durable_execution_facts(&self) -> bool {
         true
     }
+    fn supports_order_status_query(&self, instrument: InstrumentId) -> bool {
+        instrument == self.scope.instrument()
+    }
     fn provides_bulk_position_coverage(&self, instrument: InstrumentId) -> bool {
         instrument == self.scope.instrument()
     }
@@ -634,6 +666,69 @@ impl ExecutionClient for ClassExecutionClient {
                 .as_decimal(),
         )
     }
+    async fn generate_order_status_report(
+        &self,
+        cmd: &GenerateOrderStatusReport,
+    ) -> anyhow::Result<Option<OrderStatusReport>> {
+        self.check_report_scope(cmd.instrument_id)?;
+        anyhow::ensure!(cmd.params.is_none(), "unsupported class report parameters");
+        let mut owner = self.owner.lock().await;
+        let request = owner.retained_request(cmd.client_order_id, cmd.venue_order_id)?;
+        anyhow::ensure!(
+            owner
+                .journal()
+                .order(request)
+                .is_some_and(|order| order.instrument() == self.scope.instrument()),
+            "retained order outside class scope"
+        );
+        Ok(Some(owner.recover_report(self.account, request).await?))
+    }
+
+    async fn generate_order_status_reports(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        self.check_report_scope(cmd.instrument_id)?;
+        reports::validate_open_order_query(cmd)?;
+        let reports = self
+            .owner
+            .lock()
+            .await
+            .collect_orders(self.account, cmd.open_only)
+            .await?;
+        anyhow::ensure!(
+            reports
+                .iter()
+                .all(|row| row.instrument_id == self.scope.instrument()),
+            "retained order outside class scope"
+        );
+        Ok(reports)
+    }
+
+    async fn generate_fill_reports(
+        &self,
+        cmd: GenerateFillReports,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        self.check_report_scope(cmd.instrument_id)?;
+        reports::validate_fill_query(&cmd, std::slice::from_ref(&self.scope.verified))?;
+        let cut = self.cut().await?;
+        anyhow::ensure!(
+            cmd.venue_order_id
+                .is_none_or(|id| cut.orders.iter().any(|order| order.venue_order_id == id)),
+            "unknown class venue order"
+        );
+        reports::selected_fills(&cmd, self.account, cut.facts)
+    }
+
+    async fn generate_position_status_reports(
+        &self,
+        cmd: &GeneratePositionStatusReports,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        self.check_report_scope(cmd.instrument_id)?;
+        reports::validate_position_query(cmd, std::slice::from_ref(&self.scope.verified))?;
+        Ok(vec![self.position_report(&self.cut().await?)?])
+    }
+
     async fn generate_retained_execution_recovery(
         &self,
     ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
@@ -662,23 +757,9 @@ impl ExecutionClient for ClassExecutionClient {
         self.native_cut(&cut, true)?;
         let mut status =
             ExecutionMassStatus::new(self.id, self.account, self.venue(), cut.at, None);
+        status.add_position_reports(vec![self.position_report(&cut)?]);
         status.add_order_reports(cut.orders);
         status.set_execution_facts(cut.facts);
-        status.add_position_reports(vec![PositionStatusReport::new(
-            self.account,
-            self.scope.instrument(),
-            if cut.units.is_zero() {
-                PositionSide::Flat
-            } else {
-                PositionSide::Long
-            },
-            Quantity::from_decimal(cut.units)?,
-            cut.at,
-            cut.at,
-            None,
-            None,
-            None,
-        )]);
         self.ready.store(true, Ordering::Release);
         Ok(Some(status))
     }
@@ -811,22 +892,59 @@ impl ExecutionClient for ClassExecutionClient {
     }
     fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
         anyhow::ensure!(
-            cmd.instrument_id == self.scope.instrument(),
-            "class query instrument mismatch"
+            cmd.instrument_id == self.scope.instrument()
+                && cmd.trader_id == self.trader
+                && cmd.client_id.is_none_or(|id| id == self.id)
+                && cmd.params.is_none(),
+            "class query scope mismatch"
         );
-        self.schedule_order(cmd.client_order_id, false)
+        self.schedule_order(ClassOrderAction::Query(
+            cmd.client_order_id,
+            cmd.venue_order_id,
+        ))
     }
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
+        self.schedule_cancels(vec![cmd])
+    }
+    fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
+        self.check_report_scope(Some(cmd.instrument_id))?;
         anyhow::ensure!(
-            cmd.instrument_id == self.scope.instrument() && cmd.trader_id == self.trader,
-            "class cancel scope mismatch"
+            cmd.trader_id == self.trader
+                && cmd.client_id.is_none_or(|id| id == self.id)
+                && cmd.params.is_none(),
+            "unsupported class cancel-all routing"
         );
-        self.schedule_order(cmd.client_order_id, true)
+        let commands = cancel_all_targets(&self.cache, self.id, self.account, &cmd)?;
+        if commands.is_empty() {
+            return Ok(());
+        }
+        self.schedule_cancels(commands)
+    }
+    fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
+        validate_cancel_batch(&cmd, self.id)?;
+        self.schedule_cancels(cmd.cancels)
     }
 }
 
+enum ClassOrderAction {
+    Query(ClientOrderId, Option<VenueOrderId>),
+    Cancel(Vec<CancelOrder>),
+}
+
 impl ClassExecutionClient {
-    fn schedule_order(&self, order: ClientOrderId, cancel: bool) -> anyhow::Result<()> {
+    fn schedule_cancels(&self, commands: Vec<CancelOrder>) -> anyhow::Result<()> {
+        validate_cancel_targets(
+            &self.cache,
+            self.id,
+            self.account,
+            self.trader,
+            self.scope.instrument(),
+            &commands,
+        )?;
+        self.schedule_order(ClassOrderAction::Cancel(commands))
+    }
+
+    fn schedule_order(&self, action: ClassOrderAction) -> anyhow::Result<()> {
         let command = reserve_command(&self.commands)?;
         anyhow::ensure!(self.connected, "class command lane unavailable");
         let sender = try_get_exec_event_sender().context("missing execution sender")?;
@@ -840,15 +958,57 @@ impl ClassExecutionClient {
             let _command = command;
             let result = async {
                 let mut owner = owner.lock().await;
-                let request = owner
-                    .journal()
-                    .request_for_client(order)
-                    .context("unknown native class order")?;
+                let plan = match action {
+                    ClassOrderAction::Query(order, venue) => {
+                        let request = owner.retained_request(Some(order), venue)?;
+                        anyhow::ensure!(
+                            owner
+                                .journal()
+                                .order(request)
+                                .is_some_and(|item| item.instrument() == scope.instrument()),
+                            "retained order outside class scope"
+                        );
+                        vec![(None, request)]
+                    }
+                    ClassOrderAction::Cancel(commands) => {
+                        let cancels = TBankReconciliationClient::cancel_plan(&owner, commands)?;
+                        anyhow::ensure!(
+                            owner.account_access().await?.full_access,
+                            "account lacks cancellation access"
+                        );
+                        cancels
+                            .into_iter()
+                            .map(|(command, request)| (Some(command), request))
+                            .collect()
+                    }
+                };
+                // Complete the cancellation pass before settlement, which requires
+                // an empty active inventory. Reconcile even after a lost reply.
+                for (command_id, request) in &plan {
+                    if let Some(command_id) = command_id {
+                        let result = async {
+                            if !owner.recover(*request).await?.status.is_terminal() {
+                                owner.cancel(*command_id, *request).await?;
+                            }
+                            Ok::<(), anyhow::Error>(())
+                        }
+                        .await;
 
-                if cancel && !owner.recover(request).await?.status.is_terminal() {
-                    owner.cancel(UUID4::new(), request).await?;
+                        if let Err(e) = result {
+                            log::warn!("T-Bank class cancellation needs reconciliation: {e:#}");
+                        }
+                    }
                 }
-                publish_order(&client, &mut owner, &scope, account, id, request, &sender).await
+
+                for (_, request) in plan {
+                    if let Err(e) =
+                        publish_order(&client, &mut owner, &scope, account, id, request, &sender)
+                            .await
+                    {
+                        log::warn!("T-Bank class order {request} needs reconciliation: {e:#}");
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
             }
             .await;
 

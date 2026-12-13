@@ -90,6 +90,9 @@ class TBankHistoryClient:
     def moex_instruments(
         self, selections: typing.Sequence[tuple[str, model.InstrumentId]]
     ) -> typing.Awaitable[TBankInstrumentProvider]: ...
+    def position_status_reports(
+        self, account: str, provider: TBankInstrumentProvider, max_age_ns: int
+    ) -> typing.Awaitable[list[model.PositionStatusReport]]: ...
     def moex_shares(
         self, instrument_ids: typing.Sequence[model.InstrumentId]
     ) -> typing.Awaitable[tuple[TBankInstrumentProvider, list[model.Equity]]]: ...

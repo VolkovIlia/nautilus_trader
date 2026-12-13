@@ -42,9 +42,7 @@ use nautilus_model::{
         AccountState, OrderDenied, OrderEventAny, OrderModifyRejected, OrderSubmitted, OrderUpdated,
     },
     financial::{DatedTerms, TermsBook},
-    identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue, VenueOrderId,
-    },
+    identifiers::{AccountId, ClientId, InstrumentId, TraderId, Venue},
     instruments::bond::BondOrderEconomics,
     orders::{Order, OrderAny},
     reports::{
@@ -79,6 +77,36 @@ pub(crate) fn publish_execution_facts(
     }
     let batch = ExecutionFactBatch { client_id, facts };
     batch.validate()?;
+    sender
+        .send(ExecutionEvent::Report(ExecutionReport::Facts(Box::new(
+            batch,
+        ))))
+        .map_err(|_| anyhow::anyhow!("execution fact receiver closed"))?;
+    Ok(())
+}
+
+// A fresh submission needs the broker's acceptance before the authoritative
+// partial trades. Never move a pending cancellation back to an active state.
+fn publish_partial(
+    report: OrderStatusReport,
+    batch: ExecutionFactBatch,
+    needs_acceptance: bool,
+    sender: &EventSender<ExecutionEvent>,
+) -> anyhow::Result<()> {
+    batch.validate()?;
+    anyhow::ensure!(
+        report.order_status == OrderStatus::PartiallyFilled,
+        "expected partial broker order"
+    );
+    crate::recovery::broker_fact_prefix(&report, &batch.facts)?;
+
+    if needs_acceptance {
+        sender
+            .send(ExecutionEvent::Report(ExecutionReport::Order(Box::new(
+                report,
+            ))))
+            .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+    }
     sender
         .send(ExecutionEvent::Report(ExecutionReport::Facts(Box::new(
             batch,
@@ -200,6 +228,7 @@ pub struct TBankReconciliationClient {
     opening_account: Option<ExecutionStartupAccount>,
     instruments: Vec<VerifiedInstrument>,
     max_pages: usize,
+    observation_budget_ns: u64,
     connected: bool,
     interrupted_releases: crate::recovery::InterruptedReleases,
     sandbox: Option<SandboxMode>,
@@ -208,7 +237,85 @@ pub struct TBankReconciliationClient {
     startup_verified: Arc<AtomicBool>,
     recovery_cash_cut: Arc<std::sync::Mutex<Option<crate::automatic_recovery::CashCut>>>,
 }
-fn validate_cancel_batch(cmd: &BatchCancelOrders, client: ClientId) -> anyhow::Result<()> {
+
+pub(crate) fn cancel_all_targets(
+    view: &CacheView,
+    client: ClientId,
+    account_id: AccountId,
+    cmd: &CancelAllOrders,
+) -> anyhow::Result<Vec<CancelOrder>> {
+    let cache = view.try_borrow()?;
+    let instrument = Some(&cmd.instrument_id);
+    let strategy = Some(&cmd.strategy_id);
+    let account = Some(&account_id);
+    let mut commands = Vec::new();
+    let mut seen = HashSet::new();
+    let open = cache.orders_open(None, instrument, strategy, account, cmd.order_side);
+    let inflight = cache.orders_inflight(None, instrument, strategy, account, cmd.order_side);
+
+    for order in open.into_iter().chain(inflight) {
+        let id = order.client_order_id();
+        if cache.client_id(&id) != Some(&client)
+            || order.trader_id() != cmd.trader_id
+            || order.ts_init() > cmd.ts_init
+            || !seen.insert(id)
+        {
+            continue;
+        }
+        commands.push(CancelOrder::new(
+            cmd.trader_id,
+            Some(client),
+            cmd.strategy_id,
+            cmd.instrument_id,
+            id,
+            order.venue_order_id(),
+            UUID4::new(),
+            cmd.ts_init,
+            None,
+            Some(cmd.command_id),
+        ));
+    }
+    commands.sort_by_key(|cmd| cmd.client_order_id);
+    Ok(commands)
+}
+
+pub(crate) fn validate_cancel_targets(
+    view: &CacheView,
+    client: ClientId,
+    account: AccountId,
+    trader: TraderId,
+    instrument: InstrumentId,
+    commands: &[CancelOrder],
+) -> anyhow::Result<()> {
+    let cache = view.try_borrow()?;
+
+    for cmd in commands {
+        anyhow::ensure!(
+            cmd.trader_id == trader
+                && cmd.client_id.is_none_or(|id| id == client)
+                && cmd.instrument_id == instrument
+                && cmd.params.is_none(),
+            "unsupported cancel routing"
+        );
+        let order = cache.try_order_owned(&cmd.client_order_id)?;
+        anyhow::ensure!(
+            cache.client_id(&cmd.client_order_id) == Some(&client)
+                && order.trader_id() == cmd.trader_id
+                && order.strategy_id() == cmd.strategy_id
+                && order.instrument_id() == cmd.instrument_id
+                && order.account_id() == Some(account)
+                && order.venue_order_id() == cmd.venue_order_id
+                && !order.is_closed(),
+            "cancel cache identity mismatch"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_cancel_batch(
+    cmd: &BatchCancelOrders,
+    client: ClientId,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         !cmd.cancels.is_empty()
             && cmd.params.is_none()
@@ -281,6 +388,7 @@ impl TBankReconciliationClient {
             opening_account: None,
             instruments: config.instruments.clone(),
             max_pages: config.max_operation_pages,
+            observation_budget_ns: config.timeout_secs.saturating_mul(1_000_000_000),
             connected: false,
             interrupted_releases: crate::recovery::InterruptedReleases::default(),
             sandbox: None,
@@ -411,7 +519,7 @@ impl TBankReconciliationClient {
         })
     }
 
-    fn cancel_plan(
+    pub(crate) fn cancel_plan(
         owner: &SandboxOrderClient,
         commands: Vec<CancelOrder>,
     ) -> anyhow::Result<Vec<(UUID4, UUID4)>> {
@@ -421,7 +529,7 @@ impl TBankReconciliationClient {
         let mut plan = Vec::with_capacity(commands.len());
 
         for cmd in commands {
-            let id = Self::find(owner, Some(cmd.client_order_id), cmd.venue_order_id)?;
+            let id = owner.retained_request(Some(cmd.client_order_id), cmd.venue_order_id)?;
             let order = owner
                 .journal()
                 .order(id)
@@ -451,30 +559,14 @@ impl TBankReconciliationClient {
             .find(|v| v.manifest.mapping.instrument == first.instrument_id)
             .context("missing cancel instrument")?
             .clone();
-        {
-            let cache = mode.cache.try_borrow()?;
-
-            for cmd in &commands {
-                anyhow::ensure!(
-                    cmd.trader_id == mode.trader
-                        && cmd.client_id.is_none_or(|id| id == self.id)
-                        && cmd.instrument_id == first.instrument_id
-                        && cmd.params.is_none(),
-                    "unsupported cancel routing"
-                );
-                let order = cache.try_order_owned(&cmd.client_order_id)?;
-                anyhow::ensure!(
-                    cache.client_id(&cmd.client_order_id) == Some(&self.id)
-                        && order.trader_id() == cmd.trader_id
-                        && order.strategy_id() == cmd.strategy_id
-                        && order.instrument_id() == cmd.instrument_id
-                        && order.account_id() == Some(self.account)
-                        && order.venue_order_id() == cmd.venue_order_id
-                        && !order.is_closed(),
-                    "cancel cache identity mismatch"
-                );
-            }
-        }
+        validate_cancel_targets(
+            &mode.cache,
+            self.id,
+            self.account,
+            mode.trader,
+            first.instrument_id,
+            &commands,
+        )?;
         let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
         let inner = Arc::clone(&self.inner);
         let account = self.account;
@@ -507,8 +599,16 @@ impl TBankReconciliationClient {
                             .context("missing cancellation target")?;
                         let report = crate::reports::order_report(account, order, &obs)?;
                         if obs.lots_executed > 0 && !obs.status.is_terminal() {
-                            publish_execution_facts(&owner, id, &verified, source_client, &sender)?;
-                            return Ok::<(), anyhow::Error>(());
+                            let facts = owner.retained_execution_facts(id, &verified)?;
+                            return publish_partial(
+                                report,
+                                ExecutionFactBatch {
+                                    client_id: source_client,
+                                    facts,
+                                },
+                                false,
+                                &sender,
+                            );
                         }
                         let fills = owner
                             .fills_for_observation(account, id, &obs, &verified, pages)
@@ -549,58 +649,85 @@ impl TBankReconciliationClient {
         anyhow::ensure!(self.connected, "sandbox reconciliation client disconnected");
         Ok(())
     }
-    fn find(
-        inner: &SandboxOrderClient,
-        client: Option<ClientOrderId>,
-        venue: Option<VenueOrderId>,
-    ) -> anyhow::Result<UUID4> {
-        anyhow::ensure!(
-            client.is_some() || venue.is_some(),
-            "explicit order identity required"
-        );
-        let j = inner.journal();
-        let c = client
-            .map(|id| {
-                j.request_for_client(id)
-                    .context("client request not retained")
-            })
-            .transpose()?;
-        let v = venue
-            .map(|id| {
-                j.request_for_venue(id.as_str())
-                    .context("venue alias not retained")
-            })
-            .transpose()?;
-        anyhow::ensure!(
-            c.is_none() || v.is_none() || c == v,
-            "client and venue identity conflict"
-        );
-        c.or(v).context("unknown original request")
-    }
-    // GetOrders covers active orders only. Query it both before and after
-    // recovering retained orders; unknown or changing inventory is an error.
-    async fn collect_orders(
+    async fn refresh_execution_evidence(
         &self,
         inner: &mut SandboxOrderClient,
-    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<ExecutionFillFact>)> {
         inner.reconcile_replacement().await?;
         let before = inner.active_requests().await?;
         let mut active = HashSet::new();
-        let mut reports = Vec::new();
-
-        for id in inner.journal().requests() {
-            let report = inner.recover_report(self.account, id).await?;
+        let mut seen = HashSet::new();
+        let mut facts = Vec::new();
+        let mut orders = Vec::new();
+        let requests = inner.journal().requests();
+        for id in requests {
+            let obs = inner.recover(id).await?;
+            let order = inner
+                .journal()
+                .order(id)
+                .context("missing retained order")?;
+            let report = crate::reports::order_report(self.account, order, &obs)?;
             if report.order_status.is_open() {
                 active.insert(id.to_string());
             }
-            reports.push(report);
+            let instrument_id = report.instrument_id;
+            orders.push(report);
+
+            if obs.lots_executed == 0 {
+                continue;
+            }
+            let verified = self
+                .instruments
+                .iter()
+                .find(|v| v.manifest.mapping.instrument == instrument_id)
+                .context("missing verified recovery instrument")?;
+            // Final cost evidence is obtained against exactly the refreshed
+            // observation. Active partial executions keep their unknown fees.
+            if obs.status.is_terminal() {
+                inner
+                    .fills_for_observation(self.account, id, &obs, verified, self.max_pages)
+                    .await?;
+            }
+
+            for fact in inner.retained_execution_facts(id, verified)? {
+                anyhow::ensure!(
+                    seen.insert((fact.account_id, fact.instrument_id, fact.trade_id)),
+                    "duplicate retained broker execution"
+                );
+                facts.push(fact);
+            }
         }
         let after = inner.active_requests().await?;
         anyhow::ensure!(
             before == after && after == active,
             "active broker inventory incomplete or changed"
         );
-        Ok(reports)
+        inner.journal().verify_private_recovery_inventory()?;
+
+        Ok((orders, facts))
+    }
+
+    async fn bulk_fills(&self, cmd: &GenerateFillReports) -> anyhow::Result<Vec<FillReport>> {
+        let mode = self
+            .sandbox
+            .as_ref()
+            .context("missing execution account scope")?;
+        let mut owner = self.inner.lock().await;
+        let (_, mut facts) = self.refresh_execution_evidence(&mut owner).await?;
+        let history = owner
+            .reconcile_spot_history(&self.instruments, self.max_pages, mode.max_age_ns)
+            .await?;
+        let baseline = owner
+            .journal()
+            .rest_spot_baseline()
+            .context("verified opening history missing")?;
+        baseline.verify_retained_extension(
+            &history,
+            &facts,
+            &owner.journal().active_execution_venues()?,
+        )?;
+        facts.extend(baseline.opening_execution_facts(self.account, &self.instruments)?);
+        crate::reports::selected_fills(cmd, self.account, facts)
     }
 
     async fn verified_active_cash(
@@ -669,8 +796,17 @@ impl ExecutionClient for TBankReconciliationClient {
     fn requires_durable_execution_facts(&self) -> bool {
         true
     }
-    fn provides_bulk_position_coverage(&self, _: InstrumentId) -> bool {
-        false
+    fn supports_order_status_query(&self, instrument: InstrumentId) -> bool {
+        self.instruments
+            .iter()
+            .any(|item| item.manifest.mapping.instrument == instrument)
+    }
+    fn provides_bulk_position_coverage(&self, instrument: InstrumentId) -> bool {
+        self.supports_order_status_query(instrument)
+            && self
+                .instruments
+                .iter()
+                .all(|item| item.manifest.family != InstrumentFamily::Currency)
     }
     fn generate_account_state(
         &self,
@@ -860,7 +996,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     )
                 } else {
                     if matches!(financial_source, FinancialSource::Rest) {
-                        self.collect_orders(&mut owner).await?;
+                        owner.collect_orders(self.account, false).await?;
                         let next = owner.account_observation(&self.instruments).await?;
                         broker.verify_convergence(
                             &next,
@@ -1203,18 +1339,8 @@ impl ExecutionClient for TBankReconciliationClient {
                     let verified=instruments.iter().find(|v|v.manifest.mapping.instrument==cmd.instrument_id)
                         .context("missing verified execution instrument")?;
                     if obs.lots_executed>0 && !obs.status.is_terminal(){
-                        // The actual order report admits venue acceptance before
-                        // the authoritative execution facts reach the engine.
-                        // Validate the full retained prefix before either dispatch.
                         let facts=owner.retained_execution_facts(id,verified)?;
-                        let batch=ExecutionFactBatch{
-                            client_id:source_client,facts};
-                        batch.validate()?;
-                        sender.send(ExecutionEvent::Report(ExecutionReport::Order(Box::new(report))))
-                            .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
-                        sender.send(ExecutionEvent::Report(ExecutionReport::Facts(Box::new(batch))))
-                            .map_err(|_|anyhow::anyhow!("execution fact receiver closed"))?;
-                        return Ok::<(),anyhow::Error>(());
+                        return publish_partial(report,ExecutionFactBatch{client_id:source_client,facts},true,&sender);
                     }
                     let fills=owner.fills_for_observation(account,id,&obs,verified,pages).await?;
                     if obs.lots_executed>0{
@@ -1314,7 +1440,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     let mut owner = inner.lock().await;
                     let verified = async {
                         anyhow::ensure!(health.is_healthy(), "private streams unavailable for replacement");
-                        let target = Self::find(&owner, Some(cmd.client_order_id), cmd.venue_order_id)?;
+                        let target = owner.retained_request(Some(cmd.client_order_id), cmd.venue_order_id)?;
                         anyhow::ensure!(owner.journal().pending() == [target], "replacement requires one active order");
                         let native_positions = crate::recovery::spot_position_quantities(
                             owner.journal(), positions, account, cmd.trader_id,
@@ -1385,43 +1511,10 @@ impl ExecutionClient for TBankReconciliationClient {
                     .any(|v| v.manifest.mapping.instrument == cmd.instrument_id),
             "unsupported cancel-all routing"
         );
-        let cache = mode.cache.try_borrow()?;
-        let instrument = Some(&cmd.instrument_id);
-        let strategy = Some(&cmd.strategy_id);
-        let account = Some(&self.account);
-        let mut commands = Vec::new();
-        let mut seen = HashSet::new();
-        let open = cache.orders_open(None, instrument, strategy, account, cmd.order_side);
-        let inflight = cache.orders_inflight(None, instrument, strategy, account, cmd.order_side);
-
-        for order in open.into_iter().chain(inflight) {
-            let id = order.client_order_id();
-            if cache.client_id(&id) != Some(&self.id)
-                || order.trader_id() != cmd.trader_id
-                || order.ts_init() > cmd.ts_init
-                || !seen.insert(id)
-            {
-                continue;
-            }
-            commands.push(CancelOrder::new(
-                cmd.trader_id,
-                Some(self.id),
-                cmd.strategy_id,
-                cmd.instrument_id,
-                id,
-                order.venue_order_id(),
-                UUID4::new(),
-                cmd.ts_init,
-                None,
-                Some(cmd.command_id),
-            ));
-        }
-        drop(cache);
-
+        let commands = cancel_all_targets(&mode.cache, self.id, self.account, &cmd)?;
         if commands.is_empty() {
             return Ok(());
         }
-        commands.sort_by_key(|cmd| cmd.client_order_id);
         self.schedule_cancels(commands)
     }
 
@@ -1523,7 +1616,7 @@ impl ExecutionClient for TBankReconciliationClient {
             .inner
             .try_lock()
             .context("another reconciliation is in progress")?;
-        let id = Self::find(&inner, Some(cmd.client_order_id), cmd.venue_order_id)?;
+        let id = inner.retained_request(Some(cmd.client_order_id), cmd.venue_order_id)?;
         let order = inner
             .journal()
             .order(id)
@@ -1538,6 +1631,22 @@ impl ExecutionClient for TBankReconciliationClient {
             .find(|v| v.manifest.mapping.instrument == cmd.instrument_id)
             .context("missing verified instrument")?
             .clone();
+        let cached = if let Some(mode) = &self.sandbox {
+            let cache = mode.cache.try_borrow()?;
+            let order = cache.try_order_owned(&cmd.client_order_id)?;
+            anyhow::ensure!(
+                mode.trader == cmd.trader_id
+                    && order.trader_id() == mode.trader
+                    && order.strategy_id() == cmd.strategy_id
+                    && order.instrument_id() == cmd.instrument_id
+                    && order.account_id() == Some(self.account)
+                    && cache.client_id(&cmd.client_order_id) == Some(&self.id),
+                "query cache identity mismatch"
+            );
+            Some(order)
+        } else {
+            None
+        };
         drop(inner);
         let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
         let inner = Arc::clone(&self.inner);
@@ -1554,23 +1663,25 @@ impl ExecutionClient for TBankReconciliationClient {
                     let obs=owner.recover(id).await?;
                     let order=owner.journal().order(id).context("missing retained request")?;
                     let report=crate::reports::order_report(account,order,&obs)?;
-                    // Incomplete partial fills are not fabricated from the
-                    // cumulative quantity. Wait for actual terminal costs.
                     if obs.lots_executed>0 && !obs.status.is_terminal(){
-                        publish_execution_facts(&owner,id,&verified,source_client,&sender)?;
-                        // Do not fabricate financial fills for active partial orders.
-                        anyhow::bail!("partial execution facts published; final fees pending");
+                        let facts=owner.retained_execution_facts(id,&verified)?;
+                        if let Some(order) = &cached {
+                            crate::recovery::verify_active_fact_prefix(order,cmd.trader_id,&report,&facts)?;
+                        }
+                        let accept=cached.as_ref().is_some_and(|order| order.status()==OrderStatus::Submitted);
+                        publish_partial(report,ExecutionFactBatch{client_id:source_client,facts},accept,&sender)?;
+                        return Ok::<_,anyhow::Error>(None);
                     }
                     let fills=owner.fills_for_observation(account,id,&obs,&verified,pages).await?;
                     if obs.lots_executed>0{
                         publish_execution_facts(&owner,id,&verified,source_client,&sender)?;
                     }
-                    Ok::<_,anyhow::Error>((report,fills))
+                    Ok::<_,anyhow::Error>(Some((report,fills)))
                 }=>result,
             };
 
             match result {
-                Ok((report, fills)) if !cancel.is_cancelled() => {
+                Ok(Some((report, fills))) if !cancel.is_cancelled() => {
                     let event = ExecutionEvent::Report(ExecutionReport::OrderWithFills(
                         Box::new(report),
                         fills,
@@ -1593,7 +1704,7 @@ impl ExecutionClient for TBankReconciliationClient {
         self.ready()?;
         anyhow::ensure!(cmd.params.is_none(), "unsupported query parameters");
         let mut inner = self.inner.lock().await;
-        let id = Self::find(&inner, cmd.client_order_id, cmd.venue_order_id)?;
+        let id = inner.retained_request(cmd.client_order_id, cmd.venue_order_id)?;
         let order = inner
             .journal()
             .order(id)
@@ -1609,19 +1720,19 @@ impl ExecutionClient for TBankReconciliationClient {
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         self.ready()?;
-        anyhow::ensure!(cmd.params.is_none(), "unsupported query parameters");
-        // A journal cannot prove complete historical coverage of external orders.
+        crate::reports::validate_open_order_query(cmd)?;
         anyhow::ensure!(
-            cmd.open_only && cmd.start.is_none() && cmd.end.is_none(),
-            "complete historical order coverage unavailable"
+            self.instruments.is_empty()
+                || cmd
+                    .instrument_id
+                    .is_none_or(|id| self.supports_order_status_query(id)),
+            "order request outside configured instrument scope"
         );
         let mut inner = self.inner.lock().await;
-        let reports = self.collect_orders(&mut inner).await?;
+        let reports = inner.collect_orders(self.account, cmd.open_only).await?;
         Ok(reports
             .into_iter()
-            .filter(|r| {
-                r.order_status.is_open() && cmd.instrument_id.is_none_or(|id| id == r.instrument_id)
-            })
+            .filter(|r| cmd.instrument_id.is_none_or(|id| id == r.instrument_id))
             .collect())
     }
     async fn generate_fill_reports(
@@ -1629,12 +1740,12 @@ impl ExecutionClient for TBankReconciliationClient {
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
         self.ready()?;
-        anyhow::ensure!(cmd.params.is_none(), "unsupported query parameters");
-        let venue = cmd
-            .venue_order_id
-            .context("explicit retained venue order required; bulk fill coverage unavailable")?;
+        crate::reports::validate_fill_query(&cmd, &self.instruments)?;
+        let Some(venue) = cmd.venue_order_id else {
+            return self.bulk_fills(&cmd).await;
+        };
         let mut inner = self.inner.lock().await;
-        let id = Self::find(&inner, None, Some(venue))?;
+        let id = inner.retained_request(None, Some(venue))?;
         let order = inner
             .journal()
             .order(id)
@@ -1661,9 +1772,18 @@ impl ExecutionClient for TBankReconciliationClient {
     }
     async fn generate_position_status_reports(
         &self,
-        _: &GeneratePositionStatusReports,
+        cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        anyhow::bail!("position adoption unavailable; no synthetic reconciliation permitted")
+        self.ready()?;
+        crate::reports::validate_position_query(cmd, &self.instruments)?;
+        let owner = self.inner.lock().await;
+        let budget = self
+            .sandbox
+            .as_ref()
+            .map_or(self.observation_budget_ns, |mode| mode.max_age_ns);
+        owner
+            .position_snapshot(&self.instruments, cmd.instrument_id, budget)
+            .await
     }
     async fn refresh_retained_execution_fee_correction(
         &self,
@@ -1705,66 +1825,7 @@ impl ExecutionClient for TBankReconciliationClient {
     ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
         self.ready()?;
         let mut inner = self.inner.lock().await;
-        inner.reconcile_replacement().await?;
-        let before = inner.active_requests().await?;
-        let mut active = HashSet::new();
-        let mut seen = HashSet::new();
-        let mut facts = Vec::new();
-        let mut orders = Vec::new();
-        let requests = inner.journal().requests();
-        for id in requests {
-            let obs = inner.recover(id).await?;
-            let order = inner
-                .journal()
-                .order(id)
-                .context("missing retained order")?;
-            let report = crate::reports::order_report(self.account, order, &obs)?;
-            if report.order_status.is_open() {
-                active.insert(id.to_string());
-            }
-            let instrument_id = report.instrument_id;
-            orders.push(report);
-
-            if obs.lots_executed == 0 {
-                continue;
-            }
-            let verified = self
-                .instruments
-                .iter()
-                .find(|v| v.manifest.mapping.instrument == instrument_id)
-                .context("missing verified recovery instrument")?;
-            // Final cost evidence is obtained against exactly the refreshed
-            // observation. Active partial executions keep their unknown fees.
-            if obs.status.is_terminal() {
-                inner
-                    .fills_for_observation(self.account, id, &obs, verified, self.max_pages)
-                    .await?;
-            } else {
-                let order = inner
-                    .journal()
-                    .order(id)
-                    .context("missing retained order")?;
-                let stages = inner.journal().complete_execution_prefix(id)?;
-                let private = inner.journal().private_trades_for(id)?;
-                if !private.is_empty() {
-                    crate::reports::verify_private_spot(order, &stages, &private, verified)?;
-                }
-            }
-
-            for fact in inner.retained_execution_facts(id, verified)? {
-                anyhow::ensure!(
-                    seen.insert((fact.account_id, fact.instrument_id, fact.trade_id)),
-                    "duplicate retained broker execution"
-                );
-                facts.push(fact);
-            }
-        }
-        let after = inner.active_requests().await?;
-        anyhow::ensure!(
-            before == after && after == active,
-            "active broker inventory incomplete or changed"
-        );
-        inner.journal().verify_private_recovery_inventory()?;
+        let (orders, mut facts) = self.refresh_execution_evidence(&mut inner).await?;
 
         if let Some(mode) = &self.sandbox {
             let cache = mode.cache.try_borrow()?;
@@ -2095,8 +2156,6 @@ impl ExecutionClient for TBankReconciliationClient {
         &self,
         _: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
-        use nautilus_model::{enums::PositionSide, types::Quantity};
-
         self.ready()?;
         let Some(mode) = &self.sandbox else {
             anyhow::bail!("complete account and execution history authority unavailable");
@@ -2188,23 +2247,13 @@ impl ExecutionClient for TBankReconciliationClient {
                 .get(&mapping.instrument)
                 .copied()
                 .unwrap_or_default();
-            let quantity = Quantity::from_decimal_dp(units, mapping.size_precision)?;
-            let side = if units.is_zero() {
-                PositionSide::Flat
-            } else {
-                PositionSide::Long
-            };
-            positions.push(PositionStatusReport::new(
+            positions.push(crate::reports::position_report(
                 self.account,
                 mapping.instrument,
-                side,
-                quantity,
+                mapping.size_precision,
+                units,
                 history.as_of,
-                history.as_of,
-                None,
-                None,
-                None,
-            ));
+            )?);
         }
         status.add_position_reports(positions);
         status.set_execution_facts(retained.facts);
@@ -2526,7 +2575,7 @@ mod tests {
     use nautilus_live::{config::LiveRiskEngineConfig, node::LiveNode};
     use nautilus_model::{
         enums::{OrderSide, OrderType},
-        identifiers::StrategyId,
+        identifiers::{ClientOrderId, StrategyId, VenueOrderId},
         instruments::Instrument,
         types::{Currency, Money},
     };
@@ -2645,6 +2694,157 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[rstest]
+    fn partial_report_requires_exact_prefix_before_acceptance_and_never_invents_fees() {
+        use nautilus_model::{financial::ExactMoney, reports::FillCommission, types::Quantity};
+
+        use crate::orders::{
+            BrokerFillStage, BrokerOrderObservation, BrokerOrderStatus,
+            tests::{fixture, prepared},
+        };
+
+        let intent = prepared();
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let (verified, _) = fixture();
+        let observation = BrokerOrderObservation {
+            request_id: intent.request_id(),
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Partial,
+            lots_requested: 2,
+            lots_executed: 1,
+            actual_commission: None,
+            stages: vec![BrokerFillStage {
+                trade_id: "TRADE-1".into(),
+                lots: 1,
+                price: ExactMoney {
+                    currency: Currency::RUB(),
+                    amount_nanos: 100_250_000_000,
+                },
+                execution_at: 14.into(),
+            }],
+            observed_at: 15.into(),
+            order_date: Some(13.into()),
+        };
+        let report = crate::reports::order_report(account, &intent, &observation).unwrap();
+        let facts = crate::reports::execution_fill_facts(
+            account,
+            &intent,
+            &observation,
+            &observation.stages,
+            &verified,
+            None,
+        )
+        .unwrap();
+        let batch = ExecutionFactBatch {
+            client_id: ClientId::from("TBANK"),
+            facts,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender = EventSender::from(tx);
+        let mut bad = batch.clone();
+        bad.facts[0].last_qty = Quantity::from(1);
+        assert!(publish_partial(report.clone(), bad, true, &sender).is_err());
+        assert!(rx.try_recv().is_err());
+        publish_partial(report.clone(), batch.clone(), true, &sender).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::Order(_))
+        ));
+        let ExecutionEvent::Report(ExecutionReport::Facts(received)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected broker fill facts");
+        };
+        assert_eq!(received.facts[0].commission, FillCommission::Unknown);
+        publish_partial(report, batch, false, &sender).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::Facts(_))
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn cancel_all_only_selects_owned_account_strategy_client_and_side() {
+        use nautilus_common::cache::Cache;
+        use nautilus_model::{
+            orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::{Price, Quantity},
+        };
+
+        let client = ClientId::from("TBANK");
+        let account = AccountId::from("TBANK_SANDBOX-a");
+        let trader = TraderId::from("TESTER-001");
+        let strategy = StrategyId::from("TEST-001");
+        let instrument = InstrumentId::from("SBER-TQBR.MOEX");
+        let mut cache = Cache::default();
+
+        for (id, route, owner, algo, side) in [
+            ("B", client, account, strategy, OrderSide::Buy),
+            ("A", client, account, strategy, OrderSide::Buy),
+            (
+                "C",
+                ClientId::from("OTHER"),
+                account,
+                strategy,
+                OrderSide::Buy,
+            ),
+            (
+                "D",
+                client,
+                AccountId::from("TBANK_SANDBOX-b"),
+                strategy,
+                OrderSide::Buy,
+            ),
+            (
+                "E",
+                client,
+                account,
+                StrategyId::from("OTHER-001"),
+                OrderSide::Buy,
+            ),
+            ("F", client, account, strategy, OrderSide::Sell),
+        ] {
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(trader)
+                .strategy_id(algo)
+                .instrument_id(instrument)
+                .client_order_id(ClientOrderId::from(id))
+                .side(side)
+                .quantity(Quantity::from(10))
+                .price(Price::from("100.00"))
+                .build();
+            order
+                .apply(TestOrderEventStubs::submitted(&order, owner))
+                .unwrap();
+            cache.add_order(order, None, Some(route), false).unwrap();
+        }
+        let view = CacheView::new(Rc::new(RefCell::new(cache)));
+        let cmd = CancelAllOrders::new(
+            trader,
+            Some(client),
+            strategy,
+            instrument,
+            Some(OrderSide::Buy),
+            UUID4::new(),
+            u64::MAX.into(),
+            None,
+            None,
+        );
+        let mut targets = cancel_all_targets(&view, client, account, &cmd).unwrap();
+        assert_eq!(
+            targets
+                .iter()
+                .map(|order| order.client_order_id.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        validate_cancel_targets(&view, client, account, trader, instrument, &targets).unwrap();
+        targets[1].venue_order_id = Some(VenueOrderId::from("wrong"));
+        assert!(
+            validate_cancel_targets(&view, client, account, trader, instrument, &targets).is_err()
+        );
     }
 
     #[rstest]
@@ -2780,6 +2980,54 @@ mod tests {
             .stage_opening_account(TraderId::from("TEST-001"), &history, balance, at)
             .unwrap();
 
+        let opening = history
+            .opening_execution_facts(client.account, &client.instruments)
+            .unwrap();
+        let cmd = GenerateFillReports::new(
+            UUID4::new(),
+            at,
+            Some(instrument_id),
+            None,
+            None,
+            Some(at),
+            None,
+            None,
+        );
+        let fills = crate::reports::selected_fills(&cmd, client.account, opening).unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].trade_id.as_str(), "trade");
+        assert_eq!(
+            fills[0].last_qty.as_decimal(),
+            startup.positions[0].signed_qty
+        );
+        assert_eq!(fills[0].commission, startup.positions[0].commissions()[0]);
+        assert_eq!(fills[0].ts_event, UnixNanos::from(20_u64));
+        assert!(
+            history
+                .opening_execution_facts(
+                    AccountId::from("TBANK_SANDBOX-other"),
+                    &client.instruments
+                )
+                .is_err()
+        );
+        let mut invalid = cmd;
+        invalid.start = Some(31_u64.into());
+        assert!(crate::reports::validate_fill_query(&invalid, &client.instruments).is_err());
+        let mut positions = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            at,
+            Some(instrument_id),
+            None,
+            None,
+            None,
+            None,
+        );
+        crate::reports::validate_position_query(&positions, &client.instruments).unwrap();
+        positions.end = Some(at);
+        assert!(crate::reports::validate_position_query(&positions, &client.instruments).is_err());
+        positions.end = None;
+        positions.instrument_id = Some(InstrumentId::from("OTHER.MOEX"));
+        assert!(crate::reports::validate_position_query(&positions, &client.instruments).is_err());
         assert_eq!(startup.instruments.len(), 1);
         assert_eq!(startup.instruments[0].id(), instrument_id);
         assert_eq!(
