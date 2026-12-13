@@ -67,9 +67,7 @@ use nautilus_model::{
 };
 use nautilus_portfolio::portfolio::is_snapshot_timer;
 use nautilus_risk::engine::RiskEngine;
-#[cfg(feature = "python")]
-use nautilus_system::trader::Trader;
-use nautilus_system::{config::NautilusKernelConfig, kernel::NautilusKernel};
+use nautilus_system::{config::NautilusKernelConfig, kernel::NautilusKernel, trader::Trader};
 use nautilus_trading::{
     ExecutionAlgorithm, ExecutionAlgorithmNative,
     strategy::{Strategy, StrategyNative},
