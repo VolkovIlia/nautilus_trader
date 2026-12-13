@@ -38,9 +38,7 @@ use nautilus_live::task::TaskGroup;
 use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, ContingencyType, OmsType, OrderStatus},
-    events::{
-        AccountState, OrderDenied, OrderEventAny, OrderModifyRejected, OrderSubmitted, OrderUpdated,
-    },
+    events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted, OrderUpdated},
     financial::{DatedTerms, TermsBook},
     identifiers::{AccountId, ClientId, InstrumentId, TraderId, Venue},
     instruments::bond::BondOrderEconomics,
@@ -54,6 +52,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::{
+    command_outcomes::{CommandScope, Dispatch, Dispatches, Request, modification_denial},
     execution::SandboxOrderClient,
     financial_stream::MissingInitialSnapshot,
     live_instruments::spot_instrument,
@@ -113,44 +112,6 @@ fn publish_partial(
         ))))
         .map_err(|_| anyhow::anyhow!("execution fact receiver closed"))?;
     Ok(())
-}
-
-pub(crate) fn modification_denial(
-    journal: &OrderJournal,
-    account: AccountId,
-    cmd: &ModifyOrder,
-    order: &OrderAny,
-) -> Option<OrderEventAny> {
-    use nautilus_model::events::OrderModifyDenied;
-
-    // Unknown broker outcomes must be reconciled, even on duplicate dispatch.
-    if journal.order(cmd.command_id).is_some()
-        || account.get_issuers_id() != journal.account()
-        || order.account_id() != Some(account)
-        || order.instrument_id() != cmd.instrument_id
-        || order.trader_id() != cmd.trader_id
-        || order.strategy_id() != cmd.strategy_id
-        || order.client_order_id() != cmd.client_order_id
-        || !matches!(order.last_event(), OrderEventAny::PendingUpdate(pending)
-            if pending.causation_id == Some(cmd.command_id))
-    {
-        return None;
-    }
-    let at = get_atomic_clock_realtime().get_time_ns();
-    let mut denied = OrderModifyDenied::new(
-        cmd.trader_id,
-        cmd.strategy_id,
-        cmd.instrument_id,
-        cmd.client_order_id,
-        "T-Bank replacement not dispatched".into(),
-        UUID4::new(),
-        at,
-        at,
-        order.venue_order_id(),
-        Some(account),
-    );
-    denied.causation_id = Some(cmd.command_id);
-    Some(OrderEventAny::ModifyDenied(denied))
 }
 
 /// Replay each confirmed broker revision after the native cache's venue ID.
@@ -272,6 +233,7 @@ pub struct TBankReconciliationClient {
     account: AccountId,
     inner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     tasks: Rc<TaskGroup>,
+    dispatches: Dispatches,
     private_tasks: TaskGroup,
     private_health: Rc<RefCell<crate::private_supervisor::PrivateHealth>>,
     financial_source: Option<FinancialSource>,
@@ -432,6 +394,7 @@ impl TBankReconciliationClient {
             account,
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
             tasks: Rc::new(TaskGroup::new()),
+            dispatches: Dispatches::default(),
             private_tasks: TaskGroup::new(),
             private_health: Rc::default(),
             financial_source: None,
@@ -595,7 +558,34 @@ impl TBankReconciliationClient {
         Ok(plan)
     }
 
-    fn schedule_cancels(&self, commands: Vec<CancelOrder>) -> anyhow::Result<()> {
+    fn command_scope(&self) -> anyhow::Result<CommandScope<'_>> {
+        let mode = self
+            .sandbox
+            .as_ref()
+            .context("read-only reconciliation mode")?;
+        Ok(CommandScope {
+            client: self.id,
+            account: self.account,
+            trader: mode.trader,
+            cache: &mode.cache,
+            owner: &self.inner,
+            tasks: &self.tasks,
+            dispatches: &self.dispatches,
+        })
+    }
+
+    fn cancel_commands(&self, commands: &[CancelOrder]) -> anyhow::Result<()> {
+        self.command_scope()?
+            .run(commands.iter().map(Request::from), |dispatch| {
+                self.schedule_cancels(commands.to_vec(), dispatch)
+            })
+    }
+
+    fn schedule_cancels(
+        &self,
+        commands: Vec<CancelOrder>,
+        dispatch: Dispatch,
+    ) -> anyhow::Result<()> {
         self.ready()?;
         let mode = self
             .sandbox
@@ -627,18 +617,11 @@ impl TBankReconciliationClient {
         self.tasks.spawn(async move {
             let work = async {
                 let mut owner = inner.lock().await;
-                let plan = Self::cancel_plan(&owner, commands)?;
-                anyhow::ensure!(
-                    owner.account_access().await?.full_access,
-                    "account lacks cancellation access"
-                );
+                let plan = dispatch.admit_cancels(&owner, commands, &sender).await?;
 
                 for (command_id, id) in plan {
                     let result = async {
-                        let prior = owner.recover(id).await?;
-                        if !prior.status.is_terminal()
-                            && let Err(e) = owner.cancel(command_id, id).await
-                        {
+                        if let Err(e) = dispatch.cancel(&mut owner, command_id, id, &sender).await {
                             log::warn!("T-Bank cancellation needs reconciliation: {e:#}");
                         }
                         // A timeout or lost acknowledgement is not proof of cancellation.
@@ -695,7 +678,7 @@ impl TBankReconciliationClient {
         Ok(())
     }
 
-    fn schedule_modification(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
+    fn schedule_modification(&self, cmd: ModifyOrder, dispatch: Dispatch) -> anyhow::Result<()> {
         self.ready()?;
         anyhow::ensure!(
             self.production_order_scope
@@ -781,6 +764,7 @@ impl TBankReconciliationClient {
         let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
         let cancel = self.tasks.cancellation_token();
         self.tasks.spawn(async move {
+            let _dispatch = dispatch;
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
@@ -815,15 +799,8 @@ impl TBankReconciliationClient {
                         Err(e) => {
                             // A retained intent may already be live at the broker.
                             // Keep the native pending state until both outcomes have been checked.
-                            if owner.journal().replacement_target(cmd.command_id).is_none() {
-                                let at = get_atomic_clock_realtime().get_time_ns();
-                                let mut rejected = OrderModifyRejected::new(
-                                    cmd.trader_id, cmd.strategy_id, cmd.instrument_id, cmd.client_order_id,
-                                    format!("{e:#}").as_str().into(), UUID4::new(), at, at,
-                                    false, cmd.venue_order_id, Some(account),
-                                );
-                                rejected.causation_id = Some(cmd.command_id);
-                                sender.send(ExecutionEvent::Order(OrderEventAny::ModifyRejected(rejected)))
+                            if let Some(denied) = modification_denial(owner.journal(), account, &cmd, &cached) {
+                                sender.send(ExecutionEvent::Order(denied))
                                     .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
                             }
                             return Err(e);
@@ -1577,30 +1554,36 @@ impl ExecutionClient for TBankReconciliationClient {
         blocked()
     }
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        let result = self.schedule_modification(cmd.clone());
+        self.command_scope()?
+            .run([Request::from(&cmd)], |dispatch| {
+                self.schedule_modification(cmd, dispatch)
+            })
+    }
 
-        // The strategy records PendingUpdate before dispatch. The execution
-        // engine logs synchronous client errors without resolving that event.
-        if result.is_err()
-            && let Some(mode) = &self.sandbox
-            && let Ok(cache) = mode.cache.try_borrow()
-            && cache.client_id(&cmd.client_order_id) == Some(&self.id)
-            && let Some(order) = cache.order(&cmd.client_order_id)
-            && let Ok(owner) = self.inner.try_lock()
-            && let Some(denied) = modification_denial(owner.journal(), self.account, &cmd, &order)
-        {
-            try_get_exec_event_sender()
-                .context("execution event sender unavailable")?
-                .send(ExecutionEvent::Order(denied))
-                .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
-        }
-        result
+    fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
+        self.command_scope()?
+            .run(cmd.modifies.iter().map(Request::from), |dispatch| {
+                // The authorized cash lane permits one working order. Never
+                // dispatch a prefix when the envelope cannot be admitted.
+                let [change] = cmd.modifies.as_slice() else {
+                    anyhow::bail!("T-Bank cash replacement requires one working order");
+                };
+                anyhow::ensure!(
+                    cmd.trader_id == change.trader_id
+                        && cmd.strategy_id == change.strategy_id
+                        && cmd.instrument_id == change.instrument_id
+                        && cmd.client_id == change.client_id
+                        && cmd.command_id != change.command_id
+                        && cmd.ts_init == change.ts_init
+                        && cmd.params.is_none(),
+                    "invalid T-Bank replacement envelope"
+                );
+                self.schedule_modification(change.clone(), dispatch)
+            })
     }
-    fn batch_modify_orders(&self, _: BatchModifyOrders) -> anyhow::Result<()> {
-        blocked()
-    }
+
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
-        self.schedule_cancels(vec![cmd])
+        self.cancel_commands(&[cmd])
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
@@ -1623,12 +1606,15 @@ impl ExecutionClient for TBankReconciliationClient {
         if commands.is_empty() {
             return Ok(());
         }
-        self.schedule_cancels(commands)
+        self.cancel_commands(&commands)
     }
 
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
-        validate_cancel_batch(&cmd, self.id)?;
-        self.schedule_cancels(cmd.cancels)
+        self.command_scope()?
+            .run(cmd.cancels.iter().map(Request::from), |dispatch| {
+                validate_cancel_batch(&cmd, self.id)?;
+                self.schedule_cancels(cmd.cancels.clone(), dispatch)
+            })
     }
 
     fn query_account(&self, cmd: QueryAccount) -> anyhow::Result<()> {

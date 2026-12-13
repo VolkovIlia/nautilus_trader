@@ -13,12 +13,12 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_core::python::to_pyvalue_err;
+use nautilus_core::{UUID4, python::to_pyvalue_err};
 use pyo3::{IntoPyObjectExt, Py, PyAny, PyResult, Python};
 use rust_decimal::Decimal;
 
 use crate::{
-    enums::{LiquiditySide, OrderType},
+    enums::{LiquiditySide, OrderStatus, OrderType},
     identifiers::{AccountId, PositionId, TradeId, VenueOrderId},
     orders::{
         LimitIfTouchedOrder, LimitOrder, MarketIfTouchedOrder, MarketOrder, MarketToLimitOrder,
@@ -133,6 +133,12 @@ macro_rules! impl_order_common_pymethods {
             #[pyo3(name = "is_inflight")]
             fn py_is_inflight(&self) -> bool {
                 self.is_inflight()
+            }
+
+            /// Check a pending update or cancel using the request's causation ID.
+            #[pyo3(name = "has_pending_command")]
+            fn py_has_pending_command(&self, kind: OrderStatus, command_id: UUID4) -> bool {
+                self.has_pending_command(kind, command_id)
             }
 
             #[getter]
@@ -398,3 +404,65 @@ impl_trigger_order_state_pymethods!(TrailingStopMarketOrder);
 
 impl_trailing_order_activation_pymethods!(TrailingStopLimitOrder);
 impl_trailing_order_activation_pymethods!(TrailingStopMarketOrder);
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::{
+        events::{
+            OrderEventAny,
+            order::spec::{OrderAcceptedSpec, OrderPendingCancelSpec, OrderPendingUpdateSpec},
+        },
+        identifiers::InstrumentId,
+        orders::OrderTestBuilder,
+        stubs::TestDefault,
+        types::Price,
+    };
+
+    #[rstest]
+    fn exact_pending_command_survives_native_replay_and_python_conversion() {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::test_default())
+            .quantity(Quantity::from(10))
+            .price(Price::from("98.00"))
+            .submit(true)
+            .build();
+        order
+            .apply(OrderEventAny::Accepted(
+                OrderAcceptedSpec::builder().build(),
+            ))
+            .unwrap();
+        let change = UUID4::new();
+        let cancel = UUID4::new();
+        let mut update = OrderPendingUpdateSpec::builder().build();
+        update.causation_id = Some(change);
+        order.apply(OrderEventAny::PendingUpdate(update)).unwrap();
+        let mut request = OrderPendingCancelSpec::builder().build();
+        request.causation_id = Some(cancel);
+        order.apply(OrderEventAny::PendingCancel(request)).unwrap();
+        let restored =
+            OrderAny::from_events(order.events().into_iter().cloned().collect()).unwrap();
+        assert_eq!(restored.status(), OrderStatus::PendingCancel);
+        Python::initialize();
+        Python::attach(|py| {
+            let native = order_any_to_pyobject(py, restored).unwrap();
+
+            for (kind, command, expected) in [
+                (OrderStatus::PendingUpdate, change, true),
+                (OrderStatus::PendingCancel, cancel, true),
+                (OrderStatus::PendingUpdate, cancel, false),
+                (OrderStatus::PendingCancel, change, false),
+                (OrderStatus::PendingCancel, UUID4::new(), false),
+            ] {
+                let found = native
+                    .call_method1(py, "has_pending_command", (kind, command))
+                    .unwrap()
+                    .extract::<bool>(py)
+                    .unwrap();
+                assert_eq!(found, expected);
+            }
+        });
+    }
+}

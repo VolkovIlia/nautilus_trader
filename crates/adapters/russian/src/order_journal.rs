@@ -522,6 +522,12 @@ impl OrderJournal {
         Ok(())
     }
 
+    /// Broker mutations are journaled before dispatch. A failed append
+    /// leaves the durable outcome uncertain until the journal is reopened.
+    pub(crate) fn proves_not_dispatched(&self, id: UUID4) -> bool {
+        !self.poisoned && !self.entries.contains_key(&id) && !self.cancellations.contains_key(&id)
+    }
+
     #[must_use]
     pub fn order(&self, id: UUID4) -> Option<&PreparedOrder> {
         self.entries.get(&id).map(|e| &e.order)

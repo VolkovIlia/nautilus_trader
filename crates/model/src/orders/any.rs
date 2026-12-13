@@ -16,6 +16,7 @@
 use std::fmt::Display;
 
 use enum_dispatch::enum_dispatch;
+use nautilus_core::UUID4;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -25,7 +26,12 @@ use super::{
     market_to_limit::MarketToLimitOrder, stop_limit::StopLimitOrder, stop_market::StopMarketOrder,
     trailing_stop_limit::TrailingStopLimitOrder, trailing_stop_market::TrailingStopMarketOrder,
 };
-use crate::{enums::LiquiditySide, events::OrderEventAny, identifiers::OrderListId, types::Price};
+use crate::{
+    enums::{LiquiditySide, OrderStatus},
+    events::OrderEventAny,
+    identifiers::OrderListId,
+    types::Price,
+};
 
 /// Error returned when [`OrderAny::from_events`] cannot replay order events.
 #[derive(Debug, Error)]
@@ -145,6 +151,13 @@ impl OrderAny {
     #[must_use]
     pub fn is_fill_report_order(&self) -> bool {
         matches!(self, Self::Market(order) if order.is_fill_report_order())
+    }
+
+    /// Returns whether this exact modification or cancellation still awaits a response.
+    /// Multiple requests may be pending even when the last event is a fill.
+    #[must_use]
+    pub fn has_pending_command(&self, kind: OrderStatus, command_id: UUID4) -> bool {
+        self.core().has_pending_command(kind, command_id)
     }
 
     /// Assigns the order to the list identified by `id`.

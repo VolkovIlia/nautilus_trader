@@ -2956,7 +2956,7 @@ pub(crate) mod tests {
             pending.causation_id = Some(cmd.command_id);
             native.apply(OrderEventAny::PendingUpdate(pending)).unwrap();
             let denied =
-                crate::execution_client::modification_denial(&journal, account, &cmd, &native)
+                crate::command_outcomes::modification_denial(&journal, account, &cmd, &native)
                     .unwrap();
             let mut refused = native.clone();
             refused.apply(denied).unwrap();
@@ -2991,7 +2991,7 @@ pub(crate) mod tests {
             journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
             assert_eq!(journal.unconfirmed_replacement(), Some(request));
             assert!(
-                crate::execution_client::modification_denial(&journal, account, &cmd, &native)
+                crate::command_outcomes::modification_denial(&journal, account, &cmd, &native)
                     .is_none()
             );
             assert!(retained_replacement_updates(&journal, request, &native).is_err());

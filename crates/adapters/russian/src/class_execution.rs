@@ -20,9 +20,10 @@ use nautilus_common::{
     messages::{
         ExecutionEvent,
         execution::{
-            BatchCancelOrders, CancelAllOrders, CancelOrder, ExecutionFactBatch, ExecutionReport,
-            GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
-            GeneratePositionStatusReports, QueryOrder, SubmitOrder,
+            BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, ExecutionFactBatch,
+            ExecutionReport, GenerateFillReports, GenerateOrderStatusReport,
+            GenerateOrderStatusReports, GeneratePositionStatusReports, ModifyOrder, QueryOrder,
+            SubmitOrder,
         },
     },
     timer::TimeEventCallback,
@@ -50,10 +51,11 @@ use serde_json::json;
 
 use crate::{
     class_recovery::{ClassCut, ClassScope, clock},
+    command_outcomes::{CommandScope, Dispatch, Dispatches, Request},
     execution::SandboxOrderClient,
     execution_client::{
-        TBankReconciliationClient, TBankSandboxExecutionConfig, cancel_all_targets,
-        validate_cancel_batch, validate_cancel_targets,
+        TBankSandboxExecutionConfig, cancel_all_targets, validate_cancel_batch,
+        validate_cancel_targets,
     },
     live_instruments,
     orders::{OrderInstruction, PreparedOrder},
@@ -74,6 +76,7 @@ pub(crate) struct ClassExecutionClient {
     scope: ClassScope,
     startup: Option<ExecutionStartupAccount>,
     tasks: TaskGroup,
+    dispatches: Dispatches,
     commands: Arc<tokio::sync::Mutex<()>>,
     connected: bool,
     interrupted_releases: crate::recovery::InterruptedReleases,
@@ -124,6 +127,7 @@ impl ClassExecutionClient {
             },
             startup: None,
             tasks: TaskGroup::new(),
+            dispatches: Dispatches::default(),
             commands: Arc::default(),
             connected: false,
             interrupted_releases: crate::recovery::InterruptedReleases::default(),
@@ -909,8 +913,21 @@ impl ExecutionClient for ClassExecutionClient {
             cmd.venue_order_id,
         ))
     }
+    fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
+        self.command_scope().run([Request::from(&cmd)], |_| {
+            anyhow::bail!("class order requires cancellation and resubmission")
+        })
+    }
+
+    fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
+        self.command_scope()
+            .run(cmd.modifies.iter().map(Request::from), |_| {
+                anyhow::bail!("class orders require cancellation and resubmission")
+            })
+    }
+
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
-        self.schedule_cancels(vec![cmd])
+        self.cancel_commands(&[cmd])
     }
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
         self.check_report_scope(Some(cmd.instrument_id))?;
@@ -924,21 +941,47 @@ impl ExecutionClient for ClassExecutionClient {
         if commands.is_empty() {
             return Ok(());
         }
-        self.schedule_cancels(commands)
+        self.cancel_commands(&commands)
     }
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
-        validate_cancel_batch(&cmd, self.id)?;
-        self.schedule_cancels(cmd.cancels)
+        self.command_scope()
+            .run(cmd.cancels.iter().map(Request::from), |dispatch| {
+                validate_cancel_batch(&cmd, self.id)?;
+                self.schedule_cancels(cmd.cancels.clone(), dispatch)
+            })
     }
 }
 
 enum ClassOrderAction {
     Query(ClientOrderId, Option<VenueOrderId>),
-    Cancel(Vec<CancelOrder>),
+    Cancel(Vec<CancelOrder>, Dispatch),
 }
 
 impl ClassExecutionClient {
-    fn schedule_cancels(&self, commands: Vec<CancelOrder>) -> anyhow::Result<()> {
+    fn command_scope(&self) -> CommandScope<'_> {
+        CommandScope {
+            client: self.id,
+            account: self.account,
+            trader: self.trader,
+            cache: &self.cache,
+            owner: &self.owner,
+            tasks: &self.tasks,
+            dispatches: &self.dispatches,
+        }
+    }
+
+    fn cancel_commands(&self, commands: &[CancelOrder]) -> anyhow::Result<()> {
+        self.command_scope()
+            .run(commands.iter().map(Request::from), |dispatch| {
+                self.schedule_cancels(commands.to_vec(), dispatch)
+            })
+    }
+
+    fn schedule_cancels(
+        &self,
+        commands: Vec<CancelOrder>,
+        dispatch: Dispatch,
+    ) -> anyhow::Result<()> {
         validate_cancel_targets(
             &self.cache,
             self.id,
@@ -947,7 +990,7 @@ impl ClassExecutionClient {
             self.scope.instrument(),
             &commands,
         )?;
-        self.schedule_order(ClassOrderAction::Cancel(commands))
+        self.schedule_order(ClassOrderAction::Cancel(commands, dispatch))
     }
 
     fn schedule_order(&self, action: ClassOrderAction) -> anyhow::Result<()> {
@@ -964,7 +1007,7 @@ impl ClassExecutionClient {
             let _command = command;
             let result = async {
                 let mut owner = owner.lock().await;
-                let plan = match action {
+                let requests = match action {
                     ClassOrderAction::Query(order, venue) => {
                         let request = owner.retained_request(Some(order), venue)?;
                         anyhow::ensure!(
@@ -974,39 +1017,27 @@ impl ClassExecutionClient {
                                 .is_some_and(|item| item.instrument() == scope.instrument()),
                             "retained order outside class scope"
                         );
-                        vec![(None, request)]
+                        vec![request]
                     }
-                    ClassOrderAction::Cancel(commands) => {
-                        let cancels = TBankReconciliationClient::cancel_plan(&owner, commands)?;
-                        anyhow::ensure!(
-                            owner.account_access().await?.full_access,
-                            "account lacks cancellation access"
-                        );
-                        cancels
-                            .into_iter()
-                            .map(|(command, request)| (Some(command), request))
-                            .collect()
+                    ClassOrderAction::Cancel(commands, dispatch) => {
+                        let plan = dispatch.admit_cancels(&owner, commands, &sender).await?;
+                        let mut requests = Vec::with_capacity(plan.len());
+
+                        // Finish cancellation before settlement, which requires
+                        // an empty active inventory. Reconcile even after a lost reply.
+                        for (command, request) in plan {
+                            if let Err(e) =
+                                dispatch.cancel(&mut owner, command, request, &sender).await
+                            {
+                                log::warn!("T-Bank class cancellation needs reconciliation: {e:#}");
+                            }
+                            requests.push(request);
+                        }
+                        requests
                     }
                 };
-                // Complete the cancellation pass before settlement, which requires
-                // an empty active inventory. Reconcile even after a lost reply.
-                for (command_id, request) in &plan {
-                    if let Some(command_id) = command_id {
-                        let result = async {
-                            if !owner.recover(*request).await?.status.is_terminal() {
-                                owner.cancel(*command_id, *request).await?;
-                            }
-                            Ok::<(), anyhow::Error>(())
-                        }
-                        .await;
 
-                        if let Err(e) = result {
-                            log::warn!("T-Bank class cancellation needs reconciliation: {e:#}");
-                        }
-                    }
-                }
-
-                for (_, request) in plan {
+                for request in requests {
                     if let Err(e) =
                         publish_order(&client, &mut owner, &scope, account, id, request, &sender)
                             .await

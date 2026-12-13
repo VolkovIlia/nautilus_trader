@@ -1924,6 +1924,13 @@ impl OrderCore {
         self.commissions.values().copied().collect()
     }
 
+    /// Returns whether an exact command is pending, including requests
+    /// superseded in the visible status by another in-flight command.
+    #[must_use]
+    pub fn has_pending_command(&self, kind: OrderStatus, command_id: UUID4) -> bool {
+        !self.status.is_closed() && self.pending_commands.contains(&(kind, Some(command_id)))
+    }
+
     /// Returns the order events in application order.
     #[must_use]
     pub fn events(&self) -> &[OrderEventAny] {

@@ -428,6 +428,19 @@ cached venue ID. An unknown outcome blocks new admission. A restart
 never resends the replacement. Repeated resizing has local tests for both
 account scopes and still needs broker confirmation.
 
+The T-Bank cash client accepts a single change in a batch under the same
+conditions as an individual replacement. Larger batches are refused before
+dispatch. The separate class client requires cancellation and resubmission.
+A local refusal produces `OrderModifyDenied` or `OrderCancelDenied` for each
+matching pending command. These events leave the original order in place.
+A queued duplicate or a retained broker request cannot be treated as an
+unsent command. If the journal is unavailable, reconcile before retrying.
+
+In Rust and Python, `order.has_pending_command(kind, command_id)` checks
+one request even when a later event has changed the visible order status.
+Pass the pending update or pending cancel status and the pending event's
+`causation_id`. An event without that identifier cannot establish a match.
+
 Mixed replay accepts `Strategy.modify_order` and `Strategy.modify_orders`
 for working stock, option and futures limits in active trading. For a
 partially filled order, pass the new total quantity including prior fills.

@@ -37,6 +37,7 @@ mod automatic_recovery;
 mod bracket;
 mod class_execution;
 mod class_recovery;
+mod command_outcomes;
 mod common;
 mod financial_inventory;
 mod lifecycle;
