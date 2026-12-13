@@ -40,12 +40,15 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use super::log_not_implemented;
-use crate::messages::execution::{
-    BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
-    GenerateFillReportsBuilder, GenerateOrderStatusReport, GenerateOrderStatusReports,
-    GenerateOrderStatusReportsBuilder, GeneratePositionStatusReports,
-    GeneratePositionStatusReportsBuilder, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
-    SubmitOrderList,
+use crate::{
+    cache::OrderReleaseCheck,
+    messages::execution::{
+        BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
+        GenerateFillReportsBuilder, GenerateOrderStatusReport, GenerateOrderStatusReports,
+        GenerateOrderStatusReportsBuilder, GeneratePositionStatusReports,
+        GeneratePositionStatusReportsBuilder, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
+        SubmitOrderList,
+    },
 };
 
 /// Broker-verified opening state for a previously uninitialized native account.
@@ -139,6 +142,12 @@ pub trait ExecutionClient {
     fn oms_type(&self) -> OmsType;
 
     fn get_account(&self) -> Option<AccountAny>;
+
+    /// Supplies a non-blocking local check for the order emulator at registration.
+    /// Returning false from the check leaves the order held for the next match.
+    fn order_release_check(&self) -> Option<OrderReleaseCheck> {
+        None
+    }
 
     /// Returns whether unacknowledged orders require venue evidence before local closure.
     ///

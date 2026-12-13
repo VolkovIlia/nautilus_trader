@@ -1595,6 +1595,12 @@ impl OrderEmulator {
             return;
         };
 
+        // A temporary client hold must leave both the command and the matching
+        // core intact. The next price update will evaluate the trigger again.
+        if !self.manager.can_release_order(&order) {
+            return;
+        }
+
         // Build before taking the command, so a failed transform leaves the order emulated
         let limit_order = match release_type {
             ReleaseType::Limit => {
@@ -6910,14 +6916,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::waiting_for_fill(false, false, Some("CLIENT"), 10, false)]
-    #[case::fill_saved_before_activation(true, false, Some("CLIENT"), 10, false)]
-    #[case::fill_saved_before_resize(true, true, Some("CLIENT"), 10, false)]
-    #[case::missing_route(true, false, None, 10, false)]
-    #[case::conflicting_route(true, true, Some("OTHER"), 10, false)]
-    #[case::later_reduction(true, true, Some("CLIENT"), 5, false)]
-    #[case::expire_after_restart(true, true, Some("CLIENT"), 10, true)]
-    #[case::expire_after_first_fill(false, false, Some("CLIENT"), 10, true)]
+    #[case::waiting_for_fill(false, false, Some("CLIENT"), 10, false, false)]
+    #[case::fill_saved_before_activation(true, false, Some("CLIENT"), 10, false, false)]
+    #[case::fill_saved_before_resize(true, true, Some("CLIENT"), 10, false, false)]
+    #[case::missing_route(true, false, None, 10, false, false)]
+    #[case::conflicting_route(true, true, Some("OTHER"), 10, false, false)]
+    #[case::later_reduction(true, true, Some("CLIENT"), 5, false, false)]
+    #[case::expire_after_restart(true, true, Some("CLIENT"), 10, true, false)]
+    #[case::expire_after_first_fill(false, false, Some("CLIENT"), 10, true, false)]
+    #[case::deferred_cash(true, true, Some("CLIENT"), 10, true, true)]
+    #[case::inherited_client(true, false, None, 10, true, true)]
     fn test_recover_oto_child_at_partial_fill(
         instrument: CryptoPerpetual,
         #[case] fill_before_restart: bool,
@@ -6925,6 +6933,7 @@ mod tests {
         #[case] child_client: Option<&str>,
         #[case] expected: u64,
         #[case] defer: bool,
+        #[case] wait_for_cash: bool,
     ) {
         let (_, cache, emulator) = create_emulator();
         emulator.borrow_mut().config.require_closed_oto_parent = defer;
@@ -6933,6 +6942,15 @@ mod tests {
         let client = ClientId::from("CLIENT");
         let parent_id = ClientOrderId::from("O-ENTRY");
         let child_id = ClientOrderId::from("O-PROTECT");
+        let ready = Rc::new(std::cell::Cell::new(!wait_for_cash));
+        let readiness = Rc::clone(&ready);
+        cache.borrow_mut().set_order_release_check(
+            client,
+            Some(Box::new(move |_, order| {
+                assert_eq!(order.client_order_id(), child_id);
+                readiness.get()
+            })),
+        );
         let position_id = PositionId::from("P-ENTRY");
         let parent = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument.id())
@@ -7065,6 +7083,20 @@ mod tests {
             ));
             cache.borrow_mut().update_order(&expired).unwrap();
             msgbus::publish_order_event(get_event_order_topic(expired.strategy_id()), &expired);
+
+            if wait_for_cash {
+                emulator.borrow_mut().on_quote_tick(tick);
+                assert!(risk.get_messages().is_empty());
+                assert!(cache.borrow().order(&child_id).unwrap().is_emulated());
+                ready.set(true);
+                emulator.borrow_mut().on_quote_tick(create_quote_tick(
+                    &instrument,
+                    "5000.00",
+                    "5001.00",
+                ));
+                assert!(risk.get_messages().is_empty());
+                emulator.borrow_mut().on_quote_tick(tick);
+            }
             assert_eq!(risk.get_messages().len(), 1);
             emulator.borrow_mut().on_quote_tick(tick);
         }

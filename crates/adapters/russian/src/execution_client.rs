@@ -16,7 +16,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::CacheView,
+    cache::{CacheView, OrderReleaseCheck},
     clients::{ExecutionClient, ExecutionStartupAccount, RetainedExecutionRecovery},
     clock::Clock,
     factories::{ClientConfig, ExecutionClientFactory},
@@ -221,9 +221,9 @@ pub struct TBankReconciliationClient {
     id: ClientId,
     account: AccountId,
     inner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
-    tasks: TaskGroup,
+    tasks: Rc<TaskGroup>,
     private_tasks: TaskGroup,
-    private_health: crate::private_supervisor::PrivateHealth,
+    private_health: Rc<RefCell<crate::private_supervisor::PrivateHealth>>,
     financial_source: Option<FinancialSource>,
     opening_account: Option<ExecutionStartupAccount>,
     instruments: Vec<VerifiedInstrument>,
@@ -381,9 +381,9 @@ impl TBankReconciliationClient {
             id,
             account,
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
-            tasks: TaskGroup::new(),
+            tasks: Rc::new(TaskGroup::new()),
             private_tasks: TaskGroup::new(),
-            private_health: crate::private_supervisor::PrivateHealth::default(),
+            private_health: Rc::default(),
             financial_source: None,
             opening_account: None,
             instruments: config.instruments.clone(),
@@ -755,7 +755,7 @@ impl TBankReconciliationClient {
         }
         let balance = broker.recovery_cash_balance(history.cash_nanos)?;
         anyhow::ensure!(
-            self.private_health.is_healthy(),
+            self.private_health.borrow().is_healthy(),
             "private generation changed during active recovery"
         );
         Ok((balance, broker.portfolio_window.received_at))
@@ -768,7 +768,7 @@ fn blocked() -> anyhow::Result<()> {
 #[async_trait(?Send)]
 impl ExecutionClient for TBankReconciliationClient {
     fn is_connected(&self) -> bool {
-        self.connected && (self.sandbox.is_none() || self.private_health.is_active())
+        self.connected && (self.sandbox.is_none() || self.private_health.borrow().is_active())
     }
     fn client_id(&self) -> ClientId {
         self.id
@@ -787,6 +787,48 @@ impl ExecutionClient for TBankReconciliationClient {
         let cache = mode.cache.try_borrow().ok()?;
         cache.account(&self.account).map(|account| account.cloned())
     }
+    fn order_release_check(&self) -> Option<OrderReleaseCheck> {
+        let trader = self.sandbox.as_ref()?.trader;
+
+        if self.production_order_scope.is_some() {
+            return None;
+        }
+        let client = self.id;
+        let account = self.account;
+        let health = Rc::clone(&self.private_health);
+        let startup = Arc::clone(&self.startup_verified);
+        let cash = Arc::clone(&self.recovery_cash_cut);
+        let tasks = Rc::downgrade(&self.tasks);
+        let inner = Arc::downgrade(&self.inner);
+
+        Some(Box::new(move |cache, order| {
+            let Some(parent) = order.parent_order_id() else {
+                return true;
+            };
+
+            if !startup.load(Ordering::Acquire)
+                || !health.borrow().is_healthy()
+                || !tasks
+                    .upgrade()
+                    .is_some_and(|group| group.is_open() && group.is_empty())
+            {
+                return false;
+            }
+            let Some(inner) = inner.upgrade() else {
+                return false;
+            };
+            let Ok(owner) = inner.try_lock() else {
+                return false;
+            };
+            let Ok(cash) = cash.try_lock() else {
+                return false;
+            };
+            cash.as_ref().is_some_and(|cut| {
+                cut.allows_exit(owner.journal(), cache, account, trader, client, parent)
+            })
+        }))
+    }
+
     fn retain_unresolved_submissions(&self) -> bool {
         true
     }
@@ -825,7 +867,7 @@ impl ExecutionClient for TBankReconciliationClient {
         self.connected = false;
         self.cancel_recovery_timer();
         self.startup_verified.store(false, Ordering::Release);
-        self.private_health.clear();
+        self.private_health.borrow().clear();
         self.financial_source = None;
         self.opening_account = None;
         self.private_tasks.abort();
@@ -844,7 +886,7 @@ impl ExecutionClient for TBankReconciliationClient {
             "disconnect before opening a new private generation"
         );
         self.startup_verified.store(false, Ordering::Release);
-        self.private_health.clear();
+        self.private_health.borrow().clear();
 
         if !self.tasks.is_open() {
             self.tasks
@@ -932,13 +974,13 @@ impl ExecutionClient for TBankReconciliationClient {
             };
             // Do not reuse health across generations: a delayed old task drop
             // must never clear a new generation.
-            self.private_health = crate::private_supervisor::PrivateHealth::default();
+            *self.private_health.borrow_mut() = crate::private_supervisor::PrivateHealth::default();
             let private_cancel = self.private_tasks.cancellation_token();
 
             if matches!(financial_source, FinancialSource::Rest) {
                 let recovery = crate::private_supervisor::RestPrivateRecovery {
                     owner: Arc::clone(&self.inner),
-                    health: self.private_health.clone(),
+                    health: self.private_health.borrow().clone(),
                     cancel: private_cancel,
                     account: self.account,
                     instruments: self.instruments.clone(),
@@ -955,7 +997,7 @@ impl ExecutionClient for TBankReconciliationClient {
                         trades,
                         orders,
                         financial_streams,
-                        self.private_health.clone(),
+                        self.private_health.borrow().clone(),
                         private_cancel,
                         true,
                     ),
@@ -1068,7 +1110,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 };
                 drop(owner);
                 anyhow::ensure!(
-                    self.private_health.is_healthy(),
+                    self.private_health.borrow().is_healthy(),
                     "private streams changed during sandbox startup reconciliation"
                 );
                 Ok::<_, anyhow::Error>(opening_account)
@@ -1077,7 +1119,7 @@ impl ExecutionClient for TBankReconciliationClient {
             let opening_account = match reconciled {
                 Ok(opening_account) => opening_account,
                 Err(e) => {
-                    self.private_health.clear();
+                    self.private_health.borrow().clear();
                     self.private_tasks.abort();
                     log::warn!("T-Bank startup reconciliation failed: {e:#}");
                     return Err(e);
@@ -1093,7 +1135,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     account: self.account,
                     trader: mode.trader,
                     client_id: self.id,
-                    health: self.private_health.clone(),
+                    health: self.private_health.borrow().clone(),
                     financial_source,
                     startup_verified: self.startup_verified.clone(),
                     production: self.production_order_scope.is_some(),
@@ -1112,7 +1154,7 @@ impl ExecutionClient for TBankReconciliationClient {
             match install {
                 Ok(name) => self.recovery_timer = Some(name),
                 Err(e) => {
-                    self.private_health.clear();
+                    self.private_health.borrow().clear();
                     self.private_tasks.abort();
                     self.tasks.abort();
                     return Err(e);
@@ -1125,7 +1167,7 @@ impl ExecutionClient for TBankReconciliationClient {
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.connected = false;
         self.startup_verified.store(false, Ordering::Release);
-        self.private_health.clear();
+        self.private_health.borrow().clear();
         self.financial_source = None;
         self.opening_account = None;
         self.private_tasks.begin_shutdown();
@@ -1155,11 +1197,12 @@ impl ExecutionClient for TBankReconciliationClient {
             "sandbox command routing mismatch"
         );
         anyhow::ensure!(
-            self.startup_verified.load(Ordering::Acquire) && self.private_health.is_healthy(),
+            self.startup_verified.load(Ordering::Acquire)
+                && self.private_health.borrow().is_healthy(),
             "sandbox startup or private stream generation unavailable"
         );
         anyhow::ensure!(self.tasks.is_empty(), "sandbox command already in progress");
-        let health = self.private_health.clone();
+        let health = self.private_health.borrow().clone();
         let financial_source = self
             .financial_source
             .context("financial source unavailable")?;
@@ -1411,7 +1454,7 @@ impl ExecutionClient for TBankReconciliationClient {
             .financial_source
             .context("financial source unavailable")?;
         let inner = Arc::clone(&self.inner);
-        let health = self.private_health.clone();
+        let health = self.private_health.borrow().clone();
         let instruments = self.instruments.clone();
         let book = Arc::clone(&mode.book);
         let max_age = mode.max_age_ns;
@@ -1523,7 +1566,7 @@ impl ExecutionClient for TBankReconciliationClient {
             "account query scope mismatch"
         );
         anyhow::ensure!(
-            self.tasks.is_empty() && self.private_health.is_healthy(),
+            self.tasks.is_empty() && self.private_health.borrow().is_healthy(),
             "account refresh unavailable"
         );
         let financial_source = self
@@ -1561,7 +1604,7 @@ impl ExecutionClient for TBankReconciliationClient {
             (native, positions, orders, evidence)
         };
         let inner = Arc::clone(&self.inner);
-        let health = self.private_health.clone();
+        let health = self.private_health.borrow().clone();
         let trader = mode.trader;
         let account = self.account;
         let max_age = mode.max_age_ns;
@@ -2064,7 +2107,7 @@ impl ExecutionClient for TBankReconciliationClient {
             "confirmed history diverges from recovered native holdings or brokerage cash"
         );
         anyhow::ensure!(
-            self.private_health.is_healthy(),
+            self.private_health.borrow().is_healthy(),
             "private streams changed during cash reconciliation"
         );
 
@@ -2091,7 +2134,7 @@ impl ExecutionClient for TBankReconciliationClient {
             return Ok(false);
         };
         anyhow::ensure!(
-            self.tasks.is_empty() && self.private_health.is_healthy(),
+            self.tasks.is_empty() && self.private_health.borrow().is_healthy(),
             "private recovery generation or command lane unavailable"
         );
         let financial_source = self
@@ -2132,7 +2175,7 @@ impl ExecutionClient for TBankReconciliationClient {
             )?
         };
         anyhow::ensure!(
-            self.private_health.is_healthy(),
+            self.private_health.borrow().is_healthy(),
             "private generation changed during financial recovery"
         );
         crate::recovery::verify_native_cash_cut(&before, &after, &broker)?;
@@ -2212,7 +2255,7 @@ impl ExecutionClient for TBankReconciliationClient {
             "broker balance changed after history reconciliation"
         );
         anyhow::ensure!(
-            self.private_health.is_healthy(),
+            self.private_health.borrow().is_healthy(),
             "private streams changed during mass status"
         );
 

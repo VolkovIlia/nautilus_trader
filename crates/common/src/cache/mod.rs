@@ -162,6 +162,10 @@ pub struct MixedOrderMirrorCheckpoint {
     pub client_id: Option<ClientId>,
 }
 
+/// A synchronous client readiness check before an emulated order is released.
+/// Checks must use local state only and must not mutate the cache.
+pub type OrderReleaseCheck = Box<dyn Fn(&Cache, &OrderAny) -> bool>;
+
 /// A common in-memory `Cache` for market and execution related data.
 #[cfg_attr(
     feature = "python",
@@ -192,6 +196,7 @@ pub struct Cache {
     yield_curves: AHashMap<String, YieldCurve>,
     external_order_claims: AHashMap<InstrumentId, StrategyId>,
     client_accounts: AHashMap<ClientId, AccountId>,
+    client_release_checks: AHashMap<ClientId, OrderReleaseCheck>,
     client_execution_settings: AHashMap<ClientId, (Venue, OmsType)>,
     client_routes: AHashMap<Venue, ClientId>,
     default_client_id: Option<ClientId>,
@@ -312,6 +317,7 @@ impl Cache {
             yield_curves: AHashMap::new(),
             external_order_claims: AHashMap::new(),
             client_accounts: AHashMap::new(),
+            client_release_checks: AHashMap::new(),
             client_execution_settings: AHashMap::new(),
             client_routes: AHashMap::new(),
             default_client_id: None,
@@ -499,6 +505,35 @@ impl Cache {
     pub fn remove_client_account(&mut self, client_id: &ClientId) {
         self.client_accounts.remove(client_id);
         self.client_execution_settings.remove(client_id);
+        self.client_release_checks.remove(client_id);
+    }
+
+    /// Replaces the release check when registering or replacing a client.
+    pub fn set_order_release_check(
+        &mut self,
+        client_id: ClientId,
+        check: Option<OrderReleaseCheck>,
+    ) {
+        if let Some(check) = check {
+            self.client_release_checks.insert(client_id, check);
+        } else {
+            self.client_release_checks.remove(&client_id);
+        }
+    }
+
+    /// Returns whether the routed client is ready for an emulated order.
+    /// This does not replace risk or execution admission.
+    #[must_use]
+    pub fn can_release_order(&self, client_id: Option<ClientId>, order: &OrderAny) -> bool {
+        if self.client_release_checks.is_empty() {
+            return true;
+        }
+        client_id
+            .as_ref()
+            .or_else(|| self.client_id(&order.client_order_id()))
+            .or_else(|| self.client_id_for_venue(&order.instrument_id().venue))
+            .and_then(|id| self.client_release_checks.get(id))
+            .is_none_or(|check| check(self, order))
     }
 
     /// Registers an execution client's venue and OMS type.

@@ -1232,7 +1232,10 @@ pub(crate) mod tests {
     use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
 
     use super::*;
-    use crate::{market::MarketMapping, provider::InstrumentManifest};
+    use crate::{
+        automatic_recovery::CashCut, market::MarketMapping, order_journal::OrderJournal,
+        provider::InstrumentManifest,
+    };
 
     pub(crate) fn fixture() -> (VerifiedInstrument, DatedTerms) {
         let instrument = "TEST.MOEX".parse().unwrap();
@@ -1540,6 +1543,147 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
+    #[case::registered(false)]
+    #[case::default_client(true)]
+    fn sandbox_release_check_follows_client_registration(#[case] default_client: bool) {
+        use nautilus_common::{cache::CacheView, factories::ExecutionClientFactory};
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::identifiers::{ClientOrderId, TraderId};
+
+        use crate::execution_client::{
+            TBankReconciliationConfig, TBankSandboxExecutionConfig, TBankSandboxExecutionFactory,
+        };
+
+        let (verified, terms) = fixture();
+        let client = ClientId::from("TBANK");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        drop(OrderJournal::create(&path, "account").unwrap());
+        let cache = moex_cache(&verified, client);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+        let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(terms.instrument)
+            .side(OrderSide::Sell)
+            .trigger_price(Price::from("98.00"))
+            .quantity(Quantity::from(20))
+            .emulation_trigger(TriggerType::BidAsk)
+            .parent_order_id(ClientOrderId::from("ENTRY"))
+            .reduce_only(true)
+            .build();
+        let adapter = TBankSandboxExecutionFactory
+            .create(
+                TraderId::from("TRADER-001"),
+                "TBANK",
+                &TBankSandboxExecutionConfig {
+                    reconciliation: TBankReconciliationConfig {
+                        broker_account: "account".to_owned(),
+                        token: "test-token".to_owned().into(),
+                        journal_path: path.clone(),
+                        timeout_secs: 1,
+                        max_operation_pages: 1,
+                        instruments: vec![verified],
+                    },
+                    terms: vec![terms],
+                    max_age_ns: 10,
+                },
+                CacheView::new(cache.clone()),
+                clock,
+            )
+            .unwrap();
+
+        if default_client {
+            engine.register_default_client(adapter);
+            assert!(!cache.borrow().can_release_order(None, &order));
+        } else {
+            engine.register_client(adapter).unwrap();
+        }
+        assert!(!cache.borrow().can_release_order(Some(client), &order));
+        assert!(
+            cache
+                .borrow()
+                .can_release_order(Some(ClientId::from("OTHER")), &order)
+        );
+        engine.deregister_client(client).unwrap();
+        assert!(cache.borrow().can_release_order(Some(client), &order));
+        drop(OrderJournal::reopen(&path, "account").unwrap());
+    }
+
+    fn settle_bracket_entry(
+        cache: &Cache,
+        journal: &mut OrderJournal,
+        parent: &OrderAny,
+        client: ClientId,
+        account: AccountId,
+    ) -> (CashCut, AccountState) {
+        use crate::reports::{AllocatedTradeCost, MatchedCosts};
+
+        let id = parent.client_order_id();
+        let request = journal.request_for_client(id).unwrap();
+        let initial =
+            crate::recovery::reported_rub_balance(&cache.account(&account).unwrap()).unwrap();
+        let pending = CashCut::capture(journal, initial);
+        let ready = |cut: &CashCut, journal: &OrderJournal, cache: &Cache| {
+            cut.allows_exit(journal, cache, account, parent.trader_id(), client, id)
+        };
+        assert!(!ready(&pending, journal, cache));
+        let rub = Currency::RUB();
+        let fee = ExactMoney {
+            amount_nanos: 10_000_000,
+            currency: rub,
+        };
+        let stage = BrokerFillStage {
+            trade_id: "T-ENTRY".into(),
+            lots: 2,
+            price: ExactMoney {
+                amount_nanos: 100_000_000_000,
+                currency: rub,
+            },
+            execution_at: 14.into(),
+        };
+        journal
+            .observe(BrokerOrderObservation {
+                request_id: request,
+                venue_order_id: "V-1".into(),
+                status: BrokerOrderStatus::Filled,
+                lots_requested: 2,
+                lots_executed: 2,
+                actual_commission: Some(fee),
+                stages: vec![stage.clone()],
+                observed_at: 15.into(),
+                order_date: Some(13.into()),
+            })
+            .unwrap();
+        assert!(!ready(&CashCut::capture(journal, initial), journal, cache));
+        journal
+            .retain_costs(
+                request,
+                MatchedCosts {
+                    bond_cash: None,
+                    operation_id: "V-1".into(),
+                    costs: vec![AllocatedTradeCost {
+                        stage,
+                        commission: fee,
+                    }],
+                },
+            )
+            .unwrap();
+        assert!(!ready(&pending, journal, cache));
+        let cash = "2999.99 RUB".parse::<Money>().unwrap();
+        let balance = AccountBalance::new_checked(cash, Money::zero(rub), cash).unwrap();
+        let settled = CashCut::capture(journal, balance);
+        assert!(!ready(&settled, journal, cache));
+        let event = crate::recovery::cash_refresh_event(
+            &cache.account(&account).unwrap(),
+            balance,
+            16.into(),
+        )
+        .unwrap()
+        .unwrap();
+        (settled, event)
+    }
+
+    #[rstest::rstest]
     #[case::stop("98.00", 1, false, false, None, false)]
     #[case::take("102.00", 2, false, false, None, false)]
     #[case::restart("98.00", 1, true, false, None, false)]
@@ -1547,6 +1691,7 @@ pub(crate) mod tests {
     #[case::partial_canceled_restart("98.00", 1, true, true, None, false)]
     #[case::defer_stop("98.00", 1, false, true, Some("98.00"), false)]
     #[case::defer_take_after_restart("102.00", 2, true, true, Some("102.00"), false)]
+    #[case::settle_cash("98.00", 1, false, false, Some("98.00"), false)]
     #[case::stop_already_crossed("98.00", 1, true, false, Some("98.00"), false)]
     #[case::price_recovers("98.00", 1, false, true, Some("100.00"), false)]
     #[case::second_fill("102.00", 2, false, true, Some("102.00"), true)]
@@ -1567,9 +1712,10 @@ pub(crate) mod tests {
             position::Position,
         };
 
-        use crate::{bracket::resolve_cash_order, order_journal::OrderJournal};
+        use crate::bracket::resolve_cash_order;
 
         let defer = terminal_bid.is_some();
+        let settle = defer && !partial && !restart;
 
         let (verified, terms) = fixture();
         let id = terms.instrument;
@@ -1696,13 +1842,17 @@ pub(crate) mod tests {
         let fill = TestOrderEventStubs::filled(
             &accepted,
             &instrument,
-            None,
+            Some(TradeId::from("T-ENTRY")),
             Some(position_id),
             Some(Price::from("100.00")),
             Some(Quantity::from(if partial { 10 } else { 20 })),
             None,
-            Some(Money::zero(Currency::RUB())),
-            None,
+            Some(if settle {
+                "0.01 RUB".parse().unwrap()
+            } else {
+                Money::zero(Currency::RUB())
+            }),
+            Some(14.into()),
             Some(account),
         );
         cache.borrow_mut().update_order(&fill).unwrap();
@@ -1727,11 +1877,57 @@ pub(crate) mod tests {
                 quote(bid);
             }
             emulator = OrderEmulator::with_config(clock, cache.clone(), policy);
+        }
+        let settlement = settle
+            .then(|| settle_bracket_entry(&cache.borrow(), &mut journal, parent, client, account));
+        let journal = Rc::new(journal);
+
+        if let Some((cut, _)) = &settlement {
+            let retained = Rc::clone(&journal);
+            let cut = cut.clone();
+            cache.borrow_mut().set_order_release_check(
+                client,
+                Some(Box::new(move |cache, order| {
+                    cut.allows_exit(
+                        &retained,
+                        cache,
+                        account,
+                        order.trader_id(),
+                        client,
+                        order.parent_order_id().unwrap(),
+                    )
+                })),
+            );
+            quote(bid);
+        }
+
+        if restart {
             emulator.on_start().unwrap();
         } else {
             emulator.on_event(&fill);
         }
         let tick = quote(bid);
+
+        if let Some((cut, account_event)) = settlement {
+            emulator.on_quote_tick(tick);
+            assert_eq!(execution.get_messages().len(), 1);
+            cache
+                .borrow_mut()
+                .update_account_state(&account_event)
+                .unwrap();
+            assert!(!cut.allows_exit(
+                &journal,
+                &cache.borrow(),
+                account,
+                parent.trader_id(),
+                ClientId::from("OTHER"),
+                parent.client_order_id()
+            ));
+            emulator.on_quote_tick(quote("100.00"));
+            assert_eq!(execution.get_messages().len(), 1);
+            emulator.on_quote_tick(tick);
+        }
+
         if defer && partial {
             emulator.on_quote_tick(tick);
             emulator.on_quote_tick(tick);

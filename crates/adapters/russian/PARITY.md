@@ -299,10 +299,18 @@ market sale. The native cache retains the reduce-only flag. The broker request
 uses own holdings with margin consent disabled.
 
 The broker must confirm exchange trading for entry and exit. The single active
-order restriction still applies. Without the parent check, an exit
-triggered while the entry is active can be denied. Even with both options
-enabled, unresolved costs or a pending cash reconciliation can prevent admission.
-A denied exit can leave a position unprotected. A partial exit fill cancels
+order restriction still applies. The sandbox cash client registers a local
+readiness check with ExecutionEngine in both Rust and Python. OrderEmulator
+keeps bracket exits local while the client is busy, private streams are
+unhealthy, or the entry, costs and reported cash have yet to reconcile.
+The next matching price update retries the check. A recovered price does
+not cause a sale on the old signal. No network request is made by this check.
+
+During a hold the broker has no protective order. If the feed stops, release
+can be delayed indefinitely. Readiness does not reserve the account. RiskEngine
+and the client repeat their admission checks after release, and changes in
+broker state can still cause denial. A denied exit can leave a position
+unprotected. A partial exit fill cancels
 the sibling and can leave residual exposure. Reconcile the position and
 orders before further action. Broker execution and recovery of this bracket
 remain unverified. Production and the single-instrument class clients reject

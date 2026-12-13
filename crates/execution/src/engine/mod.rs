@@ -437,11 +437,13 @@ impl ExecutionEngine {
             anyhow::bail!("Client already registered with ID {client_id}");
         }
 
+        let check = client.order_release_check();
         let adapter = ExecutionClientAdapter::new(client);
 
         {
             let mut cache = self.cache.borrow_mut();
             cache.add_client_account(client_id, adapter.account_id);
+            cache.set_order_release_check(client_id, check);
             cache.add_client_execution_settings(client_id, adapter.venue, adapter.oms_type);
         }
 
@@ -453,10 +455,12 @@ impl ExecutionEngine {
     /// Registers a default execution client for fallback routing.
     pub fn register_default_client(&mut self, client: Box<dyn ExecutionClient>) {
         let client_id = client.client_id();
+        let check = client.order_release_check();
         let adapter = ExecutionClientAdapter::new(client);
         {
             let mut cache = self.cache.borrow_mut();
             cache.add_client_account(client_id, adapter.account_id);
+            cache.set_order_release_check(client_id, check);
             cache.add_client_execution_settings(client_id, adapter.venue, adapter.oms_type);
             cache.set_default_client(client_id);
         }

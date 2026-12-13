@@ -88,6 +88,14 @@ impl OrderManager {
         self.submit_order_commands.clone()
     }
 
+    pub(crate) fn can_release_order(&self, order: &OrderAny) -> bool {
+        let client_id = self
+            .submit_order_commands
+            .get(&order.client_order_id())
+            .and_then(|cmd| cmd.client_id);
+        self.cache.borrow().can_release_order(client_id, order)
+    }
+
     /// Caches a submit order command for later processing.
     pub fn cache_submit_order_command(&mut self, command: SubmitOrder) {
         self.submit_order_commands

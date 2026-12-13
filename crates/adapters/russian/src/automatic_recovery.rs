@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::Context;
 use nautilus_common::{
-    cache::CacheView,
+    cache::{Cache, CacheView},
     clock::Clock,
     live::sender::EventSender,
     messages::{ExecutionEvent, execution::ExecutionReport},
@@ -25,14 +25,17 @@ use nautilus_live::task::TaskSpawner;
 use nautilus_model::{
     enums::OrderStatus,
     financial::ExactMoney,
-    identifiers::{AccountId, ClientId, TraderId},
+    identifiers::{AccountId, ClientId, ClientOrderId, TraderId},
     orders::Order,
     types::AccountBalance,
 };
 
 use crate::{
-    execution::SandboxOrderClient, order_journal::FinancialSource,
-    private_supervisor::PrivateHealth, provider::VerifiedInstrument, recovery,
+    execution::SandboxOrderClient,
+    order_journal::{FinancialSource, OrderJournal},
+    private_supervisor::PrivateHealth,
+    provider::VerifiedInstrument,
+    recovery,
 };
 
 const MAX_PENDING_ORDERS: usize = 128;
@@ -116,6 +119,35 @@ impl CashCut {
                 )
             })
             .collect()
+    }
+
+    // A terminal order event can precede both commission settlement and the
+    // account event. Keep the exit local until the same cut is visible in cache.
+    pub(crate) fn allows_exit(
+        &self,
+        journal: &OrderJournal,
+        cache: &Cache,
+        account: AccountId,
+        trader: TraderId,
+        client: ClientId,
+        parent: ClientOrderId,
+    ) -> bool {
+        let Some(request) = journal.request_for_client(parent) else {
+            return false;
+        };
+
+        if !self.pending.is_empty()
+            || !self.requests.contains(&request)
+            || journal.matched_costs(request).is_none()
+            || !journal.pending().is_empty()
+            || self.requests != journal.requests()
+            || !self.balance.locked.as_decimal().is_zero()
+            || self.balance.free != self.balance.total
+        {
+            return false;
+        }
+        recovery::native_recovery_inventory(journal, cache, account, trader, client)
+            .is_ok_and(|native| native.cash == self.balance)
     }
 
     fn matches(
