@@ -146,7 +146,24 @@ def test_mixed_provider_rejects_ambiguous_family() -> None:
         )
 
 
-def test_archived_future_requires_matching_quote_and_both_margin_sides() -> None:
+@pytest.mark.parametrize(
+    ("asset_type", "underlying"),
+    [
+        ("TYPE_SECURITY", "SBER"),
+        # T-Bank names for the oil and gas index and zinc.
+        (
+            "TYPE_INDEX",
+            "\u0418\u043d\u0434\u0435\u043a\u0441 "
+            "\u043d\u0435\u0444\u0442\u0438 \u0438 \u0433\u0430\u0437\u0430",
+        ),
+        ("TYPE_COMMODITY", "\u0426\u0438\u043d\u043a"),
+    ],
+)
+def test_archived_future_requires_matching_quote_and_both_margin_sides(
+    asset_type: str,
+    underlying: str,
+    tmp_path: Path,
+) -> None:
     """
     Reconstruct a futures definition without introducing current prices or margin.
     """
@@ -157,8 +174,8 @@ def test_archived_future_requires_matching_quote_and_both_margin_sides() -> None
         classCode="SPBFUT",
         lot=1,
         isin="",
-        assetType="TYPE_SECURITY",
-        basicAsset="SBER",
+        assetType=asset_type,
+        basicAsset=underlying,
         basicAssetSize={"units": "100"},
         futuresType="DELIVERY_TYPE_PHYSICAL_DELIVERY",
         firstTradeDate="1970-01-01T00:00:00.000000001Z",
@@ -185,6 +202,14 @@ def test_archived_future_requires_matching_quote_and_both_margin_sides() -> None
     future = provider.load_futures_reference(raw, 101, quote)
     assert isinstance(future, FuturesContract)
     assert future.margin_init == Decimal("0.15")
+    assert future.underlying == underlying
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([future])
+    (stored,) = catalog.instruments([str(instrument_id)])
+    assert isinstance(stored, FuturesContract)
+    assert stored.underlying == underlying
+    assert stored.id == instrument_id
+    assert stored.margin_init == future.margin_init
     with pytest.raises(ValueError, match="available at observation"):
         provider.load_futures_reference(raw, 100, quote)
     with pytest.raises(ValueError, match="missing current futures margin"):

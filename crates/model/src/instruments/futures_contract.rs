@@ -18,8 +18,8 @@ use std::hash::{Hash, Hasher};
 use nautilus_core::{
     Params, UnixNanos,
     correctness::{
-        CorrectnessResult, check_equal_u8, check_valid_string_ascii,
-        check_valid_string_ascii_optional,
+        CorrectnessResult, check_equal_u8, check_valid_string_ascii_optional,
+        check_valid_string_utf8,
     },
 };
 use rust_decimal::Decimal;
@@ -128,7 +128,7 @@ impl FuturesContract {
         ts_init: UnixNanos,
     ) -> CorrectnessResult<Self> {
         check_valid_string_ascii_optional(exchange, stringify!(exchange))?;
-        check_valid_string_ascii(underlying, stringify!(underlying))?;
+        check_valid_string_utf8(underlying, stringify!(underlying))?;
         check_equal_u8(
             price_precision,
             price_increment.precision,
@@ -413,6 +413,41 @@ mod tests {
         assert!(inst.activation_ns().is_some());
         assert!(inst.expiration_ns().is_some());
         assert_eq!(inst.min_quantity(), Some(Quantity::from("1")));
+    }
+
+    // T-Bank names for the oil and gas index and zinc.
+    #[rstest]
+    #[case::index(
+        "\u{418}\u{43d}\u{434}\u{435}\u{43a}\u{441} \u{43d}\u{435}\u{444}\u{442}\u{438} \u{438} \u{433}\u{430}\u{437}\u{430}",
+        true
+    )]
+    #[case::commodity("\u{426}\u{438}\u{43d}\u{43a}", true)]
+    #[case::empty("", false)]
+    #[case::whitespace("  ", false)]
+    fn test_futures_underlying_text(#[case] underlying: &str, #[case] valid: bool) {
+        let contract = FuturesContract::builder()
+            .instrument_id(InstrumentId::from("TEST-SPBFUT.MOEX"))
+            .raw_symbol(Symbol::from("TEST"))
+            .asset_class(AssetClass::Index)
+            .underlying(Ustr::from(underlying))
+            .activation_ns(1_000.into())
+            .expiration_ns(2_000.into())
+            .currency(Currency::RUB())
+            .price_precision(2)
+            .price_increment(Price::from("0.01"))
+            .multiplier(Quantity::from(1))
+            .lot_size(Quantity::from(1))
+            .ts_event(1.into())
+            .ts_init(2.into())
+            .build();
+
+        if valid {
+            let json = serde_json::to_string(&contract.unwrap()).unwrap();
+            let restored: FuturesContract = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.underlying.as_str(), underlying);
+        } else {
+            assert!(contract.is_err());
+        }
     }
 
     #[rstest]

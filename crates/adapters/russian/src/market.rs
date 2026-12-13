@@ -303,10 +303,11 @@ fn futures_mark(
                 .context("missing futures UID")?,
         )?;
         anyhow::ensure!(value["depth"] == 1, "unexpected futures book depth");
-        let at = timestamp(
-            serde_json::from_value(value["closePriceTs"].clone())?,
-            received,
-        )?;
+        let close_time = value
+            .get("closePriceTs")
+            .filter(|value| !value.is_null())
+            .context("missing futures close timestamp")?;
+        let at = timestamp(serde_json::from_value(close_time.clone())?, received)?;
         let price = mapping.price(&serde_json::from_value(value["closePrice"].clone())?)?;
         anyhow::ensure!(!price.is_zero(), "missing futures close");
         return Ok(FuturesMark::Close(price, at));
@@ -654,6 +655,21 @@ mod tests {
         row["closePriceTs"] = json!("2025-02-03T07:00:00Z");
         row["asks"] = book()["asks"].clone();
         assert!(futures_mark(row, &mapping(), received()).is_err());
+    }
+
+    #[rstest::rstest]
+    fn empty_futures_book_requires_a_close_timestamp() {
+        let row = json!({
+            "instrumentUid":"verified-uid", "depth":1, "bids":[], "asks":[],
+            "closePrice":{"units":"0"}, "closePriceTs":null,
+            "lastPrice":{"units":"100"}, "lastPriceTs":"2025-02-03T07:00:00Z"
+        });
+        let error = futures_mark(row, &mapping(), received()).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("missing futures close timestamp")
+        );
     }
 
     #[rstest::rstest]

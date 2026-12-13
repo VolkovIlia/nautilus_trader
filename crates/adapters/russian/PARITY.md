@@ -68,6 +68,11 @@ The connected provider requests margins and a book independently. Only
 when both sides are explicitly empty can a dated broker close supply the
 reference price for a data definition. Inspect `margin_price_source`,
 `margin_price` and `margin_price_ts_event` in the future's info.
+The native futures contract preserves the broker's UTF-8 underlying name
+through catalog storage. A missing close timestamp leaves an empty book
+without a usable margin price, even if a last trade is present. If the
+monetary tick has changed since selection, request a fresh catalog for
+current data and preserve the original dated terms for historical replay.
 The execution client requires a two-sided snapshot within its configured
 age limit. It rejects a close as an executable reference. A one-sided or
 malformed snapshot never becomes a synthetic quote.
