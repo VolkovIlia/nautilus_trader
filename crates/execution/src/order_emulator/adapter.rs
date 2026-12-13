@@ -20,7 +20,7 @@ use std::{
 
 use nautilus_common::{cache::Cache, clock::Clock};
 
-use crate::order_emulator::emulator::OrderEmulator;
+use crate::order_emulator::{config::OrderEmulatorConfig, emulator::OrderEmulator};
 
 #[derive(Debug)]
 pub struct OrderEmulatorAdapter {
@@ -30,7 +30,18 @@ pub struct OrderEmulatorAdapter {
 impl OrderEmulatorAdapter {
     /// Creates a new [`OrderEmulatorAdapter`] instance.
     pub fn new(clock: Rc<RefCell<dyn Clock>>, cache: Rc<RefCell<Cache>>) -> Self {
-        let emulator = Rc::new(RefCell::new(OrderEmulator::new(clock, cache)));
+        Self::with_config(clock, cache, OrderEmulatorConfig::default())
+    }
+
+    /// Creates an adapter with the kernel's local order policy.
+    pub fn with_config(
+        clock: Rc<RefCell<dyn Clock>>,
+        cache: Rc<RefCell<Cache>>,
+        config: OrderEmulatorConfig,
+    ) -> Self {
+        let emulator = Rc::new(RefCell::new(OrderEmulator::with_config(
+            clock, cache, config,
+        )));
 
         Self { emulator }
     }

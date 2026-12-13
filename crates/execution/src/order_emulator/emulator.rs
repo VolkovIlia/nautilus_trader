@@ -55,7 +55,7 @@ use nautilus_model::{
 };
 use ustr::Ustr;
 
-use super::{PendingMessage, handlers::OrderEmulatorOnEventHandler};
+use super::{PendingMessage, config::OrderEmulatorConfig, handlers::OrderEmulatorOnEventHandler};
 use crate::{
     matching::{MatchAction, OrderMatchingCore, RestingOrder},
     order_manager::{OrderManagerAction, manager::OrderManager},
@@ -64,6 +64,7 @@ use crate::{
 };
 
 pub struct OrderEmulator {
+    config: OrderEmulatorConfig,
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
     manager: OrderManager,
@@ -91,10 +92,20 @@ impl Debug for OrderEmulator {
 
 impl OrderEmulator {
     pub fn new(clock: Rc<RefCell<dyn Clock>>, cache: Rc<RefCell<Cache>>) -> Self {
+        Self::with_config(clock, cache, OrderEmulatorConfig::default())
+    }
+
+    /// Creates an emulator using the specified local release policy.
+    pub fn with_config(
+        clock: Rc<RefCell<dyn Clock>>,
+        cache: Rc<RefCell<Cache>>,
+        config: OrderEmulatorConfig,
+    ) -> Self {
         let active_local = true;
         let manager = OrderManager::new(clock.clone(), cache.clone(), active_local);
 
         Self {
+            config,
             clock,
             cache,
             manager,
@@ -322,6 +333,13 @@ impl OrderEmulator {
             OrderStatus::Initialized | OrderStatus::Emulated
         ) {
             return; // No longer emulated
+        }
+
+        // A crash can persist a sibling fill before the local cancellation.
+        if self.oco_action(&order) == OcoAction::Cancel {
+            let actions = self.manager.cancel_order(&order);
+            self.dispatch_manager_actions(actions);
+            return;
         }
 
         if let Some(parent_order_id) = order.parent_order_id() {
@@ -1316,6 +1334,54 @@ impl OrderEmulator {
         self.release_order(client_order_id, ReleaseType::Market);
     }
 
+    // Check the cache again for each match. One tick can match both legs
+    // before RiskEngine receives the first queued submission. The release
+    // event itself reserves the pair, including during restart recovery.
+    fn oco_action(&self, order: &OrderAny) -> OcoAction {
+        if !self.config.serialize_oco_releases
+            || order.contingency_type() != Some(ContingencyType::Oco)
+        {
+            return OcoAction::Release;
+        }
+        let Some(peers) = order.linked_order_ids().filter(|ids| !ids.is_empty()) else {
+            return OcoAction::Hold;
+        };
+        let cache = self.cache.borrow();
+        let mut action = OcoAction::Release;
+
+        for id in peers {
+            let Some(peer) = cache.order(id) else {
+                return OcoAction::Hold;
+            };
+
+            if *id == order.client_order_id()
+                || peer.strategy_id() != order.strategy_id()
+                || peer.trader_id() != order.trader_id()
+                || peer.order_list_id() != order.order_list_id()
+                || peer.contingency_type() != Some(ContingencyType::Oco)
+                || !peer
+                    .linked_order_ids()
+                    .is_some_and(|ids| ids.contains(&order.client_order_id()))
+            {
+                return OcoAction::Hold;
+            }
+
+            if peer.is_closed() || peer.filled_qty().is_positive() {
+                return OcoAction::Cancel;
+            }
+
+            if peer.emulation_trigger().is_none()
+                || !matches!(
+                    peer.status(),
+                    OrderStatus::Initialized | OrderStatus::Emulated
+                )
+            {
+                action = OcoAction::Hold;
+            }
+        }
+        action
+    }
+
     fn release_order(&mut self, client_order_id: ClientOrderId, release_type: ReleaseType) {
         let kind = match release_type {
             ReleaseType::Limit => "limit",
@@ -1326,6 +1392,24 @@ impl OrderEmulator {
             log::error!("Cannot fill {kind} order: order {client_order_id} not found in cache");
             return;
         };
+
+        let action = self.oco_action(&order);
+
+        if self.config.debug {
+            log::debug!("Local {kind} release for {client_order_id}, OCO action={action:?}");
+        }
+
+        match action {
+            OcoAction::Release => {}
+            OcoAction::Hold => return,
+            OcoAction::Cancel => {
+                if order.emulation_trigger().is_some() && order.is_active_local() {
+                    let actions = self.manager.cancel_order(&order);
+                    self.dispatch_manager_actions(actions);
+                }
+                return;
+            }
+        }
 
         if matches!(
             (release_type, order.order_type()),
@@ -1885,6 +1969,13 @@ impl OrderEmulator {
             publish_order_event(event);
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OcoAction {
+    Release,
+    Hold,
+    Cancel,
 }
 
 #[derive(Clone, Copy)]
@@ -6359,6 +6450,50 @@ mod tests {
         let released_order = cache.order(&client_order_id).unwrap();
         assert_eq!(released_order.order_type(), OrderType::Limit);
         assert_eq!(released_order.price(), Some(Price::from("5050.00")));
+    }
+
+    #[rstest]
+    #[case::default_policy(false, true, 2)]
+    #[case::serialized(true, true, 1)]
+    #[case::missing_sibling(true, false, 0)]
+    fn test_oco_releases_across_a_price_gap(
+        instrument: CryptoPerpetual,
+        #[case] serialize: bool,
+        #[case] include_sibling: bool,
+        #[case] expected: usize,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        emulator.borrow_mut().config.serialize_oco_releases = serialize;
+        add_instrument_to_cache(&cache, &instrument);
+        let commands = register_risk_command_handler("RiskEngine.queue_execute.oco");
+        let first = ClientOrderId::from("O-OCO-A");
+        let second = ClientOrderId::from("O-OCO-B");
+        let leg = |key, peer, price| {
+            OrderTestBuilder::new(OrderType::StopMarket)
+                .instrument_id(instrument.id())
+                .strategy_id(StrategyId::from("STRATEGY-001"))
+                .client_order_id(key)
+                .side(OrderSide::Sell)
+                .trigger_price(price)
+                .quantity(Quantity::from(1))
+                .emulation_trigger(TriggerType::BidAsk)
+                .contingency_type(ContingencyType::Oco)
+                .linked_order_ids(vec![peer])
+                .build()
+        };
+        let order = leg(first, second, Price::from("4950.00"));
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+
+        if include_sibling {
+            let other = leg(second, first, Price::from("4900.00"));
+            submit_to_emulator(&cache, &emulator, &instrument, &other);
+        }
+        let tick = create_quote_tick(&instrument, "4899.00", "4900.00");
+        emulator.borrow_mut().on_quote_tick(tick);
+        emulator.borrow_mut().on_quote_tick(tick);
+        assert_eq!(commands.get_messages().len(), expected);
+        let held = emulator.borrow().get_submit_order_commands();
+        assert_eq!(held.len(), usize::from(serialize));
     }
 
     #[rstest]

@@ -194,9 +194,18 @@ impl ExecutionEngineConfig {
 impl OrderEmulatorConfig {
     /// Configuration for `OrderEmulator` instances.
     #[new]
-    #[pyo3(signature = (debug = None))]
-    fn py_new(debug: Option<bool>) -> Self {
-        Self::builder().maybe_debug(debug).build()
+    #[pyo3(signature = (debug = None, serialize_oco_releases = None))]
+    fn py_new(debug: Option<bool>, serialize_oco_releases: Option<bool>) -> Self {
+        Self::builder()
+            .maybe_debug(debug)
+            .maybe_serialize_oco_releases(serialize_oco_releases)
+            .build()
+    }
+
+    #[getter]
+    #[pyo3(name = "serialize_oco_releases")]
+    const fn py_serialize_oco_releases(&self) -> bool {
+        self.serialize_oco_releases
     }
 
     #[getter]

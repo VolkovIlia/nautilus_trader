@@ -20,7 +20,9 @@ use nautilus_common::{
 };
 use nautilus_core::UUID4;
 use nautilus_data::engine::config::DataEngineConfig;
-use nautilus_execution::engine::config::ExecutionEngineConfig;
+use nautilus_execution::{
+    engine::config::ExecutionEngineConfig, order_emulator::config::OrderEmulatorConfig,
+};
 use nautilus_model::identifiers::TraderId;
 #[cfg(feature = "streaming")]
 pub use nautilus_persistence::config::{DataCatalogConfig, RotationConfig, StreamingConfig};
@@ -66,6 +68,10 @@ pub trait NautilusKernelConfig: Debug {
     fn risk_engine(&self) -> Option<RiskEngineConfig>;
     /// Returns the execution engine configuration.
     fn exec_engine(&self) -> Option<ExecutionEngineConfig>;
+    /// Returns the local order emulator configuration.
+    fn emulator(&self) -> Option<OrderEmulatorConfig> {
+        None
+    }
     /// Returns the portfolio configuration.
     fn portfolio(&self) -> Option<PortfolioConfig>;
     /// Returns the configuration for streaming to feather files.
@@ -130,6 +136,8 @@ pub struct KernelConfig {
     pub risk_engine: Option<RiskEngineConfig>,
     /// The execution engine configuration.
     pub exec_engine: Option<ExecutionEngineConfig>,
+    /// The local order emulator configuration.
+    pub emulator: Option<OrderEmulatorConfig>,
     /// The portfolio configuration.
     pub portfolio: Option<PortfolioConfig>,
     /// The configuration for streaming to feather files.
@@ -208,6 +216,10 @@ impl NautilusKernelConfig for KernelConfig {
 
     fn exec_engine(&self) -> Option<ExecutionEngineConfig> {
         self.exec_engine.clone()
+    }
+
+    fn emulator(&self) -> Option<OrderEmulatorConfig> {
+        self.emulator.clone()
     }
 
     fn portfolio(&self) -> Option<PortfolioConfig> {

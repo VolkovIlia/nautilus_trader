@@ -35,6 +35,7 @@ use nautilus_execution::{
         fill::{FillModelAny, FillModelHandle},
         latency::{LatencyModelAny, LatencyModelHandle},
     },
+    order_emulator::config::OrderEmulatorConfig,
 };
 use nautilus_model::{
     accounts::margin_model::{MarginModelAny, MarginModelHandle},
@@ -127,6 +128,8 @@ pub struct BacktestEngineConfig {
     pub risk_engine: Option<RiskEngineConfig>,
     /// The execution engine configuration.
     pub exec_engine: Option<ExecutionEngineConfig>,
+    /// The local order emulator configuration.
+    pub emulator: Option<OrderEmulatorConfig>,
     /// The portfolio configuration.
     pub portfolio: Option<PortfolioConfig>,
     /// The importable controller configuration.
@@ -215,6 +218,10 @@ impl NautilusKernelConfig for BacktestEngineConfig {
 
     fn exec_engine(&self) -> Option<ExecutionEngineConfig> {
         self.exec_engine.clone()
+    }
+
+    fn emulator(&self) -> Option<OrderEmulatorConfig> {
+        self.emulator.clone()
     }
 
     fn portfolio(&self) -> Option<PortfolioConfig> {

@@ -242,8 +242,12 @@ class OneTickSlippageFillModel:
 @typing.final
 class OrderEmulatorConfig:
     @property
+    def serialize_oco_releases(self) -> bool: ...
+    @property
     def debug(self) -> bool: ...
-    def __new__(cls, debug: bool | None = None) -> OrderEmulatorConfig: ...
+    def __new__(
+        cls, debug: bool | None = None, serialize_oco_releases: bool | None = None
+    ) -> OrderEmulatorConfig: ...
 
 @typing.final
 class PerContractFeeModel(FeeModel):

@@ -29,10 +29,16 @@ from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.common import Environment
+from nautilus_trader.core import UUID4
 from nautilus_trader.execution import MakerTakerFeeModel
+from nautilus_trader.execution import OrderEmulatorConfig
 from nautilus_trader.live import LiveNode
+from nautilus_trader.live import LiveNodeConfig
 from nautilus_trader.model import AccountType
+from nautilus_trader.model import ClientId
+from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import Commodity
+from nautilus_trader.model import ContingencyType
 from nautilus_trader.model import Currency
 from nautilus_trader.model import CurrencyPair
 from nautilus_trader.model import Equity
@@ -43,10 +49,12 @@ from nautilus_trader.model import OrderEmulated
 from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderReleased
 from nautilus_trader.model import OrderSide
+from nautilus_trader.model import OrderStatus
 from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
+from nautilus_trader.model import StopLimitOrder
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import TriggerType
@@ -239,7 +247,8 @@ def test_provider_rejects_bad_snapshots(change: dict, error: str) -> None:
         TBankInstrumentProvider.from_shares(json.dumps([SHARE, SHARE | change]), 100)
 
 
-def test_native_data_provider_factory() -> None:
+@pytest.mark.parametrize("serialize", [False, True])
+def test_native_data_provider_factory(serialize: bool) -> None:
     """
     Register a quote-only instrument universe without any broker calls.
     """
@@ -248,9 +257,11 @@ def test_native_data_provider_factory() -> None:
     assert isinstance(config.provider, TBankInstrumentProvider)
     assert TBankDataClientConfig([], "sandbox", "test-token").provider is None
     trader = TraderId.from_str("TESTER-001")
+    builder = LiveNode.builder("MOEX-PROVIDER", trader, Environment.SANDBOX)
+    if serialize:
+        builder = builder.with_emulator_config(OrderEmulatorConfig(serialize_oco_releases=True))
     node = (
-        LiveNode.builder("MOEX-PROVIDER", trader, Environment.SANDBOX)
-        .with_reconciliation(False)
+        builder.with_reconciliation(False)
         .add_data_client(None, TBankDataClientFactory(), config)
         .build()
     )
@@ -273,6 +284,105 @@ def test_production_configuration_rejects_empty_scope(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="empty production order scope"):
         TBankProductionExecutionClientConfig.verify("test", "test-token", path, [], "[]", [])
     assert not path.exists()
+
+
+class _PairedEntry(Strategy):
+    execution_client: ClientId
+    equity: Equity
+    submitted: bool
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.equity.id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        if self.submitted:
+            return
+
+        self.submitted = True
+        first = self.order_factory.generate_client_order_id()
+        second = self.order_factory.generate_client_order_id()
+        pair = self.order_factory.generate_order_list_id()
+        trader = self.trader_id
+        assert trader is not None
+
+        def leg(key: ClientOrderId, peer: ClientOrderId, trigger: str) -> StopLimitOrder:
+            return StopLimitOrder(
+                trader_id=trader,
+                strategy_id=self.strategy_id,
+                instrument_id=quote.instrument_id,
+                client_order_id=key,
+                order_side=OrderSide.BUY,
+                quantity=Quantity.from_str("20"),
+                price=Price.from_str("101.25"),
+                trigger_price=Price.from_str(trigger),
+                trigger_type=TriggerType.BID_ASK,
+                time_in_force=TimeInForce.DAY,
+                post_only=False,
+                reduce_only=False,
+                quote_quantity=False,
+                init_id=UUID4(),
+                ts_init=self.clock.timestamp_ns(),
+                emulation_trigger=TriggerType.BID_ASK,
+                contingency_type=ContingencyType.OCO,
+                order_list_id=pair,
+                linked_order_ids=[peer],
+            )
+
+        self.submit_order_list(
+            [leg(first, second, "100.00"), leg(second, first, "101.00")],
+            client_id=self.execution_client,
+        )
+
+
+@pytest.mark.parametrize("first_ask", ["100.00", "101.00"])
+def test_provider_equity_emulated_oco_cancels_other_leg(first_ask: str) -> None:
+    """
+    Cross the two triggers on successive ticks or in one price gap.
+    """
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    rub = Currency.from_str("RUB")
+    policy = OrderEmulatorConfig(serialize_oco_releases=True)
+    config = BacktestEngineConfig(bypass_logging=True, emulator=policy)
+    live_config = LiveNodeConfig(emulator=policy)
+    assert config.emulator is not None
+    assert config.emulator.serialize_oco_releases
+    assert live_config.emulator is not None
+    assert live_config.emulator.serialize_oco_releases
+    assert not OrderEmulatorConfig().serialize_oco_releases
+    engine = BacktestEngine(config)
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(5000), rub)],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        strategy = _PairedEntry(StrategyConfig())
+        strategy.execution_client = ClientId("MOEX")
+        strategy.equity = equity
+        strategy.submitted = False
+        engine.add_strategy(strategy)
+        size = Quantity.from_str("100")
+        ticks = [
+            QuoteTick(equity.id, Price.from_str("99.90"), Price.from_str(ask), size, size, ts, ts)
+            for ts, ask in [(1000, "99.99"), (2000, first_ask), (3000, "101.00")]
+        ]
+        engine.add_data(ticks)
+        engine.run()
+        orders = engine.cache.orders()
+        assert len(orders) == 2
+        (filled,) = (order for order in orders if order.status == OrderStatus.FILLED)
+        (canceled,) = (order for order in orders if order.status == OrderStatus.CANCELED)
+        assert filled.linked_order_ids == [canceled.client_order_id]
+        assert canceled.linked_order_ids == [filled.client_order_id]
+        assert filled.filled_qty.as_decimal() == 20
+        assert canceled.ts_closed == 2000
+        assert not any(isinstance(event, OrderReleased) for event in canceled.events())
+    finally:
+        engine.dispose()
 
 
 class _ConditionalEntry(Strategy):

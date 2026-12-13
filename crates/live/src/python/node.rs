@@ -54,6 +54,7 @@ use nautilus_core::{
     UUID4,
     python::{to_pyruntime_err, to_pyvalue_err},
 };
+use nautilus_execution::order_emulator::config::OrderEmulatorConfig;
 use nautilus_model::{
     enums::OmsType,
     identifiers::{ActorId, ExecAlgorithmId, InstrumentId, StrategyId, TraderId},
@@ -2366,6 +2367,11 @@ impl PyLiveNodeBuilder {
     #[pyo3(name = "with_risk_engine_config")]
     fn py_with_risk_engine_config(&self, config: LiveRiskEngineConfig) -> PyResult<Self> {
         self.update_builder(|builder| builder.with_risk_engine_config(config))
+    }
+
+    #[pyo3(name = "with_emulator_config")]
+    fn py_with_emulator_config(&self, config: OrderEmulatorConfig) -> PyResult<Self> {
+        self.update_builder(|builder| builder.with_emulator_config(config))
     }
 
     #[pyo3(name = "with_exec_engine_config")]

@@ -34,7 +34,7 @@ use nautilus_common::{
 };
 use nautilus_core::UUID4;
 use nautilus_data::client::DataClientAdapter;
-use nautilus_execution::engine::ExecutionEngine;
+use nautilus_execution::{engine::ExecutionEngine, order_emulator::config::OrderEmulatorConfig};
 use nautilus_model::identifiers::{ClientId, TraderId, Venue};
 use nautilus_portfolio::config::PortfolioConfig;
 #[cfg(feature = "streaming")]
@@ -372,6 +372,13 @@ impl LiveNodeBuilder {
     #[must_use]
     pub fn with_exec_engine_config(mut self, config: LiveExecutionEngineConfig) -> Self {
         self.config.exec_engine = config;
+        self
+    }
+
+    /// Set the local order emulator configuration.
+    #[must_use]
+    pub fn with_emulator_config(mut self, config: OrderEmulatorConfig) -> Self {
+        self.config.emulator = Some(config);
         self
     }
 

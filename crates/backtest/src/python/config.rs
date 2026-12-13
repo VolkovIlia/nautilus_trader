@@ -29,6 +29,7 @@ use nautilus_data::engine::config::DataEngineConfig;
 use nautilus_execution::{
     engine::config::ExecutionEngineConfig,
     matching_engine::config::OrderPriorityResetPolicy,
+    order_emulator::config::OrderEmulatorConfig,
     python::{
         fee::{fee_model_any_to_pyobject, pyobject_to_fee_model_any},
         fill::{fill_model_any_to_pyobject, pyobject_to_fill_model_any},
@@ -91,6 +92,7 @@ impl BacktestEngineConfig {
         controller = None,
         streaming = None,
         catalogs = None,
+        emulator = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -116,6 +118,7 @@ impl BacktestEngineConfig {
         controller: Option<ImportableControllerConfig>,
         streaming: Option<StreamingConfig>,
         catalogs: Option<Vec<DataCatalogConfig>>,
+        emulator: Option<OrderEmulatorConfig>,
     ) -> Self {
         let defaults = Self::default();
         Self {
@@ -138,6 +141,7 @@ impl BacktestEngineConfig {
             data_engine,
             risk_engine,
             exec_engine,
+            emulator,
             portfolio,
             controller,
             streaming,
@@ -245,6 +249,12 @@ impl BacktestEngineConfig {
     #[pyo3(name = "risk_engine")]
     fn py_risk_engine(&self) -> Option<RiskEngineConfig> {
         self.risk_engine.clone()
+    }
+
+    #[getter]
+    #[pyo3(name = "emulator")]
+    fn py_emulator(&self) -> Option<OrderEmulatorConfig> {
+        self.emulator.clone()
     }
 
     #[getter]

@@ -782,7 +782,13 @@ impl ExecutionClient for ClassExecutionClient {
             .account(&self.account)
             .context("native class account missing")?;
         let order = cache.try_order_owned(&cmd.client_order_id)?;
-        let release_id = crate::orders::resolve_local_release(&mut cmd, &order)?;
+        let release_id = crate::orders::resolve_local_release(
+            &mut cmd,
+            &order,
+            &cache,
+            self.id,
+            self.client.environment(),
+        )?;
         anyhow::ensure!(
             cache.client_id(&cmd.client_order_id) == Some(&self.id)
                 && order.instrument_id() == cmd.instrument_id

@@ -130,6 +130,10 @@ impl SandboxOrderClient {
         self.journal.extend_production_scope(instruments)
     }
 
+    pub(crate) fn environment(&self) -> Environment {
+        self.client.environment()
+    }
+
     pub(crate) fn account_id(&self) -> anyhow::Result<AccountId> {
         self.client.scoped_account(self.journal.account())
     }

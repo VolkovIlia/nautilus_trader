@@ -26,6 +26,7 @@ use nautilus_common::{
     msgbus::MessageBusConfig, python::config_error_to_pyvalue_err,
 };
 use nautilus_core::{UUID4, datetime::get_timezone, python::to_pyvalue_err};
+use nautilus_execution::order_emulator::config::OrderEmulatorConfig;
 use nautilus_model::{
     enums::BarIntervalType,
     identifiers::{ClientId, TraderId, Venue},
@@ -1147,7 +1148,7 @@ impl LiveNodeConfig {
     /// 64-bit nanosecond count and in the platform's monotonic timer range.
     #[new]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (environment=None, trader_id=None, load_state=None, save_state=None, shutdown_on_error=None, logging=None, instance_id=None, timeout_connection_secs=None, timeout_reconciliation_secs=None, timeout_portfolio_secs=None, timeout_disconnection_secs=None, delay_post_stop_secs=None, cache=None, msgbus=None, portfolio=None, queue_monitor=None, loop_debug=None, data_engine=None, risk_engine=None, exec_engine=None, controller=None, plugins=None, streaming=None, catalogs=None, *, data_clients=None, exec_clients=None))]
+    #[pyo3(signature = (environment=None, trader_id=None, load_state=None, save_state=None, shutdown_on_error=None, logging=None, instance_id=None, timeout_connection_secs=None, timeout_reconciliation_secs=None, timeout_portfolio_secs=None, timeout_disconnection_secs=None, delay_post_stop_secs=None, cache=None, msgbus=None, portfolio=None, queue_monitor=None, loop_debug=None, data_engine=None, risk_engine=None, exec_engine=None, controller=None, plugins=None, streaming=None, catalogs=None, *, data_clients=None, exec_clients=None, emulator=None))]
     fn py_new(
         environment: Option<Environment>,
         trader_id: Option<TraderId>,
@@ -1175,6 +1176,7 @@ impl LiveNodeConfig {
         catalogs: Option<Vec<DataCatalogConfig>>,
         data_clients: Option<Bound<'_, PyDict>>,
         exec_clients: Option<Bound<'_, PyDict>>,
+        emulator: Option<OrderEmulatorConfig>,
     ) -> PyResult<Self> {
         let _ = (data_clients, exec_clients);
         let default = Self::default();
@@ -1214,7 +1216,7 @@ impl LiveNodeConfig {
             cache,
             msgbus,
             portfolio,
-            emulator: None,
+            emulator,
             streaming,
             catalogs: catalogs.unwrap_or_default(),
             queue_monitor,
@@ -1406,6 +1408,12 @@ impl LiveNodeConfig {
     #[pyo3(name = "risk_engine")]
     fn py_risk_engine(&self) -> LiveRiskEngineConfig {
         self.risk_engine.clone()
+    }
+
+    #[getter]
+    #[pyo3(name = "emulator")]
+    fn py_emulator(&self) -> Option<OrderEmulatorConfig> {
+        self.emulator.clone()
     }
 
     #[getter]

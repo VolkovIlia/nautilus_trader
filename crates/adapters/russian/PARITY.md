@@ -20,7 +20,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
 | Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) has dated valuations and isolated financial routes.                                                                                         | Extend the dated bond breakdown from backtest results to live reports. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                         |
 | Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) handles historical and forward bars. The supervised broker example retains lifecycle and probe hooks.                     | Run identical strategy configuration apart from clock, data, account and execution bindings on all three environments. Include open orders and positions across restart.                                 |
-| OrderEmulator      | [Native release checks](src/orders.rs) cover stops and touched orders, local cancellation, replay of held orders and risk denial.                                                         | Verify broker acceptance and reconciliation after restart. Linked orders including OCO remain unsupported.                                                                                               |
+| OrderEmulator      | [Native release checks](src/orders.rs) cover stops, touched orders, local sandbox OCO pairs, replay of held orders and risk denial.                                                       | Prove local OCO acceptance and restart against sandbox. Production OCO, parent-child orders and broker-side lists remain unsupported.                                                                    |
 | LiveNode           | Native data and execution factories are registered for Rust and Python. Production requires live mode, risk checks and startup reconciliation.                                            | Verify long-running operation on the candidate build, resubscription, shared persistent state and account recovery under real failure conditions.                                                        |
 
 ## Native data configuration
@@ -205,6 +205,47 @@ Keep the cache and journal, inspect the logged client order IDs and compare
 them with broker order and trade history. Resolve the discrepancy before
 reconnecting. A restart with the same unresolved release keeps the block.
 Never resubmit a stop based solely on a missing local acknowledgement.
+
+### Local OCO pairs in sandbox
+
+The [Python strategy test](../../../python/tests/unit/adapters/russian/test_provider.py)
+constructs two DAY stop-limit orders with reciprocal `linked_order_ids`,
+`ContingencyType.OCO`, one order list ID and a local emulation trigger on
+each leg. Use `Strategy.submit_order_list` with an explicit execution client
+ID. Configure the route for the venue in backtest and the sandbox account
+in LiveNode. Both legs must share a trader, strategy, instrument, side and
+quantity. Parent orders and execution algorithms are outside this route.
+
+Set the same release policy on the backtest and live kernel. This is opt-in
+for the whole node. Use only locally emulated reciprocal OCO groups with
+this setting. Missing or externally managed siblings prevent release.
+
+```python
+from nautilus_trader.backtest import BacktestEngineConfig
+from nautilus_trader.execution import OrderEmulatorConfig
+from nautilus_trader.live import LiveNodeConfig
+
+policy = OrderEmulatorConfig(serialize_oco_releases=True)
+backtest = BacktestEngineConfig(emulator=policy)
+live = LiveNodeConfig(emulator=policy)
+```
+
+In Rust, pass `OrderEmulatorConfig::builder().serialize_oco_releases(true).build()`
+to the engine configuration builder's `emulator` method or to
+`LiveNodeBuilder::with_emulator_config`. OrderEmulator holds both legs
+locally. RiskEngine checks each release. The first release recorded in
+the cache blocks the other leg even if one quote crossed both triggers.
+The adapter admits a release only while the sibling remains emulated with
+matching ownership and no execution. A first partial fill triggers local
+cancellation of the held sibling. Without serialization, if both legs have already
+been released when checked, neither can pass this admission check. There is no atomic
+broker-side OCO. Keep the node and feed running. A disconnect can leave
+a released order at the broker until reconciliation.
+
+Rust tests restore held legs from events and exercise partial fills,
+conflicting links and simultaneous triggers. The backtest crosses the
+triggers on successive quotes and in a single gap. Broker acceptance and restart with a live
+leg are still unverified. Production rejects these pairs.
 
 ## Execution boundaries
 

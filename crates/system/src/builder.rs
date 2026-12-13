@@ -27,7 +27,9 @@ use nautilus_common::{
 };
 use nautilus_core::UUID4;
 use nautilus_data::engine::config::DataEngineConfig;
-use nautilus_execution::engine::config::ExecutionEngineConfig;
+use nautilus_execution::{
+    engine::config::ExecutionEngineConfig, order_emulator::config::OrderEmulatorConfig,
+};
 use nautilus_model::identifiers::TraderId;
 use nautilus_portfolio::config::PortfolioConfig;
 use nautilus_risk::engine::config::RiskEngineConfig;
@@ -63,6 +65,7 @@ pub struct NautilusKernelBuilder {
     data_engine: Option<DataEngineConfig>,
     risk_engine: Option<RiskEngineConfig>,
     exec_engine: Option<ExecutionEngineConfig>,
+    emulator: Option<OrderEmulatorConfig>,
     portfolio: Option<PortfolioConfig>,
     msgbus: Option<MessageBusConfig>,
     event_store_factory: Option<EventStoreFactory>,
@@ -92,6 +95,7 @@ impl Debug for NautilusKernelBuilder {
             .field("data_engine", &self.data_engine)
             .field("risk_engine", &self.risk_engine)
             .field("exec_engine", &self.exec_engine)
+            .field("emulator", &self.emulator)
             .field("portfolio", &self.portfolio)
             .field("msgbus", &self.msgbus)
             .field("event_store_factory", &self.event_store_factory.is_some())
@@ -131,6 +135,7 @@ impl NautilusKernelBuilder {
             data_engine: None,
             risk_engine: None,
             exec_engine: None,
+            emulator: None,
             portfolio: None,
             msgbus: None,
             event_store_factory: None,
@@ -266,6 +271,13 @@ impl NautilusKernelBuilder {
         self
     }
 
+    /// Sets the local order emulator configuration.
+    #[must_use]
+    pub fn with_emulator_config(mut self, config: OrderEmulatorConfig) -> Self {
+        self.emulator = Some(config);
+        self
+    }
+
     /// Set the portfolio configuration.
     #[must_use]
     pub const fn with_portfolio_config(mut self, config: PortfolioConfig) -> Self {
@@ -358,6 +370,7 @@ impl NautilusKernelBuilder {
             data_engine: self.data_engine,
             risk_engine: self.risk_engine,
             exec_engine: self.exec_engine,
+            emulator: self.emulator,
             portfolio: self.portfolio,
             #[cfg(feature = "streaming")]
             streaming: None,

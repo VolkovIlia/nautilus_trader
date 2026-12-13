@@ -420,7 +420,11 @@ impl NautilusKernel {
         let exec_engine = ExecutionEngine::new(clock.clone(), cache.clone(), config.exec_engine());
         let exec_engine = Rc::new(RefCell::new(exec_engine));
 
-        let order_emulator = OrderEmulatorAdapter::new(clock.clone(), cache.clone());
+        let order_emulator = OrderEmulatorAdapter::with_config(
+            clock.clone(),
+            cache.clone(),
+            config.emulator().unwrap_or_default(),
+        );
 
         let data_engine = DataEngine::new(clock.clone(), cache.clone(), config.data_engine());
         #[cfg(feature = "streaming")]

@@ -864,11 +864,6 @@ impl LiveNodeConfig {
         let mut collector = ConfigErrorCollector::new();
 
         collector.collect(check_supported_field(
-            "LiveNodeConfig.emulator",
-            self.emulator.is_none(),
-            RUST_RUNTIME_UNSUPPORTED,
-        ));
-        collector.collect(check_supported_field(
             "LiveNodeConfig.loop_debug",
             !self.loop_debug,
             RUST_RUNTIME_UNSUPPORTED,
@@ -1186,6 +1181,10 @@ impl NautilusKernelConfig for LiveNodeConfig {
         Some(self.exec_engine.clone().into())
     }
 
+    fn emulator(&self) -> Option<OrderEmulatorConfig> {
+        self.emulator.clone()
+    }
+
     fn portfolio(&self) -> Option<PortfolioConfig> {
         self.portfolio
     }
@@ -1396,7 +1395,10 @@ mean_dispatch_ns_clear = 700
                 external_streams: Some(vec!["stream".to_string()]),
                 ..Default::default()
             }),
-            emulator: Some(OrderEmulatorConfig::default()),
+            data_engine: LiveDataEngineConfig {
+                qsize: 1,
+                ..Default::default()
+            },
             loop_debug: true,
             ..Default::default()
         };
@@ -1408,14 +1410,14 @@ mean_dispatch_ns_clear = 700
                 assert_eq!(
                     errors[0],
                     ConfigError::UnsupportedField {
-                        field: "LiveNodeConfig.emulator".to_string(),
+                        field: "LiveNodeConfig.loop_debug".to_string(),
                         reason: RUST_RUNTIME_UNSUPPORTED.to_string(),
                     },
                 );
                 assert_eq!(
                     errors[1],
                     ConfigError::UnsupportedField {
-                        field: "LiveNodeConfig.loop_debug".to_string(),
+                        field: "LiveDataEngineConfig.qsize".to_string(),
                         reason: RUST_RUNTIME_UNSUPPORTED.to_string(),
                     },
                 );
@@ -2042,14 +2044,17 @@ mean_dispatch_ns_clear = 700
     }
 
     #[rstest]
-    fn test_validate_runtime_support_rejects_emulator() {
+    fn test_validate_runtime_support_accepts_emulator_policy() {
+        let policy = OrderEmulatorConfig::builder()
+            .serialize_oco_releases(true)
+            .build();
         let config = LiveNodeConfig {
-            emulator: Some(OrderEmulatorConfig::default()),
+            emulator: Some(policy.clone()),
             ..Default::default()
         };
 
-        let error = config.validate_runtime_support().unwrap_err().to_string();
-        assert!(error.contains("emulator"));
+        assert_eq!(config.validate_runtime_support(), Ok(()));
+        assert_eq!(config.emulator(), Some(policy));
     }
 
     #[rstest]

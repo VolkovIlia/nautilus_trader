@@ -9,13 +9,13 @@ use std::collections::HashSet;
 
 use anyhow::Context;
 use jiff::Timestamp;
-use nautilus_common::messages::execution::SubmitOrder;
+use nautilus_common::{cache::Cache, messages::execution::SubmitOrder};
 use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
-    enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+    enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{OrderEventAny, OrderSubmitted},
     financial::{DatedTerms, ExactMoney, QuoteConvention},
-    identifiers::{AccountId, ClientOrderId, InstrumentId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId},
     orders::{Order, OrderAny},
     types::Currency,
 };
@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use crate::{
     common::segment,
     provider::{InstrumentFamily, VerifiedInstrument},
-    tbank::{Quotation, integer},
+    tbank::{Environment, Quotation, integer},
 };
 
 /// Verify local release on the cache thread before sending the command to a worker.
@@ -35,6 +35,9 @@ use crate::{
 pub(crate) fn resolve_local_release(
     command: &mut SubmitOrder,
     cached: &OrderAny,
+    cache: &Cache,
+    client: ClientId,
+    environment: Environment,
 ) -> anyhow::Result<Option<UUID4>> {
     anyhow::ensure!(
         cached.emulation_trigger().is_none()
@@ -46,9 +49,13 @@ pub(crate) fn resolve_local_release(
     if cached.status() == OrderStatus::Initialized {
         anyhow::ensure!(
             cached.init_event().emulation_trigger.is_none()
+                && cached.contingency_type().is_none()
+                && cached.order_list_id().is_none()
+                && cached.linked_order_ids().is_none_or(<[_]>::is_empty)
+                && cached.parent_order_id().is_none()
                 && cached.trigger_instrument_id().is_none()
                 && command.order_init.trigger_instrument_id.is_none(),
-            "unreleased trigger instrument"
+            "unreleased trigger instrument or contingency"
         );
         return Ok(None);
     }
@@ -71,6 +78,10 @@ pub(crate) fn resolve_local_release(
             && original.instrument_id == command.instrument_id
             && original.client_order_id == command.client_order_id
             && original.order_side == transformed.order_side
+            && original.order_list_id == transformed.order_list_id
+            && original.contingency_type == transformed.contingency_type
+            && original.parent_order_id == transformed.parent_order_id
+            && original.linked_order_ids == transformed.linked_order_ids
             && transformed == &command.order_init
             && transformed.emulation_trigger.is_none()
             && release.client_order_id == command.client_order_id
@@ -79,6 +90,14 @@ pub(crate) fn resolve_local_release(
             && release.trader_id == command.trader_id,
         "cached release differs from command"
     );
+
+    if transformed.contingency_type == Some(ContingencyType::Oco) {
+        anyhow::ensure!(
+            environment == Environment::Sandbox,
+            "local OCO release requires sandbox"
+        );
+        verify_local_oco(cache, cached, client)?;
+    }
 
     if let Some(trigger) = transformed.trigger_instrument_id {
         anyhow::ensure!(
@@ -92,7 +111,67 @@ pub(crate) fn resolve_local_release(
         );
         command.order_init.trigger_instrument_id = None;
     }
+
+    if transformed.contingency_type == Some(ContingencyType::Oco) {
+        // OrderManager owns the contingency in the native cache. The broker
+        // receives just the released leg, never a synthetic second order.
+        command.order_init.contingency_type = None;
+        command.order_init.order_list_id = None;
+        command.order_init.linked_order_ids = None;
+    }
     Ok(Some(release.event_id))
+}
+
+// Both members must still be identifiable from their events after restart.
+// A second released leg, even before broker acknowledgement, closes admission.
+fn verify_local_oco(cache: &Cache, order: &OrderAny, client: ClientId) -> anyhow::Result<()> {
+    let own = order.client_order_id();
+    let list_id = order.order_list_id().context("missing local OCO list")?;
+    let Some(&[peer]) = order.linked_order_ids() else {
+        anyhow::bail!("local OCO requires exactly one sibling");
+    };
+    let other = cache.try_order_owned(&peer)?;
+    anyhow::ensure!(
+        peer != own
+            && cache.client_id(&own) == Some(&client)
+            && cache.client_id(&peer) == Some(&client)
+            && order.parent_order_id().is_none()
+            && order.account_id().is_none()
+            && other.parent_order_id().is_none()
+            && other.contingency_type() == Some(ContingencyType::Oco)
+            && other.order_list_id() == Some(list_id)
+            && other.linked_order_ids() == Some(&[own][..])
+            && other.trader_id() == order.trader_id()
+            && other.strategy_id() == order.strategy_id()
+            && other.instrument_id() == order.instrument_id()
+            && other.order_side() == order.order_side()
+            && other.quantity() == order.quantity()
+            && other.is_emulated()
+            && other.emulation_trigger().is_some()
+            && !other.is_post_only()
+            && !other.is_reduce_only()
+            && !other.is_quote_quantity()
+            && other.time_in_force() == TimeInForce::Day
+            && order.time_in_force() == TimeInForce::Day
+            && other.account_id().is_none()
+            && other.venue_order_id().is_none()
+            && other.filled_qty().is_zero()
+            && other.exec_algorithm_id().is_none()
+            && other.exec_spawn_id().is_none(),
+        "local OCO sibling is not held or has conflicting ownership"
+    );
+
+    if let Some(list) = cache.order_list(&list_id) {
+        anyhow::ensure!(
+            list.strategy_id == order.strategy_id()
+                && list.instrument_id == order.instrument_id()
+                && list.len() == 2
+                && list.client_order_ids.contains(&own)
+                && list.client_order_ids.contains(&peer),
+            "local OCO list membership mismatch"
+        );
+    }
+    Ok(())
 }
 
 /// Explicit broker order policy; no implicit GTC-to-DAY translation.
@@ -1128,7 +1207,9 @@ pub(crate) mod tests {
         messages::execution::TradingCommand,
         msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
     };
-    use nautilus_execution::order_emulator::emulator::OrderEmulator;
+    use nautilus_execution::order_emulator::{
+        config::OrderEmulatorConfig, emulator::OrderEmulator,
+    };
     use nautilus_model::{
         accounts::AccountAny,
         data::QuoteTick,
@@ -1279,7 +1360,16 @@ pub(crate) mod tests {
         emulator.handle_submit_order(&command);
         let held = cache.borrow().order_owned(&key).unwrap();
         assert_eq!(held.status(), OrderStatus::Emulated);
-        assert!(resolve_local_release(&mut command, &held).is_err());
+        assert!(
+            resolve_local_release(
+                &mut command,
+                &held,
+                &cache.borrow(),
+                client,
+                Environment::Sandbox
+            )
+            .is_err()
+        );
         assert!(
             PreparedOrder::from_command("account", &command, &verified, &terms, 11.into(), 10)
                 .is_err()
@@ -1359,9 +1449,34 @@ pub(crate) mod tests {
         let mut wire = released.clone();
         let mut altered = released.clone();
         altered.order_init.quantity = Quantity::from(10);
-        assert!(resolve_local_release(&mut altered, &cached).is_err());
-        assert!(resolve_local_release(&mut wire, &held).is_err());
-        let release_id = resolve_local_release(&mut wire, &cached).unwrap();
+        assert!(
+            resolve_local_release(
+                &mut altered,
+                &cached,
+                &cache.borrow(),
+                client,
+                Environment::Sandbox
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_local_release(
+                &mut wire,
+                &held,
+                &cache.borrow(),
+                client,
+                Environment::Sandbox
+            )
+            .is_err()
+        );
+        let release_id = resolve_local_release(
+            &mut wire,
+            &cached,
+            &cache.borrow(),
+            client,
+            Environment::Sandbox,
+        )
+        .unwrap();
         let OrderEventAny::Released(release) = cached.last_event() else {
             panic!("missing emulator release");
         };
@@ -1387,14 +1502,235 @@ pub(crate) mod tests {
             assert_eq!(released.order_init.trigger_instrument_id, Some(id));
             let initialized = OrderAny::try_from(released.order_init.clone()).unwrap();
             let mut direct = released.clone();
-            assert!(resolve_local_release(&mut direct, &initialized).is_err());
-            assert!(resolve_local_release(&mut wire, &initialized).is_err());
+            assert!(
+                resolve_local_release(
+                    &mut direct,
+                    &initialized,
+                    &cache.borrow(),
+                    client,
+                    Environment::Sandbox
+                )
+                .is_err()
+            );
+            assert!(
+                resolve_local_release(
+                    &mut wire,
+                    &initialized,
+                    &cache.borrow(),
+                    client,
+                    Environment::Sandbox
+                )
+                .is_err()
+            );
             assert_eq!(body["orderType"], "ORDER_TYPE_LIMIT");
             assert_eq!(body["timeInForce"], "TIME_IN_FORCE_DAY");
             assert_eq!(prepared.native_price(), Some(Decimal::new(10025, 2)));
         } else {
             assert_eq!(body["orderType"], "ORDER_TYPE_MARKET");
             assert!(body.get("price").is_none());
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::live_cache(false, false, true, false)]
+    #[case::serialized(false, true, true, true)]
+    #[case::serialized_restart(true, true, true, true)]
+    #[case::restored(true, false, true, false)]
+    #[case::both_triggered(false, true, true, false)]
+    #[case::one_way_link(false, false, false, false)]
+    #[case::restored_one_way_link(true, false, false, false)]
+    fn local_oco_admits_only_one_released_leg(
+        #[case] restart: bool,
+        #[case] both: bool,
+        #[case] reciprocal: bool,
+        #[case] serialize: bool,
+    ) {
+        use nautilus_common::messages::execution::SubmitOrderList;
+        use nautilus_model::{
+            identifiers::{OrderListId, VenueOrderId},
+            orders::{OrderList, stubs::TestOrderEventStubs},
+        };
+
+        let (verified, terms) = fixture();
+        let id = terms.instrument;
+        let client = ClientId::from("TBANK");
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut cache = moex_cache(&verified, client);
+        let first = ClientOrderId::from("O-A");
+        let second = ClientOrderId::from("O-B");
+        let leg = |key, peer, price| {
+            OrderTestBuilder::new(OrderType::StopLimit)
+                .client_order_id(key)
+                .instrument_id(id)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(20))
+                .price(Price::from("101.25"))
+                .trigger_price(price)
+                .time_in_force(TimeInForce::Day)
+                .emulation_trigger(TriggerType::BidAsk)
+                .order_list_id(OrderListId::from("OL-1"))
+                .contingency_type(ContingencyType::Oco)
+                .linked_order_ids(vec![peer])
+                .build()
+        };
+        let orders = [
+            leg(first, second, Price::from("100.00")),
+            leg(
+                second,
+                if reciprocal {
+                    first
+                } else {
+                    ClientOrderId::from("O-C")
+                },
+                Price::from("101.00"),
+            ),
+        ];
+        let list = OrderList::from_orders(&orders, 0.into());
+        let command = SubmitOrderList::new(
+            orders[0].trader_id(),
+            Some(client),
+            orders[0].strategy_id(),
+            list.clone(),
+            orders.iter().map(|o| o.init_event().clone()).collect(),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            0.into(),
+            None,
+        );
+        cache.borrow_mut().add_order_list(list).unwrap();
+
+        for order in orders {
+            cache
+                .borrow_mut()
+                .add_order(order, None, Some(client), false)
+                .unwrap();
+        }
+        let policy = OrderEmulatorConfig::builder()
+            .serialize_oco_releases(serialize)
+            .build();
+        let mut emulator = OrderEmulator::with_config(clock.clone(), cache.clone(), policy.clone());
+        emulator.execute(TradingCommand::SubmitOrderList(command));
+
+        if restart {
+            emulator.on_dispose();
+            let restored = moex_cache(&verified, client);
+
+            for key in [first, second] {
+                let held = cache.borrow().order_owned(&key).unwrap();
+                let order = OrderAny::from_events(held.events_ref().to_vec()).unwrap();
+                restored
+                    .borrow_mut()
+                    .add_order(order, None, Some(client), false)
+                    .unwrap();
+            }
+            cache = restored;
+            emulator = OrderEmulator::with_config(clock.clone(), cache.clone(), policy.clone());
+            emulator.on_start().unwrap();
+        }
+        let (handler, execution) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let risk = Rc::new(RefCell::new(RiskEngine::new(
+            RiskEngineConfig::default(),
+            portfolio,
+            clock.clone(),
+            cache.clone(),
+        )));
+        RiskEngine::register_msgbus_handlers(&risk);
+        let tick = QuoteTick::new(
+            id,
+            Price::from("99.90"),
+            Price::from(if both { "101.00" } else { "100.00" }),
+            Quantity::from(50),
+            Quantity::from(50),
+            10.into(),
+            10.into(),
+        );
+        cache.borrow_mut().add_quote(tick).unwrap();
+        emulator.on_quote_tick(tick);
+        let commands = execution.get_messages();
+        assert_eq!(commands.len(), if both && !serialize { 2 } else { 1 });
+
+        for cmd in commands {
+            let TradingCommand::SubmitOrder(mut wire) = cmd else {
+                panic!("expected a released order")
+            };
+            let mut cached = cache.borrow().order_owned(&wire.client_order_id).unwrap();
+            let resolve = |cmd: &mut SubmitOrder, client, env| {
+                resolve_local_release(cmd, &cached, &cache.borrow(), client, env)
+            };
+            assert!(resolve(&mut wire.clone(), client, Environment::Production).is_err());
+            assert!(
+                resolve(
+                    &mut wire.clone(),
+                    ClientId::from("OTHER"),
+                    Environment::Sandbox
+                )
+                .is_err()
+            );
+            let mut altered = wire.clone();
+            altered.order_init.linked_order_ids = None;
+            assert!(resolve(&mut altered, client, Environment::Sandbox).is_err());
+            let result = resolve(&mut wire, client, Environment::Sandbox);
+
+            if (both && !serialize) || !reciprocal {
+                assert!(result.is_err());
+                continue;
+            }
+            assert!(result.unwrap().is_some());
+            assert_eq!(wire.client_order_id, first);
+            assert_eq!(cached.contingency_type(), Some(ContingencyType::Oco));
+            let prepared =
+                PreparedOrder::from_command("account", &wire, &verified, &terms, 11.into(), 10)
+                    .unwrap();
+            assert_eq!(prepared.request_body().unwrap()["quantity"], "2");
+            let submitted = TestOrderEventStubs::submitted(&cached, account);
+            cache.borrow_mut().update_order(&submitted).unwrap();
+            let accepted =
+                TestOrderEventStubs::accepted(&cached, account, VenueOrderId::from("V-1"));
+            cache.borrow_mut().update_order(&accepted).unwrap();
+            emulator.on_quote_tick(tick);
+            assert_eq!(execution.get_messages().len(), 1);
+            cached = cache.borrow().order_owned(&first).unwrap();
+            let instrument =
+                crate::live_instruments::spot_instrument(&verified, Currency::from("RUB"), None)
+                    .unwrap();
+            let fill = TestOrderEventStubs::filled(
+                &cached,
+                &instrument,
+                None,
+                None,
+                Some(Price::from("100.00")),
+                Some(Quantity::from(10)),
+                None,
+                None,
+                None,
+                Some(account),
+            );
+            cache.borrow_mut().update_order(&fill).unwrap();
+
+            if restart && serialize {
+                // Restart before OrderManager receives the partial fill.
+                emulator.on_dispose();
+                emulator = OrderEmulator::with_config(clock.clone(), cache.clone(), policy.clone());
+                emulator.on_start().unwrap();
+            } else {
+                emulator.on_event(&fill);
+            }
+            assert_eq!(
+                cache.borrow().order(&first).unwrap().status(),
+                OrderStatus::PartiallyFilled
+            );
+            assert_eq!(
+                cache.borrow().order(&second).unwrap().status(),
+                OrderStatus::Canceled
+            );
         }
     }
 

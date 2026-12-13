@@ -282,6 +282,8 @@ class BacktestEngineConfig:
     @property
     def risk_engine(self) -> risk.RiskEngineConfig | None: ...
     @property
+    def emulator(self) -> execution.OrderEmulatorConfig | None: ...
+    @property
     def exec_engine(self) -> execution.ExecutionEngineConfig | None: ...
     @property
     def portfolio(self) -> portfolio.PortfolioConfig | None: ...
@@ -315,6 +317,7 @@ class BacktestEngineConfig:
         controller: trading.ImportableControllerConfig | None = None,
         streaming: persistence.StreamingConfig | None = None,
         catalogs: typing.Sequence[persistence.DataCatalogConfig] | None = None,
+        emulator: execution.OrderEmulatorConfig | None = None,
     ) -> BacktestEngineConfig: ...
 
 @typing.final

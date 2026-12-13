@@ -28,6 +28,11 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct OrderEmulatorConfig {
     /// If debug mode is active (will provide extra debug logging).
+    #[serde(default)]
     #[builder(default)]
     pub debug: bool,
+    /// Hold local OCO siblings while one member is released or at the venue.
+    #[serde(default)]
+    #[builder(default)]
+    pub serialize_oco_releases: bool,
 }

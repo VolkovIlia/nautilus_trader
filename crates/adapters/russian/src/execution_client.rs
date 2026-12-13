@@ -1179,7 +1179,13 @@ impl ExecutionClient for TBankReconciliationClient {
             anyhow::ensure!(balances.len() == 1, "one native RUB wallet required");
             let local_cash = *balances.values().next().context("native balance absent")?;
             let order = cache.try_order_owned(&cmd.client_order_id)?;
-            let release_id = crate::orders::resolve_local_release(&mut cmd, &order)?;
+            let release_id = crate::orders::resolve_local_release(
+                &mut cmd,
+                &order,
+                &cache,
+                self.id,
+                owner.environment(),
+            )?;
             anyhow::ensure!(
                 matches!(
                     order.status(),
