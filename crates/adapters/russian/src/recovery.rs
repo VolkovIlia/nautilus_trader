@@ -9,7 +9,7 @@ use nautilus_common::cache::Cache;
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    enums::{AccountType, OrderSide, OrderStatus},
+    enums::{AccountType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{AccountState, OrderEventAny, OrderFilled},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, TraderId,
@@ -320,6 +320,27 @@ pub(crate) fn verify_buy_reservation(
     buys: &[(UUID4, i128)],
     blocked_nanos: i128,
 ) -> anyhow::Result<Option<BuyReservationEvidence>> {
+    let notional = verify_aggregate_buy_reservation(buys, blocked_nanos)?;
+    match buys {
+        [] => Ok(None),
+        [(request_id, remaining)] => Ok(Some(BuyReservationEvidence {
+            request_id: *request_id,
+            observed_blocked_nanos: blocked_nanos,
+            remaining_limit_notional_nanos: *remaining,
+            unexplained_nanos: blocked_nanos - notional,
+        })),
+        _ => anyhow::bail!(
+            "aggregate cash reserve cannot be uniquely attributed to multiple active buys"
+        ),
+    }
+}
+
+/// A pooled broker reserve can prove total coverage, never the individual
+/// allocation or commission. Return the checked remaining limit notional.
+pub(crate) fn verify_aggregate_buy_reservation(
+    buys: &[(UUID4, i128)],
+    blocked_nanos: i128,
+) -> anyhow::Result<i128> {
     anyhow::ensure!(blocked_nanos >= 0, "negative broker cash reservation");
     let mut ids = HashSet::with_capacity(buys.len());
     let mut notional = 0_i128;
@@ -334,32 +355,15 @@ pub(crate) fn verify_buy_reservation(
             .context("buy reservation total overflow")?;
     }
 
-    match buys {
-        [] => {
-            anyhow::ensure!(
-                blocked_nanos == 0,
-                "blocked cash without a retained active buy"
-            );
-            Ok(None)
-        }
-        [(request_id, remaining)] => {
-            // A conservative cash-only limit recovery cannot certify a reserve
-            // below its remaining limit notional. Excess is not fee authority.
-            anyhow::ensure!(
-                blocked_nanos >= notional,
-                "observed cash reserve below remaining buy limit notional"
-            );
-            Ok(Some(BuyReservationEvidence {
-                request_id: *request_id,
-                observed_blocked_nanos: blocked_nanos,
-                remaining_limit_notional_nanos: *remaining,
-                unexplained_nanos: blocked_nanos - notional,
-            }))
-        }
-        _ => anyhow::bail!(
-            "aggregate cash reserve cannot be uniquely attributed to multiple active buys"
-        ),
-    }
+    anyhow::ensure!(
+        !buys.is_empty() || blocked_nanos == 0,
+        "blocked cash without a retained active buy"
+    );
+    anyhow::ensure!(
+        blocked_nanos >= notional,
+        "observed cash reserve below remaining buy limit notional"
+    );
+    Ok(notional)
 }
 
 /// Verify active orders and aggregate native exposure against an independently
@@ -382,34 +386,8 @@ pub(crate) fn verify_native_active_recovery(
     // Active and terminal recovery must inspect exactly the same owned
     // account scope. Validate ownership even when a broker order has no fills.
     let snapshots = capture_retained_orders(journal, cache, account_id, trader, client_id, None)?;
-    journal.verify_private_recovery_inventory()?;
-    for (id, order) in snapshots {
-        let intent = journal
-            .order(id)
-            .context("missing retained recovery intent")?;
-        let obs = journal
-            .latest(id)
-            .context("missing retained recovery observation")?;
-        let order_id = intent.client_order_id();
-
-        if obs.status.is_terminal() {
-            verify_order_applied_with_cache(journal, cache, account_id, trader, id, &order)?;
-        } else {
-            let report = order_report(account_id, intent, obs)?;
-            let instrument = verified
-                .iter()
-                .find(|v| {
-                    v.manifest.mapping.instrument == intent.instrument()
-                        && v.manifest.mapping.uid == intent.uid()
-                })
-                .context("unverified active native instrument")?;
-            let facts = owner.retained_execution_facts(id, instrument)?;
-            anyhow::ensure!(
-                verify_active_fact_prefix(&order, trader, &report, &facts)?,
-                "active broker order {order_id} is not fully reflected in native cache"
-            );
-        }
-    }
+    RecoveryFeeEvidence::capture(cache, account_id, &snapshots)?
+        .verify_active_snapshots(owner, account_id, trader, &snapshots, verified)?;
     let positions = sandbox_position_quantities(journal, cache, account_id, trader)?;
     broker.verify_positions(&positions)?;
     Ok(())
@@ -807,6 +785,107 @@ impl RecoveryFeeEvidence {
         })
     }
 
+    pub(crate) fn verify_active_snapshots(
+        &self,
+        owner: &crate::execution::SandboxOrderClient,
+        account_id: AccountId,
+        trader: TraderId,
+        snapshots: &[(UUID4, OrderAny)],
+        verified: &[crate::provider::VerifiedInstrument],
+    ) -> anyhow::Result<()> {
+        let journal = owner.journal();
+        let mut ids: HashSet<_> = journal.requests().into_iter().collect();
+        journal.verify_private_recovery_inventory()?;
+
+        for &(id, ref order) in snapshots {
+            anyhow::ensure!(ids.remove(&id), "unknown or duplicate retained order");
+            let intent = journal
+                .order(id)
+                .context("missing retained recovery intent")?;
+            let obs = journal
+                .latest(id)
+                .context("missing retained recovery observation")?;
+            let order_id = intent.client_order_id();
+
+            if obs.status.is_terminal() {
+                self.verify_order_applied(journal, account_id, trader, id, order)?;
+            } else {
+                let report = order_report(account_id, intent, obs)?;
+                let instrument = verified
+                    .iter()
+                    .find(|v| {
+                        v.manifest.mapping.instrument == intent.instrument()
+                            && v.manifest.mapping.uid == intent.uid()
+                    })
+                    .context("unverified active native instrument")?;
+                let facts = owner.retained_execution_facts(id, instrument)?;
+                anyhow::ensure!(
+                    verify_active_fact_prefix(order, trader, &report, &facts)?,
+                    "active broker order {order_id} is not fully reflected in native cache"
+                );
+            }
+        }
+        anyhow::ensure!(ids.is_empty(), "missing native order snapshot");
+        Ok(())
+    }
+
+    pub(crate) fn working_limits(
+        &self,
+        owner: &crate::execution::SandboxOrderClient,
+        account: AccountId,
+        trader: TraderId,
+        snapshots: &[(UUID4, OrderAny)],
+        verified: &[crate::provider::VerifiedInstrument],
+        next: InstrumentId,
+    ) -> anyhow::Result<HashSet<String>> {
+        let journal = owner.journal();
+        let pending = journal.pending();
+        if pending.is_empty() {
+            self.verify_applied(journal, account, trader, snapshots)?;
+            return Ok(HashSet::new());
+        }
+        anyhow::ensure!(
+            owner.environment() == crate::tbank::Environment::Sandbox
+                && journal.production_instrument().is_none()
+                && journal.unconfirmed_replacement().is_none()
+                && pending.len() < crate::automatic_recovery::MAX_PENDING_ORDERS,
+            "concurrent cash admission unavailable"
+        );
+        self.verify_active_snapshots(owner, account, trader, snapshots, verified)?;
+        let mut instruments = HashSet::from([next]);
+        let mut working = HashSet::new();
+
+        for (id, order) in snapshots {
+            let obs = journal.latest(*id).context("missing working order")?;
+            if !obs.status.is_terminal() {
+                anyhow::ensure!(
+                    obs.status == crate::orders::BrokerOrderStatus::New
+                        && obs.lots_executed == 0
+                        && obs
+                            .actual_commission
+                            .is_none_or(|fee| fee.amount_nanos == 0)
+                        && journal
+                            .private_state(&obs.venue_order_id)
+                            .is_none_or(|state| state.status == obs.status && state.executed == 0)
+                        && !journal.cancellation_requested(*id)
+                        && journal
+                            .order(*id)
+                            .is_some_and(|intent| intent.release_submission().is_none())
+                        && standalone_day_limit(order)
+                        && instruments.insert(order.instrument_id()),
+                    "working orders must be independent unfilled DAY limits on distinct instruments"
+                );
+                working.insert(id.to_string());
+            }
+        }
+        anyhow::ensure!(
+            working.len() == pending.len()
+                && pending.iter().all(|id| working.contains(&id.to_string())),
+            "working order inventory changed"
+        );
+        Ok(working)
+    }
+
     pub(crate) fn verify_applied(
         &self,
         journal: &OrderJournal,
@@ -826,6 +905,16 @@ impl RecoveryFeeEvidence {
         }
         Ok(())
     }
+}
+
+pub(crate) fn standalone_day_limit(order: &OrderAny) -> bool {
+    order.order_type() == OrderType::Limit
+        && order.time_in_force() == TimeInForce::Day
+        && order.contingency_type().is_none()
+        && order.order_list_id().is_none()
+        && order.parent_order_id().is_none()
+        && order.linked_order_ids().is_none()
+        && order.emulation_trigger().is_none()
 }
 
 pub(crate) fn verify_order_report_identity(
@@ -1087,7 +1176,7 @@ fn verify_order_applied_with(
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
-        enums::{LiquiditySide, OrderType},
+        enums::LiquiditySide,
         identifiers::{ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
         types::{Currency, Price},
     };
@@ -1321,6 +1410,161 @@ mod tests {
         );
         account.set_calculate_account_state(true);
         assert!(cash_refresh_event(&account, make_balance("90"), 11_u64.into()).is_err());
+    }
+
+    #[rstest::rstest]
+    fn aggregate_reservation_is_checked_without_attribution() {
+        let a = UUID4::new();
+        let b = UUID4::new();
+        let buys = [(a, 100), (b, 51)];
+        assert_eq!(verify_aggregate_buy_reservation(&buys, 151).unwrap(), 151);
+        assert_eq!(verify_aggregate_buy_reservation(&buys, 154).unwrap(), 151);
+        assert!(verify_aggregate_buy_reservation(&buys, 150).is_err());
+        assert!(verify_aggregate_buy_reservation(&[(a, 100), (a, 51)], 151).is_err());
+        assert!(verify_aggregate_buy_reservation(&[(a, i128::MAX), (b, 1)], i128::MAX).is_err());
+        assert!(verify_aggregate_buy_reservation(&[(a, 100), (b, -1)], 100).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::confirmed(true, false)]
+    #[case::lost_ack(false, false)]
+    #[case::pending_cancel(true, true)]
+    fn working_limits_require_all_native_acceptances_after_restart(
+        #[case] acknowledged: bool,
+        #[case] cancel: bool,
+    ) {
+        use nautilus_model::orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs};
+        use rust_decimal::Decimal;
+
+        use crate::orders::{
+            BrokerOrderObservation, BrokerOrderStatus, OrderInstruction, PreparedOrder,
+            tests::{fixture, prepared},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("working.jsonl");
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let trader = TraderId::from("TRADER-001");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let (first, _) = fixture();
+        let (mut second, mut terms) = fixture();
+        terms.instrument = "SECOND.MOEX".parse().unwrap();
+        second.manifest.mapping.instrument = terms.instrument;
+        second.manifest.mapping.uid = "second-uid".into();
+        second.manifest.position_uid = "second-pos".into();
+        second.manifest.ticker = "SECOND".into();
+        let other = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("second"),
+            &second,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::new(10025, 2)),
+            11_u64.into(),
+            5,
+        )
+        .unwrap();
+        let mut snapshots = Vec::new();
+        let mut cache = Cache::default();
+        let client = ClientId::from("TBANK");
+
+        for (index, intent) in [prepared(), other].into_iter().enumerate() {
+            let id = intent.request_id();
+            let venue = format!("V{index}");
+            let mut native = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(trader)
+                .instrument_id(intent.instrument())
+                .client_order_id(intent.client_order_id())
+                .time_in_force(TimeInForce::Day)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(20))
+                .price(Price::from("100.25"))
+                .build();
+            native
+                .apply(TestOrderEventStubs::submitted(&native, account))
+                .unwrap();
+            journal.admit_submit(intent).unwrap();
+            if index == 0 || acknowledged {
+                journal
+                    .observe(BrokerOrderObservation {
+                        request_id: id,
+                        venue_order_id: venue.clone(),
+                        status: BrokerOrderStatus::New,
+                        lots_requested: 2,
+                        lots_executed: 0,
+                        actual_commission: None,
+                        stages: vec![],
+                        observed_at: 13.into(),
+                        order_date: Some(12.into()),
+                    })
+                    .unwrap();
+                native
+                    .apply(TestOrderEventStubs::accepted(
+                        &native,
+                        account,
+                        VenueOrderId::from(venue.as_str()),
+                    ))
+                    .unwrap();
+            }
+            cache
+                .add_order(native.clone(), None, Some(client), false)
+                .unwrap();
+            snapshots.push((id, native));
+        }
+
+        if cancel {
+            journal
+                .admit_cancel(UUID4::new(), snapshots[0].0, 20.into())
+                .unwrap();
+        }
+        drop(journal);
+        let owner = crate::execution::SandboxOrderClient::reopen(
+            &path,
+            "account",
+            "test-token".to_owned().into(),
+            1,
+        )
+        .unwrap();
+        let instruments = [first, second];
+        let evidence = RecoveryFeeEvidence::capture(&cache, account, &snapshots).unwrap();
+        let check = |orders: &[(UUID4, OrderAny)], next| {
+            evidence.working_limits(&owner, account, trader, orders, &instruments, next)
+        };
+        let next = "NEXT.MOEX".parse().unwrap();
+        assert!(check(&snapshots[..1], next).is_err());
+        assert!(check(&snapshots, snapshots[0].1.instrument_id()).is_err());
+        assert!(check(&[snapshots[0].clone(), snapshots[0].clone()], next).is_err());
+        let result = check(&snapshots, next);
+
+        if acknowledged && !cancel {
+            assert_eq!(
+                result.unwrap(),
+                snapshots.iter().map(|(id, _)| id.to_string()).collect()
+            );
+            let retained =
+                capture_retained_orders(owner.journal(), &cache, account, trader, client, None)
+                    .unwrap();
+            assert_eq!(check(&retained, next).unwrap().len(), 2);
+            let balance = AccountBalance::new(
+                Money::from("5000 RUB"),
+                Money::from("4010 RUB"),
+                Money::from("990 RUB"),
+            );
+            let cut = crate::automatic_recovery::CashCut::capture(owner.journal(), balance);
+            assert!(cut.current(owner.journal(), &balance));
+            let stale = AccountBalance::new(
+                Money::from("5000 RUB"),
+                Money::from("2005 RUB"),
+                Money::from("2995 RUB"),
+            );
+            assert!(!cut.current(owner.journal(), &stale));
+            assert_eq!(owner.journal().active_execution_venues().unwrap().len(), 2);
+        } else {
+            assert!(result.is_err());
+        }
     }
 
     #[rstest::rstest]

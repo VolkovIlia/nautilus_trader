@@ -43,6 +43,49 @@ fn now() -> UnixNanos {
     get_atomic_clock_realtime().get_time_ns()
 }
 
+fn native_total_nanos(native_balance: AccountBalance) -> anyhow::Result<i128> {
+    use rust_decimal::{Decimal, prelude::ToPrimitive};
+
+    let nanos = native_balance
+        .total
+        .as_decimal()
+        .checked_mul(Decimal::from(1_000_000_000))
+        .context("native balance exceeds nanounit range")?;
+    anyhow::ensure!(
+        nanos.fract().is_zero(),
+        "native balance has sub-nanounit precision"
+    );
+    nanos
+        .to_i128()
+        .context("native balance cannot be expressed as nanounits")
+}
+
+pub(crate) fn verify_working_wallet(
+    order: &PreparedOrder,
+    observation: &crate::accounts::AccountObservation,
+    native: AccountBalance,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        observation.account == order.account()
+            && observation.recovery_cash_balance(native_total_nanos(native)?)? == native,
+        "working broker wallet differs from native cash"
+    );
+
+    if order.side() == OrderSide::Sell {
+        let units = order.native_units(order.lots())?;
+        anyhow::ensure!(
+            observation
+                .holdings
+                .iter()
+                .any(|holding| holding.instrument == order.instrument()
+                    && holding.uid == order.uid()
+                    && holding.unblocked >= units),
+            "sale exceeds unblocked securities"
+        );
+    }
+    Ok(())
+}
+
 fn production_order_query_date(
     broker_date: Option<UnixNanos>,
     prepared_at: UnixNanos,
@@ -700,14 +743,13 @@ impl SandboxOrderClient {
                 .get(&execution.instrument_id)
                 .context("history instrument missing")?;
             let production = self.client.environment() == Environment::Production;
-            let retained_active = production
-                && raw["orderRequestId"].as_str().is_some_and(|request| {
-                    active.contains(request)
-                        && self
-                            .journal
-                            .request_for_venue(&execution.operation_id)
-                            .is_some_and(|id| id.to_string() == request)
-                });
+            let retained_active = raw["orderRequestId"].as_str().is_some_and(|request| {
+                active.contains(request)
+                    && self
+                        .journal
+                        .request_for_venue(&execution.operation_id)
+                        .is_some_and(|id| id.to_string() == request)
+            });
             let order = crate::history_recovery::verify_order(
                 execution,
                 instrument,
@@ -825,7 +867,7 @@ impl SandboxOrderClient {
         Ok((balance, at))
     }
 
-    pub(crate) async fn refresh_production_active_cash(
+    pub(crate) async fn refresh_active_cash(
         &mut self,
         verified: &[crate::provider::VerifiedInstrument],
         financial_source: FinancialSource,
@@ -834,23 +876,20 @@ impl SandboxOrderClient {
         max_age_ns: u64,
         max_pages: usize,
     ) -> anyhow::Result<(AccountBalance, UnixNanos)> {
-        use rust_decimal::{Decimal, prelude::ToPrimitive};
-
-        anyhow::ensure!(
-            self.client.environment() == Environment::Production,
-            "production account required"
-        );
+        let production = self.environment() == Environment::Production;
         let active = self.journal.active_execution_venues()?;
         anyhow::ensure!(
-            active.len() == 1,
-            "production cash refresh requires one known active order"
+            !active.is_empty()
+                && (!production || active.len() == 1)
+                && active.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS,
+            "unsupported active order count for cash refresh"
         );
         let partial = self.journal.pending().iter().any(|id| {
             self.journal
                 .latest(*id)
                 .is_some_and(|observation| observation.lots_executed > 0)
         });
-        let expected = if partial {
+        let expected = if partial || !production {
             let mut facts = Vec::new();
 
             for id in self.journal.requests() {
@@ -874,18 +913,7 @@ impl SandboxOrderClient {
             );
             history.cash_nanos
         } else {
-            let nanos = native_balance
-                .total
-                .as_decimal()
-                .checked_mul(Decimal::from(1_000_000_000))
-                .context("native balance exceeds nanounit range")?;
-            anyhow::ensure!(
-                nanos.fract().is_zero(),
-                "native balance has sub-nanounit precision"
-            );
-            nanos
-                .to_i128()
-                .context("native balance cannot be expressed as nanounits")?
+            native_total_nanos(native_balance)?
         };
         let observation = self
             .verify_active_recovery_inventory(verified, financial_source, max_age_ns)
@@ -1070,7 +1098,9 @@ impl SandboxOrderClient {
                 .context("blocked cash overflow")
         })?;
 
-        if let Some(evidence) = crate::recovery::verify_buy_reservation(&buys, blocked)? {
+        if buys.len() > 1 && self.environment() == Environment::Sandbox {
+            crate::recovery::verify_aggregate_buy_reservation(&buys, blocked)?;
+        } else if let Some(evidence) = crate::recovery::verify_buy_reservation(&buys, blocked)? {
             log::debug!(
                 "Scoped buy reservation {}: observed={} remaining_notional={} unexplained={}",
                 evidence.request_id,
@@ -1094,7 +1124,7 @@ impl SandboxOrderClient {
         max_age_ns: u64,
     ) -> anyhow::Result<BrokerOrderObservation> {
         let order = self
-            .prepare_cash_command(command, manifest, book, max_age_ns)
+            .prepare_cash_command(command, manifest, book, max_age_ns, &HashSet::new())
             .await?;
         self.submit(order, max_age_ns).await
     }
@@ -1105,6 +1135,7 @@ impl SandboxOrderClient {
         manifest: &crate::provider::InstrumentManifest,
         book: &TermsBook,
         max_age_ns: u64,
+        working: &HashSet<String>,
     ) -> anyhow::Result<PreparedOrder> {
         use nautilus_model::financial::QuoteConvention;
 
@@ -1116,14 +1147,27 @@ impl SandboxOrderClient {
                 .is_none(),
             "existing submission must be recovered"
         );
-        anyhow::ensure!(
-            self.journal.requests().iter().all(|id| self
+
+        for id in self.journal.requests() {
+            let obs = self
                 .journal
-                .latest(*id)
-                .is_some_and(|o| o.status.is_terminal()
-                    && (o.lots_executed == 0 || self.journal.matched_costs(*id).is_some()))),
-            "unresolved execution costs block new admission"
-        );
+                .latest(id)
+                .context("unknown retained order outcome")?;
+
+            if obs.status.is_terminal() {
+                anyhow::ensure!(
+                    obs.lots_executed == 0 || self.journal.matched_costs(id).is_some(),
+                    "unresolved execution costs block new admission"
+                );
+            } else {
+                anyhow::ensure!(
+                    working.contains(&id.to_string())
+                        && obs.status == crate::orders::BrokerOrderStatus::New
+                        && obs.lots_executed == 0,
+                    "unconfirmed or partially filled order blocks new admission"
+                );
+            }
+        }
         let production_bond = self.client.environment() == Environment::Production
             && manifest.family == InstrumentFamily::Bond;
         anyhow::ensure!(
@@ -1134,12 +1178,19 @@ impl SandboxOrderClient {
             "unsupported cash order instrument"
         );
         anyhow::ensure!(
-            self.journal.pending().is_empty(),
+            (working.is_empty() || self.environment() == Environment::Sandbox)
+                && self
+                    .journal
+                    .pending()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<HashSet<_>>()
+                    == *working,
             "unresolved retained order blocks new admission"
         );
         anyhow::ensure!(
-            self.active_requests().await?.is_empty(),
-            "active broker orders block new admission"
+            self.active_requests().await? == *working,
+            "unexpected active broker orders during admission"
         );
         let access = self.account_access().await?;
         anyhow::ensure!(access.full_access, "sandbox account lacks full access");
@@ -1168,15 +1219,15 @@ impl SandboxOrderClient {
             order = order.with_production_bond_nominal(verified.production_bond_nominal()?)?;
         }
 
-        if self.client.environment() == Environment::Production {
+        if self.client.environment() == Environment::Production || !working.is_empty() {
             anyhow::ensure!(
                 order.instruction() == crate::orders::OrderInstruction::LimitDay,
-                "production requires a day limit order"
+                "cash admission requires a day limit order"
             );
         }
         crate::risk::check_own_lots(&self.client, &order, terms.money.currency).await?;
         anyhow::ensure!(
-            self.active_requests().await?.is_empty(),
+            self.active_requests().await? == *working,
             "active broker inventory changed during admission"
         );
         Ok(order)
@@ -1246,20 +1297,31 @@ impl SandboxOrderClient {
         Ok(())
     }
 
-    pub(crate) async fn verify_production_buy_cost(
+    pub(crate) async fn verify_cash_buy_cost(
         &self,
         order: &PreparedOrder,
         available: Money,
     ) -> anyhow::Result<()> {
-        if self.client.environment() == Environment::Production && order.side() == OrderSide::Buy {
+        if order.side() == OrderSide::Buy {
             let estimate = self
                 .client
-                .production_order_estimate(order, crate::risk::OrderFunding::OwnFunds, order.lots())
+                .cash_order_estimate(order, crate::risk::OrderFunding::OwnFunds, order.lots())
                 .await?;
             anyhow::ensure!(
                 estimate.estimated_cash_movement <= available,
                 "purchase including commission exceeds own cash"
             );
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn verify_production_buy_cost(
+        &self,
+        order: &PreparedOrder,
+        available: Money,
+    ) -> anyhow::Result<()> {
+        if self.environment() == Environment::Production {
+            self.verify_cash_buy_cost(order, available).await?;
         }
         Ok(())
     }

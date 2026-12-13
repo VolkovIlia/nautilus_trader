@@ -1078,6 +1078,65 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn concurrent_wallet_rejects_reallocated_cash_and_blocked_title() {
+        use nautilus_core::UUID4;
+        use nautilus_model::{enums::OrderSide, identifiers::ClientOrderId};
+
+        use crate::{
+            execution::verify_working_wallet,
+            orders::{
+                OrderInstruction, PreparedOrder,
+                tests::{fixture, prepared},
+            },
+        };
+
+        let mut wallet = decode(
+            "account",
+            json!({"accountId":"account","money":[{"currency":"rub","units":"100"}],
+            "blocked":[{"currency":"rub","units":"25"}]}),
+            json!({"accountId":"account"}),
+            &[],
+            (window(1, 2), window(2, 3)),
+        )
+        .unwrap();
+        let native = wallet.recovery_cash_balance(125_000_000_000).unwrap();
+        verify_working_wallet(&prepared(), &wallet, native).unwrap();
+        wallet.money[0].amount_nanos -= 10_000_000;
+        wallet.blocked_money[0].amount_nanos += 10_000_000;
+        assert!(verify_working_wallet(&prepared(), &wallet, native).is_err());
+        let current = wallet.recovery_cash_balance(125_000_000_000).unwrap();
+        let (instrument, terms) = fixture();
+        let sale = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("sale"),
+            &instrument,
+            &terms,
+            OrderSide::Sell,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::new(10025, 2)),
+            11_u64.into(),
+            5,
+        )
+        .unwrap();
+        assert!(verify_working_wallet(&sale, &wallet, current).is_err());
+        wallet.holdings.push(Holding {
+            instrument: sale.instrument(),
+            uid: sale.uid().to_owned(),
+            position_uid: "pos".into(),
+            terms_id: "terms".into(),
+            unblocked: 10,
+            blocked: 10,
+            quantity: 20,
+        });
+        assert!(verify_working_wallet(&sale, &wallet, current).is_err());
+        wallet.holdings[0].blocked = 0;
+        wallet.holdings[0].unblocked = 20;
+        verify_working_wallet(&sale, &wallet, current).unwrap();
+    }
+
+    #[rstest::rstest]
     fn sandbox_rub_portfolio_reservation_is_monetary() {
         let positions = json!({"accountId":"a","money":[{"currency":"rub","units":"100"}],
             "blocked":[{"currency":"rub","units":"25","nano":500_000_000}]});

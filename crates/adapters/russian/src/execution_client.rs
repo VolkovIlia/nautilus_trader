@@ -1377,7 +1377,7 @@ impl ExecutionClient for TBankReconciliationClient {
             .financial_source
             .context("financial source unavailable")?;
         let bracket_entry = cmd.order_init.contingency_type == Some(ContingencyType::Oto);
-        let (local_positions, prior_orders, local_cash, fee_evidence, admission) = {
+        let (local_positions, prior_orders, local_cash, fee_evidence, admission, working) = {
             let owner = self
                 .inner
                 .try_lock()
@@ -1388,10 +1388,7 @@ impl ExecutionClient for TBankReconciliationClient {
             let native = cache
                 .account(&self.account)
                 .context("native account not initialized")?;
-            crate::recovery::verify_reported_cash_account(&native)?;
-            let balances = native.balances();
-            anyhow::ensure!(balances.len() == 1, "one native RUB wallet required");
-            let local_cash = *balances.values().next().context("native balance absent")?;
+            let local_cash = crate::recovery::reported_rub_balance(&native)?;
             let order = cache.try_order_owned(&cmd.client_order_id)?;
             anyhow::ensure!(
                 matches!(
@@ -1439,13 +1436,39 @@ impl ExecutionClient for TBankReconciliationClient {
             financial_source.verify_membership(owner.journal())?;
             let fee_evidence =
                 crate::recovery::RecoveryFeeEvidence::capture(&cache, self.account, &prior_orders)?;
-            fee_evidence.verify_applied(
-                owner.journal(),
+            let working = fee_evidence.working_limits(
+                &owner,
                 self.account,
                 mode.trader,
                 &prior_orders,
+                &self.instruments,
+                cmd.instrument_id,
             )?;
-            (positions, prior_orders, local_cash, fee_evidence, admission)
+
+            if working.is_empty() {
+                crate::recovery::verify_reported_cash_account(&native)?;
+            } else {
+                anyhow::ensure!(
+                    admission.release_id.is_none() && crate::recovery::standalone_day_limit(&order),
+                    "additional cash orders must be standalone DAY limits"
+                );
+                anyhow::ensure!(
+                    self.recovery_cash_cut
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("cash cut lock poisoned"))?
+                        .as_ref()
+                        .is_some_and(|cut| cut.current(owner.journal(), &local_cash)),
+                    "working order cash has not reached native account"
+                );
+            }
+            (
+                positions,
+                prior_orders,
+                local_cash,
+                fee_evidence,
+                admission,
+                working,
+            )
         };
         let trader = mode.trader;
         let manifest = self
@@ -1476,21 +1499,36 @@ impl ExecutionClient for TBankReconciliationClient {
                     let prepared=async{
                         anyhow::ensure!(health.is_healthy(),"private stream generation unavailable");
                         financial_source.verify_membership(owner.journal())?;
-                        fee_evidence.verify_applied(owner.journal(),account,trader,&prior_orders)?;
+                        let check_working = |owner: &crate::execution::SandboxOrderClient| -> anyhow::Result<()> {
+                            anyhow::ensure!(fee_evidence.working_limits(owner, account, trader, &prior_orders,
+                                &instruments, cmd.instrument_id)? == working, "working inventory changed");
+                            Ok(())
+                        };
+                        check_working(&owner)?;
                         owner.verify_no_stops().await?;
-                        let before=owner.account_observation(&instruments).await?;
-                        let left=owner.withdrawal_observation().await?;
-                        let order=owner.prepare_cash_command(&cmd,&manifest,&book,max_age).await?;
-                        let after=owner.account_observation(&instruments).await?;
-                        let right=owner.withdrawal_observation().await?;
-                        anyhow::ensure!(owner.active_requests().await?.is_empty(),"broker active inventory changed");
-                        owner.verify_no_stops().await?;
-                        let now=get_atomic_clock_realtime().get_time_ns();
-                        let broker_cash=crate::accounts::unencumbered_cash_balance(
-                            &before,&left,&after,&right,now,max_age)?;
-                        anyhow::ensure!(local_cash==broker_cash,"native and broker cash balances disagree");
-                        owner.verify_production_buy_cost(&order, broker_cash.free).await?;
-                        financial_source.verify_inventory(owner.journal(), &after, false)?;
+                        let (order, after) = if working.is_empty() {
+                            let before=owner.account_observation(&instruments).await?;
+                            let left=owner.withdrawal_observation().await?;
+                            let order=owner.prepare_cash_command(&cmd,&manifest,&book,max_age,&working).await?;
+                            let after=owner.account_observation(&instruments).await?;
+                            let right=owner.withdrawal_observation().await?;
+                            anyhow::ensure!(owner.active_requests().await?.is_empty(),"broker active inventory changed");
+                            owner.verify_no_stops().await?;
+                            let now=get_atomic_clock_realtime().get_time_ns();
+                            let broker_cash=crate::accounts::unencumbered_cash_balance(
+                                &before,&left,&after,&right,now,max_age)?;
+                            anyhow::ensure!(local_cash==broker_cash,"native and broker cash balances disagree");
+                            owner.verify_production_buy_cost(&order, broker_cash.free).await?;
+                            financial_source.verify_inventory(owner.journal(), &after, false)?;
+                            (order, after)
+                        } else {
+                            let order=owner.prepare_cash_command(&cmd,&manifest,&book,max_age,&working).await?;
+                            owner.verify_cash_buy_cost(&order, local_cash.free).await?;
+                            let after = owner.verify_active_recovery_inventory(&instruments,financial_source,max_age).await?;
+                            check_working(&owner)?;
+                            crate::execution::verify_working_wallet(&order, &after, local_cash)?;
+                            (order, after)
+                        };
                         after.verify_positions(&local_positions)?;
                         owner.verify_cash_session(&manifest.mapping,&order,bracket_entry || admission.release_id.is_some()).await?;
                         anyhow::ensure!(health.is_healthy(),"private stream generation lost during admission");

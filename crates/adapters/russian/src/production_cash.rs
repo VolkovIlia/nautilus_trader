@@ -539,8 +539,21 @@ impl TBankClient {
             self.environment() == Environment::Production,
             "production endpoint required"
         );
+        self.cash_order_estimate(order, funding, max_lots).await
+    }
+
+    pub(crate) async fn cash_order_estimate(
+        &self,
+        order: &PreparedOrder,
+        funding: OrderFunding,
+        max_lots: i64,
+    ) -> anyhow::Result<ProductionOrderPreview> {
+        let (service, method) = match self.environment() {
+            Environment::Sandbox => ("SandboxService", "GetSandboxOrderPrice"),
+            Environment::Production => ("OrdersService", "GetOrderPrice"),
+        };
         let body = order.request_body()?;
-        let quoted = self.post("OrdersService", "GetOrderPrice", json!({
+        let quoted = self.post(service, method, json!({
             "accountId": order.account(), "instrumentId": order.uid(),
             "price": order.cash_limit()?, "direction": body["direction"], "quantity": order.lots().to_string(),
         })).await?;

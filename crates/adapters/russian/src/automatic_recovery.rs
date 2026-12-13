@@ -38,7 +38,7 @@ use crate::{
     recovery,
 };
 
-const MAX_PENDING_ORDERS: usize = 128;
+pub(crate) const MAX_PENDING_ORDERS: usize = 128;
 const INTERVAL: Duration = Duration::from_secs(15);
 
 struct Busy(Arc<AtomicBool>);
@@ -148,6 +148,14 @@ impl CashCut {
         }
         recovery::native_recovery_inventory(journal, cache, account, trader, client)
             .is_ok_and(|native| native.cash == self.balance)
+    }
+
+    pub(crate) fn current(
+        &self,
+        journal: &crate::order_journal::OrderJournal,
+        native: &AccountBalance,
+    ) -> bool {
+        self.matches(&journal.requests(), &Self::pending_orders(journal), native)
     }
 
     fn matches(
@@ -406,15 +414,14 @@ impl AutoRecovery {
                             let pending = CashCut::pending_orders(owner.journal());
                             let synchronized = cash.lock().map_err(|_|anyhow::anyhow!("cash cut lock poisoned"))?
                                 .as_ref().is_some_and(|cut|cut.matches(&requests, &pending, &native_balance));
-                            if production && complete && !synchronized {
-                                for (other, cached) in &snapshots {
-                                    if other != id {
-                                        evidence.verify_order_applied(owner.journal(), account, trader, *other, cached)?;
-                                    }
-                                }
-                                let (balance, at) = owner.refresh_production_active_cash(
+                            if complete && !synchronized {
+                                evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments)?;
+                                let (balance, at) = owner.refresh_active_cash(
                                     &instruments, financial_source, &positions, native_balance, max_age, pages,
                                 ).await?;
+                                anyhow::ensure!(CashCut::pending_orders(owner.journal()) == pending,
+                                    "active orders changed during cash refresh");
+                                evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments)?;
                                 anyhow::ensure!(health.is_healthy(), "private generation changed during active cash refresh");
                                 if let Some(event) = recovery::cash_refresh_event(&native, balance, at)? {
                                     sender.send(ExecutionEvent::Account(event))

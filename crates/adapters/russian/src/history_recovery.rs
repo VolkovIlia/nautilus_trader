@@ -1163,6 +1163,8 @@ mod tests {
                 "price": money(10), "quantity": "1", "executionTime": "2026-01-03T10:00:00Z"}],
         });
         assert!(verify_order(&execution, &instrument, raw.clone(), true, false).is_err());
+        assert!(verify_order(&execution, &instrument, raw.clone(), false, false).is_err());
+        assert!(verify_order(&execution, &instrument, raw.clone(), false, true).is_ok());
         let confirmed = verify_order(&execution, &instrument, raw, true, true).unwrap();
         let baseline = ReconciledSpotHistory {
             bond_coupons: vec![],

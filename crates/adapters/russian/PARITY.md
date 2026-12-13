@@ -403,6 +403,31 @@ locally and depends on exclusive account control. Production still
 requires a configured profile, an allowed instrument and a DAY limit.
 Broker execution and restart of this specific cycle remain unverified.
 
+### Working limits across sandbox instruments
+
+Use the usual strategy order API for independent DAY limits on distinct
+shares and funds in one T-Bank sandbox cash account. Submit sequentially.
+Wait for acceptance and the reported account refresh before adding another
+order. The execution client serializes submissions. It does not queue a
+burst of commands or submit an atomic list.
+
+The recovery timer and restart reconciliation verify each retained request,
+its venue identity, execution facts, positions and wallet. The account
+reports a single RUB block. Its amount must cover the sum of remaining buy
+limit notionals. An excess stays blocked without being assigned to an order
+or recorded as commission. Sell blocks must match retained units by security.
+A new buy requires a broker price estimate including commission within free
+cash. A new sale requires unblocked units.
+
+An unresolved acknowledgement, cancellation, partial fill, missing fee,
+unrecognized order or changed wallet prevents further admission. The
+recovery budget of 128 pending orders is an upper bound. Large inventories
+can exceed the configured observation deadline. Replacements still require
+one working order. Linked and locally released orders, class accounts and
+production accounts do not use concurrent admission. Offline restart and
+wallet tests cover the checks. Broker acceptance under concurrent fills
+remains outstanding.
+
 ### Changing a working limit
 
 From a Python strategy use `self.modify_order(order.client_order_id, quantity=size)`

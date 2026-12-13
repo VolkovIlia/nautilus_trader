@@ -1382,16 +1382,17 @@ impl OrderJournal {
         result
     }
 
+    pub(crate) fn cancellation_requested(&self, request: UUID4) -> bool {
+        self.cancelled_targets.contains(&request)
+    }
+
     pub(crate) fn active_execution_venues(&self) -> anyhow::Result<HashSet<VenueOrderId>> {
-        if self.production_instrument.is_none() {
-            return Ok(HashSet::new());
-        }
         self.pending()
             .into_iter()
             .map(|request| {
                 let observation = self
                     .latest(request)
-                    .context("unknown production order outcome")?;
+                    .context("unknown retained order outcome")?;
                 Ok(VenueOrderId::new_checked(&observation.venue_order_id)?)
             })
             .collect()
