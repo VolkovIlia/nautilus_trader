@@ -828,7 +828,7 @@ impl RecoveryFeeEvidence {
     }
 }
 
-fn verify_order_report_identity(
+pub(crate) fn verify_order_report_identity(
     order: &OrderAny,
     trader: TraderId,
     report: &OrderStatusReport,

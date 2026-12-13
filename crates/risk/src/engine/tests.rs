@@ -294,3 +294,36 @@ fn test_dated_checkpoint_keeps_stricter_limits(
     assert!(engine.throttler_submit.try_reserve(98));
     assert!(!engine.throttler_submit.try_reserve(1));
 }
+
+#[rstest]
+fn test_mixed_modify_checkpoint_restores_both_budgets_atomically(mut engine: RiskEngine) {
+    assert!(engine.throttler_submit.try_reserve(1));
+    assert!(engine.throttler_modify.try_reserve(2));
+    assert!(engine.dated_checkpoint(1).is_err());
+    let saved = engine.dated_checkpoint_with_modifications(1, 2).unwrap();
+    engine.reset();
+    let submits = [UnixNanos::default()];
+    let changes = [UnixNanos::default(); 2];
+    let future = [UnixNanos::from(1); 2];
+    assert!(
+        engine
+            .restore_dated_checkpoint(Some(&saved), &submits)
+            .is_err()
+    );
+    assert!(
+        engine
+            .restore_dated_checkpoint_with_modifications(Some(&saved), &submits, &future)
+            .is_err()
+    );
+    assert_eq!(engine.throttler_submit.sent_count(), 0);
+    assert_eq!(engine.throttler_modify.sent_count(), 0);
+    engine
+        .restore_dated_checkpoint_with_modifications(Some(&saved), &submits, &changes)
+        .unwrap();
+    assert_eq!(engine.throttler_submit.sent_count(), 1);
+    assert_eq!(engine.throttler_modify.sent_count(), 2);
+    assert_eq!(
+        engine.dated_checkpoint_with_modifications(1, 2).unwrap(),
+        saved
+    );
+}

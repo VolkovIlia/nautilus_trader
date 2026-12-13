@@ -317,8 +317,9 @@ Only future fills trigger new callbacks.
 
 Version 2 saves order and order-list generator counts per strategy, including
 unused IDs. It restores these before the strategy load hook. The native
-risk engine rebuilds the rolling submission window from accepted orders.
-Keep the same submission rate on restart. The stricter trading state and
+risk engine rebuilds independent submission and modification windows from
+accepted orders and acknowledged updates. Keep the same configured rates
+on restart. Older checkpoints have no modification history. The stricter trading state and
 lower per-instrument notional limits apply if the new configuration differs.
 Version 1 lacks generator counters and risk settings. Its admission history
 still counts against the configured rate. Use a new capture before relying
@@ -388,11 +389,44 @@ The T-Bank cash client accepts an explicit NETTING buy target only when
 flat. To reduce a long position it requires its own confirmed purchase,
 matched costs, the same native strategy and account, sufficient units and
 no competing working order on the position. The journal retains the
-reduction target on price replacement and recovery. T-Bank receives a
+reduction target on replacement and recovery. T-Bank receives a
 regular sale with margin consent disabled. The restriction is enforced
 locally and depends on exclusive account control. Production still
 requires a configured profile, an allowed instrument and a DAY limit.
 Broker execution and restart of this specific cycle remain unverified.
+
+### Changing a working limit
+
+From a Python strategy use `self.modify_order(order.client_order_id, quantity=size)`
+or provide `price=limit` as well. Rust strategies use `Strategy::modify_order`.
+Specify the new total quantity in native units. Wait for a confirmed update
+before requesting another change to that order.
+
+For T-Bank shares and funds the cash client converts native units to whole
+lots. A quantity-only change keeps the previous price. A changed price
+must decrease for a buy or increase for a sale. The client checks the
+current venue ID, unfilled DAY order, active inventory and private streams.
+An increase must fit the broker's own-funds limit for the full new order
+even if the broker still blocks the old reservation. This conservative
+check can refuse an increase until funds are released. Production also
+checks the configured risk profile and estimated purchase cost. Linked
+orders cannot change quantity. Reduce-only sales cannot grow.
+
+Each confirmed replacement retains the original client order ID and gets
+its own request UUID and venue ID. Recovery checks the superseded order
+for cancellation without fills and the successor for matching price and
+lots. It applies the missing native updates in order, starting at the
+cached venue ID. An unknown outcome blocks new admission. A restart
+never resends the replacement. Repeated resizing has local tests for both
+account scopes and still needs broker confirmation.
+
+Mixed replay supports changes to unfilled stock, option and futures
+limits in active trading. It recomputes fees, monetary notional and
+collateral before changing the wallet or publishing `OrderUpdated`.
+The simulation retains its venue ID, resets priority time and preserves
+the original expiry. A denial leaves the accepted reservation intact.
+Bond and partially filled orders require separate cancellation and a new
+order after reconciliation.
 
 ## Exchange sessions
 

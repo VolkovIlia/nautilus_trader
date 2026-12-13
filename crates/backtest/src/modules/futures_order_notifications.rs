@@ -20,7 +20,9 @@ use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderType},
-    events::{OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled},
+    events::{
+        OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled, OrderUpdated,
+    },
     financial::{ExactMoney, FinancialScope, FuturesOrderIntent, Side},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId,
@@ -43,6 +45,11 @@ pub struct FuturesOrderNotification {
 #[derive(Clone, Copy)]
 pub(super) enum Transition<'a> {
     Accepted,
+    Updated {
+        price: Price,
+        quantity: Quantity,
+        command_id: UUID4,
+    },
     Canceled,
     Expired,
     Filled {
@@ -101,6 +108,35 @@ pub(super) fn notification(
         Transition::Accepted => OrderEventAny::Accepted(OrderAccepted::new(
             trader, strategy, instrument, id, venue, account, event_id, at, at, false,
         )),
+        Transition::Updated {
+            price,
+            quantity,
+            command_id,
+        } => {
+            anyhow::ensure!(
+                quantity.as_decimal() == order.quantity && price.as_decimal() == order.limit,
+                "modification differs from accepted reservation"
+            );
+            let mut update = OrderUpdated::new(
+                trader,
+                strategy,
+                instrument,
+                id,
+                quantity,
+                event_id,
+                at,
+                at,
+                false,
+                Some(venue),
+                Some(account),
+                Some(price),
+                None,
+                None,
+                false,
+            );
+            update.causation_id = Some(command_id);
+            OrderEventAny::Updated(update)
+        }
         Transition::Canceled => OrderEventAny::Canceled(OrderCanceled::new(
             trader,
             strategy,

@@ -70,6 +70,9 @@ type ModifyOrderFn = Box<dyn Fn(ModifyOrder)>;
 /// Explicit backtest-owned dated bond admission route.
 pub type BondSubmitRoute = Rc<dyn Fn(&mut RiskEngine, &SubmitOrder) -> anyhow::Result<()>>;
 
+/// Synchronous modification route for a registered mixed backtest.
+pub type MixedModifyRoute = Rc<dyn Fn(&mut RiskEngine, &ModifyOrder) -> anyhow::Result<()>>;
+
 /// Effective controls for a dedicated backtest using synchronous dated reservations.
 /// Admission times are reconstructed from the acknowledged order journal.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -79,6 +82,8 @@ pub struct DatedRiskCheckpoint {
     max_order_submit: RateLimit,
     max_notional_per_order: BTreeMap<InstrumentId, Decimal>,
     admitted: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modifications: Option<(RateLimit, usize)>,
 }
 
 /// Central risk management engine that validates and controls trading operations.
@@ -101,6 +106,7 @@ pub struct RiskEngine {
     bond_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     futures_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     mixed_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
+    mixed_modify_routes: AHashMap<InstrumentId, MixedModifyRoute>,
     command_count: u64,
     event_count: u64,
 }
@@ -146,6 +152,7 @@ impl RiskEngine {
             bond_submit_routes: AHashMap::new(),
             futures_submit_routes: AHashMap::new(),
             mixed_submit_routes: AHashMap::new(),
+            mixed_modify_routes: AHashMap::new(),
             command_count: 0,
             event_count: 0,
         }
@@ -689,6 +696,24 @@ impl RiskEngine {
         Ok(())
     }
 
+    /// Register the modification owner alongside the mixed submit owner.
+    ///
+    /// # Errors
+    /// Returns an error if the submit owner is missing or the route already exists.
+    pub fn register_mixed_modify_route(
+        &mut self,
+        instrument: InstrumentId,
+        route: MixedModifyRoute,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.has_mixed_submit_route(instrument)
+                && !self.mixed_modify_routes.contains_key(&instrument),
+            "missing or conflicting mixed modification route"
+        );
+        self.mixed_modify_routes.insert(instrument, route);
+        Ok(())
+    }
+
     #[must_use]
     pub fn has_mixed_submit_route(&self, instrument: InstrumentId) -> bool {
         self.mixed_submit_routes.contains_key(&instrument)
@@ -963,8 +988,22 @@ impl RiskEngine {
     /// # Errors
     /// Returns an error if other orders share the submission budget.
     pub fn dated_checkpoint(&self, admitted: usize) -> anyhow::Result<DatedRiskCheckpoint> {
+        self.dated_checkpoint_with_modifications(admitted, 0)
+    }
+
+    /// Capture the independent submit and modify windows for a mixed replay.
+    ///
+    /// # Errors
+    /// Returns an error if the acknowledged counts differ from the native budgets.
+    pub fn dated_checkpoint_with_modifications(
+        &self,
+        admitted: usize,
+        modified: usize,
+    ) -> anyhow::Result<DatedRiskCheckpoint> {
         anyhow::ensure!(
             self.throttler_submit.sent_count() == admitted
+                && self.throttler_modify.sent_count() == modified
+                && self.throttler_modify.qsize() == 0
                 && self.throttler_submit.qsize() == 0
                 && self.reservations.is_empty(),
             "dated risk budget differs from acknowledged orders"
@@ -978,6 +1017,7 @@ impl RiskEngine {
                 .map(|(k, v)| (*k, *v))
                 .collect(),
             admitted,
+            modifications: Some((self.throttler_modify.rate_limit(), modified)),
         })
     }
 
@@ -993,6 +1033,27 @@ impl RiskEngine {
         checkpoint: Option<&DatedRiskCheckpoint>,
         admitted: &[UnixNanos],
     ) -> anyhow::Result<()> {
+        self.restore_dated_checkpoint_with_modifications(checkpoint, admitted, &[])
+    }
+
+    /// Restore both rolling windows from acknowledged native order events.
+    ///
+    /// # Errors
+    /// Returns an error if the controls differ, clocks are invalid or history is incomplete.
+    pub fn restore_dated_checkpoint_with_modifications(
+        &mut self,
+        checkpoint: Option<&DatedRiskCheckpoint>,
+        admitted: &[UnixNanos],
+        modified: &[UnixNanos],
+    ) -> anyhow::Result<()> {
+        let expected = checkpoint.and_then(|saved| saved.modifications);
+        anyhow::ensure!(
+            expected.map_or(modified.is_empty(), |(limit, count)| limit
+                == self.throttler_modify.rate_limit()
+                && count == modified.len()),
+            "dated risk modification limit or admission count mismatch"
+        );
+
         if let Some(saved) = checkpoint {
             anyhow::ensure!(
                 saved.max_order_submit == self.throttler_submit.rate_limit()
@@ -1000,7 +1061,9 @@ impl RiskEngine {
                 "dated risk submission limit or admission count mismatch"
             );
         }
+        self.throttler_modify.validate_reservations(modified)?;
         self.throttler_submit.restore_reservations(admitted)?;
+        self.throttler_modify.restore_reservations(modified)?;
 
         if let Some(saved) = checkpoint {
             for (&id, &limit) in &saved.max_notional_per_order {
@@ -1084,6 +1147,49 @@ impl RiskEngine {
         notional: ExactMoney,
         allowed: Option<&[InstrumentId]>,
     ) -> anyhow::Result<()> {
+        self.validate_mixed_budget(account_id, instrument, at, prior, notional, allowed)?;
+        anyhow::ensure!(
+            self.throttler_submit.try_reserve(1),
+            "exceeded mixed submission rate"
+        );
+        Ok(())
+    }
+
+    /// Reserve modification capacity after staging a replacement against the
+    /// original wallet and checking its complete new monetary notional.
+    ///
+    /// # Errors
+    /// Returns an error if trading is inactive, economics are invalid or capacity is exhausted.
+    pub fn admit_mixed_runtime_modification(
+        &mut self,
+        account_id: AccountId,
+        instrument: InstrumentId,
+        at: UnixNanos,
+        prior: &FuturesCollateral,
+        notional: ExactMoney,
+        allowed: &[InstrumentId],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.trading_state == TradingState::Active,
+            "mixed modifications require active trading"
+        );
+        self.validate_mixed_budget(account_id, instrument, at, prior, notional, Some(allowed))?;
+        anyhow::ensure!(
+            self.throttler_modify.try_reserve(1),
+            "exceeded mixed modification rate"
+        );
+        Ok(())
+    }
+
+    fn validate_mixed_budget(
+        &self,
+        account_id: AccountId,
+        instrument: InstrumentId,
+        at: UnixNanos,
+        prior: &FuturesCollateral,
+        notional: ExactMoney,
+        allowed: Option<&[InstrumentId]>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.clock.borrow().timestamp_ns() == at && notional.amount_nanos > 0,
             "invalid mixed runtime risk state or economics"
@@ -1146,10 +1252,6 @@ impl RiskEngine {
                 "native mixed wallet diverges from reservation owner"
             );
         }
-        anyhow::ensure!(
-            self.throttler_submit.try_reserve(1),
-            "exceeded mixed submission rate"
-        );
         Ok(())
     }
 
@@ -1524,6 +1626,24 @@ impl RiskEngine {
     }
 
     fn handle_modify_order(&mut self, command: ModifyOrder) {
+        if let Some(route) = self
+            .mixed_modify_routes
+            .get(&command.instrument_id)
+            .cloned()
+        {
+            if self.validate_modify_order(&command)
+                && let Err(e) = route(self, &command)
+            {
+                let order = Self::get_existing_order(&self.cache, &command);
+                self.deny_modify_order(
+                    order.as_ref(),
+                    &command,
+                    &format!("Mixed modification failed: {e:#}"),
+                );
+            }
+            return;
+        }
+
         if self.is_dated_instrument(command.instrument_id) {
             let order = Self::get_existing_order(&self.cache, &command);
             self.deny_modify_order(

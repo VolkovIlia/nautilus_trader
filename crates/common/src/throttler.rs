@@ -383,6 +383,20 @@ where
     /// Returns an error if it encounters an occupied throttler, unordered or future timestamps,
     /// or a history exceeding the configured rolling window.
     pub fn restore_reservations(&mut self, admitted: &[UnixNanos]) -> anyhow::Result<()> {
+        self.validate_reservations(admitted)?;
+        let limit = self.limit();
+        self.timestamps
+            .extend(admitted.iter().rev().take(limit).copied());
+        self.recv_count = admitted.len();
+        self.sent_count = admitted.len();
+        Ok(())
+    }
+
+    /// Check a reservation history before restoring a group of throttlers.
+    ///
+    /// # Errors
+    /// Returns an error if the throttler is occupied or the history is invalid.
+    pub fn validate_reservations(&self, admitted: &[UnixNanos]) -> anyhow::Result<()> {
         let now = self.clock.borrow().timestamp_ns();
         let limit = self.limit();
         let interval = self.interval_ns();
@@ -403,10 +417,6 @@ where
                     .all(|(first, next)| next.saturating_duration_since(*first) >= interval),
             "invalid admission history for throttler window"
         );
-        self.timestamps
-            .extend(admitted.iter().rev().take(limit).copied());
-        self.recv_count = admitted.len();
-        self.sent_count = admitted.len();
         Ok(())
     }
 

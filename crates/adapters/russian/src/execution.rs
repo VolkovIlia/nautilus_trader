@@ -4,7 +4,7 @@ use std::{collections::HashSet, path::Path};
 
 use anyhow::Context;
 use jiff::Timestamp;
-use nautilus_common::messages::execution::SubmitOrder;
+use nautilus_common::messages::execution::{ModifyOrder, SubmitOrder};
 use nautilus_core::{
     UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos, string::secret::SecretString,
     time::get_atomic_clock_realtime,
@@ -14,6 +14,7 @@ use nautilus_model::{
     events::OrderSubmitted,
     financial::{DatedTerms, FinancialProjection, FinancialReceipt, TermsBook},
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
+    orders::OrderAny,
     reports::{ExecutionFillFact, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money},
 };
@@ -1364,19 +1365,18 @@ impl SandboxOrderClient {
     pub(crate) async fn replace<F>(
         &mut self,
         target: UUID4,
-        request: UUID4,
-        price: rust_decimal::Decimal,
+        command: &ModifyOrder,
+        cached: &OrderAny,
         manifest: &crate::provider::InstrumentManifest,
         book: &TermsBook,
         max_age_ns: u64,
         broker: &crate::accounts::AccountObservation,
-        strategy: StrategyId,
         admit: F,
     ) -> anyhow::Result<UUID4>
     where
         F: FnOnce() -> anyhow::Result<()> + Send,
     {
-        use nautilus_model::financial::QuoteConvention;
+        use nautilus_model::{events::OrderEventAny, financial::QuoteConvention, orders::Order};
 
         let original = self
             .journal
@@ -1400,20 +1400,13 @@ impl SandboxOrderClient {
                 && terms.money.currency.code.as_str() == "RUB",
             "only RUB spot replacement supported"
         );
-        let mut revised = PreparedOrder::prepare(
-            self.journal.account(),
-            request,
-            original.client_order_id(),
-            &verified,
-            terms,
-            original.side(),
-            original.instruction(),
-            original.native_units(original.lots())?.into(),
-            Some(price),
-            at,
-            max_age_ns,
-        )?;
-        revised.reduction = original.reduction;
+        let revised =
+            original.prepare_replacement(command, cached, &verified, terms, at, max_age_ns)?;
+        if revised.lots() > original.lots() {
+            // Require capacity for the entire larger order without assuming
+            // that a broker will immediately release the prior reservation.
+            crate::risk::check_own_lots(&self.client, &revised, terms.money.currency).await?;
+        }
 
         if self.client.environment() == Environment::Production {
             use nautilus_model::{
@@ -1422,7 +1415,6 @@ impl SandboxOrderClient {
             };
             use rust_decimal::Decimal;
 
-            revised.validate_replacement(&original)?;
             // A replacement may reuse the reservation of the only retained order.
             if revised.side() == OrderSide::Buy {
                 let total_nanos = broker.money.iter().chain(&broker.blocked_money).try_fold(
@@ -1442,26 +1434,31 @@ impl SandboxOrderClient {
                 )?;
                 self.verify_production_buy_cost(&revised, total).await?;
             }
-            self.recover(target).await?;
-            anyhow::ensure!(
-                self.active_requests().await?
-                    == std::collections::HashSet::from([target.to_string()]),
-                "broker inventory changed before production replacement"
-            );
-            self.verify_cash_session(&manifest.mapping, &revised, false)
-                .await?;
-            let now = now();
-            anyhow::ensure!(
-                now >= at && now.as_u64() - at.as_u64() <= max_age_ns,
-                "stale replacement preparation"
-            );
         }
-        let observed = self
-            .journal
-            .latest(target)
-            .context("missing original replacement observation")?;
+        self.verify_cash_session(
+            &manifest.mapping,
+            &revised,
+            cached
+                .events_ref()
+                .iter()
+                .any(|event| matches!(event, OrderEventAny::Released(_))),
+        )
+        .await?;
+        let observed = self.recover(target).await?;
+        anyhow::ensure!(
+            self.active_requests().await? == HashSet::from([target.to_string()]),
+            "broker inventory changed before replacement"
+        );
+        let checked_at = now();
+        anyhow::ensure!(
+            checked_at >= at && checked_at.as_u64() - at.as_u64() <= max_age_ns,
+            "stale replacement preparation"
+        );
+        let account = cached.account_id().context("missing replacement account")?;
+        let report = crate::reports::order_report(account, &original, &observed)?;
+        crate::recovery::verify_order_report_identity(cached, command.trader_id, &report)?;
         let body = revised.replace_body(&original, &observed.venue_order_id)?;
-        self.check_production_risk(strategy, &revised, broker, max_age_ns)?;
+        self.check_production_risk(command.strategy_id, &revised, broker, max_age_ns)?;
         admit()?;
         self.journal.admit_replace(target, revised)?;
         // The reply can be lost after the mutation. Recovery reads both retained

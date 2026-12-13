@@ -57,7 +57,7 @@ use crate::{
     execution::SandboxOrderClient,
     financial_stream::MissingInitialSnapshot,
     live_instruments::spot_instrument,
-    order_journal::FinancialSource,
+    order_journal::{FinancialSource, OrderJournal},
     production_risk::ProductionCashRisk,
     provider::{InstrumentFamily, InstrumentManifest, VerifiedInstrument},
 };
@@ -115,15 +115,54 @@ fn publish_partial(
     Ok(())
 }
 
-pub(crate) fn retained_replacement_update(
-    owner: &SandboxOrderClient,
+pub(crate) fn modification_denial(
+    journal: &OrderJournal,
+    account: AccountId,
+    cmd: &ModifyOrder,
+    order: &OrderAny,
+) -> Option<OrderEventAny> {
+    use nautilus_model::events::OrderModifyDenied;
+
+    // Unknown broker outcomes must be reconciled, even on duplicate dispatch.
+    if journal.order(cmd.command_id).is_some()
+        || account.get_issuers_id() != journal.account()
+        || order.account_id() != Some(account)
+        || order.instrument_id() != cmd.instrument_id
+        || order.trader_id() != cmd.trader_id
+        || order.strategy_id() != cmd.strategy_id
+        || order.client_order_id() != cmd.client_order_id
+        || !matches!(order.last_event(), OrderEventAny::PendingUpdate(pending)
+            if pending.causation_id == Some(cmd.command_id))
+    {
+        return None;
+    }
+    let at = get_atomic_clock_realtime().get_time_ns();
+    let mut denied = OrderModifyDenied::new(
+        cmd.trader_id,
+        cmd.strategy_id,
+        cmd.instrument_id,
+        cmd.client_order_id,
+        "T-Bank replacement not dispatched".into(),
+        UUID4::new(),
+        at,
+        at,
+        order.venue_order_id(),
+        Some(account),
+    );
+    denied.causation_id = Some(cmd.command_id);
+    Some(OrderEventAny::ModifyDenied(denied))
+}
+
+/// Replay each confirmed broker revision after the native cache's venue ID.
+/// Validate the complete suffix on a copy before publishing any updates.
+pub(crate) fn retained_replacement_updates(
+    journal: &OrderJournal,
     request: UUID4,
     cached: &OrderAny,
-) -> anyhow::Result<Option<OrderEventAny>> {
-    let journal = owner.journal();
-    let Some(target) = journal.replacement_target(request) else {
-        return Ok(None);
-    };
+) -> anyhow::Result<Vec<OrderEventAny>> {
+    if journal.replacement_target(request).is_none() {
+        return Ok(Vec::new());
+    }
     let id = cached.client_order_id();
     anyhow::ensure!(
         journal.request_for_client(id) == Some(request),
@@ -132,70 +171,81 @@ pub(crate) fn retained_replacement_update(
     let account = cached
         .account_id()
         .context("missing native replacement account")?;
-    let old = journal
-        .order(target)
-        .context("missing original replacement order")?;
-    let revised = journal
-        .order(request)
-        .context("missing replacement order")?;
-    let prior = crate::reports::order_report(
-        account,
-        old,
-        journal
-            .latest(target)
-            .context("missing original observation")?,
-    )?;
-    let next = crate::reports::order_report(
-        account,
-        revised,
-        journal
-            .latest(request)
-            .context("missing replacement observation")?,
-    )?;
-    anyhow::ensure!(
-        prior.client_order_id == Some(id)
-            && next.client_order_id == Some(id)
-            && cached.instrument_id() == next.instrument_id
-            && cached.order_type() == next.order_type
-            && cached.time_in_force() == next.time_in_force
-            && Some(cached.order_side()) == next.order_side
-            && cached.quantity() == next.quantity,
-        "replacement native order identity differs"
-    );
+    let venue = cached
+        .venue_order_id()
+        .context("missing native replacement venue")?;
+    let report = |key| {
+        let intent = journal.order(key).context("missing retained replacement")?;
+        anyhow::ensure!(
+            intent.account() == account.get_issuers_id()
+                && intent.client_order_id() == id
+                && intent.reduction.is_none_or(
+                    |(strategy, _)| cached.is_reduce_only() && strategy == cached.strategy_id()
+                ),
+            "replacement native order identity differs"
+        );
+        crate::reports::order_report(
+            account,
+            intent,
+            journal
+                .latest(key)
+                .context("missing replacement observation")?,
+        )
+    };
+    let mut cursor = request;
+    let mut revisions = Vec::new();
 
-    if cached.venue_order_id() == Some(next.venue_order_id) && cached.price() == next.price {
-        return Ok(None);
+    loop {
+        let current = report(cursor)?;
+        if current.venue_order_id == venue {
+            crate::recovery::verify_order_report_identity(cached, cached.trader_id(), &current)?;
+            break;
+        }
+        // Each link points to a previously admitted UUID. The journal
+        // rejects duplicate request IDs and unconfirmed predecessors.
+        revisions.push((cursor, current));
+        cursor = journal
+            .replacement_target(cursor)
+            .context("native venue ID outside the confirmed replacement chain")?;
+    }
+
+    if revisions.is_empty() {
+        return Ok(Vec::new());
     }
     anyhow::ensure!(
         matches!(
             cached.status(),
             OrderStatus::Accepted | OrderStatus::PendingUpdate
-        ) && cached.filled_qty().is_zero()
-            && cached.venue_order_id() == Some(prior.venue_order_id)
-            && cached.price() == prior.price,
+        ) && cached.filled_qty().is_zero(),
         "native order does not match the superseded unfilled limit"
     );
-    let now = get_atomic_clock_realtime().get_time_ns();
-    let event = OrderEventAny::Updated(OrderUpdated::new(
-        cached.trader_id(),
-        cached.strategy_id(),
-        cached.instrument_id(),
-        id,
-        next.quantity,
-        request,
-        next.ts_last.max(cached.ts_last()),
-        now,
-        true,
-        Some(next.venue_order_id),
-        Some(account),
-        next.price,
-        None,
-        None,
-        false,
-    ));
-    // Validate the native transition before publishing or processing its executions.
-    cached.clone().apply(event.clone())?;
-    Ok(Some(event))
+    let mut projected = cached.clone();
+    let mut updates = Vec::with_capacity(revisions.len());
+
+    for (key, next) in revisions.into_iter().rev() {
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let event = OrderEventAny::Updated(OrderUpdated::new(
+            cached.trader_id(),
+            cached.strategy_id(),
+            cached.instrument_id(),
+            id,
+            next.quantity,
+            key,
+            next.ts_last.max(projected.ts_last()),
+            now,
+            true,
+            Some(next.venue_order_id),
+            Some(account),
+            next.price,
+            None,
+            None,
+            false,
+        ));
+        projected.apply(event.clone())?;
+        crate::recovery::verify_order_report_identity(&projected, cached.trader_id(), &next)?;
+        updates.push(event);
+    }
+    Ok(updates)
 }
 
 /// Read-only sandbox reconciliation configuration; the journal must already exist.
@@ -641,6 +691,149 @@ impl TBankReconciliationClient {
                     }
                 }
             }
+        })?;
+        Ok(())
+    }
+
+    fn schedule_modification(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
+        self.ready()?;
+        anyhow::ensure!(
+            self.production_order_scope
+                .as_ref()
+                .is_none_or(|scope| scope.contains(&cmd.instrument_id)),
+            "production replacement falls outside the configured instrument scope"
+        );
+        let mode = self
+            .sandbox
+            .as_ref()
+            .context("read-only reconciliation mode")?;
+        anyhow::ensure!(
+            cmd.trader_id == mode.trader
+                && cmd.client_id.is_none_or(|id| id == self.id)
+                && cmd.trigger_price.is_none()
+                && cmd.params.is_none(),
+            "unsupported replacement routing"
+        );
+        anyhow::ensure!(
+            self.startup_verified.load(Ordering::Acquire) && self.tasks.len() < 2,
+            "replacement startup or command lane unavailable"
+        );
+        let (cached, positions) = {
+            let cache = mode.cache.try_borrow()?;
+            self.interrupted_releases
+                .require_clear(&cache, self.account)?;
+            let order = cache.try_order_owned(&cmd.client_order_id)?;
+            anyhow::ensure!(
+                order.trader_id() == cmd.trader_id
+                    && order.strategy_id() == cmd.strategy_id
+                    && order.instrument_id() == cmd.instrument_id
+                    && order.account_id() == Some(self.account)
+                    && cache.client_id(&cmd.client_order_id) == Some(&self.id)
+                    && order.venue_order_id() == cmd.venue_order_id
+                    && order.filled_qty().is_zero()
+                    && matches!(
+                        order.status(),
+                        OrderStatus::Accepted | OrderStatus::PendingUpdate
+                    ),
+                "replacement scope differs from native order"
+            );
+
+            if order.is_sell()
+                && let Some(quantity) = cmd.quantity
+                && quantity > order.quantity()
+                && let Some(position_id) = cache.position_id(&cmd.client_order_id)
+            {
+                let position = cache
+                    .position(position_id)
+                    .context("missing replacement position")?;
+                anyhow::ensure!(
+                    position.trader_id == cmd.trader_id
+                        && position.strategy_id == cmd.strategy_id
+                        && position.instrument_id == cmd.instrument_id
+                        && position.account_id == self.account
+                        && position.signed_qty >= quantity.as_decimal(),
+                    "replacement exceeds targeted native holding"
+                );
+            }
+            let positions = cache
+                .positions(None, None, None, Some(&self.account), None)
+                .into_iter()
+                .map(|position| crate::recovery::SpotPosition::from(&*position))
+                .collect::<Vec<_>>();
+            (order, positions)
+        };
+        let manifest = self
+            .instruments
+            .iter()
+            .find(|i| i.manifest.mapping.instrument == cmd.instrument_id)
+            .context("missing replacement instrument")?
+            .manifest
+            .clone();
+        let financial_source = self
+            .financial_source
+            .context("financial source unavailable")?;
+        let inner = Arc::clone(&self.inner);
+        let health = self.private_health.borrow().clone();
+        let instruments = self.instruments.clone();
+        let book = Arc::clone(&mode.book);
+        let max_age = mode.max_age_ns;
+        let account = self.account;
+        let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
+        let cancel = self.tasks.cancellation_token();
+        self.tasks.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                result = async {
+                    let mut owner = inner.lock().await;
+                    let verified = async {
+                        anyhow::ensure!(health.is_healthy(), "private streams unavailable for replacement");
+                        let target = owner.retained_request(Some(cmd.client_order_id), cmd.venue_order_id)?;
+                        anyhow::ensure!(owner.journal().pending() == [target], "replacement requires one active order");
+                        let native_positions = crate::recovery::spot_position_quantities(
+                            owner.journal(), positions, account, cmd.trader_id,
+                        )?;
+                        let broker = owner.verify_active_recovery_inventory(
+                            &instruments, financial_source, max_age,
+                        ).await?;
+                        broker.verify_positions(&native_positions)?;
+                        owner.replace(
+                            target, &cmd, &cached, &manifest, &book, max_age, &broker,
+                            || {
+                                anyhow::ensure!(health.is_healthy(), "private streams changed before replacement");
+                                Ok(())
+                            },
+                        ).await
+                    }.await;
+                    match verified {
+                        Ok(request) => {
+                            for update in retained_replacement_updates(owner.journal(), request, &cached)? {
+                                sender.send(ExecutionEvent::Order(update))
+                                    .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+                            }
+                        }
+                        Err(e) => {
+                            // A retained intent may already be live at the broker.
+                            // Keep the native pending state until both outcomes have been checked.
+                            if owner.journal().replacement_target(cmd.command_id).is_none() {
+                                let at = get_atomic_clock_realtime().get_time_ns();
+                                let mut rejected = OrderModifyRejected::new(
+                                    cmd.trader_id, cmd.strategy_id, cmd.instrument_id, cmd.client_order_id,
+                                    format!("{e:#}").as_str().into(), UUID4::new(), at, at,
+                                    false, cmd.venue_order_id, Some(account),
+                                );
+                                rejected.causation_id = Some(cmd.command_id);
+                                sender.send(ExecutionEvent::Order(OrderEventAny::ModifyRejected(rejected)))
+                                    .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+                            }
+                            return Err(e);
+                        }
+                    }
+                    Ok::<(), anyhow::Error>(())
+                } => result,
+            };
+
+            if let Err(e) = result { log::warn!("T-Bank replacement withheld: {e:#}"); }
         })?;
         Ok(())
     }
@@ -1384,133 +1577,24 @@ impl ExecutionClient for TBankReconciliationClient {
         blocked()
     }
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        self.ready()?;
-        anyhow::ensure!(
-            self.production_order_scope
-                .as_ref()
-                .is_none_or(|scope| scope.contains(&cmd.instrument_id)),
-            "production replacement falls outside the configured instrument scope"
-        );
-        let mode = self
-            .sandbox
-            .as_ref()
-            .context("read-only reconciliation mode")?;
-        anyhow::ensure!(
-            cmd.trader_id == mode.trader
-                && cmd.client_id.is_none_or(|id| id == self.id)
-                && cmd.trigger_price.is_none()
-                && cmd.params.is_none(),
-            "unsupported replacement routing"
-        );
-        anyhow::ensure!(
-            self.startup_verified.load(Ordering::Acquire) && self.tasks.len() < 2,
-            "replacement startup or command lane unavailable"
-        );
-        let price = cmd
-            .price
-            .context("replacement requires a new limit price")?;
-        let (cached, positions) = {
-            let cache = mode.cache.try_borrow()?;
-            self.interrupted_releases
-                .require_clear(&cache, self.account)?;
-            let order = cache.try_order_owned(&cmd.client_order_id)?;
-            anyhow::ensure!(
-                order.trader_id() == cmd.trader_id
-                    && order.strategy_id() == cmd.strategy_id
-                    && order.instrument_id() == cmd.instrument_id
-                    && order.account_id() == Some(self.account)
-                    && cache.client_id(&cmd.client_order_id) == Some(&self.id)
-                    && order.venue_order_id() == cmd.venue_order_id
-                    && cmd
-                        .quantity
-                        .is_none_or(|quantity| quantity == order.quantity())
-                    && order.filled_qty().is_zero()
-                    && matches!(
-                        order.status(),
-                        OrderStatus::Accepted | OrderStatus::PendingUpdate
-                    ),
-                "replacement scope differs from native order"
-            );
-            let positions = cache
-                .positions(None, None, None, Some(&self.account), None)
-                .into_iter()
-                .map(|position| crate::recovery::SpotPosition::from(&*position))
-                .collect::<Vec<_>>();
-            (order, positions)
-        };
-        let manifest = self
-            .instruments
-            .iter()
-            .find(|i| i.manifest.mapping.instrument == cmd.instrument_id)
-            .context("missing replacement instrument")?
-            .manifest
-            .clone();
-        let financial_source = self
-            .financial_source
-            .context("financial source unavailable")?;
-        let inner = Arc::clone(&self.inner);
-        let health = self.private_health.borrow().clone();
-        let instruments = self.instruments.clone();
-        let book = Arc::clone(&mode.book);
-        let max_age = mode.max_age_ns;
-        let account = self.account;
-        let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
-        let cancel = self.tasks.cancellation_token();
-        self.tasks.spawn(async move {
-            let result = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                result = async {
-                    let mut owner = inner.lock().await;
-                    let verified = async {
-                        anyhow::ensure!(health.is_healthy(), "private streams unavailable for replacement");
-                        let target = owner.retained_request(Some(cmd.client_order_id), cmd.venue_order_id)?;
-                        anyhow::ensure!(owner.journal().pending() == [target], "replacement requires one active order");
-                        let native_positions = crate::recovery::spot_position_quantities(
-                            owner.journal(), positions, account, cmd.trader_id,
-                        )?;
-                        let broker = owner.verify_active_recovery_inventory(
-                            &instruments, financial_source, max_age,
-                        ).await?;
-                        broker.verify_positions(&native_positions)?;
-                        owner.replace(
-                            target, cmd.command_id, price.as_decimal(), &manifest, &book, max_age, &broker, cmd.strategy_id,
-                            || {
-                                anyhow::ensure!(health.is_healthy(), "private streams changed before replacement");
-                                Ok(())
-                            },
-                        ).await
-                    }.await;
-                    match verified {
-                        Ok(request) => {
-                            if let Some(update) = retained_replacement_update(&owner, request, &cached)? {
-                                sender.send(ExecutionEvent::Order(update))
-                                    .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
-                            }
-                        }
-                        Err(e) => {
-                            // A retained intent may already be live at the broker.
-                            // Keep the native pending state until both outcomes have been checked.
-                            if owner.journal().replacement_target(cmd.command_id).is_none() {
-                                let at = get_atomic_clock_realtime().get_time_ns();
-                                let rejected = OrderModifyRejected::new(
-                                    cmd.trader_id, cmd.strategy_id, cmd.instrument_id, cmd.client_order_id,
-                                    format!("{e:#}").as_str().into(), UUID4::new(), at, at,
-                                    false, cmd.venue_order_id, Some(account),
-                                );
-                                sender.send(ExecutionEvent::Order(OrderEventAny::ModifyRejected(rejected)))
-                                    .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
-                            }
-                            return Err(e);
-                        }
-                    }
-                    Ok::<(), anyhow::Error>(())
-                } => result,
-            };
+        let result = self.schedule_modification(cmd.clone());
 
-            if let Err(e) = result { log::warn!("T-Bank replacement withheld: {e:#}"); }
-        })?;
-        Ok(())
+        // The strategy records PendingUpdate before dispatch. The execution
+        // engine logs synchronous client errors without resolving that event.
+        if result.is_err()
+            && let Some(mode) = &self.sandbox
+            && let Ok(cache) = mode.cache.try_borrow()
+            && cache.client_id(&cmd.client_order_id) == Some(&self.id)
+            && let Some(order) = cache.order(&cmd.client_order_id)
+            && let Ok(owner) = self.inner.try_lock()
+            && let Some(denied) = modification_denial(owner.journal(), self.account, &cmd, &order)
+        {
+            try_get_exec_event_sender()
+                .context("execution event sender unavailable")?
+                .send(ExecutionEvent::Order(denied))
+                .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+        }
+        result
     }
     fn batch_modify_orders(&self, _: BatchModifyOrders) -> anyhow::Result<()> {
         blocked()
@@ -1874,9 +1958,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     "replacement recovery account mismatch"
                 );
 
-                if let Some(update) = retained_replacement_update(&inner, id, &cached)? {
-                    updates.push(update);
-                }
+                updates.extend(retained_replacement_updates(inner.journal(), id, &cached)?);
             }
 
             if !updates.is_empty() {

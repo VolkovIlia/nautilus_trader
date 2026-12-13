@@ -1526,9 +1526,8 @@ impl OrderJournal {
                     );
                 }
                 anyhow::ensure!(
-                    self.unconfirmed_replacement.is_none()
-                        && !self.replacements.contains_key(target),
-                    "active or previously replaced request cannot be replaced again"
+                    self.unconfirmed_replacement.is_none(),
+                    "cannot replace while another replacement is unresolved"
                 );
                 let original = self
                     .entries

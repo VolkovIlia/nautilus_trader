@@ -357,9 +357,11 @@ alone gives no authority over the account or its positions.
 
 The sandbox execution client handles single market and limit orders, scoped
 order and account queries, and cancellation of retained orders. It can replace
-an unfilled DAY limit once without changing its quantity, with the new price
-farther from the market. The journal stores the new idempotency key before the
-broker call and checks both broker identities before emitting a native update.
+an unfilled DAY limit repeatedly. A standalone order can change size in
+whole lots. A new price must move away from the market. Each replacement
+requires a confirmed predecessor. The journal stores a fresh idempotency key
+before the broker call and checks both identities before emitting a native
+update. See [replacement and recovery](PARITY.md#changing-a-working-limit).
 Inconclusive mutations keep new admissions paused.
 
 Batch cancellation checks the entire set against cache and journal identities
@@ -455,8 +457,10 @@ The native production factory uses a journal bound to one account and an
 explicit order scope. It accepts RUB share, fund and fixed-nominal bond day
 limit orders using own funds or owned units, with one active order across
 the account. Margin can remain enabled on the account. A share or fund
-replacement keeps the original quantity and moves the price away from the
-market. The order must be the sole active order, with zero fills. Stop-order
+replacement can change the quantity of a standalone order, move the limit
+away from the market, or do both. The order must be the sole active order,
+with zero fills. An increase requires broker capacity for the full new size
+from own funds or securities and passes the configured profile again. Stop-order
 submission is outside this factory's supported scope.
 
 The reported bond route admits one production bond instrument per node and

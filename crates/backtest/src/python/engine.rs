@@ -2783,6 +2783,10 @@ assert closer.portfolio.total_pnls()[reporting_currency].as_decimal() == cash_ou
             globals
                 .set_item("new_cycle", PositionId::from("MIX-P-NEW"))
                 .unwrap();
+            globals
+                .set_item("resting_price", Price::from("99"))
+                .unwrap();
+            globals.set_item("lower_price", Price::from("98")).unwrap();
             globals.set_item("two", Quantity::from(2)).unwrap();
             globals.set_item("config_json", &config_json).unwrap();
             globals.set_item("expected", wire.to_string()).unwrap();
@@ -2892,6 +2896,72 @@ assert covered.fill_quantities == [0]
 assert covered.fills == short.fills
 assert replayed == expected_short
 node.dispose()
+
+class ResizeStrategy(MixedStrategy):
+    def on_start(self):
+        super().on_start()
+        self.updated = []
+        self.denied = []
+        self.expired = []
+        self.fill_quantities = []
+        self.fill_pnls = []
+        if not getattr(self, "restored", False):
+            self.clock.set_time_alert_ns("resize", 4)
+        if self.clock.timestamp_ns() < 5:
+            self.clock.set_time_alert_ns("repeat", 5)
+
+    def on_time_event(self, event):
+        if event.name == "submit":
+            order = self.order_factory.limit(instruments[0], buy, quantity, resting_price, **duration(7))
+            self.submit_order(order, position_id=positions[0])
+            return
+        order, = self.cache.orders_open(instrument_id=instruments[0])
+        if event.name == "resize":
+            self.modify_order(order.client_order_id, quantity=two)
+        else:
+            assert order.quantity == two and order.price == resting_price
+            self.modify_order(order.client_order_id, price=lower_price)
+
+    def on_order_updated(self, event):
+        self.updated.append((event.ts_event, event.quantity, event.price))
+
+    def on_order_modify_denied(self, event):
+        self.denied.append(str(event.reason))
+
+    def on_order_expired(self, event):
+        order = self.cache.order(event.client_order_id)
+        self.expired.append((event.ts_event, order.quantity, order.filled_qty, order.price))
+
+def run_resize(start, **kwargs):
+    config = BacktestRunConfig(
+        id="resize", venues=[], data=[], start=start, end=10, raise_exception=True,
+        engine=BacktestEngineConfig(risk_engine=RiskEngineConfig(
+            max_order_submit_rate="1/00:00:01", max_order_modify_rate="1/00:00:01")),
+        mixed_strategy=(working_json, definitions), dispose_on_completion=False, **kwargs,
+    )
+    node = BacktestNode([config])
+    node.build()
+    strategy = ResizeStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+    node.add_strategy("resize", strategy)
+    result, = node.run()
+    assert strategy.updated == ([(4, two, resting_price)] if start == 1 else []), strategy.updated
+    if start <= 4:
+        assert len(strategy.denied) == 1 and "exceeded mixed modification rate" in strategy.denied[0], strategy.denied
+    else:
+        assert not strategy.denied
+    assert strategy.expired == [(7, two, quantity, resting_price)], strategy.expired
+    assert len(strategy.accepted) == len(strategy.fills) == 1
+    assert strategy.portfolio.net_position(instruments[0]) == 1
+    return node, strategy, json.loads(result.summary["mixed_run_reports_json"])
+
+for boundary in (4, 5):
+    node, initial, baseline = run_resize(1, mixed_checkpoint_at=boundary)
+    saved, fingerprint = node.take_mixed_strategy_checkpoint("resize")
+    node.dispose()
+    node, resumed, replayed = run_resize(boundary, mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
+    assert initial.fills == resumed.fills
+    assert replayed == baseline
+    node.dispose()
 
 class WorkingStrategy(MixedStrategy):
     def on_start(self):

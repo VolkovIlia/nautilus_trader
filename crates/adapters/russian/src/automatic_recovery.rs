@@ -298,7 +298,7 @@ impl AutoRecovery {
                             "replacement generation or intent changed");
                         anyhow::ensure!(owner.reconcile_replacement().await? == Some(request),
                             "replacement outcome unresolved");
-                        if let Some(update) = crate::execution_client::retained_replacement_update(&owner, request, &cached)? {
+                        for update in crate::execution_client::retained_replacement_updates(owner.journal(), request, &cached)? {
                             sender.send(ExecutionEvent::Order(update))
                                 .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
                         }
@@ -312,12 +312,18 @@ impl AutoRecovery {
         }
 
         for (request, cached) in &snapshots {
-            if let Some(update) =
-                crate::execution_client::retained_replacement_update(&owner, *request, cached)?
-            {
-                self.sender
-                    .send(ExecutionEvent::Order(update))
-                    .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+            let updates = crate::execution_client::retained_replacement_updates(
+                owner.journal(),
+                *request,
+                cached,
+            )?;
+
+            if !updates.is_empty() {
+                for update in updates {
+                    self.sender
+                        .send(ExecutionEvent::Order(update))
+                        .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+                }
                 return Ok(());
             }
         }

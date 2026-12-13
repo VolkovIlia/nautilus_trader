@@ -1998,6 +1998,80 @@ impl FuturesOrderReservations {
         Ok(receipt)
     }
 
+    /// Atomically replace an active limit reservation at the new priority time.
+    /// The caller verifies the native order and supplies the full remaining size.
+    ///
+    /// # Errors
+    /// Returns an error if ownership, expiry or treatment changes, the old order
+    /// is absent, or the new reservation fails the normal collateral checks.
+    pub fn replace_limit(
+        &mut self,
+        projection: &FinancialProjection,
+        book: &TermsBook,
+        order: FuturesOrderIntent,
+        treatment: PositionTreatment,
+        now: UnixNanos,
+    ) -> anyhow::Result<FuturesCollateral> {
+        self.check(projection, now)?;
+        let mut staged = self.clone();
+        let id = &order.id;
+        // Only this private copy may reuse the ID, and only for the active
+        // reservation being replaced. Failure leaves the old lock intact.
+        anyhow::ensure!(staged.seen.remove(id), "unknown replacement order");
+        let collateral = if let PositionTreatment::Futures(formula) = treatment {
+            let old = staged
+                .open
+                .remove(id)
+                .context("missing futures reservation")?;
+            anyhow::ensure!(
+                old.position_id == order.position_id
+                    && old.instrument == order.instrument
+                    && old.side == order.side
+                    && old.expires_at == order.expires_at
+                    && old.formula == formula
+                    && order.formula == formula
+                    && (old.limit != order.limit || old.quantity != order.quantity),
+                "invalid futures replacement"
+            );
+            staged.reserve(projection, book, order, now)?
+        } else {
+            let old = staged
+                .cash_open
+                .remove(id)
+                .context("missing cash reservation")?;
+            anyhow::ensure!(
+                old.position_id == order.position_id
+                    && old.instrument == order.instrument
+                    && old.side == order.side
+                    && old.expires_at == order.expires_at
+                    && old.treatment == treatment
+                    && (old.limit != order.limit || old.quantity != order.quantity),
+                "invalid cash replacement"
+            );
+            staged.reserve_cash(
+                projection,
+                book,
+                CashOrderIntent {
+                    id: order.id,
+                    position_id: order.position_id,
+                    instrument: order.instrument,
+                    terms_id: order.terms_id,
+                    source_sha256: order.source_sha256,
+                    treatment,
+                    side: order.side,
+                    quantity: order.quantity,
+                    limit: order.limit,
+                    fee_bound: order.fee_bound,
+                    at: order.at,
+                    expires_at: order.expires_at,
+                },
+                now,
+            )?
+        };
+        *self = staged;
+        Ok(collateral)
+    }
+
     /// Cancel an unexecuted order. Identity remains retired.
     ///
     /// # Errors
@@ -3248,6 +3322,37 @@ mod tests {
             orders.collateral(&projection, &book, 2_u64.into()).unwrap(),
             snapshot
         );
+        let mut modified = orders.clone();
+        let amend = |orders: &mut FuturesOrderReservations, order| {
+            orders.replace_limit(
+                &projection,
+                &book,
+                order,
+                PositionTreatment::Futures(formula),
+                3_u64.into(),
+            )
+        };
+        let mut revised = first.clone();
+        revised.at = 3_u64.into();
+        revised.quantity = Decimal::from(2);
+        assert!(amend(&mut modified, revised.clone()).is_err());
+        assert_eq!(modified.order("first"), Some(&first));
+        revised.quantity = Decimal::ONE;
+        revised.limit = Decimal::from(99);
+        revised.fee_bound = money(6);
+        assert_eq!(
+            amend(&mut modified, revised.clone()).unwrap().order_reserve,
+            money(156)
+        );
+        assert_eq!(modified.order("first"), Some(&revised));
+        let mut wrong = revised.clone();
+        wrong.limit = Decimal::from(98);
+        wrong.position_id = "other".into();
+        assert!(amend(&mut modified, wrong).is_err());
+        assert_eq!(modified.order("first"), Some(&revised));
+        modified.cancel("first", 3_u64.into()).unwrap();
+        revised.limit = Decimal::from(97);
+        assert!(amend(&mut modified, revised).is_err());
         orders.cancel("first", 2_u64.into()).unwrap();
         let (bytes, digest) = orders
             .capture_checkpoint(&projection, &book, 2_u64.into())

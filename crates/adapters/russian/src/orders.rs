@@ -9,7 +9,10 @@ use std::collections::HashSet;
 
 use anyhow::Context;
 use jiff::Timestamp;
-use nautilus_common::{cache::Cache, messages::execution::SubmitOrder};
+use nautilus_common::{
+    cache::Cache,
+    messages::execution::{ModifyOrder, SubmitOrder},
+};
 use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce},
@@ -760,6 +763,69 @@ impl PreparedOrder {
         Ok(body)
     }
 
+    pub(crate) fn prepare_replacement(
+        &self,
+        command: &ModifyOrder,
+        cached: &OrderAny,
+        verified: &VerifiedInstrument,
+        terms: &DatedTerms,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.production_bond_nominal.is_none()
+                && matches!(
+                    verified.manifest.family,
+                    InstrumentFamily::Share | InstrumentFamily::Fund
+                )
+                && command.client_order_id == self.client_order_id
+                && command.instrument_id == self.instrument
+                && command.ts_init <= at
+                && command.trigger_price.is_none()
+                && command.params.is_none()
+                && command.strategy_id == cached.strategy_id()
+                && command.trader_id == cached.trader_id()
+                && command.venue_order_id.is_some()
+                && command.venue_order_id == cached.venue_order_id()
+                && cached.filled_qty().is_zero()
+                && matches!(
+                    cached.status(),
+                    OrderStatus::Accepted | OrderStatus::PendingUpdate
+                ),
+            "unsupported cash replacement target"
+        );
+        let quantity = command.quantity.unwrap_or(cached.quantity());
+        if quantity != cached.quantity() {
+            anyhow::ensure!(
+                cached.parent_order_id().is_none()
+                    && cached.contingency_type().is_none()
+                    && cached.order_list_id().is_none()
+                    && cached.exec_algorithm_id().is_none()
+                    && (!cached.is_reduce_only() || quantity < cached.quantity()),
+                "cannot resize linked orders or enlarge a reduce-only sale"
+            );
+        }
+        let mut revised = Self::prepare(
+            &self.account,
+            command.command_id,
+            self.client_order_id,
+            verified,
+            terms,
+            self.side,
+            self.instruction,
+            quantity.as_decimal(),
+            command
+                .price
+                .map(|price| price.as_decimal())
+                .or(self.native_price),
+            at,
+            max_age_ns,
+        )?;
+        revised.reduction = self.reduction;
+        revised.validate_replacement(self)?;
+        Ok(revised)
+    }
+
     pub(crate) fn validate_replacement(&self, original: &Self) -> anyhow::Result<()> {
         self.validate()?;
         anyhow::ensure!(
@@ -772,7 +838,9 @@ impl PreparedOrder {
                 && self.reduction == original.reduction
                 && self.instruction == OrderInstruction::LimitDay
                 && original.instruction == OrderInstruction::LimitDay
-                && self.lots == original.lots
+                && (self.reduction.is_none() || self.lots <= original.lots)
+                && self.production_bond_nominal.is_none()
+                && original.production_bond_nominal.is_none()
                 && self.lot_size == original.lot_size
                 && self.price_unit == original.price_unit
                 && self.price_precision == original.price_precision
@@ -787,9 +855,10 @@ impl PreparedOrder {
             .native_price
             .context("replacement limit price missing")?;
         anyhow::ensure!(
-            (self.side == OrderSide::Buy && new < old)
+            (self.lots != original.lots && new == old)
+                || (self.side == OrderSide::Buy && new < old)
                 || (self.side == OrderSide::Sell && new > old),
-            "replacement must move the limit away from the market"
+            "replacement must resize or move the limit away from the market"
         );
         Ok(())
     }
@@ -1863,6 +1932,41 @@ pub(crate) mod tests {
         assert!(replacement.validate_replacement(retained).is_err());
         replacement.reduction = retained.reduction;
         replacement.validate_replacement(retained).unwrap();
+        let mut active = cache.borrow().try_order_owned(&key).unwrap();
+        active
+            .apply(TestOrderEventStubs::accepted(
+                &active,
+                account,
+                VenueOrderId::from("V-2"),
+            ))
+            .unwrap();
+        let resize = |qty: u64| {
+            let cmd = ModifyOrder::new(
+                active.trader_id(),
+                Some(client),
+                active.strategy_id(),
+                id,
+                key,
+                active.venue_order_id(),
+                Some(Quantity::from(qty)),
+                None,
+                None,
+                UUID4::new(),
+                18.into(),
+                None,
+                None,
+            );
+            retained.prepare_replacement(&cmd, &active, &verified, &terms, 19.into(), 10)
+        };
+        assert!(resize(30).is_err());
+        assert!(resize(0).is_err());
+
+        if units == 20 {
+            let smaller = resize(10).unwrap();
+            assert_eq!(smaller.lots(), 1);
+            assert_eq!(smaller.reduction, retained.reduction);
+            assert_eq!(smaller.native_price(), retained.native_price());
+        }
         let observed = BrokerOrderObservation {
             request_id: request,
             venue_order_id: "V-2".into(),
@@ -2746,6 +2850,200 @@ pub(crate) mod tests {
         )
         .unwrap()
     }
+    #[rstest::rstest]
+    #[case::sandbox(false)]
+    #[case::production(true)]
+    fn replacement_chain_recovers_only_missing_native_updates(#[case] production: bool) {
+        use nautilus_model::{
+            events::OrderPendingUpdate, identifiers::VenueOrderId,
+            orders::stubs::TestOrderEventStubs,
+        };
+
+        use crate::execution_client::retained_replacement_updates;
+
+        let (verified, terms) = fixture();
+        let initial = prepared();
+        let id = initial.client_order_id();
+        let instrument = initial.instrument();
+        let scope = production.then_some(instrument);
+        let account = if production {
+            AccountId::from("TBANK_PRODUCTION-account")
+        } else {
+            AccountId::from("TBANK_SANDBOX-account")
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replace.jsonl");
+        let mut journal = OrderJournal::create_scoped(&path, "account", scope).unwrap();
+
+        if production {
+            journal
+                .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                    bond_coupons: vec![],
+                    account: "account".into(),
+                    opened_at: 1.into(),
+                    as_of: 10.into(),
+                    cash_nanos: 5_000_000_000_000,
+                    positions: std::collections::HashMap::new(),
+                    executions: vec![],
+                    orders: std::collections::HashMap::new(),
+                })
+                .unwrap();
+        }
+        let mut native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument)
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(20))
+            .price(Price::from("100.25"))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        native
+            .apply(TestOrderEventStubs::submitted(&native, account))
+            .unwrap();
+        native
+            .apply(TestOrderEventStubs::accepted(
+                &native,
+                account,
+                VenueOrderId::from("V0"),
+            ))
+            .unwrap();
+        let mut prior = BrokerOrderObservation {
+            request_id: initial.request_id(),
+            venue_order_id: "V0".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: 2,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 13.into(),
+            order_date: Some(12.into()),
+        };
+        journal.admit_submit(initial).unwrap();
+        journal.observe(prior.clone()).unwrap();
+        let oldest = native.clone();
+
+        for (at, venue, units, price) in [
+            (14_u64, "V1", 10, None),
+            (18, "V2", 30, Some(Price::from("100.00"))),
+        ] {
+            let cmd = ModifyOrder::new(
+                native.trader_id(),
+                Some(ClientId::from("TBANK")),
+                native.strategy_id(),
+                instrument,
+                id,
+                native.venue_order_id(),
+                Some(Quantity::from(units)),
+                price,
+                None,
+                UUID4::new(),
+                at.into(),
+                None,
+                None,
+            );
+            let mut pending = OrderPendingUpdate::new(
+                native.trader_id(),
+                native.strategy_id(),
+                instrument,
+                id,
+                Some(account),
+                UUID4::new(),
+                at.into(),
+                at.into(),
+                false,
+                native.venue_order_id(),
+            );
+            pending.causation_id = Some(cmd.command_id);
+            native.apply(OrderEventAny::PendingUpdate(pending)).unwrap();
+            let denied =
+                crate::execution_client::modification_denial(&journal, account, &cmd, &native)
+                    .unwrap();
+            let mut refused = native.clone();
+            refused.apply(denied).unwrap();
+            assert_eq!(refused.status(), OrderStatus::Accepted);
+            assert_eq!(refused.quantity(), native.quantity());
+            let original = journal.order(prior.request_id).unwrap();
+            let prepare = |command: &ModifyOrder| {
+                original.prepare_replacement(command, &native, &verified, &terms, at.into(), 10)
+            };
+            let mut bad = cmd.clone();
+            bad.quantity = Some(Quantity::from(15));
+            assert!(prepare(&bad).is_err());
+            bad.price = None;
+            bad.quantity = Some(native.quantity());
+            assert!(prepare(&bad).is_err());
+            bad.venue_order_id = Some(VenueOrderId::from("UNKNOWN"));
+            bad.quantity = cmd.quantity;
+            assert!(prepare(&bad).is_err());
+            let replacement = prepare(&cmd).unwrap();
+            let request = replacement.request_id();
+            let body = replacement
+                .replace_body(original, &prior.venue_order_id)
+                .unwrap();
+            assert_eq!(body["quantity"], (units / 10).to_string());
+            assert_eq!(body["confirmMarginTrade"], false);
+            assert_eq!(body["idempotencyKey"], cmd.command_id.to_string());
+            assert_eq!(body["orderId"], prior.venue_order_id);
+            journal
+                .admit_replace(prior.request_id, replacement)
+                .unwrap();
+            drop(journal);
+            journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+            assert_eq!(journal.unconfirmed_replacement(), Some(request));
+            assert!(
+                crate::execution_client::modification_denial(&journal, account, &cmd, &native)
+                    .is_none()
+            );
+            assert!(retained_replacement_updates(&journal, request, &native).is_err());
+            let next = BrokerOrderObservation {
+                request_id: request,
+                venue_order_id: venue.into(),
+                lots_requested: i64::from(units / 10),
+                order_date: Some((at + 1).into()),
+                observed_at: (at + 2).into(),
+                ..prior.clone()
+            };
+            let mut mismatch = next.clone();
+            mismatch.lots_requested = prior.lots_requested;
+            assert!(journal.observe(mismatch).is_err());
+            journal.observe(next.clone()).unwrap();
+            assert!(journal.confirm_replace(request).is_err());
+            prior.status = BrokerOrderStatus::Cancelled;
+            prior.observed_at = (at + 2).into();
+            journal.observe(prior).unwrap();
+            journal.confirm_replace(request).unwrap();
+            drop(journal);
+            journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+            let events = retained_replacement_updates(&journal, request, &native).unwrap();
+            assert_eq!(events.len(), 1);
+            for event in events {
+                native.apply(event).unwrap();
+            }
+            assert_eq!(native.quantity(), Quantity::from(units));
+            assert_eq!(native.leaves_qty(), native.quantity());
+            assert_eq!(native.price(), price.or(oldest.price()));
+            assert_eq!(native.venue_order_id(), Some(VenueOrderId::from(venue)));
+            assert_eq!(native.status(), OrderStatus::Accepted);
+            assert!(
+                retained_replacement_updates(&journal, request, &native)
+                    .unwrap()
+                    .is_empty()
+            );
+            prior = next;
+        }
+        let mut recovered = oldest;
+        let events = retained_replacement_updates(&journal, prior.request_id, &recovered).unwrap();
+        assert_eq!(events.len(), 2);
+
+        for event in events {
+            recovered.apply(event).unwrap();
+        }
+        assert_eq!(recovered.quantity(), native.quantity());
+        assert_eq!(recovered.price(), native.price());
+        assert_eq!(recovered.venue_order_id(), native.venue_order_id());
+        assert_eq!(journal.pending(), vec![prior.request_id]);
+    }
+
     #[rstest::rstest]
     fn exact_order_price_and_lots_no_margin_consent() {
         let order = prepared();

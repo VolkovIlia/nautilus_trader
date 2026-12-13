@@ -40,7 +40,7 @@ use nautilus_common::{
         logging_clock_set_static_time,
     },
     messages::execution::{
-        CancelOrder, SubmitOrder, bond::BondCommandLane, futures::FuturesCommandLane,
+        CancelOrder, ModifyOrder, SubmitOrder, bond::BondCommandLane, futures::FuturesCommandLane,
     },
     msgbus::{self, MessagingSwitchboard},
     runner::{
@@ -314,8 +314,14 @@ impl MixedRuntimeCommands {
         venue.set_clock_time(now);
         let update = {
             let mut risk = risk.try_borrow_mut()?;
-            self.module
-                .stage_runtime_submit(&mut risk, &self.lane, command, treatment, fee_bound, now)?
+            self.module.stage_runtime_submit(
+                &mut risk,
+                &self.lane,
+                command,
+                None,
+                (treatment, fee_bound),
+                now,
+            )?
         };
         self.commit(&venue, &update)
     }
@@ -325,8 +331,11 @@ impl MixedRuntimeCommands {
         &self,
         risk: &mut RiskEngine,
         command: &SubmitOrder,
-        treatment: crate::modules::dated_mixed::MixedRuntimeTreatment,
-        fee_bound: ExactMoney,
+        modification: Option<&ModifyOrder>,
+        evidence: (
+            crate::modules::dated_mixed::MixedRuntimeTreatment,
+            ExactMoney,
+        ),
     ) -> anyhow::Result<()> {
         let now = risk.clock().try_borrow()?.timestamp_ns();
         let exchange = self
@@ -336,9 +345,14 @@ impl MixedRuntimeCommands {
         let venue = exchange.try_borrow_mut()?;
         venue.check_callback_error()?;
         venue.set_clock_time(now);
-        let update = self
-            .module
-            .stage_runtime_submit(risk, &self.lane, command, treatment, fee_bound, now)?;
+        let update = self.module.stage_runtime_submit(
+            risk,
+            &self.lane,
+            command,
+            modification,
+            evidence,
+            now,
+        )?;
         self.commit(&venue, &update)
     }
 
@@ -1121,7 +1135,7 @@ impl BacktestEngine {
         })
     }
 
-    /// Register standard Strategy submit/cancel dispatch for all instruments
+    /// Register standard Strategy submit/modify/cancel dispatch for all instruments
     /// in an explicit mixed runtime. Evidence supplies dated treatment and fee
     /// bounds; native order events are delivered only after acknowledgement.
     ///
@@ -1175,8 +1189,21 @@ impl BacktestEngine {
                     id,
                     Rc::new(move |risk, cmd| {
                         let at = risk.clock().try_borrow()?.timestamp_ns();
-                        let (treatment, fee_bound) = source(cmd, at)?;
-                        submit.submit_from_risk(risk, cmd, treatment, fee_bound)
+                        submit.submit_from_risk(risk, cmd, None, source(cmd, at)?)
+                    }),
+                )?;
+            let modify = runtime.clone();
+            let source = evidence.clone();
+            self.kernel
+                .risk_engine
+                .borrow_mut()
+                .register_mixed_modify_route(
+                    id,
+                    Rc::new(move |risk, cmd| {
+                        let at = risk.clock().try_borrow()?.timestamp_ns();
+                        let projected = modify.module.project_modification(cmd)?;
+                        let economics = source(&projected, at)?;
+                        modify.submit_from_risk(risk, &projected, Some(cmd), economics)
                     }),
                 )?;
             let cancel = runtime.clone();

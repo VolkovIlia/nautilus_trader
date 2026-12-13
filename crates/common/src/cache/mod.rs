@@ -5093,7 +5093,7 @@ impl Cache {
         class: InstrumentClass,
         instrument_id: Option<InstrumentId>,
     ) -> anyhow::Result<()> {
-        self.validate_order_observation_batch(account, events, |id| {
+        self.validate_order_observation_batch(account, events, false, |id| {
             self.instrument(&id).is_some_and(|instrument| {
                 instrument.instrument_class() == class
                     && instrument_id.is_none_or(|id| id == instrument.id())
@@ -5236,7 +5236,7 @@ impl Cache {
             self.is_isolated_mixed_account(&account, instruments),
             "mixed order cache is not isolated"
         );
-        self.validate_order_observation_batch(account, events, |id| instruments.contains(&id))
+        self.validate_order_observation_batch(account, events, true, |id| instruments.contains(&id))
     }
 
     /// Apply a preflighted batch without dispatching generic financial effects.
@@ -5257,6 +5257,7 @@ impl Cache {
         &self,
         account: AccountId,
         events: &[OrderEventAny],
+        allow_updates: bool,
         accepts: impl Fn(InstrumentId) -> bool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -5286,7 +5287,7 @@ impl Cache {
                         | OrderEventAny::Canceled(_)
                         | OrderEventAny::Expired(_)
                         | OrderEventAny::Filled(_)
-                ),
+                ) || (allow_updates && matches!(event, OrderEventAny::Updated(_))),
                 "unsupported dated observation"
             );
             let mut snapshot = match snapshots.remove(&id) {
@@ -5302,6 +5303,20 @@ impl Cache {
                     && snapshot.account_id().is_none_or(|id| id == account),
                 "dated order mirror account/instrument mismatch"
             );
+
+            if let OrderEventAny::Updated(update) = event {
+                anyhow::ensure!(
+                    update.quantity.is_positive()
+                        && update.price.is_some()
+                        && update.venue_order_id.is_some()
+                        && update.venue_order_id == snapshot.venue_order_id()
+                        && snapshot.filled_qty().is_zero()
+                        && snapshot.is_pending_update()
+                        && matches!(snapshot.last_event(), OrderEventAny::PendingUpdate(pending)
+                            if pending.causation_id.is_some() && pending.causation_id == update.causation_id),
+                    "invalid mixed modification observation"
+                );
+            }
 
             if let OrderEventAny::Filled(fill) = event {
                 anyhow::ensure!(

@@ -27,7 +27,7 @@ use anyhow::Context;
 use nautilus_common::{
     cache::{Cache, MixedOrderMirrorCheckpoint},
     messages::execution::{
-        CancelOrder, SubmitOrder,
+        CancelOrder, ModifyOrder, SubmitOrder,
         bond::{BondCommandClock, BondCommandLane},
         futures::FuturesCommandLane,
     },
@@ -2627,10 +2627,19 @@ impl DatedMixedModule {
             .iter()
             .filter(|n| matches!(n.event, OrderEventAny::Accepted(_)))
             .count();
+        let modified = state
+            .committed
+            .notifications
+            .iter()
+            .filter(|n| matches!(n.event, OrderEventAny::Updated(_)))
+            .count();
         let risk = risk.upgrade().context("missing mixed risk engine")?;
         let package = MixedRuntimeCheckpoint {
             version: 2,
-            risk: Some(risk.try_borrow()?.dated_checkpoint(admitted)?),
+            risk: Some(
+                risk.try_borrow()?
+                    .dated_checkpoint_with_modifications(admitted, modified)?,
+            ),
             core,
             core_digest,
             revision: state.committed.projection.revision(),
@@ -2675,10 +2684,46 @@ impl DatedMixedModule {
             let history = histories
                 .remove(&id)
                 .context("unknown or duplicate mixed order mirror")?;
+            // Pending and denied modifications are local strategy/risk events.
+            // Every successful update must still match a committed notification.
+            let mut committed = history.into_iter();
+            let mut pending = None;
+
+            for event in mirror.events.iter().skip(1) {
+                match event {
+                    OrderEventAny::PendingUpdate(update) => {
+                        anyhow::ensure!(
+                            pending.is_none() && update.causation_id.is_some(),
+                            "invalid pending mixed modification"
+                        );
+                        pending = update.causation_id;
+                        continue;
+                    }
+                    OrderEventAny::ModifyDenied(denial) => {
+                        anyhow::ensure!(
+                            pending.is_some() && pending.take() == denial.causation_id,
+                            "unmatched mixed modification denial"
+                        );
+                        continue;
+                    }
+                    OrderEventAny::Updated(update) => {
+                        anyhow::ensure!(
+                            pending.is_some() && pending.take() == update.causation_id,
+                            "unmatched mixed modification"
+                        );
+                    }
+                    _ => {}
+                }
+                anyhow::ensure!(
+                    committed.next() == Some(event),
+                    "mixed runtime order history mismatch"
+                );
+            }
             anyhow::ensure!(
                 order.account_id() == Some(self.account)
                     && self.market_instruments.contains(&order.instrument_id())
-                    && mirror.events.iter().skip(1).eq(history),
+                    && committed.next().is_none()
+                    && pending.is_none(),
                 "mixed runtime mirror identity or history mismatch"
             );
 
@@ -2906,9 +2951,21 @@ impl DatedMixedModule {
                 _ => None,
             })
             .collect();
+        let modified = ledger
+            .notifications
+            .iter()
+            .filter_map(|n| match &n.event {
+                OrderEventAny::Updated(event) => Some(event.ts_event),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         let risk = risk.upgrade().context("missing mixed risk engine")?;
         risk.try_borrow_mut()?
-            .restore_dated_checkpoint(package.risk.as_ref(), &admitted)?;
+            .restore_dated_checkpoint_with_modifications(
+                package.risk.as_ref(),
+                &admitted,
+                &modified,
+            )?;
         cache.restore_mixed_order_mirrors(self.account, ids, &package.orders)?;
         state.committed = ledger;
         state.samples = samples;
@@ -3722,15 +3779,78 @@ impl DatedMixedModule {
         }
     }
 
+    /// Reuse the original order instructions when obtaining dated fee and
+    /// treatment evidence. This projection is never submitted as a new order.
+    pub(crate) fn project_modification(
+        &self,
+        command: &ModifyOrder,
+    ) -> anyhow::Result<SubmitOrder> {
+        let mirror = self.runtime_cache.borrow();
+        let cache = mirror
+            .as_ref()
+            .context("missing mixed modify cache")?
+            .cache
+            .try_borrow()?;
+        let order = cache.try_order_owned(&command.client_order_id)?;
+        anyhow::ensure!(
+            order.account_id() == Some(self.account)
+                && order.strategy_id() == command.strategy_id
+                && order.instrument_id() == command.instrument_id
+                && order.trader_id() == command.trader_id
+                && order.venue_order_id().is_some()
+                && order.venue_order_id() == command.venue_order_id
+                && order.filled_qty().is_zero()
+                && order.is_pending_update()
+                && matches!(order.last_event(), OrderEventAny::PendingUpdate(pending)
+                    if pending.causation_id == Some(command.command_id))
+                && command.trigger_price.is_none()
+                && command.params.is_none()
+                && cache.client_id(&command.client_order_id).copied() == command.client_id,
+            "mixed modification requires the owned unfilled working limit"
+        );
+        let mut init = order.init_event().clone();
+        init.quantity = command.quantity.unwrap_or(order.quantity());
+        init.price = command.price.or(order.price());
+        anyhow::ensure!(
+            !init.reduce_only || init.quantity <= order.quantity(),
+            "cannot increase a reduce-only working order"
+        );
+        Ok(SubmitOrder::new(
+            command.trader_id,
+            command.client_id,
+            command.strategy_id,
+            command.instrument_id,
+            command.client_order_id,
+            init,
+            None,
+            cache.position_id(&command.client_order_id).copied(),
+            None,
+            command.command_id,
+            command.ts_init,
+            command.correlation_id,
+        ))
+    }
+
     pub(crate) fn stage_runtime_submit(
         &self,
         risk: &mut RiskEngine,
         lane: &FuturesCommandLane,
         command: &SubmitOrder,
-        treatment: MixedRuntimeTreatment,
-        fee_bound: ExactMoney,
+        modification: Option<&ModifyOrder>,
+        evidence: (MixedRuntimeTreatment, ExactMoney),
         at: UnixNanos,
     ) -> anyhow::Result<IsolatedFuturesWalletUpdate> {
+        let (treatment, fee_bound) = evidence;
+
+        if let Some(change) = modification {
+            let expected = self.project_modification(change)?;
+            anyhow::ensure!(
+                expected.order_init == command.order_init
+                    && expected.command_id == command.command_id
+                    && !matches!(treatment, MixedRuntimeTreatment::Bond { .. }),
+                "conflicting modification or unsupported bond replacement"
+            );
+        }
         let mut state = self
             .state
             .try_borrow_mut()
@@ -3821,8 +3941,9 @@ impl DatedMixedModule {
             );
             anyhow::ensure!(
                 ids.contains(&command.instrument_id)
-                    && cached.init_event() == &command.order_init
-                    && cached.status() == OrderStatus::Initialized
+                    && (modification.is_some()
+                        || (cached.init_event() == &command.order_init
+                            && cached.status() == OrderStatus::Initialized))
                     && cache.position_id(&command.client_order_id).copied() == command.position_id,
                 "mixed native order differs from command"
             );
@@ -3859,8 +3980,19 @@ impl DatedMixedModule {
                     terms
                         .money
                         .consideration(order.limit, order.quantity, QuantityUnit::Native)?;
-                next.orders
-                    .reserve(&next.projection, &self.book, order.clone(), at)?;
+
+                if modification.is_some() {
+                    next.orders.replace_limit(
+                        &next.projection,
+                        &self.book,
+                        order.clone(),
+                        PositionTreatment::Futures(formula),
+                        at,
+                    )?;
+                } else {
+                    next.orders
+                        .reserve(&next.projection, &self.book, order.clone(), at)?;
+                }
                 (notional, order)
             }
             MixedRuntimeTreatment::Cash(treatment) => {
@@ -3877,25 +4009,36 @@ impl DatedMixedModule {
                     terms
                         .money
                         .consideration(order.limit, order.quantity, QuantityUnit::Native)?;
-                next.orders.reserve_cash(
-                    &next.projection,
-                    &self.book,
-                    CashOrderIntent {
-                        id: order.id.clone(),
-                        position_id: order.position_id.clone(),
-                        instrument: order.instrument,
-                        terms_id: order.terms_id.clone(),
-                        source_sha256: order.source_sha256.clone(),
+
+                if modification.is_some() {
+                    next.orders.replace_limit(
+                        &next.projection,
+                        &self.book,
+                        order.clone(),
                         treatment,
-                        side: order.side,
-                        quantity: order.quantity,
-                        limit: order.limit,
-                        fee_bound: order.fee_bound,
-                        at: order.at,
-                        expires_at: order.expires_at,
-                    },
-                    at,
-                )?;
+                        at,
+                    )?;
+                } else {
+                    next.orders.reserve_cash(
+                        &next.projection,
+                        &self.book,
+                        CashOrderIntent {
+                            id: order.id.clone(),
+                            position_id: order.position_id.clone(),
+                            instrument: order.instrument,
+                            terms_id: order.terms_id.clone(),
+                            source_sha256: order.source_sha256.clone(),
+                            treatment,
+                            side: order.side,
+                            quantity: order.quantity,
+                            limit: order.limit,
+                            fee_bound: order.fee_bound,
+                            at: order.at,
+                            expires_at: order.expires_at,
+                        },
+                        at,
+                    )?;
+                }
                 (notional, order)
             }
             MixedRuntimeTreatment::Bond {
@@ -3959,16 +4102,34 @@ impl DatedMixedModule {
 
         if mirror.is_some() {
             let id = observed.id.clone();
-            anyhow::ensure!(
-                next.runtime_orders.insert(id.clone(), observed).is_none(),
-                "duplicate mixed native reservation"
-            );
-            self.observe(&mut next, &id, at, Transition::Accepted)?;
+            let previous = next.runtime_orders.insert(id.clone(), observed);
+            let transition = if let Some(change) = modification {
+                let prior = previous.context("missing original mixed reservation")?;
+                validate_remaining_reservation(&state.committed, &prior, prior.quantity)?;
+                Transition::Updated {
+                    price: command.order_init.price.context("missing revised limit")?,
+                    quantity: command.order_init.quantity,
+                    command_id: change.command_id,
+                }
+            } else {
+                anyhow::ensure!(previous.is_none(), "duplicate mixed native reservation");
+                Transition::Accepted
+            };
+            self.observe(&mut next, &id, at, transition)?;
         }
         let allowed = mirror.as_ref().map(|mirror| mirror.ids.as_slice());
         let update = self.wallet_update(&state.committed, &mut next, at)?;
 
-        if command.order_init.reduce_only {
+        if modification.is_some() {
+            risk.admit_mixed_runtime_modification(
+                self.account,
+                command.instrument_id,
+                at,
+                &prior,
+                notional,
+                allowed.context("missing mixed modify scope")?,
+            )?;
+        } else if command.order_init.reduce_only {
             risk.admit_mixed_runtime_reduction(
                 command,
                 &state.committed.projection,
