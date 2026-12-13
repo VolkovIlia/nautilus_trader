@@ -4426,6 +4426,54 @@ impl ExecutionEngine {
         }
     }
 
+    fn matches_mixed_cancel(&self, cmd: &CancelOrder) -> bool {
+        self.cache
+            .borrow()
+            .order(&cmd.client_order_id)
+            .is_some_and(|order| {
+                order.is_pending_cancel()
+                    && order.trader_id() == cmd.trader_id
+                    && order.strategy_id() == cmd.strategy_id
+                    && order.instrument_id() == cmd.instrument_id
+                    && order.venue_order_id() == cmd.venue_order_id
+                    && matches!(order.last_event(), OrderEventAny::PendingCancel(request)
+                    if request.causation_id == Some(cmd.command_id))
+            })
+    }
+
+    fn route_mixed_cancel(&self, route: &BondCancelRoute, cmd: &CancelOrder) {
+        if let Err(e) = route(cmd)
+            && self.matches_mixed_cancel(cmd)
+        {
+            self.deny_cancel_command(cmd, &format!("{e:#}"));
+        }
+    }
+
+    fn route_mixed_cancels(&self, route: &BondCancelRoute, batch: &BatchCancelOrders) {
+        // Check the whole envelope before releasing any reservation. Each
+        // child then receives its own wallet acknowledgement or denial.
+        let mut ids = AHashSet::new();
+        let valid = batch.params.is_none()
+            && batch.cancels.iter().all(|cmd| {
+                ids.insert(cmd.client_order_id)
+                    && cmd.instrument_id == batch.instrument_id
+                    && cmd.trader_id == batch.trader_id
+                    && cmd.strategy_id == batch.strategy_id
+                    && cmd.client_id == batch.client_id
+                    && cmd.ts_init == batch.ts_init
+                    && cmd.params.is_none()
+                    && self.matches_mixed_cancel(cmd)
+            });
+
+        for cmd in &batch.cancels {
+            if valid {
+                self.route_mixed_cancel(route, cmd);
+            } else if self.matches_mixed_cancel(cmd) {
+                self.deny_cancel_command(cmd, "Invalid mixed cancellation batch");
+            }
+        }
+    }
+
     fn execute_command(&self, command: TradingCommand) {
         self.command_count.set(self.command_count.get() + 1);
 
@@ -4436,9 +4484,14 @@ impl ExecutionEngine {
         if let TradingCommand::CancelOrder(cmd) = &command
             && let Some(route) = self.mixed_cancel_routes.get(&cmd.instrument_id)
         {
-            if let Err(e) = route(cmd) {
-                self.reject_bond_cancel(cmd, &format!("{e:#}"));
-            }
+            self.route_mixed_cancel(route, cmd);
+            return;
+        }
+
+        if let TradingCommand::CancelOrders(batch) = &command
+            && let Some(route) = self.mixed_cancel_routes.get(&batch.instrument_id)
+        {
+            self.route_mixed_cancels(route, batch);
             return;
         }
 
@@ -4471,7 +4524,7 @@ impl ExecutionEngine {
         };
 
         if mixed_owned {
-            let reason = "Mixed financial owner requires individual risk-routed submit or cancel";
+            let reason = "Unsupported command for mixed financial owner";
 
             match &command {
                 TradingCommand::SubmitOrder(_) | TradingCommand::SubmitOrderList(_) => {

@@ -315,6 +315,14 @@ Recovery reconciles their scoped order and position identifiers, original
 instructions, event histories and remaining quantities with reservations.
 Only future fills trigger new callbacks.
 
+For a mixed strategy, use `cancel_order`, `cancel_orders` for one instrument,
+or `cancel_all_orders` with the default strategy scope. The batch validates
+ownership and request identities before routing. Each cancellation then
+commits separately. Unsupported parameters cause a local denial. A saved
+order history must pair each pending cancellation with its own denial or
+committed confirmation. Recovery preserves earlier partial fills without
+repeating cancellation callbacks. Venue-wide cancellation is unavailable.
+
 Version 2 saves order and order-list generator counts per strategy, including
 unused IDs. It restores these before the strategy load hook. The native
 risk engine rebuilds independent submission and modification windows from

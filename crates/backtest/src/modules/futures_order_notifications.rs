@@ -51,6 +51,7 @@ pub(super) enum Transition<'a> {
         command_id: UUID4,
     },
     Canceled,
+    CancelConfirmed(UUID4),
     Expired,
     Filled {
         trade: &'a str,
@@ -137,19 +138,26 @@ pub(super) fn notification(
             update.causation_id = Some(command_id);
             OrderEventAny::Updated(update)
         }
-        Transition::Canceled => OrderEventAny::Canceled(OrderCanceled::new(
-            trader,
-            strategy,
-            instrument,
-            id,
-            event_id,
-            at,
-            at,
-            false,
-            Some(venue),
-            Some(account),
-            None,
-        )),
+        Transition::Canceled | Transition::CancelConfirmed(_) => {
+            let mut canceled = OrderCanceled::new(
+                trader,
+                strategy,
+                instrument,
+                id,
+                event_id,
+                at,
+                at,
+                false,
+                Some(venue),
+                Some(account),
+                None,
+            );
+
+            if let Transition::CancelConfirmed(command_id) = transition {
+                canceled.causation_id = Some(command_id);
+            }
+            OrderEventAny::Canceled(canceled)
+        }
         Transition::Expired => OrderEventAny::Expired(OrderExpired::new(
             trader,
             strategy,

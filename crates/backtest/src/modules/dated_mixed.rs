@@ -2684,16 +2684,39 @@ impl DatedMixedModule {
             let history = histories
                 .remove(&id)
                 .context("unknown or duplicate mixed order mirror")?;
-            // Pending and denied modifications are local strategy/risk events.
-            // Every successful update must still match a committed notification.
+            // Pending requests and local denials are absent from the financial ledger.
+            // Confirmed changes must match both the command and a committed notification.
             let mut committed = history.into_iter();
             let mut pending = None;
+            let mut cancel = None;
 
             for event in mirror.events.iter().skip(1) {
                 match event {
+                    OrderEventAny::PendingCancel(request) => {
+                        anyhow::ensure!(
+                            pending.is_none() && cancel.is_none() && request.causation_id.is_some(),
+                            "invalid pending mixed cancellation"
+                        );
+                        cancel = request.causation_id;
+                        continue;
+                    }
+                    OrderEventAny::CancelDenied(denial) => {
+                        anyhow::ensure!(
+                            cancel.is_some() && cancel.take() == denial.causation_id,
+                            "unmatched mixed cancellation denial"
+                        );
+                        continue;
+                    }
+                    OrderEventAny::Canceled(confirmation) => {
+                        // A financial action can also cancel a resting order without a request.
+                        anyhow::ensure!(
+                            cancel.take() == confirmation.causation_id,
+                            "unmatched mixed cancellation"
+                        );
+                    }
                     OrderEventAny::PendingUpdate(update) => {
                         anyhow::ensure!(
-                            pending.is_none() && update.causation_id.is_some(),
+                            pending.is_none() && cancel.is_none() && update.causation_id.is_some(),
                             "invalid pending mixed modification"
                         );
                         pending = update.causation_id;
@@ -2723,7 +2746,8 @@ impl DatedMixedModule {
                 order.account_id() == Some(self.account)
                     && self.market_instruments.contains(&order.instrument_id())
                     && committed.next().is_none()
-                    && pending.is_none(),
+                    && pending.is_none()
+                    && cancel.is_none(),
                 "mixed runtime mirror identity or history mismatch"
             );
 
@@ -4168,24 +4192,33 @@ impl DatedMixedModule {
             .context("mixed state is borrowed")?;
         self.check_runtime(&state, command.instrument_id, at)?;
         let mirror = self.runtime_cache.borrow();
-        if let Some(MixedRuntimeCache { cache, ids, .. }) = mirror.as_ref() {
+        let transition = if let Some(MixedRuntimeCache { cache, ids, .. }) = mirror.as_ref() {
             let cache = cache.try_borrow()?;
             let order = cache
                 .order_owned(&command.client_order_id)
                 .context("missing mixed native cancel order")?;
             anyhow::ensure!(
                 ids.contains(&command.instrument_id)
-                    && command
-                        .venue_order_id
-                        .is_none_or(|id| order.venue_order_id() == Some(id)),
+                    && order.account_id() == Some(self.account)
+                    && order.strategy_id() == command.strategy_id
+                    && order.instrument_id() == command.instrument_id
+                    && order.trader_id() == command.trader_id
+                    && cache.client_id(&command.client_order_id).copied() == command.client_id
+                    && order.venue_order_id().is_some()
+                    && order.venue_order_id() == command.venue_order_id
+                    && order.is_pending_cancel()
+                    && matches!(order.last_event(), OrderEventAny::PendingCancel(request)
+                        if request.causation_id == Some(command.command_id)),
                 "mixed native cancel identity mismatch"
             );
+            Transition::CancelConfirmed(command.command_id)
         } else {
             anyhow::ensure!(
                 command.venue_order_id.is_none(),
                 "explicit mixed runtime has no native venue order mirror"
             );
-        }
+            Transition::Canceled
+        };
         let id = lane.cancel_key(command, at)?;
         let mut next = state.committed.clone();
         if let Some(order) = next.projection.reserved_bond_order(&id) {
@@ -4198,7 +4231,7 @@ impl DatedMixedModule {
         } else {
             next.orders.cancel(&id, at)?;
         }
-        self.observe(&mut next, &id, at, Transition::Canceled)?;
+        self.observe(&mut next, &id, at, transition)?;
         next.runtime_orders.remove(&id);
         let update = self.wallet_update(&state.committed, &mut next, at)?;
         state.pending = Some(next);

@@ -2897,6 +2897,79 @@ assert covered.fills == short.fills
 assert replayed == expected_short
 node.dispose()
 
+class CancelStrategy(MixedStrategy):
+    def on_start(self):
+        super().on_start()
+        self.canceled = []
+        self.denied = []
+        if not getattr(self, "restored", False):
+            self.clock.set_time_alert_ns("unsupported", 4)
+        self.fill_quantities = []
+        self.fill_pnls = []
+        if self.clock.timestamp_ns() < 5:
+            self.clock.set_time_alert_ns("cancel", 5)
+
+    def on_time_event(self, event):
+        if event.name == "submit":
+            order = self.order_factory.limit(instruments[0], buy, two, prices[0], **duration(7))
+            self.submit_order(order, position_id=positions[0])
+            if self.mode != "single":
+                second = self.order_factory.limit(instruments[0], buy, quantity, lower_price, **duration(7))
+                self.submit_order(second, position_id=new_cycle)
+            return
+        orders = sorted(self.cache.orders_open(instrument_id=instruments[0]), key=lambda o: str(o.client_order_id))
+        if event.name == "unsupported":
+            if self.mode == "batch":
+                self.cancel_orders([order.client_order_id for order in orders], params={"unsupported": True})
+            else:
+                self.cancel_order(orders[0].client_order_id, params={"unsupported": True})
+        elif self.mode == "single":
+            self.cancel_order(orders[0].client_order_id)
+        elif self.mode == "batch":
+            self.cancel_orders([order.client_order_id for order in orders])
+        else:
+            self.cancel_all_orders(instruments[0], order_side=buy)
+
+    def on_order_cancel_denied(self, event):
+        self.denied.append(event.ts_event)
+
+    def on_order_canceled(self, event):
+        order = self.cache.order(event.client_order_id)
+        self.canceled.append((event.ts_event, order.filled_qty))
+
+def run_cancel(mode, start, **kwargs):
+    config = BacktestRunConfig(
+        id="cancel", venues=[], data=[], start=start, end=10, raise_exception=True,
+        mixed_strategy=(working_json, definitions), dispose_on_completion=False, **kwargs,
+    )
+    node = BacktestNode([config])
+    node.build()
+    strategy = CancelStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+    strategy.mode = mode
+    node.add_strategy("cancel", strategy)
+    result, = node.run()
+    count = 1 if mode == "single" else 2
+    denied = 2 if mode == "batch" else 1
+    assert strategy.denied == ([4] * denied if start == 1 else []), strategy.denied
+    assert len(strategy.canceled) == (count if start < 5 else 0), strategy.canceled
+    if start < 5:
+        assert all(t == 5 for t, _ in strategy.canceled)
+        assert sum(q.as_decimal() for _, q in strategy.canceled) == 1
+    assert len(strategy.accepted) == count and len(strategy.fills) == 1
+    assert strategy.portfolio.net_position(instruments[0]) == 1
+    assert not strategy.cache.orders_open(instrument_id=instruments[0])
+    return node, strategy, json.loads(result.summary["mixed_run_reports_json"])
+
+for mode in ("single", "batch", "all"):
+    for boundary in (4, 5):
+        node, initial, baseline = run_cancel(mode, 1, mixed_checkpoint_at=boundary)
+        saved, fingerprint = node.take_mixed_strategy_checkpoint("cancel")
+        node.dispose()
+        node, resumed, replayed = run_cancel(mode, boundary, mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
+        assert initial.fills == resumed.fills
+        assert replayed == baseline
+        node.dispose()
+
 class ResizeStrategy(MixedStrategy):
     def on_start(self):
         super().on_start()
