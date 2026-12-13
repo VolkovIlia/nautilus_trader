@@ -9,7 +9,7 @@ use nautilus_common::cache::Cache;
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    enums::{AccountType, OrderStatus},
+    enums::{AccountType, OrderSide, OrderStatus},
     events::{AccountState, OrderEventAny, OrderFilled},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, TraderId,
@@ -637,6 +637,23 @@ pub(crate) fn capture_retained_orders(
                 && order.instrument_id() == intent.instrument(),
             "native retained order {order_id} has conflicting ownership"
         );
+
+        if let Some((strategy, target)) = intent.reduction {
+            anyhow::ensure!(
+                order.is_reduce_only()
+                    && order.strategy_id() == strategy
+                    && order.order_side() == OrderSide::Sell
+                    && cache.position_id(&order_id) == Some(&target)
+                    && order.position_id().is_none_or(|id| id == target),
+                "retained cash reduction {order_id} has conflicting position routing"
+            );
+        } else {
+            // Earlier journal versions admitted reduce-only only on bracket exits.
+            anyhow::ensure!(
+                !order.is_reduce_only() || order.parent_order_id().is_some(),
+                "missing retained position target for cash reduction {order_id}"
+            );
+        }
         snapshots.push((id, order));
     }
 
@@ -1070,7 +1087,7 @@ fn verify_order_applied_with(
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
-        enums::{LiquiditySide, OrderSide, OrderType},
+        enums::{LiquiditySide, OrderType},
         identifiers::{ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
         types::{Currency, Price},
     };

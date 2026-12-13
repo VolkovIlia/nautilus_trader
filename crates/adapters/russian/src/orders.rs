@@ -15,7 +15,7 @@ use nautilus_model::{
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{OrderEventAny, OrderSubmitted},
     financial::{DatedTerms, ExactMoney, QuoteConvention},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId},
     orders::{Order, OrderAny},
     types::Currency,
 };
@@ -229,6 +229,9 @@ pub struct PreparedOrder {
     production_bond_nominal: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release_submission: Option<Box<OrderSubmitted>>,
+    // Local routing proof only. T-Bank has no reduce-only wire field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reduction: Option<(StrategyId, PositionId)>,
 }
 
 fn pow(n: u32) -> anyhow::Result<i128> {
@@ -403,6 +406,7 @@ impl PreparedOrder {
             prepared_at: at,
             production_bond_nominal: None,
             release_submission: None,
+            reduction: None,
         };
         result.validate()?;
         Ok(result)
@@ -492,6 +496,11 @@ impl PreparedOrder {
         if let Some(nanos) = self.price_nanos {
             wire_price(nanos)?;
         }
+
+        anyhow::ensure!(
+            self.reduction.is_none() || self.side == OrderSide::Sell,
+            "invalid retained cash reduction"
+        );
 
         if let Some(event) = &self.release_submission {
             anyhow::ensure!(
@@ -760,6 +769,7 @@ impl PreparedOrder {
                 && self.instrument == original.instrument
                 && self.uid == original.uid
                 && self.side == original.side
+                && self.reduction == original.reduction
                 && self.instruction == OrderInstruction::LimitDay
                 && original.instruction == OrderInstruction::LimitDay
                 && self.lots == original.lots
@@ -1286,9 +1296,16 @@ pub(crate) mod tests {
         (verified, terms)
     }
     fn moex_cache(verified: &VerifiedInstrument, client: ClientId) -> Rc<RefCell<Cache>> {
+        cash_cache(verified, client, AccountId::from("TBANK_SANDBOX-account"))
+    }
+
+    fn cash_cache(
+        verified: &VerifiedInstrument,
+        client: ClientId,
+        account: AccountId,
+    ) -> Rc<RefCell<Cache>> {
         let rub = Currency::RUB();
         let cash = Money::from_decimal_exact(Decimal::from(5000), rub).unwrap();
-        let account = AccountId::from("TBANK_SANDBOX-account");
         let state = AccountState::new(
             account,
             AccountType::Cash,
@@ -1613,7 +1630,288 @@ pub(crate) mod tests {
         drop(OrderJournal::reopen(&path, "account").unwrap());
     }
 
-    fn settle_bracket_entry(
+    #[rstest::rstest]
+    #[case::sandbox(Environment::Sandbox, 10)]
+    #[case::production_scope(Environment::Production, 20)]
+    fn cash_reduction_retains_native_target(#[case] environment: Environment, #[case] units: u64) {
+        use nautilus_model::{
+            enums::{OmsType, TradingState},
+            identifiers::{TradeId, VenueOrderId},
+            orders::stubs::TestOrderEventStubs,
+            position::Position,
+        };
+
+        let (verified, terms) = fixture();
+        let id = terms.instrument;
+        let client = ClientId::from("TBANK");
+        let (account, scope) = match environment {
+            Environment::Sandbox => (AccountId::from("TBANK_SANDBOX-account"), None),
+            Environment::Production => (AccountId::from("TBANK_PRODUCTION-account"), Some(id)),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        let mut journal = OrderJournal::create_scoped(&path, "account", scope).unwrap();
+        if scope.is_some() {
+            journal
+                .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                    bond_coupons: vec![],
+                    account: "account".into(),
+                    opened_at: 1.into(),
+                    as_of: 10.into(),
+                    cash_nanos: 5_000_000_000_000,
+                    positions: std::collections::HashMap::new(),
+                    executions: vec![],
+                    orders: std::collections::HashMap::new(),
+                })
+                .unwrap();
+        }
+        let cache = cash_cache(&verified, client, account);
+        let parent = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from("entry"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(20))
+            .price(Price::from("100.25"))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        let position_id = nautilus_common::cache::netting_position_id(id, parent.strategy_id());
+        cache
+            .borrow_mut()
+            .add_order(parent.clone(), Some(position_id), Some(client), false)
+            .unwrap();
+        let mut buy = SubmitOrder::new(
+            parent.trader_id(),
+            Some(client),
+            parent.strategy_id(),
+            id,
+            parent.client_order_id(),
+            parent.init_event().clone(),
+            None,
+            Some(position_id),
+            None,
+            UUID4::new(),
+            10.into(),
+            None,
+        );
+        let resolve_entry = |cmd: &mut SubmitOrder| {
+            crate::bracket::resolve_cash_order(
+                cmd,
+                &parent,
+                &cache.borrow(),
+                client,
+                account,
+                environment,
+                &journal,
+            )
+        };
+        let mut foreign = buy.clone();
+        foreign.position_id = Some(PositionId::from("OTHER"));
+        assert!(resolve_entry(&mut foreign).is_err());
+        assert!(resolve_entry(&mut buy).unwrap().reduction.is_none());
+        let entry =
+            PreparedOrder::from_command("account", &buy, &verified, &terms, 11.into(), 10).unwrap();
+        journal.admit_submit(entry).unwrap();
+        let parent = &parent;
+        let submitted = TestOrderEventStubs::submitted(parent, account);
+        cache.borrow_mut().update_order(&submitted).unwrap();
+        let accepted = TestOrderEventStubs::accepted(parent, account, VenueOrderId::from("V-1"));
+        cache.borrow_mut().update_order(&accepted).unwrap();
+        let accepted = cache
+            .borrow()
+            .order_owned(&parent.client_order_id())
+            .unwrap();
+        let instrument =
+            crate::live_instruments::spot_instrument(&verified, Currency::RUB(), None).unwrap();
+        let fill = TestOrderEventStubs::filled(
+            &accepted,
+            &instrument,
+            Some(TradeId::from("T-ENTRY")),
+            Some(position_id),
+            Some(Price::from("100.00")),
+            Some(Quantity::from(20)),
+            None,
+            Some("0.01 RUB".parse().unwrap()),
+            Some(14.into()),
+            Some(account),
+        );
+        cache.borrow_mut().update_order(&fill).unwrap();
+        let position = Position::new(&instrument, fill.into());
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+
+        let sale = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from("exit"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(units))
+            .price(Price::from("101.00"))
+            .time_in_force(TimeInForce::Day)
+            .reduce_only(true)
+            .build();
+        let key = sale.client_order_id();
+        let command = SubmitOrder::new(
+            sale.trader_id(),
+            Some(client),
+            sale.strategy_id(),
+            id,
+            key,
+            sale.init_event().clone(),
+            None,
+            Some(position_id),
+            None,
+            UUID4::new(),
+            16.into(),
+            None,
+        );
+        cache
+            .borrow_mut()
+            .add_order(sale.clone(), Some(position_id), Some(client), false)
+            .unwrap();
+        let resolve = |cmd: &mut SubmitOrder, journal: &OrderJournal, env| {
+            crate::bracket::resolve_cash_order(
+                cmd,
+                &sale,
+                &cache.borrow(),
+                client,
+                account,
+                env,
+                journal,
+            )
+        };
+        assert!(resolve(&mut command.clone(), &journal, environment).is_err());
+        let (_, refresh) =
+            settle_cash_entry(&cache.borrow(), &mut journal, parent, client, account);
+        cache.borrow_mut().update_account_state(&refresh).unwrap();
+        drop(journal);
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+        let wrong_env = if scope.is_some() {
+            Environment::Sandbox
+        } else {
+            Environment::Production
+        };
+        assert!(resolve(&mut command.clone(), &journal, wrong_env).is_err());
+        let mut wrong = command.clone();
+        wrong.position_id = None;
+        assert!(resolve(&mut wrong, &journal, environment).is_err());
+        wrong.position_id = Some(PositionId::from("UNKNOWN"));
+        assert!(resolve(&mut wrong, &journal, environment).is_err());
+        let mut wrong = command.clone();
+        wrong.strategy_id = StrategyId::from("OTHER-001");
+        assert!(resolve(&mut wrong, &journal, environment).is_err());
+        let mut wrong = command.clone();
+        wrong.order_init.quantity = Quantity::from(30);
+        assert!(resolve(&mut wrong, &journal, environment).is_err());
+        let mut wrong = command.clone();
+        wrong.order_init.order_side = OrderSide::Buy;
+        assert!(resolve(&mut wrong, &journal, environment).is_err());
+
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        portfolio.initialize_positions();
+        let mut risk =
+            RiskEngine::new(RiskEngineConfig::default(), portfolio, clock, cache.clone());
+        let (handler, execution) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+        risk.set_trading_state(TradingState::Reducing);
+        risk.execute(TradingCommand::SubmitOrder(command));
+        let messages = execution.get_messages();
+        let [TradingCommand::SubmitOrder(admitted)] = messages.as_slice() else {
+            panic!("expected risk-admitted sale, received {messages:?}")
+        };
+        let mut wire = admitted.clone();
+        assert!(
+            PreparedOrder::from_command("account", &wire, &verified, &terms, 17.into(), 10)
+                .is_err()
+        );
+        let admission = resolve(&mut wire, &journal, environment).unwrap();
+        assert_eq!(admission.release_id, None);
+        let mut intent =
+            PreparedOrder::from_command("account", &wire, &verified, &terms, 17.into(), 10)
+                .unwrap();
+        intent.reduction = admission.reduction;
+        assert!(cache.borrow().order(&key).unwrap().is_reduce_only());
+        assert_eq!(intent.request_body().unwrap()["confirmMarginTrade"], false);
+        let request = intent.request_id();
+        journal.admit_submit(intent).unwrap();
+        let submitted = TestOrderEventStubs::submitted(&sale, account);
+        cache.borrow_mut().update_order(&submitted).unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+        let retained = journal.order(request).unwrap();
+        assert_eq!(retained.reduction, Some((sale.strategy_id(), position_id)));
+        let mut replacement = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            key,
+            &verified,
+            &terms,
+            OrderSide::Sell,
+            OrderInstruction::LimitDay,
+            Decimal::from(units),
+            Some(Decimal::from(102)),
+            18.into(),
+            10,
+        )
+        .unwrap();
+        assert!(replacement.validate_replacement(retained).is_err());
+        replacement.reduction = Some((sale.strategy_id(), PositionId::from("OTHER")));
+        assert!(replacement.validate_replacement(retained).is_err());
+        replacement.reduction = retained.reduction;
+        replacement.validate_replacement(retained).unwrap();
+        let observed = BrokerOrderObservation {
+            request_id: request,
+            venue_order_id: "V-2".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: retained.lots(),
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 19.into(),
+            order_date: Some(18.into()),
+        };
+        assert!(
+            crate::reports::order_report(account, retained, &observed)
+                .unwrap()
+                .reduce_only
+        );
+        let snapshots = crate::recovery::capture_retained_orders(
+            &journal,
+            &cache.borrow(),
+            account,
+            sale.trader_id(),
+            client,
+            None,
+        )
+        .unwrap();
+        assert_eq!(snapshots.len(), 2);
+        let restored = cash_cache(&verified, client, account);
+        let mut restored = restored.borrow_mut();
+
+        for (_, order) in snapshots {
+            let target = (order.client_order_id() == key).then(|| PositionId::from("OTHER"));
+            restored
+                .add_order(order, target, Some(client), false)
+                .unwrap();
+        }
+        assert!(
+            crate::recovery::capture_retained_orders(
+                &journal,
+                &restored,
+                account,
+                sale.trader_id(),
+                client,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    fn settle_cash_entry(
         cache: &Cache,
         journal: &mut OrderJournal,
         parent: &OrderAny,
@@ -1818,6 +2116,7 @@ pub(crate) mod tests {
         let resolve = |cmd: &mut SubmitOrder, journal: &OrderJournal, env| {
             let order = cache.borrow().order_owned(&cmd.client_order_id).unwrap();
             resolve_cash_order(cmd, &order, &cache.borrow(), client, account, env, journal)
+                .map(|admission| admission.release_id)
         };
         assert!(resolve(&mut entry.clone(), &journal, Environment::Production).is_err());
         let mut foreign = entry.clone();
@@ -1883,7 +2182,7 @@ pub(crate) mod tests {
             emulator = OrderEmulator::with_config(clock, cache.clone(), policy);
         }
         let settlement = settle
-            .then(|| settle_bracket_entry(&cache.borrow(), &mut journal, parent, client, account));
+            .then(|| settle_cash_entry(&cache.borrow(), &mut journal, parent, client, account));
         let journal = Rc::new(journal);
 
         if let Some((cut, _)) = &settlement {

@@ -55,7 +55,7 @@ use config::ExecutionEngineConfig;
 use futures::future::join_all;
 use indexmap::{IndexMap, IndexSet};
 use nautilus_common::{
-    cache::{Cache, PositionRef, external_netting_position_id},
+    cache::{Cache, PositionRef, external_netting_position_id, netting_position_id},
     clients::ExecutionClient,
     clock::Clock,
     enums::LogColor,
@@ -8243,13 +8243,6 @@ impl ExecutionEngine {
                 .expect("own order book was ensured above")
         })
     }
-}
-
-pub(crate) fn netting_position_id(
-    instrument_id: InstrumentId,
-    strategy_id: StrategyId,
-) -> PositionId {
-    PositionId::new(format!("{instrument_id}-{strategy_id}"))
 }
 
 fn rescale_fill_void_qty(qty: Quantity, precision: u8) -> anyhow::Result<Quantity> {

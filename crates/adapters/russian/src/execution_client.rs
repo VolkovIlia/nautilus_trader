@@ -1207,7 +1207,7 @@ impl ExecutionClient for TBankReconciliationClient {
             .financial_source
             .context("financial source unavailable")?;
         let bracket_entry = cmd.order_init.contingency_type == Some(ContingencyType::Oto);
-        let (local_positions, prior_orders, local_cash, fee_evidence, release_id) = {
+        let (local_positions, prior_orders, local_cash, fee_evidence, admission) = {
             let owner = self
                 .inner
                 .try_lock()
@@ -1243,7 +1243,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 "native cached order differs from command"
             );
 
-            let release_id = crate::bracket::resolve_cash_order(
+            let admission = crate::bracket::resolve_cash_order(
                 &mut cmd,
                 &order,
                 &cache,
@@ -1275,13 +1275,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 mode.trader,
                 &prior_orders,
             )?;
-            (
-                positions,
-                prior_orders,
-                local_cash,
-                fee_evidence,
-                release_id,
-            )
+            (positions, prior_orders, local_cash, fee_evidence, admission)
         };
         let trader = mode.trader;
         let manifest = self
@@ -1328,7 +1322,7 @@ impl ExecutionClient for TBankReconciliationClient {
                         owner.verify_production_buy_cost(&order, broker_cash.free).await?;
                         financial_source.verify_inventory(owner.journal(), &after, false)?;
                         after.verify_positions(&local_positions)?;
-                        owner.verify_cash_session(&manifest.mapping,&order,bracket_entry || release_id.is_some()).await?;
+                        owner.verify_cash_session(&manifest.mapping,&order,bracket_entry || admission.release_id.is_some()).await?;
                         anyhow::ensure!(health.is_healthy(),"private stream generation lost during admission");
                         Ok::<_,anyhow::Error>((order,after))
                     }.await;
@@ -1344,8 +1338,9 @@ impl ExecutionClient for TBankReconciliationClient {
                             return Err(e);
                         }
                     };
+                    order.reduction=admission.reduction;
                     let id=order.request_id();
-                    let event=order.submission_event(&cmd,account,release_id,get_atomic_clock_realtime().get_time_ns());
+                    let event=order.submission_event(&cmd,account,admission.release_id,get_atomic_clock_realtime().get_time_ns());
                     let result=owner.submit_after_admission(order,max_age,Some((cmd.strategy_id,&after)),||{
                         anyhow::ensure!(health.is_healthy(),"private stream generation lost before RPC");
                         sender.send(ExecutionEvent::Order(OrderEventAny::Submitted(event)))

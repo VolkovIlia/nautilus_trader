@@ -1400,7 +1400,7 @@ impl SandboxOrderClient {
                 && terms.money.currency.code.as_str() == "RUB",
             "only RUB spot replacement supported"
         );
-        let revised = PreparedOrder::prepare(
+        let mut revised = PreparedOrder::prepare(
             self.journal.account(),
             request,
             original.client_order_id(),
@@ -1413,6 +1413,7 @@ impl SandboxOrderClient {
             at,
             max_age_ns,
         )?;
+        revised.reduction = original.reduction;
 
         if self.client.environment() == Environment::Production {
             use nautilus_model::{

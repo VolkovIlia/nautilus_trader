@@ -388,7 +388,7 @@ impl PyBacktestEngine {
     }
 
     /// Adds a native mixed strategy venue using data-only historical policies.
-    /// The strategy submits ordinary explicit-position GTD limit orders.
+    /// The strategy submits explicit-position DAY or GTD limit orders.
     #[pyo3(name = "add_mixed_strategy_replay_json")]
     fn py_add_mixed_strategy_replay_json(
         &mut self,
@@ -1964,6 +1964,7 @@ mod model_tests {
         #[case] dirty: &str,
         #[case] equity_nanos: &str,
         #[case] pnl: &str,
+        #[values(false, true)] day: bool,
     ) {
         use nautilus_model::{
             data::{OrderBookDelta, order::BookOrder},
@@ -2154,6 +2155,20 @@ mod model_tests {
             })
             .collect::<Vec<_>>();
 
+        if day {
+            for instrument in instruments {
+                for (open, close) in [(2_u64, 7_u64), (8, 10)] {
+                    actions.push(MixedReplayAction::DaySession {
+                        instrument,
+                        opens_at: open.into(),
+                        closes_at: close.into(),
+                        available_at: 1_u64.into(),
+                        source_sha256: "c".repeat(64),
+                    });
+                }
+            }
+        }
+
         for at in [3_u64, 4] {
             actions.push(MixedReplayAction::BondSettlementEvidence(
                 MixedBondSettlementEvidence {
@@ -2313,7 +2328,16 @@ mod model_tests {
                 .set_item(
                     "positions",
                     (0..4)
-                        .map(|i| PositionId::from(format!("MIX-P-{i}").as_str()))
+                        .map(|i| {
+                            if day {
+                                nautilus_common::cache::netting_position_id(
+                                    instruments[i],
+                                    config.strategy_id,
+                                )
+                            } else {
+                                PositionId::from(format!("MIX-P-{i}").as_str())
+                            }
+                        })
                         .collect::<Vec<_>>(),
                 )
                 .unwrap();
@@ -2329,7 +2353,17 @@ mod model_tests {
                 )
                 .unwrap();
             globals.set_item("buy", OrderSide::Buy).unwrap();
-            globals.set_item("gtd", TimeInForce::Gtd).unwrap();
+            globals
+                .set_item(
+                    "tif",
+                    if day {
+                        TimeInForce::Day
+                    } else {
+                        TimeInForce::Gtd
+                    },
+                )
+                .unwrap();
+            globals.set_item("day", day).unwrap();
             globals.set_item("quantity", Quantity::from(1)).unwrap();
             globals
                 .set_item("mixed_account", AccountId::from("MOEX-001"))
@@ -2388,6 +2422,9 @@ def check_mixed_portfolio(portfolio):
     assert samples[1].total_equity[0].as_decimal() * 10**9 == int(expected_equity)
     assert portfolio.statistics().pnls["RUB"]["PnL (total)"] == int(expected_pnl) / 10**9
 
+def duration(deadline):
+    return {"time_in_force": tif} if day else {"time_in_force": tif, "expire_time": deadline}
+
 class MixedStrategy(Strategy):
     def on_start(self):
         self.opening_times = [s.ts_event for s in self.portfolio.snapshots(mixed_account)]
@@ -2411,7 +2448,7 @@ class MixedStrategy(Strategy):
     def on_time_event(self, event):
         for instrument, position, price in zip(instruments, positions, prices):
             order = self.order_factory.limit(instrument, buy, quantity, price,
-                time_in_force=gtd, expire_time=7)
+                **duration(7))
             self.submit_order(order, position_id=position)
 
     def on_order_accepted(self, event):
@@ -2601,7 +2638,7 @@ class ExitStrategy(MixedStrategy):
 
     def submit_limit(self, index, side, size, cycle, reduce):
         order = self.order_factory.limit(instruments[index], side, size, prices[index],
-            time_in_force=gtd, expire_time=10, reduce_only=reduce)
+            reduce_only=reduce, **duration(10))
         self.submit_order(order, position_id=cycle)
 
     def on_time_event(self, event):
@@ -2823,8 +2860,8 @@ class ShortStrategy(MixedStrategy):
     def on_time_event(self, event):
         closing = event.name == "cover"
         order = self.order_factory.limit(instruments[2], buy if closing else sell, quantity,
-            close_limit if closing else prices[2], time_in_force=gtd,
-            expire_time=10 if closing else 7, reduce_only=closing)
+            close_limit if closing else prices[2], reduce_only=closing,
+            **duration(10 if closing else 7))
         self.submit_order(order, position_id=positions[2])
 
 def run_short(start, **kwargs):
@@ -2862,7 +2899,12 @@ class WorkingStrategy(MixedStrategy):
         self.fill_quantities = []
         self.fill_pnls = []
         self.denials = []
+        self.expired = []
         self.clock.set_time_alert_ns("extra", 5)
+
+    def on_order_expired(self, event):
+        order = self.cache.order(event.client_order_id)
+        self.expired.append((str(event.client_order_id), event.ts_event, order.time_in_force, order.expire_time))
 
     def on_order_denied(self, event):
         self.denials.append(str(event.reason))
@@ -2870,15 +2912,15 @@ class WorkingStrategy(MixedStrategy):
     def on_time_event(self, event):
         if event.name == "extra":
             order = self.order_factory.limit(instruments[0], buy, quantity, prices[0],
-                time_in_force=gtd, expire_time=7)
+                **duration(7))
             self.extra_id = str(order.client_order_id)
             self.submit_order(order, position_id=new_cycle)
             return
         # Exercise a gap between generated IDs and actual submissions.
-        self.order_factory.limit(instruments[0], buy, quantity, prices[0], time_in_force=gtd, expire_time=7)
+        self.order_factory.limit(instruments[0], buy, quantity, prices[0], **duration(7))
         for i, (instrument, position, price) in enumerate(zip(instruments, positions, prices)):
             order = self.order_factory.limit(instrument, buy, two if i == 0 else quantity, price,
-                time_in_force=gtd, expire_time=7)
+                **duration(7))
             self.submit_order(order, position_id=position)
 
 def run_working(name, start, capacity, **kwargs):
@@ -2900,6 +2942,7 @@ def run_working(name, start, capacity, **kwargs):
         assert len(strategy.denials) == 1 and "exceeded mixed submission rate" in strategy.denials[0], strategy.denials
     else:
         assert not strategy.denials
+        assert strategy.expired == [(strategy.extra_id, 7, tif, None if day else 7)], strategy.expired
     assert strategy.fill_quantities[-1] == 2
     assert strategy.portfolio.net_position(instruments[0]) == 2
     return node, strategy, json.loads(result.summary["mixed_run_reports_json"])

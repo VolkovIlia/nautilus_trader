@@ -194,6 +194,7 @@ pub fn order_report(
         obs.observed_at,
         None,
     );
+    report.reduce_only = order.reduction.is_some();
     report.price = order
         .native_price()
         .map(|p| price(p, order.price_precision()))

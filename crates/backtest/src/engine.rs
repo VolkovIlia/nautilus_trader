@@ -284,7 +284,7 @@ impl Debug for MixedRuntimeCommands {
 }
 
 impl MixedRuntimeCommands {
-    /// Reserve a standard native GTD limit instruction from a strategy callback.
+    /// Reserve a standard native DAY or GTD limit instruction from a strategy callback.
     /// The next eligible market observation may generate a simulated fill.
     ///
     /// # Errors

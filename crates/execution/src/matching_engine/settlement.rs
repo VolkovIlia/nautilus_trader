@@ -14,6 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use ahash::AHashMap;
+use nautilus_common::cache::netting_position_id;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     accounts::{Account, AccountAny},
@@ -34,7 +35,6 @@ use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::OrderMatchingEngine;
-use crate::engine::netting_position_id;
 
 impl OrderMatchingEngine {
     pub(super) fn process_option_expiry(&mut self, ts_now: UnixNanos) -> anyhow::Result<bool> {

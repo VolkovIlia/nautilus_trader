@@ -39,7 +39,7 @@ use std::{
 use indexmap::{IndexMap, IndexSet};
 use jiff::SignedDuration;
 use nautilus_common::{
-    cache::Cache,
+    cache::{Cache, netting_position_id},
     clock::Clock,
     messages::execution::{
         BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, ModifyOrder,
@@ -90,7 +90,6 @@ use self::{
     orders::{MatchingOrders, OtoCommand},
 };
 use crate::{
-    engine::netting_position_id,
     matching::{MatchAction, OrderMatchingCore, RestingOrder},
     models::{
         fee::{FeeModel, FeeModelHandle},

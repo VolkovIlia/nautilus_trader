@@ -9822,6 +9822,13 @@ fn legacy_external_netting_position_id(instrument_id: InstrumentId) -> PositionI
     PositionId::new(format!("{instrument_id}-EXTERNAL"))
 }
 
+/// Returns the standard NETTING position ID for a strategy and instrument.
+/// External account recovery may use an account-scoped ID instead.
+#[must_use]
+pub fn netting_position_id(instrument_id: InstrumentId, strategy_id: StrategyId) -> PositionId {
+    PositionId::new(format!("{instrument_id}-{strategy_id}"))
+}
+
 /// Returns the account-scoped position ID for automatic EXTERNAL NETTING.
 ///
 /// Uses `<account_id>:<instrument_id>-EXTERNAL` with reserved characters escaped.

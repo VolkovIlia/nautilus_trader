@@ -40,7 +40,7 @@ use nautilus_execution::matching_engine::bond::{
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Data, OrderBookDelta},
-    enums::{InstrumentClass, OptionPremiumStyle, OrderSide, OrderStatus},
+    enums::{InstrumentClass, OptionPremiumStyle, OrderSide, OrderStatus, TimeInForce},
     events::OrderEventAny,
     financial::{
         CashAuthority, CashOrderIntent, CashReason, ClearingCheckpoint, DatedTerms, DeliveryTarget,
@@ -513,6 +513,14 @@ pub enum MixedReplayAction {
     /// Historical L3 update with independent exchange and availability clocks.
     MarketDelta(OrderBookDelta),
     EnableAutoMatch(MixedAutoMatchPolicy),
+    /// Published window for DAY orders, including the exclusive expiry boundary.
+    DaySession {
+        instrument: InstrumentId,
+        opens_at: UnixNanos,
+        closes_at: UnixNanos,
+        available_at: UnixNanos,
+        source_sha256: String,
+    },
     EnableMarginControl(MixedMarginPolicy),
     BondSettlementEvidence(MixedBondSettlementEvidence),
     SettleDerivative(MixedDerivativeSettlement),
@@ -587,6 +595,7 @@ impl MixedReplayAction {
             | Self::MatchCash { event: e, .. } => e.effective_at,
             Self::MarketDelta(delta) => delta.ts_init,
             Self::EnableAutoMatch(policy) => policy.at,
+            Self::DaySession { opens_at, .. } => *opens_at,
             Self::EnableMarginControl(policy) => policy.at,
             Self::BondSettlementEvidence(evidence) => evidence.trade_at,
             Self::SettleDerivative(settlement) => settlement.at,
@@ -770,7 +779,8 @@ impl MixedStrategyReplayConfig {
                         "duplicate mixed strategy bond publication"
                     );
                 }
-                MixedReplayAction::SettleDerivative(_)
+                MixedReplayAction::DaySession { .. }
+                | MixedReplayAction::SettleDerivative(_)
                 | MixedReplayAction::CashExpiry(_)
                 | MixedReplayAction::EnableMarginControl(_)
                 | MixedReplayAction::FxConversion(_)
@@ -1194,6 +1204,7 @@ pub struct DatedMixedModule {
     max_mark_age_ns: u64,
     deadlines: Vec<UnixNanos>,
     market_instruments: BTreeSet<InstrumentId>,
+    day_sessions: BTreeMap<InstrumentId, BTreeMap<UnixNanos, UnixNanos>>,
     expiries: BTreeMap<InstrumentId, UnixNanos>,
     initial: Ledger,
     state: RefCell<State>,
@@ -1416,6 +1427,8 @@ impl DatedMixedModule {
                     && config.terms.iter().any(|terms| terms.instrument == *id)),
             "mixed market instrument lacks local dated terms"
         );
+        let mut day_sessions: BTreeMap<InstrumentId, BTreeMap<UnixNanos, UnixNanos>> =
+            BTreeMap::new();
         let mut automatic = BTreeSet::new();
         let mut bond_publications = BTreeSet::new();
         let mut terminal_publications = BTreeSet::new();
@@ -1439,6 +1452,34 @@ impl DatedMixedModule {
             if let MixedReplayAction::EnableMarginControl(_) = action {
                 anyhow::ensure!(!margin_policy_seen, "duplicate mixed margin control policy");
                 margin_policy_seen = true;
+            }
+
+            if let MixedReplayAction::DaySession {
+                instrument,
+                opens_at,
+                closes_at,
+                available_at,
+                source_sha256,
+            } = action
+            {
+                let windows = day_sessions.entry(*instrument).or_default();
+                anyhow::ensure!(
+                    market_instruments.contains(instrument)
+                        && !available_at.is_zero()
+                        && available_at <= opens_at
+                        && opens_at < closes_at
+                        && run_end.is_some_and(|end| *closes_at <= end)
+                        && windows
+                            .last_key_value()
+                            .is_none_or(|(_, prior)| prior <= opens_at)
+                        && source_sha256.len() == 64
+                        && source_sha256
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "invalid or overlapping mixed DAY session"
+                );
+                windows.insert(*opens_at, *closes_at);
+                deadlines.insert(*closes_at);
             }
 
             if let MixedReplayAction::EnableAutoMatch(policy) = action {
@@ -2130,6 +2171,7 @@ impl DatedMixedModule {
             max_mark_age_ns: config.max_mark_age_ns,
             deadlines: deadlines.into_iter().collect(),
             market_instruments,
+            day_sessions,
             expiries,
             state: RefCell::new(State::new(initial.clone())),
             initial,
@@ -2667,7 +2709,12 @@ impl DatedMixedModule {
                         && order
                             .price()
                             .is_some_and(|price| price.as_decimal() == intent.limit)
-                        && order.expire_time() == Some(intent.expires_at)
+                        && self.runtime_expiry(
+                            order.instrument_id(),
+                            order.time_in_force(),
+                            order.expire_time(),
+                            intent.at
+                        )? == intent.expires_at
                         && matches!(
                             order.status(),
                             OrderStatus::Accepted | OrderStatus::PartiallyFilled
@@ -3399,6 +3446,7 @@ impl DatedMixedModule {
                     action,
                     MixedReplayAction::MarketDelta(_)
                         | MixedReplayAction::EnableAutoMatch(_)
+                        | MixedReplayAction::DaySession { .. }
                         | MixedReplayAction::BondSettlementEvidence(_)
                         | MixedReplayAction::SettleDerivative(_)
                         | MixedReplayAction::CashExpiry(_)
@@ -3617,6 +3665,7 @@ impl DatedMixedModule {
                     .all(|action| matches!(
                         action,
                         MixedReplayAction::MarketDelta(_)
+                            | MixedReplayAction::DaySession { .. }
                             | MixedReplayAction::BondSettlementEvidence(_)
                     ))
                 && self.samples.last().is_some_and(|sample| at < sample.at)
@@ -3653,6 +3702,26 @@ impl DatedMixedModule {
         })
     }
 
+    fn runtime_expiry(
+        &self,
+        instrument: InstrumentId,
+        tif: TimeInForce,
+        explicit: Option<UnixNanos>,
+        at: UnixNanos,
+    ) -> anyhow::Result<UnixNanos> {
+        match (tif, explicit) {
+            (TimeInForce::Gtd, Some(expiry)) if at < expiry => Ok(expiry),
+            (TimeInForce::Day, None) => self
+                .day_sessions
+                .get(&instrument)
+                .and_then(|windows| windows.range(..=at).next_back())
+                .map(|(_, close)| *close)
+                .filter(|close| at < *close)
+                .context("no published DAY session at submission"),
+            _ => anyhow::bail!("mixed limit requires DAY or a future GTD deadline"),
+        }
+    }
+
     pub(crate) fn stage_runtime_submit(
         &self,
         risk: &mut RiskEngine,
@@ -3672,15 +3741,18 @@ impl DatedMixedModule {
             .last()
             .context("missing mixed final sample")?
             .at;
+        let expiry = self.runtime_expiry(
+            command.instrument_id,
+            command.order_init.time_in_force,
+            command.order_init.expire_time,
+            at,
+        )?;
         anyhow::ensure!(
-            command
-                .order_init
-                .expire_time
-                .is_some_and(|expiry| expiry <= end
-                    && self
-                        .expiries
-                        .get(&command.instrument_id)
-                        .is_none_or(|terminal| expiry <= *terminal)),
+            expiry <= end
+                && self
+                    .expiries
+                    .get(&command.instrument_id)
+                    .is_none_or(|terminal| expiry <= *terminal),
             "mixed runtime order expiry exceeds replay or contract end"
         );
         let mirror = self.runtime_cache.borrow();
@@ -3741,10 +3813,7 @@ impl DatedMixedModule {
                 compatible
                     && definition.ts_init() <= at
                     && definition.activation_ns().is_none_or(|start| start <= at)
-                    && definition.expiration_ns().is_none_or(|end| command
-                        .order_init
-                        .expire_time
-                        .is_some_and(|expiry| expiry <= end))
+                    && definition.expiration_ns().is_none_or(|end| expiry <= end)
                     && terms.money.currency == definition.settlement_currency()
                     && terms.money.price_increment == definition.price_increment().as_decimal()
                     && terms.money.quantity_increment == definition.size_increment().as_decimal(),
@@ -3758,6 +3827,17 @@ impl DatedMixedModule {
                 "mixed native order differs from command"
             );
         }
+        // The reservation lanes require an absolute deadline. Preserve the
+        // original DAY initialization in the cache and all strategy callbacks.
+        let mut dated;
+        let command = if command.order_init.time_in_force == TimeInForce::Day {
+            dated = command.clone();
+            dated.order_init.time_in_force = TimeInForce::Gtd;
+            dated.order_init.expire_time = Some(expiry);
+            &dated
+        } else {
+            command
+        };
         let prior =
             state
                 .committed
@@ -6288,6 +6368,7 @@ impl DatedMixedModule {
                         "margin control already enabled"
                     );
                 }
+                MixedReplayAction::DaySession { .. } => {}
                 MixedReplayAction::EnableAutoMatch(policy) => {
                     anyhow::ensure!(
                         next.auto_match
@@ -6997,6 +7078,91 @@ mod tests {
         );
         portfolio.register_mixed_snapshot_account(account).unwrap();
         portfolio
+    }
+
+    #[rstest::rstest]
+    fn mixed_day_orders_require_a_published_nonoverlapping_session() {
+        let instrument = InstrumentId::from("STOCK.MOEX");
+        let currency = Currency::RUB();
+        let session = |open: u64, close: u64, published: u64| MixedReplayAction::DaySession {
+            instrument,
+            opens_at: open.into(),
+            closes_at: close.into(),
+            available_at: published.into(),
+            source_sha256: "a".repeat(64),
+        };
+        let build = |second: MixedReplayAction| {
+            DatedMixedModule::new(MixedReplayConfig {
+                venue: instrument.venue,
+                dataset: "day".into(),
+                opening: ExactMoney {
+                    currency,
+                    amount_nanos: 100_000_000_000,
+                },
+                terms: vec![DatedTerms {
+                    id: "stock".into(),
+                    instrument,
+                    effective_from: 1.into(),
+                    effective_to: None,
+                    available_at: 1.into(),
+                    source_sha256: "b".repeat(64),
+                    supersedes: None,
+                    money: MoneyTerms {
+                        currency,
+                        lot_size: Decimal::ONE,
+                        quantity_increment: Decimal::ONE,
+                        price_increment: Decimal::ONE,
+                        quotation: QuoteConvention::CurrencyPerUnit,
+                        margin: MarginRates::default(),
+                    },
+                }],
+                actions: vec![
+                    session(2, 5, 1),
+                    second,
+                    MixedReplayAction::MarketDelta(OrderBookDelta::new(
+                        instrument,
+                        BookAction::Add,
+                        BookOrder::new(OrderSide::Sell, Price::from("5"), Quantity::from(1), 1),
+                        0,
+                        1,
+                        3.into(),
+                        3.into(),
+                    )),
+                ],
+                clearing: vec![],
+                samples: vec![MixedSample {
+                    at: 10.into(),
+                    marks: vec![],
+                }],
+                max_mark_age_ns: 0,
+            })
+        };
+        assert!(build(session(4, 8, 1)).is_err());
+        assert!(build(session(6, 8, 7)).is_err());
+        assert!(build(session(6, 11, 1)).is_err());
+        assert!(build(session(6, 6, 1)).is_err());
+        let module = build(session(6, 9, 6)).unwrap();
+        let expiry = |at: u64| module.runtime_expiry(instrument, TimeInForce::Day, None, at.into());
+        assert!(expiry(1).is_err());
+        assert_eq!(expiry(2).unwrap(), UnixNanos::from(5));
+        assert!(expiry(5).is_err());
+        assert_eq!(expiry(6).unwrap(), UnixNanos::from(9));
+        assert!(expiry(9).is_err());
+        assert!(
+            module
+                .runtime_expiry(instrument, TimeInForce::Day, Some(4.into()), 2.into())
+                .is_err()
+        );
+        assert!(
+            module
+                .runtime_expiry(
+                    InstrumentId::from("OTHER.MOEX"),
+                    TimeInForce::Day,
+                    None,
+                    2.into()
+                )
+                .is_err()
+        );
     }
 
     #[rstest::rstest]

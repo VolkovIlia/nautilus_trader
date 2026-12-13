@@ -310,7 +310,7 @@ Recovery reinstates the committed sample history before strategy startup
 without sending past events again. Reset clears that history.
 
 Capture at a scheduled boundary after due settlement and notification
-delivery. Working and partially filled GTD orders can remain open.
+delivery. Working and partially filled DAY or GTD orders can remain open.
 Recovery reconciles their scoped order and position identifiers, original
 instructions, event histories and remaining quantities with reservations.
 Only future fills trigger new callbacks.
@@ -331,7 +331,7 @@ omit `mixed_checkpoint_at` and pass `mixed_resume=(checkpoint, digest, revision)
 Rust accepts `MixedStrategyResume` and exposes the captured bytes and digest
 on the engine. Implement strategy save and load hooks and restore future
 timers and subscriptions at startup. The current strategy route supports
-explicit-position GTD limits. It requires the scheduled input schema.
+explicit-position DAY or GTD limits. It requires the scheduled input schema.
 
 ### Reducing exposure during a scheduled replay
 
@@ -340,7 +340,7 @@ a node, `node.set_trading_state(run_config_id, TradingState.REDUCING)`.
 Inspect `engine.trading_state` or `node.get_trading_state(run_config_id)`.
 Rust callers can use `engine.kernel().risk_engine` on the selected engine.
 
-Submit a GTD limit with `reduce_only=True` and the original `position_id`.
+Submit a DAY or GTD limit with `reduce_only=True` and the original `position_id`.
 The mixed route checks the strategy, instrument, side and remaining size of
 that cycle. Existing title, collateral, rate and monetary limits still apply.
 Pending bond purchases cannot fund a sale before settlement. A halted
@@ -351,6 +351,48 @@ knowing which trades will fill. Valid scheduled security marks for flat
 instruments do not add exposure. All supplied marks retain their time,
 terms and duplicate checks. Independent FX marks still require an actual
 conversion.
+
+### DAY limits across mixed replay and cash execution
+
+Use the native NETTING position ID for both orders in a long cash cycle.
+Rust exposes `nautilus_common::cache::netting_position_id(instrument_id, strategy_id)`.
+A Python strategy can submit the same orders in all three configurations.
+
+```python
+def submit_cash_limit(self, instrument_id, quantity, price, closing):
+    target = PositionId(f"{instrument_id}-{self.strategy_id}")
+    order = self.order_factory.limit(
+        instrument_id,
+        OrderSide.SELL if closing else OrderSide.BUY,
+        quantity,
+        price,
+        time_in_force=TimeInForce.DAY,
+        post_only=False,
+        reduce_only=closing,
+    )
+    self.submit_order(order, position_id=target)
+```
+
+For mixed replay, supply a `day_session` action for each instrument and
+trading day in `historical.actions`. Its fields are `instrument`, `opens_at`,
+`closes_at`, `available_at` and `source_sha256`. Use Unix nanoseconds and the
+lowercase SHA-256 digest of the calendar source. The schedule must already
+be available at the open. Windows cannot overlap or extend past the last
+sample. A DAY order has no explicit expiry. The engine reserves through
+the exclusive close and expires any remaining quantity before matching
+at that timestamp. The original DAY instruction survives restart. A
+session window defines order validity only. Supply eligible market data
+and the usual fee, settlement and instrument evidence separately.
+
+The T-Bank cash client accepts an explicit NETTING buy target only when
+flat. To reduce a long position it requires its own confirmed purchase,
+matched costs, the same native strategy and account, sufficient units and
+no competing working order on the position. The journal retains the
+reduction target on price replacement and recovery. T-Bank receives a
+regular sale with margin consent disabled. The restriction is enforced
+locally and depends on exclusive account control. Production still
+requires a configured profile, an allowed instrument and a DAY limit.
+Broker execution and restart of this specific cycle remain unverified.
 
 ## Exchange sessions
 

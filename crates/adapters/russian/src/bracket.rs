@@ -1,16 +1,25 @@
-//! Admission for native cash brackets. `OrderEmulator` and `OrderManager` own
+//! Admission for position-targeted cash orders and native brackets. `OrderEmulator` and `OrderManager` own
 //! activation, sizing and sibling cancellation. Only one leg reaches the broker.
 
 use anyhow::Context;
 use nautilus_common::{cache::Cache, messages::execution::SubmitOrder};
 use nautilus_core::UUID4;
 use nautilus_model::{
-    enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType},
-    identifiers::{AccountId, ClientId},
+    enums::{
+        ContingencyType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType,
+    },
+    identifiers::{AccountId, ClientId, PositionId, StrategyId},
     orders::{Order, OrderAny},
 };
 
 use crate::{order_journal::OrderJournal, orders, tbank::Environment};
+
+/// Native instructions to retain after converting a cash command to broker fields.
+#[derive(Debug)]
+pub(crate) struct CashAdmission {
+    pub release_id: Option<UUID4>,
+    pub reduction: Option<(StrategyId, PositionId)>,
+}
 
 pub(crate) fn resolve_cash_order(
     command: &mut SubmitOrder,
@@ -20,12 +29,12 @@ pub(crate) fn resolve_cash_order(
     account: AccountId,
     environment: Environment,
     journal: &OrderJournal,
-) -> anyhow::Result<Option<UUID4>> {
+) -> anyhow::Result<CashAdmission> {
     let bracket = cached.contingency_type() == Some(ContingencyType::Oto)
         || cached.parent_order_id().is_some();
     anyhow::ensure!(
-        !command.order_init.reduce_only || bracket,
-        "reduce-only cash orders require a sandbox bracket"
+        !command.order_init.reduce_only || command.position_id.is_some(),
+        "reduce-only cash sale requires a target position"
     );
     let release = if bracket {
         anyhow::ensure!(
@@ -38,14 +47,73 @@ pub(crate) fn resolve_cash_order(
         orders::resolve_local_release(command, cached, cache, client, environment)?
     };
 
+    let mut reduction = None;
+
     if let Some(position_id) = command.position_id {
+        if !bracket
+            && (command.order_init.reduce_only || command.order_init.order_side == OrderSide::Buy)
+        {
+            let scoped = match environment {
+                Environment::Sandbox => journal.production_instrument().is_none(),
+                Environment::Production => {
+                    journal.production_scope().contains(&command.instrument_id)
+                }
+            };
+            anyhow::ensure!(
+                scoped
+                    && account.get_issuers_id() == journal.account()
+                    && cached.is_reduce_only() == command.order_init.reduce_only
+                    && cached.contingency_type().is_none()
+                    && cache.position_id(&command.client_order_id) == Some(&position_id)
+                    && cache.client_id(&command.client_order_id) == Some(&client)
+                    && !command.strategy_id.is_external()
+                    && cache.resolve_oms_type(command.strategy_id, Some(client))
+                        == OmsType::Netting
+                    && position_id
+                        == nautilus_common::cache::netting_position_id(
+                            command.instrument_id,
+                            command.strategy_id
+                        ),
+                "cash order NETTING routing mismatch"
+            );
+            anyhow::ensure!(
+                cache
+                    .orders_for_position(&position_id)
+                    .iter()
+                    .all(|other| other.client_order_id() == command.client_order_id
+                        || other.is_closed()),
+                "cash position has another working order"
+            );
+
+            if command.order_init.order_side == OrderSide::Buy {
+                anyhow::ensure!(
+                    !command.order_init.reduce_only
+                        && cache
+                            .position(&position_id)
+                            .is_none_or(|prior| prior.is_closed()
+                                && prior.trader_id == command.trader_id
+                                && prior.strategy_id == command.strategy_id
+                                && prior.account_id == account
+                                && prior.instrument_id == command.instrument_id),
+                    "explicit cash entry requires a flat native position"
+                );
+                command.position_id = None;
+                return Ok(CashAdmission {
+                    release_id: release,
+                    reduction: None,
+                });
+            }
+        }
+
         let position = cache
             .position(&position_id)
             .context("target position missing")?;
-        let opening = journal
+        let request = journal
             .request_for_client(position.opening_order_id)
-            .and_then(|request| journal.order(request))
-            .context("target position was not opened by a retained sandbox order")?;
+            .context("target position lacks a retained opening request")?;
+        let opening = journal
+            .order(request)
+            .context("target position was not opened by a retained cash order")?;
         anyhow::ensure!(
             command.order_init.order_side == OrderSide::Sell
                 && position.trader_id == command.trader_id
@@ -54,27 +122,55 @@ pub(crate) fn resolve_cash_order(
                 && position.instrument_id == command.instrument_id
                 && opening.instrument() == command.instrument_id
                 && position.signed_qty >= command.order_init.quantity.as_decimal(),
-            "targeted sandbox sale exceeds the owned native position"
+            "targeted cash sale exceeds the owned native position"
         );
 
         if command.order_init.reduce_only {
             anyhow::ensure!(
-                bracket
-                    && release.is_some()
-                    && opening.side() == OrderSide::Buy
-                    && opening.instruction() == orders::OrderInstruction::Market
-                    && cached.parent_order_id() == Some(position.opening_order_id),
-                "reduce-only sale requires a released sandbox bracket exit"
+                opening.side() == OrderSide::Buy,
+                "expected a long cash position"
             );
+
+            if bracket {
+                anyhow::ensure!(
+                    release.is_some()
+                        && opening.instruction() == orders::OrderInstruction::Market
+                        && cached.parent_order_id() == Some(position.opening_order_id),
+                    "reduce-only sale requires a released sandbox bracket exit"
+                );
+            } else {
+                let entry = cache.try_order_owned(&position.opening_order_id)?;
+                let observed = journal.latest(request).context("unconfirmed cash entry")?;
+                anyhow::ensure!(
+                    observed.status.is_terminal()
+                        && observed.lots_executed > 0
+                        && journal.matched_costs(request).is_some()
+                        && entry.is_closed()
+                        && entry.order_side() == OrderSide::Buy
+                        && entry.account_id() == Some(account)
+                        && entry.instrument_id() == command.instrument_id
+                        && entry.trader_id() == command.trader_id
+                        && entry.strategy_id() == command.strategy_id
+                        && cache.client_id(&position.opening_order_id) == Some(&client)
+                        && entry.position_id() == Some(position_id)
+                        && entry.filled_qty().as_decimal()
+                            == opening.native_units(observed.lots_executed)?.into(),
+                    "cash reduction requires a settled native entry"
+                );
+            }
             // T-Bank has no reduce-only field. Native ownership, the single
             // active order rule and the broker own-lot check bound this sale.
+            reduction = Some((command.strategy_id, position_id));
             command.order_init.reduce_only = false;
         }
         // Keep the native position routing in the cache. The broker request
         // operates on fungible holdings in this cash account.
         command.position_id = None;
     }
-    Ok(release)
+    Ok(CashAdmission {
+        release_id: release,
+        reduction,
+    })
 }
 
 fn resolve_bracket(
