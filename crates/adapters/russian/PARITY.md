@@ -18,7 +18,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | BacktestEngine     | [Engine](../../backtest/src/engine.rs) hosts settlement, clearing and mixed strategy routes. Equity replay uses the ordinary simulated exchange.                                          | Make dated instruments selectable through the normal venue setup. Verify partials, matching, clearing, expiry and corrections without caller-managed cash writers.                                       |
 | BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs.                                                               | Validate the scheduled strategy across research folds and support catalog-driven streaming of dated inputs.                                                                                              |
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
-| Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) has dated valuations and isolated financial routes.                                                                                         | Extend the dated bond breakdown from backtest results to live reports. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                         |
+| Portfolio          | [Portfolio](../../portfolio/src/portfolio/mixed_snapshots.rs) publishes mixed valuations and feeds standard equity returns and total PnL.                                                 | Extend the dated bond breakdown from backtest results to live reports. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                         |
 | Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) handles historical and forward bars. The supervised broker example retains lifecycle and probe hooks.                     | Run identical strategy configuration apart from clock, data, account and execution bindings on all three environments. Include open orders and positions across restart.                                 |
 | OrderEmulator      | [Native release checks](src/orders.rs) cover local OCO pairs, [cash brackets](src/bracket.rs), partial OTO recovery, stops and risk denial.                                               | Prove local OCO and bracket acceptance and restart against sandbox. Production contingent orders, OUO and broker-side lists remain unsupported.                                                          |
 | LiveNode           | Native data and execution factories are registered for Rust and Python. Production requires live mode, risk checks and startup reconciliation.                                            | Verify long-running operation on the candidate build, resubscription, shared persistent state and account recovery under real failure conditions.                                                        |
@@ -263,6 +263,25 @@ stores monetary nanounits as decimal strings. Settled and pending dirty bond
 values each include their clean and accrued components. Pending cash is the
 separate contractual obligation. Earlier checkpoints without a breakdown
 report null components. The same summary is available from the engine.
+
+The same run populates native `Portfolio.snapshots(account_id)` and
+`Portfolio.statistics()`. For a completed node run, read
+`result.stats_pnls["RUB"]["PnL (total)"]`. Rust exposes
+`Portfolio::snapshots` and `Portfolio::try_analyzer`. The opening snapshot
+is visible at strategy startup. Later samples appear on the portfolio
+event topic after their scheduled valuation and wallet reconciliation.
+Between samples, `build_snapshot` returns no current valuation. Use
+`snapshots` for timestamped history. Carried prices and rates within
+the freshness budget set the stale flag and identify the affected
+instruments or currencies.
+
+Ending equity includes marked assets, pending settlement, claims and FX.
+Native balances and margin locks stay separate. The analyzer counts
+translated foreign cash once and keeps other venues' balances in their
+own currencies. Daily returns use standard portfolio sampling rules.
+Individual closed-trade statistics still require native position cycles.
+Recovery reinstates the committed sample history before strategy startup
+without sending past events again. Reset clears that history.
 
 Choose a scheduled timestamp after settlement for capture. An unreached
 timestamp returns `None`. Persist the checkpoint bytes and retain the digest,

@@ -1046,6 +1046,11 @@ impl BacktestEngine {
                 Self::set_all_clocks_time(&clocks, at);
                 // Account and kernel owners must exist before reconciliation;
                 // schedule registration must wait for the restored cursors.
+                engine
+                    .kernel
+                    .portfolio
+                    .borrow()
+                    .register_mixed_snapshot_account(runtime.module.account_id())?;
                 engine.initialize_run_owners(at, run_config_id, &clocks);
                 anyhow::ensure!(
                     !engine.kernel.is_event_store_replay(),
@@ -7051,7 +7056,9 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn moex_mixed_json_replay_samples_and_resets_without_market_data() {
+    #[case::current(false)]
+    #[case::carried(true)]
+    fn moex_mixed_json_replay_samples_and_resets_without_market_data(#[case] carried: bool) {
         use nautilus_model::financial::{
             DatedTerms, ExactMoney, FinancialAction, FinancialEvent, FinancialScope, MarginRates,
             MoneyTerms, PositionTreatment, QuoteConvention, VariationFormula,
@@ -7127,13 +7134,17 @@ mod tests {
                     instrument,
                     terms_id: "stock".into(),
                     source_sha256: "c".repeat(64),
-                    observed_at: end,
+                    observed_at: if carried {
+                        UnixNanos::from(day * 2 - 1)
+                    } else {
+                        end
+                    },
                     available_at: end,
                     price: Decimal::from(120),
                     formula: VariationFormula::PriceDifferenceCurrentPointValue,
                 })],
             }],
-            max_mark_age_ns: 0,
+            max_mark_age_ns: u64::from(carried),
         };
         let mut invalid = wire.clone();
         invalid.schema = "unsupported".into();
@@ -7144,7 +7155,7 @@ mod tests {
         );
         let json = serde_json::to_string(&wire).unwrap();
         engine.add_historical_mixed_replay_json(&json).unwrap();
-        for _ in 0..2 {
+        for pass in 0..2 {
             engine.run(Some(start), Some(end), None, false).unwrap();
             let report: serde_json::Value =
                 serde_json::from_str(&engine.mixed_run_reports_json().unwrap()).unwrap();
@@ -7154,13 +7165,85 @@ mod tests {
             assert_eq!(r["samples"][1]["cash_nanos"], "900000000000");
             assert_eq!(r["samples"][1]["equity_nanos"], "1020000000000");
             assert_eq!(r["performance"]["pnl_nanos"], "20000000000");
+            let account = AccountId::from("MOEX-001");
+            {
+                let portfolio = engine.kernel.portfolio.borrow();
+                let samples = portfolio.snapshots(&account);
+                assert_eq!(samples.len(), 2);
+                assert!(samples[0].is_registration);
+                assert!(!samples[0].is_stale);
+                assert_eq!(samples[1].is_stale, carried);
+                assert_eq!(
+                    samples[1].stale_instruments,
+                    if carried { vec![instrument] } else { vec![] }
+                );
+                let exact = engine.mixed_run_reports().remove(0).samples;
+                assert!(
+                    portfolio
+                        .record_mixed_snapshot(&exact[1], &wire.samples[0].marks)
+                        .is_err()
+                );
+                assert!(
+                    portfolio
+                        .restore_mixed_snapshots(&[(&exact[0], &[])])
+                        .is_err()
+                );
+                assert_eq!(portfolio.snapshots(&account).len(), 2);
+                assert_eq!(samples[1].balances[0].total, Money::from("900 RUB"));
+                assert_eq!(samples[1].total_equity, vec![Money::from("1020 RUB")]);
+                let analyzer = portfolio.try_analyzer().unwrap();
+                assert!((analyzer.total_pnl(Some(&currency), None).unwrap() - 20.0).abs() < 1e-8);
+                assert!(!analyzer.portfolio_returns().is_empty());
+            }
+
+            if pass == 1 {
+                let mut exact = engine.mixed_run_reports().remove(0).samples;
+                let final_mark = &wire.samples[0].marks;
+                let mut restored = engine.kernel.portfolio.borrow_mut();
+                let expected = restored.snapshots(&account)[1].total_equity.clone();
+                restored.reset();
+                exact[1].collateral.cash.amount_nanos += 1;
+                assert!(
+                    restored
+                        .restore_mixed_snapshots(&[(&exact[0], &[]), (&exact[1], final_mark)])
+                        .is_err()
+                );
+                assert!(restored.snapshots(&account).is_empty());
+                exact[1].collateral.cash.amount_nanos -= 1;
+                exact[1].at = UnixNanos::from(day * 2 + 1);
+                assert!(
+                    restored
+                        .restore_mixed_snapshots(&[(&exact[0], &[]), (&exact[1], final_mark)])
+                        .is_err()
+                );
+                assert!(restored.snapshots(&account).is_empty());
+                exact[1].at = end;
+                restored
+                    .restore_mixed_snapshots(&[(&exact[0], &[]), (&exact[1], final_mark)])
+                    .unwrap();
+                let latest = restored.build_snapshot(&account).unwrap();
+                assert_eq!(latest.is_stale, carried);
+                assert_eq!(latest.total_equity, expected);
+            }
             engine.reset().unwrap();
+            assert!(
+                engine
+                    .kernel
+                    .portfolio
+                    .borrow()
+                    .snapshots(&account)
+                    .is_empty()
+            );
             assert!(engine.mixed_run_reports()[0].samples.is_empty());
         }
     }
 
     #[rstest::rstest]
-    fn moex_mixed_foreign_orders_reconcile_native_wallet_and_report_locks_on_reset() {
+    #[case::isolated(false)]
+    #[case::shared_currencies(true)]
+    fn moex_mixed_foreign_orders_reconcile_native_wallet_and_report_locks_on_reset(
+        #[case] other_venue: bool,
+    ) {
         use nautilus_model::{
             data::{OrderBookDelta, order::BookOrder},
             enums::BookAction,
@@ -7180,6 +7263,19 @@ mod tests {
             MixedReplayAction, MixedSample,
         };
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+
+        if other_venue {
+            let other = SimulatedVenueConfig::builder()
+                .venue(Venue::from("OTHER"))
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("50 USD"), Money::from("5 RUB")])
+                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                .build()
+                .unwrap();
+            engine.add_venue(other).unwrap();
+        }
         let venue = Venue::from("MOEX");
         let rub: Currency = "RUB".parse().unwrap();
         let usd: Currency = "USD".parse().unwrap();
@@ -7206,7 +7302,7 @@ mod tests {
             let mut marks = vec![MixedMark::Fx(FuturesFxMark {
                 currency: usd,
                 source_sha256: "d".repeat(64),
-                observed_at: time,
+                observed_at: if other_venue { at(offset - 1) } else { time },
                 available_at: time,
                 rub_per_unit: Decimal::from(90),
             })];
@@ -7283,7 +7379,7 @@ mod tests {
             ],
             clearing: vec![],
             samples: vec![sample(2, None), sample(3, Some(3)), sample(8, Some(4))],
-            max_mark_age_ns: 0,
+            max_mark_age_ns: u64::from(other_venue),
         };
         engine
             .add_historical_mixed_replay_json(&serde_json::to_string(&wire).unwrap())
@@ -7328,6 +7424,30 @@ mod tests {
                     native.balance(Some(rub)).unwrap().total,
                     Money::from("100 RUB")
                 );
+            }
+
+            {
+                let portfolio = engine.kernel.portfolio.borrow();
+                let snapshots = portfolio.snapshots(&AccountId::from("MOEX-001"));
+                assert_eq!(snapshots.len(), 4);
+                assert_eq!(snapshots[1].balances[1].locked, Money::from("10 USD"));
+                assert_eq!(snapshots[2].balances[1].locked, Money::from("5 USD"));
+                assert_eq!(snapshots[3].total_equity, vec![Money::from("910 RUB")]);
+                let analyzer = portfolio.try_analyzer().unwrap();
+                assert_eq!(snapshots[3].is_stale, other_venue);
+
+                if other_venue {
+                    assert_eq!(snapshots[3].stale_currencies, vec![usd]);
+                    assert_eq!(analyzer.account_balances[&usd], Money::from("50 USD"));
+                    assert_eq!(
+                        analyzer.account_balances_starting[&usd],
+                        Money::from("50 USD")
+                    );
+                    assert_eq!(analyzer.account_balances[&rub], Money::from("915 RUB"));
+                } else {
+                    assert_eq!(analyzer.currencies(), vec![&rub]);
+                }
+                assert!((analyzer.total_pnl(Some(&rub), None).unwrap() + 90.0).abs() < 1e-8);
             }
 
             if let Some(previous) = &prior {

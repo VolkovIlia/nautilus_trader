@@ -3167,6 +3167,27 @@ impl DatedMixedModule {
         Ok(bytes)
     }
 
+    fn publish_committed_sample(
+        &self,
+        portfolio: &Portfolio,
+        marks: &[MixedMark],
+    ) -> anyhow::Result<()> {
+        // Release the ledger borrow before dispatching synchronous portfolio callbacks.
+        let committed = self
+            .state
+            .borrow()
+            .samples
+            .last()
+            .context("missing committed mixed sample")?
+            .clone();
+
+        if let Err(e) = portfolio.record_mixed_snapshot(&committed, marks) {
+            self.state.borrow_mut().failed = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Opening native wallet balances.
     ///
     /// # Errors
@@ -6446,7 +6467,7 @@ impl SimulationModule for DatedMixedModule {
 
     fn prepare_portfolio(
         &self,
-        _: &Portfolio,
+        portfolio: &Portfolio,
         start: UnixNanos,
         end: UnixNanos,
         streaming: bool,
@@ -6485,18 +6506,24 @@ impl SimulationModule for DatedMixedModule {
                 "invalid fresh mixed schedule"
             );
         }
-        Ok(())
+        portfolio.register_mixed_snapshot_account(self.account)
     }
 
-    fn open_portfolio(&self, _: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+    fn open_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
         let mut state = self.state.borrow_mut();
         if let Some(recovered_at) = state.recovered_at {
             anyhow::ensure!(
                 state.opened && !state.failed && state.pending.is_none() && at == recovered_at,
                 "invalid mixed recovery opening"
             );
-            // Native wallet reconciliation must precede installation.
-            return Ok(());
+            let marks = std::iter::once(&[][..])
+                .chain(self.samples.iter().map(|sample| sample.marks.as_slice()));
+            let history: Vec<_> = state.samples.iter().zip(marks).collect();
+            anyhow::ensure!(
+                history.len() == state.samples.len(),
+                "missing restored marks"
+            );
+            return portfolio.restore_mixed_snapshots(&history);
         }
         anyhow::ensure!(
             !state.opened && state.committed.projection.revision() == 0,
@@ -6524,10 +6551,11 @@ impl SimulationModule for DatedMixedModule {
             state.failed = true;
             return Err(e.context("mixed opening core checkpoint failed"));
         }
-        Ok(())
+        drop(state);
+        self.publish_committed_sample(portfolio, &[])
     }
 
-    fn sample_portfolio(&self, _: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+    fn sample_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
         let mut state = self.state.borrow_mut();
         anyhow::ensure!(
             state.opened && !state.failed && state.pending.is_none(),
@@ -6557,7 +6585,8 @@ impl SimulationModule for DatedMixedModule {
             state.failed = true;
             return Err(e.context("mixed sample core checkpoint failed"));
         }
-        Ok(())
+        drop(state);
+        self.publish_committed_sample(portfolio, &sample.marks)
     }
 
     fn pre_process(&self, _: &Data) -> anyhow::Result<()> {

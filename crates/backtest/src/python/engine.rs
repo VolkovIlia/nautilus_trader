@@ -1944,7 +1944,7 @@ mod model_tests {
                 DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession, MarginRates,
                 MoneyTerms, PublishedBondQuote, QuoteConvention, TermsBook, VariationFormula,
             },
-            identifiers::{InstrumentId, PositionId, StrategyId, Symbol},
+            identifiers::{AccountId, InstrumentId, PositionId, StrategyId, Symbol},
             instruments::{Bond, Equity, FuturesContract, OptionContract},
         };
         use nautilus_portfolio::{
@@ -2273,11 +2273,25 @@ mod model_tests {
             globals.set_item("buy", OrderSide::Buy).unwrap();
             globals.set_item("gtd", TimeInForce::Gtd).unwrap();
             globals.set_item("quantity", Quantity::from(1)).unwrap();
+            globals
+                .set_item("mixed_account", AccountId::from("MOEX-001"))
+                .unwrap();
+            globals.set_item("expected_equity", equity_nanos).unwrap();
+            globals.set_item("expected_pnl", pnl).unwrap();
             py.run(
                 c_str!(
                     r#"
+def check_mixed_portfolio(portfolio):
+    samples = portfolio.snapshots(mixed_account)
+    assert [sample.ts_event for sample in samples] == [1, 10]
+    assert samples[0].is_registration and not samples[1].is_registration
+    assert samples[1].balances[0].total.as_decimal() == 881
+    assert samples[1].total_equity[0].as_decimal() * 10**9 == int(expected_equity)
+    assert portfolio.statistics().pnls["RUB"]["PnL (total)"] == int(expected_pnl) / 10**9
+
 class MixedStrategy(Strategy):
     def on_start(self):
+        self.opening_times = [s.ts_event for s in self.portfolio.snapshots(mixed_account)]
         if not getattr(self, "restored", False):
             self.fills = []
             self.accepted = []
@@ -2314,6 +2328,7 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
             let strategy = globals.get_item("strategy").unwrap().unwrap();
             engine.py_add_strategy(&strategy).unwrap();
             engine.py_run(Some(1), Some(10), None, false).unwrap();
+            py.run(c_str!("assert strategy.opening_times == [1]\ncheck_mixed_portfolio(strategy.portfolio)"), Some(&globals), None).unwrap();
             let accepted: Vec<String> = strategy.getattr("accepted").unwrap().extract().unwrap();
             let fills: Vec<String> = strategy.getattr("fills").unwrap().extract().unwrap();
             assert_eq!(accepted.len(), 4);
@@ -2410,6 +2425,7 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
             let recovered_wire: serde_json::Value =
                 serde_json::from_str(&recovered.py_mixed_run_reports_json().unwrap()).unwrap();
             assert_eq!(recovered_wire, wire);
+            py.run(c_str!("assert recovered_strategy.opening_times == [1]\ncheck_mixed_portfolio(recovered_strategy.portfolio)"), Some(&globals), None).unwrap();
             assert_eq!(
                 recovered_strategy
                     .getattr("accepted")
@@ -2463,6 +2479,7 @@ def check_scheduled(node, strategy, name):
     assert result.run_config_id == name
     assert json.loads(result.summary["mixed_run_reports_json"]) == json.loads(expected)
     assert strategy.fills == expected_fills
+    assert result.stats_pnls["RUB"]["PnL (total)"] == int(expected_pnl) / 10**9
 
 for invalid_config in (
     {"chunk_size": 1},

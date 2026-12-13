@@ -15,6 +15,8 @@
 
 //! Provides a generic `Portfolio` for all environments.
 
+mod mixed_snapshots;
+
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeSet, VecDeque},
@@ -96,6 +98,7 @@ struct PortfolioState {
     equity_curve_finalized: bool,
     portfolio_snapshots: AHashMap<AccountId, VecDeque<PortfolioSnapshot>>,
     bond_snapshot_accounts: AHashSet<AccountId>,
+    mixed_snapshot_accounts: AHashSet<AccountId>,
     dated_futures_observation_accounts: AHashMap<AccountId, InstrumentId>,
     dated_mixed_observation_accounts: AHashMap<AccountId, AHashSet<InstrumentId>>,
     dated_snapshot_revisions: AHashMap<AccountId, u64>,
@@ -235,6 +238,7 @@ impl PortfolioState {
             equity_curve_finalized: false,
             portfolio_snapshots: AHashMap::new(),
             bond_snapshot_accounts: AHashSet::new(),
+            mixed_snapshot_accounts: AHashSet::new(),
             dated_futures_observation_accounts: AHashMap::new(),
             dated_mixed_observation_accounts: AHashMap::new(),
             dated_snapshot_revisions: AHashMap::new(),
@@ -482,6 +486,7 @@ impl Portfolio {
         }
         anyhow::ensure!(
             !state.futures_snapshot_accounts.contains(&account_id)
+                && !state.mixed_snapshot_accounts.contains(&account_id)
                 && !state.portfolio_snapshots.contains_key(&account_id)
                 && !state.equity_curve_accounts.contains(&account_id)
                 && !state.equity_curve_finalized,
@@ -504,6 +509,7 @@ impl Portfolio {
         }
         anyhow::ensure!(
             !state.bond_snapshot_accounts.contains(&account_id)
+                && !state.mixed_snapshot_accounts.contains(&account_id)
                 && !state.portfolio_snapshots.contains_key(&account_id)
                 && !state.equity_curve_accounts.contains(&account_id)
                 && !state.equity_curve_finalized,
@@ -1576,6 +1582,7 @@ impl Portfolio {
             let state = self.inner.borrow();
             state.bond_snapshot_accounts.contains(&account_id)
                 || state.futures_snapshot_accounts.contains(&account_id)
+                || state.mixed_snapshot_accounts.contains(&account_id)
         };
 
         if has_dated_snapshot {
@@ -3001,12 +3008,14 @@ impl Portfolio {
     pub fn analyzer(&self) -> PortfolioAnalyzer {
         let has_dated_snapshot = {
             let state = self.inner.borrow();
-            !state.bond_snapshot_accounts.is_empty() || !state.futures_snapshot_accounts.is_empty()
+            !state.bond_snapshot_accounts.is_empty()
+                || !state.futures_snapshot_accounts.is_empty()
+                || !state.mixed_snapshot_accounts.is_empty()
         };
 
         if has_dated_snapshot {
             return self.try_analyzer().unwrap_or_else(|e| {
-                log::error!("Cannot analyze registered bond account: {e}");
+                log::error!("Cannot analyze registered dated account: {e}");
                 let mut analyzer = PortfolioAnalyzer::new();
                 analyzer.replace_statistics(self.inner.borrow().analyzer.statistics.clone());
                 analyzer
@@ -3033,6 +3042,7 @@ impl Portfolio {
                 )
             })?;
 
+        self.apply_mixed_equity(&mut analyzer)?;
         let state = self.inner.borrow();
         if !state.bond_snapshot_accounts.is_empty() || !state.futures_snapshot_accounts.is_empty() {
             // Restrict the checked analyzer to one isolated account for now.
@@ -5481,6 +5491,7 @@ fn register_equity_curve_account(
         let state = inner.borrow();
         state.bond_snapshot_accounts.contains(&account_id)
             || state.futures_snapshot_accounts.contains(&account_id)
+            || state.mixed_snapshot_accounts.contains(&account_id)
     } {
         return;
     }
@@ -5677,6 +5688,7 @@ fn emit_snapshot(
         let state = inner.borrow();
         state.bond_snapshot_accounts.contains(&account_id)
             || state.futures_snapshot_accounts.contains(&account_id)
+            || state.mixed_snapshot_accounts.contains(&account_id)
     };
 
     if has_dated_snapshot {
