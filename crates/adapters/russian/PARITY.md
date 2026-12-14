@@ -413,6 +413,25 @@ BacktestEngine cycle, BacktestNode catalog replay, cancellation of an
 unfilled entry and registration in both LiveNode environments. Broker
 execution and restart of this specific cycle remain unverified.
 
+### Broker-reported bond orders
+
+The execution client lists each tradable issue through
+`reported_bond_instruments`. LiveNode registers a RiskEngine submission route
+per issue. Clients implementing the original single-issue method inherit a
+one-element list. ExecutionEngine checks settlement ownership by account and
+instrument when processing fills or cancellations. The T-Bank production
+client keeps reconciliation coverage for verified bonds outside the current
+order scope.
+
+A native DAY limit can request several securities of a fixed-nominal RUB
+issue with one security per lot. RiskEngine checks dirty consideration or
+title for the entire order. T-Bank execution checks accrued interest again
+against a fresh instrument observation and the purchase estimate. The
+broker's executed operation determines the aggregate dirty payment.
+Offline tests cover multiple issues, stale and changed references, remaining
+reserves and split executions. Multi-issue and multi-lot broker acceptance,
+bond replacement and actual coupon posting remain open.
+
 ### Working limits across instruments
 
 Use the usual strategy order API for independent DAY limits on distinct

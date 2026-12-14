@@ -1224,6 +1224,15 @@ impl ExecutionClient for TBankReconciliationClient {
             }
             let reconciled = async {
                 let mut owner = self.inner.lock().await;
+
+                if self.production_order_scope.is_some() {
+                    owner.start_bond_references(
+                        &self.instruments,
+                        Arc::clone(&mode.book),
+                        mode.max_age_ns,
+                        &self.private_tasks,
+                    )?;
+                }
                 let broker = owner.account_observation(&self.instruments).await?;
 
                 if let Some(initial) = &production_positions {
@@ -2098,14 +2107,32 @@ impl ExecutionClient for TBankReconciliationClient {
     }
 
     fn reported_bond_instrument(&self) -> Option<InstrumentId> {
-        let scope = self.production_order_scope.as_ref()?;
+        match self.reported_bond_instruments().as_slice() {
+            [instrument] => Some(*instrument),
+            _ => None,
+        }
+    }
+
+    fn reported_bond_instruments(&self) -> Vec<InstrumentId> {
+        let Some(scope) = &self.production_order_scope else {
+            return Vec::new();
+        };
         self.instruments
             .iter()
-            .find(|row| {
+            .filter(|row| {
                 row.manifest.family == InstrumentFamily::Bond
                     && scope.contains(&row.manifest.mapping.instrument)
             })
             .map(|row| row.manifest.mapping.instrument)
+            .collect()
+    }
+
+    fn reports_bond_settlement(&self, instrument: InstrumentId) -> bool {
+        self.production_order_scope.is_some()
+            && self.instruments.iter().any(|row| {
+                row.manifest.family == InstrumentFamily::Bond
+                    && row.manifest.mapping.instrument == instrument
+            })
     }
 
     fn reported_bond_order_economics(
@@ -2119,7 +2146,8 @@ impl ExecutionClient for TBankReconciliationClient {
 
         self.ready()?;
         anyhow::ensure!(
-            self.reported_bond_instrument() == Some(command.instrument_id)
+            self.reported_bond_instruments()
+                .contains(&command.instrument_id)
                 && command.client_id.is_none_or(|id| id == self.id)
                 && self.startup_verified.load(Ordering::Acquire),
             "bond order is outside verified production scope"
@@ -2128,22 +2156,21 @@ impl ExecutionClient for TBankReconciliationClient {
             .sandbox
             .as_ref()
             .context("missing production bond terms")?;
-        let verified = self
-            .instruments
-            .iter()
-            .find(|row| row.manifest.mapping.instrument == command.instrument_id)
-            .context("missing production bond reference")?;
-        let at = get_atomic_clock_realtime().get_time_ns();
         anyhow::ensure!(
-            at >= verified.observed_at
-                && at.as_u64() - verified.observed_at.as_u64() <= mode.max_age_ns,
-            "production bond accrued interest reference is stale"
+            command.trader_id == mode.trader,
+            "production bond trader mismatch"
         );
+        let at = get_atomic_clock_realtime().get_time_ns();
+        let verified = self
+            .inner
+            .try_lock()
+            .context("another reconciliation in progress")?
+            .bond_reference(command.instrument_id, at, Some(command.ts_init))?;
         let terms = mode.book.resolve(command.instrument_id, at, at)?;
         let quantity = command.order_init.quantity.as_decimal();
         anyhow::ensure!(
-            quantity == Decimal::ONE,
-            "production bond orders require one security"
+            quantity > Decimal::ZERO && quantity.fract().is_zero() && terms.id == verified.terms_id,
+            "production bond orders require whole securities and current terms"
         );
         let price = command
             .order_init
@@ -2600,13 +2627,7 @@ pub fn validate_production_scope(
             && inventory.iter().all(|m| matches!(
                 m.family,
                 InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
-            ))
-            && inventory
-                .iter()
-                .filter(|m| m.family == InstrumentFamily::Bond
-                    && allowed.contains(&m.mapping.instrument))
-                .count()
-                <= 1,
+            )),
         "invalid production cash inventory or order scope"
     );
 
@@ -2872,6 +2893,63 @@ mod tests {
                     .contains("requires live mode")
             );
         }
+    }
+
+    #[rstest]
+    fn production_bond_routes_separate_order_scope_from_reconciliation_inventory() {
+        let mut instruments = Vec::new();
+
+        for symbol in ["FIRST.MOEX", "SECOND.MOEX", "RETAINED.MOEX", "SHARE.MOEX"] {
+            let (mut verified, _) = crate::orders::tests::fixture();
+            verified.manifest.mapping.instrument = InstrumentId::from(symbol);
+            verified.manifest.mapping.uid = symbol.into();
+            verified.manifest.position_uid = format!("position-{symbol}");
+
+            if symbol != "SHARE.MOEX" {
+                verified.manifest.family = InstrumentFamily::Bond;
+            }
+            instruments.push(verified);
+        }
+        let inventory = instruments
+            .iter()
+            .map(|row| row.manifest.clone())
+            .collect::<Vec<_>>();
+        let first = inventory[0].mapping.instrument;
+        let second = inventory[1].mapping.instrument;
+        let retained = inventory[2].mapping.instrument;
+        let share = inventory[3].mapping.instrument;
+        let scope = [first, second, share];
+        validate_production_scope(&inventory, "account", &scope, None).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bonds.jsonl");
+        drop(OrderJournal::create_scoped(&path, "account", Some(first)).unwrap());
+        let config = TBankReconciliationConfig {
+            broker_account: "account".into(),
+            token: "test-token".to_owned().into(),
+            journal_path: path,
+            timeout_secs: 1,
+            max_operation_pages: 1,
+            instruments,
+        };
+        let owner = SandboxOrderClient::reopen_production(
+            &config.journal_path,
+            "account",
+            config.token.clone(),
+            1,
+            first,
+            None,
+        )
+        .unwrap();
+        let mut client =
+            TBankReconciliationClient::from_owner(ClientId::from("BONDS"), &config, owner).unwrap();
+        assert_eq!(client.reported_bond_instrument(), Some(first));
+        client.production_order_scope = Some(HashSet::from(scope));
+        assert_eq!(client.reported_bond_instruments(), vec![first, second]);
+        assert_eq!(client.reported_bond_instrument(), None);
+        assert!(client.reports_bond_settlement(second));
+        assert!(client.reports_bond_settlement(retained));
+        assert!(!client.reports_bond_settlement(share));
+        assert!(!client.reports_bond_settlement(InstrumentId::from("UNKNOWN.MOEX")));
     }
 
     #[rstest]

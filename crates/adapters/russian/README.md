@@ -463,13 +463,22 @@ have zero fills. An increase requires broker capacity for the full new size
 from own funds or securities and passes the configured profile again. Stop-order
 submission is outside this factory's supported scope.
 
-The reported bond route admits one production bond instrument per node and
-one security per order. The selected bond requires fixed coupons, a fixed
-RUB nominal and no amortization. Nautilus uses clean percentage prices for
+The production cash client can route multiple bond issues in one LiveNode.
+Include each tradable issue in Rust's `additional_instruments` after the
+journal anchor or in Python's `order_scope`. Keep historical issues in
+the reconciliation inventory even after removing them from the order scope.
+Each order may contain multiple whole securities, subject to the issue's
+order and position limits. Each lot must contain one security. The selected
+bonds require fixed coupons, a fixed RUB nominal and no amortization. Nautilus uses clean percentage prices for
 orders and positions, including `max_price` and `min_sell_price` in the
 production cycle. The adapter sends the clean RUB equivalent to the
 broker cost and capacity endpoints, and verifies clean consideration,
 accrued interest, dirty payment and commission from executed operations.
+The execution client refreshes accrued interest separately for each issue
+during the private connection. Missing or stale data and changes in accrued
+interest during admission prevent submission. A purchase estimate must agree
+with the accrued interest for the whole quantity. The remaining reserve after
+a partial fill covers the unfilled quantity at the dirty limit.
 The history cut stores verified coupon postings separately from trades.
 The running node checks for coupon credits and refreshes the reported cash
 balance after verifying the operation history. A calendar entry supplies

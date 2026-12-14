@@ -518,6 +518,10 @@ impl TBankClient {
             .production_order_estimate(&order, request.funding, max_lots)
             .await?;
 
+        if instrument.manifest.family == InstrumentFamily::Bond {
+            crate::production_bonds::verify_accrued(instrument, &order, &preview)?;
+        }
+
         if let Some(cut) = &cut {
             verify_cash_coverage(cut, &order, &preview)?;
             self.production_no_orders(account).await?;
@@ -830,6 +834,118 @@ mod tests {
 
     use super::*;
     use crate::orders::tests::prepared;
+
+    #[rstest]
+    fn production_bond_multiple_lots_reconcile_quote_partial_reserve_and_split_fills() {
+        use nautilus_model::{financial::QuoteConvention, identifiers::AccountId};
+
+        use crate::{orders::BrokerOrderObservation, production_bonds::verify_accrued, reports};
+
+        let (mut bond, mut terms) = crate::orders::tests::fixture();
+        let money = |units: &str, nano: i32| json!({"currency":"rub","units":units,"nano":nano});
+        bond.manifest.family = InstrumentFamily::Bond;
+        bond.manifest.mapping.lot_size = 1;
+        bond.manifest.mapping.price_precision = 3;
+        bond.min_price_increment = Decimal::new(1, 3);
+        bond.source = json!({"instrument": {
+            "nominal":money("1000", 0),"initialNominal":money("1000", 0),
+            "aciValue":money("2",330_000_000),
+            "floatingCouponFlag":false,"perpetualFlag":false,"amortizationFlag":false
+        }});
+        let nominal = bond.production_bond_nominal().unwrap();
+        terms.money.lot_size = Decimal::ONE;
+        terms.money.price_increment = bond.min_price_increment;
+        terms.money.quotation = QuoteConvention::CleanPercent {
+            nominal,
+            nominal_currency: Currency::RUB(),
+            nominal_fx: None,
+        };
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("MULTI"),
+            &bond,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(3),
+            Some(Decimal::new(49_954, 3)),
+            11.into(),
+            5,
+        )
+        .unwrap()
+        .with_production_bond_nominal(nominal)
+        .unwrap();
+        let preview = verify_estimate(&order, json!({
+            "lotsRequested":"3", "initialOrderAmount":money("1498",620_000_000),
+            "executedCommission":money("1",500_000_000), "totalOrderAmount":money("1507",110_000_000),
+            "extraBond":{"aciValue":money("2",330_000_000)}
+        }), OrderFunding::OwnFunds, 3).unwrap();
+        verify_accrued(&bond, &order, &preview).unwrap();
+        let mut changed = bond.clone();
+        changed.source["instrument"]["aciValue"]["nano"] = json!(330_000_001);
+        assert!(verify_accrued(&changed, &order, &preview).is_err());
+
+        let at = "1970-01-01T00:00:00.000000012Z";
+        let mut state = json!({
+            "orderId":"venue", "orderRequestId":order.request_id().to_string(), "instrumentUid":"uid",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
+            "lotsRequested":"3","lotsExecuted":"1","direction":"ORDER_DIRECTION_BUY",
+            "orderType":"ORDER_TYPE_LIMIT", "stages":[
+                {"tradeId":"one","executionTime":at,"quantity":"1","price":money("499",500_000_000)}
+            ]
+        });
+        let partial = BrokerOrderObservation::decode(&order, state.clone(), 15.into()).unwrap();
+        assert_eq!(
+            order.remaining_spot_buy_notional(&partial, &bond).unwrap(),
+            1_003_740_000_000
+        );
+        state["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_FILL");
+        state["lotsExecuted"] = json!("3");
+        state["executedCommission"] = money("1", 500_000_000);
+        state["stages"].as_array_mut().unwrap().push(json!({
+            "tradeId":"two","executionTime":at,"quantity":"2","price":money("499",540_000_000)
+        }));
+        let terminal = BrokerOrderObservation::decode(&order, state, 20.into()).unwrap();
+        let mut operation = json!({
+            "id":"venue","brokerAccountId":"account","instrumentUid":"uid","positionUid":"pos",
+            "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BUY",
+            "quantity":"3","quantityDone":"3","payment":money("-1505",-570_000_000),
+            "commission":money("-1",-500_000_000),"accruedInt":money("6",990_000_000),
+            "tradesInfo":{"trades":[
+                {"num":"one","date":at,"quantity":"1","price":money("499",500_000_000)},
+                {"num":"two","date":at,"quantity":"2","price":money("499",540_000_000)}
+            ]}
+        });
+        let reconcile = |op| {
+            reports::match_terminal_costs_at_precision(
+                &order,
+                &terminal,
+                &terminal.stages,
+                &bond,
+                op,
+                true,
+                false,
+            )
+        };
+        let costs = reconcile(operation.clone()).unwrap();
+        assert_eq!(costs.bond_cash.unwrap().dirty().unwrap(), 1_505_570_000_000);
+        let fills = reports::fill_reports(
+            AccountId::from("TBANK_PRODUCTION-account"),
+            &order,
+            &terminal,
+            &costs,
+        )
+        .unwrap();
+        assert_eq!(fills.len(), 2);
+        assert_eq!(fills[0].last_px.as_decimal(), Decimal::new(4995, 2));
+        assert_eq!(fills[1].last_qty.as_decimal(), Decimal::from(2));
+        assert_eq!(fills[1].last_px.as_decimal(), Decimal::new(49954, 3));
+        assert_eq!(fills[0].commission.as_decimal(), Decimal::new(5, 1));
+        assert_eq!(fills[1].commission.as_decimal(), Decimal::ONE);
+        operation["accruedInt"] = money("2", 330_000_000);
+        assert!(reconcile(operation).is_err());
+    }
 
     #[rstest::rstest]
     fn bond_preview_verifies_clean_amount_accrued_interest_and_fee() {

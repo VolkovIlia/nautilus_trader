@@ -575,6 +575,18 @@ pub trait ExecutionClient {
         None
     }
 
+    /// Returns every bond with broker-owned order economics and settlement.
+    /// Single-instrument clients can continue implementing `reported_bond_instrument`.
+    fn reported_bond_instruments(&self) -> Vec<InstrumentId> {
+        self.reported_bond_instrument().into_iter().collect()
+    }
+
+    /// Whether this account owns settlement and cancellation for the bond.
+    /// A retained issue may be outside the current submission scope.
+    fn reports_bond_settlement(&self, instrument: InstrumentId) -> bool {
+        self.reported_bond_instruments().contains(&instrument)
+    }
+
     /// Identifies a cash-settled option settled by this client's broker account.
     fn reported_option_instrument(&self) -> Option<InstrumentId> {
         None

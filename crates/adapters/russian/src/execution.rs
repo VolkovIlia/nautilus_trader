@@ -9,6 +9,7 @@ use nautilus_core::{
     UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos, string::secret::SecretString,
     time::get_atomic_clock_realtime,
 };
+use nautilus_live::task::TaskGroup;
 use nautilus_model::{
     enums::OrderSide,
     events::OrderSubmitted,
@@ -23,6 +24,7 @@ use serde::Deserialize;
 use crate::{
     order_journal::{FinancialSource, OrderJournal},
     orders::{BrokerOrderObservation, PreparedOrder},
+    production_bonds::BondReferences,
     production_cash::ProductionOrderPreview,
     production_risk::{PurchaseBudget, PurchaseCost},
     tbank::{Environment, OrderRequest, TBankClient},
@@ -33,6 +35,7 @@ use crate::{
 pub struct SandboxOrderClient {
     journal: OrderJournal,
     client: TBankClient,
+    bonds: Option<BondReferences>,
     risk: Option<crate::production_risk::ProductionAdmissionRisk>,
 }
 
@@ -154,6 +157,7 @@ impl SandboxOrderClient {
             journal: OrderJournal::create(path, account)?,
             client,
             risk: None,
+            bonds: None,
         })
     }
 
@@ -172,6 +176,7 @@ impl SandboxOrderClient {
             journal: OrderJournal::reopen(path, account)?,
             client,
             risk: None,
+            bonds: None,
         })
     }
 
@@ -189,7 +194,37 @@ impl SandboxOrderClient {
             journal,
             client,
             risk,
+            bonds: None,
         })
+    }
+
+    pub(crate) fn start_bond_references(
+        &mut self,
+        instruments: &[crate::provider::VerifiedInstrument],
+        book: std::sync::Arc<TermsBook>,
+        max_age_ns: u64,
+        tasks: &TaskGroup,
+    ) -> anyhow::Result<()> {
+        self.bonds = Some(BondReferences::start(
+            self.client.clone(),
+            instruments,
+            book,
+            max_age_ns,
+            tasks,
+        )?);
+        Ok(())
+    }
+
+    pub(crate) fn bond_reference(
+        &self,
+        id: InstrumentId,
+        at: UnixNanos,
+        command_at: Option<UnixNanos>,
+    ) -> anyhow::Result<crate::provider::VerifiedInstrument> {
+        self.bonds
+            .as_ref()
+            .context("missing production bond reference service")?
+            .current(id, at, command_at)
     }
 
     #[must_use]
@@ -1063,7 +1098,14 @@ impl SandboxOrderClient {
                     .context("reserved security quantity overflow")?;
             } else {
                 anyhow::ensure!(order.side() == OrderSide::Buy, "unsupported recovery side");
-                buys.push((id, order.remaining_spot_buy_notional(obs, instrument)?));
+                let reference;
+                let current = if order.production_bond_nominal().is_some() {
+                    reference = self.bond_reference(order.instrument(), now(), None)?;
+                    &reference
+                } else {
+                    instrument
+                };
+                buys.push((id, order.remaining_spot_buy_notional(obs, current)?));
             }
         }
         anyhow::ensure!(
@@ -1242,6 +1284,14 @@ impl SandboxOrderClient {
         )?;
 
         if production_bond {
+            let reference = self.bond_reference(order.instrument(), at, Some(command.ts_init))?;
+            anyhow::ensure!(
+                verified.bond_accrued()? == reference.bond_accrued()?
+                    && verified.production_bond_nominal()?
+                        == reference.production_bond_nominal()?
+                    && verified.terms_id == reference.terms_id,
+                "bond reference changed after risk admission"
+            );
             order = order.with_production_bond_nominal(verified.production_bond_nominal()?)?;
         }
 
@@ -1299,6 +1349,10 @@ impl SandboxOrderClient {
                 .context("missing production cash risk profile")?;
             risk.profile
                 .check(strategy, order, snapshot, at, max_age_ns)?;
+
+            if order.production_bond_nominal().is_some() {
+                self.bond_reference(order.instrument(), at, Some(order.prepared_at()))?;
+            }
             let target = self.journal.request_for_client(order.client_order_id());
             let pending = self.journal.pending();
             let peers = pending
@@ -1327,6 +1381,9 @@ impl SandboxOrderClient {
                     risk.profile
                         .check(strategy, peer, snapshot, at, max_age_ns)?;
                     if peer.side() == OrderSide::Buy {
+                        if peer.production_bond_nominal().is_some() {
+                            self.bond_reference(peer.instrument(), at, Some(order.prepared_at()))?;
+                        }
                         buys.insert(id);
                     }
                 }
@@ -1422,6 +1479,12 @@ impl SandboxOrderClient {
         let Some(estimate) = self.verify_cash_buy_cost(order, available).await? else {
             return Ok(None);
         };
+
+        if order.production_bond_nominal().is_some() {
+            let reference =
+                self.bond_reference(order.instrument(), now(), Some(order.prepared_at()))?;
+            crate::production_bonds::verify_accrued(&reference, order, &estimate)?;
+        }
         let proposed = PurchaseCost::new(order, &estimate)?;
         let target = self.journal.request_for_client(order.client_order_id());
         let mut peers = Vec::new();
@@ -1437,6 +1500,11 @@ impl SandboxOrderClient {
                     .client
                     .cash_order_estimate(peer, crate::risk::OrderFunding::OwnFunds, peer.lots())
                     .await?;
+
+                if peer.production_bond_nominal().is_some() {
+                    let reference = self.bond_reference(peer.instrument(), now(), None)?;
+                    crate::production_bonds::verify_accrued(&reference, peer, &quote)?;
+                }
                 peers.push(PurchaseCost::new(peer, &quote)?);
             }
         }

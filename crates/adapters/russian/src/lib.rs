@@ -43,6 +43,7 @@ mod financial_inventory;
 mod lifecycle;
 mod live_instruments;
 mod private_supervisor;
+mod production_bonds;
 mod reconciliation;
 mod recovery;
 mod risk;

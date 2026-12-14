@@ -522,9 +522,8 @@ impl PreparedOrder {
                 nominal > Decimal::ZERO
                     && self.price_unit == PriceUnit::Points
                     && self.instruction == OrderInstruction::LimitDay
-                    && self.lots == 1
                     && self.lot_size == 1,
-                "production bond requires a single-lot day limit"
+                "production bond requires a day limit and one security per lot"
             );
         }
         Ok(())

@@ -578,6 +578,14 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().reported_bond_instrument()
     }
 
+    fn reported_bond_instruments(&self) -> Vec<InstrumentId> {
+        self.client.borrow().reported_bond_instruments()
+    }
+
+    fn reports_bond_settlement(&self, instrument: InstrumentId) -> bool {
+        self.client.borrow().reports_bond_settlement(instrument)
+    }
+
     fn reported_bond_order_economics(
         &self,
         command: &SubmitOrder,

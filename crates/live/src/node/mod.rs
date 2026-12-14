@@ -1031,9 +1031,10 @@ impl LiveNode {
                 cache.add_account(opening.account)?;
             }
 
-            if let Some(instrument) = bond_client.reported_bond_instrument() {
+            for instrument in bond_client.reported_bond_instruments() {
                 let mut risk = self.kernel.risk_engine.borrow_mut();
                 if !risk.has_bond_submit_route(instrument) {
+                    let bond_client = bond_client.clone();
                     risk.register_bond_submit_route(
                         instrument,
                         std::rc::Rc::new(move |risk, cmd| {
@@ -4160,6 +4161,138 @@ mod tests {
 
         assert_eq!(observed.get(), Some(NodeState::ShuttingDown));
         assert_eq!(handle.state(), NodeState::Stopped);
+    }
+
+    #[rstest]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn reported_bond_routes_cover_each_configured_issue_on_startup() {
+        use nautilus_model::{
+            financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
+            instruments::bond::Bond,
+        };
+
+        #[derive(Debug)]
+        struct BondClient(Vec<InstrumentId>);
+
+        #[async_trait::async_trait(?Send)]
+        impl ExecutionClient for BondClient {
+            fn is_connected(&self) -> bool {
+                true
+            }
+            fn client_id(&self) -> ClientId {
+                ClientId::from("BONDS")
+            }
+            fn account_id(&self) -> AccountId {
+                AccountId::from("BONDS-001")
+            }
+            fn venue(&self) -> Venue {
+                Venue::from("MOEX")
+            }
+            fn oms_type(&self) -> OmsType {
+                OmsType::Netting
+            }
+            fn get_account(&self) -> Option<AccountAny> {
+                None
+            }
+            fn generate_account_state(
+                &self,
+                _: Vec<AccountBalance>,
+                _: Vec<MarginBalance>,
+                _: bool,
+                _: UnixNanos,
+                _: Option<Params>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn start(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn reported_bond_instruments(&self) -> Vec<InstrumentId> {
+                self.0.clone()
+            }
+            async fn generate_mass_status(
+                &self,
+                _: Option<u64>,
+            ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+                Ok(Some(ExecutionMassStatus::new(
+                    self.client_id(),
+                    self.account_id(),
+                    self.venue(),
+                    10.into(),
+                    None,
+                )))
+            }
+        }
+
+        let config = LiveNodeConfig {
+            exec_engine: crate::config::LiveExecutionEngineConfig {
+                reconciliation: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut node = LiveNode::build("BondRoutes".to_string(), Some(config)).unwrap();
+        let ids = ["FIRST.MOEX", "SECOND.MOEX", "OTHER.MOEX"].map(InstrumentId::from);
+
+        for id in ids {
+            let book = TermsBook::new(vec![DatedTerms {
+                id: id.to_string(),
+                instrument: id,
+                effective_from: 1.into(),
+                effective_to: None,
+                available_at: 1.into(),
+                source_sha256: "a".repeat(64),
+                supersedes: None,
+                money: MoneyTerms {
+                    currency: Currency::RUB(),
+                    lot_size: Decimal::ONE,
+                    quantity_increment: Decimal::ONE,
+                    price_increment: dec!(0.01),
+                    margin: MarginRates::default(),
+                    quotation: QuoteConvention::CleanPercent {
+                        nominal: dec!(1000),
+                        nominal_currency: Currency::RUB(),
+                        nominal_fx: None,
+                    },
+                },
+            }])
+            .unwrap();
+            let bond = Bond::new(
+                id,
+                id.symbol,
+                1.into(),
+                100.into(),
+                2.into(),
+                2.into(),
+                2,
+                &book,
+            )
+            .unwrap();
+            node.kernel
+                .cache()
+                .borrow_mut()
+                .add_bond_definition(bond, &book)
+                .unwrap();
+        }
+        let client = LiveExecutionClient::new(Box::new(BondClient(ids[..2].to_vec())));
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client.clone()))
+            .unwrap();
+        node.exec_clients.push(client);
+        node.perform_startup_reconciliation().await.unwrap();
+        let risk = node.kernel.risk_engine.borrow();
+        assert!(risk.has_bond_submit_route(ids[0]));
+        assert!(risk.has_bond_submit_route(ids[1]));
+        assert!(!risk.has_bond_submit_route(ids[2]));
     }
 
     struct ExternalIngressLogCapture {

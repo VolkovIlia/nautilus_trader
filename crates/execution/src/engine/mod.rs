@@ -4311,7 +4311,7 @@ impl ExecutionEngine {
         account.is_some_and(|account| {
             self.clients.values().any(|adapter| {
                 adapter.client.account_id() == account
-                    && adapter.client.reported_bond_instrument() == Some(instrument)
+                    && adapter.client.reports_bond_settlement(instrument)
             })
         })
     }
@@ -4321,7 +4321,9 @@ impl ExecutionEngine {
         instrument: &InstrumentAny,
         fill: OrderFilled,
     ) -> anyhow::Result<Position> {
-        if self.is_reported_bond(fill.instrument_id, Some(fill.account_id)) {
+        if instrument.instrument_class() == InstrumentClass::Bond
+            && self.is_reported_bond(fill.instrument_id, Some(fill.account_id))
+        {
             Ok(Position::from_reported_bond_fill(instrument, fill)?)
         } else {
             Ok(Position::new_checked(instrument, fill)?)
