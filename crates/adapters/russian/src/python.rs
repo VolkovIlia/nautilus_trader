@@ -16,7 +16,7 @@ use nautilus_core::{
 use nautilus_model::{
     data::{BarType, QuoteTick},
     financial::{DatedTerms, TermsBook},
-    identifiers::{ClientId, InstrumentId, Venue},
+    identifiers::{AccountId, ClientId, InstrumentId, Venue},
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
 };
@@ -806,6 +806,14 @@ pub struct TBankSandboxExecutionClientConfig {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl TBankSandboxExecutionClientConfig {
+    /// Native account ID for strategy routing and Portfolio queries.
+    #[getter]
+    fn account_id(&self) -> PyResult<AccountId> {
+        Environment::Sandbox
+            .account_id(&self.reconciliation.broker_account)
+            .map_err(to_pyvalue_err)
+    }
+
     #[new]
     #[expect(clippy::too_many_arguments)]
     #[pyo3(signature = (broker_account, token, journal_path, instruments, terms_json, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000))]
@@ -927,6 +935,14 @@ struct PyTBankProductionExecutionClientConfig {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyTBankProductionExecutionClientConfig {
+    /// Native account ID for strategy routing and Portfolio queries.
+    #[getter]
+    fn account_id(&self) -> PyResult<AccountId> {
+        Environment::Production
+            .account_id(&self.execution.reconciliation.broker_account)
+            .map_err(to_pyvalue_err)
+    }
+
     /// Verify the complete reconciliation inventory and explicit order scope.
     /// The first scope ID is the permanent production journal anchor.
     #[staticmethod]

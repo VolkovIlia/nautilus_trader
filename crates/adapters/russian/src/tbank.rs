@@ -24,6 +24,20 @@ pub enum Environment {
 }
 
 impl Environment {
+    /// Return the native account ID used by execution, reconciliation and Portfolio.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the broker account is not a valid account identifier.
+    pub fn account_id(self, account: &str) -> anyhow::Result<AccountId> {
+        segment(account)?;
+        let issuer = match self {
+            Self::Sandbox => "TBANK_SANDBOX",
+            Self::Production => "TBANK_PRODUCTION",
+        };
+        Ok(AccountId::new_checked(format!("{issuer}-{account}"))?)
+    }
+
     const fn base(self) -> &'static str {
         match self {
             Self::Sandbox => "https://sandbox-invest-public-api.tbank.ru/rest/",
@@ -987,11 +1001,7 @@ impl TBankClient {
     }
 
     pub(crate) fn scoped_account(&self, account: &str) -> anyhow::Result<AccountId> {
-        let issuer = match self.environment {
-            Environment::Sandbox => "TBANK_SANDBOX",
-            Environment::Production => "TBANK_PRODUCTION",
-        };
-        Ok(AccountId::new_checked(format!("{issuer}-{account}"))?)
+        self.environment.account_id(account)
     }
 
     /// Routes a durable order intent. Production mutations are separate from the generic REST client.
@@ -1726,6 +1736,17 @@ impl InstrumentKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn native_account_identity_is_scoped_by_environment() {
+        let sandbox = Environment::Sandbox.account_id("broker-42").unwrap();
+        let production = Environment::Production.account_id("broker-42").unwrap();
+        assert_eq!(sandbox, AccountId::from("TBANK_SANDBOX-broker-42"));
+        assert_eq!(production, AccountId::from("TBANK_PRODUCTION-broker-42"));
+        assert_ne!(sandbox, production);
+        assert!(Environment::Production.account_id("").is_err());
+        assert!(Environment::Sandbox.account_id("bad/account").is_err());
+    }
 
     #[rstest::rstest]
     #[case(InstrumentKind::Bonds, "Bonds", true, json!({"instrumentStatus":"INSTRUMENT_STATUS_ALL"}))]

@@ -52,6 +52,15 @@ use crate::{
     python::{config_error_to_pyvalue_err, factory::FactoryRegistry},
 };
 
+/// Returns the standard NETTING position ID for a strategy and instrument.
+/// External account recovery may use an account-scoped ID instead.
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.common")]
+#[pyfunction]
+#[pyo3(name = "netting_position_id")]
+pub fn py_netting_position_id(instrument_id: InstrumentId, strategy_id: StrategyId) -> PositionId {
+    crate::cache::netting_position_id(instrument_id, strategy_id)
+}
+
 /// Registry for Python cache database factory extractors.
 pub type CacheDatabaseFactoryRegistry = FactoryRegistry<dyn CacheDatabaseFactory>;
 

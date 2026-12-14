@@ -258,6 +258,7 @@ def run(args) -> None:
         final_exit=ns(end),
         signal=selection["signal"],
         fast=selection["fast"],
+        limit_offset_ticks=None if args.smoke else selection.get("limit_offset_ticks"),
         slow=selection["slow"],
         live=True,
         data_client=TBANK_CLIENT_ID,

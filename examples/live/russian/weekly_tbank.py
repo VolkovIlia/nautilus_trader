@@ -457,7 +457,7 @@ def _build_node(
     postgres: dict[str, Any],
     manifest: dict[str, Any],
     bar: BarType,
-) -> LiveNode:
+) -> tuple[LiveNode, AccountId]:
     journal = root / "orders.journal"
 
     execution = TBankSandboxExecutionClientConfig(
@@ -492,7 +492,7 @@ def _build_node(
         12,
     )
 
-    return (
+    node = (
         LiveNode.builder("OZON-TBANK-WEEKLY", TraderId("MOEX-OZON-001"), Environment.SANDBOX)
         .with_cache_database_factory(PostgresCacheConfig(**postgres))
         .with_delay_post_stop_secs(5)
@@ -509,6 +509,7 @@ def _build_node(
         .add_exec_client(None, TBankSandboxExecutionClientFactory(), execution)
         .build()
     )
+    return node, execution.account_id
 
 
 def _verify_phase(
@@ -553,7 +554,6 @@ def run(args) -> None:
     selection = json.loads(args.candidate.read_bytes())
     symbol = InstrumentId.from_str(selection["instrument"])
     account = json.loads((root / "account.json").read_bytes())["accountId"]
-    account_id = AccountId(f"TBANK_SANDBOX-{account}")
     manifests = json.loads((root / "manifests.json").read_bytes())
     terms = (root / "terms.json").read_text()
     postgres = json.loads((root / "postgres.json").read_bytes())
@@ -573,7 +573,17 @@ def run(args) -> None:
         raise ValueError("invalid trading week or stop time")
     validated = asyncio.run(verified_instruments(token, manifests, terms))
     bar = bar_type(symbol)
-    node = _build_node(root, args.phase, account, token, validated, terms, postgres, manifest, bar)
+    node, account_id = _build_node(
+        root,
+        args.phase,
+        account,
+        token,
+        validated,
+        terms,
+        postgres,
+        manifest,
+        bar,
+    )
 
     strategy = WeeklyTBank(
         WeeklyCashConfig(
@@ -583,6 +593,9 @@ def run(args) -> None:
             final_exit=ns(end),
             signal=selection["signal"],
             fast=selection["fast"],
+            limit_offset_ticks=selection.get("limit_offset_ticks")
+            if args.phase == "trade"
+            else None,
             slow=selection["slow"],
             live=True,
             data_client=TBANK_CLIENT_ID,

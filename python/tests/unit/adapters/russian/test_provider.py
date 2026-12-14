@@ -17,6 +17,9 @@ Exercise T-Bank instrument discovery, replay and native data-client registration
 """
 
 import json
+import runpy
+from datetime import UTC
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -26,15 +29,20 @@ from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.common import Environment
+from nautilus_trader.common import netting_position_id
 from nautilus_trader.core import UUID4
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.execution import OrderEmulatorConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveNodeConfig
+from nautilus_trader.model import AccountId
 from nautilus_trader.model import AccountType
+from nautilus_trader.model import Bar
+from nautilus_trader.model import BarType
 from nautilus_trader.model import Bond
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import ClientOrderId
@@ -57,6 +65,7 @@ from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import StopLimitOrder
+from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import TriggerType
@@ -805,3 +814,239 @@ def test_currency_pair_cash_and_xrate_in_native_backtest() -> None:
         assert Decimal(str(rate)) == Decimal("0.184525")
     finally:
         engine.dispose()
+
+
+WEEKLY_EXAMPLES = Path(__file__).resolve().parents[5] / "examples/live/russian"
+
+
+@pytest.mark.parametrize("offset", [None, 0, 2, 100])
+def test_weekly_strategy_netting_cycle(offset: int | None) -> None:
+    """
+    Run the shared strategy on native MOEX bars with market or DAY limit execution.
+    """
+    strategy_module = runpy.run_path(str(WEEKLY_EXAMPLES / "weekly_strategy.py"))
+    share = SHARE | {"minPriceIncrement": {"nano": 50_000_000}}
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([share]), 100)
+    bar_type = BarType.from_str(f"{equity.id}-1-HOUR-LAST-EXTERNAL")
+    first = int(datetime(2026, 3, 16, 7, tzinfo=UTC).timestamp()) * 1_000_000_000
+    hour = 3_600_000_000_000
+    config = strategy_module["WeeklyCashConfig"](
+        instrument_id=equity.id,
+        bar_type=bar_type,
+        signal="passive",
+        fast=1,
+        slow=2,
+        first_trade=first,
+        final_exit=first + 4 * hour,
+        limit_offset_ticks=offset,
+        strategy_id=StrategyId("WeeklyCash-042"),
+    )
+    strategy = strategy_module["WeeklyCash"](config)
+    rub = Currency.from_str("RUB")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(5100), rub)],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(strategy)
+        price = Price.from_str("100.00")
+        size = Quantity.from_str("10000")
+        bars = [
+            Bar(bar_type, price, price, price, price, size, ts, ts)
+            for ts in (first + i * hour for i in range(7))
+        ]
+        engine.add_data(bars)
+        engine.run()
+        assert strategy.failure is None
+        assert strategy.denied_orders == 0
+        buy, sell = sorted(engine.cache.orders(), key=lambda order: order.ts_init)
+        assert buy.status == sell.status == OrderStatus.FILLED
+        assert buy.side == OrderSide.BUY
+        assert sell.side == OrderSide.SELL
+        assert buy.time_in_force == sell.time_in_force == TimeInForce.DAY
+        assert buy.quantity == sell.quantity == Quantity.from_str("30" if offset == 100 else "40")
+        assert strategy.strategy_id == StrategyId("WeeklyCash-042")
+        target = netting_position_id(equity.id, strategy.strategy_id)
+        assert buy.position_id == sell.position_id == target
+        assert not engine.cache.positions_open()
+
+        if offset is None:
+            assert buy.order_type == sell.order_type == OrderType.MARKET
+        else:
+            assert buy.order_type == sell.order_type == OrderType.LIMIT
+            assert not buy.is_reduce_only
+            assert sell.is_reduce_only
+            assert buy.price.as_decimal() == Decimal(100) + Decimal("0.05") * offset
+            assert sell.price.as_decimal() == Decimal(100) - Decimal("0.05") * offset
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("offset", [-1, True, 1.5, "1"])
+def test_weekly_strategy_requires_whole_nonnegative_ticks(offset: object) -> None:
+    """
+    Reject malformed execution settings before the strategy is attached.
+    """
+    module = runpy.run_path(str(WEEKLY_EXAMPLES / "weekly_strategy.py"))
+    bar_type = BarType.from_str("SBER.MOEX-1-HOUR-LAST-EXTERNAL")
+    with pytest.raises(ValueError, match="limit_offset_ticks"):
+        module["WeeklyCashConfig"](
+            instrument_id=bar_type.instrument_id,
+            bar_type=bar_type,
+            signal="passive",
+            fast=1,
+            slow=2,
+            first_trade=0,
+            final_exit=1,
+            limit_offset_ticks=offset,
+        )
+
+
+def test_weekly_day_cancel_unfilled_entry() -> None:
+    """
+    Keep a limit below the ask and cancel the single entry at the exit deadline.
+    """
+    module = runpy.run_path(str(WEEKLY_EXAMPLES / "weekly_strategy.py"))
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    bar_type = BarType.from_str(f"{equity.id}-1-HOUR-LAST-EXTERNAL")
+    first = int(datetime(2026, 3, 16, 7, tzinfo=UTC).timestamp()) * 1_000_000_000
+    hour = 3_600_000_000_000
+    deadline = first + 4 * hour
+    config = module["WeeklyCashConfig"](
+        instrument_id=equity.id,
+        bar_type=bar_type,
+        signal="passive",
+        fast=1,
+        slow=2,
+        first_trade=first,
+        final_exit=deadline,
+        limit_offset_ticks=0,
+    )
+    strategy = module["WeeklyCash"](config)
+    rub = Currency.from_str("RUB")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(5100), rub)],
+            bar_execution=False,
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(strategy)
+        price = Price.from_str("100.00")
+        size = Quantity.from_str("10000")
+        engine.add_data(
+            [
+                QuoteTick(
+                    equity.id,
+                    price,
+                    Price.from_str("100.10"),
+                    size,
+                    size,
+                    first - 1,
+                    first - 1,
+                ),
+            ],
+        )
+        engine.add_data(
+            [
+                Bar(bar_type, price, price, price, price, size, ts, ts)
+                for ts in (first + i * hour for i in range(7))
+            ],
+        )
+        engine.run()
+        assert strategy.failure is None
+        assert strategy.denied_orders == 0
+        (entry,) = engine.cache.orders()
+        assert entry.status == OrderStatus.CANCELED
+        assert entry.ts_closed == deadline
+        assert entry.filled_qty.as_decimal() == 0
+        assert not engine.cache.positions_open()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("environment", [Environment.SANDBOX, Environment.LIVE])
+def test_weekly_day_live_registration(environment: Environment, tmp_path: Path) -> None:
+    """
+    Register the same strategy identity without connecting or mutating a broker.
+    """
+    module = runpy.run_path(str(WEEKLY_EXAMPLES / "weekly_strategy.py"))
+    strategy_id = StrategyId("WeeklyCash-042")
+    path = tmp_path / "cash.jsonl"
+    sandbox = TBankSandboxExecutionClientConfig("demo-42", "test-token", path, [], "[]")
+    assert sandbox.account_id == AccountId("TBANK_SANDBOX-demo-42")
+    assert not path.exists()
+    account = (
+        sandbox.account_id
+        if environment == Environment.SANDBOX
+        else AccountId("TBANK_PRODUCTION-demo-42")
+    )
+    bar_type = BarType.from_str("SBER.MOEX-1-HOUR-LAST-EXTERNAL")
+    config = module["WeeklyCashConfig"](
+        instrument_id=bar_type.instrument_id,
+        bar_type=bar_type,
+        signal="passive",
+        fast=1,
+        slow=2,
+        first_trade=0,
+        final_exit=1,
+        limit_offset_ticks=2,
+        strategy_id=strategy_id,
+        live=True,
+        account_id=account,
+    )
+    strategy = module["WeeklyCash"](config)
+    node = LiveNode.builder("MOEX-WEEKLY", TraderId("TESTER-042"), environment).build()
+    try:
+        node.add_strategy(strategy)
+        assert strategy.strategy_id == strategy_id
+        assert strategy.account_scope == {"account_id": account}
+        assert node.environment == environment
+    finally:
+        node.dispose()
+
+
+def test_weekly_day_backtest_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Replay a catalog through the same weekly fold runner used for model selection.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    module = runpy.run_path(str(WEEKLY_EXAMPLES / "weekly_backtest.py"))
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    bar_type = BarType.from_str(f"{equity.id}-1-HOUR-LAST-EXTERNAL")
+    price = Price.from_str("100.00")
+    size = Quantity.from_str("10000")
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([equity])
+    bars = []
+
+    for hour in range(7, 16):
+        ts = int(datetime(2026, 3, 16, hour, tzinfo=UTC).timestamp()) * 1_000_000_000
+        bars.append(Bar(bar_type, price, price, price, price, size, ts, ts + 1_000_000_000))
+    catalog.write_bars(bars)
+    result = module["run_fold"](
+        tmp_path,
+        str(equity.id),
+        "passive",
+        1,
+        2,
+        ("2026-03-16", "2026-03-16"),
+        Decimal("0.001"),
+        limit_offset_ticks=2,
+    )
+    assert result["limit_offset_ticks"] == 2
+    assert result["orders"] == 2
+    assert result["closed_positions"] == 1
+    assert result["denied_orders"] == 0

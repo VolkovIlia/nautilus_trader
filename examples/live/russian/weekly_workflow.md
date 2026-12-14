@@ -39,11 +39,60 @@ history, and HTML tearsheets for active runs. The HTML reports require the
 optional Plotly dependency. Weekly totals are independent observations from
 equal starting balances.
 
+## Use one strategy with DAY limits
+
+Pass `--limit-offset-ticks 2` to `weekly_backtest.py` to price entries two
+ticks above the completed bar close and exits two ticks below it. Zero uses
+the close itself. The strategy sizes whole lots against the buy limit.
+The frozen candidate carries this setting into paper execution and the
+T-Bank sandbox trade phase. Omitting it keeps the original market orders.
+The separate smoke probes still use market orders.
+
+Use the same `WeeklyCash` class directly with the native nodes. For a live
+node, supply the registered data and execution client IDs, the execution
+configuration and the strategy ID authorized for that account. The snippet
+assumes a verified cash instrument and an hourly external LAST bar type.
+
+```python
+from weekly_strategy import WeeklyCash, WeeklyCashConfig
+
+strategy = WeeklyCash(
+    WeeklyCashConfig(
+        instrument_id=bars.instrument_id,
+        bar_type=bars,
+        signal=candidate["signal"],
+        fast=candidate["fast"],
+        slow=candidate["slow"],
+        first_trade=start_ns,
+        final_exit=exit_ns,
+        limit_offset_ticks=candidate["limit_offset_ticks"],
+        strategy_id=strategy_id,
+        live=True,
+        data_client=data_client_id,
+        exec_client=execution_client_id,
+        account_id=execution_config.account_id,
+    )
+)
+node.add_strategy(strategy)
+```
+
+For replay omit the four live routing settings starting with `live`.
+Use a NETTING cash venue in all modes. Keep the strategy ID stable across
+restarts. The strategy targets its own NETTING position and marks limit
+sales reduce-only. At the exit deadline it cancels any outstanding entry
+before attempting to sell. The live deadline timer uses a fresh bid for
+the exit reference. A DAY limit can remain unfilled. Check the actual
+orders and positions before treating the run as flat.
+
+Production requires the production execution factory, an explicit order
+scope, an operator risk profile for the Moscow trading day and a configured
+limit offset. The weekly launchers never switch to a real account.
+
 ## Forward paper run
 
 `weekly_live.py` uses the T-Bank Rust data client for bid/ask quotes and requests
 completed hourly candles through Nautilus `request_bars`. Native simulation
-matches market orders against quoted liquidity inside the local Nautilus
+matches orders against quoted liquidity inside the local Nautilus
 `SandboxExecutionClient`. It holds 300,000 virtual RUB, limits buys to 80% of
 free cash with a buffer and a volume cap, and pauses entries when marked equity
 drops below 92% of initial cash. Orders use integral lots. It starts to exit at

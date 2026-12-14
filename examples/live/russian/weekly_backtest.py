@@ -94,7 +94,18 @@ TRAIN = tuple(weeks("2026-08-03", 12))
 HOLDOUT = (*weeks("2026-10-26", 6), ("2026-12-07", "2026-12-10"))
 
 
-def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None) -> dict[str, Any]:
+def run_fold(
+    catalog,
+    instrument,
+    signal,
+    fast,
+    slow,
+    window,
+    fee,
+    path=None,
+    *,
+    limit_offset_ticks: int | None = None,
+) -> dict[str, Any]:
     """
     Run and report one strategy configuration for a calendar window.
     """
@@ -143,6 +154,7 @@ def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None) ->
             slow=slow,
             first_trade=ns(instant(start)),
             final_exit=ns(instant(end, 16)),
+            limit_offset_ticks=limit_offset_ticks,
         ),
     )
 
@@ -186,6 +198,9 @@ def run_fold(catalog, instrument, signal, fast, slow, window, fee, path=None) ->
                 )
 
         return {
+            **(
+                {"limit_offset_ticks": limit_offset_ticks} if limit_offset_ticks is not None else {}
+            ),
             "window": list(window),
             "instrument": instrument,
             "signal": signal,
@@ -213,7 +228,7 @@ def write(path, value) -> None:
         file.write("\n")
 
 
-def research(data, reports, instruments) -> None:
+def research(data, reports, instruments, *, limit_offset_ticks: int | None = None) -> None:
     """
     Rank candidates on training weeks and evaluate them on held-out data.
     """
@@ -226,7 +241,16 @@ def research(data, reports, instruments) -> None:
         for signal, fast, slow in SIGNALS:
             try:
                 folds = [
-                    run_fold(catalog, instrument, signal, fast, slow, window, fees)
+                    run_fold(
+                        catalog,
+                        instrument,
+                        signal,
+                        fast,
+                        slow,
+                        window,
+                        fees,
+                        limit_offset_ticks=limit_offset_ticks,
+                    )
                     for window in TRAIN
                 ]
             except RuntimeError as e:
@@ -269,11 +293,10 @@ def research(data, reports, instruments) -> None:
         raise RuntimeError("no strategies ran successfully")
     write(reports / "training.json", rankings)
     candidate = rankings[0]
-    write(
-        reports / "frozen.json",
-        {key: candidate[key] for key in ("instrument", "signal", "fast", "slow")},
-    )
-
+    frozen = {key: candidate[key] for key in ("instrument", "signal", "fast", "slow")}
+    if limit_offset_ticks is not None:
+        frozen["limit_offset_ticks"] = limit_offset_ticks
+    write(reports / "frozen.json", frozen)
     for name, fee in (("base", Decimal("0.0005")), ("stress", fees)):
         audit = reports / name
         audit.mkdir(mode=0o700)
@@ -287,11 +310,21 @@ def research(data, reports, instruments) -> None:
                 window,
                 fee,
                 audit,
+                limit_offset_ticks=limit_offset_ticks,
             )
             for window in HOLDOUT
         ]
         passive = [
-            run_fold(catalog, candidate["instrument"], "passive", 8, 24, window, fee)
+            run_fold(
+                catalog,
+                candidate["instrument"],
+                "passive",
+                8,
+                24,
+                window,
+                fee,
+                limit_offset_ticks=limit_offset_ticks,
+            )
             for window in HOLDOUT
         ]
         write(
@@ -311,6 +344,11 @@ if __name__ == "__main__":
     parser.add_argument("data", type=Path)
     parser.add_argument("reports", type=Path)
     parser.add_argument("--instrument")
+    parser.add_argument(
+        "--limit-offset-ticks",
+        type=int,
+        help="Use DAY limits this many ticks through the bar close",
+    )
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     metadata = json.loads((args.data / "universe.json").read_bytes())["instruments"]
@@ -330,7 +368,13 @@ if __name__ == "__main__":
                 32,
                 TRAIN[0],
                 Decimal("0.0005"),
+                limit_offset_ticks=args.limit_offset_ticks,
             ),
         )
     else:
-        research(args.data, args.reports, universe)
+        research(
+            args.data,
+            args.reports,
+            universe,
+            limit_offset_ticks=args.limit_offset_ticks,
+        )

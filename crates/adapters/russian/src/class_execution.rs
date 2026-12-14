@@ -102,7 +102,7 @@ impl ClassExecutionClient {
             "invalid class recovery budget"
         );
         let book = TermsBook::new(config.terms.clone())?;
-        let account = AccountId::new_checked(format!("TBANK_SANDBOX-{}", rc.broker_account))?;
+        let account = Environment::Sandbox.account_id(&rc.broker_account)?;
         let owner = SandboxOrderClient::reopen(
             &rc.journal_path,
             &rc.broker_account,

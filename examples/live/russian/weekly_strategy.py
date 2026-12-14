@@ -13,7 +13,7 @@
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
 """
-Reusable long-only Nautilus strategy for a weekly MOEX sandbox run.
+Reusable long-only Nautilus strategy for weekly MOEX replay and live execution.
 """
 
 from collections.abc import Callable
@@ -25,6 +25,7 @@ from decimal import ROUND_FLOOR
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from nautilus_trader.common import netting_position_id
 from nautilus_trader.config import StrategyConfig
 from nautilus_trader.indicators import DonchianChannel
 from nautilus_trader.indicators import ExponentialMovingAverage
@@ -35,7 +36,9 @@ from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderDenied
 from nautilus_trader.model import OrderRejected
 from nautilus_trader.model import OrderSide
+from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
+from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.trading import Strategy
 
@@ -69,14 +72,29 @@ class WeeklyCashConfig(StrategyConfig):
         exec_client=None,
         account_id=None,
         warmup=(),
+        limit_offset_ticks: int | None = None,
+        strategy_id: StrategyId | None = None,
     ) -> None:
         """
         Validate the allocation and indicator periods.
         """
         super().__init__()
 
+        # StrategyConfig.__new__ consumes the native identity before __init__.
+        if strategy_id is not None and self.strategy_id != strategy_id:
+            raise ValueError("strategy identity mismatch")
+
         if not 0 < allocation <= Decimal("0.90") or not 1 <= fast < slow:
             raise ValueError("invalid signal periods or cash allocation")
+
+        if limit_offset_ticks is not None and (
+            type(limit_offset_ticks) is not int or limit_offset_ticks < 0
+        ):
+            raise ValueError("limit_offset_ticks must be a nonnegative integer")
+
+        if bar_type.instrument_id != instrument_id:
+            raise ValueError("bar type must match the strategy instrument")
+        self.limit_offset_ticks = limit_offset_ticks
         self.instrument_id = instrument_id
         self.bar_type = bar_type
         self.signal = signal
@@ -179,6 +197,11 @@ class WeeklyCash(Strategy):
         """
         Retain the latest broker quote.
         """
+        if quote.instrument_id != self.weekly_config.instrument_id:
+            return
+
+        if self.quote is not None and quote.ts_event < self.quote.ts_event:
+            return
         self.quote = quote
         self.quotes += 1
 
@@ -223,10 +246,17 @@ class WeeklyCash(Strategy):
 
         self._refresh_quote()
 
-        if self.quote_fresh() and _whole_seconds_ns(now) >= self.weekly_config.final_exit:
+        if _whole_seconds_ns(now) >= self.weekly_config.final_exit:
+            self._cancel_resting_entry()
             owned = self._owned_units()
-            if owned > 0 and not self._has_working_orders(symbol):
-                self.place(OrderSide.SELL, owned)
+            quote = self.quote
+            if (
+                owned > 0
+                and quote is not None
+                and self.quote_fresh()
+                and not self._has_working_orders(symbol)
+            ):
+                self.place(OrderSide.SELL, owned, reference=quote.bid_price)
         self._request_closed_bars(now)
 
     def _refresh_quote(self) -> None:
@@ -278,7 +308,7 @@ class WeeklyCash(Strategy):
         """
         try:
             for bar in bars:
-                if bar.ts_event <= self.last_bar:
+                if bar.bar_type != self.weekly_config.bar_type or bar.ts_event <= self.last_bar:
                     continue
                 self.bars += 1
 
@@ -368,7 +398,7 @@ class WeeklyCash(Strategy):
         """
         Evaluate a completed bar and trade within the cash and session limits.
         """
-        if bar.ts_event <= self.last_bar:
+        if bar.bar_type != self.weekly_config.bar_type or bar.ts_event <= self.last_bar:
             return
         prior_upper = self.channel.upper
         prior_initialized = self.channel.initialized
@@ -381,8 +411,21 @@ class WeeklyCash(Strategy):
             and not 0 <= self.clock.timestamp_ns() - bar.ts_event <= 120_000_000_000
         ):
             return
-        instrument_id = self.weekly_config.instrument_id
-        if self._has_working_orders(instrument_id):
+        date = datetime.fromtimestamp(bar.ts_event // 1_000_000_000, tz=MOSCOW)
+        if date.weekday() >= 5 or not time(10) <= date.time() <= time(18):
+            return
+        finishing = bar.ts_event >= self.weekly_config.final_exit
+        finishing |= date.weekday() == 4 and date.time() >= time(16)
+        enter, exit_now = self.signals(bar, prior_upper)
+        self._trade_bar(bar, enter, finishing or exit_now)
+
+    def _trade_bar(self, bar: Bar, enter: bool, exit_now: bool) -> None:
+        working = self._has_working_orders(self.weekly_config.instrument_id)
+        if working and self.weekly_config.limit_offset_ticks is None:
+            return
+
+        if working and (exit_now or self.risk_halted):
+            self._cancel_resting_entry()
             return
         account = self.portfolio.account(**self.account_scope)
         balance = None if account is None else account.balance_free(RUB)
@@ -396,34 +439,66 @@ class WeeklyCash(Strategy):
             self.entry_equity_limit = (
                 equity if initial_cash is None else initial_cash.as_decimal()
             ) * Decimal("0.92")
-        owned = self._owned_units()
-        date = datetime.fromtimestamp(bar.ts_event // 1_000_000_000, tz=UTC).astimezone(MOSCOW)
-        weekday = date.weekday()
-        in_session = weekday < 5 and time(10) <= date.time() <= time(18)
-        if not in_session:
-            return
-        finishing = bar.ts_event >= self.weekly_config.final_exit
-        finishing |= weekday == 4 and date.time() >= time(16)
-        enter, exit_now = self.signals(bar, prior_upper)
         self.risk_halted |= equity < self.entry_equity_limit
-        if owned > 0 and (exit_now or finishing or self.risk_halted):
-            self.place(OrderSide.SELL, owned)
-        elif owned == 0 and enter and not finishing and not self.risk_halted:
+        if working:
+            if self.risk_halted:
+                self._cancel_resting_entry()
+            return
+        owned = self._owned_units()
+        if exit_now or self.risk_halted:
+            if owned > 0:
+                self.place(OrderSide.SELL, owned, reference=bar.close)
+        elif owned == 0 and enter:
             self._place_entry(bar, cash)
 
-    def _has_working_orders(self, instrument_id: InstrumentId) -> bool:
-        open_orders = self.cache.orders_open(instrument_id=instrument_id)
-        inflight_orders = self.cache.orders_inflight(instrument_id=instrument_id)
+    def _cancel_resting_entry(self) -> None:
+        config = self.weekly_config
+        if config.limit_offset_ticks is None:
+            return
 
-        if self.weekly_config.live and any(
-            not order.is_closed
+        for order in self.cache.orders_open(
+            instrument_id=config.instrument_id,
+            strategy_id=self.strategy_id,
+            account_id=config.account_id,
+        ):
+            if order.is_buy and not order.is_pending_cancel and not order.is_pending_update:
+                self.cancel_order(order.client_order_id, client_id=config.exec_client)
+
+    def _has_working_orders(self, instrument_id: InstrumentId) -> bool:
+        account_id = self.weekly_config.account_id
+
+        if self.cache.orders_open(
+            instrument_id=instrument_id,
+            account_id=account_id,
+        ) or self.cache.orders_inflight(
+            instrument_id=instrument_id,
+            account_id=account_id,
+        ):
+            return True
+
+        # A local submission may not have received an account ID yet.
+        return any(
+            not order.is_closed and (account_id is None or order.account_id in (None, account_id))
             for order in self.cache.orders(
                 instrument_id=instrument_id,
                 strategy_id=self.strategy_id,
             )
-        ):
-            return True
-        return bool(open_orders or inflight_orders)
+        )
+
+    def _limit_price(self, side: OrderSide, reference: Price | None) -> Price | None:
+        offset = self.weekly_config.limit_offset_ticks
+        if offset is None:
+            return None
+        instrument = self.cache.instrument(self.weekly_config.instrument_id)
+        if instrument is None or reference is None:
+            raise RuntimeError("limit order requires an instrument and reference price")
+        step = instrument.price_increment.raw
+        if step <= 0 or reference.raw <= 0 or reference.raw % step:
+            raise ValueError("reference price is outside the instrument tick grid")
+        raw = reference.raw + (offset if side == OrderSide.BUY else -offset) * step
+        if raw <= 0:
+            raise ValueError("limit offset produces a nonpositive price")
+        return Price.from_raw(raw, instrument.price_precision)
 
     def _place_entry(self, bar: Bar, cash: Decimal) -> None:
         instrument = self.cache.instrument(self.weekly_config.instrument_id)
@@ -431,22 +506,35 @@ class WeeklyCash(Strategy):
             raise RuntimeError("strategy instrument is missing from the native cache")
         lot = instrument.lot_size.as_decimal()
         budget = cash * self.weekly_config.allocation
+        limit = self._limit_price(OrderSide.BUY, bar.close)
+        price = bar.close if limit is None else limit
         quantity = min(
-            budget / (bar.close.as_decimal() * Decimal("1.01")),
+            budget / (price.as_decimal() * Decimal("1.01")),
             bar.volume.as_decimal() * Decimal("0.01"),
         )
         lots = (quantity / lot).to_integral_value(rounding=ROUND_FLOOR)
         if lots > 0:
-            self.place(OrderSide.BUY, lot * lots)
+            self.place(OrderSide.BUY, lot * lots, reference=bar.close)
 
-    def place(self, side, quantity) -> None:
+    def place(self, side, quantity, *, reference: Price | None = None) -> None:
         """
-        Submit a market order for the selected side and quantity.
+        Submit a DAY order with the configured price and position policy.
         """
-        order = self.order_factory.market(
-            self.weekly_config.instrument_id,
+        symbol = self.weekly_config.instrument_id
+        size = Quantity.from_str(format(quantity, "f"))
+        price = self._limit_price(side, reference)
+        if price is None:
+            order = self.order_factory.market(symbol, side, size, time_in_force=TimeInForce.DAY)
+            self.submit_order(order, client_id=self.weekly_config.exec_client)
+            return
+        target = netting_position_id(symbol, self.strategy_id)
+        limit = self.order_factory.limit(
+            symbol,
             side,
-            Quantity.from_str(format(quantity, "f")),
+            size,
+            price,
             time_in_force=TimeInForce.DAY,
+            post_only=False,
+            reduce_only=side == OrderSide.SELL,
         )
-        self.submit_order(order, client_id=self.weekly_config.exec_client)
+        self.submit_order(limit, position_id=target, client_id=self.weekly_config.exec_client)

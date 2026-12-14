@@ -365,11 +365,17 @@ conversion.
 
 Use the native NETTING position ID for both orders in a long cash cycle.
 Rust exposes `nautilus_common::cache::netting_position_id(instrument_id, strategy_id)`.
-A Python strategy can submit the same orders in all three configurations.
+Python exposes the same function in `nautilus_trader.common`. Use the
+execution configuration's `account_id` for Portfolio and cache queries.
+Rust callers can derive it from `tbank::Environment::account_id`.
 
 ```python
+from nautilus_trader.common import netting_position_id
+from nautilus_trader.model import OrderSide, TimeInForce
+
+
 def submit_cash_limit(self, instrument_id, quantity, price, closing):
-    target = PositionId(f"{instrument_id}-{self.strategy_id}")
+    target = netting_position_id(instrument_id, self.strategy_id)
     order = self.order_factory.limit(
         instrument_id,
         OrderSide.SELL if closing else OrderSide.BUY,
@@ -401,7 +407,11 @@ reduction target on replacement and recovery. T-Bank receives a
 regular sale with margin consent disabled. The restriction is enforced
 locally and depends on exclusive account control. Production still
 requires a configured profile, an allowed instrument and a DAY limit.
-Broker execution and restart of this specific cycle remain unverified.
+[WeeklyCash](../../../examples/live/russian/weekly_workflow.md) accepts
+`limit_offset_ticks` and an explicit strategy ID. Tests cover a native
+BacktestEngine cycle, BacktestNode catalog replay, cancellation of an
+unfilled entry and registration in both LiveNode environments. Broker
+execution and restart of this specific cycle remain unverified.
 
 ### Working limits across sandbox instruments
 

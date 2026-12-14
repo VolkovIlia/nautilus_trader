@@ -171,6 +171,8 @@ class TBankInstrumentProvider:
 
 @typing.final
 class TBankProductionExecutionClientConfig:
+    @property
+    def account_id(self) -> model.AccountId: ...
     @staticmethod
     def verify(
         broker_account: str,
@@ -215,6 +217,8 @@ class TBankSandboxAccount:
 
 @typing.final
 class TBankSandboxExecutionClientConfig:
+    @property
+    def account_id(self) -> model.AccountId: ...
     @property
     def broker_account(self) -> str: ...
     @property
