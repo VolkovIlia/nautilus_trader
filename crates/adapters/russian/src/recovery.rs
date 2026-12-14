@@ -387,7 +387,7 @@ pub(crate) fn verify_native_active_recovery(
     // account scope. Validate ownership even when a broker order has no fills.
     let snapshots = capture_retained_orders(journal, cache, account_id, trader, client_id, None)?;
     RecoveryFeeEvidence::capture(cache, account_id, &snapshots)?
-        .verify_active_snapshots(owner, account_id, trader, &snapshots, verified)?;
+        .verify_active_snapshots(owner, account_id, trader, &snapshots, verified, None)?;
     let positions = sandbox_position_quantities(journal, cache, account_id, trader)?;
     broker.verify_positions(&positions)?;
     Ok(())
@@ -792,6 +792,7 @@ impl RecoveryFeeEvidence {
         trader: TraderId,
         snapshots: &[(UUID4, OrderAny)],
         verified: &[crate::provider::VerifiedInstrument],
+        update: Option<(UUID4, UUID4)>,
     ) -> anyhow::Result<()> {
         let journal = owner.journal();
         let mut ids: HashSet<_> = journal.requests().into_iter().collect();
@@ -820,7 +821,15 @@ impl RecoveryFeeEvidence {
                     .context("unverified active native instrument")?;
                 let facts = owner.retained_execution_facts(id, instrument)?;
                 anyhow::ensure!(
-                    verify_active_fact_prefix(order, trader, &report, &facts)?,
+                    verify_active_fact_prefix(order, trader, &report, &facts)?
+                        || update.is_some_and(|(target, command)| {
+                            id == target
+                                && order.is_pending_update()
+                                && order.has_pending_command(OrderStatus::PendingUpdate, command)
+                                && !order.has_pending_cancel_command()
+                                && order.venue_order_id() == Some(report.venue_order_id)
+                                && report.filled_qty.is_zero()
+                        }),
                     "active broker order {order_id} is not fully reflected in native cache"
                 );
             }
@@ -836,54 +845,51 @@ impl RecoveryFeeEvidence {
         trader: TraderId,
         snapshots: &[(UUID4, OrderAny)],
         verified: &[crate::provider::VerifiedInstrument],
-        next: InstrumentId,
+        action: WorkingAction,
     ) -> anyhow::Result<HashSet<String>> {
         let journal = owner.journal();
         let pending = journal.pending();
-        if pending.is_empty() {
-            self.verify_applied(journal, account, trader, snapshots)?;
-            return Ok(HashSet::new());
-        }
+        let update = match action {
+            WorkingAction::Submit(next) => {
+                if pending.is_empty() {
+                    self.verify_applied(journal, account, trader, snapshots)?;
+                    return Ok(HashSet::new());
+                }
+                anyhow::ensure!(
+                    pending.iter().all(|id| journal
+                        .order(*id)
+                        .is_some_and(|order| order.instrument() != next)),
+                    "instrument already has a working order"
+                );
+                None
+            }
+            WorkingAction::Replace { target, command } => {
+                anyhow::ensure!(
+                    pending.contains(&target),
+                    "replacement target no longer active"
+                );
+                Some((target, command))
+            }
+        };
+        // Leave room for the durable successor while its outcome is unknown.
         anyhow::ensure!(
             owner.environment() == crate::tbank::Environment::Sandbox
-                && journal.production_instrument().is_none()
-                && journal.unconfirmed_replacement().is_none()
                 && pending.len() < crate::automatic_recovery::MAX_PENDING_ORDERS,
             "concurrent cash admission unavailable"
         );
-        self.verify_active_snapshots(owner, account, trader, snapshots, verified)?;
-        let mut instruments = HashSet::from([next]);
-        let mut working = HashSet::new();
-
-        for (id, order) in snapshots {
-            let obs = journal.latest(*id).context("missing working order")?;
-            if !obs.status.is_terminal() {
-                anyhow::ensure!(
-                    obs.status == crate::orders::BrokerOrderStatus::New
-                        && obs.lots_executed == 0
-                        && obs
-                            .actual_commission
-                            .is_none_or(|fee| fee.amount_nanos == 0)
-                        && journal
-                            .private_state(&obs.venue_order_id)
-                            .is_none_or(|state| state.status == obs.status && state.executed == 0)
-                        && !journal.cancellation_requested(*id)
-                        && journal
-                            .order(*id)
-                            .is_some_and(|intent| intent.release_submission().is_none())
-                        && standalone_day_limit(order)
-                        && instruments.insert(order.instrument_id()),
-                    "working orders must be independent unfilled DAY limits on distinct instruments"
-                );
-                working.insert(id.to_string());
-            }
-        }
+        journal.verify_working_limits(&pending)?;
+        self.verify_active_snapshots(owner, account, trader, snapshots, verified, update)?;
+        let working: HashSet<_> = pending.into_iter().collect();
         anyhow::ensure!(
-            working.len() == pending.len()
-                && pending.iter().all(|id| working.contains(&id.to_string())),
-            "working order inventory changed"
+            snapshots.iter().all(|(id, order)| !working.contains(id)
+                || standalone_day_limit(order)
+                    && !order.has_pending_cancel_command()
+                    && (!order.has_pending_update_command()
+                        || update.is_some_and(|(target, command)| target == *id
+                            && order.has_pending_command(OrderStatus::PendingUpdate, command)))),
+            "linked orders or unresolved commands block concurrent admission"
         );
-        Ok(working)
+        Ok(working.into_iter().map(|id| id.to_string()).collect())
     }
 
     pub(crate) fn verify_applied(
@@ -905,6 +911,12 @@ impl RecoveryFeeEvidence {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WorkingAction {
+    Submit(InstrumentId),
+    Replace { target: UUID4, command: UUID4 },
 }
 
 pub(crate) fn standalone_day_limit(order: &OrderAny) -> bool {
@@ -1174,7 +1186,7 @@ fn verify_order_applied_with(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nautilus_model::{
         enums::LiquiditySide,
         identifiers::{ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
@@ -1425,14 +1437,13 @@ mod tests {
         assert!(verify_aggregate_buy_reservation(&[(a, 100), (b, -1)], 100).is_err());
     }
 
-    #[rstest::rstest]
-    #[case::confirmed(true, false)]
-    #[case::lost_ack(false, false)]
-    #[case::pending_cancel(true, true)]
-    fn working_limits_require_all_native_acceptances_after_restart(
-        #[case] acknowledged: bool,
-        #[case] cancel: bool,
-    ) {
+    pub(crate) struct WorkingPair {
+        pub cache: Cache,
+        pub snapshots: Vec<(UUID4, OrderAny)>,
+        pub instruments: [crate::provider::VerifiedInstrument; 2],
+    }
+
+    pub(crate) fn working_pair(journal: &mut OrderJournal, acknowledged: bool) -> WorkingPair {
         use nautilus_model::orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs};
         use rust_decimal::Decimal;
 
@@ -1441,11 +1452,8 @@ mod tests {
             tests::{fixture, prepared},
         };
 
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("working.jsonl");
         let account = AccountId::from("TBANK_SANDBOX-account");
         let trader = TraderId::from("TRADER-001");
-        let mut journal = OrderJournal::create(&path, "account").unwrap();
         let (first, _) = fixture();
         let (mut second, mut terms) = fixture();
         terms.instrument = "SECOND.MOEX".parse().unwrap();
@@ -1515,6 +1523,33 @@ mod tests {
             snapshots.push((id, native));
         }
 
+        WorkingPair {
+            cache,
+            snapshots,
+            instruments: [first, second],
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::confirmed(true, false)]
+    #[case::lost_ack(false, false)]
+    #[case::pending_cancel(true, true)]
+    fn working_limits_require_all_native_acceptances_after_restart(
+        #[case] acknowledged: bool,
+        #[case] cancel: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("working.jsonl");
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let trader = TraderId::from("TRADER-001");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let client = ClientId::from("TBANK");
+        let WorkingPair {
+            cache,
+            snapshots,
+            instruments,
+        } = working_pair(&mut journal, acknowledged);
+
         if cancel {
             journal
                 .admit_cancel(UUID4::new(), snapshots[0].0, 20.into())
@@ -1528,10 +1563,16 @@ mod tests {
             1,
         )
         .unwrap();
-        let instruments = [first, second];
         let evidence = RecoveryFeeEvidence::capture(&cache, account, &snapshots).unwrap();
         let check = |orders: &[(UUID4, OrderAny)], next| {
-            evidence.working_limits(&owner, account, trader, orders, &instruments, next)
+            evidence.working_limits(
+                &owner,
+                account,
+                trader,
+                orders,
+                &instruments,
+                WorkingAction::Submit(next),
+            )
         };
         let next = "NEXT.MOEX".parse().unwrap();
         assert!(check(&snapshots[..1], next).is_err());

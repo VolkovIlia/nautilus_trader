@@ -422,11 +422,11 @@ cash. A new sale requires unblocked units.
 An unresolved acknowledgement, cancellation, partial fill, missing fee,
 unrecognized order or changed wallet prevents further admission. The
 recovery budget of 128 pending orders is an upper bound. Large inventories
-can exceed the configured observation deadline. Replacements still require
-one working order. Linked and locally released orders, class accounts and
-production accounts do not use concurrent admission. Offline restart and
-wallet tests cover the checks. Broker acceptance under concurrent fills
-remains outstanding.
+can exceed the configured observation deadline. A replacement needs room
+for both request IDs until the broker outcome is known. Linked and locally
+released orders, class accounts and production accounts do not use concurrent
+admission. Offline restart and wallet tests cover the checks. Broker
+acceptance under concurrent fills remains outstanding.
 
 ### Changing a working limit
 
@@ -444,6 +444,15 @@ even if the broker still blocks the old reservation. This conservative
 check can refuse an increase until funds are released. Production also
 checks the configured risk profile and estimated purchase cost. Linked
 orders cannot change quantity. Reduce-only sales cannot grow.
+
+When other sandbox limits are working, change one order at a time after
+the reported balance has caught up. The full revised purchase including
+estimated fees must fit free cash even for a price reduction. A smaller
+sale uses the verified reservation of that instrument. An enlarged sale
+requires enough unblocked units for the entire revised quantity. During
+recovery the client refreshes other retained requests and checks the exact
+set of active broker IDs before and after resolving the replacement.
+A peer that has filled or closed is reconciled independently.
 
 Each confirmed replacement retains the original client order ID and gets
 its own request UUID and venue ID. Recovery checks the superseded order

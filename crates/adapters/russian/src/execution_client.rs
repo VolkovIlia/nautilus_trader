@@ -59,6 +59,7 @@ use crate::{
     order_journal::{FinancialSource, OrderJournal},
     production_risk::ProductionCashRisk,
     provider::{InstrumentFamily, InstrumentManifest, VerifiedInstrument},
+    recovery::WorkingAction,
 };
 
 /// Publish journal-backed execution facts independently of terminal fee
@@ -701,7 +702,7 @@ impl TBankReconciliationClient {
             self.startup_verified.load(Ordering::Acquire) && self.tasks.len() < 2,
             "replacement startup or command lane unavailable"
         );
-        let (cached, positions) = {
+        let (cached, positions, group) = {
             let cache = mode.cache.try_borrow()?;
             self.interrupted_releases
                 .require_clear(&cache, self.account)?;
@@ -743,7 +744,43 @@ impl TBankReconciliationClient {
                 .into_iter()
                 .map(|position| crate::recovery::SpotPosition::from(&*position))
                 .collect::<Vec<_>>();
-            (order, positions)
+            let group = if cache
+                .orders_open_refs(None, None, None, Some(&self.account), None)
+                .iter()
+                .any(|other| other.client_order_id() != cmd.client_order_id)
+            {
+                let owner = self
+                    .inner
+                    .try_lock()
+                    .context("another reconciliation in progress")?;
+                let native = cache
+                    .account(&self.account)
+                    .context("missing native cash account")?;
+                let balance = crate::recovery::reported_rub_balance(&native)?;
+                let snapshots = crate::recovery::capture_retained_orders(
+                    owner.journal(),
+                    &cache,
+                    self.account,
+                    mode.trader,
+                    self.id,
+                    None,
+                )?;
+                let fees = crate::recovery::RecoveryFeeEvidence::capture(
+                    &cache,
+                    self.account,
+                    &snapshots,
+                )?;
+                let cut = self
+                    .recovery_cash_cut
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("cash cut lock poisoned"))?
+                    .clone()
+                    .context("working order cash not yet synchronized")?;
+                Some((snapshots, fees, balance, cut))
+            } else {
+                None
+            };
+            (order, positions, group)
         };
         let manifest = self
             .instruments
@@ -773,7 +810,18 @@ impl TBankReconciliationClient {
                     let verified = async {
                         anyhow::ensure!(health.is_healthy(), "private streams unavailable for replacement");
                         let target = owner.retained_request(Some(cmd.client_order_id), cmd.venue_order_id)?;
-                        anyhow::ensure!(owner.journal().pending() == [target], "replacement requires one active order");
+                        let verify_group = |owner: &SandboxOrderClient| -> anyhow::Result<_> {
+                            if let Some((snapshots, fees, balance, cut)) = &group {
+                                anyhow::ensure!(cut.current(owner.journal(), balance), "stale working order cash");
+                                let action = WorkingAction::Replace {target, command: cmd.command_id};
+                                let working = fees.working_limits(owner, account, cmd.trader_id, snapshots, &instruments, action)?;
+                                Ok(Some((working, *balance)))
+                            } else {
+                                anyhow::ensure!(owner.journal().pending() == [target], "missing native working order inventory");
+                                Ok(None)
+                            }
+                        };
+                        let working = verify_group(&owner)?;
                         let native_positions = crate::recovery::spot_position_quantities(
                             owner.journal(), positions, account, cmd.trader_id,
                         )?;
@@ -781,8 +829,9 @@ impl TBankReconciliationClient {
                             &instruments, financial_source, max_age,
                         ).await?;
                         broker.verify_positions(&native_positions)?;
+                        anyhow::ensure!(verify_group(&owner)? == working, "working inventory changed during replacement");
                         owner.replace(
-                            target, &cmd, &cached, &manifest, &book, max_age, &broker,
+                            target, &cmd, &cached, &manifest, &book, max_age, &broker, working,
                             || {
                                 anyhow::ensure!(health.is_healthy(), "private streams changed before replacement");
                                 Ok(())
@@ -1442,7 +1491,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 mode.trader,
                 &prior_orders,
                 &self.instruments,
-                cmd.instrument_id,
+                WorkingAction::Submit(cmd.instrument_id),
             )?;
 
             if working.is_empty() {
@@ -1501,7 +1550,7 @@ impl ExecutionClient for TBankReconciliationClient {
                         financial_source.verify_membership(owner.journal())?;
                         let check_working = |owner: &crate::execution::SandboxOrderClient| -> anyhow::Result<()> {
                             anyhow::ensure!(fee_evidence.working_limits(owner, account, trader, &prior_orders,
-                                &instruments, cmd.instrument_id)? == working, "working inventory changed");
+                                &instruments, WorkingAction::Submit(cmd.instrument_id))? == working, "working inventory changed");
                             Ok(())
                         };
                         check_working(&owner)?;

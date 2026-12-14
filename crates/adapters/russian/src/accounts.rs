@@ -30,7 +30,12 @@ pub struct ObservationWindow {
 }
 
 impl ObservationWindow {
-    fn validate(self, as_of: UnixNanos, max_age_ns: u64, max_rpc_ns: u64) -> anyhow::Result<()> {
+    pub(crate) fn validate(
+        self,
+        as_of: UnixNanos,
+        max_age_ns: u64,
+        max_rpc_ns: u64,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.started_at <= self.received_at
                 && self.received_at <= as_of

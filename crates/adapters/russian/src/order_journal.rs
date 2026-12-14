@@ -1382,8 +1382,37 @@ impl OrderJournal {
         result
     }
 
-    pub(crate) fn cancellation_requested(&self, request: UUID4) -> bool {
-        self.cancelled_targets.contains(&request)
+    /// Recheck the whole group even during journal replay. The pending
+    /// replacement is recorded only after the original inventory passes.
+    pub(crate) fn verify_working_limits(&self, pending: &[UUID4]) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.production_instrument.is_none() && self.unconfirmed_replacement.is_none(),
+            "concurrent cash admission unavailable"
+        );
+        let mut instruments = HashSet::new();
+        let mut uids = HashSet::new();
+
+        for &id in pending {
+            let intent = self.order(id).context("missing working order intent")?;
+            let obs = self.latest(id).context("unknown working order outcome")?;
+            anyhow::ensure!(
+                obs.status == crate::orders::BrokerOrderStatus::New
+                    && obs.lots_executed == 0
+                    && obs
+                        .actual_commission
+                        .is_none_or(|fee| fee.amount_nanos == 0)
+                    && self
+                        .private_state(&obs.venue_order_id)
+                        .is_none_or(|state| state.status == obs.status && state.executed == 0)
+                    && !self.cancelled_targets.contains(&id)
+                    && intent.instruction() == crate::orders::OrderInstruction::LimitDay
+                    && intent.release_submission().is_none()
+                    && instruments.insert(intent.instrument())
+                    && uids.insert(intent.uid()),
+                "working orders must be independent unfilled DAY limits on distinct instruments"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn active_execution_venues(&self) -> anyhow::Result<HashSet<VenueOrderId>> {
@@ -1541,9 +1570,14 @@ impl OrderJournal {
                     .get(target)
                     .context("unknown replacement target")?;
                 order.validate_replacement(&original.order)?;
+                let pending = self.pending();
+
+                if pending.len() > 1 {
+                    self.verify_working_limits(&pending)?;
+                }
                 anyhow::ensure!(
                     self.clients.get(&order.client_order_id()) == Some(target)
-                        && self.pending() == [*target]
+                        && pending.contains(target)
                         && !self.entries.contains_key(&order.request_id())
                         && !self.cancellations.contains_key(&order.request_id())
                         && !self.cancelled_targets.contains(target),

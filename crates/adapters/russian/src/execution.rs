@@ -60,7 +60,7 @@ fn native_total_nanos(native_balance: AccountBalance) -> anyhow::Result<i128> {
         .context("native balance cannot be expressed as nanounits")
 }
 
-pub(crate) fn verify_working_wallet(
+fn verify_wallet_balance(
     order: &PreparedOrder,
     observation: &crate::accounts::AccountObservation,
     native: AccountBalance,
@@ -70,6 +70,15 @@ pub(crate) fn verify_working_wallet(
             && observation.recovery_cash_balance(native_total_nanos(native)?)? == native,
         "working broker wallet differs from native cash"
     );
+    Ok(())
+}
+
+pub(crate) fn verify_working_wallet(
+    order: &PreparedOrder,
+    observation: &crate::accounts::AccountObservation,
+    native: AccountBalance,
+) -> anyhow::Result<()> {
+    verify_wallet_balance(order, observation, native)?;
 
     if order.side() == OrderSide::Sell {
         let units = order.native_units(order.lots())?;
@@ -83,6 +92,22 @@ pub(crate) fn verify_working_wallet(
             "sale exceeds unblocked securities"
         );
     }
+    Ok(())
+}
+
+fn verify_replacement_inventory(
+    before: &HashSet<String>,
+    after: &HashSet<String>,
+    mut expected: HashSet<String>,
+    successor: Option<&BrokerOrderObservation>,
+) -> anyhow::Result<()> {
+    if let Some(active) = successor.filter(|order| !order.status.is_terminal()) {
+        expected.insert(active.request_id.to_string());
+    }
+    anyhow::ensure!(
+        before == after && *after == expected,
+        "broker replacement inventory incomplete or changed"
+    );
     Ok(())
 }
 
@@ -1433,6 +1458,7 @@ impl SandboxOrderClient {
         book: &TermsBook,
         max_age_ns: u64,
         broker: &crate::accounts::AccountObservation,
+        working: Option<(HashSet<String>, AccountBalance)>,
         admit: F,
     ) -> anyhow::Result<UUID4>
     where
@@ -1468,6 +1494,21 @@ impl SandboxOrderClient {
             // Require capacity for the entire larger order without assuming
             // that a broker will immediately release the prior reservation.
             crate::risk::check_own_lots(&self.client, &revised, terms.money.currency).await?;
+        }
+
+        if let Some((_, native)) = &working {
+            anyhow::ensure!(
+                self.environment() == Environment::Sandbox,
+                "concurrent replacement requires sandbox"
+            );
+            // Only a sale that grows needs new title. A smaller sale is
+            // covered by the exact block already verified on this instrument.
+            if revised.side() == OrderSide::Sell && revised.lots() <= original.lots() {
+                verify_wallet_balance(&revised, broker, *native)?;
+            } else {
+                verify_working_wallet(&revised, broker, *native)?;
+                self.verify_cash_buy_cost(&revised, native.free).await?;
+            }
         }
 
         if self.client.environment() == Environment::Production {
@@ -1506,9 +1547,26 @@ impl SandboxOrderClient {
                 .any(|event| matches!(event, OrderEventAny::Released(_))),
         )
         .await?;
+        let expected = if let Some((expected, _)) = working {
+            for id in self.journal.pending() {
+                if id != target {
+                    self.recover(id).await?;
+                }
+            }
+            expected
+        } else {
+            HashSet::from([target.to_string()])
+        };
         let observed = self.recover(target).await?;
         anyhow::ensure!(
-            self.active_requests().await? == HashSet::from([target.to_string()]),
+            self.active_requests().await? == expected
+                && self
+                    .journal
+                    .pending()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<HashSet<_>>()
+                    == expected,
             "broker inventory changed before replacement"
         );
         let checked_at = now();
@@ -1516,6 +1574,12 @@ impl SandboxOrderClient {
             checked_at >= at && checked_at.as_u64() - at.as_u64() <= max_age_ns,
             "stale replacement preparation"
         );
+        broker
+            .positions_window
+            .validate(checked_at, max_age_ns, max_age_ns)?;
+        broker
+            .portfolio_window
+            .validate(checked_at, max_age_ns, max_age_ns)?;
         let account = cached.account_id().context("missing replacement account")?;
         let report = crate::reports::order_report(account, &original, &observed)?;
         crate::recovery::verify_order_report_identity(cached, command.trader_id, &report)?;
@@ -1552,6 +1616,15 @@ impl SandboxOrderClient {
             .context("replacement target missing")?;
         let before = self.active_requests().await?;
         let production = self.client.environment() == Environment::Production;
+        // A peer may have closed while the replacement reply was lost.
+        // Refresh each identity instead of trusting a pre-restart active set.
+        let mut peers = HashSet::new();
+
+        for id in self.journal.pending() {
+            if id != target && id != request && !self.recover(id).await?.status.is_terminal() {
+                peers.insert(id.to_string());
+            }
+        }
         let old = self.recover_order(target, production).await?;
         let new = match self.recover(request).await {
             Ok(observation) => observation,
@@ -1560,32 +1633,25 @@ impl SandboxOrderClient {
                     && sandbox_order_missing(&e)
                     && old.status == BrokerOrderStatus::Cancelled
                     && old.lots_executed == 0
-                    && before.is_empty() =>
+                    && before == peers =>
             {
                 let repeated = self.recover(request).await;
                 anyhow::ensure!(
-                    repeated.as_ref().is_err_and(sandbox_order_missing)
-                        && self.active_requests().await?.is_empty(),
+                    repeated.as_ref().is_err_and(sandbox_order_missing),
                     "replacement absence changed between broker reads"
                 );
+                verify_replacement_inventory(&before, &self.active_requests().await?, peers, None)?;
                 self.journal.abandon_replace(request)?;
                 return Ok(None);
             }
             Err(e) => return Err(e),
         };
         let after = self.active_requests().await?;
-        let expected = if new.status.is_terminal() {
-            std::collections::HashSet::new()
-        } else {
-            std::collections::HashSet::from([request.to_string()])
-        };
         anyhow::ensure!(
-            old.status == BrokerOrderStatus::Cancelled
-                && old.lots_executed == 0
-                && before == after
-                && after == expected,
-            "broker replacement inventory incomplete or changed"
+            old.status == BrokerOrderStatus::Cancelled && old.lots_executed == 0,
+            "original order not cancelled without fills"
         );
+        verify_replacement_inventory(&before, &after, peers, Some(&new))?;
         self.journal.confirm_replace(request)?;
         Ok(Some(request))
     }
@@ -1898,6 +1964,235 @@ impl SandboxOrderClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn missing_replacement_must_leave_exact_peer_inventory_after_restart() {
+        use rust_decimal::Decimal;
+
+        use crate::{
+            orders::{BrokerOrderStatus, OrderInstruction, tests::fixture},
+            recovery::tests::working_pair,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let pair = working_pair(&mut journal, true);
+        let target = pair.snapshots[0].0;
+        let peer = pair.snapshots[1].0;
+        let (_, terms) = fixture();
+        let client = journal.order(target).unwrap().client_order_id();
+        let request = UUID4::new();
+        let revised = PreparedOrder::prepare(
+            "account",
+            request,
+            client,
+            &pair.instruments[0],
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(10),
+            Some(Decimal::from(100)),
+            15.into(),
+            5,
+        )
+        .unwrap();
+        journal.admit_replace(target, revised).unwrap();
+        assert!(journal.abandon_replace(request).is_err());
+        let mut old = journal.latest(target).unwrap().clone();
+        old.status = BrokerOrderStatus::Cancelled;
+        old.observed_at = 17.into();
+        journal.observe(old).unwrap();
+        let peers = HashSet::from([peer.to_string()]);
+        let empty = HashSet::new();
+        assert!(verify_replacement_inventory(&peers, &empty, peers.clone(), None).is_err());
+        assert!(verify_replacement_inventory(&empty, &empty, peers.clone(), None).is_err());
+        verify_replacement_inventory(&peers, &peers, peers.clone(), None).unwrap();
+        journal.abandon_replace(request).unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        assert!(journal.unconfirmed_replacement().is_none());
+        assert_eq!(journal.pending(), vec![peer]);
+        assert_eq!(journal.request_for_client(client), Some(target));
+        assert_eq!(journal.request_for_venue("V1"), Some(peer));
+    }
+
+    #[rstest::rstest]
+    #[case::confirmed(true, false)]
+    #[case::peer_cancel(false, true)]
+    #[case::lost_peer_ack(false, false)]
+    fn concurrent_replacement_preserves_peer_across_reopen(
+        #[case] confirmed: bool,
+        #[case] cancel: bool,
+    ) {
+        use nautilus_common::messages::execution::ModifyOrder;
+        use nautilus_model::{
+            enums::OrderStatus,
+            events::{OrderEventAny, OrderPendingUpdate},
+            identifiers::ClientId,
+            orders::Order,
+            types::Quantity,
+        };
+
+        use crate::{
+            orders::{BrokerOrderStatus, tests::fixture},
+            recovery::{RecoveryFeeEvidence, WorkingAction, tests::working_pair},
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("peer.jsonl");
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let pair = working_pair(&mut journal, confirmed || cancel);
+        let mut snapshots = pair.snapshots;
+        let verified = pair.instruments;
+        let target = snapshots[0].0;
+        let peer_id = snapshots[1].0;
+
+        if cancel {
+            journal
+                .admit_cancel(UUID4::new(), peer_id, 14.into())
+                .unwrap();
+        }
+        let original = journal.order(target).unwrap();
+        let (_, terms) = fixture();
+        let cached = &mut snapshots[0].1;
+        let trader = cached.trader_id();
+        let command = ModifyOrder::new(
+            trader,
+            Some(ClientId::from("TBANK")),
+            cached.strategy_id(),
+            cached.instrument_id(),
+            cached.client_order_id(),
+            cached.venue_order_id(),
+            Some(Quantity::from(10)),
+            None,
+            None,
+            UUID4::new(),
+            14.into(),
+            None,
+            None,
+        );
+        let mut pending = OrderPendingUpdate::new(
+            trader,
+            cached.strategy_id(),
+            cached.instrument_id(),
+            cached.client_order_id(),
+            Some(account),
+            UUID4::new(),
+            14.into(),
+            14.into(),
+            false,
+            cached.venue_order_id(),
+        );
+        pending.causation_id = Some(command.command_id);
+        cached.apply(OrderEventAny::PendingUpdate(pending)).unwrap();
+        let revised = original
+            .prepare_replacement(&command, cached, &verified[0], &terms, 15.into(), 5)
+            .unwrap();
+        let request = revised.request_id();
+        drop(journal);
+        let owner = SandboxOrderClient::reopen(&path, "account", "test-token".to_owned().into(), 1)
+            .unwrap();
+        let fees = RecoveryFeeEvidence::capture(&pair.cache, account, &snapshots).unwrap();
+        let check = |target, command| {
+            fees.working_limits(
+                &owner,
+                account,
+                trader,
+                &snapshots,
+                &verified,
+                WorkingAction::Replace { target, command },
+            )
+        };
+        assert!(check(target, UUID4::new()).is_err());
+        assert!(check(peer_id, request).is_err());
+        let result = check(target, request);
+        drop(owner);
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+
+        if !confirmed {
+            assert!(result.is_err());
+            assert!(journal.admit_replace(target, revised).is_err());
+            assert!(journal.unconfirmed_replacement().is_none());
+            return;
+        }
+        assert_eq!(
+            result.unwrap(),
+            HashSet::from([target.to_string(), peer_id.to_string()])
+        );
+        journal.admit_replace(target, revised).unwrap();
+        drop(journal);
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        assert_eq!(journal.unconfirmed_replacement(), Some(request));
+        let mut old = journal.latest(target).unwrap().clone();
+        old.status = BrokerOrderStatus::Cancelled;
+        old.observed_at = 17.into();
+        journal.observe(old).unwrap();
+        let replacement = BrokerOrderObservation {
+            request_id: request,
+            venue_order_id: "new".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: 1,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 18.into(),
+            order_date: Some(16.into()),
+        };
+        let peers = HashSet::from([peer_id.to_string()]);
+        let after = HashSet::from([request.to_string(), peer_id.to_string()]);
+        let foreign = HashSet::from([request.to_string(), UUID4::new().to_string()]);
+        assert!(
+            verify_replacement_inventory(&after, &foreign, peers.clone(), Some(&replacement))
+                .is_err()
+        );
+        assert!(
+            verify_replacement_inventory(&foreign, &foreign, peers.clone(), Some(&replacement))
+                .is_err()
+        );
+        assert!(
+            verify_replacement_inventory(&peers, &peers, peers.clone(), Some(&replacement))
+                .is_err()
+        );
+        verify_replacement_inventory(&after, &after, peers.clone(), Some(&replacement)).unwrap();
+        let terminal = BrokerOrderObservation {
+            status: BrokerOrderStatus::Cancelled,
+            ..replacement.clone()
+        };
+        verify_replacement_inventory(&peers, &peers, peers.clone(), Some(&terminal)).unwrap();
+        journal.observe(replacement).unwrap();
+        journal.confirm_replace(request).unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        assert_eq!(
+            journal.pending().into_iter().collect::<HashSet<_>>(),
+            HashSet::from([peer_id, request])
+        );
+        assert_eq!(journal.request_for_venue("V1"), Some(peer_id));
+        let mut cached = snapshots[0].1.clone();
+        let updates =
+            crate::execution_client::retained_replacement_updates(&journal, request, &cached)
+                .unwrap();
+        assert_eq!(updates.len(), 1);
+        cached.apply(updates.into_iter().next().unwrap()).unwrap();
+        assert_eq!(cached.venue_order_id(), Some(VenueOrderId::from("new")));
+        assert_eq!(cached.quantity(), Quantity::from(10));
+        assert_eq!(cached.status(), OrderStatus::Accepted);
+        assert!(
+            crate::execution_client::retained_replacement_updates(&journal, request, &cached)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            crate::execution_client::retained_replacement_updates(
+                &journal,
+                peer_id,
+                &snapshots[1].1
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
 
     #[tokio::test]
     async fn stale_preparation_denies_before_any_durable_submission() {

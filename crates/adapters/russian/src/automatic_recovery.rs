@@ -415,13 +415,13 @@ impl AutoRecovery {
                             let synchronized = cash.lock().map_err(|_|anyhow::anyhow!("cash cut lock poisoned"))?
                                 .as_ref().is_some_and(|cut|cut.matches(&requests, &pending, &native_balance));
                             if complete && !synchronized {
-                                evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments)?;
+                                evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments, None)?;
                                 let (balance, at) = owner.refresh_active_cash(
                                     &instruments, financial_source, &positions, native_balance, max_age, pages,
                                 ).await?;
                                 anyhow::ensure!(CashCut::pending_orders(owner.journal()) == pending,
                                     "active orders changed during cash refresh");
-                                evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments)?;
+                                evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments, None)?;
                                 anyhow::ensure!(health.is_healthy(), "private generation changed during active cash refresh");
                                 if let Some(event) = recovery::cash_refresh_event(&native, balance, at)? {
                                     sender.send(ExecutionEvent::Account(event))
