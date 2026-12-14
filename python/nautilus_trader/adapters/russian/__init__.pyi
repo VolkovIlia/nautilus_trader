@@ -185,6 +185,7 @@ class TBankProductionExecutionClientConfig:
         timeout_secs: int = 30,
         max_operation_pages: int = 10,
         max_age_ns: int = ...,
+        exposure_limits_json: str | None = None,
     ) -> typing.Awaitable[TBankProductionExecutionClientConfig]: ...
     def create_journal(self) -> None: ...
 

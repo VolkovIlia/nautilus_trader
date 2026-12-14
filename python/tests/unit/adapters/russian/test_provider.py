@@ -52,6 +52,7 @@ from nautilus_trader.model import Currency
 from nautilus_trader.model import CurrencyPair
 from nautilus_trader.model import Equity
 from nautilus_trader.model import FuturesContract
+from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import OrderEmulated
@@ -456,6 +457,44 @@ def test_production_configuration_rejects_empty_scope(tmp_path: Path) -> None:
     assert TBankProductionExecutionClientFactory().name() == "TBANK_PRODUCTION_EXECUTION"
     with pytest.raises(ValueError, match="empty production order scope"):
         TBankProductionExecutionClientConfig.verify("test", "test-token", path, [], "[]", [])
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    ("limits", "message"),
+    [
+        ({"max_purchase_rub_nanos": 1}, "invalid production cash exposure limits"),
+        (
+            {"max_purchase_rub_nanos": 0, "max_gross_exposure_rub_nanos": 1},
+            "nonpositive production cash exposure limit",
+        ),
+        (
+            {"max_purchase_rub_nanos": 1, "max_gross_exposure_rub_nanos": 2},
+            "exposure limits require a production cash profile",
+        ),
+    ],
+)
+def test_production_exposure_requires_valid_limits_and_profile(
+    tmp_path: Path,
+    limits: dict[str, int],
+    message: str,
+) -> None:
+    """
+    Reject invalid exposure settings before creating a journal or contacting the broker.
+    """
+    from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfig
+
+    path = tmp_path / "orders.journal"
+    with pytest.raises(ValueError, match=message):
+        TBankProductionExecutionClientConfig.verify(
+            "test",
+            "test-token",
+            path,
+            [],
+            "[]",
+            [InstrumentId.from_str("TEST.MOEX")],
+            exposure_limits_json=json.dumps(limits),
+        )
     assert not path.exists()
 
 

@@ -731,3 +731,11 @@ cancellation. A production token can therefore affect real orders. Keep it
 outside tests. A profile enables evaluation by the native cash admission
 checks and does not guarantee acceptance. The production integration remains
 under validation. The monitoring interface cannot grant trading authority.
+
+Production cash admission now applies the estimated commission to daily
+drawdown and supports additional account-wide RUB limits for new buys and
+replacements through the Rust and Python execution configurations. The limits
+use the latest reconciled broker marks across the entire account. They assume
+one active order and exclusive control of the account. Concurrent production
+orders, margin, intraday cash-flow adjustments and post-fill price guarantees
+remain outside this check.

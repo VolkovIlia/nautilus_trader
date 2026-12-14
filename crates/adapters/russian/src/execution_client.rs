@@ -1555,7 +1555,7 @@ impl ExecutionClient for TBankReconciliationClient {
                         };
                         check_working(&owner)?;
                         owner.verify_no_stops().await?;
-                        let (order, after) = if working.is_empty() {
+                        let (order, after, estimate) = if working.is_empty() {
                             let before=owner.account_observation(&instruments).await?;
                             let left=owner.withdrawal_observation().await?;
                             let order=owner.prepare_cash_command(&cmd,&manifest,&book,max_age,&working).await?;
@@ -1567,23 +1567,23 @@ impl ExecutionClient for TBankReconciliationClient {
                             let broker_cash=crate::accounts::unencumbered_cash_balance(
                                 &before,&left,&after,&right,now,max_age)?;
                             anyhow::ensure!(local_cash==broker_cash,"native and broker cash balances disagree");
-                            owner.verify_production_buy_cost(&order, broker_cash.free).await?;
+                            let estimate = owner.verify_production_buy_cost(&order, broker_cash.free).await?;
                             financial_source.verify_inventory(owner.journal(), &after, false)?;
-                            (order, after)
+                            (order, after, estimate)
                         } else {
                             let order=owner.prepare_cash_command(&cmd,&manifest,&book,max_age,&working).await?;
                             owner.verify_cash_buy_cost(&order, local_cash.free).await?;
                             let after = owner.verify_active_recovery_inventory(&instruments,financial_source,max_age).await?;
                             check_working(&owner)?;
                             crate::execution::verify_working_wallet(&order, &after, local_cash)?;
-                            (order, after)
+                            (order, after, None)
                         };
                         after.verify_positions(&local_positions)?;
                         owner.verify_cash_session(&manifest.mapping,&order,bracket_entry || admission.release_id.is_some()).await?;
                         anyhow::ensure!(health.is_healthy(),"private stream generation lost during admission");
-                        Ok::<_,anyhow::Error>((order,after))
+                        Ok::<_,anyhow::Error>((order,after,estimate))
                     }.await;
-                    let (mut order,after)=match prepared{
+                    let (mut order,after,estimate)=match prepared{
                         Ok(order)=>order,
                         Err(e)=>{
                             let at=get_atomic_clock_realtime().get_time_ns();
@@ -1598,7 +1598,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     order.reduction=admission.reduction;
                     let id=order.request_id();
                     let event=order.submission_event(&cmd,account,admission.release_id,get_atomic_clock_realtime().get_time_ns());
-                    let result=owner.submit_after_admission(order,max_age,Some((cmd.strategy_id,&after)),||{
+                    let result=owner.submit_after_admission(order,max_age,Some((cmd.strategy_id,&after,estimate.as_ref())),||{
                         anyhow::ensure!(health.is_healthy(),"private stream generation lost before RPC");
                         sender.send(ExecutionEvent::Order(OrderEventAny::Submitted(event)))
                             .map_err(|_|anyhow::anyhow!("execution receiver closed"))
@@ -2617,7 +2617,7 @@ pub struct TBankProductionExecutionConfig {
 #[derive(Debug)]
 struct ProfiledProductionConfig {
     execution: TBankProductionExecutionConfig,
-    risk: crate::production_risk::ProductionCashRisk,
+    risk: crate::production_risk::ProductionAdmissionRisk,
 }
 
 impl ClientConfig for ProfiledProductionConfig {
@@ -2633,9 +2633,19 @@ impl TBankProductionExecutionConfig {
         self,
         risk: crate::production_risk::ProductionCashRisk,
     ) -> Box<dyn ClientConfig> {
+        self.with_risk_and_exposure(risk, None)
+    }
+
+    /// Binds the daily profile and optional account-wide ruble limits.
+    #[must_use]
+    pub fn with_risk_and_exposure(
+        self,
+        profile: ProductionCashRisk,
+        exposure: Option<crate::production_risk::CashExposureLimits>,
+    ) -> Box<dyn ClientConfig> {
         Box::new(ProfiledProductionConfig {
             execution: self,
-            risk,
+            risk: crate::production_risk::ProductionAdmissionRisk { profile, exposure },
         })
     }
 
@@ -2693,7 +2703,16 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
             .iter()
             .map(|v| v.manifest.clone())
             .collect::<Vec<_>>();
-        validate_production_scope(&inventory, &broker.broker_account, &scope, risk.as_ref())?;
+        validate_production_scope(
+            &inventory,
+            &broker.broker_account,
+            &scope,
+            risk.as_ref().map(|r| &r.profile),
+        )?;
+
+        if let Some(limits) = risk.as_ref().and_then(|r| r.exposure) {
+            limits.validate()?;
+        }
         let scope = scope.into_iter().collect::<HashSet<_>>();
 
         for bond in broker

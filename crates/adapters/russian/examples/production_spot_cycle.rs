@@ -46,7 +46,7 @@ use nautilus_russian::{
     execution_client::{
         TBankProductionExecutionConfig, TBankProductionExecutionFactory, TBankReconciliationConfig,
     },
-    production_risk::ProductionCashRisk,
+    production_risk::{CashExposureLimits, ProductionCashRisk},
     provider::{InstrumentFamily, InstrumentManifest},
     tbank::{Environment::Production, TBankClient},
 };
@@ -99,6 +99,7 @@ struct Config {
     client_order_id: ClientOrderId,
     max_price: Decimal,
     risk: Option<ProductionCashRisk>,
+    exposure_limits: Option<CashExposureLimits>,
     passive_price: Option<Decimal>,
     replacement_price: Option<Decimal>,
     min_sell_price: Option<Decimal>,
@@ -574,6 +575,13 @@ async fn main() -> anyhow::Result<()> {
         _ => anyhow::bail!("expected verify, submit, sell, park, hold, replace, or cancel"),
     };
     let config: Config = serde_json::from_slice(&fs::read(config)?)?;
+    if let Some(limits) = config.exposure_limits {
+        limits.validate()?;
+        anyhow::ensure!(
+            config.risk.is_some(),
+            "exposure limits require a production cash profile"
+        );
+    }
     let token = fs::read_to_string(token_file)?.trim().to_owned();
     let broker = TBankClient::new(Production, token.clone().into(), 15)?;
     let book = TermsBook::new(config.terms.clone())?;
@@ -703,7 +711,7 @@ async fn main() -> anyhow::Result<()> {
             Some(EXEC_CLIENT.to_owned()),
             Box::new(TBankProductionExecutionFactory),
             match config.risk {
-                Some(risk) => execution.with_risk(risk),
+                Some(risk) => execution.with_risk_and_exposure(risk, config.exposure_limits),
                 None => Box::new(execution),
             },
         )?

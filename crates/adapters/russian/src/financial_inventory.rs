@@ -348,6 +348,7 @@ mod tests {
             money: vec![cash],
             blocked_money: vec![blocked],
             currency_rows: vec![],
+            reported_cash_exposure_rub_nanos: None,
             reported_portfolio_value: None,
             futures_margin: None,
         };
@@ -425,6 +426,7 @@ mod tests {
             money: vec![cash],
             blocked_money: vec![],
             currency_rows: vec![],
+            reported_cash_exposure_rub_nanos: None,
             reported_portfolio_value: None,
             futures_margin: None,
         };

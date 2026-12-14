@@ -35,7 +35,7 @@ use crate::{
     market::MarketMapping,
     moex::{MoexIssClient, Security},
     order_journal::OrderJournal,
-    production_risk::ProductionCashRisk,
+    production_risk::{CashExposureLimits, ProductionCashRisk},
     provider::{
         InstrumentManifest, TBankInstrumentProvider, TBankInstrumentUniverse, VerifiedInstrument,
     },
@@ -930,6 +930,7 @@ impl PyTBankSandboxExecutionClientFactory {
 struct PyTBankProductionExecutionClientConfig {
     execution: TBankProductionExecutionConfig,
     risk: Option<ProductionCashRisk>,
+    exposure_limits: Option<CashExposureLimits>,
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -947,7 +948,7 @@ impl PyTBankProductionExecutionClientConfig {
     /// The first scope ID is the permanent production journal anchor.
     #[staticmethod]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (broker_account, token, journal_path, manifests, terms_json, order_scope, risk_profile_json=None, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000))]
+    #[pyo3(signature = (broker_account, token, journal_path, manifests, terms_json, order_scope, risk_profile_json=None, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, exposure_limits_json=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankProductionExecutionClientConfig]", imports = ("typing",)))]
     fn verify<'py>(
         py: Python<'py>,
@@ -961,6 +962,7 @@ impl PyTBankProductionExecutionClientConfig {
         timeout_secs: u64,
         max_operation_pages: usize,
         max_age_ns: u64,
+        exposure_limits_json: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let instrument = *order_scope
             .first()
@@ -969,6 +971,18 @@ impl PyTBankProductionExecutionClientConfig {
             .map(serde_json::from_str::<ProductionCashRisk>)
             .transpose()
             .map_err(|_| to_pyvalue_err("invalid production cash profile"))?;
+        let exposure_limits = exposure_limits_json
+            .map(serde_json::from_str::<CashExposureLimits>)
+            .transpose()
+            .map_err(|_| to_pyvalue_err("invalid production cash exposure limits"))?;
+        if let Some(limits) = exposure_limits {
+            limits.validate().map_err(to_pyvalue_err)?;
+            if risk.is_none() {
+                return Err(to_pyvalue_err(
+                    "exposure limits require a production cash profile",
+                ));
+            }
+        }
         let terms = parse_terms(terms_json)?;
         let book = TermsBook::new(terms.clone()).map_err(to_pyvalue_err)?;
         let inventory = parse_manifests(manifests)?;
@@ -1005,7 +1019,11 @@ impl PyTBankProductionExecutionClientConfig {
                 additional_instruments,
                 max_age_ns,
             };
-            Ok(Self { execution, risk })
+            Ok(Self {
+                execution,
+                risk,
+                exposure_limits,
+            })
         })
     }
 
@@ -1107,7 +1125,9 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
             |py, config| {
                 let config = config.extract::<PyTBankProductionExecutionClientConfig>(py)?;
                 match config.risk {
-                    Some(risk) => Ok(config.execution.with_risk(risk)),
+                    Some(risk) => Ok(config
+                        .execution
+                        .with_risk_and_exposure(risk, config.exposure_limits)),
                     None => Ok(Box::new(config.execution) as Box<dyn ClientConfig>),
                 }
             },

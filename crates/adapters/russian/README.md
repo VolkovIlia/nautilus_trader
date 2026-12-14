@@ -594,6 +594,24 @@ price. Map each permitted native instrument ID under `limits` to positive
 count toward the position cap. The profile admits only covered sales at the
 equity floor. The production route continues to disable margin consent.
 
+For every purchase and buy replacement, equity after the broker's estimated
+commission must stay strictly above the daily floor. The estimate can differ
+from the final fee. For additional RUB caps, use
+`with_risk_and_exposure(profile, Some(limits))` in Rust, pass
+`exposure_limits_json` alongside `risk_profile_json` to Python's
+`TBankProductionExecutionClientConfig.verify`, or supply `exposure_limits`
+in the cycle configuration. Both fields are positive integer RUB nanounits.
+
+- `max_purchase_rub_nanos` caps the full estimated debit including fees and accrued interest.
+- `max_gross_exposure_rub_nanos` caps the sum of all marked shares, funds and
+  bonds in the account plus the order's dirty consideration, excluding fees.
+
+With these limits, purchases require broker totals for all three classes,
+including zero amounts, and a RUB currency total matching free plus blocked
+cash. The sum must equal reported equity. Missing or conflicting values
+prevent purchases. The single active order rule allows a replacement to count
+only the revised consideration. Covered sales retain their existing checks.
+
 ## External acceptance
 
 ### Reproduce the catalog and market-data checks

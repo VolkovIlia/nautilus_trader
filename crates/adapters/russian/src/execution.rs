@@ -23,6 +23,8 @@ use serde::Deserialize;
 use crate::{
     order_journal::{FinancialSource, OrderJournal},
     orders::{BrokerOrderObservation, PreparedOrder},
+    production_cash::ProductionOrderPreview,
+    production_risk::PurchaseCost,
     tbank::{Environment, OrderRequest, TBankClient},
 };
 
@@ -31,7 +33,7 @@ use crate::{
 pub struct SandboxOrderClient {
     journal: OrderJournal,
     client: TBankClient,
-    risk: Option<crate::production_risk::ProductionCashRisk>,
+    risk: Option<crate::production_risk::ProductionAdmissionRisk>,
 }
 
 #[derive(Deserialize)]
@@ -44,10 +46,13 @@ fn now() -> UnixNanos {
 }
 
 fn native_total_nanos(native_balance: AccountBalance) -> anyhow::Result<i128> {
+    money_nanos(native_balance.total)
+}
+
+pub(crate) fn money_nanos(amount: Money) -> anyhow::Result<i128> {
     use rust_decimal::{Decimal, prelude::ToPrimitive};
 
-    let nanos = native_balance
-        .total
+    let nanos = amount
         .as_decimal()
         .checked_mul(Decimal::from(1_000_000_000))
         .context("native balance exceeds nanounit range")?;
@@ -176,7 +181,7 @@ impl SandboxOrderClient {
         token: SecretString,
         timeout_secs: u64,
         instrument: InstrumentId,
-        risk: Option<crate::production_risk::ProductionCashRisk>,
+        risk: Option<crate::production_risk::ProductionAdmissionRisk>,
     ) -> anyhow::Result<Self> {
         let client = TBankClient::new(Environment::Production, token, timeout_secs)?;
         let journal = OrderJournal::reopen_scoped(path, account, Some(instrument))?;
@@ -1264,12 +1269,16 @@ impl SandboxOrderClient {
         order: &PreparedOrder,
         snapshot: &crate::accounts::AccountObservation,
         max_age_ns: u64,
+        estimate: Option<&PurchaseCost>,
     ) -> anyhow::Result<()> {
         if self.client.environment() == Environment::Production {
-            self.risk
+            let risk = self
+                .risk
                 .as_ref()
-                .context("missing production cash risk profile")?
+                .context("missing production cash risk profile")?;
+            risk.profile
                 .check(strategy, order, snapshot, now(), max_age_ns)?;
+            risk.check_cost(order, snapshot, estimate)?;
         }
         Ok(())
     }
@@ -1326,7 +1335,7 @@ impl SandboxOrderClient {
         &self,
         order: &PreparedOrder,
         available: Money,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<ProductionOrderPreview>> {
         if order.side() == OrderSide::Buy {
             let estimate = self
                 .client
@@ -1336,19 +1345,24 @@ impl SandboxOrderClient {
                 estimate.estimated_cash_movement <= available,
                 "purchase including commission exceeds own cash"
             );
+            return Ok(Some(estimate));
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) async fn verify_production_buy_cost(
         &self,
         order: &PreparedOrder,
         available: Money,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<PurchaseCost>> {
         if self.environment() == Environment::Production {
-            self.verify_cash_buy_cost(order, available).await?;
+            return self
+                .verify_cash_buy_cost(order, available)
+                .await?
+                .map(|estimate| PurchaseCost::new(order, &estimate))
+                .transpose();
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Durably admit a prepared, externally risk-authorized sandbox order, then
@@ -1410,7 +1424,11 @@ impl SandboxOrderClient {
         &mut self,
         order: PreparedOrder,
         max_age_ns: u64,
-        admission: Option<(StrategyId, &crate::accounts::AccountObservation)>,
+        admission: Option<(
+            StrategyId,
+            &crate::accounts::AccountObservation,
+            Option<&PurchaseCost>,
+        )>,
         admitted: F,
     ) -> anyhow::Result<BrokerOrderObservation>
     where
@@ -1424,9 +1442,9 @@ impl SandboxOrderClient {
             .context(crate::production_risk::AdmissionDenied::Stale)?;
 
         if self.client.environment() == Environment::Production {
-            let (strategy, snapshot) =
+            let (strategy, snapshot, estimate) =
                 admission.context("missing production admission snapshot")?;
-            self.check_production_risk(strategy, &order, snapshot, max_age_ns)
+            self.check_production_risk(strategy, &order, snapshot, max_age_ns, estimate)
                 .context(crate::production_risk::AdmissionDenied::Risk)?;
         }
         let body = order.request_body()?;
@@ -1511,6 +1529,8 @@ impl SandboxOrderClient {
             }
         }
 
+        let mut estimate = None;
+
         if self.client.environment() == Environment::Production {
             use nautilus_model::{
                 enums::OrderSide,
@@ -1535,7 +1555,7 @@ impl SandboxOrderClient {
                     Decimal::try_from_i128_with_scale(total_nanos, 9)?,
                     Currency::RUB(),
                 )?;
-                self.verify_production_buy_cost(&revised, total).await?;
+                estimate = self.verify_production_buy_cost(&revised, total).await?;
             }
         }
         self.verify_cash_session(
@@ -1584,7 +1604,13 @@ impl SandboxOrderClient {
         let report = crate::reports::order_report(account, &original, &observed)?;
         crate::recovery::verify_order_report_identity(cached, command.trader_id, &report)?;
         let body = revised.replace_body(&original, &observed.venue_order_id)?;
-        self.check_production_risk(command.strategy_id, &revised, broker, max_age_ns)?;
+        self.check_production_risk(
+            command.strategy_id,
+            &revised,
+            broker,
+            max_age_ns,
+            estimate.as_ref(),
+        )?;
         admit()?;
         self.journal.admit_replace(target, revised)?;
         // The reply can be lost after the mutation. Recovery reads both retained

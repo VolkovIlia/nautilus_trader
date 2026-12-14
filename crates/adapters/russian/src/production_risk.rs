@@ -50,7 +50,120 @@ pub struct ProductionCashRisk {
     pub limits: HashMap<InstrumentId, CashPositionLimits>,
 }
 
+/// Additional buy-side limits in billionths of a ruble.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CashExposureLimits {
+    /// Maximum estimated debit, including accrued interest and commission.
+    pub max_purchase_rub_nanos: i128,
+    /// Maximum marked securities plus dirty consideration of the proposed order.
+    pub max_gross_exposure_rub_nanos: i128,
+}
+
+impl CashExposureLimits {
+    /// # Errors
+    ///
+    /// Returns an error if either limit is nonpositive.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.max_purchase_rub_nanos > 0 && self.max_gross_exposure_rub_nanos > 0,
+            "nonpositive production cash exposure limit"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProductionAdmissionRisk {
+    pub profile: ProductionCashRisk,
+    pub exposure: Option<CashExposureLimits>,
+}
+
+/// Bind the verified broker estimate to exactly one prepared request.
+#[derive(Debug)]
+pub(crate) struct PurchaseCost {
+    request: nautilus_core::UUID4,
+    debit: i128,
+    fee: i128,
+}
+
+impl PurchaseCost {
+    pub(crate) fn new(
+        order: &PreparedOrder,
+        estimate: &crate::production_cash::ProductionOrderPreview,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            estimate.lots == order.lots()
+                && estimate.funding == crate::risk::OrderFunding::OwnFunds
+                && estimate.commission.currency == Currency::RUB()
+                && estimate.estimated_cash_movement.currency == Currency::RUB(),
+            "invalid production purchase estimate"
+        );
+        let fee = crate::execution::money_nanos(estimate.commission)?;
+        let debit = crate::execution::money_nanos(estimate.estimated_cash_movement)?;
+        anyhow::ensure!(fee >= 0 && debit > fee, "invalid production purchase debit");
+        Ok(Self {
+            request: order.request_id(),
+            debit,
+            fee,
+        })
+    }
+}
+
+impl ProductionAdmissionRisk {
+    pub(crate) fn check_cost(
+        &self,
+        order: &PreparedOrder,
+        snapshot: &AccountObservation,
+        estimate: Option<&PurchaseCost>,
+    ) -> anyhow::Result<()> {
+        if order.side() == OrderSide::Sell {
+            return Ok(());
+        }
+        let estimate = estimate.context("missing production purchase estimate")?;
+        anyhow::ensure!(
+            estimate.request == order.request_id(),
+            "production purchase estimate belongs to another request"
+        );
+        let fee = estimate.fee;
+        let debit = estimate.debit;
+        self.profile.check_equity(snapshot, fee)?;
+
+        if let Some(limits) = self.exposure {
+            let marked = snapshot
+                .reported_cash_exposure_rub_nanos
+                .context("missing reconciled production securities valuation")?;
+            anyhow::ensure!(
+                debit <= limits.max_purchase_rub_nanos
+                    && marked >= 0
+                    && marked
+                        .checked_add(debit - fee)
+                        .is_some_and(|gross| gross <= limits.max_gross_exposure_rub_nanos),
+                "production purchase or gross exposure limit exceeded"
+            );
+        }
+        Ok(())
+    }
+}
+
 impl ProductionCashRisk {
+    fn check_equity(&self, snapshot: &AccountObservation, fee: i128) -> anyhow::Result<()> {
+        let equity = snapshot
+            .reported_portfolio_value
+            .as_ref()
+            .context("missing production equity")?;
+        anyhow::ensure!(
+            equity.currency == Currency::RUB()
+                && self.max_daily_loss_rub_nanos > 0
+                && self.opening_equity_rub_nanos > self.max_daily_loss_rub_nanos
+                && equity.amount_nanos.checked_sub(fee).is_some_and(
+                    |net| net > self.opening_equity_rub_nanos - self.max_daily_loss_rub_nanos
+                ),
+            "production daily equity floor reached or invalid"
+        );
+        Ok(())
+    }
+
     fn check_day(&self, at: UnixNanos) -> anyhow::Result<()> {
         let start = self.day_start_secs;
         anyhow::ensure!(
@@ -115,18 +228,7 @@ impl ProductionCashRisk {
                         .is_some_and(|total| total <= limits.max_position_units),
                     "production position limit exceeded"
                 );
-                let equity = snapshot
-                    .reported_portfolio_value
-                    .as_ref()
-                    .context("missing production equity")?;
-                anyhow::ensure!(
-                    equity.currency == Currency::RUB()
-                        && self.max_daily_loss_rub_nanos > 0
-                        && self.opening_equity_rub_nanos > self.max_daily_loss_rub_nanos
-                        && equity.amount_nanos
-                            > self.opening_equity_rub_nanos - self.max_daily_loss_rub_nanos,
-                    "production daily equity floor reached or invalid"
-                );
+                self.check_equity(snapshot, 0)?;
             }
         }
         Ok(())
@@ -181,6 +283,7 @@ mod tests {
             money: vec![],
             blocked_money: vec![],
             currency_rows: vec![],
+            reported_cash_exposure_rub_nanos: None,
             reported_portfolio_value: Some(ExactMoney {
                 currency: Currency::RUB(),
                 amount_nanos: 901,
@@ -188,6 +291,65 @@ mod tests {
             futures_margin: None,
         };
         (profile, snapshot, now)
+    }
+
+    #[rstest::rstest]
+    fn purchase_includes_commission_in_drawdown_and_debit_only() {
+        use nautilus_model::types::Money;
+
+        use crate::{production_cash::ProductionOrderPreview, risk::OrderFunding};
+
+        let (profile, mut snapshot, _) = setup();
+        let order = prepared();
+        let mut preview = ProductionOrderPreview {
+            lots: order.lots(),
+            max_lots: order.lots(),
+            funding: OrderFunding::OwnFunds,
+            principal: Money::from("2005 RUB"),
+            accrued_interest: None,
+            commission: Money::from("1 RUB"),
+            estimated_cash_movement: Money::from("2006 RUB"),
+        };
+        let estimate = PurchaseCost::new(&order, &preview).unwrap();
+        let mut risk = ProductionAdmissionRisk {
+            profile,
+            exposure: None,
+        };
+        snapshot
+            .reported_portfolio_value
+            .as_mut()
+            .unwrap()
+            .amount_nanos = 1_000_000_900;
+        assert!(risk.check_cost(&order, &snapshot, Some(&estimate)).is_err());
+        snapshot
+            .reported_portfolio_value
+            .as_mut()
+            .unwrap()
+            .amount_nanos += 1;
+        risk.check_cost(&order, &snapshot, Some(&estimate)).unwrap();
+        let limits = CashExposureLimits {
+            max_purchase_rub_nanos: 2_006_000_000_000,
+            max_gross_exposure_rub_nanos: 2_105_000_000_000,
+        };
+        risk.exposure = Some(limits);
+        assert!(risk.check_cost(&order, &snapshot, Some(&estimate)).is_err());
+        snapshot.reported_cash_exposure_rub_nanos = Some(100_000_000_000);
+        risk.check_cost(&order, &snapshot, Some(&estimate)).unwrap();
+        assert!(risk.check_cost(&order, &snapshot, None).is_err());
+        risk.exposure.as_mut().unwrap().max_purchase_rub_nanos -= 1;
+        assert!(risk.check_cost(&order, &snapshot, Some(&estimate)).is_err());
+        risk.exposure = Some(limits);
+        snapshot.reported_cash_exposure_rub_nanos = Some(100_000_000_001);
+        assert!(risk.check_cost(&order, &snapshot, Some(&estimate)).is_err());
+        snapshot.reported_cash_exposure_rub_nanos = Some(i128::MAX);
+        assert!(risk.check_cost(&order, &snapshot, Some(&estimate)).is_err());
+        snapshot.reported_cash_exposure_rub_nanos = Some(0);
+        assert!(
+            risk.check_cost(&prepared(), &snapshot, Some(&estimate))
+                .is_err()
+        );
+        preview.lots += 1;
+        assert!(PurchaseCost::new(&order, &preview).is_err());
     }
 
     #[rstest::rstest]
@@ -271,6 +433,15 @@ mod tests {
             .unwrap()
             .amount_nanos = 900;
         check(&sell, &snapshot).unwrap();
+        ProductionAdmissionRisk {
+            profile: profile.clone(),
+            exposure: Some(CashExposureLimits {
+                max_purchase_rub_nanos: 1,
+                max_gross_exposure_rub_nanos: 1,
+            }),
+        }
+        .check_cost(&sell, &snapshot, None)
+        .unwrap();
         snapshot.account = "other".into();
         assert!(check(&sell, &snapshot).is_err());
     }
@@ -294,7 +465,7 @@ mod tests {
         )
         .unwrap();
         let error = owner
-            .check_production_risk(profile.strategy_id, &order, &snapshot, 1)
+            .check_production_risk(profile.strategy_id, &order, &snapshot, 1, None)
             .unwrap_err();
         assert_eq!(error.to_string(), "missing production cash risk profile");
         assert!(owner.journal().requests().is_empty());

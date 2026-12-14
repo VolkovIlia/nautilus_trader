@@ -88,6 +88,8 @@ pub struct AccountObservation {
     pub money: Vec<ExactMoney>,
     pub blocked_money: Vec<ExactMoney>,
     pub currency_rows: Vec<ReportedCurrency>,
+    /// Reconciled long-only securities value across the entire RUB cash account.
+    pub reported_cash_exposure_rub_nanos: Option<i128>,
     pub reported_portfolio_value: Option<ExactMoney>,
     pub(crate) futures_margin: Option<FuturesMarginObservation>,
 }
@@ -187,6 +189,91 @@ struct Portfolio {
     total_var_margin_settled: Option<WireMoney>,
 }
 
+// Decode independently so markets without a RUB cash valuation can still reconcile.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CashValuation {
+    total_amount_shares: WireMoney,
+    total_amount_bonds: WireMoney,
+    total_amount_etf: WireMoney,
+    total_amount_currencies: WireMoney,
+    total_amount_futures: Option<WireMoney>,
+    total_amount_options: Option<WireMoney>,
+    total_amount_sp: Option<WireMoney>,
+}
+
+impl CashValuation {
+    fn exposure(
+        self,
+        account: &AccountObservation,
+        by_uid: &HashMap<&str, &VerifiedInstrument>,
+    ) -> Option<i128> {
+        fn rub(value: WireMoney) -> Option<i128> {
+            let money = value.exact().ok()?;
+            (money.currency == Currency::RUB() && money.amount_nanos >= 0)
+                .then_some(money.amount_nanos)
+        }
+
+        for other in [
+            self.total_amount_futures,
+            self.total_amount_options,
+            self.total_amount_sp,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if rub(other)? != 0 {
+                return None;
+            }
+        }
+        let mut held = Vec::new();
+
+        for holding in &account.holdings {
+            let family = by_uid.get(holding.uid.as_str())?.manifest.family;
+            if holding.unblocked < 0
+                || !matches!(
+                    family,
+                    InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
+                )
+            {
+                return None;
+            }
+
+            if holding.quantity > 0 {
+                held.push(family);
+            }
+        }
+        let mut marked = 0_i128;
+
+        for (family, value) in [
+            (InstrumentFamily::Share, self.total_amount_shares),
+            (InstrumentFamily::Bond, self.total_amount_bonds),
+            (InstrumentFamily::Fund, self.total_amount_etf),
+        ] {
+            let amount = rub(value)?;
+            if held.contains(&family) != (amount > 0) {
+                return None;
+            }
+            marked = marked.checked_add(amount)?;
+        }
+        let wallet = account
+            .money
+            .iter()
+            .chain(&account.blocked_money)
+            .try_fold(0_i128, |sum, money| {
+                if money.currency != Currency::RUB() || money.amount_nanos < 0 {
+                    return None;
+                }
+                sum.checked_add(money.amount_nanos)
+            })?;
+        let equity = account.reported_portfolio_value.as_ref()?;
+        (equity.currency == Currency::RUB()
+            && rub(self.total_amount_currencies)? == wallet
+            && marked.checked_add(wallet)? == equity.amount_nanos)
+            .then_some(marked)
+    }
+}
+
 fn now() -> UnixNanos {
     get_atomic_clock_realtime().get_time_ns()
 }
@@ -283,6 +370,7 @@ pub(crate) fn decode(
     windows: (ObservationWindow, ObservationWindow),
 ) -> anyhow::Result<AccountObservation> {
     let p: Positions = serde_json::from_value(positions)?;
+    let valuation = CashValuation::deserialize(&portfolio).ok();
     let f: Portfolio = serde_json::from_value(portfolio)?;
     anyhow::ensure!(
         p.account_id == account && f.account_id == account,
@@ -484,7 +572,8 @@ pub(crate) fn decode(
     }
     holdings.sort_unstable_by(|a, b| a.uid.cmp(&b.uid));
     currency_rows.sort_unstable_by(|a, b| a.uid.cmp(&b.uid));
-    Ok(AccountObservation {
+    let mut observation = AccountObservation {
+        reported_cash_exposure_rub_nanos: None,
         account: account.into(),
         positions_window: windows.0,
         portfolio_window: windows.1,
@@ -494,7 +583,10 @@ pub(crate) fn decode(
         currency_rows,
         reported_portfolio_value: f.total_amount_portfolio.map(WireMoney::exact).transpose()?,
         futures_margin,
-    })
+    };
+    observation.reported_cash_exposure_rub_nanos =
+        valuation.and_then(|v| v.exposure(&observation, &by_uid));
+    Ok(observation)
 }
 
 impl AccountObservation {
@@ -1139,6 +1231,74 @@ mod tests {
         wallet.holdings[0].blocked = 0;
         wallet.holdings[0].unblocked = 20;
         verify_working_wallet(&sale, &wallet, current).unwrap();
+    }
+
+    #[rstest::rstest]
+    fn exposure_reconciles_all_held_classes_and_locked_rubles() {
+        let mut inventory = Vec::new();
+        let mut positions = json!({"accountId":"a","money":[{"currency":"rub","units":"100"}],
+            "blocked":[{"currency":"rub","units":"25"}],"securities":[]});
+        let mut portfolio = json!({"accountId":"a","positions":[],
+            "totalAmountPortfolio":{"currency":"rub","units":"185","nano":1},
+            "totalAmountCurrencies":{"currency":"rub","units":"125"},
+            "totalAmountShares":{"currency":"rub","units":"10"},
+            "totalAmountBonds":{"currency":"rub","units":"20","nano":1},
+            "totalAmountEtf":{"currency":"rub","units":"30"}
+        });
+
+        for family in [
+            InstrumentFamily::Share,
+            InstrumentFamily::Bond,
+            InstrumentFamily::Fund,
+        ] {
+            let (mut verified, _) = crate::orders::tests::fixture();
+            let name = family_name(family);
+            verified.manifest.family = family;
+            verified.manifest.mapping.uid = name.into();
+            verified.manifest.position_uid = format!("pos-{name}");
+            verified.manifest.mapping.instrument = format!("{name}.MOEX").parse().unwrap();
+            positions["securities"].as_array_mut().unwrap().push(json!({
+                "instrumentUid":name,"positionUid":format!("pos-{name}"),"balance":"1"
+            }));
+            portfolio["positions"].as_array_mut().unwrap().push(json!({
+                "instrumentUid":name,"positionUid":format!("pos-{name}"),"instrumentType":name,
+                "quantity":{"units":"1"}
+            }));
+            inventory.push(verified);
+        }
+        let exposure = |data| {
+            decode(
+                "a",
+                positions.clone(),
+                data,
+                &inventory,
+                (window(1, 2), window(2, 3)),
+            )
+            .unwrap()
+            .reported_cash_exposure_rub_nanos
+        };
+        assert_eq!(exposure(portfolio.clone()), Some(60_000_000_001));
+
+        for (field, value) in [
+            ("totalAmountBonds", Value::Null),
+            ("totalAmountEtf", json!({"currency":"usd","units":"30"})),
+            (
+                "totalAmountCurrencies",
+                json!({"currency":"rub","units":"100"}),
+            ),
+            (
+                "totalAmountPortfolio",
+                json!({"currency":"rub","units":"185"}),
+            ),
+            ("totalAmountOptions", json!({"currency":"rub","units":"1"})),
+        ] {
+            let mut invalid = portfolio.clone();
+            invalid[field] = value;
+            assert_eq!(exposure(invalid), None);
+        }
+        portfolio["totalAmountShares"]["units"] = json!("0");
+        portfolio["totalAmountPortfolio"]["units"] = json!("175");
+        assert_eq!(exposure(portfolio), None);
     }
 
     #[rstest::rstest]
