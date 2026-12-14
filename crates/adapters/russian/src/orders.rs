@@ -521,6 +521,13 @@ impl PreparedOrder {
             anyhow::ensure!(
                 nominal > Decimal::ZERO
                     && self.price_unit == PriceUnit::Points
+                    && self.price_nanos
+                        == Some(ratio(
+                            self.native_price.context("missing bond quote")?,
+                            Decimal::ONE,
+                            9
+                        )?)
+                    && self.cash_price_nanos()?.is_some_and(|price| price > 0)
                     && self.instruction == OrderInstruction::LimitDay
                     && self.lot_size == 1,
                 "production bond requires a day limit and one security per lot"
@@ -568,8 +575,12 @@ impl PreparedOrder {
     }
 
     pub(crate) fn cash_limit(&self) -> anyhow::Result<Option<Value>> {
+        self.cash_price_nanos()?.map(wire_price).transpose()
+    }
+
+    fn cash_price_nanos(&self) -> anyhow::Result<Option<i128>> {
         let Some(nominal) = self.production_bond_nominal else {
-            return self.price_nanos.map(wire_price).transpose();
+            return Ok(self.price_nanos);
         };
         let clean = self
             .native_price
@@ -577,7 +588,7 @@ impl PreparedOrder {
             .checked_mul(nominal)
             .and_then(|amount| amount.checked_div(Decimal::from(100)))
             .context("bond limit cash conversion failed")?;
-        Ok(Some(wire_price(ratio(clean, Decimal::ONE, 9)?)?))
+        Ok(Some(ratio(clean, Decimal::ONE, 9)?))
     }
 
     pub(crate) fn native_stage_quote(&self, price: ExactMoney) -> anyhow::Result<Decimal> {
@@ -771,13 +782,21 @@ impl PreparedOrder {
         at: UnixNanos,
         max_age_ns: u64,
     ) -> anyhow::Result<Self> {
+        match (verified.manifest.family, self.production_bond_nominal) {
+            (InstrumentFamily::Share | InstrumentFamily::Fund, None) => {}
+            (InstrumentFamily::Bond, Some(retained)) => {
+                anyhow::ensure!(
+                    verified.production_bond_nominal()? == retained
+                        && matches!(terms.money.quotation, QuoteConvention::CleanPercent {
+                            nominal, nominal_currency, nominal_fx: None
+                        } if nominal == retained && nominal_currency == Currency::RUB()),
+                    "replacement bond nominal or currency changed"
+                );
+            }
+            _ => anyhow::bail!("unsupported replacement instrument"),
+        }
         anyhow::ensure!(
-            self.production_bond_nominal.is_none()
-                && matches!(
-                    verified.manifest.family,
-                    InstrumentFamily::Share | InstrumentFamily::Fund
-                )
-                && command.client_order_id == self.client_order_id
+            command.client_order_id == self.client_order_id
                 && command.instrument_id == self.instrument
                 && command.ts_init <= at
                 && command.trigger_price.is_none()
@@ -820,6 +839,7 @@ impl PreparedOrder {
             at,
             max_age_ns,
         )?;
+        revised.production_bond_nominal = self.production_bond_nominal;
         revised.reduction = self.reduction;
         revised.validate_replacement(self)?;
         Ok(revised)
@@ -838,8 +858,8 @@ impl PreparedOrder {
                 && self.instruction == OrderInstruction::LimitDay
                 && original.instruction == OrderInstruction::LimitDay
                 && (self.reduction.is_none() || self.lots <= original.lots)
-                && self.production_bond_nominal.is_none()
-                && original.production_bond_nominal.is_none()
+                && self.production_bond_nominal == original.production_bond_nominal
+                && (self.production_bond_nominal.is_none() || self.terms_id == original.terms_id)
                 && self.lot_size == original.lot_size
                 && self.price_unit == original.price_unit
                 && self.price_precision == original.price_precision
@@ -886,7 +906,8 @@ impl PreparedOrder {
         )?;
         let price = price.exact()?;
         anyhow::ensure!(
-            price.currency.code.as_str() == "RUB" && Some(price.amount_nanos) == self.price_nanos,
+            price.currency.code.as_str() == "RUB"
+                && Some(price.amount_nanos) == self.cash_price_nanos()?,
             "broker replacement price differs from durable intent"
         );
         Ok(())
@@ -2849,10 +2870,189 @@ pub(crate) mod tests {
         )
         .unwrap()
     }
+    fn bond_fixture() -> (VerifiedInstrument, DatedTerms) {
+        let (mut verified, mut terms) = fixture();
+        verified.manifest.family = InstrumentFamily::Bond;
+        verified.manifest.mapping.lot_size = 1;
+        verified.source = json!({"instrument": {
+            "nominal":{"currency":"rub","units":"1000","nano":0},
+            "initialNominal":{"currency":"rub","units":"1000","nano":0},
+            "aciValue":{"currency":"rub","units":"2","nano":0},
+            "floatingCouponFlag":false,"perpetualFlag":false,"amortizationFlag":false
+        }});
+        terms.money.lot_size = Decimal::ONE;
+        terms.money.quotation = QuoteConvention::CleanPercent {
+            nominal: Decimal::from(1000),
+            nominal_currency: Currency::RUB(),
+            nominal_fx: None,
+        };
+        (verified, terms)
+    }
+
     #[rstest::rstest]
-    #[case::sandbox(false)]
-    #[case::production(true)]
-    fn replacement_chain_recovers_only_missing_native_updates(#[case] production: bool) {
+    fn reported_bond_replacement_checks_dirty_limit_ownership_and_batch_scope() {
+        use nautilus_common::messages::execution::BatchModifyOrders;
+        use nautilus_model::{
+            financial::{QuantityUnit, TermsBook},
+            identifiers::VenueOrderId,
+            instruments::{Bond, bond::BondOrderEconomics},
+            orders::stubs::TestOrderEventStubs,
+        };
+
+        let (verified, terms) = bond_fixture();
+        let instrument = terms.instrument;
+        let money = terms.money;
+        let book = TermsBook::new(vec![terms]).unwrap();
+        let bond = Bond::new(
+            instrument,
+            instrument.symbol,
+            1.into(),
+            100.into(),
+            2.into(),
+            2.into(),
+            2,
+            &book,
+        )
+        .unwrap();
+        let client = ClientId::from("TBANK");
+        let account = AccountId::from("TBANK_PRODUCTION-account");
+        let mut cache = Cache::default();
+        cache.add_bond_definition(bond, &book).unwrap();
+        let rub = Currency::RUB();
+        let total = Money::from_decimal_exact(Decimal::from(3006), rub).unwrap();
+        let balance = AccountBalance::new_checked(total, total, Money::zero(rub)).unwrap();
+        let state = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![balance],
+            vec![],
+            true,
+            UUID4::new(),
+            1.into(),
+            1.into(),
+            Some(rub),
+        );
+        cache.add_account(AccountAny::from(state)).unwrap();
+        cache.add_client_account(client, account);
+        let mut native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(3))
+            .price(Price::from("100.00"))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        native
+            .apply(TestOrderEventStubs::submitted(&native, account))
+            .unwrap();
+        native
+            .apply(TestOrderEventStubs::accepted(
+                &native,
+                account,
+                VenueOrderId::from("V0"),
+            ))
+            .unwrap();
+        let change = ModifyOrder::new(
+            native.trader_id(),
+            Some(client),
+            native.strategy_id(),
+            instrument,
+            native.client_order_id(),
+            native.venue_order_id(),
+            Some(Quantity::from(2)),
+            None,
+            None,
+            UUID4::new(),
+            12.into(),
+            None,
+            None,
+        );
+        cache.add_order(native, None, Some(client), false).unwrap();
+        let cache = Rc::new(RefCell::new(cache));
+        let mut clock = VirtualClock::new();
+        clock.advance_time(12.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let mut risk = RiskEngine::new(RiskEngineConfig::default(), portfolio, clock, cache);
+        let (handler, execution) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+        let (handler, events) = get_typed_into_message_saving_handler::<OrderEventAny>(None);
+        msgbus::register_order_event_endpoint(MessagingSwitchboard::exec_engine_process(), handler);
+        risk.register_bond_submit_route(instrument, Rc::new(|_, _| unreachable!()))
+            .unwrap();
+        risk.execute(TradingCommand::ModifyOrder(change.clone()));
+        risk.register_reported_bond_modify_route(
+            instrument,
+            client,
+            account,
+            Rc::new(move |cmd, order| {
+                let consideration = money.bond_consideration(
+                    cmd.price.or(order.price()).unwrap().as_decimal(),
+                    cmd.quantity.unwrap_or(order.quantity()).as_decimal(),
+                    QuantityUnit::Native,
+                    verified.bond_accrued()?,
+                )?;
+                Ok(BondOrderEconomics {
+                    cash_required: consideration.dirty()?,
+                    consideration,
+                    title_required: Decimal::ZERO,
+                })
+            }),
+        )
+        .unwrap();
+        let batch = |changes| {
+            TradingCommand::ModifyOrders(BatchModifyOrders::new(
+                change.trader_id,
+                change.client_id,
+                change.strategy_id,
+                instrument,
+                changes,
+                UUID4::new(),
+                change.ts_init,
+                None,
+                None,
+            ))
+        };
+        risk.set_max_notional_per_order(instrument, Decimal::from(2003));
+        risk.execute(TradingCommand::ModifyOrder(change.clone()));
+        risk.set_max_notional_per_order(instrument, Decimal::from(5000));
+        let mut wrong = change.clone();
+        wrong.quantity = Some(Quantity::from(4));
+        risk.execute(TradingCommand::ModifyOrder(wrong));
+        let mut wrong = change.clone();
+        wrong.client_id = Some(ClientId::from("OTHER"));
+        risk.execute(TradingCommand::ModifyOrder(wrong));
+        let mut wrong = change.clone();
+        wrong.price = Some(Price::from("100.01"));
+        risk.execute(TradingCommand::ModifyOrder(wrong));
+        risk.execute(batch(vec![change.clone(), change.clone()]));
+        assert!(execution.get_messages().is_empty());
+        assert_eq!(events.get_messages().len(), 7);
+
+        risk.set_max_notional_per_order(instrument, Decimal::from(2004));
+        risk.execute(TradingCommand::ModifyOrder(change.clone()));
+        risk.execute(batch(vec![change.clone()]));
+        assert!(matches!(
+            execution.get_messages().as_slice(),
+            [
+                TradingCommand::ModifyOrder(_),
+                TradingCommand::ModifyOrders(_)
+            ]
+        ));
+    }
+
+    #[rstest::rstest]
+    #[case::sandbox(false, false, OrderSide::Buy)]
+    #[case::production(true, false, OrderSide::Buy)]
+    #[case::production_bond(true, true, OrderSide::Buy)]
+    #[case::production_bond_sale(true, true, OrderSide::Sell)]
+    fn replacement_chain_recovers_only_missing_native_updates(
+        #[case] production: bool,
+        #[case] bond: bool,
+        #[case] side: OrderSide,
+    ) {
         use nautilus_model::{
             events::OrderPendingUpdate, identifiers::VenueOrderId,
             orders::stubs::TestOrderEventStubs,
@@ -2860,8 +3060,28 @@ pub(crate) mod tests {
 
         use crate::execution_client::retained_replacement_updates;
 
-        let (verified, terms) = fixture();
-        let initial = prepared();
+        let (verified, terms) = if bond { bond_fixture() } else { fixture() };
+        let lot = verified.manifest.mapping.lot_size;
+        let initial = if bond {
+            PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("client"),
+                &verified,
+                &terms,
+                side,
+                OrderInstruction::LimitDay,
+                Decimal::from(20),
+                Some(Decimal::new(10025, 2)),
+                11.into(),
+                5,
+            )
+            .unwrap()
+            .with_production_bond_nominal(Decimal::from(1000))
+            .unwrap()
+        } else {
+            prepared()
+        };
         let id = initial.client_order_id();
         let instrument = initial.instrument();
         let scope = production.then_some(instrument);
@@ -2891,7 +3111,7 @@ pub(crate) mod tests {
         let mut native = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument)
             .client_order_id(id)
-            .side(OrderSide::Buy)
+            .side(side)
             .quantity(Quantity::from(20))
             .price(Price::from("100.25"))
             .time_in_force(TimeInForce::Day)
@@ -2910,7 +3130,7 @@ pub(crate) mod tests {
             request_id: initial.request_id(),
             venue_order_id: "V0".into(),
             status: BrokerOrderStatus::New,
-            lots_requested: 2,
+            lots_requested: 20 / i64::from(lot),
             lots_executed: 0,
             actual_commission: None,
             stages: vec![],
@@ -2923,7 +3143,16 @@ pub(crate) mod tests {
 
         for (at, venue, units, price) in [
             (14_u64, "V1", 10, None),
-            (18, "V2", 30, Some(Price::from("100.00"))),
+            (
+                18,
+                "V2",
+                30,
+                Some(Price::from(if side == OrderSide::Buy {
+                    "100.00"
+                } else {
+                    "101.00"
+                })),
+            ),
         ] {
             let cmd = ModifyOrder::new(
                 native.trader_id(),
@@ -2966,7 +3195,11 @@ pub(crate) mod tests {
                 original.prepare_replacement(command, &native, &verified, &terms, at.into(), 10)
             };
             let mut bad = cmd.clone();
-            bad.quantity = Some(Quantity::from(15));
+            bad.quantity = Some(if bond {
+                Quantity::from("1.5")
+            } else {
+                Quantity::from(15)
+            });
             assert!(prepare(&bad).is_err());
             bad.price = None;
             bad.quantity = Some(native.quantity());
@@ -2979,10 +3212,46 @@ pub(crate) mod tests {
             let body = replacement
                 .replace_body(original, &prior.venue_order_id)
                 .unwrap();
-            assert_eq!(body["quantity"], (units / 10).to_string());
+            assert_eq!(body["quantity"], (units / lot).to_string());
             assert_eq!(body["confirmMarginTrade"], false);
             assert_eq!(body["idempotencyKey"], cmd.command_id.to_string());
             assert_eq!(body["orderId"], prior.venue_order_id);
+            if bond {
+                assert_eq!(body["priceType"], "PRICE_TYPE_POINT");
+                let units = if price.is_some() && side == OrderSide::Sell {
+                    "101"
+                } else {
+                    "100"
+                };
+                assert_eq!(body["price"]["units"], units);
+                assert_eq!(
+                    body["price"]["nano"],
+                    if price.is_some() { 0 } else { 250_000_000 }
+                );
+                assert_eq!(replacement.query_body()["priceType"], "PRICE_TYPE_CURRENCY");
+                let check = |units: &str, nano: i32| {
+                    replacement.verify_replacement_price(
+                    &json!({"initialSecurityPrice":{"currency":"rub","units":units,"nano":nano}}))
+                };
+                let clean = match (price, side) {
+                    (None, _) => "1002",
+                    (Some(_), OrderSide::Buy) => "1000",
+                    (Some(_), OrderSide::Sell) => "1010",
+                };
+                let nano = if price.is_some() { 0 } else { 500_000_000 };
+                check(clean, nano).unwrap();
+                assert!(check(clean, nano + 1).is_err());
+                assert!(check(units, nano / 2).is_err());
+                let mut changed = replacement.clone();
+                changed.price_nanos = Some(1);
+                assert!(changed.validate_replacement(original).is_err());
+                changed.price_nanos = replacement.price_nanos;
+                changed.production_bond_nominal = Some(Decimal::from(500));
+                assert!(changed.validate_replacement(original).is_err());
+                changed.production_bond_nominal = replacement.production_bond_nominal;
+                changed.terms_id.push('X');
+                assert!(changed.validate_replacement(original).is_err());
+            }
             journal
                 .admit_replace(prior.request_id, replacement)
                 .unwrap();
@@ -2997,7 +3266,7 @@ pub(crate) mod tests {
             let next = BrokerOrderObservation {
                 request_id: request,
                 venue_order_id: venue.into(),
-                lots_requested: i64::from(units / 10),
+                lots_requested: i64::from(units / lot),
                 order_date: Some((at + 1).into()),
                 observed_at: (at + 2).into(),
                 ..prior.clone()

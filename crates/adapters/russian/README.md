@@ -456,8 +456,8 @@ account after a preview.
 The native production factory uses a journal bound to one account and an
 explicit order scope. It accepts RUB share, fund and fixed-nominal bond day
 limit orders using own funds or owned units. The default configuration
-permits one active order across the account. Margin can remain enabled on the account. A share or fund
-replacement can change the quantity of a standalone order, move the limit
+permits one active order across the account. Margin can remain enabled on the account.
+A share, fund or fixed-nominal RUB bond replacement can change the quantity of a standalone order, move the limit
 away from the market, or do both. The order and any other active orders must
 have zero fills. An increase requires broker capacity for the full new size
 from own funds or securities and passes the configured profile again. Stop-order

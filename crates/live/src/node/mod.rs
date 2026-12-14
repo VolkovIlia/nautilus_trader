@@ -1034,6 +1034,7 @@ impl LiveNode {
             for instrument in bond_client.reported_bond_instruments() {
                 let mut risk = self.kernel.risk_engine.borrow_mut();
                 if !risk.has_bond_submit_route(instrument) {
+                    let modification_client = bond_client.clone();
                     let bond_client = bond_client.clone();
                     risk.register_bond_submit_route(
                         instrument,
@@ -1045,6 +1046,14 @@ impl LiveNode {
                                 bond_client.account_id(),
                                 economics,
                             )
+                        }),
+                    )?;
+                    risk.register_reported_bond_modify_route(
+                        instrument,
+                        modification_client.client_id(),
+                        modification_client.account_id(),
+                        std::rc::Rc::new(move |cmd, order| {
+                            modification_client.reported_bond_modify_economics(cmd, order)
                         }),
                     )?;
                 }

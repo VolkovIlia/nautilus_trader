@@ -593,6 +593,16 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().reported_bond_order_economics(command)
     }
 
+    fn reported_bond_modify_economics(
+        &self,
+        command: &ModifyOrder,
+        order: &OrderAny,
+    ) -> anyhow::Result<BondOrderEconomics> {
+        self.client
+            .borrow()
+            .reported_bond_modify_economics(command, order)
+    }
+
     fn reported_option_instrument(&self) -> Option<InstrumentId> {
         self.client.borrow().reported_option_instrument()
     }

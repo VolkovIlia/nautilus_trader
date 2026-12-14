@@ -70,6 +70,16 @@ type ModifyOrderFn = Box<dyn Fn(ModifyOrder)>;
 /// Explicit backtest-owned dated bond admission route.
 pub type BondSubmitRoute = Rc<dyn Fn(&mut RiskEngine, &SubmitOrder) -> anyhow::Result<()>>;
 
+/// Reprice the complete replacement from current broker terms.
+pub type BondModifyEconomics =
+    Rc<dyn Fn(&ModifyOrder, &OrderAny) -> anyhow::Result<BondOrderEconomics>>;
+
+struct ReportedBondModification {
+    client: ClientId,
+    account: AccountId,
+    economics: BondModifyEconomics,
+}
+
 /// Synchronous modification route for a registered mixed backtest.
 pub type MixedModifyRoute = Rc<dyn Fn(&mut RiskEngine, &ModifyOrder) -> anyhow::Result<()>>;
 
@@ -108,6 +118,7 @@ pub struct RiskEngine {
     throttler_modify: Throttler<ModifyOrder, ModifyOrderFn>,
     reservations: Vec<Reservation>,
     bond_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
+    bond_modify_routes: AHashMap<InstrumentId, ReportedBondModification>,
     futures_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     mixed_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     mixed_modify_routes: AHashMap<InstrumentId, MixedModificationsRoute>,
@@ -154,6 +165,7 @@ impl RiskEngine {
             throttler_modify,
             reservations: Vec::new(),
             bond_submit_routes: AHashMap::new(),
+            bond_modify_routes: AHashMap::new(),
             futures_submit_routes: AHashMap::new(),
             mixed_submit_routes: AHashMap::new(),
             mixed_modify_routes: AHashMap::new(),
@@ -863,13 +875,38 @@ impl RiskEngine {
                 && self.is_bond_instrument(command.instrument_id),
             "reported bond order out of risk scope"
         );
+        self.check_reported_bond(
+            command.instrument_id,
+            command.client_order_id,
+            client_id,
+            account_id,
+            economics,
+            false,
+        )?;
+        anyhow::ensure!(
+            self.throttler_submit.try_reserve(1),
+            "exceeded bond order submission rate"
+        );
+        Self::send_to_execution(TradingCommand::SubmitOrder(command.clone()));
+        Ok(())
+    }
+
+    fn check_reported_bond(
+        &self,
+        instrument_id: InstrumentId,
+        client_order_id: ClientOrderId,
+        client_id: ClientId,
+        account_id: AccountId,
+        economics: BondOrderEconomics,
+        replacing: bool,
+    ) -> anyhow::Result<()> {
         let value = economics.consideration.dirty()?;
         anyhow::ensure!(
             value.amount_nanos > 0,
             "nonpositive reported bond consideration"
         );
 
-        if let Some(maximum) = self.max_notional_per_order.get(&command.instrument_id) {
+        if let Some(maximum) = self.max_notional_per_order.get(&instrument_id) {
             let notional = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
             anyhow::ensure!(
                 *maximum > Decimal::ZERO && notional <= *maximum,
@@ -884,19 +921,30 @@ impl RiskEngine {
                 && !cash.calculate_account_state),
                 "reported bond requires a broker-owned cash wallet"
             );
-            let order = cache.try_order_owned(&command.client_order_id)?;
+            let order = cache.try_order_owned(&client_order_id)?;
             anyhow::ensure!(
-                order.instrument_id() == command.instrument_id
-                    && cache.client_id(&command.client_order_id) == Some(&client_id)
+                order.instrument_id() == instrument_id
+                    && cache.client_id(&client_order_id) == Some(&client_id)
                     && order
                         .account_id()
                         .is_none_or(|account| account == account_id),
                 "reported bond order ownership mismatch"
             );
-            let free = account
+            let balance = account
                 .balance(Some(value.currency))
-                .ok_or_else(|| anyhow::anyhow!("missing reported bond wallet"))?
-                .free;
+                .ok_or_else(|| anyhow::anyhow!("missing reported bond wallet"))?;
+            // Only a sole working order can reuse its own block. The client must
+            // independently reconcile the broker inventory before replacement.
+            let free = if replacing
+                && cache
+                    .orders_open_refs(None, None, None, Some(&account_id), None)
+                    .iter()
+                    .all(|other| other.client_order_id() == client_order_id)
+            {
+                balance.total
+            } else {
+                balance.free
+            };
             let mut nanos = free.as_decimal();
             nanos.rescale(9);
             anyhow::ensure!(
@@ -904,13 +952,7 @@ impl RiskEngine {
                 "inexact reported bond wallet"
             );
             let title: Decimal = cache
-                .positions_open(
-                    None,
-                    Some(&command.instrument_id),
-                    None,
-                    Some(&account_id),
-                    None,
-                )
+                .positions_open(None, Some(&instrument_id), None, Some(&account_id), None)
                 .iter()
                 .map(|position| position.signed_qty)
                 .sum();
@@ -922,12 +964,108 @@ impl RiskEngine {
                 title,
             )?;
         }
-        anyhow::ensure!(
-            self.throttler_submit.try_reserve(1),
-            "exceeded bond order submission rate"
-        );
-        Self::send_to_execution(TradingCommand::SubmitOrder(command.clone()));
         Ok(())
+    }
+
+    /// Bind broker repricing to the client and account owning this bond route.
+    ///
+    /// # Errors
+    /// Returns an error if the route already exists or the submission route is missing.
+    pub fn register_reported_bond_modify_route(
+        &mut self,
+        instrument: InstrumentId,
+        client: ClientId,
+        account: AccountId,
+        economics: BondModifyEconomics,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.has_bond_submit_route(instrument)
+                && !self.bond_modify_routes.contains_key(&instrument),
+            "invalid or duplicate bond modification route"
+        );
+        self.bond_modify_routes.insert(
+            instrument,
+            ReportedBondModification {
+                client,
+                account,
+                economics,
+            },
+        );
+        Ok(())
+    }
+
+    fn admit_reported_bond_modify(&mut self, command: &ModifyOrder) -> anyhow::Result<()> {
+        let route = self
+            .bond_modify_routes
+            .get(&command.instrument_id)
+            .ok_or_else(|| anyhow::anyhow!("missing broker bond route"))?;
+        let order = self
+            .cache
+            .borrow()
+            .try_order_owned(&command.client_order_id)?;
+        anyhow::ensure!(
+            command.ts_init <= self.clock.borrow().timestamp_ns()
+                && command.client_id.is_none_or(|id| id == route.client)
+                && command.instrument_id == order.instrument_id()
+                && command.trader_id == order.trader_id()
+                && command.strategy_id == order.strategy_id()
+                && command.venue_order_id.is_some()
+                && command.venue_order_id == order.venue_order_id()
+                && order.account_id() == Some(route.account)
+                && order.order_type() == OrderType::Limit
+                && order.time_in_force() == TimeInForce::Day
+                && order.filled_qty().is_zero()
+                && matches!(
+                    order.status(),
+                    OrderStatus::Accepted | OrderStatus::PendingUpdate
+                )
+                && command.trigger_price.is_none()
+                && command.params.is_none(),
+            "invalid reported bond replacement target"
+        );
+        let quantity = command.quantity.unwrap_or(order.quantity());
+        let old = order
+            .price()
+            .ok_or_else(|| anyhow::anyhow!("missing bond limit"))?;
+        let price = command.price.unwrap_or(old);
+        anyhow::ensure!(
+            (!order.is_reduce_only() || quantity <= order.quantity())
+                && ((quantity != order.quantity() && price == old)
+                    || (order.is_buy() && price < old)
+                    || (order.is_sell() && price > old)),
+            "invalid reported bond replacement terms"
+        );
+        let economics = (route.economics)(command, &order)?;
+        self.check_reported_bond(
+            command.instrument_id,
+            command.client_order_id,
+            route.client,
+            route.account,
+            economics,
+            true,
+        )?;
+        anyhow::ensure!(
+            self.throttler_modify.try_reserve(1),
+            "exceeded bond modification rate"
+        );
+        Ok(())
+    }
+
+    fn validate_reported_bond_modify(&mut self, command: &ModifyOrder) -> bool {
+        if !self.validate_modify_order(command) {
+            return false;
+        }
+
+        if let Err(e) = self.admit_reported_bond_modify(command) {
+            let order = Self::get_existing_order(&self.cache, command);
+            self.deny_modify_order(
+                order.as_ref(),
+                command,
+                &format!("Reported bond modification failed: {e:#}"),
+            );
+            return false;
+        }
+        true
     }
 
     /// Explicit admission for an isolated futures reservation owner.
@@ -1687,6 +1825,13 @@ impl RiskEngine {
     }
 
     fn handle_modify_order(&mut self, command: ModifyOrder) {
+        if self.bond_modify_routes.contains_key(&command.instrument_id) {
+            if self.validate_reported_bond_modify(&command) {
+                Self::send_to_execution(TradingCommand::ModifyOrder(command));
+            }
+            return;
+        }
+
         if let Some(route) = self
             .mixed_modify_routes
             .get(&command.instrument_id)
@@ -1767,6 +1912,32 @@ impl RiskEngine {
     }
 
     fn handle_batch_modify_orders(&mut self, command: BatchModifyOrders) {
+        if self.bond_modify_routes.contains_key(&command.instrument_id) {
+            if let [change] = command.modifies.as_slice()
+                && command.instrument_id == change.instrument_id
+                && command.client_id == change.client_id
+                && command.strategy_id == change.strategy_id
+                && command.trader_id == change.trader_id
+                && command.command_id != change.command_id
+                && command.ts_init == change.ts_init
+                && command.params.is_none()
+            {
+                if self.validate_reported_bond_modify(change) {
+                    Self::send_to_execution(TradingCommand::ModifyOrders(command));
+                }
+            } else {
+                for change in &command.modifies {
+                    let order = Self::get_existing_order(&self.cache, change);
+                    self.deny_modify_order(
+                        order.as_ref(),
+                        change,
+                        "Invalid reported bond replacement batch",
+                    );
+                }
+            }
+            return;
+        }
+
         if let Some(route) = self
             .mixed_modify_routes
             .get(&command.instrument_id)

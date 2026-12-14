@@ -416,8 +416,8 @@ execution and restart of this specific cycle remain unverified.
 ### Broker-reported bond orders
 
 The execution client lists each tradable issue through
-`reported_bond_instruments`. LiveNode registers a RiskEngine submission route
-per issue. Clients implementing the original single-issue method inherit a
+`reported_bond_instruments`. LiveNode registers RiskEngine submission and replacement
+routes per issue. Clients without a replacement quote refuse the change. Clients implementing the original single-issue method inherit a
 one-element list. ExecutionEngine checks settlement ownership by account and
 instrument when processing fills or cancellations. The T-Bank production
 client keeps reconciliation coverage for verified bonds outside the current
@@ -429,8 +429,9 @@ title for the entire order. T-Bank execution checks accrued interest again
 against a fresh instrument observation and the purchase estimate. The
 broker's executed operation determines the aggregate dirty payment.
 Offline tests cover multiple issues, stale and changed references, remaining
-reserves and split executions. Multi-issue and multi-lot broker acceptance,
-bond replacement and actual coupon posting remain open.
+reserves, split executions and recovery of buy and sell replacements.
+Broker acceptance of multiple issues, multiple lots and replacements
+and actual coupon posting remain open.
 
 ### Working limits across instruments
 
@@ -467,8 +468,8 @@ or provide `price=limit` as well. Rust strategies use `Strategy::modify_order`.
 Specify the new total quantity in native units. Wait for a confirmed update
 before requesting another change to that order.
 
-For T-Bank shares and funds the cash client converts native units to whole
-lots. A quantity-only change keeps the previous price. A changed price
+For T-Bank shares, funds and production fixed-nominal RUB bonds the cash
+client converts native units to whole lots. A quantity-only change keeps the previous price. A changed price
 must decrease for a buy or increase for a sale. The client checks the
 current venue ID, unfilled DAY order, active inventory and private streams.
 An increase must fit the broker's own-funds limit for the full new order
@@ -476,6 +477,13 @@ even if the broker still blocks the old reservation. This conservative
 check can refuse an increase until funds are released. Production also
 checks the configured risk profile and estimated purchase cost. Linked
 orders cannot change quantity. Reduce-only sales cannot grow.
+
+For a bond, keep the strategy price in percent of nominal. RiskEngine
+checks the entire revised dirty consideration against the monetary limit
+and checks cash or title. Execution verifies the current nominal, accrued
+interest and dated terms again. The replacement request carries points.
+Recovery requests currency and requires an exact clean RUB price per
+security. A mismatched price leaves the replacement unresolved.
 
 When other cash limits are working, change one order at a time after
 the reported balance has caught up. The full revised purchase including

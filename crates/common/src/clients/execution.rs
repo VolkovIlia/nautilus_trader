@@ -600,6 +600,18 @@ pub trait ExecutionClient {
         anyhow::bail!("broker-reported bond admission unavailable")
     }
 
+    /// Prices a proposed change using current broker bond terms and the retained order.
+    ///
+    /// # Errors
+    /// Returns an error if replacement is unsupported or the terms cannot be verified.
+    fn reported_bond_modify_economics(
+        &self,
+        _: &ModifyOrder,
+        _: &OrderAny,
+    ) -> anyhow::Result<BondOrderEconomics> {
+        anyhow::bail!("broker-reported bond modification unavailable")
+    }
+
     /// Returns an authoritative cash update after retained startup executions have been applied.
     ///
     /// # Errors

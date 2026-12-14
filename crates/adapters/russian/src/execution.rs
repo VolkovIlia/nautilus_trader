@@ -227,6 +227,27 @@ impl SandboxOrderClient {
             .current(id, at, command_at)
     }
 
+    fn verify_bond_reference(
+        &self,
+        verified: &crate::provider::VerifiedInstrument,
+        at: UnixNanos,
+        command_at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.client.environment() == Environment::Production,
+            "production bond required"
+        );
+        let reference =
+            self.bond_reference(verified.manifest.mapping.instrument, at, Some(command_at))?;
+        anyhow::ensure!(
+            verified.bond_accrued()? == reference.bond_accrued()?
+                && verified.production_bond_nominal()? == reference.production_bond_nominal()?
+                && verified.terms_id == reference.terms_id,
+            "bond reference changed after risk admission"
+        );
+        Ok(())
+    }
+
     #[must_use]
     pub const fn journal(&self) -> &OrderJournal {
         &self.journal
@@ -1284,14 +1305,7 @@ impl SandboxOrderClient {
         )?;
 
         if production_bond {
-            let reference = self.bond_reference(order.instrument(), at, Some(command.ts_init))?;
-            anyhow::ensure!(
-                verified.bond_accrued()? == reference.bond_accrued()?
-                    && verified.production_bond_nominal()?
-                        == reference.production_bond_nominal()?
-                    && verified.terms_id == reference.terms_id,
-                "bond reference changed after risk admission"
-            );
+            self.verify_bond_reference(&verified, at, command.ts_init)?;
             order = order.with_production_bond_nominal(verified.production_bond_nominal()?)?;
         }
 
@@ -1648,10 +1662,6 @@ impl SandboxOrderClient {
             .context("unknown replacement target")?
             .clone();
         anyhow::ensure!(
-            original.production_bond_nominal().is_none(),
-            "bond replacement is unsupported"
-        );
-        anyhow::ensure!(
             original.instrument() == manifest.mapping.instrument
                 && original.uid() == manifest.mapping.uid,
             "replacement instrument mismatch"
@@ -1660,10 +1670,15 @@ impl SandboxOrderClient {
         let at = now();
         let terms = book.resolve(original.instrument(), at, at)?;
         anyhow::ensure!(
-            matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
-                && terms.money.currency.code.as_str() == "RUB",
-            "only RUB spot replacement supported"
+            terms.money.currency == Currency::RUB()
+                && (original.production_bond_nominal().is_some()
+                    || matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)),
+            "only RUB cash replacement supported"
         );
+
+        if original.production_bond_nominal().is_some() {
+            self.verify_bond_reference(&verified, at, command.ts_init)?;
+        }
         let revised =
             original.prepare_replacement(command, cached, &verified, terms, at, max_age_ns)?;
         if revised.lots() > original.lots() {

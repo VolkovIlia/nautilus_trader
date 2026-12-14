@@ -37,7 +37,7 @@ use nautilus_core::{
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
     accounts::AccountAny,
-    enums::{AccountType, ContingencyType, OmsType, OrderStatus},
+    enums::{AccountType, ContingencyType, OmsType, OrderSide, OrderStatus},
     events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted, OrderUpdated},
     financial::{DatedTerms, TermsBook},
     identifiers::{AccountId, ClientId, InstrumentId, TraderId, Venue},
@@ -47,7 +47,7 @@ use nautilus_model::{
         ExecutionFeeCorrectionDraft, ExecutionFillFact, ExecutionMassStatus, FillReport,
         OrderStatusReport, PositionStatusReport,
     },
-    types::{AccountBalance, MarginBalance},
+    types::{AccountBalance, MarginBalance, Price, Quantity},
 };
 use rust_decimal::Decimal;
 
@@ -862,6 +862,72 @@ impl TBankReconciliationClient {
             if let Err(e) = result { log::warn!("T-Bank replacement withheld: {e:#}"); }
         })?;
         Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn bond_economics(
+        &self,
+        trader_id: TraderId,
+        client_id: Option<ClientId>,
+        instrument_id: InstrumentId,
+        ts_init: UnixNanos,
+        side: OrderSide,
+        quantity: Quantity,
+        price: Option<Price>,
+    ) -> anyhow::Result<BondOrderEconomics> {
+        use nautilus_model::financial::{ExactMoney, QuantityUnit};
+
+        self.ready()?;
+        anyhow::ensure!(
+            self.reported_bond_instruments().contains(&instrument_id)
+                && client_id.is_none_or(|id| id == self.id)
+                && self.startup_verified.load(Ordering::Acquire),
+            "bond order is outside verified production scope"
+        );
+        let mode = self
+            .sandbox
+            .as_ref()
+            .context("missing production bond terms")?;
+        anyhow::ensure!(trader_id == mode.trader, "production bond trader mismatch");
+        let at = get_atomic_clock_realtime().get_time_ns();
+        let verified = self
+            .inner
+            .try_lock()
+            .context("another reconciliation in progress")?
+            .bond_reference(instrument_id, at, Some(ts_init))?;
+        let terms = mode.book.resolve(instrument_id, at, at)?;
+        let quantity = quantity.as_decimal();
+        anyhow::ensure!(
+            quantity > Decimal::ZERO && quantity.fract().is_zero() && terms.id == verified.terms_id,
+            "production bond orders require whole securities and current terms"
+        );
+        let price = price
+            .context("production bond limit required")?
+            .as_decimal();
+        let consideration = terms.money.bond_consideration(
+            price,
+            quantity,
+            QuantityUnit::Native,
+            verified.bond_accrued()?,
+        )?;
+        let dirty = consideration.dirty()?;
+        // The asynchronous admission step also requires the exact broker fee quote.
+        let (cash_required, title_required) = if side == OrderSide::Buy {
+            (dirty, Decimal::ZERO)
+        } else {
+            (
+                ExactMoney {
+                    currency: dirty.currency,
+                    amount_nanos: 0,
+                },
+                quantity,
+            )
+        };
+        Ok(BondOrderEconomics {
+            consideration,
+            cash_required,
+            title_required,
+        })
     }
 
     fn ready(&self) -> anyhow::Result<()> {
@@ -2139,68 +2205,31 @@ impl ExecutionClient for TBankReconciliationClient {
         &self,
         command: &SubmitOrder,
     ) -> anyhow::Result<BondOrderEconomics> {
-        use nautilus_model::{
-            enums::OrderSide,
-            financial::{ExactMoney, QuantityUnit},
-        };
+        self.bond_economics(
+            command.trader_id,
+            command.client_id,
+            command.instrument_id,
+            command.ts_init,
+            command.order_init.order_side,
+            command.order_init.quantity,
+            command.order_init.price,
+        )
+    }
 
-        self.ready()?;
-        anyhow::ensure!(
-            self.reported_bond_instruments()
-                .contains(&command.instrument_id)
-                && command.client_id.is_none_or(|id| id == self.id)
-                && self.startup_verified.load(Ordering::Acquire),
-            "bond order is outside verified production scope"
-        );
-        let mode = self
-            .sandbox
-            .as_ref()
-            .context("missing production bond terms")?;
-        anyhow::ensure!(
-            command.trader_id == mode.trader,
-            "production bond trader mismatch"
-        );
-        let at = get_atomic_clock_realtime().get_time_ns();
-        let verified = self
-            .inner
-            .try_lock()
-            .context("another reconciliation in progress")?
-            .bond_reference(command.instrument_id, at, Some(command.ts_init))?;
-        let terms = mode.book.resolve(command.instrument_id, at, at)?;
-        let quantity = command.order_init.quantity.as_decimal();
-        anyhow::ensure!(
-            quantity > Decimal::ZERO && quantity.fract().is_zero() && terms.id == verified.terms_id,
-            "production bond orders require whole securities and current terms"
-        );
-        let price = command
-            .order_init
-            .price
-            .context("production bond limit required")?
-            .as_decimal();
-        let consideration = terms.money.bond_consideration(
-            price,
-            quantity,
-            QuantityUnit::Native,
-            verified.bond_accrued()?,
-        )?;
-        let dirty = consideration.dirty()?;
-        // The asynchronous admission step also requires the exact broker fee quote.
-        let (cash_required, title_required) = if command.order_init.order_side == OrderSide::Buy {
-            (dirty, Decimal::ZERO)
-        } else {
-            (
-                ExactMoney {
-                    currency: dirty.currency,
-                    amount_nanos: 0,
-                },
-                quantity,
-            )
-        };
-        Ok(BondOrderEconomics {
-            consideration,
-            cash_required,
-            title_required,
-        })
+    fn reported_bond_modify_economics(
+        &self,
+        command: &ModifyOrder,
+        order: &OrderAny,
+    ) -> anyhow::Result<BondOrderEconomics> {
+        self.bond_economics(
+            command.trader_id,
+            command.client_id,
+            command.instrument_id,
+            command.ts_init,
+            order.order_side(),
+            command.quantity.unwrap_or(order.quantity()),
+            command.price.or(order.price()),
+        )
     }
 
     async fn generate_startup_cash_state(&self) -> anyhow::Result<Option<AccountState>> {
