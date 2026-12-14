@@ -77,12 +77,44 @@ impl CashExposureLimits {
 pub(crate) struct ProductionAdmissionRisk {
     pub profile: ProductionCashRisk,
     pub exposure: Option<CashExposureLimits>,
+    pub max_working_orders: usize,
+}
+
+/// Validate an explicit production order count before opening the broker connection.
+///
+/// # Errors
+///
+/// Returns an error if the requested capacity exceeds recovery capacity or
+/// multiple working orders lack portfolio-wide limits.
+pub fn validate_working_capacity(
+    max_working_orders: usize,
+    exposure: Option<CashExposureLimits>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..crate::automatic_recovery::MAX_PENDING_ORDERS).contains(&max_working_orders),
+        "invalid production working order limit"
+    );
+    anyhow::ensure!(
+        max_working_orders == 1 || exposure.is_some(),
+        "multiple production orders require exposure limits"
+    );
+
+    if let Some(limits) = exposure {
+        limits.validate()?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct PurchaseBudget {
+    pub proposed: PurchaseCost,
+    pub peers: Vec<PurchaseCost>,
 }
 
 /// Bind the verified broker estimate to exactly one prepared request.
 #[derive(Debug)]
 pub(crate) struct PurchaseCost {
-    request: nautilus_core::UUID4,
+    pub request: nautilus_core::UUID4,
     debit: i128,
     fee: i128,
 }
@@ -115,18 +147,44 @@ impl ProductionAdmissionRisk {
         &self,
         order: &PreparedOrder,
         snapshot: &AccountObservation,
-        estimate: Option<&PurchaseCost>,
+        budget: Option<&PurchaseBudget>,
     ) -> anyhow::Result<()> {
         if order.side() == OrderSide::Sell {
             return Ok(());
         }
-        let estimate = estimate.context("missing production purchase estimate")?;
+        let budget = budget.context("missing production purchase estimate")?;
+        let estimate = &budget.proposed;
         anyhow::ensure!(
             estimate.request == order.request_id(),
             "production purchase estimate belongs to another request"
         );
-        let fee = estimate.fee;
-        let debit = estimate.debit;
+        let mut fee = estimate.fee;
+        let mut debit = estimate.debit;
+
+        for peer in &budget.peers {
+            fee = fee
+                .checked_add(peer.fee)
+                .context("working commission overflow")?;
+            debit = debit
+                .checked_add(peer.debit)
+                .context("working debit overflow")?;
+        }
+
+        if !budget.peers.is_empty() {
+            let cash = snapshot
+                .money
+                .iter()
+                .chain(&snapshot.blocked_money)
+                .try_fold(0_i128, |sum, money| {
+                    anyhow::ensure!(
+                        money.currency == Currency::RUB() && money.amount_nanos >= 0,
+                        "invalid working order wallet"
+                    );
+                    sum.checked_add(money.amount_nanos)
+                        .context("working wallet overflow")
+                })?;
+            anyhow::ensure!(debit <= cash, "working purchases exceed total cash");
+        }
         self.profile.check_equity(snapshot, fee)?;
 
         if let Some(limits) = self.exposure {
@@ -134,7 +192,11 @@ impl ProductionAdmissionRisk {
                 .reported_cash_exposure_rub_nanos
                 .context("missing reconciled production securities valuation")?;
             anyhow::ensure!(
-                debit <= limits.max_purchase_rub_nanos
+                estimate.debit <= limits.max_purchase_rub_nanos
+                    && budget
+                        .peers
+                        .iter()
+                        .all(|peer| peer.debit <= limits.max_purchase_rub_nanos)
                     && marked >= 0
                     && marked
                         .checked_add(debit - fee)
@@ -294,6 +356,92 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn working_purchase_budget_after_restart_counts_each_request_once() {
+        use nautilus_model::orders::Order;
+
+        use crate::recovery::tests::{reopen_working, working_journal, working_pair};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("working.jsonl");
+        let mut journal = working_journal(&path, true);
+        let pair = working_pair(&mut journal, true);
+        let strategy = pair.snapshots[0].1.strategy_id();
+        let original = pair.snapshots[0].0;
+        let peer = pair.snapshots[1].0;
+        drop(journal);
+
+        let (_, mut snapshot, now) = setup();
+        let rub = |amount_nanos| ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos,
+        };
+        snapshot.reported_portfolio_value = Some(rub(5_000_000_000_000));
+        snapshot.reported_cash_exposure_rub_nanos = Some(0);
+        snapshot.money.push(rub(990_000_000_000));
+        snapshot.blocked_money.push(rub(4_010_000_000_000));
+        let order = prepared();
+        let cost = |request| PurchaseCost {
+            request,
+            debit: 2_006_000_000_000,
+            fee: 1_000_000_000,
+        };
+        let mut budget = PurchaseBudget {
+            proposed: cost(order.request_id()),
+            peers: vec![cost(peer)],
+        };
+        let owner = reopen_working(&path, true, strategy, 1);
+        assert!(
+            owner
+                .check_production_risk(strategy, &order, &snapshot, now, 1, Some(&budget))
+                .is_err()
+        );
+        drop(owner);
+
+        let owner = reopen_working(&path, true, strategy, 2);
+        let check = |snapshot: &AccountObservation, budget: &PurchaseBudget| {
+            owner.check_production_risk(strategy, &order, snapshot, now, 1, Some(budget))
+        };
+        check(&snapshot, &budget).unwrap();
+        let pending = owner.journal().pending();
+        owner
+            .verify_working_scope(&pending, &pair.snapshots, true)
+            .unwrap();
+        assert!(
+            owner
+                .verify_working_scope(&pending, &pair.snapshots, false)
+                .is_err()
+        );
+        budget.peers.clear();
+        assert!(check(&snapshot, &budget).is_err());
+        budget.peers.push(cost(original));
+        assert!(check(&snapshot, &budget).is_err());
+        budget.peers[0] = cost(peer);
+        budget.peers.push(cost(peer));
+        assert!(check(&snapshot, &budget).is_err());
+        budget.peers.pop();
+        snapshot.reported_cash_exposure_rub_nanos = Some(1);
+        assert!(check(&snapshot, &budget).is_err());
+        snapshot.reported_cash_exposure_rub_nanos = Some(0);
+        snapshot.reported_portfolio_value = Some(rub(4_997_000_000_000));
+        assert!(check(&snapshot, &budget).is_err());
+        snapshot.reported_portfolio_value = Some(rub(4_997_000_000_001));
+        check(&snapshot, &budget).unwrap();
+        snapshot.money[0] = rub(1_999_999_999);
+        assert!(check(&snapshot, &budget).is_err());
+        snapshot.money[0] = rub(2_000_000_000);
+        check(&snapshot, &budget).unwrap();
+        budget.peers[0].debit = i128::MAX;
+        assert!(check(&snapshot, &budget).is_err());
+        drop(owner);
+        let owner = reopen_working(&path, true, StrategyId::from("OTHER-001"), 3);
+        assert!(
+            owner
+                .verify_working_scope(&pending, &pair.snapshots, true)
+                .is_err()
+        );
+    }
+
+    #[rstest::rstest]
     fn purchase_includes_commission_in_drawdown_and_debit_only() {
         use nautilus_model::types::Money;
 
@@ -310,10 +458,14 @@ mod tests {
             commission: Money::from("1 RUB"),
             estimated_cash_movement: Money::from("2006 RUB"),
         };
-        let estimate = PurchaseCost::new(&order, &preview).unwrap();
+        let estimate = PurchaseBudget {
+            proposed: PurchaseCost::new(&order, &preview).unwrap(),
+            peers: Vec::new(),
+        };
         let mut risk = ProductionAdmissionRisk {
             profile,
             exposure: None,
+            max_working_orders: 1,
         };
         snapshot
             .reported_portfolio_value
@@ -435,6 +587,7 @@ mod tests {
         check(&sell, &snapshot).unwrap();
         ProductionAdmissionRisk {
             profile: profile.clone(),
+            max_working_orders: 1,
             exposure: Some(CashExposureLimits {
                 max_purchase_rub_nanos: 1,
                 max_gross_exposure_rub_nanos: 1,
@@ -465,7 +618,7 @@ mod tests {
         )
         .unwrap();
         let error = owner
-            .check_production_risk(profile.strategy_id, &order, &snapshot, 1, None)
+            .check_production_risk(profile.strategy_id, &order, &snapshot, 10.into(), 1, None)
             .unwrap_err();
         assert_eq!(error.to_string(), "missing production cash risk profile");
         assert!(owner.journal().requests().is_empty());

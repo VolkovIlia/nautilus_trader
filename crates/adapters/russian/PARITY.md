@@ -413,15 +413,18 @@ BacktestEngine cycle, BacktestNode catalog replay, cancellation of an
 unfilled entry and registration in both LiveNode environments. Broker
 execution and restart of this specific cycle remain unverified.
 
-### Working limits across sandbox instruments
+### Working limits across instruments
 
 Use the usual strategy order API for independent DAY limits on distinct
-shares and funds in one T-Bank sandbox cash account. Submit sequentially.
+instruments in one T-Bank cash account. Sandbox supports shares and funds.
+Production requires explicit [order and exposure limits](README.md#production-cash-admission)
+for more than one working order. The production bond restrictions still apply.
+Submit sequentially.
 Wait for acceptance and the reported account refresh before adding another
 order. The execution client serializes submissions. It does not queue a
 burst of commands or submit an atomic list.
 
-The recovery timer and restart reconciliation verify each retained request,
+The recovery timer, native account query and restart reconciliation verify each retained request,
 its venue identity, execution facts, positions and wallet. The account
 reports a single RUB block. Its amount must cover the sum of remaining buy
 limit notionals. An excess stays blocked without being assigned to an order
@@ -434,9 +437,9 @@ unrecognized order or changed wallet prevents further admission. The
 recovery budget of 128 pending orders is an upper bound. Large inventories
 can exceed the configured observation deadline. A replacement needs room
 for both request IDs until the broker outcome is known. Linked and locally
-released orders, class accounts and production accounts do not use concurrent
-admission. Offline restart and wallet tests cover the checks. Broker
-acceptance under concurrent fills remains outstanding.
+released orders and class accounts do not use concurrent admission.
+Offline restart and wallet tests cover both environments. Broker acceptance
+under concurrent fills remains outstanding.
 
 ### Changing a working limit
 
@@ -455,7 +458,7 @@ check can refuse an increase until funds are released. Production also
 checks the configured risk profile and estimated purchase cost. Linked
 orders cannot change quantity. Reduce-only sales cannot grow.
 
-When other sandbox limits are working, change one order at a time after
+When other cash limits are working, change one order at a time after
 the reported balance has caught up. The full revised purchase including
 estimated fees must fit free cash even for a price reduction. A smaller
 sale uses the verified reservation of that instrument. An enlarged sale
@@ -736,6 +739,8 @@ Production cash admission now applies the estimated commission to daily
 drawdown and supports additional account-wide RUB limits for new buys and
 replacements through the Rust and Python execution configurations. The limits
 use the latest reconciled broker marks across the entire account. They assume
-one active order and exclusive control of the account. Concurrent production
-orders, margin, intraday cash-flow adjustments and post-fill price guarantees
-remain outside this check.
+exclusive control of the account. With multiple working orders the client
+checks all buy estimates against the exact retained request IDs. It excludes
+only the predecessor of the order being replaced and never credits projected
+sale proceeds. Margin, intraday cash-flow adjustments and post-fill price
+guarantees remain outside this check.

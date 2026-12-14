@@ -100,6 +100,7 @@ struct Config {
     max_price: Decimal,
     risk: Option<ProductionCashRisk>,
     exposure_limits: Option<CashExposureLimits>,
+    max_working_orders: Option<usize>,
     passive_price: Option<Decimal>,
     replacement_price: Option<Decimal>,
     min_sell_price: Option<Decimal>,
@@ -575,8 +576,13 @@ async fn main() -> anyhow::Result<()> {
         _ => anyhow::bail!("expected verify, submit, sell, park, hold, replace, or cancel"),
     };
     let config: Config = serde_json::from_slice(&fs::read(config)?)?;
-    if let Some(limits) = config.exposure_limits {
-        limits.validate()?;
+    let max_working_orders = config.max_working_orders.unwrap_or(1);
+    nautilus_russian::production_risk::validate_working_capacity(
+        max_working_orders,
+        config.exposure_limits,
+    )?;
+
+    if config.exposure_limits.is_some() {
         anyhow::ensure!(
             config.risk.is_some(),
             "exposure limits require a production cash profile"
@@ -711,7 +717,9 @@ async fn main() -> anyhow::Result<()> {
             Some(EXEC_CLIENT.to_owned()),
             Box::new(TBankProductionExecutionFactory),
             match config.risk {
-                Some(risk) => execution.with_risk_and_exposure(risk, config.exposure_limits),
+                Some(risk) => {
+                    execution.with_order_limits(risk, config.exposure_limits, max_working_orders)
+                }
                 None => Box::new(execution),
             },
         )?

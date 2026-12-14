@@ -1572,11 +1572,11 @@ impl ExecutionClient for TBankReconciliationClient {
                             (order, after, estimate)
                         } else {
                             let order=owner.prepare_cash_command(&cmd,&manifest,&book,max_age,&working).await?;
-                            owner.verify_cash_buy_cost(&order, local_cash.free).await?;
+                            let estimate = owner.verify_working_buy_cost(&order, local_cash.free).await?;
                             let after = owner.verify_active_recovery_inventory(&instruments,financial_source,max_age).await?;
                             check_working(&owner)?;
                             crate::execution::verify_working_wallet(&order, &after, local_cash)?;
-                            (order, after, None)
+                            (order, after, estimate)
                         };
                         after.verify_positions(&local_positions)?;
                         owner.verify_cash_session(&manifest.mapping,&order,bracket_entry || admission.release_id.is_some()).await?;
@@ -1650,7 +1650,7 @@ impl ExecutionClient for TBankReconciliationClient {
     fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
         self.command_scope()?
             .run(cmd.modifies.iter().map(Request::from), |dispatch| {
-                // The authorized cash lane permits one working order. Never
+                // Each replacement requires a fresh check of the peer orders. Never
                 // dispatch a prefix when the envelope cannot be admitted.
                 let [change] = cmd.modifies.as_slice() else {
                     anyhow::bail!("T-Bank cash replacement requires one working order");
@@ -1724,7 +1724,7 @@ impl ExecutionClient for TBankReconciliationClient {
         let financial_source = self
             .financial_source
             .context("financial source unavailable")?;
-        let (native, positions, orders, evidence) = {
+        let (native, positions, orders, evidence, active, cut) = {
             let owner = self
                 .inner
                 .try_lock()
@@ -1734,7 +1734,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 .account(&self.account)
                 .context("native account not initialized")?
                 .cloned();
-            crate::recovery::reported_rub_balance(&native)?;
+            let balance = crate::recovery::reported_rub_balance(&native)?;
             let positions = crate::recovery::sandbox_position_quantities(
                 owner.journal(),
                 &cache,
@@ -1751,10 +1751,19 @@ impl ExecutionClient for TBankReconciliationClient {
             )?;
             let evidence =
                 crate::recovery::RecoveryFeeEvidence::capture(&cache, self.account, &orders)?;
-            evidence.verify_applied(owner.journal(), self.account, mode.trader, &orders)?;
+            let active = evidence.verify_cash_query(
+                &owner,
+                self.account,
+                mode.trader,
+                &orders,
+                &self.instruments,
+            )?;
             financial_source.verify_membership(owner.journal())?;
-            (native, positions, orders, evidence)
+            let cut = crate::automatic_recovery::CashCut::capture(owner.journal(), balance);
+            (native, positions, orders, evidence, active, cut)
         };
+        let pages = self.max_pages;
+        let cash = Arc::clone(&self.recovery_cash_cut);
         let inner = Arc::clone(&self.inner);
         let health = self.private_health.borrow().clone();
         let trader = mode.trader;
@@ -1768,20 +1777,35 @@ impl ExecutionClient for TBankReconciliationClient {
                 biased;
                 ()=cancel.cancelled()=>return,
                 result=async{
-                    let owner=inner.lock().await;
-                    anyhow::ensure!(health.is_healthy(),"private stream generation unavailable");
-                    evidence.verify_applied(owner.journal(),account,trader,&orders)?;
-                    let (balance,at)=owner.refresh_cash(&instruments,financial_source,&positions,max_age).await?;
-                    anyhow::ensure!(health.is_healthy(),"private stream generation changed during refresh");
+                    let mut owner=inner.lock().await;
+                    let native_balance = crate::recovery::reported_rub_balance(&native)?;
+                    let verify = |owner: &SandboxOrderClient| -> anyhow::Result<()> {
+                        anyhow::ensure!(health.is_healthy() && cut.current(owner.journal(), &native_balance)
+                            && evidence.verify_cash_query(owner, account, trader, &orders, &instruments)? == active,
+                            "private stream or order inventory changed during account query");
+                        Ok(())
+                    };
+                    verify(&owner)?;
+                    let (balance,at) = if active {
+                        owner.refresh_active_cash(&instruments, financial_source, &positions,
+                            native_balance, max_age, pages).await?
+                    } else {
+                        owner.refresh_cash(&instruments,financial_source,&positions,max_age).await?
+                    };
+                    verify(&owner)?;
                     if let Some(event)=crate::recovery::cash_refresh_event(&native,balance,at)?{
                         sender.send(ExecutionEvent::Account(event))
                             .map_err(|_|anyhow::anyhow!("account state receiver closed"))?;
+                    }
+                    if active {
+                        *cash.lock().map_err(|_| anyhow::anyhow!("cash cut lock poisoned"))? =
+                            Some(crate::automatic_recovery::CashCut::capture(owner.journal(), balance));
                     }
                     Ok::<(),anyhow::Error>(())
                 }=>result,
             };
 
-            if let Err(e)=result{log::warn!("sandbox cash refresh withheld: {e:#}");}
+            if let Err(e)=result{log::warn!("T-Bank cash refresh withheld: {e:#}");}
         })?;
         Ok(())
     }
@@ -2643,9 +2667,25 @@ impl TBankProductionExecutionConfig {
         profile: ProductionCashRisk,
         exposure: Option<crate::production_risk::CashExposureLimits>,
     ) -> Box<dyn ClientConfig> {
+        self.with_order_limits(profile, exposure, 1)
+    }
+
+    /// Opt in to independent DAY orders on distinct instruments. Multiple working
+    /// orders require explicit portfolio exposure limits and a daily profile.
+    #[must_use]
+    pub fn with_order_limits(
+        self,
+        profile: ProductionCashRisk,
+        exposure: Option<crate::production_risk::CashExposureLimits>,
+        max_working_orders: usize,
+    ) -> Box<dyn ClientConfig> {
         Box::new(ProfiledProductionConfig {
             execution: self,
-            risk: crate::production_risk::ProductionAdmissionRisk { profile, exposure },
+            risk: crate::production_risk::ProductionAdmissionRisk {
+                profile,
+                exposure,
+                max_working_orders,
+            },
         })
     }
 
@@ -2710,8 +2750,11 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
             risk.as_ref().map(|r| &r.profile),
         )?;
 
-        if let Some(limits) = risk.as_ref().and_then(|r| r.exposure) {
-            limits.validate()?;
+        if let Some(risk) = &risk {
+            crate::production_risk::validate_working_capacity(
+                risk.max_working_orders,
+                risk.exposure,
+            )?;
         }
         let scope = scope.into_iter().collect::<HashSet<_>>();
 

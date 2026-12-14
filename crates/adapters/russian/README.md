@@ -455,11 +455,11 @@ account after a preview.
 
 The native production factory uses a journal bound to one account and an
 explicit order scope. It accepts RUB share, fund and fixed-nominal bond day
-limit orders using own funds or owned units, with one active order across
-the account. Margin can remain enabled on the account. A share or fund
+limit orders using own funds or owned units. The default configuration
+permits one active order across the account. Margin can remain enabled on the account. A share or fund
 replacement can change the quantity of a standalone order, move the limit
-away from the market, or do both. The order must be the sole active order,
-with zero fills. An increase requires broker capacity for the full new size
+away from the market, or do both. The order and any other active orders must
+have zero fills. An increase requires broker capacity for the full new size
 from own funds or securities and passes the configured profile again. Stop-order
 submission is outside this factory's supported scope.
 
@@ -604,13 +604,32 @@ in the cycle configuration. Both fields are positive integer RUB nanounits.
 
 - `max_purchase_rub_nanos` caps the full estimated debit including fees and accrued interest.
 - `max_gross_exposure_rub_nanos` caps the sum of all marked shares, funds and
-  bonds in the account plus the order's dirty consideration, excluding fees.
+  bonds in the account plus the dirty consideration of all proposed and
+  working purchases, excluding fees.
 
 With these limits, purchases require broker totals for all three classes,
 including zero amounts, and a RUB currency total matching free plus blocked
 cash. The sum must equal reported equity. Missing or conflicting values
-prevent purchases. The single active order rule allows a replacement to count
-only the revised consideration. Covered sales retain their existing checks.
+prevent purchases. A replacement counts only the revised consideration for
+its target. Covered sales retain their existing checks.
+
+For multiple independent DAY limits use
+`with_order_limits(profile, Some(limits), max_working_orders)` in Rust or set
+`max_working_orders` in Python or the cycle configuration. The range is 1
+through 127, reserving one recovery slot for a replacement in progress.
+Values above 1 require both RUB caps. Keep exclusive control of the account.
+Each order must use a distinct instrument under the same strategy and daily
+profile. Wait for acceptance and a synchronized wallet before submitting
+another order. The client quotes every working buy again before adding or
+replacing a purchase. Combined estimated debits must fit total funds and
+combined fees must leave equity above the daily floor. With other orders
+active the proposed debit must also fit free funds. The broker's pooled
+reservation cannot be attributed to an individual order.
+
+Use the native account query to refresh balances during trading. Reconcile
+orders before retrying a request refused due to stale or incomplete data.
+See [working limits and recovery](PARITY.md#working-limits-across-instruments)
+for the admission conditions and remaining broker validation.
 
 ## External acceptance
 

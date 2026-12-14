@@ -24,7 +24,7 @@ use crate::{
     order_journal::{FinancialSource, OrderJournal},
     orders::{BrokerOrderObservation, PreparedOrder},
     production_cash::ProductionOrderPreview,
-    production_risk::PurchaseCost,
+    production_risk::{PurchaseBudget, PurchaseCost},
     tbank::{Environment, OrderRequest, TBankClient},
 };
 
@@ -909,9 +909,7 @@ impl SandboxOrderClient {
         let production = self.environment() == Environment::Production;
         let active = self.journal.active_execution_venues()?;
         anyhow::ensure!(
-            !active.is_empty()
-                && (!production || active.len() == 1)
-                && active.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS,
+            !active.is_empty() && active.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS,
             "unsupported active order count for cash refresh"
         );
         let partial = self.journal.pending().iter().any(|id| {
@@ -919,7 +917,7 @@ impl SandboxOrderClient {
                 .latest(*id)
                 .is_some_and(|observation| observation.lots_executed > 0)
         });
-        let expected = if partial || !production {
+        let expected = if partial || !production || self.journal.production_scope().len() > 1 {
             let mut facts = Vec::new();
 
             for id in self.journal.requests() {
@@ -1128,7 +1126,7 @@ impl SandboxOrderClient {
                 .context("blocked cash overflow")
         })?;
 
-        if buys.len() > 1 && self.environment() == Environment::Sandbox {
+        if buys.len() > 1 {
             crate::recovery::verify_aggregate_buy_reservation(&buys, blocked)?;
         } else if let Some(evidence) = crate::recovery::verify_buy_reservation(&buys, blocked)? {
             log::debug!(
@@ -1208,14 +1206,12 @@ impl SandboxOrderClient {
             "unsupported cash order instrument"
         );
         anyhow::ensure!(
-            (working.is_empty() || self.environment() == Environment::Sandbox)
-                && self
-                    .journal
-                    .pending()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<HashSet<_>>()
-                    == *working,
+            self.journal
+                .pending()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<HashSet<_>>()
+                == *working,
             "unresolved retained order blocks new admission"
         );
         anyhow::ensure!(
@@ -1263,13 +1259,38 @@ impl SandboxOrderClient {
         Ok(order)
     }
 
+    pub(crate) fn verify_working_scope(
+        &self,
+        pending: &[UUID4],
+        snapshots: &[(UUID4, OrderAny)],
+        replacing: bool,
+    ) -> anyhow::Result<()> {
+        use nautilus_model::orders::Order;
+
+        if self.environment() == Environment::Production {
+            let risk = self
+                .risk
+                .as_ref()
+                .context("missing production cash risk profile")?;
+            anyhow::ensure!(
+                pending.len() + usize::from(!replacing) <= risk.max_working_orders
+                    && snapshots.iter().all(|(id, order)| !pending.contains(id)
+                        || order.strategy_id() == risk.profile.strategy_id
+                            && risk.profile.limits.contains_key(&order.instrument_id())),
+                "working orders outside production profile"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_production_risk(
         &self,
         strategy: StrategyId,
         order: &PreparedOrder,
         snapshot: &crate::accounts::AccountObservation,
+        at: UnixNanos,
         max_age_ns: u64,
-        estimate: Option<&PurchaseCost>,
+        estimate: Option<&PurchaseBudget>,
     ) -> anyhow::Result<()> {
         if self.client.environment() == Environment::Production {
             let risk = self
@@ -1277,7 +1298,47 @@ impl SandboxOrderClient {
                 .as_ref()
                 .context("missing production cash risk profile")?;
             risk.profile
-                .check(strategy, order, snapshot, now(), max_age_ns)?;
+                .check(strategy, order, snapshot, at, max_age_ns)?;
+            let target = self.journal.request_for_client(order.client_order_id());
+            let pending = self.journal.pending();
+            let peers = pending
+                .iter()
+                .copied()
+                .filter(|id| Some(*id) != target)
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                peers.len() < risk.max_working_orders,
+                "production working order limit reached"
+            );
+
+            if !peers.is_empty() {
+                self.journal.verify_working_limits(&pending)?;
+            }
+            let mut buys = HashSet::new();
+
+            for id in peers {
+                let peer = self.journal.order(id).context("missing working order")?;
+                anyhow::ensure!(
+                    peer.instrument() != order.instrument() && peer.uid() != order.uid(),
+                    "production order conflicts with working order"
+                );
+
+                if order.side() == OrderSide::Buy {
+                    risk.profile
+                        .check(strategy, peer, snapshot, at, max_age_ns)?;
+                    if peer.side() == OrderSide::Buy {
+                        buys.insert(id);
+                    }
+                }
+            }
+
+            if let Some(budget) = estimate {
+                anyhow::ensure!(
+                    budget.peers.len() == buys.len()
+                        && budget.peers.iter().all(|cost| buys.remove(&cost.request)),
+                    "working purchase estimates differ from retained orders"
+                );
+            }
             risk.check_cost(order, snapshot, estimate)?;
         }
         Ok(())
@@ -1331,7 +1392,7 @@ impl SandboxOrderClient {
         Ok(())
     }
 
-    pub(crate) async fn verify_cash_buy_cost(
+    async fn verify_cash_buy_cost(
         &self,
         order: &PreparedOrder,
         available: Money,
@@ -1354,15 +1415,44 @@ impl SandboxOrderClient {
         &self,
         order: &PreparedOrder,
         available: Money,
-    ) -> anyhow::Result<Option<PurchaseCost>> {
-        if self.environment() == Environment::Production {
-            return self
-                .verify_cash_buy_cost(order, available)
-                .await?
-                .map(|estimate| PurchaseCost::new(order, &estimate))
-                .transpose();
+    ) -> anyhow::Result<Option<PurchaseBudget>> {
+        if self.environment() == Environment::Sandbox {
+            return Ok(None);
         }
-        Ok(None)
+        let Some(estimate) = self.verify_cash_buy_cost(order, available).await? else {
+            return Ok(None);
+        };
+        let proposed = PurchaseCost::new(order, &estimate)?;
+        let target = self.journal.request_for_client(order.client_order_id());
+        let mut peers = Vec::new();
+
+        for id in self.journal.pending() {
+            if Some(id) == target {
+                continue;
+            }
+            let peer = self.journal.order(id).context("missing working order")?;
+
+            if peer.side() == OrderSide::Buy {
+                let quote = self
+                    .client
+                    .cash_order_estimate(peer, crate::risk::OrderFunding::OwnFunds, peer.lots())
+                    .await?;
+                peers.push(PurchaseCost::new(peer, &quote)?);
+            }
+        }
+        Ok(Some(PurchaseBudget { proposed, peers }))
+    }
+
+    pub(crate) async fn verify_working_buy_cost(
+        &self,
+        order: &PreparedOrder,
+        available: Money,
+    ) -> anyhow::Result<Option<PurchaseBudget>> {
+        if self.environment() == Environment::Sandbox {
+            self.verify_cash_buy_cost(order, available).await?;
+            return Ok(None);
+        }
+        self.verify_production_buy_cost(order, available).await
     }
 
     /// Durably admit a prepared, externally risk-authorized sandbox order, then
@@ -1427,7 +1517,7 @@ impl SandboxOrderClient {
         admission: Option<(
             StrategyId,
             &crate::accounts::AccountObservation,
-            Option<&PurchaseCost>,
+            Option<&PurchaseBudget>,
         )>,
         admitted: F,
     ) -> anyhow::Result<BrokerOrderObservation>
@@ -1444,7 +1534,7 @@ impl SandboxOrderClient {
         if self.client.environment() == Environment::Production {
             let (strategy, snapshot, estimate) =
                 admission.context("missing production admission snapshot")?;
-            self.check_production_risk(strategy, &order, snapshot, max_age_ns, estimate)
+            self.check_production_risk(strategy, &order, snapshot, at, max_age_ns, estimate)
                 .context(crate::production_risk::AdmissionDenied::Risk)?;
         }
         let body = order.request_body()?;
@@ -1514,24 +1604,18 @@ impl SandboxOrderClient {
             crate::risk::check_own_lots(&self.client, &revised, terms.money.currency).await?;
         }
 
+        let mut estimate = None;
+
         if let Some((_, native)) = &working {
-            anyhow::ensure!(
-                self.environment() == Environment::Sandbox,
-                "concurrent replacement requires sandbox"
-            );
             // Only a sale that grows needs new title. A smaller sale is
             // covered by the exact block already verified on this instrument.
             if revised.side() == OrderSide::Sell && revised.lots() <= original.lots() {
                 verify_wallet_balance(&revised, broker, *native)?;
             } else {
                 verify_working_wallet(&revised, broker, *native)?;
-                self.verify_cash_buy_cost(&revised, native.free).await?;
+                estimate = self.verify_working_buy_cost(&revised, native.free).await?;
             }
-        }
-
-        let mut estimate = None;
-
-        if self.client.environment() == Environment::Production {
+        } else if self.client.environment() == Environment::Production {
             use nautilus_model::{
                 enums::OrderSide,
                 types::{Currency, Money},
@@ -1608,6 +1692,7 @@ impl SandboxOrderClient {
             command.strategy_id,
             &revised,
             broker,
+            checked_at,
             max_age_ns,
             estimate.as_ref(),
         )?;
@@ -2048,6 +2133,7 @@ mod tests {
     #[case::peer_cancel(false, true)]
     #[case::lost_peer_ack(false, false)]
     fn concurrent_replacement_preserves_peer_across_reopen(
+        #[values(false, true)] production: bool,
         #[case] confirmed: bool,
         #[case] cancel: bool,
     ) {
@@ -2062,12 +2148,16 @@ mod tests {
 
         use crate::{
             orders::{BrokerOrderStatus, tests::fixture},
-            recovery::{RecoveryFeeEvidence, WorkingAction, tests::working_pair},
+            recovery::{
+                RecoveryFeeEvidence, WorkingAction,
+                tests::{reopen_working, working_account, working_journal, working_pair},
+            },
         };
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("peer.jsonl");
-        let account = AccountId::from("TBANK_SANDBOX-account");
-        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let account = working_account(production);
+        let mut journal = working_journal(&path, production);
+        let anchor = journal.production_instrument();
         let pair = working_pair(&mut journal, confirmed || cancel);
         let mut snapshots = pair.snapshots;
         let verified = pair.instruments;
@@ -2117,8 +2207,7 @@ mod tests {
             .unwrap();
         let request = revised.request_id();
         drop(journal);
-        let owner = SandboxOrderClient::reopen(&path, "account", "test-token".to_owned().into(), 1)
-            .unwrap();
+        let owner = reopen_working(&path, production, snapshots[0].1.strategy_id(), 2);
         let fees = RecoveryFeeEvidence::capture(&pair.cache, account, &snapshots).unwrap();
         let check = |target, command| {
             fees.working_limits(
@@ -2134,7 +2223,7 @@ mod tests {
         assert!(check(peer_id, request).is_err());
         let result = check(target, request);
         drop(owner);
-        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
 
         if !confirmed {
             assert!(result.is_err());
@@ -2148,7 +2237,7 @@ mod tests {
         );
         journal.admit_replace(target, revised).unwrap();
         drop(journal);
-        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
         assert_eq!(journal.unconfirmed_replacement(), Some(request));
         let mut old = journal.latest(target).unwrap().clone();
         old.status = BrokerOrderStatus::Cancelled;
@@ -2189,7 +2278,7 @@ mod tests {
         journal.observe(replacement).unwrap();
         journal.confirm_replace(request).unwrap();
         drop(journal);
-        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        let journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
         assert_eq!(
             journal.pending().into_iter().collect::<HashSet<_>>(),
             HashSet::from([peer_id, request])

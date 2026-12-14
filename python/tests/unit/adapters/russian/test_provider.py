@@ -498,6 +498,38 @@ def test_production_exposure_requires_valid_limits_and_profile(
     assert not path.exists()
 
 
+@pytest.mark.parametrize(
+    ("capacity", "message"),
+    [
+        (0, "invalid production working order limit"),
+        (128, "invalid production working order limit"),
+        (2, "multiple production orders require exposure limits"),
+    ],
+)
+def test_production_working_orders_require_bounded_capacity_and_exposure(
+    tmp_path: Path,
+    capacity: int,
+    message: str,
+) -> None:
+    """
+    Reject unsupported capacity before contacting T-Bank.
+    """
+    from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfig
+
+    path = tmp_path / "orders.journal"
+    with pytest.raises(ValueError, match=message):
+        TBankProductionExecutionClientConfig.verify(
+            "test",
+            "test-token",
+            path,
+            [],
+            "[]",
+            [InstrumentId.from_str("TEST.MOEX")],
+            max_working_orders=capacity,
+        )
+    assert not path.exists()
+
+
 class _CashBracket(Strategy):
     equity: Equity
     execution_client: ClientId

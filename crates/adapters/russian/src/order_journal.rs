@@ -1386,7 +1386,7 @@ impl OrderJournal {
     /// replacement is recorded only after the original inventory passes.
     pub(crate) fn verify_working_limits(&self, pending: &[UUID4]) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.production_instrument.is_none() && self.unconfirmed_replacement.is_none(),
+            self.unconfirmed_replacement.is_none(),
             "concurrent cash admission unavailable"
         );
         let mut instruments = HashSet::new();
@@ -1536,6 +1536,19 @@ impl OrderJournal {
                             && order.instruction() == crate::orders::OrderInstruction::LimitDay,
                         "production order falls outside the verified journal scope"
                     );
+                    let pending = self.pending();
+
+                    if !pending.is_empty() {
+                        self.verify_working_limits(&pending)?;
+                        anyhow::ensure!(
+                            order.release_submission().is_none()
+                                && pending.iter().all(|id| self
+                                    .order(*id)
+                                    .is_some_and(|peer| peer.instrument() != order.instrument()
+                                        && peer.uid() != order.uid())),
+                            "production order conflicts with working order"
+                        );
+                    }
                 }
                 anyhow::ensure!(
                     !self.entries.contains_key(&order.request_id())

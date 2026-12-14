@@ -838,6 +838,30 @@ impl RecoveryFeeEvidence {
         Ok(())
     }
 
+    /// Return whether a manual account query must reconcile an encumbered wallet.
+    pub(crate) fn verify_cash_query(
+        &self,
+        owner: &crate::execution::SandboxOrderClient,
+        account: AccountId,
+        trader: TraderId,
+        snapshots: &[(UUID4, OrderAny)],
+        verified: &[crate::provider::VerifiedInstrument],
+    ) -> anyhow::Result<bool> {
+        let journal = owner.journal();
+        anyhow::ensure!(
+            journal.unconfirmed_replacement().is_none(),
+            "replacement outcome unresolved"
+        );
+
+        if journal.pending().is_empty() {
+            self.verify_applied(journal, account, trader, snapshots)?;
+            Ok(false)
+        } else {
+            self.verify_active_snapshots(owner, account, trader, snapshots, verified, None)?;
+            Ok(true)
+        }
+    }
+
     pub(crate) fn working_limits(
         &self,
         owner: &crate::execution::SandboxOrderClient,
@@ -873,11 +897,11 @@ impl RecoveryFeeEvidence {
         };
         // Leave room for the durable successor while its outcome is unknown.
         anyhow::ensure!(
-            owner.environment() == crate::tbank::Environment::Sandbox
-                && pending.len() < crate::automatic_recovery::MAX_PENDING_ORDERS,
+            pending.len() < crate::automatic_recovery::MAX_PENDING_ORDERS,
             "concurrent cash admission unavailable"
         );
         journal.verify_working_limits(&pending)?;
+        owner.verify_working_scope(&pending, snapshots, update.is_some())?;
         self.verify_active_snapshots(owner, account, trader, snapshots, verified, update)?;
         let working: HashSet<_> = pending.into_iter().collect();
         anyhow::ensure!(
@@ -1443,6 +1467,98 @@ pub(crate) mod tests {
         pub instruments: [crate::provider::VerifiedInstrument; 2],
     }
 
+    pub(crate) fn working_account(production: bool) -> AccountId {
+        if production {
+            AccountId::from("TBANK_PRODUCTION-account")
+        } else {
+            AccountId::from("TBANK_SANDBOX-account")
+        }
+    }
+
+    pub(crate) fn working_journal(path: &std::path::Path, production: bool) -> OrderJournal {
+        let first = InstrumentId::from("TEST.MOEX");
+        let mut journal =
+            OrderJournal::create_scoped(path, "account", production.then_some(first)).unwrap();
+
+        if production {
+            journal
+                .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                    bond_coupons: vec![],
+                    account: "account".into(),
+                    opened_at: 1.into(),
+                    as_of: 10.into(),
+                    cash_nanos: 5_000_000_000_000,
+                    positions: HashMap::new(),
+                    executions: vec![],
+                    orders: HashMap::new(),
+                })
+                .unwrap();
+            journal
+                .extend_production_scope(&HashSet::from([
+                    first,
+                    InstrumentId::from("SECOND.MOEX"),
+                    InstrumentId::from("NEXT.MOEX"),
+                ]))
+                .unwrap();
+        }
+        journal
+    }
+
+    pub(crate) fn reopen_working(
+        path: &std::path::Path,
+        production: bool,
+        strategy_id: StrategyId,
+        capacity: usize,
+    ) -> crate::execution::SandboxOrderClient {
+        use crate::{
+            execution::SandboxOrderClient,
+            production_risk::{
+                CashExposureLimits, CashPositionLimits, ProductionAdmissionRisk, ProductionCashRisk,
+            },
+        };
+        let token = "test-token".to_owned().into();
+
+        if !production {
+            return SandboxOrderClient::reopen(path, "account", token, 1).unwrap();
+        }
+        let profile = ProductionCashRisk {
+            broker_account: "account".into(),
+            strategy_id,
+            day_start_secs: 21 * 3600,
+            opening_equity_rub_nanos: 5_000_000_000_000,
+            max_daily_loss_rub_nanos: 5_000_000_000,
+            limits: ["TEST.MOEX", "SECOND.MOEX", "NEXT.MOEX"]
+                .into_iter()
+                .map(|symbol| {
+                    (
+                        InstrumentId::from(symbol),
+                        CashPositionLimits {
+                            max_order_units: 20,
+                            max_position_units: 20,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let risk = ProductionAdmissionRisk {
+            profile,
+            exposure: Some(CashExposureLimits {
+                max_purchase_rub_nanos: 2_010_000_000_000,
+                max_gross_exposure_rub_nanos: 4_010_000_000_000,
+            }),
+            max_working_orders: capacity,
+        };
+        SandboxOrderClient::reopen_production(
+            path,
+            "account",
+            token,
+            1,
+            InstrumentId::from("TEST.MOEX"),
+            Some(risk),
+        )
+        .unwrap()
+    }
+
     pub(crate) fn working_pair(journal: &mut OrderJournal, acknowledged: bool) -> WorkingPair {
         use nautilus_model::orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs};
         use rust_decimal::Decimal;
@@ -1452,7 +1568,7 @@ pub(crate) mod tests {
             tests::{fixture, prepared},
         };
 
-        let account = AccountId::from("TBANK_SANDBOX-account");
+        let account = working_account(journal.production_instrument().is_some());
         let trader = TraderId::from("TRADER-001");
         let (first, _) = fixture();
         let (mut second, mut terms) = fixture();
@@ -1535,14 +1651,15 @@ pub(crate) mod tests {
     #[case::lost_ack(false, false)]
     #[case::pending_cancel(true, true)]
     fn working_limits_require_all_native_acceptances_after_restart(
+        #[values(false, true)] production: bool,
         #[case] acknowledged: bool,
         #[case] cancel: bool,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("working.jsonl");
-        let account = AccountId::from("TBANK_SANDBOX-account");
+        let account = working_account(production);
         let trader = TraderId::from("TRADER-001");
-        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let mut journal = working_journal(&path, production);
         let client = ClientId::from("TBANK");
         let WorkingPair {
             cache,
@@ -1556,13 +1673,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
         drop(journal);
-        let owner = crate::execution::SandboxOrderClient::reopen(
-            &path,
-            "account",
-            "test-token".to_owned().into(),
-            1,
-        )
-        .unwrap();
+        let owner = reopen_working(&path, production, snapshots[0].1.strategy_id(), 3);
         let evidence = RecoveryFeeEvidence::capture(&cache, account, &snapshots).unwrap();
         let check = |orders: &[(UUID4, OrderAny)], next| {
             evidence.working_limits(
@@ -1580,7 +1691,17 @@ pub(crate) mod tests {
         assert!(check(&[snapshots[0].clone(), snapshots[0].clone()], next).is_err());
         let result = check(&snapshots, next);
 
+        let query = |orders: &[(UUID4, OrderAny)]| {
+            evidence.verify_cash_query(&owner, account, trader, orders, &instruments)
+        };
+        assert!(query(&snapshots[..1]).is_err());
+
+        if !acknowledged {
+            assert!(query(&snapshots).is_err());
+        }
+
         if acknowledged && !cancel {
+            assert!(query(&snapshots).unwrap());
             assert_eq!(
                 result.unwrap(),
                 snapshots.iter().map(|(id, _)| id.to_string()).collect()
