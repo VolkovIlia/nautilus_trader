@@ -63,6 +63,8 @@ use crate::{
     tbank::{Environment, TBankClient},
 };
 
+mod submission;
+
 // A failed submission may still have reached the broker. Keep the
 // original request fenced until the node has applied a fresh broker cut.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,7 +118,8 @@ pub(crate) struct ClassExecutionClient {
     dispatches: Dispatches,
     commands: Arc<tokio::sync::Mutex<()>>,
     queries: ClassQueries,
-    submission: RefCell<Weak<SubmitOrder>>,
+    submissions: RefCell<Vec<Weak<SubmitOrder>>>,
+    list_sync: submission::ListSync,
     cancellations: ClassCancellations,
     connected: bool,
     derivative_recovery: bool,
@@ -252,7 +255,8 @@ impl ClassExecutionClient {
             dispatches: Dispatches::default(),
             commands: Arc::default(),
             queries: ClassQueries::default(),
-            submission: RefCell::default(),
+            submissions: RefCell::default(),
+            list_sync: submission::ListSync::default(),
             cancellations: ClassCancellations::default(),
             connected: false,
             derivative_recovery,
@@ -338,6 +342,7 @@ impl ClassExecutionClient {
             commands: Arc::clone(&self.commands),
             requested_at: Rc::clone(&self.requested_at),
             bond_reference: Arc::clone(&self.bond_reference),
+            list_sync: self.list_sync.clone(),
             spawner: self.tasks.spawner()?,
             sender: try_get_exec_event_sender().context("missing execution sender")?,
             next: Cell::new(0),
@@ -510,6 +515,15 @@ fn verify_class_reductions(
             "retained class reduction flag differs from cache"
         );
 
+        if let Some(event) = submission::list_event(intent, &order)? {
+            anyhow::ensure!(
+                event.trader_id == trader
+                    && event.account_id == account
+                    && cache.client_id(&id) == Some(&client),
+                "retained list leg ownership differs from cache"
+            );
+        }
+
         if let Some((strategy, target)) = intent.reduction {
             anyhow::ensure!(
                 order.trader_id() == trader
@@ -554,6 +568,12 @@ fn verify_class_working_orders(
             let request = journal
                 .request_for_client(id)
                 .context("missing class recovery request")?;
+
+            if order.status() == OrderStatus::Initialized {
+                let event = submission::retained_leg(journal, &order, report)?
+                    .context("missing list leg submission")?;
+                order.apply(OrderEventAny::Submitted(event))?;
+            }
 
             if journal.replacement_target(request).is_some() {
                 anyhow::ensure!(
@@ -739,6 +759,7 @@ struct LifecyclePoll {
     commands: Arc<tokio::sync::Mutex<()>>,
     requested_at: Rc<Cell<Option<UnixNanos>>>,
     bond_reference: Arc<RwLock<VerifiedInstrument>>,
+    list_sync: submission::ListSync,
     spawner: TaskSpawner,
     sender: EventSender<ExecutionEvent>,
     next: Cell<u64>,
@@ -774,6 +795,13 @@ impl LifecyclePoll {
         let admission = self.admission.state();
         if matches!(admission, ClassAdmission::Offline | ClassAdmission::Halted)
             || self.spawner.cancellation_token().is_cancelled()
+        {
+            return Ok(());
+        }
+
+        if self
+            .list_sync
+            .answer(&self.cache, self.client_id, self.account)?
         {
             return Ok(());
         }
@@ -1060,7 +1088,10 @@ impl ExecutionClient for ClassExecutionClient {
             .map(|account| account.cloned())
     }
     fn is_order_command_active(&self, order: &OrderAny) -> bool {
-        submission_owns_order(&self.submission.borrow(), self.account, order)
+        self.submissions
+            .borrow()
+            .iter()
+            .any(|held| submission_owns_order(held, self.account, order))
             || self.dispatches.covers_query(self.account, order)
     }
 
@@ -1131,6 +1162,14 @@ impl ExecutionClient for ClassExecutionClient {
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderSubmitted>> {
         self.owner.try_lock()?.retained_release_submission(report)
+    }
+
+    fn retained_list_submission(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        submission::retained_leg(self.owner.try_lock()?.journal(), order, report)
     }
 
     fn order_clock_lag_tolerance_ns(&self) -> u64 {
@@ -1462,216 +1501,17 @@ impl ExecutionClient for ClassExecutionClient {
             .transition(ClassAdmission::Offline, ClassAdmission::Ready);
         Ok(Some(status))
     }
-    fn submit_order(&self, mut cmd: SubmitOrder) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.derivative_recovery,
-            "derivative recovery is read-only"
-        );
-        let command = reserve_command(&self.commands)?;
-        anyhow::ensure!(
-            self.admission.state() == ClassAdmission::Ready,
-            "class command lane unavailable"
-        );
-        anyhow::ensure!(
-            cmd.trader_id == self.trader
-                && cmd.instrument_id == self.scope.instrument()
-                && cmd.client_id.is_none_or(|id| id == self.id),
-            "class command scope mismatch"
-        );
-        let cache = self.cache.try_borrow()?;
-        self.interrupted_releases
-            .require_clear(&cache, self.account)?;
-        let account = cache
-            .account(&self.account)
-            .context("native class account missing")?;
-        let order = cache.try_order_owned(&cmd.client_order_id)?;
-        anyhow::ensure!(
-            cache.client_id(&cmd.client_order_id) == Some(&self.id)
-                && order.instrument_id() == cmd.instrument_id
-                && order.trader_id() == cmd.trader_id
-                && order.strategy_id() == cmd.strategy_id
-                && order.quantity() == cmd.order_init.quantity
-                && order.price() == cmd.order_init.price
-                && order.order_side() == cmd.order_init.order_side
-                && order.time_in_force() == cmd.order_init.time_in_force
-                && order.order_type() == cmd.order_init.order_type
-                && order.account_id().is_none_or(|id| id == self.account)
-                && order.is_reduce_only() == cmd.order_init.reduce_only
-                && !order.is_post_only()
-                && !order.is_quote_quantity(),
-            "native class order differs from command"
-        );
-        let release_id = crate::orders::resolve_local_release(
-            &mut cmd,
-            &order,
-            &cache,
-            self.id,
-            self.client.environment(),
-        )?;
-        let mut peers = Vec::new();
-
-        for peer in cache.orders_open_refs(None, None, None, Some(&self.account), None) {
-            let peer_id = peer.client_order_id();
-            anyhow::ensure!(
-                cache.client_id(&peer_id) == Some(&self.id)
-                    && peer.strategy_id() == cmd.strategy_id
-                    && matches!(
-                        peer.status(),
-                        OrderStatus::Accepted | OrderStatus::PartiallyFilled
-                    ),
-                "class peer outside stable native strategy inventory"
-            );
-            peers.push(cache.try_order_owned(&peer_id)?);
-        }
-        let entry = resolve_class_target(&mut cmd, &order, &cache, self.id, self.account, &peers)?;
-        anyhow::ensure!(
-            peers.is_empty() || (entry.is_none() && release_id.is_none()),
-            "linked class order requires exclusive admission"
-        );
-        let native_cash = account.balances();
-        let native_state = account
-            .last_event()
-            .context("missing native account state")?;
-        let positions = cache.positions(None, None, None, Some(&self.account), None);
-        anyhow::ensure!(
-            positions
-                .iter()
-                .all(|p| p.trader_id == self.trader && p.instrument_id == self.scope.instrument()),
-            "unscoped native class position"
-        );
-        let native_units: Decimal = positions.iter().map(|p| p.signed_qty).sum();
-        drop(positions);
-        drop(account);
-        drop(cache);
-        let sender = try_get_exec_event_sender().context("missing execution sender")?;
-        let client = self.client.clone();
-        let scope = self.scope.clone();
-        let owner = Arc::clone(&self.owner);
-        let admission = Arc::clone(&self.admission);
-        let account = self.account;
-        let id = self.id;
-
-        let bond_reference = Arc::clone(&self.bond_reference);
-        let cmd = Arc::new(cmd);
-        *self.submission.borrow_mut() = Arc::downgrade(&cmd);
-
-        self.tasks.spawn(async move {
-            let _command = command;
-            let mut owner = owner.lock().await;
-            let prepared = async {
-                let cut = scope.reconcile(&client, &mut owner, account).await?;
-                cut.verify_evidence(&native_state)?;
-                anyhow::ensure!(
-                    cut.units == native_units
-                        && cut.balances.len() == native_cash.len()
-                        && cut
-                            .balances
-                            .iter()
-                            .all(|balance| native_cash.get(&balance.currency) == Some(balance)),
-                    "native custody or wallets changed before class submission"
-                );
-
-                if let Some(entry) = &entry {
-                    verify_class_entry(entry, &cut.orders)?;
-                }
-                let (mut order, verified) = prepare(
-                    &client,
-                    &mut owner,
-                    &scope,
-                    &cmd,
-                    &cut,
-                    &peers,
-                    release_id.is_some(),
-                )
-                .await?;
-
-                retain_bond_reference(&bond_reference, &verified)?;
-
-                if let Some(entry) = entry {
-                    order.reduction = Some((
-                        entry.strategy_id(),
-                        entry
-                            .position_id()
-                            .context("missing class reduction target")?,
-                    ));
-                }
-                Ok::<_, anyhow::Error>(order)
-            }
-            .await;
-            let deny = || {
-                let at = clock();
-                let event = OrderDenied::new(
-                    cmd.trader_id,
-                    cmd.strategy_id,
-                    cmd.instrument_id,
-                    cmd.client_order_id,
-                    "T-Bank class admission refused".into(),
-                    UUID4::new(),
-                    at,
-                    at,
-                );
-                send(&sender, ExecutionEvent::Order(OrderEventAny::Denied(event)))
-            };
-            let mut order = match prepared {
-                Ok(order) => order,
-                Err(e) => {
-                    log::warn!("T-Bank class admission withheld: {e:#}");
-
-                    if let Err(delivery_error) = deny() {
-                        admission.transition(ClassAdmission::Ready, ClassAdmission::Halted);
-                        log::warn!("T-Bank class denial delivery failed: {delivery_error:#}");
-                    }
-                    return;
-                }
-            };
-            let request = order.request_id();
-            let submitted = order.submission_event(&cmd, account, release_id, clock());
-            let result = async {
-                if let Err(e) = owner
-                    .submit_after_admission(order, scope.max_age_ns, None, || {
-                        send(
-                            &sender,
-                            ExecutionEvent::Order(OrderEventAny::Submitted(submitted)),
-                        )
-                    })
-                    .await
-                {
-                    if e.is::<crate::production_risk::AdmissionDenied>() {
-                        return deny();
-                    }
-                    log::warn!("T-Bank class submission needs recovery: {e:#}");
-                }
-                publish_order(
-                    &client,
-                    &mut owner,
-                    &scope,
-                    account,
-                    id,
-                    ClassPublication::Submit(request, native_units),
-                    &sender,
-                )
-                .await
-            }
-            .await;
-
-            if let Err(e) = result {
-                let next =
-                    if owner.journal().request_for_client(cmd.client_order_id) == Some(request) {
-                        ClassAdmission::Recovering(request)
-                    } else {
-                        ClassAdmission::Halted
-                    };
-                admission.transition(ClassAdmission::Ready, next);
-                log::warn!("T-Bank class execution requires reconciliation: {e:#}");
-            }
-        })?;
-        Ok(())
+    fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+        self.submit_commands(vec![cmd], false)
     }
-    fn submit_order_list(&self, _: SubmitOrderList) -> anyhow::Result<()> {
-        // ExecutionEngine denies each order on error. Returning success would
-        // mark the entire list as dispatched without a broker submission.
-        anyhow::bail!("T-Bank direct order list submission is unsupported")
+
+    fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
+        let commands = self
+            .list_commands(&cmd)
+            .context("T-Bank direct order list admission failed")?;
+        self.submit_commands(commands, true)
     }
+
     fn query_account(&self, cmd: QueryAccount) -> anyhow::Result<()> {
         self.check_report_scope(None)?;
         anyhow::ensure!(
@@ -1706,7 +1546,12 @@ impl ExecutionClient for ClassExecutionClient {
             "class query cache identity mismatch"
         );
 
-        if submission_covers_query(&self.submission.borrow(), self.account, &cmd, &cached) {
+        if self
+            .submissions
+            .borrow()
+            .iter()
+            .any(|held| submission_covers_query(held, self.account, &cmd, &cached))
+        {
             return Ok(());
         }
         anyhow::ensure!(

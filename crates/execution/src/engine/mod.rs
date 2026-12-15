@@ -1394,22 +1394,36 @@ impl ExecutionEngine {
                     .order(&id)
                     .ok_or_else(|| anyhow::anyhow!("missing native retained order {id}"))?;
                 let mut restored;
-                let order = if order.status() == OrderStatus::Released {
-                    let OrderEventAny::Released(release) = order.last_event() else {
-                        anyhow::bail!("missing local release for {id}");
+                let order = if order.status() == OrderStatus::Released
+                    || (order.status() == OrderStatus::Initialized
+                        && order.order_list_id().is_some())
+                {
+                    let (cause, retained) = match order.last_event() {
+                        OrderEventAny::Released(release) => (
+                            release.event_id,
+                            client.client.retained_release_submission(report)?,
+                        ),
+                        OrderEventAny::Initialized(init)
+                            if order.events_ref().len() == 1
+                                && order.contingency_type().is_none()
+                                && order.parent_order_id().is_none()
+                                && order.linked_order_ids().is_none_or(<[_]>::is_empty) =>
+                        {
+                            (
+                                init.event_id,
+                                client.client.retained_list_submission(&order, report)?,
+                            )
+                        }
+                        _ => anyhow::bail!("missing local submission source for {id}"),
                     };
-                    let submission = client
-                        .client
-                        .retained_release_submission(report)?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("missing retained release submission for {id}")
-                        })?;
+                    let submission = retained
+                        .ok_or_else(|| anyhow::anyhow!("missing retained submission for {id}"))?;
                     anyhow::ensure!(
                         order.account_id().is_none()
                             && order.venue_order_id().is_none()
                             && order.filled_qty().is_zero()
                             && order.emulation_trigger().is_none()
-                            && submission.causation_id == Some(release.event_id)
+                            && submission.causation_id == Some(cause)
                             && submission.trader_id == order.trader_id()
                             && submission.strategy_id == order.strategy_id()
                             && submission.instrument_id == order.instrument_id()
@@ -1422,7 +1436,7 @@ impl ExecutionEngine {
                                 .as_u64()
                                 .saturating_sub(report.ts_accepted.as_u64())
                                 <= client.client.order_clock_lag_tolerance_ns(),
-                        "invalid retained release submission for {id}"
+                        "invalid retained submission for {id}"
                     );
                     let event = OrderEventAny::Submitted(submission);
                     restored = order.cloned();

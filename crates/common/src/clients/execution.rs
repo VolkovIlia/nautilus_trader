@@ -609,6 +609,19 @@ pub trait ExecutionClient {
         Ok(None)
     }
 
+    /// Returns the journaled submission of an initialized independent list leg.
+    /// The client must verify native membership and the refreshed broker report.
+    ///
+    /// # Errors
+    /// Returns an error if the retained submission conflicts with either source.
+    fn retained_list_submission(
+        &self,
+        _order: &OrderAny,
+        _report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        Ok(None)
+    }
+
     /// Returns the maximum lag of broker order timestamps behind local submission receipts.
     fn order_clock_lag_tolerance_ns(&self) -> u64 {
         0

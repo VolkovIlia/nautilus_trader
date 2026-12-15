@@ -1234,10 +1234,29 @@ orders are outside this direct mixed replay route.
 
 ### Direct order lists at T-Bank
 
-The T-Bank clients reject direct `SubmitOrderList` commands before dispatch.
-`ExecutionEngine` denies each eligible order so the strategy can observe
-the refusal. No leg is sent to T-Bank. Locally emulated groups follow the
-separate release checks below and reach the client as individual orders.
+Use the standard `Strategy.submit_order_list` API to send independent DAY
+limits through the single-instrument sandbox class client for futures,
+options, currencies and metals. All orders must use the same strategy,
+instrument and side. Use the same execution client for the whole list.
+Omit the position target and algorithm. The cash client, production
+routes and bonds continue to reject direct lists. Locally emulated
+groups follow the separate release checks below.
+
+Submission is sequential. The client verifies list membership and checks
+the order instructions before sending the first request. Each order has
+its own broker request ID. The next order waits for the node to apply
+the previous acceptance or fill and checks the account and working orders
+against a fresh broker observation. This uses the five-second lifecycle
+poll. The list must still be within the configured observation age at
+admission of each leg.
+
+A list can have a partially submitted result. A failure stops subsequent
+dispatch and produces denials for unsent orders. An uncertain request
+stays under reconciliation. Already accepted orders remain active and
+can be canceled separately. On restart the client verifies journaled
+list submissions against broker reports and native initialization events.
+It never resends an interrupted list. An unsent leg can remain initialized
+after a crash. Check the original list and broker inventory before retrying.
 
 ### Local OCO pairs in sandbox
 

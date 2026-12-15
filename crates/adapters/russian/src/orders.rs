@@ -18,7 +18,9 @@ use nautilus_model::{
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{OrderEventAny, OrderSubmitted},
     financial::{DatedTerms, ExactMoney, QuoteConvention},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId},
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
+    },
     orders::{Order, OrderAny},
     types::Currency,
 };
@@ -366,6 +368,8 @@ pub struct PreparedOrder {
     futures_tick: Option<Box<FuturesTick>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release_submission: Option<Box<OrderSubmitted>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    list_submission: Option<Box<(OrderListId, OrderSubmitted)>>,
     // Local routing proof only. T-Bank has no reduce-only wire field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reduction: Option<(StrategyId, PositionId)>,
@@ -546,6 +550,7 @@ impl PreparedOrder {
                 .then(|| FuturesTick::from_terms(terms).map(Box::new))
                 .transpose()?,
             release_submission: None,
+            list_submission: None,
             reduction: None,
         };
         result.validate()?;
@@ -642,6 +647,22 @@ impl PreparedOrder {
             "invalid retained cash reduction"
         );
 
+        if let Some(submission) = &self.list_submission {
+            let event = &submission.1;
+            anyhow::ensure!(
+                self.release_submission.is_none()
+                    && self.reduction.is_none()
+                    && self.instruction == OrderInstruction::LimitDay
+                    && event.account_id == Environment::Sandbox.account_id(&self.account)?
+                    && event.client_order_id == self.client_order_id
+                    && event.instrument_id == self.instrument
+                    && event.ts_event == event.ts_init
+                    && event.ts_event >= self.prepared_at
+                    && event.causation_id.is_some_and(|id| id != event.event_id),
+                "invalid retained list submission"
+            );
+        }
+
         if let Some(event) = &self.release_submission {
             anyhow::ensure!(
                 event.client_order_id == self.client_order_id
@@ -703,9 +724,21 @@ impl PreparedOrder {
             at,
             at,
         );
+
+        if release_id.is_none()
+            && let Some(list_id) = command.order_init.order_list_id
+        {
+            event.causation_id = Some(command.order_init.event_id);
+            self.list_submission = Some(Box::new((list_id, event)));
+            return event;
+        }
         event.causation_id = release_id;
         self.release_submission = release_id.map(|_| Box::new(event));
         event
+    }
+
+    pub(crate) fn list_submission(&self) -> Option<(OrderListId, OrderSubmitted)> {
+        self.list_submission.as_deref().copied()
     }
 
     pub(crate) fn release_submission(&self) -> Option<OrderSubmitted> {
