@@ -35,8 +35,12 @@ from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
+from nautilus_trader.backtest import BacktestDataConfig
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
+from nautilus_trader.backtest import BacktestNode
+from nautilus_trader.backtest import BacktestRunConfig
+from nautilus_trader.backtest import BacktestVenueConfig
 from nautilus_trader.common import Environment
 from nautilus_trader.common import netting_position_id
 from nautilus_trader.core import UUID4
@@ -49,6 +53,7 @@ from nautilus_trader.model import AccountType
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import Bond
+from nautilus_trader.model import BookType
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import Commodity
@@ -59,6 +64,7 @@ from nautilus_trader.model import Equity
 from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Money
+from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import OrderAccepted
 from nautilus_trader.model import OrderEmulated
@@ -78,6 +84,7 @@ from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import TriggerType
+from nautilus_trader.persistence import DataCatalogConfig
 from nautilus_trader.persistence import ParquetDataCatalog
 from nautilus_trader.trading import Strategy
 from nautilus_trader.trading import StrategyConfig
@@ -495,6 +502,162 @@ def _check_futures_margin(future: FuturesContract, side: OrderSide) -> None:
         engine.dispose()
 
 
+def _future_listing(asset_type: str, underlying: str) -> dict:
+    row: dict = SHARE.copy()
+    del row["shareType"]
+    row.update(
+        ticker="TESTF",
+        classCode="SPBFUT",
+        lot=1,
+        isin="",
+        assetType=asset_type,
+        basicAsset=underlying,
+        basicAssetSize={"units": "100"},
+        futuresType="DELIVERY_TYPE_PHYSICAL_DELIVERY",
+        firstTradeDate="1970-01-01T00:00:00.000000001Z",
+        expirationDate="1971-01-01T00:00:00Z",
+        minPriceIncrementAmount={"nano": 10_000_000},
+        initialMarginOnBuy={"currency": "rub", "units": "10", "nano": 1_000_000},
+        initialMarginOnSell={"currency": "rub", "units": "15"},
+    )
+    return row
+
+
+class _MarginHistoryProbe(Strategy):
+    instrument_id: InstrumentId
+    observations: list[tuple[int, int, Decimal]]
+    balances: list[tuple[int, Decimal, Decimal]]
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.instrument_id)
+        self._observe(0)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        self._observe(quote.ts_init)
+        if quote.ts_init == 200:
+            self.submit_order(
+                self.order_factory.limit(
+                    self.instrument_id,
+                    OrderSide.BUY,
+                    Quantity.from_int(2),
+                    Price.from_str("20.00"),
+                    time_in_force=TimeInForce.DAY,
+                ),
+            )
+        elif self.observations[0][1] == 101:
+            account = self.cache.account_for_venue(self.instrument_id.venue)
+            self.balances.append(
+                (
+                    quote.ts_init,
+                    account.initial_margin(self.instrument_id).as_decimal(),
+                    account.balance_free().as_decimal(),
+                ),
+            )
+
+    def _observe(self, ts: int) -> None:
+        contract = self.cache.instrument(self.instrument_id)
+        assert isinstance(contract, FuturesContract)
+        buy = contract.info["nautilus.futures_margin_per_lot.v1"]["buy"]
+        self.observations.append((ts, contract.ts_init, Decimal(buy)))
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("start", [None, 50, 150, 500, 550])
+def test_backtest_node_replays_futures_margin(
+    tmp_path: Path,
+    start: int | None,
+    chunk_size: int | None,
+) -> None:
+    """
+    Expose the last known margin at startup and subsequent revisions on time.
+    """
+    row = _future_listing("TYPE_SECURITY", "SBER")
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["future", row]]), 100)
+    instrument_id = provider.mappings[0][0]
+    size = Quantity.from_int(1)
+
+    def quote(ts: int) -> QuoteTick:
+        return QuoteTick(
+            instrument_id,
+            Price.from_str("100.00"),
+            Price.from_str("100.01"),
+            size,
+            size,
+            ts,
+            ts,
+        )
+
+    first = provider.load_futures_reference(json.dumps({"instrument": row}), 101, quote(101))
+    row["initialMarginOnBuy"]["units"] = "25"
+    next_contract = provider.load_futures_reference(
+        json.dumps({"instrument": row}),
+        500,
+        quote(500),
+    )
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([first, next_contract])
+    catalog.write_quotes([quote(ts) for ts in (200, 400, 600, 700)])
+
+    venue = BacktestVenueConfig(
+        name="MOEX",
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        book_type=BookType.L1_MBP,
+        base_currency=Currency.from_str("RUB"),
+        starting_balances=["1000 RUB"],
+        fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+    )
+
+    config = BacktestRunConfig(
+        venues=[venue],
+        data=[
+            BacktestDataConfig(
+                data_type=kind,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=instrument_id,
+            )
+            for kind in (NautilusDataType.QuoteTick, NautilusDataType.Instrument)
+        ],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        start=start,
+        end=800,
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+    try:
+        if start is None:
+            with pytest.raises(RuntimeError, match="require a bounded run start"):
+                node.build()
+            return
+
+        if start < 101:
+            with pytest.raises(RuntimeError, match="no instrument definition available"):
+                node.build()
+            return
+        node.build()
+        probe = _MarginHistoryProbe(StrategyConfig())
+        probe.instrument_id = instrument_id
+        probe.observations = []
+        probe.balances = []
+        node.add_strategy(config.id, probe)
+        assert len(node.run()) == 1
+        old = (101, Decimal("10.001"))
+        new = (500, Decimal("25.001"))
+        expected = [(0, *old), (200, *old), (400, *old)] if start < 500 else [(0, *new)]
+        assert probe.observations == [*expected, (600, *new), (700, *new)]
+        if start < 500:
+            assert probe.balances == [
+                (400, Decimal("20.002"), Decimal("979.998")),
+                (600, Decimal("50.002"), Decimal("949.998")),
+                (700, Decimal("50.002"), Decimal("949.998")),
+            ]
+    finally:
+        node.dispose()
+
+
 @pytest.mark.parametrize(
     ("asset_type", "underlying"),
     [
@@ -516,23 +679,7 @@ def test_archived_future_requires_matching_quote_and_both_margin_sides(
     """
     Reconstruct a futures definition without introducing current prices or margin.
     """
-    row: dict = SHARE.copy()
-    del row["shareType"]
-    row.update(
-        ticker="TESTF",
-        classCode="SPBFUT",
-        lot=1,
-        isin="",
-        assetType=asset_type,
-        basicAsset=underlying,
-        basicAssetSize={"units": "100"},
-        futuresType="DELIVERY_TYPE_PHYSICAL_DELIVERY",
-        firstTradeDate="1970-01-01T00:00:00.000000001Z",
-        expirationDate="1971-01-01T00:00:00Z",
-        minPriceIncrementAmount={"nano": 10_000_000},
-        initialMarginOnBuy={"currency": "rub", "units": "10", "nano": 1_000_000},
-        initialMarginOnSell={"currency": "rub", "units": "15"},
-    )
+    row = _future_listing(asset_type, underlying)
     provider = TBankInstrumentProvider.from_listings(json.dumps([["future", row]]), 100)
     instrument_id = provider.mappings[0][0]
     size = Quantity.from_int(1)

@@ -52,8 +52,9 @@ use nautilus_execution::{
 };
 use nautilus_model::{
     accounts::{
-        Account, AccountAny, MarginAccount, margin::OptionVariation,
-        margin_model::MarginModelHandle,
+        Account, AccountAny, MarginAccount,
+        margin::OptionVariation,
+        margin_model::{FUTURES_MARGIN_PER_LOT, MarginModelHandle},
     },
     data::{
         Bar, BarType, Data, FundingRateUpdate, InstrumentClose, InstrumentStatus, MarkPriceUpdate,
@@ -78,7 +79,7 @@ use nautilus_model::{
         fixed::{check_float_precision, fixed_i128_to_f64},
     },
 };
-use nautilus_portfolio::portfolio::Portfolio;
+use nautilus_portfolio::{manager::AccountsManager, portfolio::Portfolio};
 use ruint::aliases::U256;
 use rust_decimal::Decimal;
 use ustr::Ustr;
@@ -730,11 +731,17 @@ impl SimulatedExchange {
                 );
             }
 
+            let updated_account =
+                revised_futures_reservation(&self.cache, &self.clock, previous, instrument)?;
             self.cache.borrow_mut().add_instrument(instrument.clone())?;
             self.initial_instruments
                 .entry(instrument_id)
                 .or_insert_with(|| engine.instrument.clone());
             engine.update_instrument(instrument.clone())?;
+
+            if let Some(account) = updated_account {
+                self.cache.borrow_mut().update_account_owned(account)?;
+            }
             self.instruments.insert(instrument_id, instrument.clone());
             let ts_now = self.clock.borrow().timestamp_ns();
 
@@ -3383,10 +3390,61 @@ fn liquidation_bar_types(cache: &Cache) -> AHashMap<InstrumentId, Vec<BarType>> 
     by_instrument
 }
 
+// A resting order can span a change in exchange collateral requirements.
+// Revalue it before exposing the new contract to strategies. Reported
+// reservations remain authoritative for externally managed accounts.
+fn revised_futures_reservation(
+    cache: &Rc<RefCell<Cache>>,
+    clock: &Rc<RefCell<dyn Clock>>,
+    previous: &InstrumentAny,
+    instrument: &InstrumentAny,
+) -> anyhow::Result<Option<AccountAny>> {
+    if !matches!(instrument, InstrumentAny::FuturesContract(_))
+        || ![previous, instrument].iter().any(|contract| {
+            contract
+                .info()
+                .is_some_and(|info| info.contains_key(FUTURES_MARGIN_PER_LOT))
+        })
+    {
+        return Ok(None);
+    }
+
+    let id = instrument.id();
+    let cache_ref = cache.borrow();
+    let orders = cache_ref.orders_open(None, Some(&id), None, None, None);
+
+    if orders.is_empty() {
+        return Ok(None);
+    }
+
+    let account = cache_ref
+        .account_for_venue(&id.venue)
+        .ok_or_else(|| anyhow::anyhow!("No margin account for open orders on {id}"))?;
+
+    if !matches!(&*account, AccountAny::Margin(_)) || !account.calculated_account_state() {
+        return Ok(None);
+    }
+
+    anyhow::ensure!(
+        orders.iter().all(|order| order
+            .account_id()
+            .is_none_or(|account_id| account_id == account.id())),
+        "Open orders on {id} belong to another account"
+    );
+    let orders = orders.iter().map(|order| &**order).collect::<Vec<_>>();
+    let manager = AccountsManager::new(clock.clone(), cache.clone());
+    let (updated, _) = manager
+        .update_orders(&account, instrument, &orders, clock.borrow().timestamp_ns())
+        .ok_or_else(|| {
+            anyhow::anyhow!("Cannot recalculate initial margin for open orders on {id}")
+        })?;
+    Ok(Some(updated))
+}
+
 // Compares two instruments' tradable definitions on their serialized form without event
 // timestamps, so every field (including free-form `info`) takes part, and a serialization
 // failure compares as changed so a different definition is never accepted.
-fn instrument_definitions_match(a: &InstrumentAny, b: &InstrumentAny) -> bool {
+pub(crate) fn instrument_definitions_match(a: &InstrumentAny, b: &InstrumentAny) -> bool {
     fn normalized(instrument: &InstrumentAny) -> Option<serde_json::Value> {
         let mut value = serde_json::to_value(instrument).ok()?;
 

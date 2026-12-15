@@ -17,7 +17,8 @@
 
 use std::{fmt::Debug, iter::Peekable, mem};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
+use indexmap::IndexMap;
 use nautilus_common::logging::logger::InheritedLoggingThread;
 use nautilus_core::{Params, UnixNanos};
 use nautilus_data::replay::{DataIterator, ReplayBatch, ReplayPoll, ReplaySource};
@@ -25,6 +26,7 @@ use nautilus_model::{
     data::{Data, DataBatch, HasTsInit, NautilusDataType, OrderBookDelta, OrderBookDeltas},
     enums::{BookType, RecordFlag},
     identifiers::InstrumentId,
+    instruments::{Instrument, InstrumentAny},
 };
 use nautilus_persistence::{
     backend::default_catalog_factories,
@@ -338,16 +340,40 @@ fn build_engine(
         engine.add_venue(sim_config)?;
     }
 
-    add_catalog_instruments(&mut engine, config.data(), catalog_factories)?;
+    add_catalog_instruments(&mut engine, config, catalog_factories)?;
     Ok(engine)
 }
 
 fn add_catalog_instruments(
     engine: &mut BacktestEngine,
-    configs: &[BacktestDataConfig],
+    run: &BacktestRunConfig,
     catalog_factories: &CatalogFactoryRegistry,
 ) -> anyhow::Result<()> {
-    for data_config in configs {
+    let start = run.start().or_else(|| {
+        run.data()
+            .iter()
+            .map(BacktestDataConfig::start_time)
+            .min()
+            .flatten()
+    });
+
+    for data_config in run.data() {
+        // Quote and trade configs also read instrument metadata. Only a complete
+        // definition stream from this catalog can supply subsequent revisions.
+        let mut replay_ids = AHashSet::new();
+        let mut replay_all = false;
+
+        for stream in run.data().iter().filter(|source| {
+            *source.data_type() == NautilusDataType::Instrument
+                && source.catalog() == data_config.catalog()
+                && source.filter_expr().is_none()
+                && max_opt(source.start_time(), start) == start
+                && min_opt(source.end_time(), run.end()) == run.end()
+        }) {
+            let ids = stream.get_instrument_ids()?;
+            replay_all |= ids.is_empty();
+            replay_ids.extend(ids);
+        }
         let mut catalog = create_catalog(data_config, catalog_factories)?;
         let instr_ids: Vec<InstrumentId> = data_config.get_instrument_ids()?;
         let filter: Option<Vec<String>> = if instr_ids.is_empty() {
@@ -367,12 +393,62 @@ fn add_catalog_instruments(
             );
         }
 
-        for instrument in instruments {
-            engine.add_instrument(&instrument)?;
+        let mut versions = IndexMap::new();
+
+        for instrument in &instruments {
+            let id = instrument.id();
+            if replay_all || replay_ids.contains(&id) {
+                versions.entry(id).or_insert_with(Vec::new).push(instrument);
+            } else {
+                engine.add_instrument(instrument)?;
+            }
+        }
+
+        for (id, mut records) in versions {
+            let seed = initial_definition(&mut records, start, run.end())
+                .map_err(|e| anyhow::anyhow!("Cannot initialize {id}: {e}"))?;
+            engine.add_instrument(seed)?;
         }
     }
 
     Ok(())
+}
+
+fn initial_definition<'a>(
+    records: &mut [&'a InstrumentAny],
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) -> anyhow::Result<&'a InstrumentAny> {
+    records.sort_by_key(|record| HasTsInit::ts_init(*record));
+    let available =
+        records.partition_point(|record| end.is_none_or(|t| HasTsInit::ts_init(*record) <= t));
+    let records = &records[..available];
+    let seed = match start {
+        Some(t) => records
+            .iter()
+            .rfind(|record| HasTsInit::ts_init(**record) <= t),
+        None => {
+            // Different IDs can have different first observations. Without
+            // a common lower bound, even the earliest revision may be future data.
+            anyhow::ensure!(
+                records
+                    .windows(2)
+                    .all(|pair| crate::exchange::instrument_definitions_match(pair[0], pair[1])),
+                "instrument revisions require a bounded run start"
+            );
+            records.first()
+        }
+    }
+    .ok_or_else(|| anyhow::anyhow!("no instrument definition available at run start"))?;
+    for pair in records.windows(2) {
+        anyhow::ensure!(
+            HasTsInit::ts_init(pair[0]) != HasTsInit::ts_init(pair[1])
+                || crate::exchange::instrument_definitions_match(pair[0], pair[1]),
+            "conflicting instrument definitions at {}",
+            HasTsInit::ts_init(pair[0])
+        );
+    }
+    Ok(seed)
 }
 
 fn validate_configs(configs: &[BacktestRunConfig]) -> anyhow::Result<()> {
@@ -742,12 +818,10 @@ fn dispatch_batch_query(
     end: Option<UnixNanos>,
 ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<DataBatch>> + use<>> {
     catalog.reset_session();
+    let start = max_opt(config.start_time(), start);
     let mut query = CatalogQuery::new(config.data_type().clone())
         .with_identifiers(config.query_identifiers())
-        .with_range(
-            max_opt(config.start_time(), start),
-            min_opt(config.end_time(), end),
-        )
+        .with_range(start, min_opt(config.end_time(), end))
         .with_where_clause(config.filter_expr().map(str::to_string));
 
     let params = Params::new(
@@ -768,6 +842,19 @@ fn dispatch_batch_query(
         loop {
             match session.next_batch() {
                 Ok(Some(batch)) if batch.is_empty() => {}
+                // Catalog queries can return a prior snapshot for IDs without
+                // updates in range. It belongs to initialization only.
+                Ok(Some(DataBatch::Instrument(records))) if start.is_some() => {
+                    let first =
+                        records.partition_point(|record| Some(HasTsInit::ts_init(record)) < start);
+                    if first == 0 {
+                        return Some(Ok(DataBatch::Instrument(records)));
+                    }
+
+                    if first < records.len() {
+                        return Some(Ok(DataBatch::Instrument(records[first..].to_vec().into())));
+                    }
+                }
                 Ok(batch) => return batch.map(Ok),
                 Err(e) => {
                     failed = true;
@@ -918,6 +1005,21 @@ mod tests {
         modules::SimulationModuleAny,
         python::modules::{PySimulationModule, PythonSimulationModule},
     };
+
+    #[rstest]
+    fn initial_definition_rejects_ambiguous_revisions_only_in_scope() {
+        let mut pair = nautilus_model::instruments::stubs::audusd_sim();
+        pair.ts_init = UnixNanos::from(10);
+        let first = InstrumentAny::CurrencyPair(pair.clone());
+        pair.ts_init = UnixNanos::from(20);
+        let next = InstrumentAny::CurrencyPair(pair.clone());
+        pair.margin_init += rust_decimal::Decimal::ONE;
+        let conflict = InstrumentAny::CurrencyPair(pair);
+        let mut records = [&next, &first, &conflict];
+        let seed = initial_definition(&mut records, None, Some(UnixNanos::from(19))).unwrap();
+        assert_eq!(HasTsInit::ts_init(seed), UnixNanos::from(10));
+        assert!(initial_definition(&mut records, Some(UnixNanos::from(10)), None).is_err());
+    }
 
     fn quote(ts_init: u64) -> Data {
         Data::Quote(QuoteTick::new(

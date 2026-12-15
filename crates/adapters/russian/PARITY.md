@@ -268,6 +268,19 @@ The amounts describe the instrument snapshot. Refresh the instrument
 when the broker changes requirements. Live checks of available lots and
 actual account reserves still apply.
 
+For historical changes, write each observed definition with its actual
+availability time (`ts_init`) to the same catalog as the market data.
+Include an unfiltered `NautilusDataType.Instrument` data config for the
+contract covering the run alongside the quote config. Set the run start
+explicitly. BacktestNode registers the latest definition available at
+that instant and replays subsequent revisions in both streaming and
+oneshot runs. A revision of per-lot requirements also recalculates
+reservations for resting orders on a simulated margin account with
+locally calculated balances. Broker-reported balances are preserved.
+The node rejects missing opening definitions and conflicting
+versions with identical availability times. Without a complete instrument
+stream, conflicting definitions still fail registration.
+
 The connected provider requests margins and a book independently. Only
 when both sides are explicitly empty can a dated broker close supply the
 reference price for a data definition. Inspect `margin_price_source`,
