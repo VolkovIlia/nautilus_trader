@@ -785,12 +785,18 @@ observation keeps its broker verification time. An expired quote still
 blocks the next request.
 
 With several sandbox limits on the same bond, currency or metal, modify
-one order at a time. Each order must be a confirmed, independent, unfilled
-DAY limit of the same strategy and side. The entire revised purchase must
-fit free RUB. Total funds must cover the revised group including fees.
-For sales, the sum of the revised quantity and other reservations must fit
-the verified position, with free RUB covering all fees. The client refreshes
-each request and verifies the exact active set before sending the change.
+one unfilled order at a time. Other independent DAY limits of the same
+strategy and side may be partially filled. Before adding or replacing a
+limit, the client matches each execution against the retained trades and
+the native cache. It refreshes each peer and checks the active request
+set again. A new fill during this check requires reconciliation.
+
+Free RUB must cover the proposed purchase. Total RUB must cover the
+remaining lots across the group, including fees and accrued interest
+where applicable. For sales, the proposed quantity and the remaining lots
+of other orders must fit the verified holdings. Free RUB must cover the
+fees for all outstanding sales.
+
 During restart, the journal retains the original and successor identities
 alongside the other working orders until the broker outcome is known.
 

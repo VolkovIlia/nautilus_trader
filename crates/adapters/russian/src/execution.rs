@@ -2150,7 +2150,11 @@ impl SandboxOrderClient {
         revised: PreparedOrder,
         body: serde_json::Value,
     ) -> anyhow::Result<UUID4> {
-        self.journal.admit_replace(target, revised)?;
+        if self.class_terms.is_some() {
+            self.journal.admit_class_replace(target, revised)?;
+        } else {
+            self.journal.admit_replace(target, revised)?;
+        }
         // The reply can be lost after the mutation. Recovery reads both retained
         // identities and never repeats this RPC.
         let reply = self

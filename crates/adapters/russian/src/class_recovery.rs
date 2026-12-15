@@ -812,7 +812,7 @@ impl ClassScope {
     }
 }
 
-fn same_working_order(
+pub(crate) fn same_working_order(
     prior: &crate::orders::BrokerOrderObservation,
     current: &crate::orders::BrokerOrderObservation,
 ) -> bool {

@@ -65,6 +65,10 @@ enum Record {
         target: UUID4,
         order: PreparedOrder,
     },
+    ReplaceWithPartialPeers {
+        target: UUID4,
+        order: PreparedOrder,
+    },
     ConfirmReplace {
         request_id: UUID4,
     },
@@ -1886,6 +1890,21 @@ impl OrderJournal {
         self.commit(Record::Replace { target, order })
     }
 
+    pub(crate) fn admit_class_replace(
+        &mut self,
+        target: UUID4,
+        order: PreparedOrder,
+    ) -> anyhow::Result<()> {
+        if self
+            .pending()
+            .iter()
+            .any(|id| self.latest(*id).is_some_and(|obs| obs.lots_executed > 0))
+        {
+            return self.commit(Record::ReplaceWithPartialPeers { target, order });
+        }
+        self.admit_replace(target, order)
+    }
+
     pub(crate) fn confirm_replace(&mut self, request_id: UUID4) -> anyhow::Result<()> {
         self.commit(Record::ConfirmReplace { request_id })
     }
@@ -2291,18 +2310,29 @@ impl OrderJournal {
             .context("missing class replacement target")?;
         revised.validate_replacement(original)?;
 
-        self.verify_working_limits(&pending)?;
+        self.verify_working_limits(&[target])?;
+        self.verify_class_peer(target)?;
 
         for id in pending {
+            if id == target {
+                continue;
+            }
             self.verify_class_peer(id)?;
             let peer = self.order(id).context("missing class replacement peer")?;
+            self.verify_cash_peer(peer, revised)?;
+            let observation = self.latest(id).context("missing class peer status")?;
+
+            if observation.status == crate::orders::BrokerOrderStatus::Partial {
+                anyhow::ensure!(
+                    self.private_state(&observation.venue_order_id).is_none(),
+                    "unexpected private class peer state"
+                );
+                self.complete_execution_prefix(id)?;
+            } else {
+                self.verify_working_limits(&[id])?;
+            }
             anyhow::ensure!(
-                peer.instrument() == revised.instrument()
-                    && peer.uid() == revised.uid()
-                    && peer.side() == revised.side()
-                    && peer.terms_id() == revised.terms_id()
-                    && peer.native_units(1)? == revised.native_units(1)?
-                    && peer.production_bond_nominal().is_none(),
+                peer.terms_id() == revised.terms_id(),
                 "incompatible class replacement peer"
             );
         }
@@ -2509,7 +2539,8 @@ impl OrderJournal {
                     "client order already has an intent"
                 );
             }
-            Record::Replace { target, order } => {
+            Record::Replace { target, order }
+            | Record::ReplaceWithPartialPeers { target, order } => {
                 self.require_consistent_executions()?;
 
                 if self.production_instrument.is_some() {
@@ -2530,7 +2561,9 @@ impl OrderJournal {
                 order.validate_replacement(&original.order)?;
                 let pending = self.pending();
 
-                if pending.len() > 1 {
+                if matches!(record, Record::ReplaceWithPartialPeers { .. }) {
+                    self.verify_class_replacement(*target, order)?;
+                } else if pending.len() > 1 {
                     self.verify_working_limits(&pending)?;
                 }
                 anyhow::ensure!(
@@ -3105,7 +3138,8 @@ impl OrderJournal {
                     },
                 );
             }
-            Record::Replace { target, order } => {
+            Record::Replace { target, order }
+            | Record::ReplaceWithPartialPeers { target, order } => {
                 let request = order.request_id();
                 self.replacements.insert(request, target);
                 self.unconfirmed_replacement = Some(request);
