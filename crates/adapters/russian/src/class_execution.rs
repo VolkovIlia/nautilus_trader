@@ -550,9 +550,12 @@ fn verify_class_reductions(
             "retained class reduction flag differs from cache"
         );
 
-        if let Some(event) = submission::retained_event(intent, &order)? {
+        if let Some(event) = intent.retained_event(&order)? {
             anyhow::ensure!(
-                event.trader_id == trader
+                matches!(
+                    intent.instruction(),
+                    OrderInstruction::LimitDay | OrderInstruction::LimitIoc
+                ) && event.trader_id == trader
                     && event.account_id == account
                     && cache.client_id(&id) == Some(&client),
                 "retained class order ownership differs from cache"
@@ -618,7 +621,7 @@ fn verify_class_working_orders(
                 .context("missing class recovery request")?;
 
             if order.status() == OrderStatus::Initialized {
-                let event = submission::retained_leg(journal, &order, report)?
+                let event = crate::recovery::retained_submission(journal, &order, report)?
                     .context("missing class order submission")?;
                 order.apply(OrderEventAny::Submitted(event))?;
             }
@@ -1218,7 +1221,7 @@ impl ExecutionClient for ClassExecutionClient {
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderSubmitted>> {
         anyhow::ensure!(order.order_list_id().is_none(), "expected standalone order");
-        submission::retained_leg(self.owner.try_lock()?.journal(), order, report)
+        crate::recovery::retained_submission(self.owner.try_lock()?.journal(), order, report)
     }
 
     fn retained_list_submission(
@@ -1227,7 +1230,7 @@ impl ExecutionClient for ClassExecutionClient {
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderSubmitted>> {
         anyhow::ensure!(order.order_list_id().is_some(), "expected list member");
-        submission::retained_leg(self.owner.try_lock()?.journal(), order, report)
+        crate::recovery::retained_submission(self.owner.try_lock()?.journal(), order, report)
     }
 
     fn retained_undispatched_list_members(
@@ -4810,9 +4813,9 @@ mod tests {
             if side == OrderSide::Sell {
                 order.short_strategy = Some(native.strategy_id());
             }
-            let event = order.class_submission_event(&cmd, account, None, 12.into());
+            let event = order.sandbox_submission_event(&cmd, account, None, 12.into());
             assert_eq!(event.causation_id, Some(native.init_id()));
-            assert!(submission::retained_event(&order, &build()).is_err());
+            assert!(order.retained_event(&build()).is_err());
             (native, event)
         });
         journal.admit_submit(order.clone()).unwrap();

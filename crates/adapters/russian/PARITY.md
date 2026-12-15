@@ -1667,11 +1667,17 @@ to the native quote, including zero and negative points. This notional
 does not move the cash balance. Legacy futures orders without retained
 tick data still require terminal settlement evidence.
 
-For standalone DAY and IOC limits on these sandbox routes, the client
-journals the original `OrderSubmitted` event before dispatch. If the
-native cache still shows `Initialized` on restart, the execution engine
-can replay that event after verifying the initialization ID, route,
-original order terms and broker report. A mismatch stops recovery before
+For standalone sandbox orders, the client journals the original
+`OrderSubmitted` event before dispatch. This covers DAY and IOC limits
+on the class routes above, plus market orders and DAY, IOC and FOK
+limits for shares and funds. The existing admission rules for each
+instrument still apply. Bracket entries and emulator releases retain
+their own lifecycle. Production journals reject sandbox submissions.
+
+If the native cache still shows `Initialized` on restart, the execution
+engine can replay the event after verifying the initialization ID,
+route, original order terms and broker report. A reduce-only sale must
+still target its original position. A mismatch stops recovery before
 publication. The engine never retries the broker submission. Older
 journals without this evidence still need the native submission event.
 

@@ -6,33 +6,6 @@ use nautilus_model::enums::{OrderType, TimeInForce};
 
 use super::*;
 
-pub(super) fn retained_leg(
-    journal: &crate::order_journal::OrderJournal,
-    order: &OrderAny,
-    report: &OrderStatusReport,
-) -> anyhow::Result<Option<OrderSubmitted>> {
-    journal.require_consistent_executions()?;
-    let request = journal
-        .request_for_client(order.client_order_id())
-        .context("missing retained class request")?;
-    let intent = journal
-        .order(request)
-        .context("missing retained class intent")?;
-    let Some(event) = retained_event(intent, order)? else {
-        return Ok(None);
-    };
-    let observed = journal
-        .latest(request)
-        .context("missing class order status")?;
-    let mut expected = reports::order_report(event.account_id, intent, observed)?;
-    expected.report_id = report.report_id;
-    anyhow::ensure!(
-        &expected == report,
-        "broker report differs from retained class submission"
-    );
-    Ok(Some(event))
-}
-
 pub(super) fn undispatched_members(
     journal: &crate::order_journal::OrderJournal,
     order: &OrderAny,
@@ -49,7 +22,8 @@ pub(super) fn undispatched_members(
     if intent.list_tail.is_empty() {
         return Ok(Vec::new());
     }
-    retained_leg(journal, order, report)?.context("missing retained list submission")?;
+    crate::recovery::retained_submission(journal, order, report)?
+        .context("missing retained list submission")?;
     let mut missing = Vec::new();
 
     for &(id, init, request) in &intent.list_tail {
@@ -78,57 +52,6 @@ pub(super) fn undispatched_members(
         }
     }
     Ok(missing)
-}
-
-pub(super) fn retained_event(
-    intent: &PreparedOrder,
-    order: &OrderAny,
-) -> anyhow::Result<Option<OrderSubmitted>> {
-    let (list_id, event) = match (intent.list_submission(), intent.direct_submission()) {
-        (Some((list, event)), None) => (Some(list), event),
-        (None, Some(event)) => (None, event),
-        (None, None) => return Ok(None),
-        _ => anyhow::bail!("ambiguous retained class submission"),
-    };
-    let init = order.init_event();
-    let tif = match intent.instruction() {
-        OrderInstruction::LimitDay => TimeInForce::Day,
-        OrderInstruction::LimitIoc => TimeInForce::Ioc,
-        _ => anyhow::bail!("unsupported retained class instruction"),
-    };
-    let initialized = order.status() == OrderStatus::Initialized
-        && order.events_ref().len() == 1
-        && order.account_id().is_none()
-        && order.venue_order_id().is_none();
-    let submitted = order.events_ref().get(1) == Some(&OrderEventAny::Submitted(event))
-        && order.account_id() == Some(event.account_id);
-    anyhow::ensure!(
-        (initialized || submitted)
-            && order.order_list_id() == list_id
-            && init.order_list_id == list_id
-            && init.order_side == intent.side()
-            && init.quantity.as_decimal() == Decimal::from(intent.native_units(intent.lots())?)
-            && init.price.map(|price| price.as_decimal()) == intent.native_price()
-            && !init.post_only
-            && !init.quote_quantity
-            && !init.reconciliation
-            && init.emulation_trigger.is_none()
-            && Some(order.init_id()) == event.causation_id
-            && order.trader_id() == event.trader_id
-            && order.strategy_id() == event.strategy_id
-            && order.instrument_id() == event.instrument_id
-            && order.client_order_id() == event.client_order_id
-            && order.order_type() == OrderType::Limit
-            && order.time_in_force() == tif
-            && order.contingency_type().is_none()
-            && order.parent_order_id().is_none()
-            && order.linked_order_ids().is_none_or(<[_]>::is_empty)
-            && order.emulation_trigger().is_none()
-            && order.is_reduce_only() == intent.reduction.is_some()
-            && order.exec_algorithm_id().is_none(),
-        "native order differs from retained class submission"
-    );
-    Ok(Some(event))
 }
 
 struct Snapshot {
@@ -551,7 +474,7 @@ impl Batch {
                 }
             };
             let request = order.request_id();
-            let submitted = order.class_submission_event(cmd, self.account, release_id, clock());
+            let submitted = order.sandbox_submission_event(cmd, self.account, release_id, clock());
 
             if index == 0 {
                 order.list_tail = commands[1..]
@@ -1252,12 +1175,12 @@ mod tests {
             assert_eq!(second.events_ref().len(), 1);
 
             if matching {
-                assert_eq!(retained_event(&intent, &first).unwrap(), Some(submitted));
+                assert_eq!(intent.retained_event(&first).unwrap(), Some(submitted));
                 assert_eq!(first.status(), OrderStatus::Accepted);
                 assert_eq!(first.events_ref().len(), 3);
                 assert_eq!(first.events_ref()[1], OrderEventAny::Submitted(submitted));
             } else {
-                assert!(retained_event(&intent, &first).is_err());
+                assert!(intent.retained_event(&first).is_err());
                 assert_eq!(first.status(), OrderStatus::Initialized);
             }
         }

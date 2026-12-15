@@ -2513,6 +2513,10 @@ impl OrderJournal {
 
                 if self.production_instrument.is_some() {
                     anyhow::ensure!(
+                        order.direct_submission().is_none() && order.list_submission().is_none(),
+                        "sandbox submission in production journal"
+                    );
+                    anyhow::ensure!(
                         self.rest_spot_baseline.is_some()
                             && self.production_scope.contains(&order.instrument())
                             && order.instruction() == crate::orders::OrderInstruction::LimitDay,

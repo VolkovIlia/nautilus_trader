@@ -11,7 +11,7 @@ use nautilus_common::messages::execution::{
 };
 use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
-    enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    enums::{LiquiditySide, OrderSide, OrderStatus, PositionSide},
     financial::{DatedTerms, ExactMoney, QuantityUnit, QuoteConvention},
     identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
     reports::{ExecutionFillFact, FillReport, OrderStatusReport, PositionStatusReport},
@@ -196,12 +196,7 @@ pub fn order_report(
     let accepted = obs
         .order_date
         .context("broker order date unavailable; query state")?;
-    let (kind, tif) = match order.instruction() {
-        OrderInstruction::Market => (OrderType::Market, TimeInForce::Day),
-        OrderInstruction::LimitDay => (OrderType::Limit, TimeInForce::Day),
-        OrderInstruction::LimitIoc => (OrderType::Limit, TimeInForce::Ioc),
-        OrderInstruction::LimitFok => (OrderType::Limit, TimeInForce::Fok),
-    };
+    let (kind, tif) = order.instruction().native_type();
     let status = match obs.status {
         BrokerOrderStatus::New => OrderStatus::Accepted,
         BrokerOrderStatus::Partial => OrderStatus::PartiallyFilled,

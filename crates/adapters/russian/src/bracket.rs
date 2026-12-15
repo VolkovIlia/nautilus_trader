@@ -3,11 +3,12 @@
 
 use anyhow::Context;
 use nautilus_common::{cache::Cache, messages::execution::SubmitOrder};
-use nautilus_core::UUID4;
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{
         ContingencyType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType,
     },
+    events::OrderSubmitted,
     identifiers::{AccountId, ClientId, PositionId, StrategyId},
     orders::{Order, OrderAny},
 };
@@ -17,8 +18,26 @@ use crate::{order_journal::OrderJournal, orders, tbank::Environment};
 /// Native instructions to retain after converting a cash command to broker fields.
 #[derive(Debug)]
 pub(crate) struct CashAdmission {
+    retain_direct: bool,
     pub release_id: Option<UUID4>,
     pub reduction: Option<(StrategyId, PositionId)>,
+}
+
+impl CashAdmission {
+    pub(crate) fn submission_event(
+        self,
+        order: &mut orders::PreparedOrder,
+        command: &SubmitOrder,
+        account: AccountId,
+        at: UnixNanos,
+    ) -> OrderSubmitted {
+        order.reduction = self.reduction;
+        if self.retain_direct {
+            order.sandbox_submission_event(command, account, None, at)
+        } else {
+            order.submission_event(command, account, self.release_id, at)
+        }
+    }
 }
 
 pub(crate) fn verify_netting_route(
@@ -104,6 +123,19 @@ pub(crate) fn resolve_cash_order(
         orders::resolve_local_release(command, cached, cache, client, environment)?
     };
 
+    // Check the native command before normalizing reduce-only and position routing.
+    let retain_direct = environment == Environment::Sandbox && !bracket && release.is_none();
+    if retain_direct {
+        anyhow::ensure!(
+            journal.production_instrument().is_none()
+                && account == environment.account_id(journal.account())?
+                && cached.init_event() == &command.order_init
+                && cached.events_ref().len() == 1
+                && cached.account_id().is_none(),
+            "standalone cash order differs from native initialization"
+        );
+    }
+
     let mut reduction = None;
 
     if let Some(position_id) = command.position_id {
@@ -143,6 +175,7 @@ pub(crate) fn resolve_cash_order(
             if command.order_init.order_side == OrderSide::Buy {
                 command.position_id = None;
                 return Ok(CashAdmission {
+                    retain_direct,
                     release_id: release,
                     reduction: None,
                 });
@@ -212,6 +245,7 @@ pub(crate) fn resolve_cash_order(
         command.position_id = None;
     }
     Ok(CashAdmission {
+        retain_direct,
         release_id: release,
         reduction,
     })

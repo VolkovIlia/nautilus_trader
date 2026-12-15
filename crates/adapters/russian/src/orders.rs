@@ -269,6 +269,17 @@ pub enum OrderInstruction {
     LimitFok,
 }
 
+impl OrderInstruction {
+    pub(crate) const fn native_type(self) -> (OrderType, TimeInForce) {
+        match self {
+            Self::Market => (OrderType::Market, TimeInForce::Day),
+            Self::LimitDay => (OrderType::Limit, TimeInForce::Day),
+            Self::LimitIoc => (OrderType::Limit, TimeInForce::Ioc),
+            Self::LimitFok => (OrderType::Limit, TimeInForce::Fok),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PriceUnit {
     Points,
@@ -698,10 +709,10 @@ impl PreparedOrder {
         if let Some(event) = self.direct_submission() {
             anyhow::ensure!(
                 self.list_submission.is_none()
-                    && matches!(
+                    && (matches!(
                         self.instruction,
                         OrderInstruction::LimitDay | OrderInstruction::LimitIoc
-                    )
+                    ) || self.price_unit == PriceUnit::Currency)
                     && self
                         .short_strategy
                         .is_none_or(|owner| owner == event.strategy_id)
@@ -727,7 +738,7 @@ impl PreparedOrder {
                     && event.ts_event == event.ts_init
                     && event.ts_event >= self.prepared_at
                     && event.causation_id.is_some_and(|id| id != event.event_id),
-                "invalid retained class submission"
+                "invalid retained sandbox submission"
             );
         }
 
@@ -805,7 +816,7 @@ impl PreparedOrder {
         event
     }
 
-    pub(crate) fn class_submission_event(
+    pub(crate) fn sandbox_submission_event(
         &mut self,
         command: &SubmitOrder,
         account: AccountId,
@@ -818,6 +829,53 @@ impl PreparedOrder {
             self.direct_submission = Some(Box::new(event));
         }
         event
+    }
+
+    pub(crate) fn retained_event(
+        &self,
+        order: &OrderAny,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        let (list_id, event) = match (self.list_submission(), self.direct_submission()) {
+            (Some((list, event)), None) => (Some(list), event),
+            (None, Some(event)) => (None, event),
+            (None, None) => return Ok(None),
+            _ => anyhow::bail!("ambiguous retained sandbox submission"),
+        };
+        let init = order.init_event();
+        let (kind, tif) = self.instruction.native_type();
+        let initialized = order.status() == OrderStatus::Initialized
+            && order.events_ref().len() == 1
+            && order.account_id().is_none()
+            && order.venue_order_id().is_none();
+        let submitted = order.events_ref().get(1) == Some(&OrderEventAny::Submitted(event))
+            && order.account_id() == Some(event.account_id);
+        anyhow::ensure!(
+            (initialized || submitted)
+                && order.order_list_id() == list_id
+                && init.order_list_id == list_id
+                && init.order_side == self.side()
+                && init.quantity.as_decimal() == Decimal::from(self.native_units(self.lots())?)
+                && init.price.map(|price| price.as_decimal()) == self.native_price()
+                && !init.post_only
+                && !init.quote_quantity
+                && !init.reconciliation
+                && init.emulation_trigger.is_none()
+                && Some(order.init_id()) == event.causation_id
+                && order.trader_id() == event.trader_id
+                && order.strategy_id() == event.strategy_id
+                && order.instrument_id() == event.instrument_id
+                && order.client_order_id() == event.client_order_id
+                && order.order_type() == kind
+                && order.time_in_force() == tif
+                && order.contingency_type().is_none()
+                && order.parent_order_id().is_none()
+                && order.linked_order_ids().is_none_or(<[_]>::is_empty)
+                && order.emulation_trigger().is_none()
+                && order.is_reduce_only() == self.reduction.is_some()
+                && order.exec_algorithm_id().is_none(),
+            "native order differs from retained sandbox submission"
+        );
+        Ok(Some(event))
     }
 
     pub(crate) fn direct_submission(&self) -> Option<OrderSubmitted> {
@@ -2414,6 +2472,18 @@ pub(crate) mod tests {
         assert!(resolve_entry(&mut buy).unwrap().reduction.is_none());
         let entry =
             PreparedOrder::from_command("account", &buy, &verified, &terms, 11.into(), 10).unwrap();
+
+        if environment == Environment::Production {
+            let mut foreign = entry.clone();
+            foreign.sandbox_submission_event(
+                &buy,
+                Environment::Sandbox.account_id("account").unwrap(),
+                None,
+                12.into(),
+            );
+            foreign.validate().unwrap();
+            assert!(journal.admit_submit(foreign).is_err());
+        }
         journal.admit_submit(entry).unwrap();
         let parent = &parent;
         let submitted = TestOrderEventStubs::submitted(parent, account);
@@ -2537,12 +2607,16 @@ pub(crate) mod tests {
         let mut intent =
             PreparedOrder::from_command("account", &wire, &verified, &terms, 17.into(), 10)
                 .unwrap();
-        intent.reduction = admission.reduction;
+        let event = admission.submission_event(&mut intent, &wire, account, 18.into());
+        assert_eq!(
+            intent.direct_submission(),
+            (environment == Environment::Sandbox).then_some(event)
+        );
         assert!(cache.borrow().order(&key).unwrap().is_reduce_only());
         assert_eq!(intent.request_body().unwrap()["confirmMarginTrade"], false);
         let request = intent.request_id();
         journal.admit_submit(intent).unwrap();
-        let submitted = TestOrderEventStubs::submitted(&sale, account);
+        let submitted = OrderEventAny::Submitted(event);
         cache.borrow_mut().update_order(&submitted).unwrap();
         drop(journal);
         let journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
@@ -2863,19 +2937,19 @@ pub(crate) mod tests {
         let resolve = |cmd: &mut SubmitOrder, journal: &OrderJournal, env| {
             let order = cache.borrow().order_owned(&cmd.client_order_id).unwrap();
             resolve_cash_order(cmd, &order, &cache.borrow(), client, account, env, journal)
-                .map(|admission| admission.release_id)
         };
         assert!(resolve(&mut entry.clone(), &journal, Environment::Production).is_err());
         let mut foreign = entry.clone();
         foreign.client_id = Some(ClientId::from("OTHER"));
         assert!(resolve(&mut foreign, &journal, Environment::Sandbox).is_err());
-        assert_eq!(
-            resolve(&mut wire, &journal, Environment::Sandbox).unwrap(),
-            None
-        );
-        let prepared =
+        let admission = resolve(&mut wire, &journal, Environment::Sandbox).unwrap();
+        assert_eq!(admission.release_id, None);
+        let mut prepared =
             PreparedOrder::from_command("account", &wire, &verified, &terms, 11.into(), 10)
                 .unwrap();
+        let event = admission.submission_event(&mut prepared, &wire, account, 12.into());
+        assert!(prepared.direct_submission().is_none());
+        assert!(event.causation_id.is_none());
         assert_eq!(prepared.side(), OrderSide::Buy);
         journal.admit_submit(prepared).unwrap();
         let submitted = TestOrderEventStubs::submitted(parent, account);
@@ -3057,6 +3131,7 @@ pub(crate) mod tests {
         assert!(
             resolve(&mut wire, &journal, Environment::Sandbox)
                 .unwrap()
+                .release_id
                 .is_some()
         );
         let prepared =
@@ -3500,6 +3575,203 @@ pub(crate) mod tests {
             interrupted.require_clear(&cache.borrow(), account).is_ok(),
             matching
         );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[rstest::rstest]
+    #[case::share(
+        InstrumentFamily::Share,
+        OrderInstruction::LimitDay,
+        BrokerOrderStatus::New
+    )]
+    #[case::fund(
+        InstrumentFamily::Fund,
+        OrderInstruction::LimitDay,
+        BrokerOrderStatus::Partial
+    )]
+    #[case::market(
+        InstrumentFamily::Share,
+        OrderInstruction::Market,
+        BrokerOrderStatus::Rejected
+    )]
+    #[case::ioc(
+        InstrumentFamily::Fund,
+        OrderInstruction::LimitIoc,
+        BrokerOrderStatus::Cancelled
+    )]
+    #[case::fok(
+        InstrumentFamily::Share,
+        OrderInstruction::LimitFok,
+        BrokerOrderStatus::Cancelled
+    )]
+    fn recover_direct_cash_submission(
+        #[case] family: InstrumentFamily,
+        #[case] instruction: OrderInstruction,
+        #[case] status: BrokerOrderStatus,
+    ) {
+        use nautilus_execution::engine::ExecutionEngine;
+
+        use crate::execution_client::{TBankReconciliationClient, TBankReconciliationConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        let (mut verified, terms) = fixture();
+        verified.manifest.family = family;
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let client = ClientId::from("TBANK");
+        let cache = moex_cache(&verified, client);
+        let (kind, tif) = instruction.native_type();
+        let mut builder = OrderTestBuilder::new(kind);
+        builder
+            .instrument_id(terms.instrument)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(20))
+            .time_in_force(tif);
+
+        if kind == OrderType::Limit {
+            builder.price(Price::from("100.25"));
+        }
+        let order = builder.build();
+        let id = order.client_order_id();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(client), false)
+            .unwrap();
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let mut command = SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(client),
+            None,
+            UUID4::new(),
+            10.into(),
+        );
+        let admit = |cmd: &mut SubmitOrder| {
+            crate::bracket::resolve_cash_order(
+                cmd,
+                &order,
+                &cache.borrow(),
+                client,
+                account,
+                Environment::Sandbox,
+                &journal,
+            )
+        };
+        let mut stale = command.clone();
+        stale.order_init.event_id = UUID4::new();
+        assert!(admit(&mut stale).is_err());
+        let admission = admit(&mut command).unwrap();
+        let mut intent =
+            PreparedOrder::from_command("account", &command, &verified, &terms, 11.into(), 10)
+                .unwrap();
+        assert_eq!(intent.instruction(), instruction);
+        let submitted = admission.submission_event(&mut intent, &command, account, 12.into());
+        assert_eq!(submitted.causation_id, Some(order.init_id()));
+        journal.admit_submit(intent.clone()).unwrap();
+        let partial = status == BrokerOrderStatus::Partial;
+        let observation = BrokerOrderObservation {
+            request_id: intent.request_id(),
+            venue_order_id: "direct".into(),
+            status,
+            lots_requested: 2,
+            lots_executed: i64::from(partial),
+            actual_commission: None,
+            stages: if partial {
+                vec![BrokerFillStage {
+                    trade_id: "one".into(),
+                    lots: 1,
+                    price: ExactMoney {
+                        currency: Currency::RUB(),
+                        amount_nanos: 100_250_000_000,
+                    },
+                    execution_at: 14.into(),
+                }]
+            } else {
+                vec![]
+            },
+            observed_at: 15.into(),
+            order_date: Some(13.into()),
+        };
+        let report = crate::reports::order_report(account, &intent, &observation).unwrap();
+        assert!(crate::recovery::retained_submission(&journal, &order, &report).is_err());
+        journal.observe(observation.clone()).unwrap();
+        drop(journal);
+
+        let facts = crate::reports::execution_fill_facts(
+            account,
+            &intent,
+            &observation,
+            &observation.stages,
+            &verified,
+            None,
+        )
+        .unwrap();
+        let config = TBankReconciliationConfig {
+            broker_account: "account".to_owned(),
+            token: "fixture".to_owned().into(),
+            journal_path: path.clone(),
+            timeout_secs: 1,
+            max_operation_pages: 1,
+            instruments: vec![verified],
+        };
+        let original = std::fs::read(&path).unwrap();
+        let adapter = TBankReconciliationClient::new(client, &config).unwrap();
+        let mut engine = ExecutionEngine::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            cache.clone(),
+            None,
+        );
+        engine.register_client(Box::new(adapter)).unwrap();
+        let mut altered = report.clone();
+        altered.reduce_only = true;
+        assert!(
+            engine
+                .recover_retained_order_acceptance(client, &[altered], &facts)
+                .is_err()
+        );
+        assert_eq!(cache.borrow().order(&id).unwrap().events_ref().len(), 1);
+        let reports = std::slice::from_ref(&report);
+
+        for _ in 0..2 {
+            engine
+                .recover_retained_order_acceptance(client, reports, &facts)
+                .unwrap();
+            engine
+                .recover_retained_execution_source(client, facts.clone())
+                .unwrap();
+            engine
+                .recover_retained_order_terminal(client, reports)
+                .unwrap();
+            let cache = cache.borrow();
+            let recovered = cache.order(&id).unwrap();
+            assert_eq!(
+                recovered.events_ref()[1],
+                OrderEventAny::Submitted(submitted)
+            );
+            assert_eq!(recovered.status(), report.order_status);
+            assert_eq!(recovered.filled_qty(), report.filled_qty);
+            assert_eq!(recovered.trade_ids().len(), facts.len());
+            crate::recovery::verify_cash_submission(
+                &intent,
+                &recovered,
+                &cache,
+                order.trader_id(),
+                client,
+                account,
+            )
+            .unwrap();
+            assert!(
+                crate::recovery::verify_cash_submission(
+                    &intent,
+                    &recovered,
+                    &cache,
+                    order.trader_id(),
+                    ClientId::from("OTHER"),
+                    account
+                )
+                .is_err()
+            );
+        }
         assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 

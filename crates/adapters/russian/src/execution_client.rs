@@ -1993,9 +1993,9 @@ impl ExecutionClient for TBankReconciliationClient {
                             return Err(e);
                         }
                     };
-                    order.reduction=admission.reduction;
-                    let id=order.request_id();
-                    let event=order.submission_event(&cmd,account,admission.release_id,get_atomic_clock_realtime().get_time_ns());
+                    let id = order.request_id();
+                    let at = get_atomic_clock_realtime().get_time_ns();
+                    let event = admission.submission_event(&mut order, &cmd, account, at);
                     let result=owner.submit_after_admission(order,max_age,Some((cmd.strategy_id,&after,estimate.as_ref())),||{
                         anyhow::ensure!(health.is_healthy(),"private stream generation lost before RPC");
                         sender.send(ExecutionEvent::Order(OrderEventAny::Submitted(event)))
@@ -2489,14 +2489,26 @@ impl ExecutionClient for TBankReconciliationClient {
             let cache = mode.cache.try_borrow()?;
 
             for id in inner.journal().requests() {
-                if inner.journal().replacement_target(id).is_none() {
-                    continue;
-                }
                 let intent = inner
                     .journal()
                     .order(id)
-                    .context("missing replacement intent")?;
+                    .context("missing retained cash intent")?;
                 let order_id = intent.client_order_id();
+                if intent.direct_submission().is_some() {
+                    let order = cache.try_order_owned(&order_id)?;
+                    crate::recovery::verify_cash_submission(
+                        intent,
+                        &order,
+                        &cache,
+                        mode.trader,
+                        self.id,
+                        self.account,
+                    )?;
+                }
+
+                if inner.journal().replacement_target(id).is_none() {
+                    continue;
+                }
                 anyhow::ensure!(
                     cache.client_id(&order_id) == Some(&self.id),
                     "replacement recovery routing mismatch"
@@ -2533,6 +2545,22 @@ impl ExecutionClient for TBankReconciliationClient {
             .as_ref()
             .context("missing native replacement scope")?;
         confirmed_updates(self.inner.try_lock()?.journal(), order, report, mode.trader)
+    }
+
+    fn retained_direct_submission(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        let owner = self.inner.try_lock()?;
+        if owner.environment() != crate::tbank::Environment::Sandbox {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            order.order_list_id().is_none(),
+            "expected standalone cash order"
+        );
+        crate::recovery::retained_submission(owner.journal(), order, report)
     }
 
     fn retained_release_submission(

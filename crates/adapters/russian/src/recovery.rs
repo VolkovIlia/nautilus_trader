@@ -10,7 +10,7 @@ use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     accounts::{Account, AccountAny},
     enums::{AccountType, OrderSide, OrderStatus, OrderType, TimeInForce},
-    events::{AccountState, OrderEventAny, OrderFilled},
+    events::{AccountState, OrderEventAny, OrderFilled, OrderSubmitted},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
     },
@@ -25,6 +25,58 @@ use crate::{
     order_journal::OrderJournal,
     reports::{fill_reports, order_report},
 };
+
+pub(crate) fn retained_submission(
+    journal: &OrderJournal,
+    order: &OrderAny,
+    report: &OrderStatusReport,
+) -> anyhow::Result<Option<OrderSubmitted>> {
+    journal.require_consistent_executions()?;
+    let request = journal
+        .request_for_client(order.client_order_id())
+        .context("missing retained sandbox request")?;
+    let intent = journal
+        .order(request)
+        .context("missing retained sandbox intent")?;
+    let Some(event) = intent.retained_event(order)? else {
+        return Ok(None);
+    };
+    let observed = journal
+        .latest(request)
+        .context("missing sandbox order status")?;
+    let mut expected = order_report(event.account_id, intent, observed)?;
+    expected.report_id = report.report_id;
+    anyhow::ensure!(
+        &expected == report,
+        "broker report differs from retained sandbox submission"
+    );
+    Ok(Some(event))
+}
+
+pub(crate) fn verify_cash_submission(
+    intent: &crate::orders::PreparedOrder,
+    order: &OrderAny,
+    cache: &Cache,
+    trader: TraderId,
+    client: ClientId,
+    account: AccountId,
+) -> anyhow::Result<()> {
+    let Some(event) = intent.retained_event(order)? else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        order.order_list_id().is_none()
+            && event.trader_id == trader
+            && event.account_id == account
+            && cache.client_id(&event.client_order_id) == Some(&client)
+            && intent.reduction.is_none_or(|(_, target)| {
+                cache.position_id(&event.client_order_id) == Some(&target)
+                    && order.position_id().is_none_or(|id| id == target)
+            }),
+        "retained cash submission differs from native routing"
+    );
+    Ok(())
+}
 
 /// A released stop has left the emulator but may not yet have an account ID.
 /// Capture it before strategies start. Never infer a broker outcome or resubmit
@@ -623,6 +675,7 @@ pub(crate) fn capture_retained_orders(
             "new command already has a retained broker intent"
         );
         let order = cache.try_order_owned(&order_id)?;
+        verify_cash_submission(intent, &order, cache, trader, client, account)?;
         anyhow::ensure!(
             cache.client_id(&order_id) == Some(&client)
                 && order.trader_id() == trader
