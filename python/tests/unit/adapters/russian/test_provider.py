@@ -736,6 +736,124 @@ def test_futures_margin_survives_emulator_fill_and_reprices_before_risk(
         node.dispose()
 
 
+class _FuturesReversalProbe(Strategy):
+    instrument_id: InstrumentId
+    long: bool
+    exit_id: ClientOrderId
+    margins: dict[int, Decimal]
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.instrument_id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        ts = quote.ts_init
+        buy = OrderSide.BUY
+        sell = OrderSide.SELL
+
+        if ts == 200:
+            self.submit_order(
+                self.order_factory.limit(
+                    self.instrument_id,
+                    buy if self.long else sell,
+                    Quantity.from_int(2),
+                    quote.ask_price if self.long else quote.bid_price,
+                    time_in_force=TimeInForce.DAY,
+                ),
+            )
+            return
+
+        account = self.cache.account_for_venue(self.instrument_id.venue)
+        self.margins[ts] = account.initial_margin(self.instrument_id).as_decimal()
+        if ts in (300, 650, 700):
+            order = self.order_factory.limit(
+                self.instrument_id,
+                sell if self.long else buy,
+                Quantity.from_int(2 if ts == 300 else 1),
+                Price.from_str("110.00" if self.long else "90.00"),
+                time_in_force=TimeInForce.DAY,
+            )
+
+            if ts == 300:
+                self.exit_id = order.client_order_id
+            self.submit_order(order)
+        elif ts in (400, 500, 600):
+            lots = {400: 3, 500: 4, 600: 2}[ts]
+            self.modify_order(self.exit_id, quantity=Quantity.from_int(lots))
+        elif ts == 750:
+            orders = sorted(self.cache.orders_open(), key=lambda order: order.ts_init)
+            assert [order.status for order in orders] == [
+                OrderStatus.ACCEPTED,
+                OrderStatus.ACCEPTED,
+            ]
+            price = quote.bid_price if self.long else quote.ask_price
+            self.modify_orders([(order.client_order_id, None, price, None) for order in orders])
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("long", [True, False])
+def test_futures_margin_offsets_exit_once_across_orders_and_amendments(
+    tmp_path: Path,
+    long: bool,
+    chunk_size: int | None,
+) -> None:
+    """
+    Cover two exit lots once and reserve only the excess on the opposite side.
+    """
+    times = (200, 300, 400, 450, 500, 550, 600, 650, 700, 750, 775)
+    config, instrument_id = _margin_run(
+        tmp_path,
+        150,
+        chunk_size,
+        balance="70 RUB",
+        quotes=[(ts, "100.01") for ts in times],
+        definitions_first=True,
+    )
+    node = BacktestNode([config])
+    try:
+        node.build()
+        probe = _FuturesReversalProbe(StrategyConfig())
+        probe.instrument_id = instrument_id
+        probe.long = long
+        probe.margins = {}
+        node.add_strategy(config.id, probe)
+        assert len(node.run()) == 1
+        held = Decimal("20.002") if long else Decimal(30)
+        revised = Decimal("50.002") if long else Decimal(30)
+        extra = Decimal(15) if long else Decimal("10.001")
+        revised_extra = Decimal(15) if long else Decimal("25.001")
+        assert probe.margins == {
+            300: held,
+            400: held,
+            450: held + extra,
+            500: revised + revised_extra,
+            550: revised + revised_extra,
+            600: revised + revised_extra,
+            650: revised,
+            700: revised + revised_extra,
+            750: revised + revised_extra,
+            775: revised_extra,
+        }
+        entry, exit_order, first, second = sorted(
+            probe.cache.orders(),
+            key=lambda order: order.ts_init,
+        )
+        assert entry.status == OrderStatus.FILLED
+        assert exit_order.status == OrderStatus.FILLED
+        assert exit_order.quantity == Quantity.from_int(2)
+        assert [
+            event.ts_event for event in exit_order.events() if isinstance(event, OrderModifyDenied)
+        ] == [500]
+        assert first.status == OrderStatus.FILLED
+        assert second.status == OrderStatus.DENIED
+        (position,) = probe.cache.positions_open()
+        assert position.quantity == Quantity.from_int(1)
+        assert position.is_short == long
+        account = probe.cache.account_for_venue(instrument_id.venue)
+        assert account.balance_free().as_decimal() == Decimal("69.98") - revised_extra
+    finally:
+        node.dispose()
+
+
 @pytest.mark.parametrize("chunk_size", [None, 1])
 @pytest.mark.parametrize("start", [None, 50, 150, 500, 550])
 def test_backtest_node_replays_futures_margin(

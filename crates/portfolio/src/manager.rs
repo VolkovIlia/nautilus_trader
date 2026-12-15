@@ -36,6 +36,7 @@ use nautilus_model::{
         AccountBalance, Currency, Money, Price, Quantity,
         fixed::{FIXED_PRECISION, check_fixed_raw_i128, check_fixed_raw_u128},
         money::MoneyRaw,
+        quantity::QuantityRaw,
     },
 };
 use rust_decimal::Decimal;
@@ -676,13 +677,41 @@ impl AccountsManager {
         fold_net_position(&legs)
     }
 
-    fn reserves_futures_position(account: &MarginAccount, instrument: &InstrumentAny) -> bool {
+    /// Returns whether this account reserves per-lot collateral for net futures
+    /// exposure, allowing opposite orders to consume the held lots once.
+    #[must_use]
+    pub fn reserves_futures_position(account: &MarginAccount, instrument: &InstrumentAny) -> bool {
         matches!(instrument, InstrumentAny::FuturesContract(_))
             && account.calculate_account_state
             && instrument
                 .info()
                 .is_some_and(|info| info.contains_key(FUTURES_MARGIN_PER_LOT))
             && account.margin_model().reserves_futures_position_margin()
+    }
+
+    /// Computes the part of a futures order that opens exposure after
+    /// consuming the available opposite position, expressed in raw units.
+    ///
+    /// # Errors
+    /// Returns an error if the order quantity is invalid or either input contains fractional lots.
+    pub fn futures_opening_quantity(
+        instrument: &InstrumentAny,
+        quantity: Quantity,
+        available: QuantityRaw,
+    ) -> anyhow::Result<Quantity> {
+        let lot = instrument
+            .lot_size()
+            .ok_or_else(|| anyhow::anyhow!("missing futures lot size"))?;
+        anyhow::ensure!(
+            lot.non_zero()
+                && quantity.raw().is_multiple_of(lot.raw())
+                && available.is_multiple_of(lot.raw()),
+            "fixed futures margin requires whole lots before offsetting exposure"
+        );
+        Ok(Quantity::from_raw_checked(
+            quantity.raw().saturating_sub(available),
+            quantity.precision,
+        )?)
     }
 
     fn update_margin_init(
@@ -730,6 +759,8 @@ impl AccountsManager {
         let mut currency = instrument.settlement_currency();
         let mut source_currency: Option<Currency> = None;
 
+        let mut closing_capacity = None;
+
         if !net_qty.is_zero() {
             let side = if net_qty.is_sign_positive() {
                 OrderSide::Buy
@@ -737,6 +768,18 @@ impl AccountsManager {
                 OrderSide::Sell
             };
             let quantity = Quantity::from_decimal(net_qty.abs().normalize()).ok()?;
+            let closing_side = side.opposite();
+            // Reduce-only orders cannot open exposure, but may execute before
+            // an ordinary exit. Allocate them first regardless of cache order.
+            let remaining = orders_open
+                .iter()
+                .filter(|order| {
+                    order.is_open() && order.is_reduce_only() && order.order_side() == closing_side
+                })
+                .fold(quantity.raw(), |available, order| {
+                    available.saturating_sub(order.leaves_qty().raw())
+                });
+            closing_capacity = Some((closing_side, remaining));
             let price = Price::from_decimal_dp(net_price, instrument.price_precision()).ok()?;
             let required = account
                 .calculate_initial_margin_for_side(instrument, quantity, price, side, None)
@@ -806,15 +849,26 @@ impl AccountsManager {
                 InstrumentAny::Equity(i) => account
                     .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
-                InstrumentAny::FuturesContract(i) => account
-                    .calculate_initial_margin_for_side(
-                        i,
-                        order.leaves_qty(),
-                        price,
-                        order.order_side(),
-                        None,
-                    )
-                    .ok()?,
+                InstrumentAny::FuturesContract(i) => {
+                    let leaves = order.leaves_qty();
+                    let mut opening = leaves;
+                    if let Some((side, available)) = &mut closing_capacity
+                        && *side == order.order_side()
+                    {
+                        opening =
+                            Self::futures_opening_quantity(instrument, leaves, *available).ok()?;
+                        *available = available.saturating_sub(leaves.raw());
+                    }
+                    account
+                        .calculate_initial_margin_for_side(
+                            i,
+                            opening,
+                            price,
+                            order.order_side(),
+                            None,
+                        )
+                        .ok()?
+                }
                 InstrumentAny::FuturesSpread(i) => account
                     .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
@@ -5768,13 +5822,7 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case(OrderSide::Buy, dec!(20.002))]
-    #[case(OrderSide::Sell, dec!(30.004))]
-    fn test_fixed_futures_initial_margin_tracks_net_position(
-        #[case] side: OrderSide,
-        #[case] expected: Decimal,
-    ) {
+    fn fixed_futures_contract() -> InstrumentAny {
         let mut future = nautilus_model::instruments::stubs::futures_contract_es(None, None);
         let spec = r#"{"instrument":"ESZ21.GLBX","currency":"USD","lot_size":"1","buy":"10.001","sell":"15.002"}"#;
         future.info = Some(nautilus_core::Params::new(
@@ -5782,7 +5830,76 @@ mod tests {
                 .into_iter()
                 .collect(),
         ));
+        InstrumentAny::FuturesContract(future)
+    }
+
+    #[rstest]
+    fn test_fixed_futures_rejects_fractional_offsets_before_netting() {
+        let mut future = nautilus_model::instruments::stubs::futures_contract_es(None, None);
+        future.lot_size = Quantity::from(5);
         let instrument = InstrumentAny::FuturesContract(future);
+        let opening = |size: u64, available: u64| {
+            AccountsManager::futures_opening_quantity(
+                &instrument,
+                Quantity::from(size),
+                Quantity::from(available).raw(),
+            )
+        };
+        assert!(opening(4, 5).is_err());
+        assert!(opening(5, 6).is_err());
+        assert!(opening(5, 5).unwrap().is_zero());
+        assert_eq!(opening(15, 5).unwrap(), Quantity::from(10));
+    }
+
+    #[rstest]
+    fn test_fixed_futures_exit_capacity_is_independent_of_order_iteration() {
+        let instrument = fixed_futures_contract();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let manager = AccountsManager::new(clock, cache);
+        let mut account = build_margin_account_usd(100.0);
+        account.base.calculate_account_state = true;
+        let exit = |id: &str, qty: u64, reduce_only: bool| {
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .client_order_id(ClientOrderId::new(id))
+                .instrument_id(instrument.id())
+                .side(OrderSide::Sell)
+                .quantity(Quantity::from(qty))
+                .price(Price::from("120.00"))
+                .reduce_only(reduce_only)
+                .build();
+            order
+                .apply(OrderEventAny::Submitted(order_submitted_for(&order)))
+                .unwrap();
+            order
+                .apply(OrderEventAny::Accepted(order_accepted_for(
+                    &order,
+                    VenueOrderId::new(id),
+                )))
+                .unwrap();
+            order
+        };
+        let protected = exit("O-1", 1, true);
+        let ordinary = exit("O-2", 2, false);
+        for orders in [[&protected, &ordinary], [&ordinary, &protected]] {
+            manager
+                .apply_initial_margin(&mut account, &instrument, &orders, dec!(2), dec!(100))
+                .unwrap();
+            assert_eq!(
+                account.initial_margin(instrument.id()).as_decimal(),
+                dec!(35.004)
+            );
+        }
+    }
+
+    #[rstest]
+    #[case(OrderSide::Buy, dec!(20.002))]
+    #[case(OrderSide::Sell, dec!(30.004))]
+    fn test_fixed_futures_initial_margin_tracks_net_position(
+        #[case] side: OrderSide,
+        #[case] expected: Decimal,
+    ) {
+        let instrument = fixed_futures_contract();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::new(None, None)));
         let manager = AccountsManager::new(clock, cache);

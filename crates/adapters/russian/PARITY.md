@@ -267,6 +267,13 @@ the side on submission and modification. Portfolio uses each resting
 order's side and remaining quantity. For locally calculated accounts the
 built-in models retain initial collateral for the net position as well.
 Long positions use the buy amount and shorts use the sell amount.
+Opposite orders share the available closing quantity. A two-lot long
+position with a three-lot sell limit retains the two buy requirements
+and adds one sell requirement. Other sell orders cannot reuse those
+two lots. Portfolio allocates closing capacity to reduce-only orders
+first, since they may execute before ordinary limits. RiskEngine checks
+the incremental opening quantity when a limit is amended.
+
 Closing the position releases its share of the initial balance. This
 simulation policy uses no inferred maintenance rate. Custom margin
 models retain their existing position policy by default.

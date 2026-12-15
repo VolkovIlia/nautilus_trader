@@ -61,7 +61,7 @@ use nautilus_model::{
     orders::{LIMIT_ORDER_TYPES, Order, OrderAny, STOP_ORDER_TYPES},
     types::{Currency, Money, Price, Quantity, quantity::QuantityRaw},
 };
-use nautilus_portfolio::Portfolio;
+use nautilus_portfolio::{Portfolio, manager::AccountsManager};
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
@@ -2627,10 +2627,12 @@ impl RiskEngine {
             AccountAny::Margin(_) | AccountAny::Betting(_) | AccountAny::Wallet(_) => false,
         };
 
+        let net_futures = matches!(&account, AccountAny::Margin(margin)
+            if AccountsManager::reserves_futures_position(margin, instrument));
         let available_long_qty_raw = self.available_position_quantity(
             instrument.id(),
             account.id(),
-            PositionSide::Long,
+            net_futures,
             OrderSide::Sell,
             check,
             orders,
@@ -2641,7 +2643,7 @@ impl RiskEngine {
                 self.available_position_quantity(
                     instrument.id(),
                     account.id(),
-                    PositionSide::Short,
+                    net_futures,
                     OrderSide::Buy,
                     check,
                     orders,
@@ -2661,6 +2663,7 @@ impl RiskEngine {
             allow_borrowing,
             available_long_qty_raw,
             available_short_qty_raw,
+            net_futures,
             cum_sell_qty_raw: 0,
             cum_buy_qty_raw: 0,
             cum_original_sell_qty_raw: 0,
@@ -2702,23 +2705,34 @@ impl RiskEngine {
         &self,
         instrument_id: InstrumentId,
         account_id: AccountId,
-        position_side: PositionSide,
+        net_futures: bool,
         order_side: OrderSide,
         check: RiskCheck<'_>,
         orders: &[&OrderAny],
     ) -> QuantityRaw {
         let cache = self.cache.borrow();
-        let position_quantity: QuantityRaw = cache
-            .positions_open(
-                None,
-                Some(&instrument_id),
-                None,
-                Some(&account_id),
-                Some(position_side),
-            )
-            .iter()
-            .map(|position| position.quantity.raw())
-            .sum();
+        let (position_side, opposite) = match order_side {
+            OrderSide::Buy => (PositionSide::Short, PositionSide::Long),
+            OrderSide::Sell => (PositionSide::Long, PositionSide::Short),
+        };
+        let held = |side| {
+            cache
+                .positions_open(
+                    None,
+                    Some(&instrument_id),
+                    None,
+                    Some(&account_id),
+                    Some(side),
+                )
+                .iter()
+                .map(|position| position.quantity.raw())
+                .sum::<QuantityRaw>()
+        };
+        let mut position_quantity = held(position_side);
+
+        if net_futures {
+            position_quantity = position_quantity.saturating_sub(held(opposite));
+        }
 
         if position_quantity == 0 {
             return 0;
@@ -3340,6 +3354,7 @@ struct AccountRisk<'a> {
     allow_borrowing: bool,
     available_long_qty_raw: QuantityRaw,
     available_short_qty_raw: QuantityRaw,
+    net_futures: bool,
     cum_sell_qty_raw: QuantityRaw,
     cum_buy_qty_raw: QuantityRaw,
     cum_original_sell_qty_raw: QuantityRaw,
@@ -3862,7 +3877,55 @@ impl AccountRisk<'_> {
         original: Option<(Price, Quantity, bool)>,
         reserved_quantity: QuantityRaw,
     ) -> bool {
-        let Ok(required) = self.initial_margin(order, quantity, price) else {
+        // A reversal retains the existing position collateral until execution.
+        // Price only the excess lots, using the original allocation separately
+        // so an earlier amendment cannot change the prior exposure of a peer.
+        let (quantity_to_fund, original) = if self.net_futures {
+            let (available, pending, prior) = match order.order_side() {
+                OrderSide::Buy => (
+                    self.available_short_qty_raw,
+                    self.cum_buy_qty_raw,
+                    self.cum_original_buy_qty_raw,
+                ),
+                OrderSide::Sell => (
+                    self.available_long_qty_raw,
+                    self.cum_sell_qty_raw,
+                    self.cum_original_sell_qty_raw,
+                ),
+            };
+            let opening = |qty: Quantity, used: QuantityRaw| {
+                AccountsManager::futures_opening_quantity(
+                    self.instrument,
+                    qty,
+                    available.saturating_sub(used),
+                )
+                .map_err(|e| {
+                    self.check.reject(
+                        self.engine,
+                        order,
+                        &OrderDeniedReason::InitialMarginCalculationFailed {
+                            detail: e.to_string(),
+                        }
+                        .to_string(),
+                    );
+                })
+            };
+            let Ok(current) = opening(quantity, pending) else {
+                return false;
+            };
+            let previous = if let Some((price, qty, reducing)) = original {
+                let Ok(uncovered) = opening(qty, prior.saturating_sub(qty.raw())) else {
+                    return false;
+                };
+                Some((price, uncovered, reducing))
+            } else {
+                None
+            };
+            (current, previous)
+        } else {
+            (quantity, original)
+        };
+        let Ok(required) = self.initial_margin(order, quantity_to_fund, price) else {
             return false;
         };
 
