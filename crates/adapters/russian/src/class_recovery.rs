@@ -147,6 +147,40 @@ pub(crate) enum ClassReservation {
     },
 }
 
+impl ClassReservation {
+    fn combine(self, other: Self) -> anyhow::Result<Self> {
+        match (self, other) {
+            (Self::None, next) => Ok(next),
+            (Self::Buy { minimum_nanos: a }, Self::Buy { minimum_nanos: b }) => Ok(Self::Buy {
+                minimum_nanos: a
+                    .checked_add(b)
+                    .context("class cash reservation overflow")?,
+            }),
+            (Self::Sell { units: a }, Self::Sell { units: b }) => Ok(Self::Sell {
+                units: a
+                    .checked_add(b)
+                    .context("class title reservation overflow")?,
+            }),
+            (
+                Self::Deliver {
+                    asset,
+                    amount_nanos: a,
+                },
+                Self::Deliver {
+                    asset: other,
+                    amount_nanos: b,
+                },
+            ) if asset == other => Ok(Self::Deliver {
+                asset,
+                amount_nanos: a
+                    .checked_add(b)
+                    .context("class delivery reservation overflow")?,
+            }),
+            _ => anyhow::bail!("incompatible class reservations"),
+        }
+    }
+}
+
 impl ClassScope {
     pub(crate) fn instrument(&self) -> InstrumentId {
         self.verified.manifest.mapping.instrument
@@ -255,41 +289,73 @@ impl ClassScope {
         journal.order(*id).context("missing class intent")
     }
 
+    // Pending requests absent from GetOrders may have closed while offline.
+    // The full order pass below must confirm each such terminal observation.
+    fn working_requests(
+        journal: &OrderJournal,
+        active: &HashSet<String>,
+    ) -> anyhow::Result<Vec<UUID4>> {
+        let requests: Vec<_> = journal
+            .pending()
+            .into_iter()
+            .filter(|id| active.contains(&id.to_string()))
+            .collect();
+        anyhow::ensure!(
+            requests.len() == active.len(),
+            "unrecognized active class order"
+        );
+        Ok(requests)
+    }
+
     async fn working_reservation(
         &self,
         client: &TBankClient,
         owner: &mut SandboxOrderClient,
         active: &HashSet<String>,
-    ) -> anyhow::Result<(ClassReservation, i64)> {
-        if active.is_empty() {
-            return Ok((ClassReservation::None, 0));
-        }
-        let order = Self::working_intent(owner.journal(), active)?.clone();
-        let initial = owner.recover(order.request_id()).await?;
-        anyhow::ensure!(
-            !initial.status.is_terminal(),
-            "working class order closed during reservation"
-        );
-        let executed = initial.lots_executed;
+    ) -> anyhow::Result<(
+        ClassReservation,
+        HashMap<UUID4, crate::orders::BrokerOrderObservation>,
+    )> {
+        let requests = Self::working_requests(owner.journal(), active)?;
+        let mut observed = HashMap::new();
+        let mut reservation = ClassReservation::None;
+        let mut current = self.clone();
+        let mut margin = None;
 
-        if self.verified.manifest.family == InstrumentFamily::Bond && order.side() == OrderSide::Buy
-        {
-            let mut current = self.clone();
-            current.verified = self.verified.refreshed(client, &self.book).await?;
-            return Ok((current.reservation(&order, executed, None)?, executed));
+        for request in requests {
+            let initial = owner.recover(request).await?;
+            let order = owner
+                .journal()
+                .order(request)
+                .context("missing working intent")?;
+            anyhow::ensure!(
+                !initial.status.is_terminal(),
+                "working class order closed during reservation"
+            );
+
+            if observed.is_empty() && order.side() == OrderSide::Buy {
+                match self.verified.manifest.family {
+                    InstrumentFamily::Bond => {
+                        current.verified = self.verified.refreshed(client, &self.book).await?;
+                    }
+                    InstrumentFamily::Future => {
+                        margin = Some(
+                            crate::live_instruments::futures_margin(client, &self.verified)
+                                .await?
+                                .0,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            reservation = reservation.combine(current.reservation(
+                order,
+                initial.lots_executed,
+                margin,
+            )?)?;
+            observed.insert(request, initial);
         }
-        let margin = if self.verified.manifest.family == InstrumentFamily::Future
-            && order.side() == OrderSide::Buy
-        {
-            Some(
-                crate::live_instruments::futures_margin(client, &self.verified)
-                    .await?
-                    .0,
-            )
-        } else {
-            None
-        };
-        Ok((self.reservation(&order, executed, margin)?, executed))
+        Ok((reservation, observed))
     }
 
     pub(crate) async fn reconcile(
@@ -302,10 +368,10 @@ impl ClassScope {
         let verified = std::slice::from_ref(&self.verified);
         owner.verify_no_stops().await?;
         // A crash can leave two pending identities for one logical order.
-        // Resolve them before computing the sole working reservation.
+        // Resolve them before summing reservations.
         owner.reconcile_replacement().await?;
         let active = owner.active_requests().await?;
-        let (reservation, reserved_executed) =
+        let (reservation, reserved_orders) =
             self.working_reservation(client, owner, &active).await?;
         let before = client
             .class_observation(owner.journal().account(), verified, reservation)
@@ -324,8 +390,8 @@ impl ClassScope {
         let requests = owner.journal().requests();
         let mut orders = Vec::new();
         let mut executions = Vec::new();
-        let mut working_venue = None;
-        let mut working_stages = None;
+        let mut working_venues = HashSet::new();
+        let mut working_stages = Vec::new();
         let mut settlements = Vec::new();
         let mut operations = BTreeMap::new();
         let operations_at = clock();
@@ -364,7 +430,9 @@ impl ClassScope {
             anyhow::ensure!(
                 order.instrument() == self.instrument()
                     && if working {
-                        observation.lots_executed == reserved_executed
+                        reserved_orders
+                            .get(&request)
+                            .is_some_and(|prior| same_working_order(prior, &observation))
                             && (observation.status == BrokerOrderStatus::Partial
                                 || (observation.status == BrokerOrderStatus::New
                                     && observation
@@ -421,8 +489,8 @@ impl ClassScope {
                     &self.verified,
                     &retained,
                 )?;
-                working_venue = Some(VenueOrderId::new_checked(&observation.venue_order_id)?);
-                working_stages = Some((request, stages));
+                working_venues.insert(VenueOrderId::new_checked(&observation.venue_order_id)?);
+                working_stages.push((request, stages));
                 executions.push(flow);
                 continue;
             }
@@ -495,7 +563,7 @@ impl ClassScope {
                     .first()
                     .context("missing settlement fills")?;
 
-                if working_venue == Some(first.venue_order_id) {
+                if working_venues.contains(&first.venue_order_id) {
                     continue;
                 }
                 let key = if settlement.fills.len() == 1 {
@@ -551,19 +619,17 @@ impl ClassScope {
             "broker order inventory changed during reconciliation"
         );
 
-        if !active.is_empty() {
-            let request = Self::working_intent(owner.journal(), &active)?.request_id();
-            let latest = owner
-                .journal()
-                .latest(request)
-                .context("missing working observation")?
-                .clone();
+        let pending = owner.journal().pending();
+        anyhow::ensure!(
+            pending.len() == reserved_orders.len()
+                && pending.iter().all(|id| reserved_orders.contains_key(id)),
+            "retained class inventory changed during reconciliation"
+        );
+
+        for request in pending {
             let confirmed = owner.recover(request).await?;
             anyhow::ensure!(
-                confirmed.status == latest.status
-                    && confirmed.venue_order_id == latest.venue_order_id
-                    && confirmed.lots_executed == latest.lots_executed
-                    && confirmed.actual_commission == latest.actual_commission,
+                same_working_order(&reserved_orders[&request], &confirmed),
                 "working order changed during class reconciliation"
             );
         }
@@ -613,7 +679,7 @@ impl ClassScope {
             None
         };
 
-        if let Some((request, stages)) = working_stages {
+        for (request, stages) in working_stages {
             owner.retain_working_class_stages(request, stages)?;
         }
         owner.retain_class_settlements(settlements)?;
@@ -622,7 +688,7 @@ impl ClassScope {
             orders,
             facts: fills
                 .iter()
-                .map(|fill| cut_fact(fill, working_venue))
+                .map(|fill| cut_fact(fill, working_venues.get(&fill.venue_order_id).copied()))
                 .collect(),
             units,
             balances,
@@ -744,6 +810,19 @@ impl ClassScope {
         }
         Ok(balances)
     }
+}
+
+fn same_working_order(
+    prior: &crate::orders::BrokerOrderObservation,
+    current: &crate::orders::BrokerOrderObservation,
+) -> bool {
+    prior.request_id == current.request_id
+        && prior.status == current.status
+        && prior.venue_order_id == current.venue_order_id
+        && prior.lots_requested == current.lots_requested
+        && prior.lots_executed == current.lots_executed
+        && prior.actual_commission == current.actual_commission
+        && prior.order_date == current.order_date
 }
 
 fn bond_basis(
@@ -1028,6 +1107,101 @@ mod tests {
     }
 
     #[rstest]
+    fn class_restart_matches_remaining_requests_after_one_order_closes() {
+        use nautilus_model::identifiers::ClientOrderId;
+
+        use crate::orders::{BrokerOrderObservation, tests::bond_fixture};
+
+        let (verified, terms) = bond_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("working.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+
+        for id in ["one", "two"] {
+            let request = UUID4::new();
+            let order = PreparedOrder::prepare(
+                "account",
+                request,
+                ClientOrderId::from(id),
+                &verified,
+                &terms,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                Decimal::from(2),
+                Some(Decimal::from(100)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            journal.admit_submit(order).unwrap();
+            journal
+                .observe(BrokerOrderObservation {
+                    request_id: request,
+                    venue_order_id: id.into(),
+                    status: BrokerOrderStatus::New,
+                    lots_requested: 2,
+                    lots_executed: 0,
+                    actual_commission: None,
+                    stages: vec![],
+                    observed_at: 13.into(),
+                    order_date: Some(12.into()),
+                })
+                .unwrap();
+        }
+        let pending = journal.pending();
+        let mut active = pending
+            .iter()
+            .map(ToString::to_string)
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            ClassScope::working_requests(&journal, &active).unwrap(),
+            pending
+        );
+        active.remove(&pending[0].to_string());
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        assert_eq!(
+            ClassScope::working_requests(&journal, &active).unwrap(),
+            vec![pending[1]]
+        );
+        let mut closed = journal.latest(pending[0]).unwrap().clone();
+        closed.observed_at = 15.into();
+        closed.status = BrokerOrderStatus::Cancelled;
+        assert!(!same_working_order(
+            journal.latest(pending[0]).unwrap(),
+            &closed
+        ));
+        journal.observe(closed).unwrap();
+        assert_eq!(journal.pending(), vec![pending[1]]);
+        active.insert(pending[0].to_string());
+        assert!(ClassScope::working_requests(&journal, &active).is_err());
+    }
+
+    #[rstest]
+    fn class_reservations_cannot_cross_sides_wallets_or_overflow() {
+        let buy = ClassReservation::Buy { minimum_nanos: 1 };
+        let sell = ClassReservation::Sell { units: 1 };
+        let asset = |code: &str| ClassReservation::Deliver {
+            asset: Currency::from(code),
+            amount_nanos: 1_000_000_000,
+        };
+        assert!(buy.combine(sell).is_err());
+        assert!(sell.combine(asset("CNY")).is_err());
+        assert!(asset("CNY").combine(asset("XAU")).is_err());
+        assert!(
+            buy.combine(ClassReservation::Buy {
+                minimum_nanos: i128::MAX
+            })
+            .is_err()
+        );
+        assert!(
+            sell.combine(ClassReservation::Sell { units: i64::MAX })
+                .is_err()
+        );
+    }
+
+    #[rstest]
     #[case::bond(InstrumentFamily::Bond, "pt.", "100", 2004)]
     #[case::premium(InstrumentFamily::Option, "rub", "100", 200)]
     #[case::currency(InstrumentFamily::Currency, "rub", "1", 2)]
@@ -1145,16 +1319,17 @@ mod tests {
             started_at: 12.into(),
             received_at: 13.into(),
         };
-        let inventory = |locked: i64| {
-            let wallet = if future { 3000 } else { 3000 - locked };
+        let wallet_view = |locked: i64, total: i64| {
+            let wallet = if future { total } else { total - locked };
             decode_scoped("account", json!({
                 "accountId":"account","money":[{"currency":"rub","units":wallet.to_string()}],
                 "blocked":[{"currency":"rub","units":locked.to_string()}]
             }), json!({"accountId":"account","positions":[{
                 "instrumentUid":"rub-uid","positionUid":"rub-pos","instrumentType":"currency",
-                "ticker":"RUB000UTSTOM","quantity":{"units":"3000"},"blockedLots":{"units":locked.to_string()}
+                "ticker":"RUB000UTSTOM","quantity":{"units":total.to_string()},"blockedLots":{"units":locked.to_string()}
             }]}), std::slice::from_ref(&scope.verified), (window, window), reserve).unwrap()
         };
+        let inventory = |locked| wallet_view(locked, 3000);
         let verify = |locked: i64| {
             scope.verify_inventory(
                 &inventory(locked),
@@ -1164,6 +1339,27 @@ mod tests {
                 reserve,
             )
         };
+        let peer = scope.reservation(&order, 1, margin).unwrap();
+        let group = reserve.combine(peer).unwrap();
+        let minimum = if future {
+            required * 2
+        } else {
+            required + required / 2
+        };
+        let check_group = |locked: i64| {
+            scope.verify_inventory(
+                &wallet_view(locked, 6000),
+                6_000_000_000_000,
+                Decimal::ZERO,
+                future.then_some(i128::from(locked) * 1_000_000_000),
+                group,
+            )
+        };
+        assert!(check_group(minimum - 1).is_err());
+        assert_eq!(
+            check_group(minimum).unwrap()[0].locked.as_decimal(),
+            Decimal::from(minimum)
+        );
         let balances = verify(required).unwrap();
         assert_eq!(balances[0].locked.as_decimal(), Decimal::from(required));
         assert_eq!(
@@ -1259,6 +1455,18 @@ mod tests {
             )
         };
         assert!(verify(ClassReservation::None).is_err());
+        let one = match asset {
+            Some(asset) => ClassReservation::Deliver {
+                asset,
+                amount_nanos: 1_000_000_000,
+            },
+            None => ClassReservation::Sell { units: 1 },
+        };
+        assert!(verify(one).is_err());
+        assert_eq!(
+            verify(one.combine(one).unwrap()).unwrap(),
+            verify(reserve).unwrap()
+        );
         let balances = verify(reserve).unwrap();
         if asset.is_some() {
             assert_eq!(balances[1].locked.as_decimal(), Decimal::from(2));

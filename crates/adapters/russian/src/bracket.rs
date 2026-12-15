@@ -28,6 +28,7 @@ pub(crate) fn verify_netting_route(
     client: ClientId,
     account: AccountId,
     position_id: PositionId,
+    peers: &[OrderAny],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         cached.is_reduce_only() == command.order_init.reduce_only
@@ -47,7 +48,19 @@ pub(crate) fn verify_netting_route(
         cache
             .orders_for_position(&position_id)
             .iter()
-            .all(|other| other.client_order_id() == command.client_order_id || other.is_closed()),
+            .all(|other| other.client_order_id() == command.client_order_id
+                || other.is_closed()
+                || (command.order_init.order_side == OrderSide::Buy
+                    && other.order_side() == OrderSide::Buy
+                    && other.status() == OrderStatus::Accepted
+                    && other.instrument_id() == command.instrument_id
+                    && other.trader_id() == command.trader_id
+                    && other.strategy_id() == command.strategy_id
+                    && other.account_id() == Some(account)
+                    && other.contingency_type().is_none()
+                    && peers
+                        .iter()
+                        .any(|peer| peer.client_order_id() == other.client_order_id()))),
         "position has another working order"
     );
 
@@ -109,7 +122,7 @@ pub(crate) fn resolve_cash_order(
                 scoped && account.get_issuers_id() == journal.account(),
                 "cash order NETTING routing mismatch"
             );
-            verify_netting_route(command, cached, cache, client, account, position_id)?;
+            verify_netting_route(command, cached, cache, client, account, position_id, &[])?;
 
             if command.order_init.order_side == OrderSide::Buy {
                 command.position_id = None;

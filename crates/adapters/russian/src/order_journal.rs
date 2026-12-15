@@ -2164,6 +2164,20 @@ impl OrderJournal {
         Ok(())
     }
 
+    pub(crate) fn verify_class_peer(&self, id: UUID4) -> anyhow::Result<()> {
+        let intent = self.order(id).context("missing class peer")?;
+        anyhow::ensure!(
+            self.production_instrument.is_none()
+                && self.unconfirmed_replacement.is_none()
+                && !self.cancelled_targets.contains(&id)
+                && intent.instruction() == crate::orders::OrderInstruction::LimitDay
+                && intent.release_submission().is_none()
+                && intent.reduction.is_none(),
+            "class peer is not an independent sandbox DAY limit"
+        );
+        Ok(())
+    }
+
     pub(crate) fn active_execution_venues(&self) -> anyhow::Result<HashSet<VenueOrderId>> {
         self.pending()
             .into_iter()

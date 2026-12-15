@@ -1457,7 +1457,12 @@ can fill a whole order against one available lot. Sandbox execution cannot
 establish production liquidity or partial-fill behavior. Live multi-lot
 acceptance remains open.
 
-Class account reconciliation can include one working DAY limit. Position
+A sandbox class account can hold several independent DAY limits on its
+verified instrument. Submit the next order after the previous acceptance
+and account update. All working limits must belong to the same strategy
+and side for additional admission. A pending cancellation, a local
+release, a targeted reduction or a replacement requires exclusive
+admission. To modify one working limit, first cancel its peers. Position
 queries include confirmed partial executions. Fill queries still require
 final commissions for all selected trades. Restart requires the original
 native cache, a matching order and a stable broker inventory. The client
@@ -1468,12 +1473,22 @@ limit. A RUB price must match its exact nominal conversion. Concurrent
 queries with identical client and venue IDs can share a pending read until
 the worker starts it. Reconciliation checks the entire cash or title
 block in Positions and Portfolio. Futures also
-require independent confirmation from WithdrawLimits. A second submission
-is refused while the first order is working. An incomplete execution
-prefix, an unconfirmed debit or an unexplained block prevents startup. In the T-Bank sandbox, a second
-LiveNode process recovered an unfilled one-lot OFZ 26238 DAY buy with its
-reservation and cancelled it. The broker released the full RUB block.
-Other instrument classes still require separate broker confirmation.
+require independent confirmation from WithdrawLimits. The client sums
+the requirements of all working limits before comparing them to the
+broker block. New buys use free RUB and new sells must leave enough
+units to cover every outstanding sale. During restart, an order absent
+from the broker's active list still requires a terminal status. An
+incomplete execution prefix, an unconfirmed debit or an unexplained block
+prevents startup.
+
+In the T-Bank sandbox, LiveNode recovered two simultaneous one-lot OFZ
+26238 DAY buys with a combined reservation of 974.9245 RUB. Cancelling
+the first left the second open with 486.962 RUB blocked. After another
+restart, cancelling all remaining orders released the entire block.
+Neither order filled. Initial broker timestamps exceeded local receipt
+times during this test. Later status reads confirmed the broker states.
+Restart to restore admission after an unresolved submission. Grouped
+sales and other instrument classes still require broker confirmation.
 
 `QueryAccount` requests a new reconciliation on the lifecycle timer.
 Requests may coalesce. A snapshot started before the latest request cannot

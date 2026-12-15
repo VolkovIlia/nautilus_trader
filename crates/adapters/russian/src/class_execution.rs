@@ -358,6 +358,7 @@ fn resolve_class_target(
     cache: &Cache,
     client: ClientId,
     account: AccountId,
+    peers: &[OrderAny],
 ) -> anyhow::Result<Option<OrderAny>> {
     let Some(target) = command.position_id else {
         anyhow::ensure!(
@@ -366,7 +367,7 @@ fn resolve_class_target(
         );
         return Ok(None);
     };
-    crate::bracket::verify_netting_route(command, cached, cache, client, account, target)?;
+    crate::bracket::verify_netting_route(command, cached, cache, client, account, target, peers)?;
 
     if command.order_init.order_side == OrderSide::Buy {
         command.position_id = None;
@@ -1210,7 +1211,26 @@ impl ExecutionClient for ClassExecutionClient {
             self.id,
             self.client.environment(),
         )?;
-        let entry = resolve_class_target(&mut cmd, &order, &cache, self.id, self.account)?;
+        let mut peers = Vec::new();
+
+        for peer in cache.orders_open_refs(None, None, None, Some(&self.account), None) {
+            let peer_id = peer.client_order_id();
+            anyhow::ensure!(
+                cache.client_id(&peer_id) == Some(&self.id)
+                    && peer.strategy_id() == cmd.strategy_id
+                    && matches!(
+                        peer.status(),
+                        OrderStatus::Accepted | OrderStatus::PartiallyFilled
+                    ),
+                "class peer outside stable native strategy inventory"
+            );
+            peers.push(cache.try_order_owned(&peer_id)?);
+        }
+        let entry = resolve_class_target(&mut cmd, &order, &cache, self.id, self.account, &peers)?;
+        anyhow::ensure!(
+            peers.is_empty() || (entry.is_none() && release_id.is_none()),
+            "linked class order requires exclusive admission"
+        );
         let native_cash = account.balances();
         let native_state = account
             .last_event()
@@ -1253,8 +1273,16 @@ impl ExecutionClient for ClassExecutionClient {
                 if let Some(entry) = &entry {
                     verify_class_entry(entry, &cut.orders)?;
                 }
-                let mut order =
-                    prepare(&client, &owner, &scope, &cmd, &cut, release_id.is_some()).await?;
+                let mut order = prepare(
+                    &client,
+                    &owner,
+                    &scope,
+                    &cmd,
+                    &cut,
+                    &peers,
+                    release_id.is_some(),
+                )
+                .await?;
 
                 if let Some(entry) = entry {
                     order.reduction = Some((
@@ -1668,8 +1696,8 @@ impl ClassExecutionClient {
                         let plan = dispatch.admit_cancels(&owner, commands, &sender).await?;
                         let mut requests = Vec::with_capacity(plan.len());
 
-                        // Finish cancellation before settlement, which requires
-                        // an empty active inventory. Reconcile even after a lost reply.
+                        // Finish the batch before reconciling the remaining reservations.
+                        // Reconcile even after a lost reply.
                         for (command, request) in plan {
                             if let Err(e) =
                                 dispatch.cancel(&mut owner, command, request, &sender).await
@@ -1722,12 +1750,89 @@ fn reserve_command(
         .context("class command lane unavailable")
 }
 
+// A sell reserves native units independently of the cash wallet. Count
+// only the remaining units of each confirmed peer, including partial fills.
+fn verify_class_peers(
+    journal: &crate::order_journal::OrderJournal,
+    trader: TraderId,
+    order: &PreparedOrder,
+    peers: &[OrderAny],
+    reports: &[OrderStatusReport],
+    facts: &[ExecutionFillFact],
+    holdings: Decimal,
+) -> anyhow::Result<()> {
+    let mut pending = journal
+        .pending()
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    anyhow::ensure!(
+        pending.len() == peers.len()
+            && reports
+                .iter()
+                .filter(|report| report.order_status.is_open())
+                .count()
+                == peers.len()
+            && (peers.is_empty() || order.instruction() == OrderInstruction::LimitDay),
+        "working class inventory changed before admission"
+    );
+    let mut reserved = Decimal::ZERO;
+
+    for peer in peers {
+        let id = peer.client_order_id();
+        let request = journal
+            .request_for_client(id)
+            .context("class peer not retained")?;
+        journal.verify_class_peer(request)?;
+        let report = reports
+            .iter()
+            .find(|row| row.order_status.is_open() && row.client_order_id == Some(id))
+            .context("missing active class peer report")?;
+        anyhow::ensure!(
+            pending.remove(&request)
+                && peer.instrument_id() == order.instrument()
+                && peer.order_side() == order.side()
+                && !peer.is_reduce_only()
+                && !report.reduce_only
+                && peer.venue_order_id() == Some(report.venue_order_id),
+            "class peer identity or direction conflict"
+        );
+        let prefix: Vec<_> = facts
+            .iter()
+            .filter(|fact| fact.venue_order_id == report.venue_order_id)
+            .cloned()
+            .collect();
+        anyhow::ensure!(
+            crate::recovery::verify_active_fact_prefix(peer, trader, report, &prefix)?,
+            "class peer fill not applied to native order"
+        );
+
+        if order.side() == OrderSide::Sell {
+            reserved = reserved
+                .checked_add(peer.leaves_qty().as_decimal())
+                .context("class sale reservation overflow")?;
+        }
+    }
+
+    if order.side() == OrderSide::Sell {
+        let units = Decimal::from(order.native_units(order.lots())?);
+        let required = reserved
+            .checked_add(units)
+            .context("class sale quantity overflow")?;
+        anyhow::ensure!(
+            holdings >= required,
+            "class sale exceeds unreserved holdings"
+        );
+    }
+    Ok(())
+}
+
 async fn prepare(
     client: &TBankClient,
     owner: &SandboxOrderClient,
     scope: &ClassScope,
     command: &SubmitOrder,
     cut: &ClassCut,
+    peers: &[OrderAny],
     released: bool,
 ) -> anyhow::Result<PreparedOrder> {
     anyhow::ensure!(
@@ -1736,13 +1841,6 @@ async fn prepare(
             .request_for_client(command.client_order_id)
             .is_none(),
         "retained submission must be recovered"
-    );
-    anyhow::ensure!(
-        cut.orders
-            .iter()
-            .all(|report| !report.order_status.is_open())
-            && owner.journal().pending().is_empty(),
-        "working class order blocks new admission"
     );
     owner.verify_no_stops().await?;
     let verified = scope.verified.refreshed(client, &scope.book).await?;
@@ -1764,10 +1862,17 @@ async fn prepare(
         ),
         "scoped sandbox requires a limit order"
     );
-    let units = Decimal::from(order.native_units(order.lots())?);
-    if order.side() == OrderSide::Sell {
-        anyhow::ensure!(cut.units >= units, "class sale exceeds confirmed holdings");
-    } else {
+    verify_class_peers(
+        owner.journal(),
+        command.trader_id,
+        &order,
+        peers,
+        &cut.orders,
+        &cut.facts,
+        cut.units,
+    )?;
+
+    if order.side() == OrderSide::Buy {
         let future = verified.manifest.family == InstrumentFamily::Future;
         check_class_buy_capacity(client, &order, future).await?;
         let available = cut
@@ -1785,10 +1890,6 @@ async fn prepare(
         let required = class_cash_requirement(&order, &verified, terms, margin)?;
         anyhow::ensure!(available >= required, "insufficient scoped sandbox cash");
     }
-    anyhow::ensure!(
-        owner.active_requests().await?.is_empty(),
-        "broker inventory changed before class submission"
-    );
     let status = client.trading_status(mapping).await?;
     if released {
         status.require_exchange_order(order.instruction())?;
@@ -1798,6 +1899,17 @@ async fn prepare(
             "broker limit orders unavailable"
         );
     }
+    anyhow::ensure!(
+        owner.active_requests().await?
+            == owner
+                .journal()
+                .pending()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        "broker inventory changed before class submission"
+    );
+    cut.require_fresh(clock(), scope.max_age_ns)?;
     Ok(order)
 }
 
@@ -2394,7 +2506,7 @@ mod tests {
             .unwrap();
         let mut buy = command(&entry);
         assert!(
-            resolve_class_target(&mut buy, &entry, &cache, client, account)
+            resolve_class_target(&mut buy, &entry, &cache, client, account, &[])
                 .unwrap()
                 .is_none()
         );
@@ -2407,6 +2519,31 @@ mod tests {
         let accepted = TestOrderEventStubs::accepted(&entry, account, VenueOrderId::from("V1"));
         cache.update_order(&accepted).unwrap();
         entry.apply(accepted).unwrap();
+        let mut group = Cache::default();
+        group.add_instrument(instrument.clone()).unwrap();
+        group.add_client_account(client, account);
+        let next = make("peer", OrderSide::Buy, 10);
+
+        for item in [&entry, &next] {
+            group
+                .add_order(item.clone(), Some(target), Some(client), false)
+                .unwrap();
+        }
+        let mut next_cmd = command(&next);
+        assert!(resolve_class_target(&mut next_cmd, &next, &group, client, account, &[]).is_err());
+        assert!(
+            resolve_class_target(
+                &mut next_cmd,
+                &next,
+                &group,
+                client,
+                account,
+                std::slice::from_ref(&entry)
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(next_cmd.position_id.is_none());
         let fill = TestOrderEventStubs::filled(
             &entry,
             &instrument,
@@ -2427,7 +2564,7 @@ mod tests {
             .add_order(sale.clone(), Some(target), Some(client), false)
             .unwrap();
         let resolve =
-            |cmd: &mut SubmitOrder| resolve_class_target(cmd, &sale, &cache, client, account);
+            |cmd: &mut SubmitOrder| resolve_class_target(cmd, &sale, &cache, client, account, &[]);
         let mut missing = command(&sale);
         missing.position_id = None;
         assert!(resolve(&mut missing).is_err());
@@ -2476,6 +2613,133 @@ mod tests {
             verify_class_reductions(&cache, &journal, trader, ClientId::from("OTHER"), account)
                 .is_err()
         );
+    }
+
+    #[rstest::rstest]
+    #[case::sales(OrderSide::Sell)]
+    #[case::purchases(OrderSide::Buy)]
+    fn working_class_peers_require_matching_native_orders_and_free_title(#[case] side: OrderSide) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+        };
+
+        use crate::{
+            order_journal::OrderJournal,
+            orders::{BrokerOrderObservation, BrokerOrderStatus, tests::bond_fixture},
+        };
+
+        let (verified, terms) = bond_fixture();
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let prepare = |id: &str, side, instruction| {
+            PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from(id),
+                &verified,
+                &terms,
+                side,
+                instruction,
+                Decimal::from(2),
+                Some(Decimal::from(100)),
+                11.into(),
+                5,
+            )
+            .unwrap()
+        };
+        let mut peers = Vec::new();
+        let mut reports = Vec::new();
+
+        for id in ["first", "second"] {
+            let order = prepare(id, side, OrderInstruction::LimitDay);
+            let obs = BrokerOrderObservation {
+                request_id: order.request_id(),
+                venue_order_id: format!("venue-{id}"),
+                status: BrokerOrderStatus::New,
+                lots_requested: 2,
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 13.into(),
+                order_date: Some(12.into()),
+            };
+            let report = reports::order_report(account, &order, &obs).unwrap();
+            let mut peer = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(order.instrument())
+                .client_order_id(order.client_order_id())
+                .side(side)
+                .quantity(report.quantity)
+                .price(report.price.unwrap())
+                .time_in_force(TimeInForce::Day)
+                .build();
+            peer.apply(TestOrderEventStubs::submitted(&peer, account))
+                .unwrap();
+            peer.apply(TestOrderEventStubs::accepted(
+                &peer,
+                account,
+                report.venue_order_id,
+            ))
+            .unwrap();
+            peers.push(peer);
+            reports.push(report);
+            journal.admit_submit(order).unwrap();
+            journal.observe(obs).unwrap();
+        }
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        let trader = peers[0].trader_id();
+        let target = journal.pending()[0];
+        let next = prepare("third", side, OrderInstruction::LimitDay);
+        let opposite = if side == OrderSide::Sell {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        reports.reverse();
+        let verify =
+            |journal: &OrderJournal, order: &PreparedOrder, native: &[OrderAny], held: i32| {
+                verify_class_peers(
+                    journal,
+                    trader,
+                    order,
+                    native,
+                    &reports,
+                    &[],
+                    Decimal::from(held),
+                )
+            };
+        verify(&journal, &next, &peers, 6).unwrap();
+        assert_eq!(
+            verify(&journal, &next, &peers, 5).is_ok(),
+            side == OrderSide::Buy
+        );
+        assert!(verify(&journal, &next, &peers[..1], 6).is_err());
+        assert!(
+            verify(
+                &journal,
+                &prepare("third", opposite, OrderInstruction::LimitDay),
+                &peers,
+                6
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                &journal,
+                &prepare("third", side, OrderInstruction::LimitIoc),
+                &peers,
+                6
+            )
+            .is_err()
+        );
+        journal
+            .admit_cancel(UUID4::new(), target, 15.into())
+            .unwrap();
+        assert!(verify(&journal, &next, &peers, 6).is_err());
     }
 
     #[rstest::rstest]
