@@ -12,10 +12,13 @@ use std::{
 };
 
 use anyhow::Context;
+use nautilus_common::messages::execution::GenerateOrderStatusReports;
 use nautilus_core::{UUID4, UnixNanos};
+use nautilus_live::execution::reports::retain_order_status_reports;
 use nautilus_model::{
     enums::OrderSide,
     identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
+    reports::OrderStatusReport,
 };
 use serde::{Deserialize, Serialize};
 
@@ -126,6 +129,9 @@ pub struct ExecutionConflictReview {
 struct Entry {
     order: PreparedOrder,
     latest: Option<BrokerOrderObservation>,
+    // Rebuilt from the journal. Repeated polls must not move terminal
+    // orders into a more recent reconciliation window.
+    terminal_at: Option<UnixNanos>,
     stages: HashMap<String, BrokerFillStage>,
     costs: Option<MatchedCosts>,
 }
@@ -595,6 +601,82 @@ impl OrderJournal {
     #[must_use]
     pub fn latest(&self, id: UUID4) -> Option<&BrokerOrderObservation> {
         self.entries.get(&id).and_then(|e| e.latest.as_ref())
+    }
+
+    /// Read native order reports from an offline journal without opening a broker connection.
+    /// Use the original header instrument for production, or `None` for sandbox.
+    ///
+    /// # Errors
+    /// Returns an error if another owner holds the journal, the account or header scope
+    /// differs, or the retained orders cannot answer the query.
+    pub fn read_order_status_reports(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+        cmd: &GenerateOrderStatusReports,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        Self::reopen_scoped(path, account, production_instrument)?
+            .retained_order_status_reports(cmd)
+    }
+
+    /// Return the most recent durable observation per native order without a broker RPC.
+    /// Terminal windows use the first local observation of closure. Open orders
+    /// are retained regardless of lookback. Superseded venue aliases are omitted.
+    ///
+    /// # Errors
+    /// Returns an error if journal state is unresolved, broker evidence is missing,
+    /// or time bounds are invalid.
+    pub fn retained_order_status_reports(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        crate::reports::validate_order_query(cmd)?;
+        self.require_consistent_executions()?;
+        anyhow::ensure!(
+            self.unconfirmed_replacement.is_none(),
+            "unresolved replacement"
+        );
+        let environment = if self.production_instrument.is_some() {
+            crate::tbank::Environment::Production
+        } else {
+            crate::tbank::Environment::Sandbox
+        };
+        let account = environment.account_id(&self.account)?;
+        let mut reports = Vec::new();
+
+        for id in self.requests() {
+            let entry = self.entries.get(&id).context("missing journal intent")?;
+
+            if cmd
+                .instrument_id
+                .is_some_and(|instrument| entry.order.instrument() != instrument)
+            {
+                continue;
+            }
+            let obs = entry
+                .latest
+                .as_ref()
+                .context("missing broker order observation")?;
+
+            if cmd.open_only && obs.status.is_terminal() {
+                continue;
+            }
+            let mut report = crate::reports::order_report(account, &entry.order, obs)?;
+
+            if obs.status.is_terminal() {
+                let at = entry
+                    .terminal_at
+                    .context("missing terminal observation time")?;
+                anyhow::ensure!(
+                    report.ts_accepted <= at && at <= obs.observed_at,
+                    "invalid terminal observation interval"
+                );
+                report.ts_last = at;
+            }
+            reports.push(report);
+        }
+        retain_order_status_reports(&mut reports, cmd);
+        Ok(reports)
     }
 
     /// All retained actual stages, including those absent from a later unary response.
@@ -2188,6 +2270,7 @@ impl OrderJournal {
                     Entry {
                         order,
                         latest: None,
+                        terminal_at: None,
                         stages: HashMap::new(),
                         costs: None,
                     },
@@ -2202,6 +2285,7 @@ impl OrderJournal {
                     Entry {
                         order,
                         latest: None,
+                        terminal_at: None,
                         stages: HashMap::new(),
                         costs: None,
                     },
@@ -2231,6 +2315,10 @@ impl OrderJournal {
                 for stage in &obs.stages {
                     entry.stages.insert(stage.trade_id.clone(), stage.clone());
                 }
+
+                if obs.status.is_terminal() {
+                    entry.terminal_at.get_or_insert(obs.observed_at);
+                }
                 entry.latest = Some(obs);
             }
             Record::Costs {
@@ -2257,6 +2345,10 @@ impl OrderJournal {
                     .entries
                     .get_mut(&latest.request_id)
                     .expect("validated production order");
+
+                if latest.status.is_terminal() {
+                    entry.terminal_at.get_or_insert(latest.observed_at);
+                }
                 entry.latest = Some(latest);
                 entry.costs = Some(matched);
                 self.execution_conflict = None;
@@ -2978,6 +3070,17 @@ mod tests {
         );
         assert_eq!(journal.requests(), vec![a]);
         assert_eq!(journal.pending().len(), 2);
+        let query = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            30.into(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(journal.retained_order_status_reports(&query).is_err());
 
         if production {
             assert!(
@@ -3037,6 +3140,10 @@ mod tests {
         );
         assert_eq!(journal.request_for_venue("original"), Some(a));
         assert_eq!(journal.request_for_venue("replacement"), Some(b));
+        let reports = journal.retained_order_status_reports(&query).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].client_order_id, Some(original.client_order_id()));
+        assert_eq!(reports[0].venue_order_id, VenueOrderId::from("replacement"));
         assert!(journal.verify_private_inventory().is_ok());
     }
 
@@ -3097,6 +3204,114 @@ mod tests {
             journal
                 .verify_financial_membership(UUID4::new(), portfolio)
                 .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::sandbox(false)]
+    #[case::production(true)]
+    fn terminal_windows_survive_later_reads_and_restart(#[case] production: bool) {
+        use nautilus_model::enums::OrderStatus;
+
+        use crate::orders::BrokerOrderStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("query.jsonl");
+        let order = prepared();
+        let anchor = production.then_some(order.instrument());
+        let mut journal = OrderJournal::create_scoped(&path, order.account(), anchor).unwrap();
+
+        if production {
+            journal
+                .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                    bond_coupons: vec![],
+                    account: "account".into(),
+                    opened_at: 1_u64.into(),
+                    as_of: 10_u64.into(),
+                    cash_nanos: 100_000_000_000,
+                    positions: HashMap::new(),
+                    executions: vec![],
+                    orders: HashMap::new(),
+                })
+                .unwrap();
+        }
+        let mut cmd = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            30.into(),
+            false,
+            Some(order.instrument()),
+            Some(15.into()),
+            Some(15.into()),
+            None,
+            None,
+        );
+        assert!(
+            journal
+                .retained_order_status_reports(&cmd)
+                .unwrap()
+                .is_empty()
+        );
+        journal.admit_submit(order.clone()).unwrap();
+        assert!(journal.retained_order_status_reports(&cmd).is_err());
+        let mut obs = BrokerOrderObservation {
+            request_id: order.request_id(),
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: order.lots(),
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 12.into(),
+            order_date: Some(11.into()),
+        };
+        journal.observe(obs.clone()).unwrap();
+        // Open orders remain visible even outside the terminal time filter.
+        assert_eq!(
+            journal.retained_order_status_reports(&cmd).unwrap().len(),
+            1
+        );
+        obs.status = BrokerOrderStatus::Cancelled;
+        obs.observed_at = 15.into();
+        journal.observe(obs.clone()).unwrap();
+        obs.observed_at = 23.into();
+        journal.observe(obs).unwrap();
+        assert!(
+            OrderJournal::read_order_status_reports(&path, order.account(), anchor, &cmd).is_err()
+        );
+        drop(journal);
+
+        let rows =
+            OrderJournal::read_order_status_reports(&path, order.account(), anchor, &cmd).unwrap();
+        let journal = OrderJournal::reopen_scoped(&path, order.account(), anchor).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.ts_last, UnixNanos::from(15_u64));
+        assert_eq!(row.ts_init, UnixNanos::from(23_u64));
+        assert_eq!(row.order_status, OrderStatus::Canceled);
+        assert_eq!(row.client_order_id, Some(order.client_order_id()));
+        cmd.start = Some(16.into());
+        assert!(journal.retained_order_status_reports(&cmd).is_err());
+        cmd.end = None;
+        assert!(
+            journal
+                .retained_order_status_reports(&cmd)
+                .unwrap()
+                .is_empty()
+        );
+        cmd.start = None;
+        cmd.open_only = true;
+        assert!(
+            journal
+                .retained_order_status_reports(&cmd)
+                .unwrap()
+                .is_empty()
+        );
+        cmd.open_only = false;
+        cmd.instrument_id = Some(InstrumentId::from("OTHER.MOEX"));
+        assert!(
+            journal
+                .retained_order_status_reports(&cmd)
+                .unwrap()
+                .is_empty()
         );
     }
 

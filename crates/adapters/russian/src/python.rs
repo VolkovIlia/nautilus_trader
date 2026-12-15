@@ -5,13 +5,16 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use nautilus_common::{
     factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
+    messages::execution::GenerateOrderStatusReports,
     providers::InstrumentProvider,
 };
 use nautilus_core::{
+    UUID4,
     datetime::try_datetime_to_unix_nanos,
     python::{to_pyruntime_err, to_pyvalue_err},
     register_pyo3_constants,
     string::secret::SecretString,
+    time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
     data::{BarType, QuoteTick},
@@ -19,6 +22,7 @@ use nautilus_model::{
     identifiers::{AccountId, ClientId, InstrumentId, Venue},
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
+    reports::OrderStatusReport,
 };
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{IntoPyObjectExt, prelude::*};
@@ -42,6 +46,36 @@ use crate::{
     },
     tbank::{Environment, TBankClient},
 };
+
+fn read_retained_orders(
+    py: Python<'_>,
+    config: &TBankReconciliationConfig,
+    anchor: Option<InstrumentId>,
+    instrument_id: Option<InstrumentId>,
+    start_ns: Option<u64>,
+    end_ns: Option<u64>,
+    open_only: bool,
+) -> PyResult<Vec<OrderStatusReport>> {
+    let cmd = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        get_atomic_clock_realtime().get_time_ns(),
+        open_only,
+        instrument_id,
+        start_ns.map(Into::into),
+        end_ns.map(Into::into),
+        None,
+        None,
+    );
+    py.detach(|| {
+        OrderJournal::read_order_status_reports(
+            &config.journal_path,
+            &config.broker_account,
+            anchor,
+            &cmd,
+        )
+        .map_err(to_pyruntime_err)
+    })
+}
 
 /// Explicit native bar mapping; volume conversion is never inferred.
 #[derive(Clone, Copy, Debug)]
@@ -927,6 +961,28 @@ impl TBankSandboxExecutionClientConfig {
         self.max_age_ns
     }
 
+    /// Read the last durable status of each native order from an offline journal.
+    /// No broker refresh. Inclusive bounds filter first terminal observations only.
+    #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, open_only=false))]
+    fn retained_order_status_reports(
+        &self,
+        py: Python<'_>,
+        instrument_id: Option<InstrumentId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+        open_only: bool,
+    ) -> PyResult<Vec<OrderStatusReport>> {
+        read_retained_orders(
+            py,
+            &self.reconciliation,
+            None,
+            instrument_id,
+            start_ns,
+            end_ns,
+            open_only,
+        )
+    }
+
     /// Creates a fresh, empty journal for this sandbox account without contacting the broker.
     fn create_journal(&self) -> PyResult<()> {
         if self.derivative_recovery {
@@ -1075,6 +1131,28 @@ impl PyTBankProductionExecutionClientConfig {
                 max_working_orders,
             })
         })
+    }
+
+    /// Read the last durable status of each native order from an offline journal.
+    /// No broker refresh. Inclusive bounds filter first terminal observations only.
+    #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, open_only=false))]
+    fn retained_order_status_reports(
+        &self,
+        py: Python<'_>,
+        instrument_id: Option<InstrumentId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+        open_only: bool,
+    ) -> PyResult<Vec<OrderStatusReport>> {
+        read_retained_orders(
+            py,
+            &self.execution.reconciliation,
+            Some(self.execution.instrument),
+            instrument_id,
+            start_ns,
+            end_ns,
+            open_only,
+        )
     }
 
     /// Create a new journal without opening an existing path or sending a broker command.

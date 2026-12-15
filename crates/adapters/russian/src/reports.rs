@@ -29,6 +29,21 @@ use crate::{
     tbank::{Quotation, integer},
 };
 
+pub(crate) fn validate_order_query(cmd: &GenerateOrderStatusReports) -> anyhow::Result<()> {
+    if cmd.open_only {
+        return validate_open_order_query(cmd);
+    }
+    anyhow::ensure!(
+        cmd.params.is_none()
+            && cmd
+                .start
+                .is_none_or(|start| start <= cmd.end.unwrap_or(cmd.ts_init))
+            && cmd.end.is_none_or(|end| end <= cmd.ts_init),
+        "invalid retained order query"
+    );
+    Ok(())
+}
+
 pub(crate) fn validate_open_order_query(cmd: &GenerateOrderStatusReports) -> anyhow::Result<()> {
     // LiveNode supplies a lookback for its open-order check. A current broker
     // snapshot includes resting orders even if accepted before that lookback.

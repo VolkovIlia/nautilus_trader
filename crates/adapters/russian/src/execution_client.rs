@@ -2030,7 +2030,6 @@ impl ExecutionClient for TBankReconciliationClient {
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         self.ready()?;
-        crate::reports::validate_open_order_query(cmd)?;
         anyhow::ensure!(
             self.instruments.is_empty()
                 || cmd
@@ -2039,11 +2038,7 @@ impl ExecutionClient for TBankReconciliationClient {
             "order request outside configured instrument scope"
         );
         let mut inner = self.inner.lock().await;
-        let reports = inner.collect_orders(self.account, cmd.open_only).await?;
-        Ok(reports
-            .into_iter()
-            .filter(|r| cmd.instrument_id.is_none_or(|id| id == r.instrument_id))
-            .collect())
+        inner.query_order_status_reports(self.account, cmd).await
     }
     async fn generate_fill_reports(
         &self,

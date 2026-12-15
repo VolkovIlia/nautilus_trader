@@ -4,7 +4,7 @@ use std::{collections::HashSet, path::Path};
 
 use anyhow::Context;
 use jiff::Timestamp;
-use nautilus_common::messages::execution::{ModifyOrder, SubmitOrder};
+use nautilus_common::messages::execution::{GenerateOrderStatusReports, ModifyOrder, SubmitOrder};
 use nautilus_core::{
     UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos, string::secret::SecretString,
     time::get_atomic_clock_realtime,
@@ -2022,6 +2022,48 @@ impl SandboxOrderClient {
         );
         c.or(v).context("unknown original request")
     }
+
+    pub(crate) async fn query_order_status_reports(
+        &mut self,
+        account: AccountId,
+        cmd: &GenerateOrderStatusReports,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        crate::reports::validate_order_query(cmd)?;
+        // Refresh all working orders, including any that just became terminal.
+        // A terminal submission acknowledgement may lack its broker order date.
+        // Complete that evidence once rather than polling every closed order.
+        if !cmd.open_only {
+            for id in self.journal.requests() {
+                if self
+                    .journal
+                    .latest(id)
+                    .is_some_and(|obs| obs.status.is_terminal() && obs.order_date.is_none())
+                {
+                    self.recover_report(account, id).await?;
+                }
+            }
+        }
+        let mut active = self.collect_orders(account, true).await?;
+
+        if cmd.open_only {
+            active.retain(|report| {
+                cmd.instrument_id
+                    .is_none_or(|id| id == report.instrument_id)
+            });
+            return Ok(active);
+        }
+        let reports = self.journal.retained_order_status_reports(cmd)?;
+        log::debug!(
+            "Collected {} T-Bank order status reports including {} working orders",
+            reports.len(),
+            reports
+                .iter()
+                .filter(|row| row.order_status.is_open())
+                .count(),
+        );
+        Ok(reports)
+    }
+
     // GetOrders covers active orders only. Query it both before and after
     // recovering retained orders; unknown or changing inventory is an error.
     pub(crate) async fn collect_orders(

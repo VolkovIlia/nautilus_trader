@@ -1409,3 +1409,24 @@ def test_sandbox_timeout_retries_only_observations(
         with pytest.raises(module["URLError"]):
             read(Transport(), "SandboxService", method, {})
         assert len(calls) == 1
+
+
+def test_offline_order_reports_require_a_valid_matching_journal(tmp_path: Path) -> None:
+    """
+    Read a sandbox journal without network access and reject mismatched scopes.
+    """
+    path = tmp_path / "orders.jsonl"
+    config = TBankSandboxExecutionClientConfig("demo-42", "test-token", path, [], "[]")
+    with pytest.raises(RuntimeError):
+        config.retained_order_status_reports()
+    assert not path.exists()
+    config.create_journal()
+    original = path.read_bytes()
+    assert config.retained_order_status_reports() == []
+    assert config.retained_order_status_reports(open_only=True) == []
+    with pytest.raises(RuntimeError, match="invalid retained order query"):
+        config.retained_order_status_reports(start_ns=20, end_ns=10)
+    other = TBankSandboxExecutionClientConfig("demo-43", "test-token", path, [], "[]")
+    with pytest.raises(RuntimeError):
+        other.retained_order_status_reports()
+    assert path.read_bytes() == original

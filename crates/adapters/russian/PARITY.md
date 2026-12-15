@@ -842,7 +842,37 @@ include blocked holdings. An absent holding yields a flat report for its
 configured instrument. Wallet balances are accounted for separately.
 
 LiveNode's open-order lookback includes resting orders accepted before the
-window. Historical snapshots and complete external order history are unavailable.
+window. With `open_check_open_only=False`, the execution client also returns
+the last status of each closed native order retained in this account journal.
+The inclusive time filter uses the first durable observation of closure
+(`ts_last`). A new broker observation updates the receipt time (`ts_init`)
+without moving closure into a new window. Neither timestamp is an exchange execution
+time. Only the current request in a replacement chain represents a native order.
+
+After stopping the node, call `retained_order_status_reports()` on the sandbox
+or production execution config to read the same journal offline. Optional
+`instrument_id`, `start_ns`, `end_ns` and `open_only` select reports. A running
+owner holds an exclusive lock. Rust exposes
+`OrderJournal::read_order_status_reports` for an offline journal and
+`OrderJournal::retained_order_status_reports` for its current owner.
+Offline open statuses can be stale. These queries do not reconstruct past
+snapshots or external orders.
+
+```python
+from nautilus_trader.live import LiveExecutionEngineConfig
+
+# Pass the engine config to LiveNodeBuilder.with_exec_engine_config.
+engine_config = LiveExecutionEngineConfig(
+    open_check_interval_secs=30.0,
+    open_check_open_only=False,
+    open_check_lookback_mins=60,
+)
+
+# After the node releases the journal, use its execution client config.
+for report in execution_config.retained_order_status_reports(instrument_id=instrument_id):
+    print(report.client_order_id, report.order_status, report.ts_last)
+```
+
 Cash bulk fill queries require a verified opening baseline and reconciliation
 of subsequent trades. Venue-specific queries use retained order identity.
 Fill windows include both endpoints. A selected trade with unresolved fees

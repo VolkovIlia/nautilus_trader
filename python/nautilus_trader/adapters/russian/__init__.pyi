@@ -188,6 +188,13 @@ class TBankProductionExecutionClientConfig:
         exposure_limits_json: str | None = None,
         max_working_orders: int = 1,
     ) -> typing.Awaitable[TBankProductionExecutionClientConfig]: ...
+    def retained_order_status_reports(
+        self,
+        instrument_id: model.InstrumentId | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+        open_only: bool = False,
+    ) -> list[model.OrderStatusReport]: ...
     def create_journal(self) -> None: ...
 
 @typing.final
@@ -258,6 +265,13 @@ class TBankSandboxExecutionClientConfig:
         max_operation_pages: int = 10,
         max_age_ns: int = ...,
     ) -> TBankSandboxExecutionClientConfig: ...
+    def retained_order_status_reports(
+        self,
+        instrument_id: model.InstrumentId | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+        open_only: bool = False,
+    ) -> list[model.OrderStatusReport]: ...
     def create_journal(self) -> None: ...
 
 @typing.final

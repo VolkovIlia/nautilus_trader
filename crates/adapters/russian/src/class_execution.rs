@@ -961,12 +961,11 @@ impl ExecutionClient for ClassExecutionClient {
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         self.check_report_scope(cmd.instrument_id)?;
-        reports::validate_open_order_query(cmd)?;
         let reports = self
             .owner
             .lock()
             .await
-            .collect_orders(self.account, cmd.open_only)
+            .query_order_status_reports(self.account, cmd)
             .await?;
         anyhow::ensure!(
             reports
