@@ -587,7 +587,8 @@ impl ClassScope {
             && !executions.is_empty())
         .then(|| bond_basis(&executions, &self.book, posted_cash))
         .transpose()?;
-        let (mut cash, mut units, fills) = exact_ledger(initial_cash, executions)?;
+        let (mut cash, mut units, fills) =
+            exact_ledger(initial_cash, executions, self.verified.manifest.family)?;
 
         if let Some(expiration) = &delivery {
             anyhow::ensure!(
@@ -724,6 +725,19 @@ impl ClassScope {
                 .map_or(0, |row| row.amount_nanos)
         };
         let locked = blocked(rub_currency);
+        // A short is a signed derivative position, never a source of deliverable
+        // title. Require independent confirmation of the whole collateral block.
+        let short = units < Decimal::ZERO;
+        if short {
+            anyhow::ensure!(
+                self.verified.manifest.family == InstrumentFamily::Future
+                    && self.asset_wallet.is_none()
+                    && matches!(reservation, ClassReservation::None)
+                    && locked > 0
+                    && guarantee == Some(locked),
+                "unverified short futures inventory"
+            );
+        }
         let expected_title = match reservation {
             ClassReservation::Sell { units } => units,
             _ => 0,
@@ -747,7 +761,7 @@ impl ClassScope {
                 && inventory
                     .holdings
                     .iter()
-                    .all(|row| row.unblocked >= 0 && row.instrument == self.instrument()),
+                    .all(|row| (short || row.unblocked >= 0) && row.instrument == self.instrument()),
             "unexplained class title reservation"
         );
         anyhow::ensure!(
@@ -858,6 +872,7 @@ fn bond_basis(
 fn exact_ledger(
     initial: i128,
     executions: Vec<SandboxSettlement>,
+    family: InstrumentFamily,
 ) -> anyhow::Result<(i128, Decimal, Vec<FillReport>)> {
     let mut cash = initial;
     let mut quantity = Decimal::ZERO;
@@ -866,6 +881,10 @@ fn exact_ledger(
 
     for settlement in executions {
         if let Some(principal) = settlement.cash_principal {
+            anyhow::ensure!(
+                family != InstrumentFamily::Future,
+                "unexpected futures principal"
+            );
             cash = cash
                 .checked_add(principal.amount_nanos)
                 .context("class principal overflow")?;
@@ -887,7 +906,10 @@ fn exact_ledger(
                 -amount
             })
             .context("class position overflow")?;
-        anyhow::ensure!(quantity >= Decimal::ZERO, "class inventory became short");
+        anyhow::ensure!(
+            family == InstrumentFamily::Future || quantity >= Decimal::ZERO,
+            "class inventory became short"
+        );
         let mut fee = fill.commission.as_decimal();
         fee.rescale(9);
         anyhow::ensure!(
@@ -956,10 +978,14 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::positive(99)]
-    #[case::zero(0)]
-    #[case::negative(-99)]
-    fn working_futures_prefix_uses_point_evidence_and_never_posts_principal(#[case] points: i64) {
+    #[case::positive(99, OrderSide::Buy)]
+    #[case::zero(0, OrderSide::Buy)]
+    #[case::negative(-99, OrderSide::Buy)]
+    #[case::short(101, OrderSide::Sell)]
+    fn working_futures_prefix_uses_point_evidence_and_never_posts_principal(
+        #[case] points: i64,
+        #[case] side: OrderSide,
+    ) {
         use nautilus_common::messages::execution::GenerateFillReports;
         use nautilus_model::{financial::QuoteConvention, identifiers::ClientOrderId};
 
@@ -977,7 +1003,7 @@ mod tests {
             ClientOrderId::from("partial"),
             &verified,
             &terms,
-            OrderSide::Buy,
+            side,
             OrderInstruction::LimitDay,
             Decimal::from(3),
             Some(Decimal::from(100)),
@@ -988,10 +1014,14 @@ mod tests {
         let account = AccountId::from("TBANK_SANDBOX-account");
         let timestamp = "1970-01-01T00:00:00.000000012Z";
         let price = json!({"currency":"pt.", "units":points.to_string()});
+        let (direction, operation_type, sign) = match side {
+            OrderSide::Buy => ("ORDER_DIRECTION_BUY", "OPERATION_TYPE_BUY", 1_i64),
+            OrderSide::Sell => ("ORDER_DIRECTION_SELL", "OPERATION_TYPE_SELL", -1_i64),
+        };
         let raw = json!({
             "orderId":"venue", "orderRequestId":request.to_string(), "instrumentUid":"uid",
             "executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
-            "lotsRequested":"3", "lotsExecuted":"1", "direction":"ORDER_DIRECTION_BUY",
+            "lotsRequested":"3", "lotsExecuted":"1", "direction":direction,
             "orderType":"ORDER_TYPE_LIMIT", "executedCommission":{"currency":"rub","units":"1"},
             "stages":[{"tradeId":"A","quantity":"1","executionTime":timestamp,"price":price}]
         });
@@ -1010,10 +1040,10 @@ mod tests {
         );
         let operation = json!({
             "id":"venue","brokerAccountId":"account","instrumentUid":"uid","positionUid":"pos",
-            "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BUY",
+            "state":"OPERATION_STATE_EXECUTED","type":operation_type,
             "quantity":"3","quantityDone":"1","quantityRest":"2",
             "commission":{"currency":"rub","units":"-1"},
-            "payment":{"currency":"rub","units":(-points * 25).to_string()},
+            "payment":{"currency":"rub","units":(-sign * points * 25).to_string()},
             "tradesInfo":{"trades":[{"num":"A","quantity":"1","date":timestamp,"price":price}]}
         });
         let debit = json!({"parentOperationId":"venue","brokerAccountId":"account","type":"OPERATION_TYPE_BROKER_FEE",
@@ -1030,11 +1060,27 @@ mod tests {
             .unwrap();
         assert_eq!(stages, retained);
         assert!(flow.cash_principal.is_none());
-        let (cash, units, _) = exact_ledger(4_000_000_000_000, vec![flow]).unwrap();
+
+        if side == OrderSide::Sell {
+            for family in [
+                InstrumentFamily::Option,
+                InstrumentFamily::Bond,
+                InstrumentFamily::Currency,
+            ] {
+                assert!(exact_ledger(4_000_000_000_000, vec![flow.clone()], family).is_err());
+            }
+            let mut invalid = flow.clone();
+            invalid.cash_principal = Some(invalid.reported_payment);
+            assert!(
+                exact_ledger(4_000_000_000_000, vec![invalid], InstrumentFamily::Future).is_err()
+            );
+        }
+        let (cash, units, _) =
+            exact_ledger(4_000_000_000_000, vec![flow], verified.manifest.family).unwrap();
         assert_eq!(cash, 3_999_000_000_000);
-        assert_eq!(units, Decimal::ONE);
+        assert_eq!(units, Decimal::from(sign));
         let mut wrong_payment = operation;
-        wrong_payment["payment"]["units"] = json!((1 - points * 25).to_string());
+        wrong_payment["payment"]["units"] = json!((1 - sign * points * 25).to_string());
         let mismatch =
             reports::SandboxSettlementEvidence::new(&verified, &terms, wrong_payment, Some(&debit))
                 .unwrap();
@@ -1112,6 +1158,77 @@ mod tests {
         let settlement = proof.settlement(account, &order, &partial).unwrap();
         assert!(facts[0].same_execution(&fact(&settlement.fills[0])));
         assert_eq!(settlement.fills[0].commission, Money::from("1 RUB"));
+    }
+
+    #[rstest]
+    fn short_future_requires_signed_broker_consensus_and_confirmed_collateral() {
+        use nautilus_model::enums::PositionSide;
+
+        use crate::accounts::{ObservationWindow, WithdrawalObservation, decode};
+
+        let (mut verified, terms) = crate::orders::tests::bond_fixture();
+        verified.manifest.family = InstrumentFamily::Future;
+        let scope = ClassScope {
+            verified,
+            book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
+            asset_wallet: None,
+            max_age_ns: 10,
+            max_pages: 2,
+        };
+        let window = |start: u64| ObservationWindow {
+            started_at: start.into(),
+            received_at: (start + 1).into(),
+        };
+        let instruments = std::slice::from_ref(&scope.verified);
+        let wallet = json!([{"currency":"rub","units":"3999"}]);
+        let lock = json!([{"currency":"rub","units":"500"}]);
+        let read = |qty: &str| {
+            decode(
+                "account",
+                json!({"accountId":"account","money":wallet,"blocked":lock,
+                "futures":[{"instrumentUid":"uid","positionUid":"pos","balance":"-2"}]}),
+                json!({"accountId":"account","positions":[
+                {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+                 "ticker":"RUB000UTSTOM","quantity":{"units":"3999"},"blockedLots":{"units":"500"}},
+                {"instrumentUid":"uid","positionUid":"pos","instrumentType":"futures",
+                 "quantity":{"units":qty}}]}),
+                instruments,
+                (window(12), window(13)),
+            )
+        };
+        assert!(read("2").is_err());
+        let inventory = read("-2").unwrap();
+        let guarantee = WithdrawalObservation::decode(
+            json!({"money":wallet,"blocked":lock,"blockedGuarantee":lock}),
+            window(14),
+        )
+        .unwrap()
+        .verify_futures_guarantee(&inventory, 16.into(), 10)
+        .unwrap();
+        let reports = inventory
+            .security_position_reports(AccountId::from("TBANK_SANDBOX-account"), instruments, None)
+            .unwrap();
+        assert_eq!(reports[0].position_side, PositionSide::Short);
+        assert_eq!(reports[0].signed_decimal_qty, Decimal::from(-2));
+        let check = |qty, block, reservation| {
+            scope.verify_inventory(
+                &inventory,
+                3_999_000_000_000,
+                Decimal::from(qty),
+                block,
+                reservation,
+            )
+        };
+        let none = ClassReservation::None;
+        let balances = check(-2, Some(guarantee), none).unwrap();
+        assert_eq!(balances[0].free.as_decimal(), Decimal::from(3499));
+        assert_eq!(balances[0].locked.as_decimal(), Decimal::from(500));
+        assert!(check(2, Some(guarantee), none).is_err());
+        assert!(check(-1, Some(guarantee), none).is_err());
+        for block in [None, Some(0), Some(guarantee - 1)] {
+            assert!(check(-2, block, none).is_err());
+        }
+        assert!(check(-2, Some(guarantee), ClassReservation::Sell { units: 1 }).is_err());
     }
 
     #[rstest]
@@ -1743,7 +1860,8 @@ mod tests {
             let fill = &flow.fills[0];
             assert_eq!(cut_fact(fill, Some(fill.venue_order_id)), pending[0]);
             assert_eq!(cut_fact(fill, None), fact(fill));
-            let (cash, units, _) = exact_ledger(4_000_000_000_000, vec![flow]).unwrap();
+            let (cash, units, _) =
+                exact_ledger(4_000_000_000_000, vec![flow], verified.manifest.family).unwrap();
             assert_eq!(cash, 3_007_000_000_000);
             assert_eq!(units, Decimal::ONE);
             assert_eq!(pending[0].commission, FillCommission::Unknown);
@@ -1821,7 +1939,8 @@ mod tests {
             assert!(
                 exact_ledger(
                     4_000_000_000_000,
-                    vec![settlement.clone(), settlement.clone()]
+                    vec![settlement.clone(), settlement.clone()],
+                    verified.manifest.family,
                 )
                 .is_err()
             );
@@ -1830,7 +1949,12 @@ mod tests {
                 bond_basis(std::slice::from_ref(&settlement), &book, 0).unwrap(),
                 (2_996_000_000_000, -1_000_000_000)
             );
-            let (cash, units, fills) = exact_ledger(4_000_000_000_000, vec![settlement]).unwrap();
+            let (cash, units, fills) = exact_ledger(
+                4_000_000_000_000,
+                vec![settlement],
+                verified.manifest.family,
+            )
+            .unwrap();
             assert_eq!(cash, 1_003_000_000_000);
             assert_eq!(units, Decimal::from(3));
             assert_eq!(fills.len(), 2);

@@ -2676,6 +2676,9 @@ impl ExecutionEngine {
             };
             let oms_type = cache.resolve_oms_type(order.strategy_id(), Some(client_id));
             let equity = matches!(instrument, InstrumentAny::Equity(_));
+            // Only a scoped, broker-reported margin account below can replay
+            // signed futures exposure. Deferred cash positions remain long-only.
+            let future = matches!(instrument, InstrumentAny::FuturesContract(_));
 
             if !equity {
                 let Some(adapter) = self.clients.get(&client_id) else {
@@ -2701,7 +2704,7 @@ impl ExecutionEngine {
                     || account.calculated_account_state()
                     || oms_type != OmsType::Netting
                     || order.strategy_id().is_external()
-                    || !(order.is_buy() || order.is_reduce_only())
+                    || !(future || order.is_buy() || order.is_reduce_only())
                 {
                     return;
                 }
@@ -2768,7 +2771,7 @@ impl ExecutionEngine {
                     && cache.resolve_oms_type(order.strategy_id(), Some(client_id))
                         == OmsType::Netting;
 
-                if !equity && position.is_short() {
+                if !equity && !future && position.is_short() {
                     return;
                 }
 

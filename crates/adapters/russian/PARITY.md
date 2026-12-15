@@ -1676,6 +1676,17 @@ the cash reconciliation only. Individual trade fees remain unknown until
 terminal settlement. Missing evidence, a changing order or a native fill
 without its matching position fragment prevents resume.
 
+The scoped sandbox futures ledger preserves the sign of settled trades.
+To reconcile a net short, the execution history, Positions and Portfolio
+must agree on the negative quantity. The account must have a positive RUB
+block fully confirmed as guarantee by WithdrawLimits and no working
+reservations. Futures notional never credits the wallet. The native
+execution engine can replay multiple fills of a sale with pending fees
+on the opted-in broker margin account under NETTING and settle their
+commissions once. This does not enable new short sales or recovery of
+a still-working short sale. Opening and covering shorts require separate
+admission and reservation support. Cash class recovery remains long-only.
+
 For futures buys, Positions and WithdrawLimits must report the same RUB
 block. A position guarantee is included in the Positions wallet. With no
 position, a working purchase can instead reserve cash with zero guarantee.

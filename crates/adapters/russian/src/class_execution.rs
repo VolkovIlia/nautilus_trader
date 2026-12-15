@@ -4453,14 +4453,16 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::bond(InstrumentFamily::Bond, 1, 990_000_000_000)]
-    #[case::future(InstrumentFamily::Future, 1, 9_900_000_000_000)]
-    #[case::yuan(InstrumentFamily::Currency, 10, 990_000_000)]
-    #[case::option(InstrumentFamily::Option, 1, 99_000_000_000)]
+    #[case::bond(InstrumentFamily::Bond, 1, 990_000_000_000, OrderSide::Buy)]
+    #[case::future(InstrumentFamily::Future, 1, 9_900_000_000_000, OrderSide::Buy)]
+    #[case::yuan(InstrumentFamily::Currency, 10, 990_000_000, OrderSide::Buy)]
+    #[case::option(InstrumentFamily::Option, 1, 99_000_000_000, OrderSide::Buy)]
+    #[case::short_future(InstrumentFamily::Future, 1, 9_900_000_000_000, OrderSide::Sell)]
     fn class_partial_stages_survive_restart_before_final_fee(
         #[case] family: InstrumentFamily,
         #[case] lot: u32,
         #[case] amount_nanos: i128,
+        #[case] side: OrderSide,
     ) {
         use nautilus_model::{financial::ExactMoney, reports::FillCommission};
 
@@ -4486,6 +4488,7 @@ mod tests {
             InstrumentFamily::Bond => terms.money.quotation,
             _ => unreachable!(),
         };
+        let lots = if side == OrderSide::Sell { 4 } else { 3 };
         let request = UUID4::new();
         let order = PreparedOrder::prepare(
             "account",
@@ -4493,10 +4496,10 @@ mod tests {
             ClientOrderId::from("partial"),
             &verified,
             &terms,
-            OrderSide::Buy,
+            side,
             OrderInstruction::LimitDay,
-            Decimal::from(3 * lot),
-            Some(Decimal::from(100)),
+            Decimal::from(lots * lot),
+            Some(Decimal::from(if side == OrderSide::Buy { 100 } else { 99 })),
             11.into(),
             5,
         )
@@ -4521,7 +4524,7 @@ mod tests {
             request_id: request,
             venue_order_id: "venue".into(),
             status: BrokerOrderStatus::Partial,
-            lots_requested: 3,
+            lots_requested: i64::from(lots),
             lots_executed: 1,
             actual_commission: None,
             stages: vec![stage.clone()],
@@ -4549,6 +4552,21 @@ mod tests {
         verify_partial_publication(&journal, &scope, &order, &partial);
 
         if matches!(family, InstrumentFamily::Bond | InstrumentFamily::Future) {
+            // Exercise a second fill while an existing short still has a pending fee.
+            if side == OrderSide::Sell {
+                let mut second = stage.clone();
+                second.trade_id = "two".into();
+                second.execution_at = 15.into();
+                partial.stages = vec![stage.clone(), second];
+                partial.lots_executed = 2;
+                partial.observed_at = 16.into();
+                journal.observe(partial.clone()).unwrap();
+                partial.stages.clear();
+            }
+            let facts = journal
+                .class_execution_facts(request, &scope.verified, &scope.book)
+                .unwrap();
+            assert_eq!(facts.len(), if side == OrderSide::Sell { 2 } else { 1 });
             let report = reports::order_report(facts[0].account_id, &order, &partial).unwrap();
             drop(journal);
             let native = replay_working_order(&path, &scope, report.clone(), &facts);
@@ -4589,7 +4607,11 @@ mod tests {
         }
 
         let mut invalid = stage.clone();
-        invalid.price.amount_nanos *= 2;
+        if side == OrderSide::Buy {
+            invalid.price.amount_nanos *= 2;
+        } else {
+            invalid.price.amount_nanos /= 2;
+        }
         let check = |value| {
             reports::sandbox_class_facts(
                 facts[0].account_id,
@@ -4610,8 +4632,8 @@ mod tests {
         let mut invalid = stage;
         invalid.price.amount_nanos += 1;
         assert!(check(invalid).is_err());
-        partial.lots_executed = 2;
-        partial.observed_at = 16.into();
+        partial.lots_executed += 1;
+        partial.observed_at = 17.into();
         journal.observe(partial.clone()).unwrap();
         assert!(
             journal
@@ -4645,7 +4667,7 @@ mod tests {
         let mut order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument)
             .client_order_id(id)
-            .side(OrderSide::Buy)
+            .side(report.order_side.unwrap())
             .quantity(report.quantity)
             .price(report.price.unwrap())
             .time_in_force(TimeInForce::Day)
@@ -4737,6 +4759,11 @@ mod tests {
         .unwrap();
         let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
         engine.register_client(Box::new(adapter)).unwrap();
+        let signed_qty = if report.order_side.unwrap() == OrderSide::Buy {
+            Decimal::ONE
+        } else {
+            Decimal::from(-2)
+        };
         let reports = [report];
 
         for _ in 0..2 {
@@ -4753,7 +4780,7 @@ mod tests {
             let native = cache.order(&id).unwrap();
             assert_eq!(native.status(), OrderStatus::PartiallyFilled);
             assert_eq!(native.leaves_qty().as_decimal(), Decimal::from(2));
-            assert_eq!(native.trade_ids().len(), 1);
+            assert_eq!(native.trade_ids().len(), facts.len());
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
             let sender = EventSender::from(tx);
             assert!(
@@ -4770,9 +4797,14 @@ mod tests {
             );
             assert!(rx.try_recv().is_err());
             let position = cache.position(cache.position_id(&id).unwrap()).unwrap();
-            assert_eq!(position.signed_qty, Decimal::ONE);
-            assert_eq!(position.events.len(), 1);
-            assert_eq!(position.events[0].commission, None);
+            assert_eq!(position.signed_qty, signed_qty);
+            assert_eq!(position.events.len(), facts.len());
+            assert!(
+                position
+                    .events
+                    .iter()
+                    .all(|event| event.commission.is_none())
+            );
         }
 
         let working = cache.borrow().order(&id).unwrap().clone();
@@ -4787,8 +4819,10 @@ mod tests {
         );
         let fee = Money::from("1 RUB");
         let mut settled = facts.to_vec();
-        settled[0].commission = FillCommission::Final(fee);
-        settled[0].ts_init = 20.into();
+        for fact in &mut settled {
+            fact.commission = FillCommission::Final(fee);
+            fact.ts_init = 20.into();
+        }
 
         for _ in 0..2 {
             engine
@@ -4804,9 +4838,14 @@ mod tests {
             let cache = cache.borrow();
             assert_eq!(cache.order(&id).unwrap().status(), OrderStatus::Canceled);
             let position = cache.position(cache.position_id(&id).unwrap()).unwrap();
-            assert_eq!(position.signed_qty, Decimal::ONE);
-            assert_eq!(position.events.len(), 1);
-            assert_eq!(position.events[0].commission, Some(fee));
+            assert_eq!(position.signed_qty, signed_qty);
+            assert_eq!(position.events.len(), facts.len());
+            assert!(
+                position
+                    .events
+                    .iter()
+                    .all(|event| event.commission == Some(fee))
+            );
             let original = cache
                 .order(&id)
                 .unwrap()
@@ -4856,9 +4895,9 @@ mod tests {
         let mut cached = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(order.instrument())
             .client_order_id(order.client_order_id())
-            .side(OrderSide::Buy)
+            .side(report.order_side.unwrap())
             .quantity(report.quantity)
-            .price(Price::from("100.00"))
+            .price(report.price.unwrap())
             .time_in_force(TimeInForce::Day)
             .build();
         cached
