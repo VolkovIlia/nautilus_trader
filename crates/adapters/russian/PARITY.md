@@ -1523,9 +1523,15 @@ any required fee debit, payment and broker inventory. The remaining lots
 determine the cash or delivery reservation. The cumulative debit enters
 the cash reconciliation only. Individual trade fees remain unknown until
 terminal settlement. Missing evidence, a changing order or a native fill
-without its matching position fragment prevents resume. For futures buys
-the guarantee covers both executed and remaining lots. Positions and
-WithdrawLimits must agree on the block within the total wallet.
+without its matching position fragment prevents resume.
+
+For futures buys, Positions and WithdrawLimits must report the same RUB
+block. A position guarantee is included in the Positions wallet. With no
+position, a working purchase can instead reserve cash with zero guarantee.
+In that case Positions reports free cash, and free cash plus the entire
+block must match both Portfolio and WithdrawLimits totals. The reserve
+must still cover the required margin. A mixed block with a nonzero
+guarantee smaller than the block prevents resume.
 
 LiveNode forwards the adapter's durable storage requirement and local
 order release check to the execution engine. Early quantity posting for

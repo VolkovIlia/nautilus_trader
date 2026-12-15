@@ -770,7 +770,15 @@ impl ClassScope {
         } else if guarantee.is_none() {
             anyhow::ensure!(locked == 0, "unexplained class cash block");
         }
-        let total = if let Some(collateral) = guarantee {
+        let total = if guarantee == Some(0) && locked > 0 {
+            anyhow::ensure!(
+                matches!(reservation, ClassReservation::Buy { .. }) && units.is_zero(),
+                "unexpected futures order block"
+            );
+            wallet(rub_currency)
+                .checked_add(locked)
+                .context("futures wallet overflow")?
+        } else if let Some(collateral) = guarantee {
             anyhow::ensure!(collateral == locked, "futures guarantee changed");
             wallet(rub_currency)
         } else {
@@ -1319,8 +1327,8 @@ mod tests {
             started_at: 12.into(),
             received_at: 13.into(),
         };
-        let wallet_view = |locked: i64, total: i64| {
-            let wallet = if future { total } else { total - locked };
+        let wallet_view = |locked: i64, total: i64, collateral: bool| {
+            let wallet = if collateral { total } else { total - locked };
             decode_scoped("account", json!({
                 "accountId":"account","money":[{"currency":"rub","units":wallet.to_string()}],
                 "blocked":[{"currency":"rub","units":locked.to_string()}]
@@ -1329,7 +1337,47 @@ mod tests {
                 "ticker":"RUB000UTSTOM","quantity":{"units":total.to_string()},"blockedLots":{"units":locked.to_string()}
             }]}), std::slice::from_ref(&scope.verified), (window, window), reserve).unwrap()
         };
-        let inventory = |locked| wallet_view(locked, 3000);
+
+        if future {
+            use crate::accounts::WithdrawalObservation;
+
+            let available = wallet_view(500, 3000, false);
+            let withdrawal = |total: i64, block: i64, guarantee: i64| {
+                WithdrawalObservation::decode(
+                    json!({
+                        "money":[{"currency":"rub","units":total.to_string()}],
+                        "blocked":[{"currency":"rub","units":block.to_string()}],
+                        "blockedGuarantee":[{"currency":"rub","units":guarantee.to_string()}]
+                    }),
+                    ObservationWindow {
+                        started_at: 14.into(),
+                        received_at: 15.into(),
+                    },
+                )
+                .unwrap()
+                .verify_futures_guarantee(&available, 16.into(), 5)
+            };
+            let guarantee = withdrawal(3000, 500, 0).unwrap();
+            assert_eq!(guarantee, 0);
+            assert!(withdrawal(2500, 500, 500).is_err());
+            assert!(withdrawal(3000, 499, 0).is_err());
+            assert!(withdrawal(3000, 500, 1).is_err());
+            assert!(withdrawal(3001, 500, 0).is_err());
+            let check_cash = |reservation| {
+                scope.verify_inventory(
+                    &available,
+                    3_000_000_000_000,
+                    Decimal::ZERO,
+                    Some(guarantee),
+                    reservation,
+                )
+            };
+            let balance = check_cash(reserve).unwrap();
+            assert_eq!(balance[0].free.as_decimal(), Decimal::from(2500));
+            assert_eq!(balance[0].locked.as_decimal(), Decimal::from(500));
+            assert!(check_cash(ClassReservation::None).is_err());
+        }
+        let inventory = |locked| wallet_view(locked, 3000, future);
         let verify = |locked: i64| {
             scope.verify_inventory(
                 &inventory(locked),
@@ -1348,7 +1396,7 @@ mod tests {
         };
         let check_group = |locked: i64| {
             scope.verify_inventory(
-                &wallet_view(locked, 6000),
+                &wallet_view(locked, 6000, future),
                 6_000_000_000_000,
                 Decimal::ZERO,
                 future.then_some(i128::from(locked) * 1_000_000_000),

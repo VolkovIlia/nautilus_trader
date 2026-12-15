@@ -600,13 +600,24 @@ pub(crate) fn decode_scoped(
                         .checked_add(reserve.amount_nanos)
                         .context("broker recovery wallet total overflow")?
                 };
+                // An unfilled futures buy can lock cash separately from position
+                // collateral. Positions then reports free RUB, Portfolio reports
+                // total RUB. WithdrawLimits must independently prove the split.
+                let order_only = future_guarantee_scope
+                    && matches!(reservation, ClassReservation::Buy { .. })
+                    && holdings.iter().all(|holding| holding.quantity == 0)
+                    && currency == Currency::RUB()
+                    && available
+                        .checked_add(reserve.amount_nanos)
+                        .and_then(|value| Decimal::try_from_i128_with_scale(value, 9).ok())
+                        == Some(quantity);
                 anyhow::ensure!(
                     !row.blocked
                         && !*matched
                         && (currency != Currency::RUB()
                             || money.iter().any(|row| row.currency == currency))
                         && blocked == Decimal::try_from_i128_with_scale(reserve.amount_nanos, 9)?
-                        && quantity == Decimal::try_from_i128_with_scale(total, 9)?,
+                        && (order_only || quantity == Decimal::try_from_i128_with_scale(total, 9)?),
                     "portfolio currency reservation differs from Positions"
                 );
                 *matched = true;
@@ -912,13 +923,28 @@ impl WithdrawalObservation {
             Ok(rows.first().map_or(0, |row| row.amount_nanos))
         };
         let amount = blocked(&inventory.blocked_money)?;
+        let guarantee = blocked(&self.guarantee)?;
+        let order_only = guarantee == 0 && amount > 0;
+        let total = blocked(&self.money)?;
+        let wallet_matches = if order_only {
+            inventory
+                .holdings
+                .iter()
+                .all(|holding| holding.quantity == 0)
+                && inventory.money.len() == 1
+                && blocked(&inventory.money)?.checked_add(amount) == Some(total)
+        } else {
+            self.money == inventory.money && guarantee == amount
+        };
         anyhow::ensure!(
-            self.money == inventory.money
+            wallet_matches
                 && blocked(&self.blocked)? == amount
-                && blocked(&self.guarantee)? == amount,
+                && (amount == 0
+                    || matches!(inventory.currency_rows.as_slice(), [row]
+                    if row.quantity == Decimal::try_from_i128_with_scale(total, 9)?)),
             "futures Positions and WithdrawLimits guarantee mismatch"
         );
-        Ok(amount)
+        Ok(guarantee)
     }
 }
 
