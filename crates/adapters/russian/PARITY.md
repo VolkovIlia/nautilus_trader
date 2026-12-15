@@ -1100,11 +1100,20 @@ sandbox reconciliation retains the operation, fee debit and dated terms
 after verifying balances, positions and order inventory. Repeated reads
 check those inputs against the original intent and retained stages.
 
+One reconciliation compares all previously confirmed executions before
+writing new settlement evidence. A single new execution uses the existing
+`SandboxSettlement` record. Multiple new executions share one
+`SandboxSettlements` record and one sync. Repeating the same reconciliation
+adds no settlement records. Broker observations are still journaled separately.
+A conflict leaves the previous confirmations intact. Offline reports reflect
+the last confirmed data and cannot establish that the latest online check passed.
+
 Older sandbox journals without settlement records need a successful
 online reconciliation before class fills are available offline. Back up
-the journal before upgrading. Older clients reject the new
-`SandboxSettlement` record. Keep the journal private because it contains
-broker transaction data.
+the journal before upgrading. Older clients reject unknown record types.
+The 2 MiB limit applies to the whole new record. An oversized batch fails
+before append, and an incomplete tail prevents reopening. Keep the journal
+private because it contains broker transaction data.
 
 Class sandbox accounts remain scoped to one instrument. DAY and IOC
 limits accept multiple whole lots. The account must own the full sale

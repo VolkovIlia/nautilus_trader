@@ -279,10 +279,7 @@ impl SandboxOrderClient {
             "class settlement requires a class owner"
         );
 
-        for (request, evidence) in settlements {
-            self.journal.retain_sandbox_settlement(request, evidence)?;
-        }
-        Ok(())
+        self.journal.retain_sandbox_settlements(settlements)
     }
 
     pub(crate) fn extend_production_scope(

@@ -450,6 +450,21 @@ impl SandboxSettlementEvidence {
         })
     }
 
+    // Called only after settlement() has decoded and validated every trade.
+    pub(crate) fn validated_trade_ids(&self) -> impl Iterator<Item = &str> {
+        self.operation["tradesInfo"]["trades"]
+            .as_array()
+            .expect("validated settlement trades")
+            .iter()
+            .map(|trade| trade["num"].as_str().expect("validated trade ID"))
+    }
+
+    pub(crate) fn operation_ids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.operation)
+            .chain(self.fee_debit.as_ref())
+            .filter_map(|row| row["id"].as_str())
+    }
+
     pub(crate) fn agrees_with(
         &self,
         later: &Self,

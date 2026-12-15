@@ -37,6 +37,13 @@ const MAX_LINE: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SettlementRow {
+    request_id: UUID4,
+    evidence: Box<SandboxSettlementEvidence>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Record {
     Header {
         version: u32,
@@ -72,10 +79,8 @@ enum Record {
         request_id: UUID4,
         matched: MatchedCosts,
     },
-    SandboxSettlement {
-        request_id: UUID4,
-        evidence: Box<SandboxSettlementEvidence>,
-    },
+    SandboxSettlement(SettlementRow),
+    SandboxSettlements(Vec<SettlementRow>),
     // Additive v2 record: old readers fail closed on this unknown variant.
     ExecutionConflict(ExecutionConflictEvidence),
     RecheckedMarketAcknowledgement {
@@ -216,6 +221,8 @@ pub struct OrderJournal {
     verified_fee_correction: Option<crate::corrections::FeeCorrectionEvidence>,
     rest_spot_baseline: Option<Box<crate::history_recovery::ReconciledSpotHistory>>,
     retained_coupons: Option<(UnixNanos, Vec<BondCouponPosting>)>,
+    settlement_trades: HashSet<String>,
+    settlement_operations: HashSet<String>,
     entries: HashMap<UUID4, Entry>,
     clients: HashMap<ClientOrderId, UUID4>,
     replacements: HashMap<UUID4, UUID4>,
@@ -267,6 +274,8 @@ impl OrderJournal {
             verified_fee_correction: None,
             rest_spot_baseline: None,
             retained_coupons: None,
+            settlement_trades: HashSet::new(),
+            settlement_operations: HashSet::new(),
             entries: HashMap::new(),
             clients: HashMap::new(),
             replacements: HashMap::new(),
@@ -777,29 +786,111 @@ impl OrderJournal {
         crate::reports::selected_fills(cmd, account, facts)
     }
 
-    pub(crate) fn retain_sandbox_settlement(
+    // Compare the entire broker cut before appending any new proof. A failed
+    // comparison must leave every previously unconfirmed execution untouched.
+    pub(crate) fn retain_sandbox_settlements(
         &mut self,
-        request_id: UUID4,
-        evidence: SandboxSettlementEvidence,
+        settlements: Vec<(UUID4, SandboxSettlementEvidence)>,
     ) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
-        let entry = self
-            .entries
-            .get(&request_id)
-            .context("unknown settlement request")?;
+        let mut seen = HashSet::new();
+        let mut fresh = Vec::new();
 
-        if let Some(prior) = &entry.settlement {
-            return prior.agrees_with(
-                &evidence,
-                self.report_account()?,
-                &entry.order,
-                &self.settlement_observation(request_id)?,
-            );
+        for (request_id, evidence) in settlements {
+            anyhow::ensure!(seen.insert(request_id), "duplicate settlement request");
+            let entry = self
+                .entries
+                .get(&request_id)
+                .context("unknown settlement request")?;
+
+            if let Some(prior) = &entry.settlement {
+                prior.agrees_with(
+                    &evidence,
+                    self.report_account()?,
+                    &entry.order,
+                    &self.settlement_observation(request_id)?,
+                ).inspect_err(|_| {
+                    log::error!("T-Bank sandbox settlement disagrees with retained evidence, refusing reconciliation");
+                })?;
+            } else {
+                fresh.push(SettlementRow {
+                    request_id,
+                    evidence: Box::new(evidence),
+                });
+            }
         }
-        self.commit(Record::SandboxSettlement {
-            request_id,
-            evidence: Box::new(evidence),
-        })
+        anyhow::ensure!(
+            self.clients.values().all(|id| {
+                self.entries[id]
+                    .latest
+                    .as_ref()
+                    .is_some_and(|obs| (obs.lots_executed > 0) == seen.contains(id))
+            }),
+            "incomplete sandbox settlement inventory"
+        );
+
+        match fresh.len() {
+            0 => Ok(()),
+            1 => self.commit(Record::SandboxSettlement(fresh.remove(0))),
+            _ => self.commit(Record::SandboxSettlements(fresh)),
+        }
+    }
+
+    fn validate_settlements(&self, rows: &[SettlementRow]) -> anyhow::Result<()> {
+        self.require_consistent_executions()?;
+        let account = self.report_account()?;
+        let mut requests = HashSet::new();
+        let mut trades = HashSet::new();
+        let mut operations = HashSet::new();
+        let mut instrument = None;
+
+        for row in rows {
+            let entry = self
+                .entries
+                .get(&row.request_id)
+                .context("unknown settlement request")?;
+            anyhow::ensure!(
+                self.production_instrument.is_none()
+                    && self.clients.get(&entry.order.client_order_id()) == Some(&row.request_id)
+                    && requests.insert(row.request_id)
+                    && *instrument.get_or_insert(entry.order.instrument())
+                        == entry.order.instrument()
+                    && entry.settlement.is_none()
+                    && entry.costs.is_none(),
+                "invalid sandbox settlement scope"
+            );
+            row.evidence.settlement(
+                account,
+                &entry.order,
+                &self.settlement_observation(row.request_id)?,
+            )?;
+
+            for trade in row.evidence.validated_trade_ids() {
+                anyhow::ensure!(
+                    !self.settlement_trades.contains(trade) && trades.insert(trade),
+                    "duplicate settlement trade identity"
+                );
+            }
+
+            for operation in row.evidence.operation_ids() {
+                anyhow::ensure!(
+                    !self.settlement_operations.contains(operation) && operations.insert(operation),
+                    "duplicate settlement operation identity"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn install_settlement(&mut self, row: SettlementRow) {
+        self.settlement_trades
+            .extend(row.evidence.validated_trade_ids().map(str::to_owned));
+        self.settlement_operations
+            .extend(row.evidence.operation_ids().map(str::to_owned));
+        self.entries
+            .get_mut(&row.request_id)
+            .expect("validated settlement")
+            .settlement = Some(row.evidence);
     }
 
     // A terminal broker response may omit trades already seen on a partial fill.
@@ -2162,25 +2253,25 @@ impl OrderJournal {
                     .context("missing original execution conflict")?;
                 evidence.verify(review)?;
             }
-            Record::SandboxSettlement {
-                request_id,
-                evidence,
-            } => {
-                let entry = self
-                    .entries
-                    .get(request_id)
-                    .context("unknown settlement request")?;
-                anyhow::ensure!(
-                    self.production_instrument.is_none()
-                        && entry.settlement.is_none()
-                        && entry.costs.is_none(),
-                    "invalid sandbox settlement scope"
-                );
-                evidence.settlement(
-                    self.report_account()?,
-                    &entry.order,
-                    &self.settlement_observation(*request_id)?,
-                )?;
+            Record::SandboxSettlement(row) => {
+                self.validate_settlements(std::slice::from_ref(row))?;
+            }
+            Record::SandboxSettlements(rows) => {
+                anyhow::ensure!(rows.len() >= 2, "invalid settlement batch size");
+                self.validate_settlements(rows)?;
+                let outstanding = self
+                    .clients
+                    .values()
+                    .filter(|id| {
+                        let entry = &self.entries[*id];
+                        entry.settlement.is_none()
+                            && entry
+                                .latest
+                                .as_ref()
+                                .is_some_and(|obs| obs.lots_executed > 0)
+                    })
+                    .count();
+                anyhow::ensure!(rows.len() == outstanding, "incomplete settlement batch");
             }
             Record::Costs {
                 request_id,
@@ -2529,14 +2620,11 @@ impl OrderJournal {
                 }
                 entry.latest = Some(obs);
             }
-            Record::SandboxSettlement {
-                request_id,
-                evidence,
-            } => {
-                self.entries
-                    .get_mut(&request_id)
-                    .expect("validated settlement")
-                    .settlement = Some(evidence);
+            Record::SandboxSettlement(row) => self.install_settlement(row),
+            Record::SandboxSettlements(rows) => {
+                for row in rows {
+                    self.install_settlement(row);
+                }
             }
             Record::Costs {
                 request_id,

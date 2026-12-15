@@ -991,6 +991,98 @@ mod tests {
     }
 
     #[rstest]
+    fn sandbox_settlement_batch_is_atomic_on_conflict_and_replay() {
+        use nautilus_model::identifiers::ClientOrderId;
+
+        use crate::{
+            order_journal::OrderJournal,
+            orders::{
+                BrokerOrderObservation, OrderInstruction, PreparedOrder, tests::bond_fixture,
+            },
+        };
+
+        let (verified, terms) = bond_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("batch.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let submit = |journal: &mut OrderJournal, venue: &str| {
+            let request = UUID4::new();
+            let order = PreparedOrder::prepare(
+                "account",
+                request,
+                ClientOrderId::from(venue),
+                &verified,
+                &terms,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                Decimal::ONE,
+                Some(Decimal::from(100)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            let observation = BrokerOrderObservation::decode(&order, json!({
+                "orderId":venue,"orderRequestId":request.to_string(),"instrumentUid":"uid",
+                "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL","lotsRequested":"1",
+                "lotsExecuted":"1","direction":"ORDER_DIRECTION_BUY","orderType":"ORDER_TYPE_LIMIT",
+                "executedCommission":{"currency":"rub","units":"0"}
+            }),20.into()).unwrap();
+            journal.admit_submit(order).unwrap();
+            journal.observe(observation).unwrap();
+            request
+        };
+        let proof = |venue: &str, trade: &str| {
+            reports::SandboxSettlementEvidence::new(&verified, &terms, json!({
+                "id":venue,"brokerAccountId":"account","instrumentUid":"uid","positionUid":"pos",
+                "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BUY",
+                "quantity":"1","quantityDone":"1","quantityRest":"0",
+                "commission":{"currency":"rub","units":"0"},"payment":{"currency":"rub","units":"-1002"},
+                "accruedInt":{"currency":"rub","units":"2"},
+                "tradesInfo":{"trades":[{"num":trade,"quantity":"1",
+                    "date":"1970-01-01T00:00:00.000000013Z","price":{"currency":"rub","units":"1000"}}]}
+            }), None).unwrap()
+        };
+        let a = submit(&mut journal, "first");
+        let first = (a, proof("first", "A"));
+        journal
+            .retain_sandbox_settlements(vec![first.clone()])
+            .unwrap();
+        let b = submit(&mut journal, "second");
+        let c = submit(&mut journal, "third");
+        let second = (b, proof("second", "B"));
+        let third = (c, proof("third", "C"));
+        let before = std::fs::read(&path).unwrap();
+
+        for invalid in [
+            vec![
+                second.clone(),
+                third.clone(),
+                (a, proof("first", "changed")),
+            ],
+            vec![first.clone(), second.clone()],
+            vec![first.clone(), second.clone(), second.clone()],
+            vec![first.clone(), second.clone(), (c, proof("third", "B"))],
+            vec![first.clone(), second.clone(), (c, proof("third", "A"))],
+            vec![first.clone(), second.clone(), (c, proof("wrong", "C"))],
+        ] {
+            assert!(journal.retain_sandbox_settlements(invalid).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        let all = vec![first, second, third];
+        journal.retain_sandbox_settlements(all.clone()).unwrap();
+        drop(journal);
+        let after = std::fs::read(&path).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&after[before.len()..]).unwrap();
+        assert_eq!(record["SandboxSettlements"].as_array().unwrap().len(), 2);
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        journal.retain_sandbox_settlements(all).unwrap();
+        drop(journal);
+        assert_eq!(std::fs::read(&path).unwrap(), after);
+        std::fs::write(&path, &after[..after.len() - 1]).unwrap();
+        assert!(OrderJournal::reopen(&path, "account").is_err());
+    }
+
+    #[rstest]
     #[case::full(false, false)]
     #[case::cancelled_remainder(true, false)]
     #[case::sparse_fill(false, true)]
@@ -1088,7 +1180,7 @@ mod tests {
             reports::SandboxSettlementEvidence::new(&verified, &terms, row, Some(&debit)).unwrap()
         };
         journal
-            .retain_sandbox_settlement(request, proof(operation.clone()))
+            .retain_sandbox_settlements(vec![(request, proof(operation.clone()))])
             .unwrap();
         assert!(OrderJournal::read_fill_reports(&path, "account", None, &query).is_err());
         drop(journal);
@@ -1097,7 +1189,7 @@ mod tests {
         for _ in 0..2 {
             let mut journal = OrderJournal::reopen(&path, "account").unwrap();
             journal
-                .retain_sandbox_settlement(request, proof(operation.clone()))
+                .retain_sandbox_settlements(vec![(request, proof(operation.clone()))])
                 .unwrap();
             let mut changed = operation.clone();
             for row in changed["tradesInfo"]["trades"].as_array_mut().unwrap() {
@@ -1107,7 +1199,7 @@ mod tests {
             }
             assert!(
                 journal
-                    .retain_sandbox_settlement(request, proof(changed))
+                    .retain_sandbox_settlements(vec![(request, proof(changed))])
                     .is_err()
             );
             assert_eq!(std::fs::read(&path).unwrap(), retained);
