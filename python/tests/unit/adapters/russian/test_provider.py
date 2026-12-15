@@ -482,6 +482,11 @@ async def test_position_reports_require_scope_and_age_before_broker_io() -> None
     with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
         await client.position_status_reports("../other", provider, 1_000_000_000)
 
+    other = SHARE | {"uid": "other", "classCode": "TQTF"}
+    ambiguous, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE, other]), 100)
+    with pytest.raises(RuntimeError, match="ambiguous position UID"):
+        await client.position_status_reports("account", ambiguous, 1_000_000_000)
+
 
 def test_catalog_rejects_non_catalog_method_before_io() -> None:
     """
@@ -519,6 +524,41 @@ def test_provider_resolves_selected_broker_identities() -> None:
     assert other.id_by_ticker("SBER") == a.id
     with pytest.raises(ValueError, match="unconfigured"):
         other.figi(b.id)
+
+
+def test_security_lookup_keeps_distinct_listings_on_one_board() -> None:
+    """
+    Reject ambiguous position UIDs and ISINs even after board selection.
+    """
+    alias = SHARE | {"uid": "former", "ticker": "OLD"}
+    other = SHARE | {"uid": "other", "classCode": "TQTF"}
+    provider, (a, b, c) = TBankInstrumentProvider.from_shares(
+        json.dumps([SHARE, alias, other]),
+        100,
+    )
+    assert provider.id_by_uid("former") == b.id
+    assert provider.isin(a.id) == provider.isin(b.id) == "RU0009029540"
+    assert provider.position_uid(b.id) == provider.position_uid(c.id) == "position-uid"
+
+    for board in (None, "TQBR"):
+        with pytest.raises(ValueError, match="ambiguous ISIN"):
+            provider.id_by_isin("RU0009029540", board)
+        with pytest.raises(ValueError, match="ambiguous position UID"):
+            provider.id_by_position_uid("position-uid", board)
+    assert provider.id_by_isin("RU0009029540", board="TQTF") == c.id
+    assert provider.id_by_position_uid("position-uid", board="TQTF") == c.id
+    with pytest.raises(ValueError, match="unknown position UID"):
+        provider.id_by_position_uid("share-uid")
+    with pytest.raises(ValueError, match="unknown ISIN"):
+        provider.id_by_isin("ru0009029540")
+
+    single, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE | {"isin": ""}]), 100)
+    assert single.isin(a.id) is None
+    assert single.id_by_position_uid("position-uid") == a.id
+    with pytest.raises(ValueError, match="unknown ISIN"):
+        single.id_by_isin("")
+    with pytest.raises(ValueError, match="unconfigured"):
+        single.position_uid(b.id)
 
 
 def test_provider_round_trip(tmp_path: Path) -> None:

@@ -420,15 +420,7 @@ impl TBankReconciliationClient {
             (1..=100).contains(&config.max_operation_pages),
             "invalid operation page budget"
         );
-        let mut ids = HashSet::new();
-        let mut uids = HashSet::new();
-
-        for v in &config.instruments {
-            anyhow::ensure!(
-                ids.insert(v.manifest.mapping.instrument) && uids.insert(&v.manifest.mapping.uid),
-                "duplicate reconciliation instrument"
-            );
-        }
+        reconciliation_ids(config.instruments.iter().map(|v| &v.manifest))?;
         let account = inner.account_id()?;
         let production_order_scope = inner
             .journal()
@@ -2793,6 +2785,26 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
     }
 }
 
+fn reconciliation_ids<'a>(
+    inventory: impl IntoIterator<Item = &'a InstrumentManifest>,
+) -> anyhow::Result<HashSet<InstrumentId>> {
+    let mut ids = HashSet::new();
+    let mut uids = HashSet::new();
+    let mut positions = HashSet::new();
+
+    for manifest in inventory {
+        anyhow::ensure!(
+            ids.insert(manifest.mapping.instrument) && uids.insert(&manifest.mapping.uid),
+            "duplicate reconciliation instrument"
+        );
+        anyhow::ensure!(
+            positions.insert(&manifest.position_uid),
+            "ambiguous position UID in account inventory, select one listing per broker position"
+        );
+    }
+    Ok(ids)
+}
+
 /// Validate explicit production order scope before fetching any broker data.
 ///
 /// # Errors
@@ -2804,16 +2816,12 @@ pub fn validate_production_scope(
     risk: Option<&ProductionCashRisk>,
 ) -> anyhow::Result<()> {
     crate::common::segment(account)?;
-    let ids = inventory
-        .iter()
-        .map(|m| m.mapping.instrument)
-        .collect::<HashSet<_>>();
+    let ids = reconciliation_ids(inventory)?;
     let allowed = scope.iter().copied().collect::<HashSet<_>>();
     anyhow::ensure!(
         !allowed.is_empty()
             && allowed.len() == scope.len()
             && allowed.is_subset(&ids)
-            && ids.len() == inventory.len()
             && inventory.iter().all(|m| matches!(
                 m.family,
                 InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
@@ -3140,6 +3148,23 @@ mod tests {
         assert!(client.reports_bond_settlement(retained));
         assert!(!client.reports_bond_settlement(share));
         assert!(!client.reports_bond_settlement(InstrumentId::from("UNKNOWN.MOEX")));
+    }
+
+    #[rstest]
+    fn production_inventory_rejects_shared_position_even_outside_order_scope() {
+        let listing = manifest();
+        let scope = [listing.mapping.instrument];
+        let mut other = listing.clone();
+        other.class_code = "TQTF".into();
+        other.mapping.instrument = InstrumentId::from("SBER-TQTF.MOEX");
+        other.mapping.uid = "second".into();
+        let mut inventory = [listing, other];
+        let error = validate_production_scope(&inventory, "account", &scope, None).unwrap_err();
+        assert!(error.to_string().contains("ambiguous position UID"));
+        inventory[1].position_uid = "other-position".into();
+        validate_production_scope(&inventory, "account", &scope, None).unwrap();
+        inventory[1].mapping.uid = inventory[0].mapping.uid.clone();
+        assert!(validate_production_scope(&inventory, "account", &scope, None).is_err());
     }
 
     #[rstest]

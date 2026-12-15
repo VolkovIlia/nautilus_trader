@@ -1156,6 +1156,7 @@ impl TBankClient {
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         segment(account)?;
         anyhow::ensure!(max_age_ns > 0, "missing position observation budget");
+        universe.check_position_scope()?;
         let verified = universe.verify_all(self).await?;
         self.position_snapshot(account, &verified, None, max_age_ns)
             .await

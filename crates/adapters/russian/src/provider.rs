@@ -823,6 +823,14 @@ fn listing_details(family: InstrumentFamily, row: &Value) -> Value {
     ])
 }
 
+// A security or broker position can span several listings, even on one board.
+// Store offsets into the immutable selection and never choose by insertion order.
+#[derive(Clone, Debug, Default)]
+struct SecurityIndex {
+    isins: HashMap<String, Vec<usize>>,
+    position_uids: HashMap<String, Vec<usize>>,
+}
+
 /// Ordered, explicit T-Bank instrument selection and independent dated terms.
 ///
 /// This configuration contains no credentials. Each data client uses its own
@@ -834,6 +842,7 @@ pub struct TBankInstrumentUniverse {
     positions: HashMap<InstrumentId, usize>,
     ids: HashMap<String, InstrumentId>,
     catalog: Arc<InstrumentCatalog>,
+    securities: Arc<SecurityIndex>,
     listing_details: HashMap<InstrumentId, (UnixNanos, Value)>,
     broker_fx_environment: Option<Environment>,
 }
@@ -866,9 +875,22 @@ impl TBankInstrumentUniverse {
         anyhow::ensure!(!manifests.is_empty(), "empty T-Bank instrument selection");
         let mut positions = HashMap::new();
         let mut ids = HashMap::new();
+        let mut securities = SecurityIndex::default();
 
         for (index, manifest) in manifests.iter().enumerate() {
             manifest.validate()?;
+            if let Some(isin) = &manifest.isin {
+                securities
+                    .isins
+                    .entry(isin.clone())
+                    .or_default()
+                    .push(index);
+            }
+            securities
+                .position_uids
+                .entry(manifest.position_uid.clone())
+                .or_default()
+                .push(index);
             let mapping = &manifest.mapping;
             let id = mapping.instrument;
             let symbol = id.symbol.as_str();
@@ -902,6 +924,7 @@ impl TBankInstrumentUniverse {
         Ok(Self {
             ids,
             catalog: Arc::new(catalog),
+            securities: Arc::new(securities),
             manifests,
             book,
             positions,
@@ -1172,6 +1195,14 @@ impl TBankInstrumentUniverse {
         Ok(verified)
     }
 
+    pub(crate) fn check_position_scope(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.securities.position_uids.len() == self.manifests.len(),
+            "ambiguous position UID in account inventory, select one listing per broker position"
+        );
+        Ok(())
+    }
+
     /// Reverify every configured manifest against the selected broker environment.
     ///
     /// # Errors
@@ -1213,6 +1244,67 @@ impl TBankInstrumentUniverse {
     /// Returns an error if the FIGI is absent or ambiguous.
     pub fn id_by_figi(&self, figi: &str, board: Option<&str>) -> anyhow::Result<InstrumentId> {
         self.id_by_uid(&self.catalog.by_figi(figi, board)?.uid)
+    }
+
+    fn resolve_security(
+        &self,
+        candidates: Option<&Vec<usize>>,
+        board: Option<&str>,
+        kind: &str,
+    ) -> anyhow::Result<InstrumentId> {
+        let mut matches = candidates
+            .with_context(|| format!("unknown {kind}"))?
+            .iter()
+            .map(|&index| &self.manifests[index])
+            .filter(|m| board.is_none_or(|value| m.class_code == value));
+        let manifest = matches
+            .next()
+            .with_context(|| format!("unknown {kind} on board"))?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "ambiguous {kind}, use instrument UID"
+        );
+        Ok(manifest.mapping.instrument)
+    }
+
+    /// Resolves an exact ISIN within the selected listings.
+    ///
+    /// # Errors
+    /// Returns an error if no listing or multiple listings match, even on the same board.
+    pub fn id_by_isin(&self, isin: &str, board: Option<&str>) -> anyhow::Result<InstrumentId> {
+        self.resolve_security(self.securities.isins.get(isin), board, "ISIN")
+    }
+
+    /// Resolves a broker position UID within the selected listings.
+    ///
+    /// # Errors
+    /// Returns an error if no listing or multiple listings match, even on the same board.
+    pub fn id_by_position_uid(
+        &self,
+        position_uid: &str,
+        board: Option<&str>,
+    ) -> anyhow::Result<InstrumentId> {
+        self.resolve_security(
+            self.securities.position_uids.get(position_uid),
+            board,
+            "position UID",
+        )
+    }
+
+    /// Returns the optional ISIN from the selected manifest.
+    ///
+    /// # Errors
+    /// Returns an error if the native ID is unconfigured.
+    pub fn isin(&self, id: InstrumentId) -> anyhow::Result<Option<&str>> {
+        Ok(self.manifest(&id)?.isin.as_deref())
+    }
+
+    /// Returns the broker position UID from the selected manifest.
+    ///
+    /// # Errors
+    /// Returns an error if the native ID is unconfigured.
+    pub fn position_uid(&self, id: InstrumentId) -> anyhow::Result<&str> {
+        Ok(&self.manifest(&id)?.position_uid)
     }
 
     /// Returns the captured FIGI, if the selected listing supplied one.
@@ -1588,12 +1680,61 @@ pub(crate) mod tests {
         let universe = TBankInstrumentUniverse::new(vec![first.clone()], book.clone()).unwrap();
         assert_eq!(universe.id_by_uid("uid").unwrap(), id);
         assert_eq!(universe.id_by_ticker("SBER", Some("TQBR")).unwrap(), id);
+        assert_eq!(universe.isin(id).unwrap(), Some("RU0009029540"));
+        assert_eq!(universe.id_by_isin("RU0009029540", None).unwrap(), id);
+        assert_eq!(universe.position_uid(id).unwrap(), "position");
+        assert_eq!(
+            universe
+                .id_by_position_uid("position", Some("TQBR"))
+                .unwrap(),
+            id
+        );
         assert_eq!(universe.figi(id).unwrap(), None);
         assert!(universe.id_by_figi("uid", None).is_err());
         let mut alias = first.clone();
         alias.mapping.instrument = InstrumentId::from("SBER-TQBR.MOEX");
         alias.mapping.uid = "other".into();
         assert!(TBankInstrumentUniverse::new(vec![first, alias], book).is_err());
+    }
+
+    #[rstest::rstest]
+    fn security_lookup_requires_a_unique_listing_even_with_a_board() {
+        let first = listing();
+        let mut alias = first.clone();
+        alias["ticker"] = json!("OLD");
+        alias["uid"] = json!("previous");
+        let mut other = first.clone();
+        other["classCode"] = json!("TQTF");
+        other["uid"] = json!("other");
+        let at = UnixNanos::from(20_u64);
+        let (universe, equities) =
+            TBankInstrumentUniverse::from_shares(vec![first.clone(), alias, other], at).unwrap();
+
+        for board in [None, Some("TQBR"), Some("UNKNOWN")] {
+            assert!(universe.id_by_isin("RU0009029540", board).is_err());
+            assert!(universe.id_by_position_uid("position", board).is_err());
+        }
+        assert_eq!(universe.id_by_uid("previous").unwrap(), equities[1].id);
+        assert_eq!(
+            universe.id_by_isin("RU0009029540", Some("TQTF")).unwrap(),
+            equities[2].id
+        );
+        assert_eq!(
+            universe
+                .id_by_position_uid("position", Some("TQTF"))
+                .unwrap(),
+            equities[2].id
+        );
+
+        for key in ["positionUid", "isin"] {
+            let mut changed = first.clone();
+            changed[key] = json!("different");
+            assert!(
+                universe
+                    .load_reference(equities[0].id, json!({"instrument":changed}), at)
+                    .is_err()
+            );
+        }
     }
 
     #[rstest::rstest]

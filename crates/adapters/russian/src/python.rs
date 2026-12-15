@@ -496,6 +496,38 @@ impl PyTBankInstrumentProvider {
             .map_err(to_pyvalue_err)
     }
 
+    /// Resolve an exact ISIN only when a single selected listing matches.
+    #[pyo3(signature = (isin, board=None))]
+    fn id_by_isin(&self, isin: &str, board: Option<&str>) -> PyResult<InstrumentId> {
+        self.universe
+            .id_by_isin(isin, board)
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Resolve a broker position UID only when a single selected listing matches.
+    #[pyo3(signature = (position_uid, board=None))]
+    fn id_by_position_uid(
+        &self,
+        position_uid: &str,
+        board: Option<&str>,
+    ) -> PyResult<InstrumentId> {
+        self.universe
+            .id_by_position_uid(position_uid, board)
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Return the configured ISIN, or None for listings without one.
+    fn isin(&self, instrument_id: InstrumentId) -> PyResult<Option<&str>> {
+        self.universe.isin(instrument_id).map_err(to_pyvalue_err)
+    }
+
+    /// Return the broker position UID for a selected listing.
+    fn position_uid(&self, instrument_id: InstrumentId) -> PyResult<&str> {
+        self.universe
+            .position_uid(instrument_id)
+            .map_err(to_pyvalue_err)
+    }
+
     /// Return the FIGI captured at discovery, or None for listings without one.
     fn figi(&self, instrument_id: InstrumentId) -> PyResult<Option<&str>> {
         self.universe.figi(instrument_id).map_err(to_pyvalue_err)

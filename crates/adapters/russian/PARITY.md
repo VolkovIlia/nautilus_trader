@@ -67,18 +67,33 @@ a catalog request. Bond FX discovery always uses direct bond lookups.
 
 ```python
 sber = provider.id_by_ticker("SBER", board="TQBR")
+isin = provider.isin(sber)
+if isin is not None:
+    assert provider.id_by_isin(isin, board="TQBR") == sber
+position_uid = provider.position_uid(sber)
+assert provider.id_by_position_uid(position_uid, board="TQBR") == sber
 figi = provider.figi(sber)
 if figi is not None:
     assert provider.id_by_figi(figi, board="TQBR") == sber
 assert provider.id_by_uid(provider.mappings[0][1]) == sber
 ```
 
-Lookups are exact and scoped to the selection. Ambiguous tickers and FIGIs
-require a board. Rust exposes the same methods on
+Lookups are exact and scoped to the selection. A board can disambiguate
+tickers, FIGIs, ISINs and broker position UIDs. Two different tickers can
+still share an ISIN and position UID on the same board. In that case the
+lookup raises an error. Use `id_by_uid` with the broker instrument UID to
+select the exact listing. Rust exposes the same methods on
 `TBankInstrumentProvider::universe()`. Explicit manifests preserve their
 configured symbols and supply no FIGI. A listing captured with a FIGI
 must retain it on refresh and archived replay. A conflict requires
 reviewing and rebuilding the selection before adopting the new identity.
+
+Market data can cover all these listings together. For account position
+reports and execution reconciliation, select one listing per broker
+position UID across the entire inventory, including holdings outside the
+order scope. Use the instrument UID reported for the holding. A position
+UID alone cannot establish its board. The position report request and
+production scope validation reject duplicate positions before broker I/O.
 
 In the 2026-12-15 sandbox capture, the six instrument families contained
 42,392 MOEX rows. The provider resolved identities for 39,246 rows using
