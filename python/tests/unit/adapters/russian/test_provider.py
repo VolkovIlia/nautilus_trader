@@ -1231,6 +1231,128 @@ def test_weekly_day_cancel_unfilled_entry() -> None:
         engine.dispose()
 
 
+def test_weekly_candidate_cannot_override_routing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Reject unverified data and separate frozen parameters from account routing.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    from weekly_strategy import WeeklyCashConfig
+
+    path = tmp_path / "orders.jsonl"
+    execution = TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]")
+    bar = BarType.from_str("SBER.MOEX-1-HOUR-LAST-EXTERNAL")
+    assert execution.equity_order_scope == []
+    with pytest.raises(ValueError, match="inventory"):
+        execution.market_data_config([bar])
+    assert not path.exists()
+
+    candidate = {
+        "instrument": "SBER.MOEX",
+        "signal": "trend",
+        "fast": 8,
+        "slow": 32,
+        "limit_offset_ticks": 0,
+        "account_id": "unexpected",
+        "live": True,
+    }
+
+    config = WeeklyCashConfig.from_candidate(candidate, bar, first_trade=0, final_exit=1)
+    assert config.account_id is None
+    assert not config.live
+    assert config.limit_offset_ticks == 0
+
+    for invalid, message in [
+        ({"instrument": "OTHER.MOEX"}, "instrument differ"),
+        ({"fast": True}, "signal periods"),
+        ({"slow": 8}, "signal periods"),
+        ({"signal": "unknown"}, "unknown cash strategy"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            WeeklyCashConfig.from_candidate(candidate | invalid, bar, first_trade=0, final_exit=1)
+
+
+@pytest.mark.parametrize("environment", [Environment.SANDBOX, Environment.LIVE])
+def test_weekly_broker_strategy_routing(
+    environment: Environment,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Check strategy registration and risk checks without opening a broker connection.
+    """
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    import weekly_tbank as weekly
+
+    production = environment == Environment.LIVE
+    strategy_id = StrategyId("WeeklyCash-042")
+
+    execution = Mock(
+        spec=weekly.TBankProductionExecutionClientConfig
+        if production
+        else TBankSandboxExecutionClientConfig,
+    )
+
+    execution.account_id = AccountId(
+        "TBANK_PRODUCTION-demo" if production else "TBANK_SANDBOX-demo",
+    )
+
+    candidate = {"instrument": "SBER.MOEX", "signal": "passive", "fast": 1, "slow": 2}
+    marker = tmp_path / "halt.json"
+    marker.touch()
+
+    options = {
+        "execution": execution,
+        "postgres": Mock(spec=weekly.PostgresCacheConfig),
+        "trader_id": TraderId("TESTER-042"),
+        "strategy_id": strategy_id,
+        "first_trade": 0,
+        "final_exit": 1,
+        "max_notional_rub": Decimal(1000),
+        "entry_equity_floor_rub": Decimal(800),
+        "halt_marker": marker,
+    }
+
+    if production:
+        for unauthorized in (None, StrategyId("Other-001")):
+            execution.authorized_strategy_id = unauthorized
+            with pytest.raises(ValueError, match="authorize"):
+                weekly.build_weekly_node(candidate, **options)
+        execution.authorized_strategy_id = strategy_id
+        with pytest.raises(ValueError, match="DAY"):
+            weekly.build_weekly_node(candidate, **options)
+
+    candidate["limit_offset_ticks"] = 2
+    execution.equity_order_scope = []
+    with pytest.raises(ValueError, match="order scope"):
+        weekly.build_weekly_node(candidate, **options)
+    execution.equity_order_scope = [InstrumentId.from_str(candidate["instrument"])]
+
+    def offline_node(config, factory, trader, database, bar, limit):
+        assert config is execution
+        assert factory.name() == (
+            "TBANK_PRODUCTION_EXECUTION" if production else "TBANK_SANDBOX_EXECUTION"
+        )
+        assert bar.instrument_id == execution.equity_order_scope[0]
+        assert limit == Decimal(1000)
+        return LiveNode.builder("MOEX-WEEKLY", trader, environment).build()
+
+    monkeypatch.setattr(weekly, "_cash_node", offline_node)
+    node, strategy = weekly.build_weekly_node(candidate, **options)
+    try:
+        assert type(strategy) is weekly.WeeklyCash
+        assert strategy.strategy_id == strategy_id
+        assert strategy.account_scope == {"account_id": execution.account_id}
+        assert strategy.weekly_config.limit_offset_ticks == 2
+        assert strategy.risk_halted
+    finally:
+        node.dispose()
+
+
 @pytest.mark.parametrize("environment", [Environment.SANDBOX, Environment.LIVE])
 def test_weekly_day_live_registration(environment: Environment, tmp_path: Path) -> None:
     """

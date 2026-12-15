@@ -37,6 +37,7 @@ use nautilus_core::{
 use nautilus_live::{SocketControl, task::TaskGroup};
 use nautilus_model::{
     accounts::AccountAny,
+    data::BarType,
     enums::{AccountType, ContingencyType, OmsType, OrderSide, OrderStatus},
     events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted, OrderUpdated},
     financial::{DatedTerms, TermsBook},
@@ -266,6 +267,64 @@ pub struct TBankReconciliationConfig {
 }
 
 impl TBankReconciliationConfig {
+    pub(crate) fn market_data_config(
+        &self,
+        environment: crate::tbank::Environment,
+        bars: &[BarType],
+    ) -> anyhow::Result<crate::data::TBankDataConfig> {
+        anyhow::ensure!(!bars.is_empty(), "at least one bar type is required");
+        reconciliation_ids(self.instruments.iter().map(|item| &item.manifest))?;
+        let mut seen = HashSet::new();
+        let mut instruments = Vec::with_capacity(bars.len());
+
+        for &bar_type in bars {
+            anyhow::ensure!(seen.insert(bar_type), "duplicate bar mapping");
+            let mapping = self
+                .instruments
+                .iter()
+                .map(|item| &item.manifest.mapping)
+                .find(|mapping| mapping.instrument == bar_type.instrument_id())
+                .context("bar instrument outside verified reconciliation inventory")?;
+            mapping.validate()?;
+            let bar = crate::BarMapping {
+                bar_type,
+                price_precision: mapping.price_precision,
+                size_precision: mapping.size_precision,
+                volume_multiplier: Decimal::from(mapping.lot_size),
+            };
+            crate::tbank::interval(bar.minutes()?)?;
+            instruments.push((bar, mapping.uid.clone()));
+        }
+        Ok(crate::data::TBankDataConfig {
+            instruments,
+            environment,
+            token: self.token.clone(),
+            timeout_secs: self.timeout_secs,
+        })
+    }
+
+    pub(crate) fn sandbox_equity_order_scope(&self) -> Vec<InstrumentId> {
+        // Other sandbox classes require a dedicated single-instrument account.
+        let scope: Vec<_> = self.equity_instruments().collect();
+        if scope.len() == self.instruments.len() {
+            scope
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn equity_instruments(&self) -> impl Iterator<Item = InstrumentId> + '_ {
+        self.instruments
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.manifest.family,
+                    InstrumentFamily::Share | InstrumentFamily::Fund
+                )
+            })
+            .map(|item| item.manifest.mapping.instrument)
+    }
+
     /// Refresh one executed order from the sandbox opening history.
     ///
     /// # Errors
@@ -2794,6 +2853,27 @@ pub struct TBankSandboxExecutionConfig {
     pub terms: Vec<DatedTerms>,
     pub max_age_ns: u64,
 }
+
+impl TBankSandboxExecutionConfig {
+    /// Derive fixed-grid market data from the verified broker instrument mappings.
+    ///
+    /// # Errors
+    /// Returns an error if the requested bars are unsupported, repeated or outside the inventory.
+    pub fn market_data_config(
+        &self,
+        bars: &[BarType],
+    ) -> anyhow::Result<crate::data::TBankDataConfig> {
+        self.reconciliation
+            .market_data_config(crate::tbank::Environment::Sandbox, bars)
+    }
+
+    /// Shares and funds in order scope. Admission still requires all risk checks.
+    #[must_use]
+    pub fn equity_order_scope(&self) -> Vec<InstrumentId> {
+        self.reconciliation.sandbox_equity_order_scope()
+    }
+}
+
 impl ClientConfig for TBankSandboxExecutionConfig {
     fn as_any(&self) -> &dyn Any {
         self
@@ -2987,6 +3067,27 @@ impl ClientConfig for ProfiledProductionConfig {
 }
 
 impl TBankProductionExecutionConfig {
+    /// Derive fixed-grid market data from the verified broker instrument mappings.
+    ///
+    /// # Errors
+    /// Returns an error if the requested bars are unsupported, repeated or outside the inventory.
+    pub fn market_data_config(
+        &self,
+        bars: &[BarType],
+    ) -> anyhow::Result<crate::data::TBankDataConfig> {
+        self.reconciliation
+            .market_data_config(crate::tbank::Environment::Production, bars)
+    }
+
+    /// Shares and funds in order scope. Admission still requires all risk checks.
+    #[must_use]
+    pub fn equity_order_scope(&self) -> Vec<InstrumentId> {
+        self.reconciliation
+            .equity_instruments()
+            .filter(|id| *id == self.instrument || self.additional_instruments.contains(id))
+            .collect()
+    }
+
     /// Refresh one executed order from this production journal's opening history.
     ///
     /// # Errors
@@ -3191,6 +3292,64 @@ mod tests {
         production_risk::CashPositionLimits,
         provider::tests::manifest,
     };
+
+    #[rstest]
+    fn broker_bars_use_verified_lots_and_preserve_order_scope() {
+        let (verified, terms) = crate::orders::tests::fixture();
+        let instrument = verified.manifest.mapping.instrument;
+        let mut fund = verified.clone();
+        let fund_id = InstrumentId::from("FUND.MOEX");
+        fund.manifest.mapping.instrument = fund_id;
+        fund.manifest.mapping.uid = "fund".into();
+        fund.manifest.position_uid = "fund-position".into();
+        fund.manifest.family = InstrumentFamily::Fund;
+        let mut sandbox = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".to_owned().into(),
+                journal_path: "unused".into(),
+                timeout_secs: 12,
+                max_operation_pages: 1,
+                instruments: vec![verified, fund],
+            },
+            terms: vec![terms],
+            max_age_ns: 1,
+        };
+        let bar: BarType = "TEST.MOEX-1-HOUR-LAST-EXTERNAL".parse().unwrap();
+        let other = "OTHER.MOEX-1-HOUR-LAST-EXTERNAL".parse().unwrap();
+        assert!(sandbox.market_data_config(&[]).is_err());
+        assert!(sandbox.market_data_config(&[bar, bar]).is_err());
+        assert!(sandbox.market_data_config(&[other]).is_err());
+        let data = sandbox.market_data_config(&[bar]).unwrap();
+        assert_eq!(data.timeout_secs, 12);
+        assert_eq!(data.environment, crate::tbank::Environment::Sandbox);
+        let (mapping, uid) = &data.instruments[0];
+        assert_eq!(uid, "uid");
+        assert_eq!(mapping.bar_type, bar);
+        assert_eq!(mapping.volume_multiplier, Decimal::TEN);
+        assert_eq!(mapping.price_precision, 2);
+        assert_eq!(mapping.size_precision, 0);
+        assert_eq!(sandbox.equity_order_scope(), vec![instrument, fund_id]);
+        sandbox.reconciliation.instruments[1].manifest.family = InstrumentFamily::Bond;
+        assert!(sandbox.equity_order_scope().is_empty());
+        sandbox.reconciliation.instruments[1].manifest.family = InstrumentFamily::Fund;
+        sandbox.reconciliation.instruments[1].manifest.mapping.uid = "uid".into();
+        assert!(sandbox.market_data_config(&[bar]).is_err());
+        sandbox.reconciliation.instruments[1].manifest.mapping.uid = "fund".into();
+
+        let mut production = TBankProductionExecutionConfig {
+            reconciliation: sandbox.reconciliation,
+            terms: sandbox.terms,
+            instrument,
+            additional_instruments: vec![],
+            max_age_ns: 1,
+        };
+        let data = production.market_data_config(&[bar]).unwrap();
+        assert_eq!(data.environment, crate::tbank::Environment::Production);
+        assert_eq!(production.equity_order_scope(), vec![instrument]);
+        production.additional_instruments.push(fund_id);
+        assert_eq!(production.equity_order_scope(), vec![instrument, fund_id]);
+    }
 
     #[cfg(feature = "production-node")]
     #[rstest]

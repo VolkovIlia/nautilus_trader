@@ -21,7 +21,9 @@ use nautilus_core::{
 use nautilus_model::{
     data::{BarType, QuoteTick},
     financial::{DatedTerms, TermsBook},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue, VenueOrderId},
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
+    },
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
     reports::{FillReport, OrderStatusReport},
@@ -725,6 +727,18 @@ pub struct TBankDataClientConfig {
     timeout_secs: u64,
 }
 
+impl From<TBankDataConfig> for TBankDataClientConfig {
+    fn from(config: TBankDataConfig) -> Self {
+        Self {
+            provider: None,
+            instruments: config.instruments,
+            environment: config.environment,
+            token: config.token,
+            timeout_secs: config.timeout_secs,
+        }
+    }
+}
+
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl TBankDataClientConfig {
@@ -979,6 +993,27 @@ pub struct TBankSandboxExecutionClientConfig {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl TBankSandboxExecutionClientConfig {
+    /// Derive fixed-grid bar and quote mappings from the verified execution inventory.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts an owned sequence"
+    )]
+    fn market_data_config(&self, bars: Vec<BarType>) -> PyResult<TBankDataClientConfig> {
+        if self.derivative_recovery {
+            return Err(to_pyvalue_err("derivative recovery is read-only"));
+        }
+        self.reconciliation
+            .market_data_config(Environment::Sandbox, &bars)
+            .map(Into::into)
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Shares and funds in order scope, subject to risk checks.
+    #[getter]
+    fn equity_order_scope(&self) -> Vec<InstrumentId> {
+        self.reconciliation.sandbox_equity_order_scope()
+    }
+
     /// Native account ID for strategy routing and Portfolio queries.
     #[getter]
     fn account_id(&self) -> PyResult<AccountId> {
@@ -1239,6 +1274,30 @@ struct PyTBankProductionExecutionClientConfig {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyTBankProductionExecutionClientConfig {
+    /// Derive fixed-grid bar and quote mappings from the verified execution inventory.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts an owned sequence"
+    )]
+    fn market_data_config(&self, bars: Vec<BarType>) -> PyResult<TBankDataClientConfig> {
+        self.execution
+            .market_data_config(&bars)
+            .map(Into::into)
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Shares and funds in order scope, subject to risk checks.
+    #[getter]
+    fn equity_order_scope(&self) -> Vec<InstrumentId> {
+        self.execution.equity_order_scope()
+    }
+
+    /// Strategy bound to the operator profile, if new production orders are enabled.
+    #[getter]
+    fn authorized_strategy_id(&self) -> Option<StrategyId> {
+        self.risk.as_ref().map(|profile| profile.strategy_id)
+    }
+
     /// Native account ID for strategy routing and Portfolio queries.
     #[getter]
     fn account_id(&self) -> PyResult<AccountId> {

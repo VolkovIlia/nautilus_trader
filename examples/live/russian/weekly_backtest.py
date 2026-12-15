@@ -145,16 +145,16 @@ def run_fold(
         engine=BacktestEngineConfig(logging=LoggerConfig(stdout_level=LogLevel.ERROR)),
     )
 
+    candidate = {"instrument": instrument, "signal": signal, "fast": fast, "slow": slow}
+    if limit_offset_ticks is not None:
+        candidate["limit_offset_ticks"] = limit_offset_ticks
+
     strategy = WeeklyCash(
-        WeeklyCashConfig(
-            instrument_id=symbol,
-            bar_type=instrument_bars,
-            signal=signal,
-            fast=fast,
-            slow=slow,
+        WeeklyCashConfig.from_candidate(
+            candidate,
+            instrument_bars,
             first_trade=ns(instant(start)),
             final_exit=ns(instant(end, 16)),
-            limit_offset_ticks=limit_offset_ticks,
         ),
     )
 
@@ -198,14 +198,8 @@ def run_fold(
                 )
 
         return {
-            **(
-                {"limit_offset_ticks": limit_offset_ticks} if limit_offset_ticks is not None else {}
-            ),
+            **candidate,
             "window": list(window),
-            "instrument": instrument,
-            "signal": signal,
-            "fast": fast,
-            "slow": slow,
             "fee": str(fee),
             "net_pnl_rub": str(actual - STARTING_CASH),
             "final_cash_rub": str(actual),

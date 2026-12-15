@@ -251,15 +251,11 @@ def run(args) -> None:
     )
     handle = node.handle()
 
-    config = WeeklyCashConfig(
-        instrument_id=instrument.id,
-        bar_type=bars,
+    config = WeeklyCashConfig.from_candidate(
+        selection | {"limit_offset_ticks": None} if args.smoke else selection,
+        bars,
         first_trade=ns(start),
         final_exit=ns(end),
-        signal=selection["signal"],
-        fast=selection["fast"],
-        limit_offset_ticks=None if args.smoke else selection.get("limit_offset_ticks"),
-        slow=selection["slow"],
         live=True,
         data_client=TBANK_CLIENT_ID,
     )

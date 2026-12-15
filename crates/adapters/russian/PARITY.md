@@ -19,7 +19,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs.                                                               | Validate the scheduled strategy across research folds and support catalog-driven streaming of dated inputs.                                                                                              |
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
 | Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) reports equity, PnL and clean and accrued bond values for scheduled and broker accounts.                                                    | Confirm multi-issue broker valuations and coupon attribution. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                                  |
-| Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) handles historical and forward bars. The supervised broker example retains lifecycle and probe hooks.                     | Run identical strategy configuration apart from clock, data, account and execution bindings on all three environments. Include open orders and positions across restart.                                 |
+| Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) uses the same class and frozen signal settings for replay, paper and broker nodes.                                        | Verify broker execution with open orders and positions across restart in each environment.                                                                                                               |
 | OrderEmulator      | [Native release checks](src/orders.rs) cover local OCO pairs, [cash brackets](src/bracket.rs), partial OTO recovery, stops and risk denial.                                               | Prove local OCO and bracket acceptance and restart against sandbox. Production contingent orders, OUO and broker-side lists remain unsupported.                                                          |
 | LiveNode           | Native data and execution factories are registered for Rust and Python. Production requires live mode, risk checks and startup reconciliation.                                            | Verify long-running operation on the candidate build, resubscription, shared persistent state and account recovery under real failure conditions.                                                        |
 
@@ -519,7 +519,9 @@ requires a configured profile, an allowed instrument and a DAY limit.
 [WeeklyCash](../../../examples/live/russian/weekly_workflow.md) accepts
 `limit_offset_ticks` and an explicit strategy ID. Tests cover a native
 BacktestEngine cycle, BacktestNode catalog replay, cancellation of an
-unfilled entry and registration in both LiveNode environments. Broker
+unfilled entry and offline registration in both LiveNode environments.
+The broker builder uses verified fixed-grid data mappings and checks the
+order scope and production strategy identity before building the node. Broker
 execution and restart of this specific cycle remain unverified.
 
 ### Broker-reported bond orders

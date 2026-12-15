@@ -48,35 +48,46 @@ The frozen candidate carries this setting into paper execution and the
 T-Bank sandbox trade phase. Omitting it keeps the original market orders.
 The separate smoke probes still use market orders.
 
-Use the same `WeeklyCash` class directly with the native nodes. For a live
-node, supply the registered data and execution client IDs, the execution
-configuration and the strategy ID authorized for that account. The snippet
-assumes a verified cash instrument and an hourly external LAST bar type.
+Historical replay, paper trading and the broker trade phase all use
+`WeeklyCashConfig.from_candidate` and the same `WeeklyCash` class. The
+candidate supplies the instrument, signal, periods and optional tick offset.
+The caller supplies the trading window and account routing.
+
+For a T-Bank node, supply a verified sandbox or production execution
+configuration and a PostgreSQL cache. The builder selects the corresponding
+environment and factories. It enables startup reconciliation and the risk
+engine. It registers the strategy without starting the node.
 
 ```python
-from weekly_strategy import WeeklyCash, WeeklyCashConfig
+from weekly_tbank import build_weekly_node
 
-strategy = WeeklyCash(
-    WeeklyCashConfig(
-        instrument_id=bars.instrument_id,
-        bar_type=bars,
-        signal=candidate["signal"],
-        fast=candidate["fast"],
-        slow=candidate["slow"],
-        first_trade=start_ns,
-        final_exit=exit_ns,
-        limit_offset_ticks=candidate["limit_offset_ticks"],
-        strategy_id=strategy_id,
-        live=True,
-        data_client=data_client_id,
-        exec_client=execution_client_id,
-        account_id=execution_config.account_id,
-    )
+node, strategy = build_weekly_node(
+    candidate,
+    execution=execution_config,
+    postgres=postgres_config,
+    trader_id=trader_id,
+    strategy_id=strategy_id,
+    first_trade=start_ns,
+    final_exit=exit_ns,
+    max_notional_rub=order_limit,
+    entry_equity_floor_rub=equity_floor,
+    halt_marker=state_dir / "entry-halted.json",
 )
-node.add_strategy(strategy)
 ```
 
-For replay omit the four live routing settings starting with `live`.
+Pass both RUB amounts as positive `Decimal` values. Keep the halt marker
+with the account state across restarts. An existing marker blocks entries.
+The supervised sandbox uses the original `WeeklyTBank-000` strategy ID to
+retain ownership of positions. Only explicit sandbox probes use a subclass.
+
+Both Rust and Python execution configurations expose
+`market_data_config` for external bars. It derives UID, precision, lot
+multiplier, credentials, timeout and environment from the verified inventory.
+Use this fixed grid only while instrument terms remain unchanged. Historical
+replay across a change in terms requires dated instrument definitions.
+The broker builder checks `equity_order_scope` separately because the
+reconciliation inventory can include other instruments.
+
 Use a NETTING cash venue in all modes. Keep the strategy ID stable across
 restarts. The strategy targets its own NETTING position and marks limit
 sales reduce-only. At the exit deadline it cancels any outstanding entry

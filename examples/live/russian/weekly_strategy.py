@@ -23,6 +23,8 @@ from datetime import time
 from datetime import timedelta
 from decimal import ROUND_FLOOR
 from decimal import Decimal
+from typing import Any
+from typing import Self
 from zoneinfo import ZoneInfo
 
 from nautilus_trader.common import netting_position_id
@@ -56,6 +58,33 @@ class WeeklyCashConfig(StrategyConfig):
     Configure signals, execution scope and session boundaries for a cash strategy.
     """
 
+    @classmethod
+    def from_candidate(
+        cls,
+        candidate,
+        bar_type,
+        *,
+        first_trade,
+        final_exit,
+        **routing: Any,
+    ) -> Self:
+        """
+        Load only the frozen research parameters, keeping account routing separate.
+        """
+        if candidate["instrument"] != str(bar_type.instrument_id):
+            raise ValueError("candidate and bar instrument differ")
+        return cls(
+            instrument_id=bar_type.instrument_id,
+            bar_type=bar_type,
+            signal=candidate["signal"],
+            fast=candidate["fast"],
+            slow=candidate["slow"],
+            limit_offset_ticks=candidate.get("limit_offset_ticks"),
+            first_trade=first_trade,
+            final_exit=final_exit,
+            **routing,
+        )
+
     def __init__(
         self,
         *,
@@ -84,8 +113,17 @@ class WeeklyCashConfig(StrategyConfig):
         if strategy_id is not None and self.strategy_id != strategy_id:
             raise ValueError("strategy identity mismatch")
 
-        if not 0 < allocation <= Decimal("0.90") or not 1 <= fast < slow:
-            raise ValueError("invalid signal periods or cash allocation")
+        if signal not in ("passive", "trend", "breakout", "reversion"):
+            raise ValueError("unknown cash strategy")
+
+        if type(fast) is not int or type(slow) is not int or not 1 <= fast < slow:
+            raise ValueError("invalid signal periods")
+
+        if not 0 <= first_trade < final_exit:
+            raise ValueError("invalid trading window")
+
+        if not 0 < allocation <= Decimal("0.90"):
+            raise ValueError("invalid cash allocation")
 
         if limit_offset_ticks is not None and (
             type(limit_offset_ticks) is not int or limit_offset_ticks < 0
@@ -137,6 +175,9 @@ class WeeklyCash(Strategy):
         self.risk_halted = False
         self.failure = None
         self.denied_orders = 0
+        self.activated = False
+        self.on_cash_ready: Callable[[datetime, Decimal], None] | None = None
+        self.on_entry_halt: Callable[[datetime], None] | None = None
 
         self.quotes = 0
         self.bars = 0
@@ -151,6 +192,19 @@ class WeeklyCash(Strategy):
         """
         Use the configured data client for replay or closed live candles.
         """
+        if self.weekly_config.live and self.weekly_config.account_id is not None:
+            account = self.portfolio.account(**self.account_scope)
+            cash = None if account is None else account.balance_total(RUB)
+            if cash is None:
+                self.failure = RuntimeError("reconciled strategy cash account is unavailable")
+                self.stop_node()
+                return
+
+            if self.on_cash_ready is not None:
+                self.on_cash_ready(self.clock.utc_now(), cash.as_decimal())
+
+        self.activated = True
+
         for bar in self.weekly_config.warmup:
             self.update_indicators(bar)
 
@@ -171,6 +225,9 @@ class WeeklyCash(Strategy):
         """
         Release the configured market data and timer.
         """
+        if not self.activated:
+            return
+
         if self.weekly_config.live:
             self.clock.cancel_timer("market-check")
 
@@ -217,6 +274,10 @@ class WeeklyCash(Strategy):
         """
         Run the market check and stop the node if it fails.
         """
+        if self.denied_orders and self.weekly_config.account_id is not None:
+            self.stop_node()
+            return
+
         try:
             self.market_check()
         except Exception as e:
@@ -432,14 +493,8 @@ class WeeklyCash(Strategy):
         if balance is None:
             return
         cash = balance.as_decimal()
-        equity = self.measure_equity(cash)
+        self._check_entry_floor(account, cash)
 
-        if self.entry_equity_limit is None:
-            initial_cash = account.starting_balances().get(RUB)
-            self.entry_equity_limit = (
-                equity if initial_cash is None else initial_cash.as_decimal()
-            ) * Decimal("0.92")
-        self.risk_halted |= equity < self.entry_equity_limit
         if working:
             if self.risk_halted:
                 self._cancel_resting_entry()
@@ -450,6 +505,21 @@ class WeeklyCash(Strategy):
                 self.place(OrderSide.SELL, owned, reference=bar.close)
         elif owned == 0 and enter:
             self._place_entry(bar, cash)
+
+    def _check_entry_floor(self, account, cash: Decimal) -> None:
+        equity = self.measure_equity(cash)
+
+        if self.entry_equity_limit is None:
+            initial_cash = account.starting_balances().get(RUB)
+            self.entry_equity_limit = (
+                equity if initial_cash is None else initial_cash.as_decimal()
+            ) * Decimal("0.92")
+
+        if not self.risk_halted and equity < self.entry_equity_limit:
+            self.risk_halted = True
+
+            if self.on_entry_halt is not None:
+                self.on_entry_halt(self.clock.utc_now())
 
     def _cancel_resting_entry(self) -> None:
         config = self.weekly_config
