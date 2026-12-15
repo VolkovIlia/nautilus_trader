@@ -46,6 +46,51 @@ data = TBankDataClientConfig([], "sandbox", token, provider=provider)
 builder = builder.add_data_client(None, TBankDataClientFactory(), data)
 ```
 
+### MOEX ISS history in LiveNode
+
+Use the native ISS data factory for bounded 1, 10 or 60 minute requests.
+For example, given an existing node builder, timezone-aware bounds and a
+private cache directory, capture an observation and use it offline on Unix.
+
+```python
+from nautilus_trader.adapters.russian import MOEX_ISS_CLIENT_ID
+from nautilus_trader.adapters.russian import MoexDataClientConfig
+from nautilus_trader.adapters.russian import MoexDataClientFactory
+from nautilus_trader.adapters.russian import MoexHistoryClient
+from nautilus_trader.adapters.russian import MoexSecurity
+from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.model import BarType
+
+security = MoexSecurity("stock", "shares", "TQBR", "SBER")
+bars = BarType.from_str("SBER-TQBR.MOEX-1-HOUR-LAST-EXTERNAL")
+mapping = RussianBarMapping(bars, 2, 0, "1")
+history = await MoexHistoryClient().history(security, mapping, start, end, max_pages=40)
+digest = history.publish_to_cache(directory)
+config = MoexDataClientConfig([(mapping, security)], cache_directory=directory, offline=True)
+builder = builder.add_data_client(None, MoexDataClientFactory(), config)
+```
+
+In a strategy call `self.request_bars(bars, start=start, end=end, client_id=MOEX_ISS_CLIENT_ID)`.
+The strategy receives closed bars in `on_historical_bars`. Omit the cache
+and offline arguments for direct ISS requests. ISS supplies historical
+candles only. Configure instrument definitions and streaming data separately.
+
+For changes in terms, pass `terms_json` and one entry in `volume_units` per
+mapping, in order. Use `"native"` for instrument quantities or `"lots"` for
+volumes requiring the applicable lot multiplier. Offline mode requires
+each dated subrange with its exact mapping to be cached in advance.
+Use `await MoexHistoryClient().dated_history(security, mapping, start, end, terms_json=terms_json, volume_unit="lots", max_pages=40, cache_directory=directory)`
+to populate the same cache and inspect each segment's terms ID, source
+SHA-256 and retained observation. The page budget covers all segments.
+
+`IssHistory` in Rust and `MoexCandleHistory` in Python support `to_archive`
+and `from_archive` with a separately trusted digest, security, mapping and
+bounds. A conflicting observation cannot replace the original cache entry.
+ISS reports the inclusive last second. The decoder converts it once to the
+exclusive close in `ts_event`. Observed replay preserves the page receipt
+in `ts_init`, even when downloaded after the request interval. Only explicit
+`replay(assumed_delay_ns=...)` models availability relative to the close.
+
 ### Historical candles and receipt times
 
 `TBankHistoryClient.bars` reads a single window of up to 12 hours.

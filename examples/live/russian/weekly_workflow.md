@@ -37,9 +37,9 @@ python/.venv/bin/python examples/live/russian/weekly_catalog.py \
 The example checks the current UID, lot, tick and currency against the
 retained reference. It assumes these terms held over the requested period.
 Use [dated history](../../../crates/adapters/russian/PARITY.md#historical-candles-and-receipt-times)
-for changes in lot or price increments. T-Bank captures keep each instrument's
-original responses in a `.tbhist` file and record its SHA-256 and the modeled
-delay in `universe.json`. Preserve a trusted copy of this metadata separately.
+for changes in lot or price increments. Both sources retain each instrument's
+original responses in `.isshist` (ISS) or `.tbhist` (T-Bank) files. The
+archive SHA-256 and modeled delay are recorded in `universe.json`. Preserve a trusted copy of this metadata separately.
 Times with offsets are converted to UTC. Dates without offsets use UTC.
 
 The comparison covers two EMA trend settings, two Donchian breakout settings,

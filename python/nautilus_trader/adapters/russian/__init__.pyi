@@ -10,9 +10,13 @@ import typing
 from nautilus_trader import model
 
 __all__ = [
+    "MOEX_ISS_CLIENT_ID",
     "TBANK",
     "TBANK_CLIENT_ID",
     "TBANK_VENUE",
+    "MoexCandleHistory",
+    "MoexDataClientConfig",
+    "MoexDataClientFactory",
     "MoexHistoryClient",
     "MoexSecurity",
     "RussianBarMapping",
@@ -30,9 +34,55 @@ __all__ = [
     "verify_tbank_sandbox_instrument",
 ]
 
+MOEX_ISS_CLIENT_ID: model.ClientId
 TBANK: str
 TBANK_CLIENT_ID: model.ClientId
 TBANK_VENUE: model.Venue
+
+@typing.final
+class MoexCandleHistory:
+    @property
+    def security(self) -> MoexSecurity: ...
+    @property
+    def mapping(self) -> RussianBarMapping: ...
+    @property
+    def start(self) -> datetime.datetime: ...
+    @property
+    def end(self) -> datetime.datetime: ...
+    @property
+    def receipts(self) -> list[tuple[int, str]]: ...
+    @staticmethod
+    def from_archive(
+        archive: bytes,
+        digest: str,
+        *,
+        security: MoexSecurity,
+        mapping: RussianBarMapping,
+        start: datetime.datetime,
+        end: datetime.datetime,
+    ) -> MoexCandleHistory: ...
+    def to_archive(self) -> tuple[str, bytes]: ...
+    def replay(self, *, assumed_delay_ns: int | None = None) -> list[model.Bar]: ...
+    def publish_to_cache(self, directory: str | os.PathLike | pathlib.Path) -> str: ...
+
+@typing.final
+class MoexDataClientConfig:
+    def __new__(
+        cls,
+        instruments: typing.Sequence[tuple[RussianBarMapping, MoexSecurity]],
+        timeout_secs: int = 30,
+        max_pages: int = 40,
+        *,
+        terms_json: str | None = None,
+        volume_units: typing.Sequence[str] | None = None,
+        cache_directory: str | os.PathLike | pathlib.Path | None = None,
+        offline: bool = False,
+    ) -> MoexDataClientConfig: ...
+
+@typing.final
+class MoexDataClientFactory:
+    def __new__(cls) -> MoexDataClientFactory: ...
+    def name(self) -> str: ...
 
 @typing.final
 class MoexHistoryClient:
@@ -45,6 +95,27 @@ class MoexHistoryClient:
         end: datetime.datetime,
         max_pages: int,
     ) -> typing.Awaitable[list[model.Bar]]: ...
+    def history(
+        self,
+        security: MoexSecurity,
+        mapping: RussianBarMapping,
+        start: datetime.datetime,
+        end: datetime.datetime,
+        max_pages: int,
+    ) -> typing.Awaitable[MoexCandleHistory]: ...
+    def dated_history(
+        self,
+        security: MoexSecurity,
+        mapping: RussianBarMapping,
+        start: datetime.datetime,
+        end: datetime.datetime,
+        *,
+        terms_json: str,
+        volume_unit: str,
+        max_pages: int,
+        cache_directory: str | os.PathLike | pathlib.Path | None = None,
+        offline: bool = False,
+    ) -> typing.Awaitable[list[tuple[str, str, MoexCandleHistory]]]: ...
 
 @typing.final
 class MoexSecurity:

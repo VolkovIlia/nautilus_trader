@@ -1,0 +1,280 @@
+# -------------------------------------------------------------------------------------------------
+#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  https://nautechsystems.io
+#
+#  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+# -------------------------------------------------------------------------------------------------
+"""
+Verify native ISS replay and delivery to a strategy via LiveNode.
+"""
+
+import asyncio
+import hashlib
+import json
+import struct
+import sys
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from nautilus_trader.adapters.russian import MOEX_ISS_CLIENT_ID
+from nautilus_trader.adapters.russian import MoexCandleHistory
+from nautilus_trader.adapters.russian import MoexDataClientConfig
+from nautilus_trader.adapters.russian import MoexDataClientFactory
+from nautilus_trader.adapters.russian import MoexHistoryClient
+from nautilus_trader.adapters.russian import MoexSecurity
+from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.common import Environment
+from nautilus_trader.live import LiveNode
+from nautilus_trader.model import BarType
+from nautilus_trader.model import TraderId
+from nautilus_trader.trading import Strategy
+from nautilus_trader.trading import StrategyConfig
+
+
+START = datetime(2026, 3, 16, 7, tzinfo=UTC)
+HOUR = timedelta(hours=1)
+BAR_TYPE = BarType.from_str("SBER-TQBR.MOEX-1-HOUR-LAST-EXTERNAL")
+SECURITY = MoexSecurity("stock", "shares", "TQBR", "SBER")
+MAPPING = RussianBarMapping(BAR_TYPE, 2, 0, "1")
+
+
+def _archive(start=START, precision=2, multiplier="1", volume=30):
+    end = start + HOUR
+    metadata = json.dumps(
+        [
+            "stock",
+            "shares",
+            "TQBR",
+            "SBER",
+            str(BAR_TYPE),
+            precision,
+            0,
+            multiplier,
+            start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ],
+        separators=(",", ":"),
+    ).encode()
+    archive = b"ISSHIST1" + struct.pack("<I", len(metadata)) + metadata + struct.pack("<I", 2)
+    local_start = start + timedelta(hours=3)
+
+    row = [
+        100,
+        101,
+        99,
+        100,
+        volume,
+        local_start.strftime("%Y-%m-%d %H:00:00"),
+        local_start.strftime("%Y-%m-%d %H:59:59"),
+    ]
+
+    received = int(end.timestamp()) * 10**9 + 1000
+
+    for offset, rows in enumerate(([row], [])):
+        page = json.dumps(
+            {
+                "candles": {
+                    "columns": ["open", "high", "low", "close", "volume", "begin", "end"],
+                    "data": rows,
+                },
+            },
+        ).encode()
+        archive += struct.pack("<QI", received + offset, len(page)) + page
+    return archive, hashlib.sha256(archive).hexdigest()
+
+
+def _load(start=START, precision=2, multiplier="1", volume=30):
+    return MoexCandleHistory.from_archive(
+        *_archive(start, precision, multiplier, volume),
+        security=SECURITY,
+        mapping=RussianBarMapping(BAR_TYPE, precision, 0, multiplier),
+        start=start,
+        end=start + HOUR,
+    )
+
+
+def test_iss_receipt_and_exclusive_close_are_distinct() -> None:
+    """
+    Preserve the exchange close when modeling a different receipt time.
+    """
+    history = _load()
+    archive, digest = _archive()
+    assert history.to_archive() == (digest, archive)
+    assert len(history.receipts) == 2
+    close = int((START + HOUR).timestamp()) * 10**9
+    (observed,) = history.replay()
+    (modeled,) = history.replay(assumed_delay_ns=10**9)
+    assert observed.ts_event == modeled.ts_event == close
+    assert observed.ts_init == history.receipts[0][0] == close + 1000
+    assert modeled.ts_init == close + 10**9
+    assert history.replay() == [observed]
+
+
+def test_iss_rejects_tampering_and_wrong_board() -> None:
+    """
+    Bind replay to the archived bytes and board.
+    """
+    archive, digest = _archive()
+    request = {"mapping": MAPPING, "start": START, "end": START + HOUR}
+    with pytest.raises(ValueError, match="digest mismatch"):
+        MoexCandleHistory.from_archive(archive[:-1], digest, security=SECURITY, **request)
+    with pytest.raises(ValueError, match="request mismatch"):
+        MoexCandleHistory.from_archive(
+            archive,
+            digest,
+            security=MoexSecurity("stock", "shares", "TQTF", "SBER"),
+            **request,
+        )
+
+
+def test_iss_config_requires_explicit_cache_and_volume_convention() -> None:
+    """
+    Require explicit data provenance before starting the node.
+    """
+    with pytest.raises(ValueError, match="cache directory"):
+        MoexDataClientConfig([(MAPPING, SECURITY)], offline=True)
+    with pytest.raises(ValueError, match="one volume unit"):
+        MoexDataClientConfig([(MAPPING, SECURITY)], terms_json="[]")
+
+
+def _terms(start, lot, tick):
+    timestamp = int(start.timestamp()) * 10**9
+
+    return {
+        "id": f"terms-{lot}",
+        "instrument": str(BAR_TYPE.instrument_id),
+        "effective_from": timestamp,
+        "available_at": timestamp,
+        "source_sha256": "a" * 64,
+        "money": {
+            "currency": "RUB",
+            "lot_size": lot,
+            "quantity_increment": "1",
+            "price_increment": tick,
+            "quotation": "CurrencyPerUnit",
+            "margin": {},
+        },
+    }
+
+
+def _dated_terms():
+    return json.dumps(
+        [
+            _terms(START, "1", "0.01") | {"effective_to": int((START + HOUR).timestamp()) * 10**9},
+            _terms(START + HOUR, "10", "0.001"),
+        ],
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ISS disk cache requires Unix")
+@pytest.mark.asyncio
+async def test_dated_iss_history_keeps_segment_identity_and_page_budget(tmp_path: Path) -> None:
+    """
+    Fail closed on cache misses and apply a single page budget across terms.
+    """
+    first = _load()
+    first.publish_to_cache(tmp_path)
+    client = MoexHistoryClient()
+
+    async def read(pages):
+        return await client.dated_history(
+            SECURITY,
+            MAPPING,
+            START,
+            START + 2 * HOUR,
+            terms_json=_dated_terms(),
+            volume_unit="lots",
+            max_pages=pages,
+            cache_directory=tmp_path,
+            offline=True,
+        )
+
+    with pytest.raises(RuntimeError, match="offline ISS historical cache miss"):
+        await read(4)
+    second = _load(START + HOUR, 3, "10")
+    second.publish_to_cache(tmp_path)
+    with pytest.raises(RuntimeError, match="page budget"):
+        await read(3)
+    records = await read(4)
+    assert [(name, digest) for name, digest, _ in records] == [
+        ("terms-1", "a" * 64),
+        ("terms-10", "a" * 64),
+    ]
+    assert [history.to_archive() for _, _, history in records] == [
+        first.to_archive(),
+        second.to_archive(),
+    ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ISS disk cache requires Unix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dated", [False, True])
+async def test_live_node_delivers_iss_history_after_request_end(
+    tmp_path: Path,
+    dated: bool,
+) -> None:
+    """
+    Deliver late receipts through the native data client across a lot change.
+    """
+    history = _load()
+    assert history.publish_to_cache(tmp_path) == history.to_archive()[0]
+    with pytest.raises(ValueError, match="conflicting"):
+        _load(volume=40).publish_to_cache(tmp_path)
+    expected = history.replay()
+    end = START + HOUR
+    options = {}
+
+    if dated:
+        second = _load(end, 3, "10")
+        second.publish_to_cache(tmp_path)
+        expected.extend(second.replay())
+        options = {"terms_json": _dated_terms(), "volume_units": ["lots"]}
+        end += HOUR
+
+    received = []
+
+    class Reader(Strategy):
+        def on_start(self):
+            self.request_bars(BAR_TYPE, start=START, end=end, client_id=MOEX_ISS_CLIENT_ID)
+
+        def on_historical_bars(self, bars):
+            received.extend(bars)
+            handle.stop()
+
+    config = MoexDataClientConfig(
+        [(MAPPING, SECURITY)],
+        cache_directory=tmp_path,
+        offline=True,
+        **options,
+    )
+
+    node = (
+        LiveNode.builder("MOEX-ISS", TraderId("ISS-042"), Environment.SANDBOX)
+        .with_reconciliation(False)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(None, MoexDataClientFactory(), config)
+        .build()
+    )
+    handle = node.handle()
+    node.add_strategy(Reader(StrategyConfig()))
+    timeout = asyncio.get_running_loop().call_later(5, handle.stop)
+    try:
+        await node.run_async()
+        assert received == expected
+        assert [bar.volume.as_decimal() for bar in received] == ([30, 300] if dated else [30])
+        assert received[-1].ts_init > int(end.timestamp()) * 10**9
+    finally:
+        timeout.cancel()
+        node.dispose()

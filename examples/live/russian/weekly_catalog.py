@@ -26,12 +26,13 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from nautilus_trader.adapters.russian import MoexCandleHistory
 from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import MoexSecurity
 from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.adapters.russian import TBankCandleHistory
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
-from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import Equity
 from nautilus_trader.persistence import ParquetDataCatalog
@@ -78,29 +79,14 @@ def listing(ticker, rows) -> tuple[Equity, dict[str, Any]]:
     return instrument, row
 
 
-async def _iss_bars(ticker, instrument, start, end) -> list[Bar]:
-    history = await MoexHistoryClient(timeout_secs=20).bars(
+async def _iss_history(ticker, instrument, start, end) -> MoexCandleHistory:
+    return await MoexHistoryClient(timeout_secs=20).history(
         MoexSecurity("stock", "shares", "TQBR", ticker),
         RussianBarMapping(bar_type(instrument.id), instrument.price_precision, 0, "1"),
         start,
         end,
         max_pages=40,
     )
-    # ISS reports the inclusive final second. Use the same exclusive close as
-    # the T-Bank adapter and replay the completed bar one second after close.
-    return [
-        Bar(
-            bar.bar_type,
-            bar.open,
-            bar.high,
-            bar.low,
-            bar.close,
-            bar.volume,
-            bar.ts_event + 1_000_000_000,
-            bar.ts_event + 1_000_000_000 + REPLAY_DELAY_NS,
-        )
-        for bar in history
-    ]
 
 
 async def _tbank_source(token_file, tickers, rows) -> tuple[TBankHistoryClient, dict[str, Equity]]:
@@ -111,7 +97,7 @@ async def _tbank_source(token_file, tickers, rows) -> tuple[TBankHistoryClient, 
     return client, {uid: by_id[symbol] for symbol, uid, *_ in provider.mappings}
 
 
-async def _tbank_bars(source, instrument, uid, out, start, end) -> tuple[list[Bar], str]:
+async def _tbank_history(source, instrument, uid, start, end) -> TBankCandleHistory:
     client, listings = source
     current = listings.get(uid)
 
@@ -131,11 +117,7 @@ async def _tbank_bars(source, instrument, uid, out, start, end) -> tuple[list[Ba
         str(instrument.lot_size),
     )
 
-    history = await client.history(uid, mapping, start, end, max_requests=1000)
-    digest, archive = history.to_archive()
-    with (out / f"{digest}.tbhist").open("xb") as file:
-        file.write(archive)
-    return history.replay(assumed_delay_ns=REPLAY_DELAY_NS), digest
+    return await client.history(uid, mapping, start, end, max_requests=1000)
 
 
 async def capture(ticker, rows, out, start, end, semaphore, tbank=None) -> dict[str, Any]:
@@ -143,14 +125,15 @@ async def capture(ticker, rows, out, start, end, semaphore, tbank=None) -> dict[
     Capture one listing's hourly history and save it to the catalog.
     """
     instrument, row = listing(ticker, rows)
-    source = {"source": "moex_iss"}
     async with semaphore:
         if tbank is None:
-            bars = await _iss_bars(ticker, instrument, start, end)
+            history = await _iss_history(ticker, instrument, start, end)
+            source, suffix = "moex_iss", "isshist"
         else:
-            bars, digest = await _tbank_bars(tbank, instrument, row["uid"], out, start, end)
-            source = {"source": "tbank_sandbox", "archive_sha256": digest}
+            history = await _tbank_history(tbank, instrument, row["uid"], start, end)
+            source, suffix = "tbank_sandbox", "tbhist"
 
+    bars = history.replay(assumed_delay_ns=REPLAY_DELAY_NS)
     if not bars:
         raise ValueError(f"{ticker} returned no historical bars")
     increment = instrument.price_increment.as_decimal()
@@ -160,12 +143,16 @@ async def capture(ticker, rows, out, start, end, semaphore, tbank=None) -> dict[
             price.as_decimal() % increment for price in (bar.open, bar.high, bar.low, bar.close)
         ):
             raise ValueError(f"{ticker} uses a different tick in the requested history")
+    digest, archive = history.to_archive()
+    with (out / f"{digest}.{suffix}").open("xb") as file:
+        file.write(archive)
     data = ParquetDataCatalog(str(out / "catalog"))
     data.write_instruments([instrument])
     data.write_bars(bars)
 
     return {
-        **source,
+        "source": source,
+        "archive_sha256": digest,
         "assumed_delay_ns": REPLAY_DELAY_NS,
         "ticker": ticker,
         "instrument_id": str(instrument.id),

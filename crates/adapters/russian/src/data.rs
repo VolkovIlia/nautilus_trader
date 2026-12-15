@@ -23,10 +23,7 @@ use nautilus_common::{
     messages::{DataEvent, DataResponse, data::*},
     providers::{InstrumentProvider, InstrumentStore},
 };
-use nautilus_core::{
-    Params, datetime::datetime_to_unix_nanos, string::secret::SecretString,
-    time::get_atomic_clock_realtime,
-};
+use nautilus_core::{Params, string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
     data::{Bar, BarType, Data},
@@ -165,6 +162,19 @@ impl ClientConfig for TBankDataConfig {
 pub struct HistoricalCachePolicy {
     pub cache: crate::history_cache::HistoryCache,
     pub offline: bool,
+}
+
+/// Cached ISS requests for instruments with constant terms throughout the window.
+#[derive(Clone, Debug)]
+pub struct MoexFixedCachedDataConfig {
+    pub base: MoexDataConfig,
+    pub history: HistoricalCachePolicy,
+}
+
+impl ClientConfig for MoexFixedCachedDataConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -637,15 +647,6 @@ impl DataClient for RussianHistoryDataClient {
                 .as_ref()
                 .map(|policy| policy.calendar.board.clone()),
         };
-        // T-Bank enforces the requested window on candle time. Its bars retain
-        // their receipt time, so applying the same bounds to ts_init drops them.
-        let response_bounds = match &selection {
-            Selection::TBank(..) => (None, None),
-            Selection::Moex(..) => (
-                datetime_to_unix_nanos(Some(from)),
-                datetime_to_unix_nanos(Some(to)),
-            ),
-        };
         let mapping = selection.mapping();
         let start_ns = nautilus_core::datetime::try_datetime_to_unix_nanos(from)?;
         let end_ns = nautilus_core::datetime::try_datetime_to_unix_nanos(to)?;
@@ -685,6 +686,11 @@ impl DataClient for RussianHistoryDataClient {
                                 let history = client.dated_history(&security, mapping, &book, from, to, unit, pages).await?;
                                 Ok(history.into_iter().flat_map(|(_, segment)| segment.bars).collect())
                             } else {
+                                #[cfg(unix)]
+                                if let Some(policy) = &history_cache {
+                                    return Ok(client.cached_history(&policy.cache, &security, mapping,
+                                        from, to, pages, policy.offline).await?.bars);
+                                }
                                 client.bars(&security, mapping, from, to, pages).await
                             }
                         },
@@ -729,7 +735,9 @@ impl DataClient for RussianHistoryDataClient {
                 Ok(bars) if !cancel.is_cancelled() => {
                     let response = DataResponse::Bars(BarsResponse::new(
                         request.request_id, client_id, bar_type, bars,
-                        response_bounds.0, response_bounds.1,
+                        // Both sources bound candle time. BarsResponse would filter by
+                        // receipt time, dropping history downloaded after the requested end.
+                        None, None,
                         get_atomic_clock_realtime().get_time_ns(), request.params,
                     ));
 
@@ -1216,12 +1224,15 @@ impl DataClientFactory for MoexDataClientFactory {
         _cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn DataClient>> {
-        let (config, history_cache): (&dyn ClientConfig, _) =
-            if let Some(value) = config.as_any().downcast_ref::<MoexCachedDataConfig>() {
-                (&value.base, Some(value.history.clone()))
-            } else {
-                (config, None)
-            };
+        let (config, history_cache): (&dyn ClientConfig, _) = if let Some(value) =
+            config.as_any().downcast_ref::<MoexCachedDataConfig>()
+        {
+            (&value.base, Some(value.history.clone()))
+        } else if let Some(value) = config.as_any().downcast_ref::<MoexFixedCachedDataConfig>() {
+            (&value.base, Some(value.history.clone()))
+        } else {
+            (config, None)
+        };
         #[cfg(not(unix))]
         anyhow::ensure!(
             history_cache.is_none(),

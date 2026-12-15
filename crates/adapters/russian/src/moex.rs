@@ -398,22 +398,7 @@ impl MoexIssClient {
                 && (1..=1000).contains(&max_pages),
             "invalid cached ISS request"
         );
-        let key = crate::history_cache::HistoryCache::key(
-            "moex",
-            &(
-                &security.engine,
-                &security.market,
-                &security.board,
-                &security.secid,
-                mapping.bar_type.to_string(),
-                mapping.price_precision,
-                mapping.size_precision,
-                mapping.volume_multiplier.to_string(),
-                from.to_string(),
-                to.to_string(),
-            ),
-        )?;
-
+        let key = history_key(security, mapping, from, to)?;
         if let Some(hash) = cache.lookup(&key)? {
             let history = IssHistory::load(cache.directory(), &hash, security, mapping, from, to)?;
             anyhow::ensure!(
@@ -630,9 +615,31 @@ impl MoexIssClient {
 }
 
 #[cfg(unix)]
+fn history_key(
+    security: &Security,
+    mapping: BarMapping,
+    from: Timestamp,
+    to: Timestamp,
+) -> anyhow::Result<String> {
+    crate::history_cache::HistoryCache::key(
+        "moex",
+        &(
+            &security.engine,
+            &security.market,
+            &security.board,
+            &security.secid,
+            mapping.bar_type.to_string(),
+            mapping.price_precision,
+            mapping.size_precision,
+            mapping.volume_multiplier.to_string(),
+            from.to_string(),
+            to.to_string(),
+        ),
+    )
+}
+
 const MAX_ARCHIVE_BYTES: usize = MAX_HISTORY_BYTES + 64 * 1024;
 
-#[cfg(unix)]
 fn archive_metadata(
     security: &Security,
     mapping: BarMapping,
@@ -654,14 +661,12 @@ fn archive_metadata(
     ))?)
 }
 
-#[cfg(unix)]
 fn archive_put(bytes: &mut Vec<u8>, field: &[u8]) -> anyhow::Result<()> {
     bytes.extend_from_slice(&u32::try_from(field.len())?.to_le_bytes());
     bytes.extend_from_slice(field);
     Ok(())
 }
 
-#[cfg(unix)]
 fn archive_take<'a>(rest: &mut &'a [u8], len: usize) -> anyhow::Result<&'a [u8]> {
     let (head, tail) = rest
         .split_at_checked(len)
@@ -670,7 +675,6 @@ fn archive_take<'a>(rest: &mut &'a [u8], len: usize) -> anyhow::Result<&'a [u8]>
     Ok(head)
 }
 
-#[cfg(unix)]
 fn archive_field<'a>(rest: &mut &'a [u8], limit: usize) -> anyhow::Result<&'a [u8]> {
     let len = u32::from_le_bytes(archive_take(rest, 4)?.try_into()?) as usize;
     anyhow::ensure!(len <= limit, "ISS archive field exceeds budget");
@@ -705,6 +709,62 @@ fn read_archive(directory: &std::path::Path, expected: &str) -> anyhow::Result<V
 }
 
 impl IssHistory {
+    /// Encode the verified request and original ISS pages for portable replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if replay fails or the archive exceeds the size limit.
+    pub fn to_archive(
+        &self,
+        security: &Security,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        self.replay(security, mapping, from, to, ReplayAvailability::Observed)?;
+        let mut bytes = b"ISSHIST1".to_vec();
+        archive_put(&mut bytes, &archive_metadata(security, mapping, from, to)?)?;
+        bytes.extend_from_slice(&u32::try_from(self.pages.len())?.to_le_bytes());
+        for page in &self.pages {
+            bytes.extend_from_slice(&page.received_at.as_u64().to_le_bytes());
+            archive_put(&mut bytes, &page.bytes)?;
+        }
+        anyhow::ensure!(
+            bytes.len() <= MAX_ARCHIVE_BYTES,
+            "ISS archive exceeds budget"
+        );
+        let expected = digest(&bytes);
+        Ok((expected, bytes))
+    }
+
+    /// Publish an archived observation for subsequent offline requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the range is unfinished, verification or storage fails,
+    /// or the request already identifies a different observation.
+    #[cfg(unix)]
+    pub fn publish_to_cache(
+        &self,
+        cache: &crate::history_cache::HistoryCache,
+        security: &Security,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            to.as_nanosecond() <= i128::from(get_atomic_clock_realtime().get_time_ns().as_u64()),
+            "cannot cache an unfinished ISS history range"
+        );
+        let key = history_key(security, mapping, from, to)?;
+        let hash = self.persist(cache.directory(), security, mapping, from, to)?;
+        anyhow::ensure!(
+            cache.publish(&key, &hash)? == hash,
+            "conflicting ISS cache observation"
+        );
+        Ok(hash)
+    }
+
     /// Persist original ISS pages as an immutable, content-addressed archive.
     /// Retain the returned digest independently of the archive directory.
     #[cfg(unix)]
@@ -723,19 +783,7 @@ impl IssHistory {
             sync::atomic::{AtomicU64, Ordering},
         };
         static NONCE: AtomicU64 = AtomicU64::new(0);
-        self.replay(security, mapping, from, to, ReplayAvailability::Observed)?;
-        let mut bytes = b"ISSHIST1".to_vec();
-        archive_put(&mut bytes, &archive_metadata(security, mapping, from, to)?)?;
-        bytes.extend_from_slice(&u32::try_from(self.pages.len())?.to_le_bytes());
-        for page in &self.pages {
-            bytes.extend_from_slice(&page.received_at.as_u64().to_le_bytes());
-            archive_put(&mut bytes, &page.bytes)?;
-        }
-        anyhow::ensure!(
-            bytes.len() <= MAX_ARCHIVE_BYTES,
-            "ISS archive exceeds budget"
-        );
-        let expected = digest(&bytes);
+        let (expected, bytes) = self.to_archive(security, mapping, from, to)?;
         let dir = fs::File::open(directory)?;
         anyhow::ensure!(
             dir.metadata()?.is_dir(),
@@ -799,7 +847,36 @@ impl IssHistory {
         to: Timestamp,
     ) -> anyhow::Result<Self> {
         let bytes = read_archive(directory, expected)?;
-        let mut rest = bytes.as_slice();
+        Self::decode_archive(&bytes, security, mapping, from, to)
+    }
+
+    /// Verify portable ISS evidence against a trusted digest and request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the digest, request, pages or decoded data are invalid.
+    pub fn from_archive(
+        bytes: &[u8],
+        expected: &str,
+        security: &Security,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            bytes.len() <= MAX_ARCHIVE_BYTES && digest(bytes) == expected,
+            "ISS archive digest mismatch"
+        );
+        Self::decode_archive(bytes, security, mapping, from, to)
+    }
+
+    fn decode_archive(
+        mut rest: &[u8],
+        security: &Security,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             archive_take(&mut rest, 8)? == b"ISSHIST1",
             "invalid ISS archive version"
@@ -871,6 +948,10 @@ impl IssHistory {
         to: Timestamp,
         availability: ReplayAvailability,
     ) -> anyhow::Result<Vec<Bar>> {
+        anyhow::ensure!(
+            self.bars.len() <= 1_000_000,
+            "ISS archive bar budget exceeded"
+        );
         let minutes = mapping.minutes()?;
         anyhow::ensure!(
             matches!(minutes, 1 | 10 | 60)
@@ -892,6 +973,7 @@ impl IssHistory {
         let mut seen = std::collections::HashSet::new();
 
         for (index, page) in self.pages.iter().enumerate() {
+            anyhow::ensure!(!page.received_at.is_zero(), "invalid ISS receipt clock");
             let mut url = security.url()?;
             url.query_pairs_mut()
                 .append_pair("iss.meta", "off")
@@ -1090,6 +1172,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bars[0].ts_init.as_u64(), bars[0].ts_event.as_u64() + 5);
+        let (digest, bytes) = history.to_archive(&security, mapping(), from, to).unwrap();
+        let restored =
+            IssHistory::from_archive(&bytes, &digest, &security, mapping(), from, to).unwrap();
+        assert_eq!(restored.bars, history.bars);
+        assert!(
+            IssHistory::from_archive(&bytes[1..], &digest, &security, mapping(), from, to).is_err()
+        );
+        let other = Security {
+            board: "TQTF".into(),
+            ..security.clone()
+        };
+        assert!(IssHistory::from_archive(&bytes, &digest, &other, mapping(), from, to).is_err());
         #[cfg(unix)]
         {
             let dir = tempfile::tempdir().unwrap();
@@ -1134,6 +1228,13 @@ mod tests {
             );
             assert_eq!(std::fs::read(target).unwrap(), b"broken");
         }
+        let mut no_receipt = history.clone();
+        no_receipt.pages[1].received_at = UnixNanos::from(0);
+        assert!(
+            no_receipt
+                .to_archive(&security, mapping(), from, to)
+                .is_err()
+        );
         let mut incomplete = history.clone();
         incomplete.pages.pop();
         assert!(

@@ -35,14 +35,19 @@ use rust_decimal::Decimal;
 pub use self::{PyMoexSecurity as PySecurity, PyRussianBarMapping as PyBarMapping};
 use crate::{
     BarMapping,
-    data::{TBankDataClientFactory, TBankDataConfig, TBankProviderDataConfig},
+    data::{
+        HistoricalCachePolicy, MoexCachedDataConfig, MoexCalendarDataConfig, MoexDataClientFactory,
+        MoexDataConfig, MoexDatedDataConfig, MoexFixedCachedDataConfig, TBankDataClientFactory,
+        TBankDataConfig, TBankProviderDataConfig,
+    },
     execution_client::{
         TBankProductionExecutionConfig, TBankProductionExecutionFactory, TBankReconciliationConfig,
         TBankSandboxDerivativeRecoveryConfig, TBankSandboxExecutionConfig,
         TBankSandboxExecutionFactory, validate_production_scope,
     },
+    history_cache::HistoryCache,
     market::MarketMapping,
-    moex::{MoexIssClient, Security},
+    moex::{IssHistory, IssVolumeUnit, MoexIssClient, Security},
     order_journal::OrderJournal,
     production_risk::{CashExposureLimits, ProductionCashRisk},
     provider::{
@@ -203,6 +208,32 @@ impl PyMoexSecurity {
     }
 }
 
+fn iss_volume_unit(unit: &str) -> PyResult<IssVolumeUnit> {
+    match unit {
+        "native" => Ok(IssVolumeUnit::Native),
+        "lots" => Ok(IssVolumeUnit::Lots),
+        _ => Err(to_pyvalue_err("expected ISS volume unit native or lots")),
+    }
+}
+
+fn iss_cache_policy(
+    directory: Option<PathBuf>,
+    offline: bool,
+) -> PyResult<Option<HistoricalCachePolicy>> {
+    if offline && directory.is_none() {
+        return Err(to_pyvalue_err("offline ISS requires a cache directory"));
+    }
+
+    if cfg!(not(unix)) && directory.is_some() {
+        return Err(to_pyvalue_err("historical disk cache requires Unix"));
+    }
+    Ok(directory
+        .map(HistoryCache::new)
+        .transpose()
+        .map_err(to_pyvalue_err)?
+        .map(|cache| HistoricalCachePolicy { cache, offline }))
+}
+
 /// Read-only MOEX ISS client. Construction does not perform network I/O.
 #[derive(Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -247,6 +278,254 @@ impl PyMoexHistoryClient {
                 .map_err(to_pyruntime_err)?;
             Python::attach(|py| records.into_py_any(py))
         })
+    }
+
+    /// Capture original ISS pages, receipt times and native bars.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexCandleHistory]", imports = ("typing",)))]
+    fn history<'py>(
+        &self,
+        py: Python<'py>,
+        security: PyMoexSecurity,
+        mapping: PyRussianBarMapping,
+        start: Timestamp,
+        end: Timestamp,
+        max_pages: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        try_datetime_to_unix_nanos(start).map_err(to_pyvalue_err)?;
+        try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .history(&security.inner, mapping.inner, start, end, max_pages)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyMoexCandleHistory {
+                inner,
+                security: security.inner,
+                mapping: mapping.inner,
+                start,
+                end,
+            })
+        })
+    }
+
+    /// Return the terms ID, source SHA-256 and verified ISS history per dated segment.
+    #[pyo3(signature=(security,mapping,start,end,*,terms_json,volume_unit,max_pages,cache_directory=None,offline=false))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[tuple[str, str, MoexCandleHistory]]]", imports = ("typing",)))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit ISS request, dated volume semantics and optional cache policy"
+    )]
+    fn dated_history<'py>(
+        &self,
+        py: Python<'py>,
+        security: PyMoexSecurity,
+        mapping: PyRussianBarMapping,
+        start: Timestamp,
+        end: Timestamp,
+        terms_json: &str,
+        volume_unit: &str,
+        max_pages: usize,
+        cache_directory: Option<PathBuf>,
+        offline: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        try_datetime_to_unix_nanos(start).map_err(to_pyvalue_err)?;
+        try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
+        let book = TermsBook::new(parse_terms(terms_json)?).map_err(to_pyvalue_err)?;
+        let unit = iss_volume_unit(volume_unit)?;
+        let policy = iss_cache_policy(cache_directory, offline)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let windows = match policy {
+                #[cfg(unix)]
+                Some(policy) => {
+                    client
+                        .cached_dated_history(
+                            &policy.cache,
+                            &security.inner,
+                            mapping.inner,
+                            &book,
+                            start,
+                            end,
+                            unit,
+                            max_pages,
+                            policy.offline,
+                        )
+                        .await
+                }
+                #[cfg(not(unix))]
+                Some(_) => return Err(to_pyvalue_err("historical disk cache requires Unix")),
+                None => {
+                    client
+                        .dated_history(
+                            &security.inner,
+                            mapping.inner,
+                            &book,
+                            start,
+                            end,
+                            unit,
+                            max_pages,
+                        )
+                        .await
+                }
+            }
+            .map_err(to_pyruntime_err)?;
+            Ok(windows
+                .into_iter()
+                .map(|(window, inner)| {
+                    let history = PyMoexCandleHistory {
+                        inner,
+                        security: security.inner.clone(),
+                        mapping: window.mapping,
+                        start: window.from,
+                        end: window.to,
+                    };
+                    (window.terms_id, window.source_sha256, history)
+                })
+                .collect::<Vec<_>>())
+        })
+    }
+}
+
+/// A verified MOEX ISS request range with its original receipt clocks and response bytes.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "MoexCandleHistory",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyMoexCandleHistory {
+    inner: IssHistory,
+    security: Security,
+    mapping: BarMapping,
+    start: Timestamp,
+    end: Timestamp,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyMoexCandleHistory {
+    /// Verify a trusted SHA-256 and expected request identity without a broker connection.
+    #[staticmethod]
+    #[pyo3(signature = (archive, digest, *, security, mapping, start, end))]
+    fn from_archive(
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        digest: &str,
+        security: PyMoexSecurity,
+        mapping: PyRussianBarMapping,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> PyResult<Self> {
+        try_datetime_to_unix_nanos(start).map_err(to_pyvalue_err)?;
+        try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
+        let inner = py
+            .detach(|| {
+                IssHistory::from_archive(
+                    archive,
+                    digest,
+                    &security.inner,
+                    mapping.inner,
+                    start,
+                    end,
+                )
+            })
+            .map_err(to_pyvalue_err)?;
+        Ok(Self {
+            inner,
+            security: security.inner,
+            mapping: mapping.inner,
+            start,
+            end,
+        })
+    }
+
+    /// Return the SHA-256 and portable archive bytes. Store the digest separately.
+    fn to_archive<'py>(&self, py: Python<'py>) -> PyResult<(String, Bound<'py, PyBytes>)> {
+        let (digest, bytes) = py
+            .detach(|| {
+                self.inner
+                    .to_archive(&self.security, self.mapping, self.start, self.end)
+            })
+            .map_err(to_pyvalue_err)?;
+        Ok((digest, PyBytes::new(py, &bytes)))
+    }
+
+    /// Replay observed bars or explicitly model availability after the close.
+    #[pyo3(signature = (*, assumed_delay_ns=None))]
+    fn replay(&self, py: Python<'_>, assumed_delay_ns: Option<u64>) -> PyResult<Vec<Bar>> {
+        let availability = assumed_delay_ns.map_or(
+            ReplayAvailability::Observed,
+            ReplayAvailability::AssumedDelayNs,
+        );
+        py.detach(|| {
+            self.inner.replay(
+                &self.security,
+                self.mapping,
+                self.start,
+                self.end,
+                availability,
+            )
+        })
+        .map_err(to_pyvalue_err)
+    }
+
+    /// Index this observation in an existing Unix cache directory for `LiveNode`.
+    fn publish_to_cache(&self, py: Python<'_>, directory: PathBuf) -> PyResult<String> {
+        #[cfg(unix)]
+        {
+            py.detach(|| {
+                self.inner.publish_to_cache(
+                    &HistoryCache::new(directory)?,
+                    &self.security,
+                    self.mapping,
+                    self.start,
+                    self.end,
+                )
+            })
+            .map_err(to_pyvalue_err)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (py, directory);
+            Err(to_pyvalue_err("historical disk cache requires Unix"))
+        }
+    }
+
+    /// Board-specific security used for the request.
+    #[getter]
+    fn security(&self) -> PyMoexSecurity {
+        PyMoexSecurity {
+            inner: self.security.clone(),
+        }
+    }
+
+    /// Native grid used to convert this segment.
+    #[getter]
+    fn mapping(&self) -> PyRussianBarMapping {
+        PyRussianBarMapping {
+            inner: self.mapping,
+        }
+    }
+
+    #[getter]
+    fn start(&self) -> Timestamp {
+        self.start
+    }
+
+    #[getter]
+    fn end(&self) -> Timestamp {
+        self.end
+    }
+
+    /// Receipt time in UTC nanoseconds and SHA-256 per response, including empty pages.
+    #[getter]
+    fn receipts(&self) -> Vec<(u64, String)> {
+        self.inner
+            .pages
+            .iter()
+            .map(|page| (page.received_at.as_u64(), page.sha256.clone()))
+            .collect()
     }
 }
 
@@ -723,6 +1002,8 @@ impl PyTBankHistoryClient {
 }
 
 const TBANK: &str = "TBANK";
+static MOEX_ISS_CLIENT_ID: std::sync::LazyLock<ClientId> =
+    std::sync::LazyLock::new(|| ClientId::from(MoexDataClientFactory.name()));
 static TBANK_CLIENT_ID: std::sync::LazyLock<ClientId> =
     std::sync::LazyLock::new(|| ClientId::from(TBANK));
 static TBANK_VENUE: std::sync::LazyLock<Venue> = std::sync::LazyLock::new(|| Venue::from("MOEX"));
@@ -1030,6 +1311,133 @@ impl TBankDataClientConfig {
     #[getter]
     fn timeout_secs(&self) -> u64 {
         self.timeout_secs
+    }
+}
+
+/// Board-specific ISS history for `LiveNode`. Dated terms require one explicit
+/// volume unit ("lots" or "native") per instrument in configuration order.
+#[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "MoexDataClientConfig",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    from_py_object
+)]
+struct PyMoexDataClientConfig {
+    base: MoexDataConfig,
+    dated: Option<(
+        std::sync::Arc<TermsBook>,
+        std::collections::HashMap<BarType, IssVolumeUnit>,
+    )>,
+    history: Option<HistoricalCachePolicy>,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyMoexDataClientConfig {
+    #[new]
+    #[pyo3(signature=(instruments,timeout_secs=30,max_pages=40,*,terms_json=None,volume_units=None,cache_directory=None,offline=false))]
+    fn new(
+        instruments: Vec<(PyRussianBarMapping, PyMoexSecurity)>,
+        timeout_secs: u64,
+        max_pages: usize,
+        terms_json: Option<&str>,
+        volume_units: Option<Vec<String>>,
+        cache_directory: Option<PathBuf>,
+        offline: bool,
+    ) -> PyResult<Self> {
+        if instruments.is_empty() || !(1..=1000).contains(&max_pages) {
+            return Err(to_pyvalue_err(
+                "expected ISS instruments and a page budget in 1..=1000",
+            ));
+        }
+        let history = iss_cache_policy(cache_directory, offline)?;
+        let dated = match (terms_json, volume_units) {
+            (None, None) => None,
+            (Some(json), Some(units)) if units.len() == instruments.len() => {
+                let terms = TermsBook::new(parse_terms(json)?).map_err(to_pyvalue_err)?;
+                let mut volume_units = std::collections::HashMap::new();
+
+                for ((mapping, _), unit) in instruments.iter().zip(units) {
+                    let unit = iss_volume_unit(&unit)?;
+                    volume_units.insert(mapping.inner.bar_type, unit);
+                }
+                Some((std::sync::Arc::new(terms), volume_units))
+            }
+            _ => {
+                return Err(to_pyvalue_err(
+                    "dated ISS requires terms and one volume unit per instrument",
+                ));
+            }
+        };
+        let base = MoexDataConfig {
+            instruments: instruments
+                .into_iter()
+                .map(|(mapping, security)| (mapping.inner, security.inner))
+                .collect(),
+            timeout_secs,
+            max_pages,
+        };
+        Ok(Self {
+            base,
+            dated,
+            history,
+        })
+    }
+}
+
+impl PyMoexDataClientConfig {
+    fn into_config(self) -> Box<dyn ClientConfig> {
+        if let Some((terms, volume_units)) = self.dated {
+            let base = MoexDatedDataConfig {
+                base: self.base,
+                terms,
+                volume_units,
+            };
+
+            if let Some(history) = self.history {
+                return Box::new(MoexCachedDataConfig {
+                    base: MoexCalendarDataConfig {
+                        base,
+                        calendars: std::collections::HashMap::new(),
+                    },
+                    history,
+                });
+            }
+            Box::new(base)
+        } else if let Some(history) = self.history {
+            Box::new(MoexFixedCachedDataConfig {
+                base: self.base,
+                history,
+            })
+        } else {
+            Box::new(self.base)
+        }
+    }
+}
+
+/// Factory for MOEX ISS historical data in `LiveNode`.
+#[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "MoexDataClientFactory",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    from_py_object
+)]
+struct PyMoexDataClientFactory;
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyMoexDataClientFactory {
+    #[new]
+    fn new() -> Self {
+        Self
+    }
+
+    fn name(&self) -> &'static str {
+        MoexDataClientFactory.name()
     }
 }
 
@@ -1749,7 +2157,7 @@ fn parse_tbank_environment(environment: &str) -> PyResult<Environment> {
     }
 }
 
-/// Registers market history bindings and T-Bank factories for `LiveNode`.
+/// Registers market history bindings and MOEX ISS and T-Bank factories for `LiveNode`.
 ///
 /// # Errors
 /// Returns an error if Python module or factory registration fails.
@@ -1759,10 +2167,14 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "nautilus_trader.adapters.russian",
         m,
         TBANK,
+        MOEX_ISS_CLIENT_ID = *MOEX_ISS_CLIENT_ID,
         TBANK_CLIENT_ID = *TBANK_CLIENT_ID,
         TBANK_VENUE = *TBANK_VENUE,
     );
     m.add_class::<PyRussianBarMapping>()?;
+    m.add_class::<PyMoexCandleHistory>()?;
+    m.add_class::<PyMoexDataClientConfig>()?;
+    m.add_class::<PyMoexDataClientFactory>()?;
     m.add_class::<PyMoexSecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
     m.add_class::<PyTBankCandleHistory>()?;
@@ -1779,6 +2191,17 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify_tbank_sandbox_instrument, m)?)?;
 
     let registry = get_global_pyo3_registry();
+    registry
+        .register_factory_extractor(MoexDataClientFactory.name().to_owned(), |py, factory| {
+            factory.extract::<PyMoexDataClientFactory>(py)?;
+            Ok(Box::new(MoexDataClientFactory))
+        })
+        .map_err(to_pyruntime_err)?;
+    registry
+        .register_config_extractor("MoexDataClientConfig".to_owned(), |py, config| {
+            Ok(config.extract::<PyMoexDataClientConfig>(py)?.into_config())
+        })
+        .map_err(to_pyruntime_err)?;
     registry
         .register_factory_extractor(TBankDataClientFactory.name().to_owned(), |py, factory| {
             factory.extract::<PyTBankDataClientFactory>(py)?;
