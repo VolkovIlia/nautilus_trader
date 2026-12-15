@@ -31,9 +31,11 @@ Orders already dispatched by an earlier submission keep their lifecycle.
 
 - **Pre-trade checks**: Price precision, quantity precision, and GTD expiry use each order's own
   instrument.
-- **Cumulative risk check**: Free balance, notional bounds, position-reducing exposure, and market
-  data use the list's representative instrument. For a mixed list, this produces a single-instrument
-  bound rather than per-instrument accuracy.
+- **Cumulative risk check**: If a locally calculated margin account uses fixed per-lot
+  futures collateral for any leg, the risk engine checks each instrument's limits, market
+  prices, and closing capacity separately. Legs on that account share the available
+  balance in each funding currency. Other mixed lists use the representative instrument
+  for the cumulative check, which can overstate or understate the requirement.
 - **Cache lookups**: `cache.order_lists(instrument_id=...)` filters against the representative
   `instrument_id`. Lists containing other instruments will not match queries for those other instruments.
 - **Position IDs**: The execution engine denies mixed-instrument lists when a `position_id` is

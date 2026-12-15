@@ -63,6 +63,7 @@ from nautilus_trader.model import CurrencyPair
 from nautilus_trader.model import Equity
 from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import LimitOrder
 from nautilus_trader.model import Money
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
@@ -852,6 +853,110 @@ def test_futures_margin_offsets_exit_once_across_orders_and_amendments(
         assert account.balance_free().as_decimal() == Decimal("69.98") - revised_extra
     finally:
         node.dispose()
+
+
+class _MixedFuturesProbe(Strategy):
+    contracts: tuple[FuturesContract, FuturesContract]
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.contracts[0].id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        if quote.ts_init != 300:
+            return
+
+        pair = self.order_factory.generate_order_list_id()
+        trader = self.trader_id
+        assert trader is not None
+        self.submit_order_list(
+            [
+                LimitOrder(
+                    trader_id=trader,
+                    strategy_id=self.strategy_id,
+                    instrument_id=contract.id,
+                    client_order_id=self.order_factory.generate_client_order_id(),
+                    order_side=OrderSide.BUY,
+                    quantity=Quantity.from_int(1),
+                    price=Price.from_str("90.00"),
+                    time_in_force=TimeInForce.GTC,
+                    post_only=False,
+                    reduce_only=False,
+                    quote_quantity=False,
+                    init_id=UUID4(),
+                    ts_init=self.clock.timestamp_ns(),
+                    order_list_id=pair,
+                )
+                for contract in self.contracts
+            ],
+        )
+
+
+@pytest.mark.parametrize("expensive_first", [False, True])
+@pytest.mark.parametrize("balance", [55, 65])
+def test_mixed_futures_margin_uses_each_contract_and_one_balance(
+    expensive_first: bool,
+    balance: int,
+) -> None:
+    """
+    Two buy limits require 10 + 50 RUB regardless of the list representative.
+    """
+
+    def quote(instrument_id: InstrumentId, ts: int) -> QuoteTick:
+        size = Quantity.from_int(2)
+
+        return QuoteTick(
+            instrument_id,
+            Price.from_str("100.00"),
+            Price.from_str("100.01"),
+            size,
+            size,
+            ts,
+            ts,
+        )
+
+    def contract(ticker: str, margin: int) -> FuturesContract:
+        row = _future_listing("TYPE_SECURITY", "SBER")
+        row["ticker"] = ticker
+        row["initialMarginOnBuy"] = {"currency": "rub", "units": str(margin)}
+        provider = TBankInstrumentProvider.from_listings(json.dumps([["future", row]]), 100)
+        return provider.load_futures_reference(
+            json.dumps({"instrument": row}),
+            101,
+            quote(provider.mappings[0][0], 101),
+        )
+
+    low, high = contract("TESTF", 10), contract("TESTG", 50)
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=low.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str(f"{balance} RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(low)
+        engine.add_instrument(high)
+        probe = _MixedFuturesProbe(StrategyConfig())
+        probe.contracts = (high, low) if expensive_first else (low, high)
+        engine.add_strategy(probe)
+        engine.add_data([quote(item.id, ts) for ts in (200, 300, 400) for item in (low, high)])
+        engine.run()
+        account = engine.cache.account_for_venue(low.id.venue)
+        status = OrderStatus.ACCEPTED if balance >= 60 else OrderStatus.DENIED
+        assert [order.status for order in engine.cache.orders()] == [status, status]
+
+        if balance >= 60:
+            assert account.initial_margin(low.id).as_decimal() == Decimal(10)
+            assert account.initial_margin(high.id).as_decimal() == Decimal(50)
+            assert account.balance_free().as_decimal() == Decimal(balance - 60)
+        else:
+            assert account.initial_margin(low.id) is None
+            assert account.initial_margin(high.id) is None
+            assert account.balance_free().as_decimal() == Decimal(balance)
+    finally:
+        engine.dispose()
 
 
 class _FuturesExitPriorityProbe(Strategy):

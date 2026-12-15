@@ -278,6 +278,12 @@ the extra collateral on submission and amendment, including batch
 amendments. Overlapping reduce-only exits displace at most the held
 quantity in total.
 
+In a mixed list on the same margin account, RiskEngine checks each
+contract against its own position and terms. A buy list requiring
+10 RUB for one contract and 50 RUB for another requires 60 RUB
+regardless of which contract appears first. This account check
+does not extend the broker's batch routing capabilities.
+
 Closing the position releases its share of the initial balance. This
 simulation policy uses no inferred maintenance rate. Custom margin
 models retain their existing position policy by default.

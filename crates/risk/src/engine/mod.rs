@@ -1893,9 +1893,8 @@ impl RiskEngine {
             return; // Denied
         }
 
-        // Per-order checks use each order's own instrument; the cumulative
-        // risk check uses the representative. See docs/concepts/orders.md
-        // (Order lists -> Caveats for mixed-instrument lists).
+        // Resolve every leg before the account-level cumulative check.
+        // See docs/concepts/orders/advanced.md (Mixed-instrument caveats).
         let mut instruments: AHashMap<InstrumentId, InstrumentAny> = AHashMap::new();
 
         for order in &orders {
@@ -2565,10 +2564,6 @@ impl RiskEngine {
         account_id.or_else(|| cache.account_id(&venue)).copied()
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "risk checks keep related denial branches together for auditability"
-    )]
     fn check_orders_risk_for_account(
         &self,
         instrument: &InstrumentAny,
@@ -2577,6 +2572,86 @@ impl RiskEngine {
         client_id: Option<ClientId>,
         full_position_exit: bool,
         check: RiskCheck<'_>,
+    ) -> Option<Vec<Reservation>> {
+        let resolved_account = account_id.and_then(|account_id| {
+            self.cache
+                .borrow()
+                .account(&account_id)
+                .map(|account| account.clone_without_events())
+        });
+
+        let Some(account) = resolved_account else {
+            // Preserve configuration error precedence even without an account.
+            let reason = match self.order_notional_limit(instrument) {
+                Err(reason) => reason,
+                Ok(_) => OrderDeniedReason::ValidationFailed {
+                    detail: format!(
+                        "No account available for risk checks: instrument_id={}, client_id={client_id:?}, account_id={account_id:?}",
+                        instrument.id()
+                    ),
+                },
+            };
+            check.reject_orders(self, orders, &reason.to_string());
+            return None;
+        };
+
+        let mut margins = Vec::new();
+
+        if let AccountAny::Margin(margin) = &account
+            && orders
+                .iter()
+                .any(|order| order.instrument_id() != instrument.id())
+        {
+            // Fixed collateral and closing capacity belong to a particular
+            // contract. All groups still draw on the same account balances.
+            let mut groups = IndexMap::<InstrumentId, Vec<&OrderAny>>::new();
+            for &order in orders {
+                groups.entry(order.instrument_id()).or_default().push(order);
+            }
+            let cache = self.cache.borrow();
+            let contracts = groups
+                .keys()
+                .map(|id| cache.instrument(id).cloned())
+                .collect::<Option<Vec<_>>>()?;
+            drop(cache);
+
+            if contracts
+                .iter()
+                .any(|item| AccountsManager::reserves_futures_position(margin, item))
+            {
+                let mut reservations = Vec::new();
+                for (contract, legs) in contracts.iter().zip(groups.values()) {
+                    reservations.extend(self.check_instrument_risk(
+                        contract,
+                        legs,
+                        account.clone_without_events(),
+                        full_position_exit,
+                        check,
+                        &mut margins,
+                    )?);
+                }
+                return Some(reservations);
+            }
+        }
+
+        self.check_instrument_risk(
+            instrument,
+            orders,
+            account,
+            full_position_exit,
+            check,
+            &mut margins,
+        )
+    }
+
+    fn check_instrument_risk(
+        &self,
+        instrument: &InstrumentAny,
+        orders: &[&OrderAny],
+        account: AccountAny,
+        full_position_exit: bool,
+        check: RiskCheck<'_>,
+        margins: &mut Vec<Money>,
     ) -> Option<Vec<Reservation>> {
         let max_notional = match self.order_notional_limit(instrument) {
             Ok(limit) => limit,
@@ -2598,29 +2673,6 @@ impl RiskEngine {
 
             market_prices.push(price);
         }
-
-        let resolved_account = account_id.and_then(|account_id| {
-            self.cache
-                .borrow()
-                .account(&account_id)
-                .map(|account| account.clone_without_events())
-        });
-
-        let Some(account) = resolved_account else {
-            check.reject_orders(
-                self,
-                orders,
-                &OrderDeniedReason::ValidationFailed {
-                    detail: format!(
-                        "No account available for risk checks: instrument_id={}, client_id={client_id:?}, account_id={account_id:?}",
-                        instrument.id()
-                    ),
-                }
-                .to_string(),
-            );
-
-            return None;
-        };
 
         let allow_borrowing = match &account {
             AccountAny::Cash(cash) => cash.allow_borrowing,
@@ -2669,7 +2721,7 @@ impl RiskEngine {
             cum_original_buy_qty_raw: 0,
             cum_notional_buy: None,
             cum_notional_sell: None,
-            cum_margin_required: None,
+            cum_margin_required: margins,
             balances_free: RefCell::new(Vec::new()),
             xrates: RefCell::new(None),
             reservations: Vec::new(),
@@ -3387,7 +3439,7 @@ struct AccountRisk<'a> {
     cum_original_buy_qty_raw: QuantityRaw,
     cum_notional_buy: Option<Money>,
     cum_notional_sell: Option<Money>,
-    cum_margin_required: Option<Money>,
+    cum_margin_required: &'a mut Vec<Money>,
     balances_free: RefCell<Vec<(Currency, Money)>>,
     xrates: RefCell<Option<AHashMap<(Currency, OrderSide), Decimal>>>,
     reservations: Vec<Reservation>,
@@ -4074,7 +4126,11 @@ impl AccountRisk<'_> {
             return false;
         }
 
-        let total = match self.cum_margin_required {
+        let prior = self
+            .cum_margin_required
+            .iter_mut()
+            .find(|amount| amount.currency == required.currency);
+        let total = match prior.as_deref() {
             Some(total) => total.checked_add(required),
             None => Some(required),
         };
@@ -4092,7 +4148,11 @@ impl AccountRisk<'_> {
             return false;
         };
 
-        self.cum_margin_required = Some(total);
+        if let Some(amount) = prior {
+            *amount = total;
+        } else {
+            self.cum_margin_required.push(total);
+        }
 
         if self.engine.config.debug {
             log::debug!("Cumulative margin required: {:?}", self.cum_margin_required);
