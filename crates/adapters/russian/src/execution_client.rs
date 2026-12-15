@@ -343,6 +343,26 @@ impl TBankReconciliationConfig {
         self.query_opening_order(&owner, cmd, max_age_ns).await
     }
 
+    /// Refresh the sandbox journal's executed opening orders in one reconciliation.
+    ///
+    /// # Errors
+    /// Returns an error if the baseline, query, broker state or execution evidence is invalid.
+    pub async fn opening_order_status_reports(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let owner = SandboxOrderClient::reopen(
+            &self.journal_path,
+            &self.broker_account,
+            self.token.clone(),
+            self.timeout_secs,
+        )?;
+        owner
+            .opening_order_reports(cmd, &self.instruments, self.max_operation_pages, max_age_ns)
+            .await
+    }
+
     async fn query_opening_order(
         &self,
         owner: &SandboxOrderClient,
@@ -2252,7 +2272,32 @@ impl ExecutionClient for TBankReconciliationClient {
             "order request outside configured instrument scope"
         );
         let mut inner = self.inner.lock().await;
-        inner.query_order_status_reports(self.account, cmd).await
+        let Some(params) = &cmd.params else {
+            return inner.query_order_status_reports(self.account, cmd).await;
+        };
+        anyhow::ensure!(
+            params.len() == 1 && params.get_bool("include_opening").is_some(),
+            "invalid retained order query"
+        );
+        let mut local = cmd.clone();
+        local.params = None;
+        let mut reports = if params.get_bool("include_opening") == Some(true) {
+            let max_age_ns = self
+                .sandbox
+                .as_ref()
+                .map_or(self.observation_budget_ns, |mode| mode.max_age_ns);
+            inner
+                .opening_order_reports(&local, &self.instruments, self.max_pages, max_age_ns)
+                .await?
+        } else {
+            Vec::new()
+        };
+        reports.extend(
+            inner
+                .query_order_status_reports(self.account, &local)
+                .await?,
+        );
+        Ok(reports)
     }
     async fn generate_fill_reports(
         &self,
@@ -3110,6 +3155,33 @@ impl TBankProductionExecutionConfig {
             .await
     }
 
+    /// Refresh executed opening orders for the scoped production account.
+    ///
+    /// # Errors
+    /// Returns an error if the journal, broker evidence or query cannot be verified.
+    pub async fn opening_order_status_reports(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let config = &self.reconciliation;
+        let owner = SandboxOrderClient::reopen_production(
+            &config.journal_path,
+            &config.broker_account,
+            config.token.clone(),
+            config.timeout_secs,
+            self.instrument,
+            None,
+        )?;
+        owner
+            .opening_order_reports(
+                cmd,
+                &config.instruments,
+                config.max_operation_pages,
+                self.max_age_ns,
+            )
+            .await
+    }
+
     /// Binds immutable operator limits. Plain configurations permit recovery and cancellation only.
     #[must_use]
     pub fn with_risk(
@@ -3731,6 +3803,49 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
+    fn verify_opening_order_windows(history: &ReconciledSpotHistory, expected: &FillReport) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opening-orders.jsonl");
+        let mut journal = OrderJournal::create(&path, &history.account).unwrap();
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
+        let mut credited = history.clone();
+        credited.as_of = (history.as_of.as_u64() + 10).into();
+        credited.cash_nanos += 100_000_000;
+        credited.bond_coupons.push(
+            serde_json::from_value(json!({
+                "operation_id":"coupon","instrument_id":"SU26238RMFS4-TQOB.MOEX",
+                "at":credited.as_of,"amount_nanos":100_000_000
+            }))
+            .unwrap(),
+        );
+        journal.retain_rest_spot_baseline(credited.clone()).unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, &history.account).unwrap();
+        assert_eq!(journal.rest_spot_baseline().unwrap().as_of, credited.as_of);
+        let mut batch = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            history.as_of,
+            false,
+            Some(expected.instrument_id),
+            Some(history.as_of),
+            Some(history.as_of),
+            None,
+            None,
+        );
+        let (at, selected) = journal.opening_order_scope(&batch).unwrap();
+        assert_eq!(at, history.as_of);
+        assert_eq!(selected, HashSet::from(["operation"]));
+        batch.instrument_id = Some(InstrumentId::from("OTHER.MOEX"));
+        assert!(journal.opening_order_scope(&batch).unwrap().1.is_empty());
+        batch.instrument_id = None;
+        batch.start = None;
+        batch.end = Some((history.as_of.as_u64() - 1).into());
+        assert!(journal.opening_order_scope(&batch).unwrap().1.is_empty());
+        batch.end = None;
+        batch.open_only = true;
+        assert!(journal.opening_order_scope(&batch).is_err());
+    }
+
     fn verify_opening_fill_queries(
         history: &ReconciledSpotHistory,
         instruments: &[VerifiedInstrument],
@@ -3953,6 +4068,7 @@ mod tests {
                 )
                 .is_err()
         );
+        verify_opening_order_windows(&history, &fills[0]);
         verify_opening_fill_queries(&history, &client.instruments, &cmd, &fills[0]);
         let mut invalid = cmd;
         invalid.start = Some(31_u64.into());

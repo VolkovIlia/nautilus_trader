@@ -379,6 +379,12 @@ class TBankProductionExecutionClientConfig:
         client_order_id: model.ClientOrderId | None = None,
         instrument_id: model.InstrumentId | None = None,
     ) -> typing.Awaitable[model.OrderStatusReport]: ...
+    def opening_order_status_reports(
+        self,
+        instrument_id: model.InstrumentId | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+    ) -> typing.Awaitable[list[model.OrderStatusReport]]: ...
     def retained_order_status_reports(
         self,
         instrument_id: model.InstrumentId | None = None,
@@ -476,6 +482,12 @@ class TBankSandboxExecutionClientConfig:
         client_order_id: model.ClientOrderId | None = None,
         instrument_id: model.InstrumentId | None = None,
     ) -> typing.Awaitable[model.OrderStatusReport]: ...
+    def opening_order_status_reports(
+        self,
+        instrument_id: model.InstrumentId | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+    ) -> typing.Awaitable[list[model.OrderStatusReport]]: ...
     def retained_order_status_reports(
         self,
         instrument_id: model.InstrumentId | None = None,

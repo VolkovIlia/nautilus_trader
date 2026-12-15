@@ -2119,3 +2119,20 @@ async def test_opening_order_requires_retained_identity_before_io(tmp_path: Path
     with pytest.raises(RuntimeError, match="not in verified opening history"):
         await config.opening_order_status_report(client_order_id=ClientOrderId("unknown"))
     assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_opening_order_batch_requires_valid_bounds_and_baseline(tmp_path: Path) -> None:
+    """
+    Reject invalid windows and missing opening evidence before broker access.
+    """
+    path = tmp_path / "opening.jsonl"
+    config = TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]")
+    config.create_journal()
+    original = path.read_bytes()
+    with pytest.raises(RuntimeError, match="invalid retained order query"):
+        await config.opening_order_status_reports(start_ns=20, end_ns=10)
+    with pytest.raises(RuntimeError, match="verified opening history missing"):
+        await config.opening_order_status_reports()
+    assert config.retained_order_status_reports() == []
+    assert path.read_bytes() == original

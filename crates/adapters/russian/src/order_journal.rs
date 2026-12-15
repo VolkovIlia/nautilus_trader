@@ -224,6 +224,7 @@ pub struct OrderJournal {
     poisoned: bool,
     execution_conflict: Option<ExecutionConflictEvidence>,
     verified_fee_correction: Option<crate::corrections::FeeCorrectionEvidence>,
+    opening_observed_at: Option<UnixNanos>,
     rest_spot_baseline: Option<Box<crate::history_recovery::ReconciledSpotHistory>>,
     retained_coupons: Option<(UnixNanos, Vec<BondCouponPosting>)>,
     settlement_trades: HashSet<String>,
@@ -278,6 +279,7 @@ impl OrderJournal {
             poisoned: false,
             execution_conflict: None,
             verified_fee_correction: None,
+            opening_observed_at: None,
             rest_spot_baseline: None,
             retained_coupons: None,
             settlement_trades: HashSet::new(),
@@ -761,6 +763,56 @@ impl OrderJournal {
         instruments: &[crate::provider::VerifiedInstrument],
     ) -> anyhow::Result<Vec<FillReport>> {
         self.fill_reports_for_scope(cmd, Some(instruments))
+    }
+
+    pub(crate) fn opening_order_scope(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+    ) -> anyhow::Result<(UnixNanos, HashSet<&str>)> {
+        crate::reports::validate_order_query(cmd)?;
+        anyhow::ensure!(!cmd.open_only, "opening orders are terminal");
+        self.verify_private_recovery_inventory()?;
+        anyhow::ensure!(
+            self.unconfirmed_replacement.is_none(),
+            "unresolved replacement"
+        );
+        let history = self
+            .rest_spot_baseline()
+            .context("verified opening history missing")?;
+        let observed = self
+            .opening_observed_at
+            .context("missing opening observation time")?;
+        let mut selected = HashSet::new();
+
+        if cmd.start.is_some_and(|start| start > observed)
+            || cmd.end.is_some_and(|end| end < observed)
+        {
+            return Ok((observed, selected));
+        }
+
+        for execution in &history.executions {
+            if cmd
+                .instrument_id
+                .is_some_and(|id| id != execution.instrument_id)
+            {
+                continue;
+            }
+            let order = history
+                .orders
+                .get(&execution.operation_id)
+                .context("missing opening order")?;
+            let client = ClientOrderId::new_checked(&order.request_id)?;
+            anyhow::ensure!(
+                self.request_for_client(client).is_none()
+                    && self
+                        .request_for_venue(order.venue_order_id.as_str())
+                        .is_none()
+                    && order.placed_at <= observed
+                    && selected.insert(execution.operation_id.as_str()),
+                "ambiguous or conflicting opening order identity"
+            );
+        }
+        Ok((observed, selected))
     }
 
     pub(crate) fn opening_order(
@@ -2676,6 +2728,9 @@ impl OrderJournal {
                 self.retained_coupons = Some((as_of, postings));
             }
             Record::RestSpotBaseline(history) | Record::RestSpotCouponCredit(history) => {
+                // Coupon credits can advance the account cut without moving
+                // the first durable observation of its historical orders.
+                self.opening_observed_at.get_or_insert(history.as_of);
                 self.opening_venues = history
                     .executions
                     .iter()

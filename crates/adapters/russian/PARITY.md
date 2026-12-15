@@ -1318,6 +1318,28 @@ time in force and an exact initial limit price. If either is missing the
 query fails. These individual reports leave local order ownership, periodic
 open-order checks and the journal unchanged.
 
+Use the plural method to verify all executed opening orders in scope
+against one account snapshot. Both execution configs expose it in Python.
+
+```python
+reports = await execution_config.opening_order_status_reports(
+    instrument_id=fill.instrument_id,
+)
+```
+
+In Rust, pass a `GenerateOrderStatusReports` command to
+`opening_order_status_reports` on the same configs. The cash execution
+client also accepts the boolean `include_opening=true` in the command
+params to return these reports before the local reports. Leave it unset
+for periodic open-order checks. Opening reports require `open_only=false`
+and exclude external orders without executions. An inconsistency in any
+selected order or execution fails the entire query.
+
+For the batch, `ts_last` records when the journal first observed the opening
+account snapshot. Both time bounds are inclusive on that timestamp, which
+stays fixed across later coupon credits. It does not identify the exact
+terminal event time. The fresh broker observation supplies `ts_init`.
+
 An optional `venue_order_id` selects one retained exchange order. Missing
 trade detail, unresolved private evidence and unknown fees on selected
 executions prevent a final report. Cash orders use matched costs. Class

@@ -73,6 +73,24 @@ fn opening_order_query(
     )
 }
 
+fn order_status_query(
+    instrument_id: Option<InstrumentId>,
+    start_ns: Option<u64>,
+    end_ns: Option<u64>,
+    open_only: bool,
+) -> GenerateOrderStatusReports {
+    GenerateOrderStatusReports::new(
+        UUID4::new(),
+        get_atomic_clock_realtime().get_time_ns(),
+        open_only,
+        instrument_id,
+        start_ns.map(Into::into),
+        end_ns.map(Into::into),
+        None,
+        None,
+    )
+}
+
 fn read_retained_orders(
     py: Python<'_>,
     config: &TBankReconciliationConfig,
@@ -82,16 +100,7 @@ fn read_retained_orders(
     end_ns: Option<u64>,
     open_only: bool,
 ) -> PyResult<Vec<OrderStatusReport>> {
-    let cmd = GenerateOrderStatusReports::new(
-        UUID4::new(),
-        get_atomic_clock_realtime().get_time_ns(),
-        open_only,
-        instrument_id,
-        start_ns.map(Into::into),
-        end_ns.map(Into::into),
-        None,
-        None,
-    );
+    let cmd = order_status_query(instrument_id, start_ns, end_ns, open_only);
     py.detach(|| {
         OrderJournal::read_order_status_reports(
             &config.journal_path,
@@ -1997,6 +2006,28 @@ impl TBankSandboxExecutionClientConfig {
         })
     }
 
+    /// Reconcile executed opening orders together. Inclusive bounds select the
+    /// first durable account observation, independently of the current refresh.
+    #[pyo3(signature=(instrument_id=None,start_ns=None,end_ns=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.OrderStatusReport]]", imports = ("typing", "nautilus_trader.model")))]
+    fn opening_order_status_reports<'py>(
+        &self,
+        py: Python<'py>,
+        instrument_id: Option<InstrumentId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cmd = order_status_query(instrument_id, start_ns, end_ns, false);
+        let config = self.reconciliation.clone();
+        let max_age_ns = self.max_age_ns;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .opening_order_status_reports(&cmd, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Read the last durable status of each native order from an offline journal.
     /// No broker refresh. Inclusive bounds filter first terminal observations only.
     #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, open_only=false))]
@@ -2234,6 +2265,27 @@ impl PyTBankProductionExecutionClientConfig {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             config
                 .opening_order_status_report(&cmd)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Reconcile executed opening orders together. Inclusive bounds select the
+    /// first durable account observation, independently of the current refresh.
+    #[pyo3(signature=(instrument_id=None,start_ns=None,end_ns=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.OrderStatusReport]]", imports = ("typing", "nautilus_trader.model")))]
+    fn opening_order_status_reports<'py>(
+        &self,
+        py: Python<'py>,
+        instrument_id: Option<InstrumentId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cmd = order_status_query(instrument_id, start_ns, end_ns, false);
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .opening_order_status_reports(&cmd)
                 .await
                 .map_err(to_pyruntime_err)
         })
