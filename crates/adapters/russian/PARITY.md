@@ -13,7 +13,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | Component          | Current native path                                                                                                                                                                       | Remaining acceptance work                                                                                                                                                                                |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | InstrumentProvider | [TBankInstrumentProvider](src/provider.rs) implements ordered load, load by ID and full configured refresh using InstrumentStore. Mixed selections cover six MOEX families.               | Detect corporate-action revisions, source dated nominal FX for cross-currency bonds and test refresh across listing changes.                                                                             |
-| DataClient         | [TBankDataClientFactory](src/data.rs) publishes and refreshes verified definitions. Bars, L2 snapshots, trades, indices, status and quotes use the native data channel.                   | Extend candle recovery beyond bounded windows and verify additional indices. Verify historical trade coverage. The public trade feed lacks stable venue trade IDs.                                       |
+| DataClient         | [TBankDataClientFactory](src/data.rs) publishes and refreshes verified definitions. Bars, L2 snapshots, trades, indices, status and quotes use the native data channel.                   | Extend candle recovery beyond bounded windows and verify additional indices. Extend trade history beyond the recent exchange window. The public trade feed lacks stable venue trade IDs.                 |
 | ExecutionClient    | [Cash](src/execution_client.rs) and [class sandbox](src/class_execution.rs) clients support native order, fill and position queries and scoped cancellation. Cash replacement is limited. | Exercise partial fills and command timeouts with multiple open instruments. Complete standard lists, amendments and independent historical reports. Prove simultaneous account recovery across families. |
 | BacktestEngine     | [Engine](../../backtest/src/engine.rs) hosts settlement, clearing and mixed strategy routes. Equity replay uses the ordinary simulated exchange.                                          | Make dated instruments selectable through the normal venue setup. Verify partials, matching, clearing, expiry and corrections without caller-managed cash writers.                                       |
 | BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs.                                                               | Validate the scheduled strategy across research folds and support catalog-driven streaming of dated inputs.                                                                                              |
@@ -606,6 +606,22 @@ stops publication. A maximum of three reconnect attempts applies until
 the next validated close. Recovered bars keep their original exchange
 close and historical receipt time. The pending live bar becomes available
 only after validation. Each bar follows the standard live callback path.
+
+Use `request_trades` with a UTC start in the current minute or one of the
+preceding 59 minutes and an optional end. The client requests whole minutes,
+then keeps only events in the inclusive interval. An expired first minute
+fails the request. The client requests the exchange source for up to 16
+configured instruments. A single instrument may specify a limit to keep
+the most recent observations. Verified rows arrive in event order through
+`on_historical_trades` with one batch availability timestamp. A failed
+member fails the request before any trades are delivered. The cache keeps
+newer live trades ahead of older history.
+
+Historical `TBH-` identifiers hash the instrument UID, exchange timestamp,
+exact price and quantity, side and occurrence number within matching rows.
+They are repeatable for the same observations across overlapping history
+windows. They cannot establish continuity with a live session, distinguish
+a missing identical trade from a repeated one, or identify private fills.
 
 Use `subscribe_trades` and `unsubscribe_trades` with the T-Bank data client.
 The client publishes exchange trades as `TradeTick` after acknowledgement.

@@ -744,6 +744,84 @@ impl DataClient for RussianHistoryDataClient {
         Ok(())
     }
 
+    fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
+        anyhow::ensure!(self.connected, "market client is disconnected");
+        anyhow::ensure!(
+            self.tasks.len() < 4,
+            "historical request admission exhausted"
+        );
+        anyhow::ensure!(
+            request.params.is_none(),
+            "provider-specific trade request params are unsupported"
+        );
+        anyhow::ensure!(
+            !request.instrument_ids.is_empty() && request.instrument_ids.len() <= 16,
+            "trade request expects 1..=16 instruments"
+        );
+        anyhow::ensure!(
+            request.limit.is_none() || request.instrument_ids.len() == 1,
+            "a trade limit requires one instrument"
+        );
+        let Provider::TBank(client) = &self.provider else {
+            anyhow::bail!("MOEX ISS recent trades are unsupported");
+        };
+        let from = request
+            .start
+            .context("explicit UTC trade start is required")?;
+        let to = request
+            .end
+            .unwrap_or_else(|| get_atomic_clock_realtime().get_time_ns().to_datetime_utc());
+        let mappings = request
+            .instrument_ids
+            .iter()
+            .map(|id| self.market_mapping(*id))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let client = client.clone();
+        let sender = self.sender.clone();
+        let cancel = self.tasks.cancellation_token();
+        let client_id = request.client_id.unwrap_or(self.id);
+
+        self.tasks.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                result = client.historical_trades(
+                    &mappings, from, to, request.limit.map(|n| n.get()),
+                ) => result,
+            };
+
+            if cancel.is_cancelled() {
+                return;
+            }
+            // The broker bounds apply to ts_event. Applying them to the
+            // later batch ts_init would discard the complete response.
+            let event = match result {
+                Ok((ticks, init)) => {
+                    DataEvent::Response(DataResponse::Trades(TradesResponse::new(
+                        request.request_id,
+                        client_id,
+                        request.instrument_ids,
+                        ticks,
+                        None,
+                        None,
+                        init,
+                        request.params,
+                    )))
+                }
+                Err(e) => DataEvent::RequestFailed(DataRequestFailed {
+                    request_id: request.request_id,
+                    reason: format!("T-Bank recent trades failed: {e:#}"),
+                    response: None,
+                }),
+            };
+
+            if sender.send(event).is_err() {
+                log::error!("historical trade receiver closed");
+            }
+        })?;
+        Ok(())
+    }
+
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
         anyhow::ensure!(self.connected, "market client is disconnected");
         anyhow::ensure!(self.tasks.len() < 4, "market request admission exhausted");

@@ -3362,7 +3362,10 @@ impl Cache {
         Ok(())
     }
 
-    /// Adds the give `trades` to the cache.
+    /// Adds a batch of trades in newest-first event order per instrument.
+    ///
+    /// Older history must not displace a newer live trade at the front.
+    /// Equal timestamps preserve distinct trades in reverse arrival order.
     ///
     /// Persistence failures are logged without failing the operation.
     ///
@@ -3390,7 +3393,16 @@ impl Cache {
                 .trades
                 .entry(trade.instrument_id)
                 .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
-            trades_deque.push_front(*trade);
+
+            if trades_deque
+                .front()
+                .is_some_and(|latest| trade.ts_event < latest.ts_event)
+            {
+                let index = trades_deque.partition_point(|cached| cached.ts_event > trade.ts_event);
+                trades_deque.insert(index, *trade);
+            } else {
+                trades_deque.push_front(*trade);
+            }
         }
 
         Ok(())

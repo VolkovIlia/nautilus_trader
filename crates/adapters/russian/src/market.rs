@@ -1,8 +1,8 @@
 //! Direct T-Bank market snapshots and recent anonymized trades.
 //!
 //! REST snapshots do not establish stream continuity. The venue does not expose
-//! stable trade IDs in this response, so recent trades are not manufactured into
-//! native `TradeTick` identities. Prices remain in the instrument's quote units.
+//! stable trade IDs. The data client assigns local historical observation IDs.
+//! Prices remain in the instrument's quote units.
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -10,7 +10,7 @@ use nautilus_core::{
     UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{BookOrder, OrderBookDepth, QuoteTick},
+    data::{BookOrder, OrderBookDepth, QuoteTick, TradeTick},
     enums::{MarketStatusAction, OrderSide, RecordFlag},
     identifiers::InstrumentId,
     types::{Price, Quantity},
@@ -410,6 +410,25 @@ fn decode_last(
     })
 }
 
+// GetLastTrades rounds both bounds down to minutes and excludes the
+// upper minute. Request all buckets touching the inclusive event interval.
+fn trade_window(
+    from: Timestamp,
+    to: Timestamp,
+    now: Timestamp,
+) -> anyhow::Result<(Timestamp, Timestamp)> {
+    let first = from.as_second().div_euclid(60);
+    let last = to.as_second().div_euclid(60);
+    anyhow::ensure!(
+        from <= to && to <= now && now.as_second().div_euclid(60) - first < 60,
+        "recent trades require a window inside the last 60 minute buckets"
+    );
+    Ok((
+        Timestamp::from_second(first * 60)?,
+        Timestamp::from_second((last + 1) * 60)?,
+    ))
+}
+
 fn decode_trades(
     value: Value,
     mapping: &MarketMapping,
@@ -422,13 +441,11 @@ fn decode_trades(
     for row in wire.trades {
         mapping.identity(&row.instrument_uid)?;
         anyhow::ensure!(
-            row.time >= from && row.time <= to,
+            row.time >= from && row.time < to,
             "trade outside requested interval"
         );
         anyhow::ensure!(
-            row.trade_source
-                .as_deref()
-                .is_none_or(|s| s == "TRADE_SOURCE_EXCHANGE"),
+            row.trade_source.as_deref() == Some("TRADE_SOURCE_EXCHANGE"),
             "unexpected trade source"
         );
         let event = timestamp(row.time, received)?;
@@ -443,6 +460,29 @@ fn decode_trades(
     }
     // Preserve multiplicity, including otherwise identical trades. No fake IDs.
     Ok(result)
+}
+
+// A multi-instrument batch becomes available only once all members have
+// been verified. Equal exchange times retain the request and source order.
+fn prepare_batch(
+    ticks: &mut Vec<TradeTick>,
+    limit: Option<usize>,
+    init: UnixNanos,
+) -> anyhow::Result<()> {
+    ticks.sort_by_key(|tick| tick.ts_event);
+
+    if let Some(limit) = limit {
+        ticks.drain(..ticks.len().saturating_sub(limit));
+    }
+
+    for tick in ticks {
+        anyhow::ensure!(
+            tick.ts_init <= init,
+            "historical trade receipt time regressed"
+        );
+        tick.ts_init = init;
+    }
+    Ok(())
 }
 
 impl TBankClient {
@@ -515,27 +555,44 @@ impl TBankClient {
     ) -> anyhow::Result<Vec<AnonymousTrade>> {
         mapping.validate()?;
         let now = get_atomic_clock_realtime().get_time_ns().to_datetime_utc();
-        anyhow::ensure!(
-            from <= to
-                && to <= now
-                && now.as_nanosecond() - from.as_nanosecond() <= 3_600_000_000_000,
-            "recent trades require a window inside the last hour"
-        );
+        let (start, end) = trade_window(from, to, now)?;
         let value = self
             .post(
                 "MarketDataService",
                 "GetLastTrades",
-                json!({"instrumentId": mapping.uid, "from": from.to_string(), "to": to.to_string(),
+                json!({"instrumentId": mapping.uid, "from": start.to_string(), "to": end.to_string(),
                 "tradeSource": "TRADE_SOURCE_EXCHANGE"}),
             )
             .await?;
-        decode_trades(
-            value,
-            mapping,
-            from,
-            to,
-            get_atomic_clock_realtime().get_time_ns(),
-        )
+        let received = get_atomic_clock_realtime().get_time_ns();
+        // Reject an expired first bucket if the request crossed a minute boundary.
+        trade_window(from, to, received.to_datetime_utc())?;
+        let mut rows = decode_trades(value, mapping, start, end, received)?;
+        let first = try_datetime_to_unix_nanos(from)?;
+        let last = try_datetime_to_unix_nanos(to)?;
+        rows.retain(|row| (first..=last).contains(&row.ts_event));
+        Ok(rows)
+    }
+
+    pub(crate) async fn historical_trades(
+        &self,
+        mappings: &[MarketMapping],
+        from: Timestamp,
+        to: Timestamp,
+        limit: Option<usize>,
+    ) -> anyhow::Result<(Vec<TradeTick>, UnixNanos)> {
+        let mut ticks = Vec::new();
+
+        for mapping in mappings {
+            let trades = self.recent_trades(mapping, from, to).await?;
+            ticks.extend(crate::market_stream::historical_ticks(
+                &mapping.uid,
+                trades,
+            )?);
+        }
+        let init = get_atomic_clock_realtime().get_time_ns();
+        prepare_batch(&mut ticks, limit, init)?;
+        Ok((ticks, init))
     }
 
     /// Read broker trading permissions without inferring availability from a quote.
@@ -722,5 +779,59 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert_eq!(result[0], result[1]);
         assert_eq!(result[0].quantity.as_decimal(), Decimal::from(30));
+    }
+
+    #[rstest::rstest]
+    fn trade_window_covers_inclusive_end_and_rejects_expired_buckets() {
+        let start = "2025-02-03T06:59:46.975Z".parse().unwrap();
+        let end = "2025-02-03T07:00:00Z".parse().unwrap();
+        let now = "2025-02-03T07:58:59Z".parse().unwrap();
+        let expected = (
+            "2025-02-03T06:59:00Z".parse().unwrap(),
+            "2025-02-03T07:01:00Z".parse().unwrap(),
+        );
+        assert_eq!(trade_window(start, end, now).unwrap(), expected);
+        assert!(trade_window(start, end, "2025-02-03T07:59:00Z".parse().unwrap()).is_err());
+        assert!(trade_window(end, start, now).is_err());
+        assert!(trade_window(start, now, end).is_err());
+    }
+
+    #[rstest::rstest]
+    fn trade_history_requires_exchange_source() {
+        let mut row = json!({"instrumentUid":"verified-uid","time":"2025-02-03T07:00:00Z",
+            "price":{"units":"100"},"quantity":"3","direction":"TRADE_DIRECTION_BUY"});
+
+        for source in [None, Some("TRADE_SOURCE_DEALER"), Some("TRADE_SOURCE_ALL")] {
+            row["tradeSource"] = json!(source);
+            assert!(
+                decode_trades(
+                    json!({"trades":[row.clone()]}),
+                    &mapping(),
+                    "2025-02-03T06:59:00Z".parse().unwrap(),
+                    "2025-02-03T07:00:01Z".parse().unwrap(),
+                    received()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    fn historical_batch_limits_the_newest_ticks_after_stable_sorting() {
+        let tick = |ts: u64| TradeTick {
+            ts_event: ts.into(),
+            ts_init: 10_u64.into(),
+            ..TradeTick::default()
+        };
+        let mut other = tick(3);
+        other.instrument_id = InstrumentId::from("OTHER.MOEX");
+        let mut ticks = vec![tick(5), other, tick(1), tick(3)];
+        prepare_batch(&mut ticks, Some(3), 15_u64.into()).unwrap();
+        assert_eq!(ticks.len(), 3);
+        assert_eq!(ticks[0].instrument_id, other.instrument_id);
+        assert_eq!(ticks[1].ts_event.as_u64(), 3);
+        assert_eq!(ticks[2].ts_event.as_u64(), 5);
+        assert!(ticks.iter().all(|tick| tick.ts_init.as_u64() == 15));
+        assert!(prepare_batch(&mut ticks, None, 14_u64.into()).is_err());
     }
 }

@@ -3,6 +3,7 @@
 //! No stable venue trade IDs are supplied by the public trade stream.
 
 use std::{
+    collections::HashMap,
     fmt::{Debug, Display},
     time::Duration,
 };
@@ -479,21 +480,66 @@ impl AnonymousTrade {
         digest.update(sequence.to_be_bytes());
         let hash = format!("{:x}", digest.finalize());
         let id = TradeId::new_checked(format!("TBM-{}", &hash[..32]))?;
-        let side = match self.direction {
+        self.tick_with_id(id)
+    }
+
+    fn aggressor_side(self) -> AggressorSide {
+        match self.direction {
             Some(TradeDirection::Buy) => AggressorSide::Buy,
             Some(TradeDirection::Sell) => AggressorSide::Sell,
             Some(TradeDirection::Unspecified) | None => AggressorSide::NoAggressor,
-        };
+        }
+    }
+
+    fn tick_with_id(self, id: TradeId) -> anyhow::Result<TradeTick> {
         TradeTick::new_checked(
             self.instrument,
             self.price,
             self.quantity,
-            side,
+            self.aggressor_side(),
             id,
             self.ts_event,
             self.ts_init,
         )
     }
+}
+
+// GetLastTrades lacks trade IDs. Identify each occurrence of an exact
+// observation within the exchange timestamp, independently of request bounds.
+// This namespace must never be used for fills or merged with live session IDs.
+pub(crate) fn historical_ticks(
+    uid: &str,
+    mut trades: Vec<AnonymousTrade>,
+) -> anyhow::Result<Vec<TradeTick>> {
+    trades.sort_by_key(|row| row.ts_event);
+    let mut previous = None;
+    let mut counts = HashMap::new();
+    let mut ticks = Vec::with_capacity(trades.len());
+
+    for trade in trades {
+        if previous != Some(trade.ts_event) {
+            previous = Some(trade.ts_event);
+            counts.clear();
+        }
+        let side = trade.aggressor_side();
+        let ordinal = counts
+            .entry((trade.price, trade.quantity, side))
+            .or_insert(0_u64);
+        *ordinal = ordinal
+            .checked_add(1)
+            .context("trade multiplicity overflow")?;
+        let mut digest = Sha256::new();
+        digest.update(uid.as_bytes());
+        digest.update(trade.ts_event.as_u64().to_be_bytes());
+        digest.update(trade.price.as_decimal().normalize().serialize());
+        digest.update(trade.quantity.as_decimal().normalize().serialize());
+        digest.update([side as u8]);
+        digest.update(ordinal.to_be_bytes());
+        let hash = format!("{:x}", digest.finalize());
+        let id = TradeId::new_checked(format!("TBH-{}", &hash[..32]))?;
+        ticks.push(trade.tick_with_id(id)?);
+    }
+    Ok(ticks)
 }
 
 // A broken transport can be reopened and reconciled. Protocol and
@@ -888,5 +934,39 @@ mod tests {
         assert!(stream_error(&tonic::Status::unavailable("offline")).is::<Interrupted>());
         assert!(!stream_error(&tonic::Status::unknown("server error")).is::<Interrupted>());
         assert!(!stream_error(&tonic::Status::permission_denied("denied")).is::<Interrupted>());
+    }
+    #[rstest::rstest]
+    fn historical_ticks_sort_preserve_multiplicity_and_repeat_across_overlaps() {
+        let mut gate = Gate::new(Selection::Trades(mapping()));
+        let received = UnixNanos::from(12_000_000_000_u64);
+        gate.accept(trade_ack(), received).unwrap();
+        let MarketObservation::Trade(row) = gate.accept(trade(), received).unwrap().unwrap() else {
+            panic!("expected trade");
+        };
+        let mut newer = row;
+        newer.ts_event = UnixNanos::from(11_000_000_000_u64);
+        let mut sell = row;
+        sell.direction = Some(TradeDirection::Sell);
+        let ticks = historical_ticks("uid", vec![newer, row, sell, row]).unwrap();
+        assert_eq!(ticks.len(), 4);
+        assert_eq!(ticks[0].ts_event, row.ts_event);
+        assert_eq!(ticks[1].aggressor_side, AggressorSide::Sell);
+        assert_eq!(ticks[3].ts_event, newer.ts_event);
+        assert!(
+            ticks
+                .iter()
+                .all(|tick| tick.trade_id.to_string().starts_with("TBH-"))
+        );
+        let mut later = row;
+        later.ts_init = UnixNanos::from(15_000_000_000_u64);
+        let repeated = historical_ticks("uid", vec![later, later]).unwrap();
+        assert_eq!(ticks[0].trade_id, repeated[0].trade_id);
+        assert_eq!(ticks[2].trade_id, repeated[1].trade_id);
+        assert_ne!(ticks[0].trade_id, ticks[2].trade_id);
+        assert_ne!(ticks[0].trade_id, ticks[1].trade_id);
+        assert_ne!(
+            ticks[0].trade_id,
+            historical_ticks("other", vec![row]).unwrap()[0].trade_id
+        );
     }
 }

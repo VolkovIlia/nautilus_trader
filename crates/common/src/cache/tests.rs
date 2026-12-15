@@ -9610,6 +9610,40 @@ fn test_add_trades_enforces_data_capacity() {
 }
 
 #[rstest]
+fn test_trade_history_preserves_live_front_and_capacity_per_instrument() {
+    let mut cache = cache_with_data_capacity(3, 10);
+    let a = InstrumentId::from("SBER-TQBR.MOEX");
+    let b = InstrumentId::from("EURUSD.SIM");
+    let tick = |instrument_id, time| TradeTick {
+        instrument_id,
+        ..trade_tick_with_ts(time)
+    };
+    cache.add_trade(tick(a, 20)).unwrap();
+    cache.add_trade(tick(b, 15)).unwrap();
+    let mut distinct = tick(a, 7);
+    distinct.trade_id = TradeId::from("different");
+    cache
+        .add_trades(&[
+            tick(a, 7),
+            tick(b, 12),
+            tick(a, 1),
+            distinct,
+            tick(b, 17),
+            tick(b, 10),
+        ])
+        .unwrap();
+
+    assert_eq!(
+        cache.trades(&a),
+        Some(vec![tick(a, 20), distinct, tick(a, 7)])
+    );
+    assert_eq!(
+        cache.trades(&b),
+        Some(vec![tick(b, 17), tick(b, 15), tick(b, 12)])
+    );
+}
+
+#[rstest]
 fn test_add_trades_indexes_each_instrument() {
     let mut cache = cache_with_data_capacity(2, 10);
     let a = InstrumentId::from("AUDUSD.SIM");
