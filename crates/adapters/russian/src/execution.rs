@@ -2238,6 +2238,15 @@ impl SandboxOrderClient {
         request_id: UUID4,
         by_exchange: bool,
     ) -> anyhow::Result<BrokerOrderObservation> {
+        let (raw, received_at) = self.read_order_state(request_id, by_exchange).await?;
+        self.record_order_state(request_id, raw, received_at)
+    }
+
+    async fn read_order_state(
+        &self,
+        request_id: UUID4,
+        by_exchange: bool,
+    ) -> anyhow::Result<(serde_json::Value, UnixNanos)> {
         let order = self
             .journal
             .order(request_id)
@@ -2268,7 +2277,35 @@ impl SandboxOrderClient {
         }
         let raw = self.client.order_state(query).await?;
 
-        self.record_order_state(request_id, raw, now())
+        Ok((raw, now()))
+    }
+
+    // Keep the entire inventory between the two account observations. Only
+    // reads overlap. The journal still advances in deterministic request order
+    // and each response keeps its own receipt time.
+    pub(crate) async fn recover_class_orders(
+        &mut self,
+        requests: &[UUID4],
+    ) -> anyhow::Result<Vec<BrokerOrderObservation>> {
+        anyhow::ensure!(
+            self.client.environment() == Environment::Sandbox,
+            "class order recovery requires sandbox"
+        );
+        let mut observations = Vec::with_capacity(requests.len());
+        let (pairs, remainder) = requests.as_chunks::<2>();
+        for &[first, second] in pairs {
+            let (left, right) = tokio::try_join!(
+                self.read_order_state(first, false),
+                self.read_order_state(second, false),
+            )?;
+            observations.push(self.record_order_state(first, left.0, left.1)?);
+            observations.push(self.record_order_state(second, right.0, right.1)?);
+        }
+
+        if let [last] = remainder {
+            observations.push(self.recover(*last).await?);
+        }
+        Ok(observations)
     }
 
     fn record_order_state(
@@ -2648,6 +2685,26 @@ mod tests {
         assert!(read(&[row("one", 1)]).is_err());
         assert!(read(&[row("one", 1), row("two", 2), row("two", 2)]).is_err());
         assert!(read(&[row("one", 1), row("two", 0)]).is_err());
+    }
+
+    #[tokio::test]
+    async fn class_recovery_refuses_unknown_requests_and_production_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scope.jsonl");
+        OrderJournal::create(&path, "account").unwrap();
+        let mut owner =
+            SandboxOrderClient::reopen(&path, "account", "test-token".to_owned().into(), 1)
+                .unwrap();
+        assert!(owner.recover_class_orders(&[]).await.unwrap().is_empty());
+        let requests = [UUID4::new(), UUID4::new()];
+        for ids in [&requests[..1], &requests[..]] {
+            let error = owner.recover_class_orders(ids).await.unwrap_err();
+            assert!(error.to_string().contains("unknown original request"));
+            assert!(owner.journal().requests().is_empty());
+        }
+        owner.client =
+            TBankClient::new(Environment::Production, "test-token".to_owned().into(), 1).unwrap();
+        assert!(owner.recover_class_orders(&[]).await.is_err());
     }
 
     #[rstest::rstest]

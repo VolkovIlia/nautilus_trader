@@ -420,9 +420,9 @@ impl ClassScope {
         }
         let mut matched_ids = HashSet::new();
 
-        for request in requests {
+        for observation in owner.recover_class_orders(&requests).await? {
+            let request = observation.request_id;
             let working = active.contains(&request.to_string());
-            let observation = owner.recover(request).await?;
             let order = owner
                 .journal()
                 .order(request)

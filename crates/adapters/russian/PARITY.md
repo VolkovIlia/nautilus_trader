@@ -1553,6 +1553,11 @@ order. A fill during replacement requires the new venue identity before
 the fill can be applied. An empty cancellation may be reported before the
 broker confirms release of the reservation.
 
+Sandbox class reconciliation reads up to two order states concurrently
+between the initial and final account snapshots. Each response keeps its
+own receipt timestamp. Journal writes remain sequential in request order.
+The same freshness and convergence checks apply to the entire inventory.
+
 If shutdown interrupts a class limit modification before dispatch,
 LiveNode can restore the original working order. The latest native pending
 event must identify the command. The refreshed broker report must confirm
