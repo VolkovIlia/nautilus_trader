@@ -4,6 +4,7 @@
 //! acknowledgement generation, never claims trade or book history recovery.
 //! Cancellation fences all subsequent publication for the released consumer.
 
+pub(crate) mod candles;
 pub(crate) mod snapshot;
 
 mod definitions;
@@ -30,7 +31,7 @@ use crate::{
     BarMapping,
     grpc::SnapshotTimeout,
     market::{MarketMapping, MarketSnapshot},
-    market_stream::{MarketObservation, Selection, interval},
+    market_stream::{Interrupted, MarketObservation, Selection, interval},
     tbank::TBankClient,
 };
 
@@ -285,6 +286,7 @@ impl Subscriptions {
         client: TBankClient,
         mapping: BarMapping,
         uid: String,
+        recovery: candles::Recovery,
         sender: EventSender<DataEvent>,
     ) -> anyhow::Result<()> {
         crate::common::segment(&uid)?;
@@ -293,7 +295,7 @@ impl Subscriptions {
             mapping.volume_multiplier.fract().is_zero(),
             "lot size must be integral"
         );
-        self.subscribe_feed(client, Selection::Candles(mapping, uid), sender)
+        self.subscribe_feed(client, Selection::Candles(mapping, uid), recovery, sender)
     }
 
     pub(crate) fn subscribe_trades(
@@ -303,13 +305,19 @@ impl Subscriptions {
         sender: EventSender<DataEvent>,
     ) -> anyhow::Result<()> {
         mapping.validate()?;
-        self.subscribe_feed(client, Selection::Trades(mapping), sender)
+        self.subscribe_feed(
+            client,
+            Selection::Trades(mapping),
+            candles::Recovery::default(),
+            sender,
+        )
     }
 
     fn subscribe_feed(
         &mut self,
         client: TBankClient,
         selection: Selection,
+        recovery: candles::Recovery,
         sender: EventSender<DataEvent>,
     ) -> anyhow::Result<()> {
         let (key, name) = match &selection {
@@ -334,6 +342,7 @@ impl Subscriptions {
             run_feed(
                 client,
                 selection,
+                recovery,
                 sender,
                 cancel.clone(),
                 Arc::clone(&publication),
@@ -410,50 +419,115 @@ impl Drop for Subscriptions {
     }
 }
 
-// Reopening either feed after a disconnect can silently lose observations.
+// Anonymous trades have no reliable overlap identity. Only candles can be repaired.
 async fn run_feed(
     client: TBankClient,
     selection: Selection,
+    recovery: candles::Recovery,
     sender: EventSender<DataEvent>,
     cancel: CancellationToken,
     publication: Arc<Mutex<Publication>>,
 ) {
     let result = async {
-        let mut stream = match selection.clone() {
-            Selection::Candles(mapping, uid) => client.candle_stream(mapping, uid).await?,
-            Selection::Trades(mapping) => client.trade_stream(mapping).await?,
-        };
+        let joined = get_atomic_clock_realtime().get_time_ns();
+        let mut recovery = recovery;
         let mut sequence = 0_u64;
+        let mut previous = None;
+        let mut retries = 0_u32;
 
-        loop {
-            let (data, at, equal_allowed) = match stream.next_live_observation().await? {
-                MarketObservation::Candle(bar) => (Data::Bar(bar), bar.ts_event, false),
-                MarketObservation::Trade(trade) => {
-                    let identity = stream.identity().context("missing trade subscription")?;
-                    sequence = sequence
-                        .checked_add(1)
-                        .context("trade sequence exhausted")?;
-                    let tick = trade.to_tick(identity, sequence)?;
-                    (Data::Trade(tick), tick.ts_event, true)
-                }
+        'session: loop {
+            let opened = match selection.clone() {
+                Selection::Candles(mapping, uid) => client.candle_stream(mapping, uid).await,
+                Selection::Trades(mapping) => client.trade_stream(mapping).await,
             };
-            let mut state = publication
-                .lock()
-                .map_err(|_| anyhow::anyhow!("publication lock poisoned"))?;
-            if cancel.is_cancelled() || state.state == Readiness::Released {
-                return Ok::<(), anyhow::Error>(());
+            let mut stream = match opened {
+                Ok(stream) => stream,
+                Err(e) if retries > 0 && retries < MAX_RECONNECTS => {
+                    log::warn!("T-Bank candle reconnect failed: {e:#}");
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_secs(1 << retries)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+
+            loop {
+                let next = match stream.next_live_observation().await {
+                    Ok(next) => next,
+                    Err(e)
+                        if matches!(selection, Selection::Candles(..))
+                            && e.is::<Interrupted>()
+                            && retries < MAX_RECONNECTS =>
+                    {
+                        if previous.is_none() {
+                            recovery.start.get_or_insert(joined);
+                        }
+                        retries += 1;
+                        log::warn!("T-Bank candle stream interrupted, reconnect {retries}: {e:#}");
+                        drop(stream);
+                        tokio::time::sleep(Duration::from_secs(1 << retries)).await;
+                        continue 'session;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let mut repaired = Vec::new();
+                let (data, at, equal_allowed) = match next {
+                    MarketObservation::Candle(mut bar) => {
+                        let Selection::Candles(mapping, uid) = &selection else {
+                            anyhow::bail!("unexpected candle on trade feed");
+                        };
+
+                        if let Some(last) = &previous
+                            && candles::same_bar(last, &bar)
+                        {
+                            continue;
+                        }
+
+                        if previous.is_none()
+                            && recovery.start.is_some_and(|start| bar.ts_event < start)
+                        {
+                            continue;
+                        }
+                        repaired = recovery
+                            .reconcile(&client, *mapping, uid, previous, &mut bar, retries > 0)
+                            .await?;
+                        previous = Some(bar);
+                        retries = 0;
+                        (Data::Bar(bar), bar.ts_event, false)
+                    }
+                    MarketObservation::Trade(trade) => {
+                        let identity = stream.identity().context("missing trade subscription")?;
+                        sequence = sequence
+                            .checked_add(1)
+                            .context("trade sequence exhausted")?;
+                        let tick = trade.to_tick(identity, sequence)?;
+                        (Data::Trade(tick), tick.ts_event, true)
+                    }
+                };
+                let mut state = publication
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("publication lock poisoned"))?;
+                if cancel.is_cancelled() || state.state == Readiness::Released {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                anyhow::ensure!(
+                    state
+                        .last_event
+                        .is_none_or(|last| at > last || (equal_allowed && at == last)),
+                    "duplicate candle or regressing market event"
+                );
+
+                for bar in repaired {
+                    sender
+                        .send(DataEvent::Data(Data::Bar(bar)))
+                        .map_err(|_| anyhow::anyhow!("market data receiver closed"))?;
+                }
+                state.last_event = Some(at);
+                state.state = Readiness::Ready;
+                sender
+                    .send(DataEvent::Data(data))
+                    .map_err(|_| anyhow::anyhow!("market data receiver closed"))?;
             }
-            anyhow::ensure!(
-                state
-                    .last_event
-                    .is_none_or(|last| at > last || (equal_allowed && at == last)),
-                "duplicate candle or regressing market event"
-            );
-            state.last_event = Some(at);
-            state.state = Readiness::Ready;
-            sender
-                .send(DataEvent::Data(data))
-                .map_err(|_| anyhow::anyhow!("market data receiver closed"))?;
         }
     };
     // Cancellation drops the in-flight gRPC operation; release also fences send.

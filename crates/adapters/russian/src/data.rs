@@ -41,7 +41,7 @@ use crate::{
     market::MarketMapping,
     moex::{MoexIssClient, Security},
     provider::{TBankInstrumentProvider, TBankInstrumentUniverse},
-    subscriptions::{Consumer, Subscriptions, snapshot::Kind},
+    subscriptions::{Consumer, Subscriptions, candles, snapshot::Kind},
     tbank::{Environment, TBankClient},
 };
 
@@ -934,9 +934,16 @@ impl DataClient for RussianHistoryDataClient {
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         anyhow::ensure!(self.connected, "market client is disconnected");
         anyhow::ensure!(
-            is_live_subscription(cmd.params.as_ref()),
-            "candle resume offsets and provider-specific params are unsupported"
+            !self
+                .history_cache
+                .as_ref()
+                .is_some_and(|policy| policy.offline),
+            "offline history client does not support live market requests"
         );
+        let start = candles::resume_start(
+            cmd.params.as_ref(),
+            get_atomic_clock_realtime().get_time_ns(),
+        )?;
         let Provider::TBank(client) = &self.provider else {
             anyhow::bail!("MOEX ISS streaming is unsupported");
         };
@@ -953,6 +960,11 @@ impl DataClient for RussianHistoryDataClient {
                 client.clone(),
                 *mapping,
                 uid.clone(),
+                candles::Recovery {
+                    start,
+                    terms: self.historical_terms.clone(),
+                    calendar: self.calendars.get(&bar_type).map(|p| p.calendar.clone()),
+                },
                 self.sender.clone(),
             )
         })
@@ -1070,10 +1082,7 @@ impl DataClient for RussianHistoryDataClient {
     }
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            cmd.params.is_none(),
-            "provider-specific unsubscribe params are unsupported"
-        );
+        candles::cursor(cmd.params.as_ref())?;
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
             self.streams.unsubscribe_candles(bar_type);
             Ok(())

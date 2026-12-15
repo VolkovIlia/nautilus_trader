@@ -2,7 +2,10 @@
 //! Protocol: RussianInvestments/investAPI@3eaf23a25f598fe483c913184acdbd9132bc68d2.
 //! No stable venue trade IDs are supplied by the public trade stream.
 
-use std::{fmt::Debug, time::Duration};
+use std::{
+    fmt::{Debug, Display},
+    time::Duration,
+};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -493,6 +496,33 @@ impl AnonymousTrade {
     }
 }
 
+// A broken transport can be reopened and reconciled. Protocol and
+// conversion failures must not be reclassified as recoverable gaps.
+#[derive(Debug)]
+pub(crate) struct Interrupted;
+
+impl Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("T-Bank market stream interrupted")
+    }
+}
+
+fn stream_error(status: &tonic::Status) -> anyhow::Error {
+    let error = anyhow::anyhow!("T-Bank stream failure: {:?}", status.code());
+
+    match status.code() {
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled => {
+            error.context(Interrupted)
+        }
+        // Tonic retains a local error source for an unmapped HTTP/2 failure.
+        // An Unknown status received from the service has no such source.
+        tonic::Code::Unknown if std::error::Error::source(status).is_some() => {
+            error.context(Interrupted)
+        }
+        _ => error,
+    }
+}
+
 /// Fixed acknowledged session. No gap recovery is implied.
 pub struct MarketStream {
     stream: Streaming<wire::Response>,
@@ -571,6 +601,7 @@ impl MarketStream {
                 Ok::<(), anyhow::Error>(())
             })
             .await
+            .context(Interrupted)
             .context("T-Bank subscription acknowledgement timeout")??;
         }
 
@@ -588,7 +619,7 @@ impl MarketStream {
         loop {
             let frame = tokio::time::timeout(Duration::from_secs(150), self.receive())
                 .await
-                .context("trade stream heartbeat timeout")??;
+                .context(Interrupted)??;
 
             if let Some(value) = frame {
                 return Ok(value);
@@ -608,6 +639,7 @@ impl MarketStream {
             }
         })
         .await
+        .context(Interrupted)
         .context("T-Bank observation timeout")?
     }
 
@@ -616,9 +648,24 @@ impl MarketStream {
             .stream
             .message()
             .await
-            .map_err(|status| anyhow::anyhow!("T-Bank stream failure: {:?}", status.code()))?
-            .context("T-Bank stream ended")?;
-        let init = market_init_time(response.trade.as_ref().and_then(|trade| trade.time)).await?;
+            .map_err(|status| stream_error(&status))?
+            .context(Interrupted)?;
+        let time = match (&self.gate.selection, &response.candle) {
+            (Selection::Candles(mapping, _), Some(candle)) => {
+                let mut end = candle.time.context("missing candle start")?;
+                timestamp(end)?;
+                let seconds = i64::try_from(mapping.minutes()?)?
+                    .checked_mul(60)
+                    .context("candle interval overflow")?;
+                end.seconds = end
+                    .seconds
+                    .checked_add(seconds)
+                    .context("candle end overflow")?;
+                Some(end)
+            }
+            _ => response.trade.as_ref().and_then(|trade| trade.time),
+        };
+        let init = market_init_time(time).await?;
         self.gate.accept(response, init)
     }
 }
@@ -830,5 +877,16 @@ mod tests {
         };
         assert!(gate.accept(wrong_ping, received).is_err());
         assert!(gate.accept(trade(), received).is_err());
+    }
+
+    #[rstest::rstest]
+    fn only_transport_failures_qualify_for_candle_reconnect() {
+        let local = tonic::Status::from_error(Box::new(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )));
+        assert!(stream_error(&local).is::<Interrupted>());
+        assert!(stream_error(&tonic::Status::unavailable("offline")).is::<Interrupted>());
+        assert!(!stream_error(&tonic::Status::unknown("server error")).is::<Interrupted>());
+        assert!(!stream_error(&tonic::Status::permission_denied("denied")).is::<Interrupted>());
     }
 }

@@ -67,8 +67,16 @@ Native fixed gRPC streams require exchange-only source and matching ACK. Closed 
 The native DataClient routes closed candles and public trades through a shared
 bounded stream budget. Use `subscribe_bars` or `subscribe_trades` on a strategy.
 Trade ticks preserve lot conversion and exchange timestamps. Their `TBM-`
-identifiers are scoped to observations in one subscription. After a stream
-failure, repair history and explicitly unsubscribe before resubscribing.
+identifiers are scoped to observations in one subscription. Interrupted
+trade streams require explicit history repair and resubscription.
+
+Closed candles support a bounded `start_ns` resume point and reconnect
+with historical overlap verification. Recovered bars enter `on_bar` in
+close-time order before the pending live bar. Strategies should account
+for delayed bars when making time-sensitive decisions. If coverage cannot
+be established, repair history and explicitly release the failed feed
+before subscribing again.
+
 The [integration audit](PARITY.md) describes the separate snapshot recovery
 policy for `subscribe_instrument_status`.
 
