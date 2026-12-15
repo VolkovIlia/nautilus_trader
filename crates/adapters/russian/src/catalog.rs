@@ -125,11 +125,7 @@ pub(crate) fn index_uid(id: InstrumentId) -> anyhow::Result<&'static str> {
 }
 
 impl CatalogIdentity {
-    /// Returns a board-qualified native identifier.
-    ///
-    /// # Errors
-    /// Returns an error if identity fields are missing or malformed.
-    pub fn instrument_id(&self) -> anyhow::Result<InstrumentId> {
+    pub(crate) fn venue(&self) -> &str {
         let venue = self
             .real_exchange
             .as_deref()
@@ -137,15 +133,22 @@ impl CatalogIdentity {
             .unwrap_or_default();
         let venue = venue.strip_prefix("REAL_EXCHANGE_").unwrap_or(venue);
         // Broker feed aliases are scoped to the exact board and reference identity
-        let venue = if self.real_exchange.is_none()
+        if self.real_exchange.is_none()
             && self.class_code == "TQBR"
             && MOEX_INDICES.contains(&(self.ticker.as_str(), venue, self.uid.as_str()))
         {
             "MOEX"
         } else {
             venue
-        };
+        }
+    }
 
+    /// Returns a board-qualified native identifier.
+    ///
+    /// # Errors
+    /// Returns an error if identity fields are missing or malformed.
+    pub fn instrument_id(&self) -> anyhow::Result<InstrumentId> {
+        let venue = self.venue();
         for field in [self.uid.as_str(), &self.ticker, &self.class_code, venue] {
             anyhow::ensure!(
                 !field.is_empty() && field.trim() == field && !field.chars().any(char::is_control),
@@ -165,6 +168,7 @@ impl CatalogIdentity {
 pub struct InstrumentCatalog {
     rows: BTreeMap<String, CatalogIdentity>,
     native: BTreeMap<InstrumentId, BTreeSet<String>>,
+    tickers: BTreeMap<String, BTreeSet<String>>,
     figis: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -185,6 +189,14 @@ impl InstrumentCatalog {
 
             if let Ok(id) = row.instrument_id() {
                 catalog.native.entry(id).or_default().insert(uid.clone());
+            }
+
+            if !row.ticker.is_empty() {
+                catalog
+                    .tickers
+                    .entry(row.ticker.clone())
+                    .or_default()
+                    .insert(uid.clone());
             }
 
             if let Some(figi) = &row.figi
@@ -233,14 +245,32 @@ impl InstrumentCatalog {
     /// # Errors
     /// Returns an error if the mapping is missing or ambiguous.
     pub fn by_figi(&self, figi: &str, board: Option<&str>) -> anyhow::Result<&CatalogIdentity> {
-        let mut matches = self
-            .figis
-            .get(figi)
-            .context("unknown FIGI")?
+        let candidates = self.figis.get(figi).context("unknown FIGI")?;
+        self.unique_on_board(candidates, board, "FIGI")
+    }
+
+    /// Resolves an exact ticker within the catalog, optionally scoped to a board.
+    ///
+    /// # Errors
+    /// Returns an error if the mapping is missing or ambiguous.
+    pub fn by_ticker(&self, ticker: &str, board: Option<&str>) -> anyhow::Result<&CatalogIdentity> {
+        let candidates = self.tickers.get(ticker).context("unknown ticker")?;
+        self.unique_on_board(candidates, board, "ticker")
+    }
+
+    fn unique_on_board(
+        &self,
+        candidates: &BTreeSet<String>,
+        board: Option<&str>,
+        kind: &str,
+    ) -> anyhow::Result<&CatalogIdentity> {
+        let mut matches = candidates
             .iter()
             .filter(|uid| board.is_none_or(|value| self.rows[*uid].class_code == value));
-        let uid = matches.next().context("unknown FIGI on board")?;
-        anyhow::ensure!(matches.next().is_none(), "ambiguous FIGI");
+        let uid = matches
+            .next()
+            .with_context(|| format!("unknown {kind} on board"))?;
+        anyhow::ensure!(matches.next().is_none(), "ambiguous {kind}");
         self.by_uid(uid)
     }
 }

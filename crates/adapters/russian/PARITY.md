@@ -46,6 +46,51 @@ data = TBankDataClientConfig([], "sandbox", token, provider=provider)
 builder = builder.add_data_client(None, TBankDataClientFactory(), data)
 ```
 
+### Broker identity discovery
+
+Use `await client.moex_catalog("Shares")` to enumerate the MOEX rows of
+a broker catalog before selecting instruments. Each Python tuple contains
+the native ID, broker UID, optional FIGI, ticker and class code in that order.
+The other accepted catalog methods are `Etfs`, `Currencies`, `Bonds`,
+`Futures`, `Options`, `StructuredNotes`, `Dfas` and `Indicatives`. Rust
+`TBankClient::moex_catalog` takes an `InstrumentKind` and returns the
+optional native ID paired with the original `CatalogIdentity`.
+
+Rows retain broker order, including inactive instruments. A MOEX indicative
+without a board retains its UID and has no native ID. Catalog discovery
+does not establish eligibility for streaming, valuation or execution.
+The provider verifies the selected definitions independently. For a single
+qualified symbol in a family, mixed discovery uses the corresponding
+ticker and board lookup. It checks the returned family, ticker, board and
+venue before loading the definition. Multiple symbols in one family share
+a catalog request. Bond FX discovery always uses direct bond lookups.
+
+```python
+sber = provider.id_by_ticker("SBER", board="TQBR")
+figi = provider.figi(sber)
+if figi is not None:
+    assert provider.id_by_figi(figi, board="TQBR") == sber
+assert provider.id_by_uid(provider.mappings[0][1]) == sber
+```
+
+Lookups are exact and scoped to the selection. Ambiguous tickers and FIGIs
+require a board. Rust exposes the same methods on
+`TBankInstrumentProvider::universe()`. Explicit manifests preserve their
+configured symbols and supply no FIGI. A listing captured with a FIGI
+must retain it on refresh and archived replay. A conflict requires
+reviewing and rebuilding the selection before adopting the new identity.
+
+In the 2026-12-15 sandbox capture, the six instrument families contained
+42,392 MOEX rows. The provider resolved identities for 39,246 rows using
+listing terms alone. Among the 26,430 rows flagged as API-tradeable,
+26,256 passed that check. Another 171 foreign-nominal bonds loaded with
+broker FX observations. The three remaining PSAU listings lacked a price
+increment. All 23,824 MOEX options in this capture lacked a FIGI.
+These counts describe selection and reference checks. They do not measure
+order acceptance or permission to trade on a particular account.
+
+### Data subscriptions
+
 The empty bar mapping list above is sufficient for instrument, depth and
 quote requests. Add explicit bar mappings for candles. Use the same instruments
 with the ordinary Parquet catalog and backtest engine. A selected catalog row

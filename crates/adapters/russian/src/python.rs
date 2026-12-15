@@ -44,7 +44,7 @@ use crate::{
     provider::{
         InstrumentManifest, TBankInstrumentProvider, TBankInstrumentUniverse, VerifiedInstrument,
     },
-    tbank::{Environment, TBankClient},
+    tbank::{Environment, InstrumentKind, TBankClient},
 };
 
 fn read_retained_orders(
@@ -215,6 +215,25 @@ impl PyTBankHistoryClient {
 
     fn __repr__(&self) -> &'static str {
         "TBankHistoryClient"
+    }
+
+    /// List native ID, UID, optional FIGI, ticker and board by broker catalog method.
+    /// Indicatives without a board have None for the native ID.
+    /// Inactive rows are included. Discovery grants no trading authority.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[tuple[nautilus_trader.model.InstrumentId | None, str, str | None, str, str]]]", imports = ("typing","nautilus_trader.model")))]
+    fn moex_catalog<'py>(&self, py: Python<'py>, method: &str) -> PyResult<Bound<'py, PyAny>> {
+        let kind = InstrumentKind::ALL
+            .into_iter()
+            .find(|kind| kind.method() == method)
+            .ok_or_else(|| to_pyvalue_err("unknown T-Bank catalog method"))?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let entries = client.moex_catalog(kind).await.map_err(to_pyruntime_err)?;
+            Ok(entries
+                .into_iter()
+                .map(|(id, row)| (id, row.uid, row.figi, row.ticker, row.class_code))
+                .collect::<Vec<_>>())
+        })
     }
 
     /// Discover a mixed MOEX provider from ordered pairs of family and board-qualified ID.
@@ -454,6 +473,32 @@ impl PyTBankInstrumentProvider {
     #[getter]
     fn bond_terms_json(&self) -> PyResult<String> {
         serde_json::to_string(&self.universe.bond_terms()).map_err(to_pyvalue_err)
+    }
+
+    /// Resolve a broker UID to its configured native instrument ID.
+    fn id_by_uid(&self, uid: &str) -> PyResult<InstrumentId> {
+        self.universe.id_by_uid(uid).map_err(to_pyvalue_err)
+    }
+
+    /// Resolve an exact ticker within this selection, requiring a board when ambiguous.
+    #[pyo3(signature = (ticker, board=None))]
+    fn id_by_ticker(&self, ticker: &str, board: Option<&str>) -> PyResult<InstrumentId> {
+        self.universe
+            .id_by_ticker(ticker, board)
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Resolve a captured FIGI within this selection, requiring a board when ambiguous.
+    #[pyo3(signature = (figi, board=None))]
+    fn id_by_figi(&self, figi: &str, board: Option<&str>) -> PyResult<InstrumentId> {
+        self.universe
+            .id_by_figi(figi, board)
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Return the FIGI captured at discovery, or None for listings without one.
+    fn figi(&self, instrument_id: InstrumentId) -> PyResult<Option<&str>> {
+        self.universe.figi(instrument_id).map_err(to_pyvalue_err)
     }
 
     /// Native ID, broker UID, price precision, size precision and lot size in selection order.

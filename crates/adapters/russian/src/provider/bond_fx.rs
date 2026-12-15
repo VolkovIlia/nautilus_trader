@@ -12,53 +12,12 @@ use serde_json::{Value, json};
 
 use super::{InstrumentFamily, TBankInstrumentUniverse, WireInstrument};
 use crate::{
-    catalog::CatalogIdentity,
     common::segment,
     live_instruments,
     tbank::{Environment, Quotation, TBankClient, evidence_digest, integer},
 };
 
-pub(super) fn ticker_and_board(id: &InstrumentId) -> anyhow::Result<(&str, &str)> {
-    let (ticker, board) = id
-        .symbol
-        .as_str()
-        .rsplit_once('-')
-        .context("board-qualified bond required")?;
-    segment(ticker)?;
-    segment(board)?;
-    Ok((ticker, board))
-}
-
-fn checked_listing(id: &InstrumentId, mut source: Value) -> anyhow::Result<Value> {
-    let (ticker, board) = ticker_and_board(id)?;
-    let row = source
-        .get_mut("instrument")
-        .context("missing bond listing")?
-        .take();
-    let identity: CatalogIdentity = serde_json::from_value(row.clone())?;
-    anyhow::ensure!(
-        identity.ticker == ticker
-            && identity.class_code == board
-            && identity.instrument_id()? == *id,
-        "bond lookup identity mismatch"
-    );
-    InstrumentFamily::Bond.validate_listing(&row)?;
-    Ok(row)
-}
-
 impl TBankClient {
-    pub(super) async fn bond_listing(&self, id: &InstrumentId) -> anyhow::Result<Value> {
-        let (ticker, board) = ticker_and_board(id)?;
-        let source = self
-            .post(
-                "InstrumentsService",
-                "BondBy",
-                json!({"idType":"INSTRUMENT_ID_TYPE_TICKER", "id":ticker, "classCode":board}),
-            )
-            .await?;
-        checked_listing(id, source)
-    }
-
     /// Discover a mixed data selection using per-instrument broker FX observations.
     /// The caller sets the maximum age of the entire read, up to 120 seconds.
     /// No order is submitted. The estimate does not establish a future settlement rate.
@@ -233,7 +192,9 @@ mod tests {
     use nautilus_model::financial::QuantityUnit;
 
     use super::*;
-    use crate::provider::{BondAccrualSnapshot, TBankInstrumentProvider, tests::listing};
+    use crate::provider::{
+        BondAccrualSnapshot, TBankInstrumentProvider, tests::listing, ticker_and_board,
+    };
 
     fn bond() -> Value {
         let mut row = listing();
@@ -329,16 +290,26 @@ mod tests {
         let id = InstrumentId::from("TEST-1-TQBR.MOEX");
         assert_eq!(ticker_and_board(&id).unwrap(), ("TEST-1", "TQBR"));
         assert_eq!(
-            checked_listing(&id, json!({"instrument":row})).unwrap(),
+            InstrumentFamily::Bond
+                .checked_listing(&id, json!({"instrument":row}))
+                .unwrap(),
             row
         );
         assert!(ticker_and_board(&InstrumentId::from("TEST.MOEX")).is_err());
-        assert!(checked_listing(&id, json!({})).is_err());
+        assert!(
+            InstrumentFamily::Bond
+                .checked_listing(&id, json!({}))
+                .is_err()
+        );
 
         for field in ["ticker", "classCode", "realExchange"] {
             let mut changed = row.clone();
             changed[field] = json!("OTHER");
-            assert!(checked_listing(&id, json!({"instrument":changed})).is_err());
+            assert!(
+                InstrumentFamily::Bond
+                    .checked_listing(&id, json!({"instrument":changed}))
+                    .is_err()
+            );
         }
     }
 

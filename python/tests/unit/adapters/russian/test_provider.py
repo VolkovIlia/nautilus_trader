@@ -379,6 +379,44 @@ async def test_position_reports_require_scope_and_age_before_broker_io() -> None
         await client.position_status_reports("../other", provider, 1_000_000_000)
 
 
+def test_catalog_rejects_non_catalog_method_before_io() -> None:
+    """
+    Limit discovery to the broker catalog endpoints.
+    """
+    history = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(ValueError, match="unknown T-Bank catalog method"):
+        history.moex_catalog("ShareBy")
+
+
+def test_provider_resolves_selected_broker_identities() -> None:
+    """
+    Require board disambiguation and retain the original FIGI across replay.
+    """
+    first = SHARE | {"figi": "BBG004730N88"}
+    second = first | {"uid": "other", "classCode": "TQTF"}
+    provider, (a, b) = TBankInstrumentProvider.from_shares(json.dumps([first, second]), 100)
+    assert provider.id_by_uid("share-uid") == a.id
+    assert provider.id_by_ticker("SBER", board="TQTF") == b.id
+    assert provider.id_by_figi("BBG004730N88", board="TQBR") == a.id
+    assert provider.figi(b.id) == "BBG004730N88"
+    with pytest.raises(ValueError, match="ambiguous ticker"):
+        provider.id_by_ticker("SBER")
+    with pytest.raises(ValueError, match="ambiguous FIGI"):
+        provider.id_by_figi("BBG004730N88")
+    with pytest.raises(ValueError, match="unknown broker UID"):
+        provider.id_by_uid("BBG004730N88")
+    with pytest.raises(ValueError, match="unknown FIGI on board"):
+        provider.id_by_figi("BBG004730N88", board="TQCB")
+    with pytest.raises(ValueError, match="catalog listing"):
+        provider.load_reference(a.id, json.dumps({"instrument": SHARE}), 101)
+
+    other, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    assert other.figi(a.id) is None
+    assert other.id_by_ticker("SBER") == a.id
+    with pytest.raises(ValueError, match="unconfigured"):
+        other.figi(b.id)
+
+
 def test_provider_round_trip(tmp_path: Path) -> None:
     """
     Compare typed broker, replay and catalog definitions with exact lot and tick sizes.
