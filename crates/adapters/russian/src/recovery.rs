@@ -1056,7 +1056,10 @@ pub(crate) fn verify_active_fact_prefix(
         && order.venue_order_id() == Some(report.venue_order_id))
 }
 
-fn verify_active_fill(actual: &OrderFilled, expected: &ExecutionFillFact) -> anyhow::Result<()> {
+pub(crate) fn verify_active_fill(
+    actual: &OrderFilled,
+    expected: &ExecutionFillFact,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         actual.account_id == expected.account_id
             && actual.instrument_id == expected.instrument_id

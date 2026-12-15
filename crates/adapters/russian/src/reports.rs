@@ -516,6 +516,44 @@ impl SandboxSettlementEvidence {
         Ok(())
     }
 
+    // An executed operation can cover the current prefix of a working order.
+    // Its debit is authoritative for cash reconciliation only. The allocation
+    // across trades may change when the remaining lots execute.
+    pub(crate) fn working_cash_flow(
+        &self,
+        account: AccountId,
+        order: &PreparedOrder,
+        observation: &BrokerOrderObservation,
+        facts: &[ExecutionFillFact],
+    ) -> anyhow::Result<SandboxSettlement> {
+        observation.validate_retained(order)?;
+        anyhow::ensure!(
+            account.as_str().strip_prefix("TBANK_SANDBOX-") == Some(order.account())
+                && observation.status == BrokerOrderStatus::Partial
+                && order.instruction() == OrderInstruction::LimitDay
+                && matches!(
+                    self.family,
+                    InstrumentFamily::Bond | InstrumentFamily::Currency | InstrumentFamily::Option
+                )
+                && order.terms_id() == self.terms.id
+                && self.terms.instrument == order.instrument()
+                && self.terms.money.lot_size == Decimal::from(order.native_units(1)?),
+            "invalid working sandbox cash flow"
+        );
+        let flow = match_sandbox_operation(account, order, observation, self)?;
+        anyhow::ensure!(
+            flow.fills.len() == facts.len()
+                && flow
+                    .fills
+                    .iter()
+                    .zip(facts)
+                    .all(|(fill, observed)| observed
+                        .same_execution(&crate::class_recovery::fact(fill))),
+            "working class operation differs from retained execution prefix"
+        );
+        Ok(flow)
+    }
+
     pub(crate) fn settlement(
         &self,
         account: AccountId,

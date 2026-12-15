@@ -41,7 +41,10 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny, bond::BondOrderEconomics},
     orders::{Order, OrderAny},
     position::PositionReplayEvent,
-    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{
+        ExecutionFillFact, ExecutionMassStatus, FillCommission, FillReport, OrderStatusReport,
+        PositionStatusReport,
+    },
     types::{AccountBalance, Currency, MarginBalance},
 };
 use rust_decimal::Decimal;
@@ -455,6 +458,7 @@ fn verify_class_working_orders(
     client: ClientId,
     account: AccountId,
     reports: &[OrderStatusReport],
+    facts: &[ExecutionFillFact],
     recovery: Option<&crate::order_journal::OrderJournal>,
 ) -> anyhow::Result<()> {
     for report in reports {
@@ -492,14 +496,23 @@ fn verify_class_working_orders(
                     order.status(),
                     OrderStatus::Submitted
                         | OrderStatus::Accepted
+                        | OrderStatus::PartiallyFilled
                         | OrderStatus::PendingCancel
                         | OrderStatus::PendingUpdate
                 )
-                && order.filled_qty().is_zero()
                 && order.is_reduce_only() == report.reduce_only,
             "working class order ownership or state mismatch"
         );
-        crate::recovery::verify_order_report_identity(&order, trader, report)?;
+        let prefix: Vec<_> = facts
+            .iter()
+            .filter(|fact| fact.venue_order_id == report.venue_order_id)
+            .cloned()
+            .collect();
+        let complete = crate::recovery::verify_active_fact_prefix(&order, trader, report, &prefix)?;
+        anyhow::ensure!(
+            report.filled_qty.is_zero() || recovery.is_some() || complete,
+            "working class fills not applied to native order"
+        );
     }
     Ok(())
 }
@@ -514,7 +527,15 @@ fn native_inventory(
     allow_pending_delivery: bool,
 ) -> anyhow::Result<AccountAny> {
     let cache = cache.try_borrow()?;
-    verify_class_working_orders(&cache, trader, client, account, &cut.orders, None)?;
+    verify_class_working_orders(
+        &cache,
+        trader,
+        client,
+        account,
+        &cut.orders,
+        &cut.facts,
+        None,
+    )?;
 
     for order in cache.orders_open_refs(None, None, None, Some(&account), None) {
         anyhow::ensure!(
@@ -584,6 +605,25 @@ fn native_inventory(
             fills.next().is_none(),
             "duplicate native class execution for {id}"
         );
+
+        if fact.commission == FillCommission::Unknown {
+            crate::recovery::verify_active_fill(actual, fact)?;
+            let fragments: Vec<_> = positions
+                .iter()
+                .flat_map(|position| position.fill_fragments(id, fact.trade_id))
+                .collect();
+            let [fragment] = fragments.as_slice() else {
+                anyhow::bail!("working class trade requires one native netting fragment");
+            };
+            anyhow::ensure!(
+                fragment.event_id == actual.event_id
+                    && fragment.strategy_id == order.strategy_id()
+                    && fragment.trader_id == trader,
+                "working class position fill has different provenance"
+            );
+            crate::recovery::verify_active_fill(fragment, fact)?;
+            continue;
+        }
         let expected = fact.clone().into_final_report()?;
         crate::recovery::match_fill_with_cache(&cache, actual, &expected)?;
     }
@@ -1085,6 +1125,7 @@ impl ExecutionClient for ClassExecutionClient {
             self.id,
             self.account,
             &cut.orders,
+            &cut.facts,
             Some(owner.journal()),
         )?;
         Ok(Some(RetainedExecutionRecovery {
@@ -2516,6 +2557,7 @@ mod tests {
                     client,
                     account,
                     &[report],
+                    &[],
                     None,
                 )
             };
@@ -2628,6 +2670,13 @@ mod tests {
         assert_eq!(facts[0].ts_event, nautilus_core::UnixNanos::from(13_u64));
         verify_partial_publication(&journal, &scope, &order, &partial);
 
+        if family == InstrumentFamily::Bond {
+            let report = reports::order_report(facts[0].account_id, &order, &partial).unwrap();
+            drop(journal);
+            replay_working_bond(&path, &scope, report, &facts);
+            journal = OrderJournal::reopen(&path, "account").unwrap();
+        }
+
         let mut invalid = stage.clone();
         invalid.price.amount_nanos *= 2;
         let check = |value| {
@@ -2661,6 +2710,156 @@ mod tests {
         verify_partial_publication(&journal, &scope, &order, &partial);
     }
 
+    fn replay_working_bond(
+        path: &std::path::Path,
+        scope: &ClassScope,
+        report: OrderStatusReport,
+        facts: &[ExecutionFillFact],
+    ) {
+        use nautilus_common::clock::VirtualClock;
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            instruments::Bond,
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::Money,
+        };
+
+        use crate::execution_client::TBankReconciliationConfig;
+
+        let instrument = scope.instrument();
+        let account = report.account_id;
+        let client = ClientId::from("TBANK");
+        let id = report.client_order_id.unwrap();
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument)
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(report.quantity)
+            .price(report.price.unwrap())
+            .time_in_force(TimeInForce::Day)
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account))
+            .unwrap();
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut cache = Cache::default();
+        let bond = Bond::new(
+            instrument,
+            instrument.symbol,
+            1.into(),
+            100.into(),
+            2.into(),
+            2.into(),
+            2,
+            &scope.book,
+        )
+        .unwrap();
+        cache.add_bond_definition(bond, &scope.book).unwrap();
+        let total = Money::from("4000 RUB");
+        let state = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![AccountBalance::new_checked(total, total, Money::zero(Currency::RUB())).unwrap()],
+            vec![],
+            true,
+            UUID4::new(),
+            1.into(),
+            1.into(),
+            Some(Currency::RUB()),
+        );
+        cache.add_account(AccountAny::from(state)).unwrap();
+        cache.add_client_account(client, account);
+        cache
+            .add_order(order.clone(), None, Some(client), false)
+            .unwrap();
+        let cache = Rc::new(RefCell::new(cache));
+        let config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".to_owned(),
+                token: "test-token".to_owned().into(),
+                journal_path: path.to_owned(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![scope.verified.clone()],
+            },
+            terms: vec![
+                scope
+                    .book
+                    .resolve(instrument, 11.into(), 11.into())
+                    .unwrap()
+                    .clone(),
+            ],
+            max_age_ns: 100,
+        };
+        let adapter = ClassExecutionClient::new(
+            client,
+            order.trader_id(),
+            CacheView::new(cache.clone()),
+            clock.clone(),
+            &config,
+            false,
+        )
+        .unwrap();
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(Box::new(adapter)).unwrap();
+        let reports = [report];
+
+        for _ in 0..2 {
+            engine
+                .recover_retained_order_acceptance(client, &reports, facts)
+                .unwrap();
+            engine
+                .recover_retained_execution_source(client, facts.to_vec())
+                .unwrap();
+            engine
+                .recover_retained_order_terminal(client, &reports)
+                .unwrap();
+            let cache = cache.borrow();
+            let native = cache.order(&id).unwrap();
+            assert_eq!(native.status(), OrderStatus::PartiallyFilled);
+            assert_eq!(native.leaves_qty().as_decimal(), Decimal::from(2));
+            assert_eq!(native.trade_ids().len(), 1);
+            let position = cache.position(cache.position_id(&id).unwrap()).unwrap();
+            assert_eq!(position.signed_qty, Decimal::ONE);
+            assert_eq!(position.events.len(), 1);
+            assert_eq!(position.events[0].commission, None);
+        }
+
+        let mut canceled = reports;
+        canceled[0].order_status = OrderStatus::Canceled;
+        canceled[0].ts_last = 20.into();
+        canceled[0].ts_init = 20.into();
+        assert!(
+            engine
+                .recover_retained_order_terminal(client, &canceled)
+                .is_err()
+        );
+        let fee = Money::from("1 RUB");
+        let mut settled = facts.to_vec();
+        settled[0].commission = FillCommission::Final(fee);
+        settled[0].ts_init = 20.into();
+
+        for _ in 0..2 {
+            engine
+                .recover_retained_order_acceptance(client, &canceled, &settled)
+                .unwrap();
+            engine
+                .recover_retained_execution_source(client, settled.clone())
+                .unwrap();
+            engine
+                .recover_retained_order_terminal(client, &canceled)
+                .unwrap();
+            engine.verify_recovered_execution_facts().unwrap();
+            let cache = cache.borrow();
+            assert_eq!(cache.order(&id).unwrap().status(), OrderStatus::Canceled);
+            let position = cache.position(cache.position_id(&id).unwrap()).unwrap();
+            assert_eq!(position.signed_qty, Decimal::ONE);
+            assert_eq!(position.events.len(), 1);
+            assert_eq!(position.events[0].commission, Some(fee));
+        }
+    }
+
     fn verify_partial_publication(
         journal: &crate::order_journal::OrderJournal,
         scope: &ClassScope,
@@ -2669,6 +2868,7 @@ mod tests {
     ) {
         use nautilus_model::{
             enums::{OrderType, TimeInForce},
+            events::OrderFilled,
             orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
             types::Price,
         };
@@ -2695,6 +2895,60 @@ mod tests {
                 report.venue_order_id,
             ))
             .unwrap();
+
+        if partial.lots_executed == 1 {
+            let facts = journal
+                .class_execution_facts(request, &scope.verified, &scope.book)
+                .unwrap();
+            let verify = |native: &OrderAny, facts: &[ExecutionFillFact], restart: bool| {
+                let mut cache = Cache::default();
+                cache
+                    .add_order(native.clone(), None, Some(id), false)
+                    .unwrap();
+                verify_class_working_orders(
+                    &cache,
+                    native.trader_id(),
+                    id,
+                    account,
+                    std::slice::from_ref(&report),
+                    facts,
+                    restart.then_some(journal),
+                )
+            };
+            assert!(verify(&cached, &[], true).is_err());
+            verify(&cached, &facts, true).unwrap();
+            assert!(verify(&cached, &facts, false).is_err());
+            let fact = &facts[0];
+            let mut applied = cached.clone();
+            let fill = OrderFilled::new(
+                cached.trader_id(),
+                cached.strategy_id(),
+                cached.instrument_id(),
+                cached.client_order_id(),
+                fact.venue_order_id,
+                account,
+                fact.trade_id,
+                cached.order_side(),
+                cached.order_type(),
+                fact.last_qty,
+                fact.last_px,
+                Currency::RUB(),
+                fact.liquidity_side,
+                UUID4::new(),
+                fact.ts_event,
+                fact.ts_init,
+                true,
+                None,
+                None,
+                None,
+            );
+            applied.apply(OrderEventAny::Filled(fill)).unwrap();
+            verify(&applied, &facts, true).unwrap();
+            verify(&applied, &facts, false).unwrap();
+            let mut changed = facts;
+            changed[0].last_px = Price::from("98.00");
+            assert!(verify(&applied, &changed, true).is_err());
+        }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         let sender = EventSender::from(tx);
 

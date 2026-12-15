@@ -1353,8 +1353,15 @@ The sandbox config supplies it automatically in Python. Complete trade
 stages for bonds, deliverable currency and metals, and options can establish
 quantity before the broker reports the final fee. Sparse updates never
 supply an inferred trade. Futures still require settlement evidence.
-Reading retained stages after a restart does not establish that the account
-is safe to resume with a partially filled order.
+Restart with one partially filled DAY limit requires the original native
+cache, a complete trade prefix, and an executed operation covering exactly
+that prefix. The operation must agree with the reported cumulative fee,
+any required fee debit, payment and broker inventory. The remaining lots
+determine the cash or delivery reservation. The cumulative debit enters
+the cash reconciliation only. Individual trade fees remain unknown until
+terminal settlement. Missing evidence, a changing order or a native fill
+without its matching position fragment prevents resume. Partial futures
+orders remain unsupported.
 
 LiveNode forwards the adapter's durable storage requirement and local
 order release check to the execution engine. Early quantity posting for
@@ -1425,8 +1432,9 @@ can fill a whole order against one available lot. Sandbox execution cannot
 establish production liquidity or partial-fill behavior. Live multi-lot
 acceptance remains open.
 
-Position and fill queries can include a single retained unfilled DAY
-limit during class account reconciliation. Restart requires the original
+Class account reconciliation can include one working DAY limit. Position
+queries include confirmed partial executions. Fill queries still require
+final commissions for all selected trades. Restart requires the original
 native cache, a matching order and a stable broker inventory. The client
 checks the lot size, dated terms and broker's initial security price
 before recording a working DAY status. This applies to individual and bulk
@@ -1436,8 +1444,8 @@ queries with identical client and venue IDs can share a pending read until
 the worker starts it. Reconciliation checks the entire cash or title
 block in Positions and Portfolio. Futures also
 require independent confirmation from WithdrawLimits. A second submission
-is refused while the first order is working. An active partial fill or an
-unexplained block prevents startup. In the T-Bank sandbox, a second
+is refused while the first order is working. An incomplete execution
+prefix, an unconfirmed debit or an unexplained block prevents startup. In the T-Bank sandbox, a second
 LiveNode process recovered an unfilled one-lot OFZ 26238 DAY buy with its
 reservation and cancelled it. The broker released the full RUB block.
 Other instrument classes still require separate broker confirmation.

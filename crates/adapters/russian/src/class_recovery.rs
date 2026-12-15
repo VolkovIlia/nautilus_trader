@@ -11,7 +11,7 @@ use nautilus_model::{
     enums::{AccountType, OrderSide},
     events::AccountState,
     financial::{QuantityUnit, ReportedBondValuation, TermsBook},
-    identifiers::{AccountId, InstrumentId},
+    identifiers::{AccountId, InstrumentId, VenueOrderId},
     reports::{
         ExecutionFillFact, FillCommission, FillReport, OrderStatusReport,
         mass_status::OptionDelivery,
@@ -167,6 +167,7 @@ impl ClassScope {
     fn reservation(
         &self,
         order: &PreparedOrder,
+        executed: i64,
         margin: Option<Decimal>,
     ) -> anyhow::Result<ClassReservation> {
         let mapping = &self.verified.manifest.mapping;
@@ -182,7 +183,13 @@ impl ClassScope {
                 && self.verified.terms_id == terms.id,
             "working class limit differs from retained instrument terms"
         );
-        let units = order.native_units(order.lots())?;
+        anyhow::ensure!(
+            (0..order.lots()).contains(&executed)
+                && (executed == 0 || self.verified.manifest.family != InstrumentFamily::Future),
+            "invalid working class execution quantity"
+        );
+        let remaining = order.lots() - executed;
+        let units = order.native_units(remaining)?;
         let size = Decimal::from(units);
 
         if order.side() == OrderSide::Sell {
@@ -199,7 +206,7 @@ impl ClassScope {
             InstrumentFamily::Future => {
                 let amount = margin
                     .context("missing futures collateral")?
-                    .checked_mul(Decimal::from(order.lots()))
+                    .checked_mul(Decimal::from(remaining))
                     .context("futures collateral overflow")?;
                 let mut nanos = amount;
                 nanos.rescale(9);
@@ -247,19 +254,25 @@ impl ClassScope {
     async fn working_reservation(
         &self,
         client: &TBankClient,
-        owner: &SandboxOrderClient,
+        owner: &mut SandboxOrderClient,
         active: &HashSet<String>,
-    ) -> anyhow::Result<ClassReservation> {
+    ) -> anyhow::Result<(ClassReservation, i64)> {
         if active.is_empty() {
-            return Ok(ClassReservation::None);
+            return Ok((ClassReservation::None, 0));
         }
         let order = Self::working_intent(owner.journal(), active)?.clone();
+        let initial = owner.recover(order.request_id()).await?;
+        anyhow::ensure!(
+            !initial.status.is_terminal(),
+            "working class order closed during reservation"
+        );
+        let executed = initial.lots_executed;
 
         if self.verified.manifest.family == InstrumentFamily::Bond && order.side() == OrderSide::Buy
         {
             let mut current = self.clone();
             current.verified = self.verified.refreshed(client, &self.book).await?;
-            return current.reservation(&order, None);
+            return Ok((current.reservation(&order, executed, None)?, executed));
         }
         let margin = if self.verified.manifest.family == InstrumentFamily::Future
             && order.side() == OrderSide::Buy
@@ -272,7 +285,7 @@ impl ClassScope {
         } else {
             None
         };
-        self.reservation(&order, margin)
+        Ok((self.reservation(&order, executed, margin)?, executed))
     }
 
     pub(crate) async fn reconcile(
@@ -288,7 +301,8 @@ impl ClassScope {
         // Resolve them before computing the sole working reservation.
         owner.reconcile_replacement().await?;
         let active = owner.active_requests().await?;
-        let reservation = self.working_reservation(client, owner, &active).await?;
+        let (reservation, reserved_executed) =
+            self.working_reservation(client, owner, &active).await?;
         let before = client
             .class_observation(owner.journal().account(), verified, reservation)
             .await?;
@@ -306,6 +320,7 @@ impl ClassScope {
         let requests = owner.journal().requests();
         let mut orders = Vec::new();
         let mut executions = Vec::new();
+        let mut working_venue = None;
         let mut settlements = Vec::new();
         let mut operations = BTreeMap::new();
         let operations_at = clock();
@@ -344,10 +359,12 @@ impl ClassScope {
             anyhow::ensure!(
                 order.instrument() == self.instrument()
                     && if working {
-                        observation.status == BrokerOrderStatus::New
-                            && observation
-                                .actual_commission
-                                .is_none_or(|fee| fee.amount_nanos == 0)
+                        observation.lots_executed == reserved_executed
+                            && (observation.status == BrokerOrderStatus::Partial
+                                || (observation.status == BrokerOrderStatus::New
+                                    && observation
+                                        .actual_commission
+                                        .is_none_or(|fee| fee.amount_nanos == 0)))
                     } else {
                         observation.status.is_terminal()
                     },
@@ -386,6 +403,16 @@ impl ClassScope {
                 operation.clone(),
                 debit,
             )?;
+
+            if working {
+                let pending =
+                    owner
+                        .journal()
+                        .class_execution_facts(request, &self.verified, &self.book)?;
+                working_venue = Some(VenueOrderId::new_checked(&observation.venue_order_id)?);
+                executions.push(proof.working_cash_flow(account, order, &observation, &pending)?);
+                continue;
+            }
             let settlement = proof.settlement(
                 account,
                 order,
@@ -447,12 +474,17 @@ impl ClassScope {
             "opening class cash differs from confirmed deposits"
         );
 
+        // Only terminal bond payments are immutable lifecycle evidence.
         for settlement in &executions {
             if let Some(interest) = settlement.accrued_interest {
                 let first = settlement
                     .fills
                     .first()
                     .context("missing settlement fills")?;
+
+                if working_venue == Some(first.venue_order_id) {
+                    continue;
+                }
                 let key = if settlement.fills.len() == 1 {
                     format!("trade:{}", first.trade_id)
                 } else {
@@ -505,6 +537,23 @@ impl ClassScope {
             owner.active_requests().await? == active,
             "broker order inventory changed during reconciliation"
         );
+
+        if !active.is_empty() {
+            let request = Self::working_intent(owner.journal(), &active)?.request_id();
+            let latest = owner
+                .journal()
+                .latest(request)
+                .context("missing working observation")?
+                .clone();
+            let confirmed = owner.recover(request).await?;
+            anyhow::ensure!(
+                confirmed.status == latest.status
+                    && confirmed.venue_order_id == latest.venue_order_id
+                    && confirmed.lots_executed == latest.lots_executed
+                    && confirmed.actual_commission == latest.actual_commission,
+                "working order changed during class reconciliation"
+            );
+        }
         before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
         let balances = self.verify_inventory(&after, cash, units, guarantee, reservation)?;
         let bond = if let Some((remaining_dirty_basis, realized_net)) = basis {
@@ -554,7 +603,10 @@ impl ClassScope {
         Ok(ClassCut {
             bond,
             orders,
-            facts: fills.iter().map(fact).collect(),
+            facts: fills
+                .iter()
+                .map(|fill| cut_fact(fill, working_venue))
+                .collect(),
             units,
             balances,
             started_at: before.positions_window.started_at,
@@ -745,6 +797,17 @@ fn exact_ledger(
     Ok((cash, quantity, fills))
 }
 
+// A cumulative debit can be reconciled against cash while the final
+// per-trade allocation remains unknown for the working order.
+fn cut_fact(fill: &FillReport, working_venue: Option<VenueOrderId>) -> ExecutionFillFact {
+    let mut execution = fact(fill);
+
+    if working_venue == Some(fill.venue_order_id) {
+        execution.commission = FillCommission::Unknown;
+    }
+    execution
+}
+
 pub(crate) fn fact(fill: &FillReport) -> ExecutionFillFact {
     ExecutionFillFact {
         account_id: fill.account_id,
@@ -827,14 +890,14 @@ mod tests {
             max_age_ns: 10,
             max_pages: 2,
         };
-        let prepare = |instruction| {
+        let prepare = |instruction, side| {
             PreparedOrder::prepare(
                 "account",
                 UUID4::new(),
                 ClientOrderId::from("client"),
                 &scope.verified,
                 &terms,
-                OrderSide::Buy,
+                side,
                 instruction,
                 Decimal::from(2),
                 Some(Decimal::from(100)),
@@ -843,12 +906,44 @@ mod tests {
             )
             .unwrap()
         };
-        let order = prepare(OrderInstruction::LimitDay);
+        let order = prepare(OrderInstruction::LimitDay, OrderSide::Buy);
         let margin = future.then_some(Decimal::from(250));
-        let reserve = scope.reservation(&order, margin).unwrap();
+        let reserve = scope.reservation(&order, 0, margin).unwrap();
+        assert!(scope.reservation(&order, -1, margin).is_err());
+        assert!(scope.reservation(&order, order.lots(), margin).is_err());
+        let remaining = scope.reservation(&order, 1, margin);
+
+        if future {
+            assert!(remaining.is_err());
+        } else {
+            let ClassReservation::Buy { minimum_nanos } = remaining.unwrap() else {
+                panic!("expected residual cash reservation");
+            };
+            assert_eq!(minimum_nanos, i128::from(required) * 500_000_000);
+            let sell = prepare(OrderInstruction::LimitDay, OrderSide::Sell);
+            match scope.reservation(&sell, 1, None).unwrap() {
+                ClassReservation::Deliver {
+                    asset,
+                    amount_nanos,
+                } => {
+                    assert_eq!(scope.asset_wallet, Some(asset));
+                    assert_eq!(amount_nanos, 1_000_000_000);
+                }
+                ClassReservation::Sell { units } => {
+                    assert!(scope.asset_wallet.is_none());
+                    assert_eq!(units, 1);
+                }
+                _ => panic!("missing residual sell reservation"),
+            }
+        }
+
         assert!(
             scope
-                .reservation(&prepare(OrderInstruction::LimitIoc), margin)
+                .reservation(
+                    &prepare(OrderInstruction::LimitIoc, OrderSide::Buy),
+                    0,
+                    margin
+                )
                 .is_err()
         );
         let check = |currency: &str, units: &str| {
@@ -1172,6 +1267,49 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(pending.len(), 1);
+            let mut row = operation.clone();
+            row["quantityDone"] = json!("1");
+            row["quantityRest"] = json!((requested - 1).to_string());
+            row["payment"]["units"] = json!("-992");
+            row["accruedInt"]["units"] = json!("2");
+            row["tradesInfo"]["trades"]
+                .as_array_mut()
+                .unwrap()
+                .remove(0);
+            let proof =
+                reports::SandboxSettlementEvidence::new(&verified, &terms, row, Some(&debit))
+                    .unwrap();
+            let retained = journal.order(request).unwrap();
+            let mut working = journal.latest(request).unwrap().clone();
+            assert!(
+                proof
+                    .working_cash_flow(account, retained, &working, &pending)
+                    .is_err()
+            );
+            working.actual_commission = observation.actual_commission;
+            assert!(proof.settlement(account, retained, &working).is_err());
+            assert!(
+                proof
+                    .working_cash_flow(account, retained, &working, &[])
+                    .is_err()
+            );
+            let mut changed = pending.clone();
+            changed[0].last_px = Price::from("98.00");
+            assert!(
+                proof
+                    .working_cash_flow(account, retained, &working, &changed)
+                    .is_err()
+            );
+            let flow = proof
+                .working_cash_flow(account, retained, &working, &pending)
+                .unwrap();
+            let fill = &flow.fills[0];
+            assert_eq!(cut_fact(fill, Some(fill.venue_order_id)), pending[0]);
+            assert_eq!(cut_fact(fill, None), fact(fill));
+            let (cash, units, _) = exact_ledger(4_000_000_000_000, vec![flow]).unwrap();
+            assert_eq!(cash, 3_007_000_000_000);
+            assert_eq!(units, Decimal::ONE);
+            assert_eq!(pending[0].commission, FillCommission::Unknown);
             observation.stages.clear();
         }
         journal.observe(observation).unwrap();
