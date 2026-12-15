@@ -39,7 +39,7 @@ use nautilus_model::{
         AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny, bond::BondOrderEconomics},
-    orders::Order,
+    orders::{Order, OrderAny},
     position::PositionReplayEvent,
     reports::{
         ExecutionMassStatus, FillCommission, FillReport, OrderStatusReport, PositionStatusReport,
@@ -311,6 +311,109 @@ impl ClassExecutionClient {
         }
         Ok(cut)
     }
+}
+
+// Copy the native opening order on the cache thread. The broker owner
+// can be busy with a lifecycle read, so verify this snapshot against the
+// reconciled order history only once the command holds the owner lock.
+fn resolve_class_target(
+    command: &mut SubmitOrder,
+    cached: &OrderAny,
+    cache: &Cache,
+    client: ClientId,
+    account: AccountId,
+) -> anyhow::Result<Option<OrderAny>> {
+    let Some(target) = command.position_id else {
+        anyhow::ensure!(
+            !command.order_init.reduce_only,
+            "class reduction requires a target"
+        );
+        return Ok(None);
+    };
+    crate::bracket::verify_netting_route(command, cached, cache, client, account, target)?;
+
+    if command.order_init.order_side == OrderSide::Buy {
+        command.position_id = None;
+        return Ok(None);
+    }
+    let position = cache.position(&target).context("class target missing")?;
+    let entry = cache.try_order_owned(&position.opening_order_id)?;
+    anyhow::ensure!(
+        command.order_init.reduce_only
+            && command.order_init.order_side == OrderSide::Sell
+            && position.trader_id == command.trader_id
+            && position.strategy_id == command.strategy_id
+            && position.account_id == account
+            && position.instrument_id == command.instrument_id
+            && position.signed_qty >= command.order_init.quantity.as_decimal()
+            && entry.is_closed()
+            && entry.order_side() == OrderSide::Buy
+            && entry.account_id() == Some(account)
+            && entry.instrument_id() == command.instrument_id
+            && entry.trader_id() == command.trader_id
+            && entry.strategy_id() == command.strategy_id
+            && entry.position_id() == Some(target)
+            && cache.client_id(&position.opening_order_id) == Some(&client),
+        "class reduction exceeds the owned position or lacks a settled native entry"
+    );
+    command.position_id = None;
+    command.order_init.reduce_only = false;
+    Ok(Some(entry))
+}
+
+fn verify_class_entry(entry: &OrderAny, reports: &[OrderStatusReport]) -> anyhow::Result<()> {
+    let report = reports
+        .iter()
+        .find(|report| report.client_order_id == Some(entry.client_order_id()))
+        .context("class reduction lacks a retained entry")?;
+    crate::recovery::verify_order_report_identity(entry, entry.trader_id(), report)?;
+    anyhow::ensure!(
+        !report.order_status.is_open()
+            && !report.reduce_only
+            && entry.venue_order_id() == Some(report.venue_order_id)
+            && !report.filled_qty.is_zero()
+            && report.filled_qty == entry.filled_qty(),
+        "class reduction entry differs from broker execution"
+    );
+    Ok(())
+}
+
+fn verify_class_reductions(
+    cache: &Cache,
+    journal: &crate::order_journal::OrderJournal,
+    trader: TraderId,
+    client: ClientId,
+    account: AccountId,
+) -> anyhow::Result<()> {
+    for request in journal.requests() {
+        let intent = journal.order(request).context("missing class order")?;
+        let id = intent.client_order_id();
+        let order = cache.try_order_owned(&id)?;
+        anyhow::ensure!(
+            order.is_reduce_only() == intent.reduction.is_some(),
+            "retained class reduction flag differs from cache"
+        );
+
+        if let Some((strategy, target)) = intent.reduction {
+            anyhow::ensure!(
+                order.trader_id() == trader
+                    && order.strategy_id() == strategy
+                    && order.instrument_id() == intent.instrument()
+                    && order.order_side() == OrderSide::Sell
+                    && order.account_id().is_none_or(|id| id == account)
+                    && cache.client_id(&id) == Some(&client)
+                    && cache.position_id(&id) == Some(&target)
+                    && order.position_id().is_none_or(|id| id == target)
+                    && target
+                        == nautilus_common::cache::netting_position_id(
+                            intent.instrument(),
+                            strategy
+                        ),
+                "retained class reduction target differs from cache"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn verify_class_working_orders(
@@ -704,6 +807,10 @@ impl ExecutionClient for ClassExecutionClient {
             "sandbox class account lacks full access"
         );
         let verified = std::slice::from_ref(&self.scope.verified);
+        {
+            let cache = self.cache.try_borrow()?;
+            verify_class_reductions(&cache, owner.journal(), self.trader, self.id, self.account)?;
+        }
 
         if owner.journal().rest_spot_baseline().is_none() {
             anyhow::ensure!(
@@ -944,13 +1051,6 @@ impl ExecutionClient for ClassExecutionClient {
             .account(&self.account)
             .context("native class account missing")?;
         let order = cache.try_order_owned(&cmd.client_order_id)?;
-        let release_id = crate::orders::resolve_local_release(
-            &mut cmd,
-            &order,
-            &cache,
-            self.id,
-            self.client.environment(),
-        )?;
         anyhow::ensure!(
             cache.client_id(&cmd.client_order_id) == Some(&self.id)
                 && order.instrument_id() == cmd.instrument_id
@@ -960,9 +1060,21 @@ impl ExecutionClient for ClassExecutionClient {
                 && order.price() == cmd.order_init.price
                 && order.order_side() == cmd.order_init.order_side
                 && order.time_in_force() == cmd.order_init.time_in_force
-                && order.order_type() == cmd.order_init.order_type,
+                && order.order_type() == cmd.order_init.order_type
+                && order.account_id().is_none_or(|id| id == self.account)
+                && order.is_reduce_only() == cmd.order_init.reduce_only
+                && !order.is_post_only()
+                && !order.is_quote_quantity(),
             "native class order differs from command"
         );
+        let release_id = crate::orders::resolve_local_release(
+            &mut cmd,
+            &order,
+            &cache,
+            self.id,
+            self.client.environment(),
+        )?;
+        let entry = resolve_class_target(&mut cmd, &order, &cache, self.id, self.account)?;
         let native_cash = account.balances();
         let native_state = account
             .last_event()
@@ -1001,7 +1113,22 @@ impl ExecutionClient for ClassExecutionClient {
                             .all(|balance| native_cash.get(&balance.currency) == Some(balance)),
                     "native custody or wallets changed before class submission"
                 );
-                prepare(&client, &owner, &scope, &cmd, &cut, release_id.is_some()).await
+
+                if let Some(entry) = &entry {
+                    verify_class_entry(entry, &cut.orders)?;
+                }
+                let mut order =
+                    prepare(&client, &owner, &scope, &cmd, &cut, release_id.is_some()).await?;
+
+                if let Some(entry) = entry {
+                    order.reduction = Some((
+                        entry.strategy_id(),
+                        entry
+                            .position_id()
+                            .context("missing class reduction target")?,
+                    ));
+                }
+                Ok::<_, anyhow::Error>(order)
             }
             .await;
             let deny = || {
@@ -1524,6 +1651,151 @@ fn send(sender: &EventSender<ExecutionEvent>, event: ExecutionEvent) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn class_reduction_requires_an_owned_net_position_and_matching_broker_entry() {
+        use nautilus_common::cache::netting_position_id;
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            identifiers::{PositionId, TradeId},
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            position::Position,
+            types::{Price, Quantity},
+        };
+
+        use crate::{
+            order_journal::OrderJournal,
+            orders::{BrokerOrderObservation, BrokerOrderStatus, tests::fixture},
+        };
+
+        let (verified, terms) = fixture();
+        let instrument =
+            live_instruments::spot_instrument(&verified, Currency::RUB(), None).unwrap();
+        let id = terms.instrument;
+        let client = ClientId::from("TBANK");
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument.clone()).unwrap();
+        cache.add_client_account(client, account);
+        let make = |name: &str, side, qty: u64| {
+            OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(id)
+                .client_order_id(ClientOrderId::from(name))
+                .side(side)
+                .quantity(Quantity::from(qty))
+                .price(Price::from("100.00"))
+                .time_in_force(TimeInForce::Day)
+                .reduce_only(side == OrderSide::Sell)
+                .build()
+        };
+        let mut entry = make("entry", OrderSide::Buy, 20);
+        let strategy = entry.strategy_id();
+        let trader = entry.trader_id();
+        let target = netting_position_id(id, strategy);
+        let command = |order: &OrderAny| {
+            SubmitOrder::new(
+                trader,
+                Some(client),
+                strategy,
+                id,
+                order.client_order_id(),
+                order.init_event().clone(),
+                None,
+                Some(target),
+                None,
+                UUID4::new(),
+                11.into(),
+                None,
+            )
+        };
+        cache
+            .add_order(entry.clone(), Some(target), Some(client), false)
+            .unwrap();
+        let mut buy = command(&entry);
+        assert!(
+            resolve_class_target(&mut buy, &entry, &cache, client, account)
+                .unwrap()
+                .is_none()
+        );
+        assert!(buy.position_id.is_none());
+        let intent =
+            PreparedOrder::from_command("account", &buy, &verified, &terms, 12.into(), 10).unwrap();
+        let submitted = TestOrderEventStubs::submitted(&entry, account);
+        cache.update_order(&submitted).unwrap();
+        entry.apply(submitted).unwrap();
+        let accepted = TestOrderEventStubs::accepted(&entry, account, VenueOrderId::from("V1"));
+        cache.update_order(&accepted).unwrap();
+        entry.apply(accepted).unwrap();
+        let fill = TestOrderEventStubs::filled(
+            &entry,
+            &instrument,
+            Some(TradeId::from("T1")),
+            Some(target),
+            Some(Price::from("100.00")),
+            Some(Quantity::from(20)),
+            None,
+            Some("0.01 RUB".parse().unwrap()),
+            Some(14.into()),
+            Some(account),
+        );
+        cache.update_order(&fill).unwrap();
+        let position = Position::new(&instrument, fill.into());
+        cache.add_position(&position, OmsType::Netting).unwrap();
+        let sale = make("exit", OrderSide::Sell, 10);
+        cache
+            .add_order(sale.clone(), Some(target), Some(client), false)
+            .unwrap();
+        let resolve =
+            |cmd: &mut SubmitOrder| resolve_class_target(cmd, &sale, &cache, client, account);
+        let mut missing = command(&sale);
+        missing.position_id = None;
+        assert!(resolve(&mut missing).is_err());
+        missing.position_id = Some(PositionId::from("FOREIGN"));
+        assert!(resolve(&mut missing).is_err());
+        let mut oversized = command(&sale);
+        oversized.order_init.quantity = Quantity::from(30);
+        assert!(resolve(&mut oversized).is_err());
+        let mut sell = command(&sale);
+        let opening = resolve(&mut sell).unwrap().unwrap();
+        assert!(sell.position_id.is_none() && !sell.order_init.reduce_only);
+        assert!(
+            cache
+                .try_order_owned(&sale.client_order_id())
+                .unwrap()
+                .is_reduce_only()
+        );
+        let obs = BrokerOrderObservation {
+            request_id: intent.request_id(),
+            venue_order_id: "V1".into(),
+            status: BrokerOrderStatus::Filled,
+            lots_requested: 2,
+            lots_executed: 2,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 15.into(),
+            order_date: Some(13.into()),
+        };
+        let mut report = reports::order_report(account, &intent, &obs).unwrap();
+        verify_class_entry(&opening, std::slice::from_ref(&report)).unwrap();
+        report.filled_qty = Quantity::from(10);
+        assert!(verify_class_entry(&opening, &[report]).is_err());
+        assert!(verify_class_entry(&opening, &[]).is_err());
+        let mut exit =
+            PreparedOrder::from_command("account", &sell, &verified, &terms, 16.into(), 10)
+                .unwrap();
+        exit.reduction = Some((strategy, target));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("class.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(exit).unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        verify_class_reductions(&cache, &journal, trader, client, account).unwrap();
+        assert!(
+            verify_class_reductions(&cache, &journal, trader, ClientId::from("OTHER"), account)
+                .is_err()
+        );
+    }
 
     #[rstest::rstest]
     fn class_restart_matches_submitted_and_accepted_orders_to_the_retained_request() {

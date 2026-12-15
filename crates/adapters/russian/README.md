@@ -771,7 +771,44 @@ and requires reconciliation before the next leg. The `sell` phase starts
 a new node and verifies the open quantity before closing it. The `restart` phase
 reopens the flat account and compares actual fills and fees without submitting
 orders. With `--observe`, a buy or sell phase can recover a previously filled
-leg without submitting another request.
+leg without submitting another order. If a timeout interrupted the broker
+snapshot after a native fill was saved, `--observe` verifies that the
+recovered native state is identical before collecting missing responses.
+The example retries timeouts only for read-only Get methods.
+
+For explicit NETTING routing, pass the strategy's `netting_position_id`
+to `submit_order`. The class client accepts a targeted entry only when
+the position is flat. Set `reduce_only=True` and pass the same ID on
+the exit. The adapter checks strategy ownership, opening fills and
+broker holdings before admitting a sale. T-Bank receives a regular
+limit order. The journal stores the local reduction target and recovery
+checks it against the native cache. This protection relies on exclusive
+account ownership and a single working order.
+
+After a completed restart, use the same account, journal and PostgreSQL
+database to run a second cycle with a different size. The example verifies
+the earlier buy and sell against retained venue IDs, checks the previous
+restart and stores each subsequent checkpoint under its cycle number.
+
+```bash
+for phase in buy sell restart; do
+  size=()
+  if [ "$phase" = buy ]; then size=(--lots 3); fi
+  python/.venv/bin/python examples/live/russian/sandbox_class_live.py \
+    "$phase" /tmp/tbank-live-bond --cycle 2 "${size[@]}" \
+    --token-file /path/to/sandbox-token --postgres /path/to/postgres.json
+done
+python/.venv/bin/python examples/live/russian/sandbox_class_live.py \
+  replay /tmp/tbank-live-bond --cycle 2
+```
+
+On December 15, 2026 the sandbox account for `SU26238RMFS4-TQOB.MOEX`
+completed a second cycle with three lots. A timed-out observation after
+the purchase was recovered with `--observe`. The two clean quotes were
+49.922 and 49.918 percent. The two commissions totaled RUB 1.4976. Cash
+fell from RUB 299,999.48101 to RUB 299,997.86341. The restart and two
+additional reconciliations agreed on zero remaining units, zero blocks
+and no open orders. These are broker cash and custody observations.
 
 To recover a working DAY limit, restart LiveNode with the same cache and
 order journal. One unfilled class order can remain open when the request ID,

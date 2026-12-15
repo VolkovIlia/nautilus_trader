@@ -49,6 +49,7 @@ from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
 from nautilus_trader.adapters.russian import TBankVerifiedInstrument
 from nautilus_trader.adapters.russian import verify_tbank_sandbox_instrument
 from nautilus_trader.common import Environment
+from nautilus_trader.common import netting_position_id
 from nautilus_trader.infrastructure import PostgresCacheConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import AccountId
@@ -258,10 +259,12 @@ class ClassCycle(Strategy):
             self.lot,
             price,
             time_in_force=TimeInForce.IOC,
+            reduce_only=not buy,
         )
         self.intent = order.client_order_id
         print("NATIVE_SUBMIT", self.phase, self.intent, price, flush=True)
-        self.submit_order(order, client_id=EXEC)
+        target = netting_position_id(self.instrument, self.strategy_id)
+        self.submit_order(order, position_id=target, client_id=EXEC)
 
     def on_order_filled(self, event) -> None:
         """
@@ -372,8 +375,23 @@ def _cycle_kind(out: Path, manifest: dict[str, Any], phase: str, observe: bool) 
     return load(out, "scenario")["kind"]
 
 
-def _scenario_lots(out: Path, kind: str) -> int:
-    lots = 1 if kind == "fund" else load(out, "scenario").get("lots", 1)
+def _checkpoint(cycle: int, name: str) -> str:
+    if cycle < 1:
+        raise ValueError("invalid cycle number")
+    return name if cycle == 1 else f"cycle-{cycle}-{name}"
+
+
+def _scenario_lots(out: Path, kind: str, cycle: int = 1) -> int:
+    if kind == "fund":
+        if cycle != 1:
+            raise ValueError("fund reconciliation requires the original cycle")
+        return 1
+    return _recorded_lots(out, cycle)
+
+
+def _recorded_lots(out: Path, cycle: int) -> int:
+    scenario = load(out, _checkpoint(cycle, "scenario"))
+    lots = scenario.get("lots", 1 if cycle == 1 else None)
     if type(lots) is not int or lots <= 0:
         raise ValueError("invalid scenario lot count")
     return lots
@@ -384,6 +402,7 @@ def _retained_orders(
     phase: str,
     observe: bool,
     lots: int,
+    cycle: int = 1,
 ) -> list[dict[str, Any]]:
     records = [json.loads(row) for row in journal.read_text(encoding="utf-8").splitlines()]
     states = {row["Observe"]["request_id"]: row["Observe"] for row in records if "Observe" in row}
@@ -401,12 +420,27 @@ def _retained_orders(
         raise RuntimeError("an unresolved submission requires recovery before this phase")
     retained = [order for order in intents if states[order["request_id"]]["lots_executed"] > 0]
 
-    if any(
-        order["lots"] != lots or states[order["request_id"]]["lots_executed"] != lots
-        for order in retained
-    ):
-        raise RuntimeError("partial or mismatched order requires reconciliation before this phase")
-    actual = [order["side"] for order in retained]
+    prior = 2 * (cycle - 1)
+    if prior < 0 or len(retained) < prior:
+        raise RuntimeError("previous cycle has not completed")
+
+    for index, order in enumerate(retained):
+        number = index // 2 + 1
+        expected_lots = lots if index >= prior else _recorded_lots(journal.parent, number)
+        state = states[order["request_id"]]
+        if order["lots"] != expected_lots or state["lots_executed"] != expected_lots:
+            raise RuntimeError(
+                "partial or mismatched order requires reconciliation before this phase",
+            )
+
+        if index < prior:
+            side = "buy" if index % 2 == 0 else "sell"
+            snapshot = load(journal.parent, _checkpoint(number, f"{side}-native"))
+            venues = {fill["venue_order"] for fill in _native_fills(snapshot)}
+            if order["side"] != side.upper() or venues != {state["venue_order_id"]}:
+                raise RuntimeError("previous cycle differs from the execution journal")
+
+    actual = [order["side"] for order in retained[prior:]]
 
     if phase == "reconcile":
         permitted = (["BUY"], ["BUY", "SELL"])
@@ -432,6 +466,7 @@ def run_live(
     *,
     strategy: ClassCycle | None = None,
     retained_derivative: bool = False,
+    cycle: int = 1,
 ) -> dict[str, Any] | None:
     """
     Run the sandbox node for one execution or reconciliation phase.
@@ -441,7 +476,7 @@ def run_live(
     terms = json.dumps(load(out, "terms"))
     account = load(out, "account")["accountId"]
     kind = _cycle_kind(out, manifest, phase, observe)
-    lots = _scenario_lots(out, kind)
+    lots = _scenario_lots(out, kind, cycle)
 
     async def verify() -> TBankVerifiedInstrument:
         """
@@ -479,7 +514,7 @@ def run_live(
         if phase != "buy":
             raise RuntimeError("cannot recover a missing execution journal")
         execution.create_journal()
-    retained = _retained_orders(journal, phase, observe, lots)
+    retained = _retained_orders(journal, phase, observe, lots, cycle)
 
     builder = (
         LiveNode.builder(
@@ -528,6 +563,7 @@ def _audit_account(
     label: str,
     kind: str,
     native: dict[str, Any],
+    cycle: int = 1,
 ) -> None:
     mapping = load(out, "manifest")["mapping"]
     positions = load(out, f"{label}-positions")
@@ -564,7 +600,7 @@ def _audit_account(
         asset = load(out, "instrument")["nominal"]["currency"].upper()
         broker_units = broker_money.get(asset, Decimal(0))
 
-    order_units = Decimal(mapping["lot_size"]) * _scenario_lots(out, kind)
+    order_units = Decimal(mapping["lot_size"]) * _scenario_lots(out, kind, cycle)
     if phase == "reconcile":
         permitted_units = {Decimal(0), order_units}
     else:
@@ -680,9 +716,14 @@ def _native_fills(native: dict[str, Any]) -> list[dict[str, Any]]:
     return [] if native["fill"] is None else [native["fill"]]
 
 
-def _phase_fills(out: Path, kind: str, native: dict[str, Any]) -> list[dict[str, Any]]:
+def _phase_fills(
+    out: Path,
+    kind: str,
+    native: dict[str, Any],
+    cycle: int = 1,
+) -> list[dict[str, Any]]:
     fills = _native_fills(native)
-    units = Decimal(load(out, "manifest")["mapping"]["lot_size"]) * _scenario_lots(out, kind)
+    units = Decimal(load(out, "manifest")["mapping"]["lot_size"]) * _scenario_lots(out, kind, cycle)
 
     if (
         len({fill["venue_order"] for fill in fills}) != 1
@@ -718,16 +759,34 @@ def _fund_fills(out: Path) -> list[dict[str, Any]]:
     return fills
 
 
-def audit(out, phase, native, label=None) -> None:
+def _recovered_fills(out: Path, kind: str, cycle: int, phase: str) -> list[dict[str, Any]]:
+    fills = []
+
+    for number in range(1, cycle + 1):
+        for side in ("buy", "sell"):
+            key = _checkpoint(number, f"{side}-native")
+
+            if (
+                number == cycle
+                and side == "sell"
+                and phase == "reconcile"
+                and not (out / f"{key}.json").exists()
+            ):
+                continue
+            fills.extend(_phase_fills(out, kind, load(out, key), number))
+    return fills
+
+
+def audit(out, phase, native, label=None, *, cycle=1) -> None:
     """
     Compare the native account, fills and lifecycle evidence to the broker.
     """
-    label = label or phase
+    label = label or _checkpoint(cycle, phase)
     fund = load(out, "manifest")["family"] == "fund"
     kind = "fund" if fund else load(out, "scenario")["kind"]
     if native is None or load(out, f"{label}-orders").get("orders"):
         raise RuntimeError("missing terminal native state or active broker orders")
-    _audit_account(out, phase, label, kind, native)
+    _audit_account(out, phase, label, kind, native, cycle)
 
     if fund:
         if (
@@ -741,11 +800,9 @@ def audit(out, phase, native, label=None) -> None:
     elif phase in {"restart", "reconcile"}:
         if _native_fills(native):
             raise RuntimeError("unexpected new fill during restart")
-        fills = list(_phase_fills(out, kind, load(out, "buy-native")))
-        if phase == "restart" or (out / "sell-native.json").exists():
-            fills.extend(_phase_fills(out, kind, load(out, "sell-native")))
+        fills = _recovered_fills(out, kind, cycle, phase)
     else:
-        fills = _phase_fills(out, kind, native)
+        fills = _phase_fills(out, kind, native, cycle)
 
     if not fills or any(fill is None for fill in fills):
         raise RuntimeError("missing native fill event")
@@ -768,6 +825,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--kind", choices=("bond", "currency", "metal", "future", "option"))
     parser.add_argument("--ticker")
     parser.add_argument("--lots", type=int)
+    parser.add_argument("--cycle", type=int, default=1)
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--postgres", type=Path)
     parser.add_argument("--observe", action="store_true")
@@ -775,8 +833,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--retained-derivative", action="store_true")
     parser.add_argument("--wait-secs", type=int, default=0)
     args = parser.parse_args()
-    if args.lots is not None and (args.phase != "init" or args.lots <= 0):
-        parser.error("--lots requires init and a positive lot count")
+    if args.cycle < 1 or (args.phase == "init" and args.cycle != 1):
+        parser.error("cycle numbering starts at 1 and init creates only the first cycle")
+    new_buy = args.cycle > 1 and args.phase == "buy" and not args.observe
+    if args.lots is not None and (args.lots <= 0 or not (args.phase == "init" or new_buy)):
+        parser.error("--lots requires init or a subsequent cycle buy and a positive lot count")
 
     if args.label is not None and (
         args.phase not in {"reconcile", "replay"}
@@ -796,28 +857,57 @@ def _parse_args() -> argparse.Namespace:
     return args
 
 
+def _begin_cycle(out: Path, cycle: int, lots: int | None) -> None:
+    previous = cycle - 1
+    label = _checkpoint(previous, "restart")
+    audit(out, "restart", load(out, f"{label}-native"), label, cycle=previous)
+    scenario = _checkpoint(cycle, "scenario")
+    if (out / f"{scenario}.json").exists():
+        if lots is not None and lots != _recorded_lots(out, cycle):
+            raise ValueError("cannot resize a recorded cycle")
+        return
+
+    if lots is None or lots <= 0:
+        raise ValueError("a new cycle requires an explicit positive --lots")
+    save(out, scenario, {"lots": lots})
+
+
+def _replay(args: argparse.Namespace) -> None:
+    phases = ("reconcile",) if args.label else ("buy", "sell", "restart")
+    for phase in phases:
+        label = _checkpoint(args.cycle, args.label or phase)
+        audit(args.output, phase, load(args.output, f"{label}-native"), label, cycle=args.cycle)
+
+
+def _capture_phase(api, out, label, observed, observe: bool) -> None:
+    account = load(out, "account")["accountId"]
+    resume = observe and (out / f"{label}-native.json").exists()
+    if resume:
+        if observed is None or load(out, f"{label}-native") != observed:
+            raise RuntimeError("recovered execution differs from the original native checkpoint")
+    else:
+        save(out, f"{label}-native", observed)
+    snapshot(api, out, account, label, resume=resume)
+
+
 def main() -> None:
     """
     Parse and dispatch instrument class verification commands.
     """
     args = _parse_args()
     if args.phase == "replay":
-        if args.label is not None:
-            audit(
-                args.output,
-                "reconcile",
-                load(args.output, f"{args.label}-native"),
-                args.label,
-            )
-            return
-
-        for phase in ("buy", "sell", "restart"):
-            audit(args.output, phase, load(args.output, f"{phase}-native"))
+        _replay(args)
         return
+
+    if args.cycle > 1 and args.phase == "buy" and not args.observe:
+        _begin_cycle(args.output, args.cycle, args.lots)
     api = Sandbox(args.token_file)
     if args.phase == "init":
         initialize(api, args.output, args.kind, args.ticker, args.lots or 1)
         return
+    label = _checkpoint(args.cycle, args.label or args.phase)
+    if not args.observe and (args.output / f"{label}-native.json").exists():
+        raise FileExistsError("phase already recorded, use replay or a fresh reconciliation label")
     observed = run_live(
         args.output,
         args.token_file.read_text().strip(),
@@ -826,12 +916,10 @@ def main() -> None:
         args.observe,
         args.wait_secs,
         retained_derivative=args.retained_derivative,
+        cycle=args.cycle,
     )
-    account = load(args.output, "account")["accountId"]
-    label = args.label or args.phase
-    save(args.output, f"{label}-native", observed)
-    snapshot(api, args.output, account, label)
-    audit(args.output, args.phase, observed, label)
+    _capture_phase(api, args.output, label, observed, args.observe)
+    audit(args.output, args.phase, observed, label, cycle=args.cycle)
     if args.phase == "reconcile" and load(args.output, "scenario")["kind"] == "bond":
         bond_reference(api, args.output, label)
 

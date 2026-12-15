@@ -29,6 +29,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
+from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler
 from urllib.request import ProxyHandler
 from urllib.request import Request
@@ -111,7 +112,11 @@ class Sandbox:
             except BrokerError as e:
                 if not method.startswith("Get") or e.status not in {429, 503}:
                     raise
-                time.sleep(2**attempt)
+            except (TimeoutError, URLError) as e:
+                reason = e.reason if isinstance(e, URLError) else e
+                if not method.startswith("Get") or not isinstance(reason, TimeoutError):
+                    raise
+            time.sleep(2**attempt)
         return self.call(path, body)
 
     def call(self, path, body) -> dict[str, Any]:
@@ -158,7 +163,7 @@ def exact(quotation) -> Decimal:
     return Decimal(quotation.get("units", "0")) + Decimal(quotation.get("nano", 0)).scaleb(-9)
 
 
-def snapshot(client, out, account, label) -> None:
+def snapshot(client, out, account, label, *, resume: bool = False) -> None:
     """
     Record the broker orders, positions, portfolio, cash and operations.
     """
@@ -169,6 +174,8 @@ def snapshot(client, out, account, label) -> None:
         ("withdraw", "GetSandboxWithdrawLimits"),
         ("operations", "GetSandboxOperationsByCursor"),
     ):
+        if resume and (out / f"{label}-{key}.json").exists():
+            continue
         request = {"accountId": account}
         if key == "operations":
             request["limit"] = 100

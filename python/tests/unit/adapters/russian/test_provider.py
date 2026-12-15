@@ -1259,3 +1259,132 @@ def test_sandbox_replay_requires_account_margin_without_contract_attribution(
     debit["instrument_id"] = "MXZ6-SPBFUT.MOEX"
     with pytest.raises(RuntimeError, match="missing or misattributed"):
         audit([row], native)
+
+
+def test_sandbox_next_cycle_checks_prior_broker_orders_and_current_lots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Reject unsafe attempts to resume a multi-lot cycle.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_class_live.py"))
+    journal = tmp_path / "orders.journal"
+    retained = cycle["_retained_orders"]
+    cycle["save"](tmp_path, "scenario", {"kind": "bond"})
+    cycle["save"](tmp_path, "cycle-2-scenario", {"lots": 3})
+    assert cycle["_scenario_lots"](tmp_path, "bond", 2) == 3
+    with pytest.raises(ValueError, match="invalid cycle"):
+        cycle["_checkpoint"](0, "buy")
+    records = []
+
+    def filled(side: str, lots: int) -> None:
+        key = str(len(records))
+        intent = {"request_id": key, "side": side, "lots": lots}
+
+        state = {
+            "request_id": key,
+            "status": "EXECUTION_REPORT_STATUS_FILL",
+            "lots_executed": lots,
+            "venue_order_id": key,
+        }
+
+        records.extend([{"Submit": intent}, {"Observe": state}])
+        journal.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+
+    filled("BUY", 1)
+    with pytest.raises(RuntimeError, match="has not completed"):
+        retained(journal, "buy", False, 3, 2)
+    filled("SELL", 1)
+
+    for side, key in (("buy", "0"), ("sell", "2")):
+        cycle["save"](tmp_path, f"{side}-native", {"fills": [{"venue_order": key}]})
+    assert len(retained(journal, "buy", False, 3, 2)) == 2
+    filled("BUY", 3)
+    with pytest.raises(RuntimeError, match="existing journal"):
+        retained(journal, "buy", False, 3, 2)
+    assert len(retained(journal, "buy", True, 3, 2)) == 3
+    assert len(retained(journal, "sell", False, 3, 2)) == 3
+    with pytest.raises(RuntimeError, match="partial or mismatched"):
+        retained(journal, "sell", False, 2, 2)
+    filled("SELL", 3)
+    assert len(retained(journal, "restart", False, 3, 2)) == 4
+    records[-1]["Observe"]["lots_executed"] = 2
+    journal.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="partial or mismatched"):
+        retained(journal, "restart", False, 3, 2)
+    records[1]["Observe"]["venue_order_id"] = "foreign"
+    journal.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="differs from"):
+        retained(journal, "restart", False, 3, 2)
+
+
+def test_sandbox_observe_completes_only_missing_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Complete a timed-out snapshot without overwriting evidence.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_class_live.py"))
+    save = cycle["save"]
+    save(tmp_path, "account", {"accountId": "demo-42"})
+    original = {"position": "3", "fills": [{"trade": "one"}]}
+    save(tmp_path, "buy-native", original)
+    save(tmp_path, "buy-orders", {"orders": []})
+    requests = []
+
+    class Reader:
+        def read(self, service: str, method: str, body: dict) -> dict:
+            assert service == "SandboxService"
+            assert body["accountId"] == "demo-42"
+            requests.append(method)
+            return {"captured": True}
+
+    capture = cycle["_capture_phase"]
+    with pytest.raises(RuntimeError, match="differs"):
+        capture(Reader(), tmp_path, "buy", {"position": "0"}, True)
+    with pytest.raises(FileExistsError):
+        capture(Reader(), tmp_path, "buy", original, False)
+    assert not requests
+    capture(Reader(), tmp_path, "buy", original, True)
+    assert requests == [
+        "GetSandboxPositions",
+        "GetSandboxPortfolio",
+        "GetSandboxWithdrawLimits",
+        "GetSandboxOperationsByCursor",
+    ]
+    assert cycle["load"](tmp_path, "buy-orders") == {"orders": []}
+    assert cycle["load"](tmp_path, "buy-native") == original
+
+
+@pytest.mark.parametrize("method", ["PostSandboxOrder", "CancelSandboxOrder", "GetSandboxOrders"])
+def test_sandbox_timeout_retries_only_observations(
+    method: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Never resubmit a mutation after an ambiguous broker timeout.
+    """
+    module = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_reference_cycle.py"))
+    monkeypatch.setattr(module["time"], "sleep", lambda _: None)
+    calls = []
+
+    class Transport:
+        def call(self, path: str, _body: dict) -> dict:
+            calls.append(path)
+            if len(calls) == 1:
+                raise module["URLError"](TimeoutError())
+            return {"orders": []}
+
+    read = module["Sandbox"].read
+
+    if method.startswith("Get"):
+        assert read(Transport(), "SandboxService", method, {}) == {"orders": []}
+        assert len(calls) == 2
+    else:
+        with pytest.raises(module["URLError"]):
+            read(Transport(), "SandboxService", method, {})
+        assert len(calls) == 1

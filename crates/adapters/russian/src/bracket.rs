@@ -21,6 +21,52 @@ pub(crate) struct CashAdmission {
     pub reduction: Option<(StrategyId, PositionId)>,
 }
 
+pub(crate) fn verify_netting_route(
+    command: &SubmitOrder,
+    cached: &OrderAny,
+    cache: &Cache,
+    client: ClientId,
+    account: AccountId,
+    position_id: PositionId,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cached.is_reduce_only() == command.order_init.reduce_only
+            && cached.contingency_type().is_none()
+            && cache.position_id(&command.client_order_id) == Some(&position_id)
+            && cache.client_id(&command.client_order_id) == Some(&client)
+            && !command.strategy_id.is_external()
+            && cache.resolve_oms_type(command.strategy_id, Some(client)) == OmsType::Netting
+            && position_id
+                == nautilus_common::cache::netting_position_id(
+                    command.instrument_id,
+                    command.strategy_id
+                ),
+        "order NETTING routing mismatch"
+    );
+    anyhow::ensure!(
+        cache
+            .orders_for_position(&position_id)
+            .iter()
+            .all(|other| other.client_order_id() == command.client_order_id || other.is_closed()),
+        "position has another working order"
+    );
+
+    if command.order_init.order_side == OrderSide::Buy {
+        anyhow::ensure!(
+            !command.order_init.reduce_only
+                && cache
+                    .position(&position_id)
+                    .is_none_or(|prior| prior.is_closed()
+                        && prior.trader_id == command.trader_id
+                        && prior.strategy_id == command.strategy_id
+                        && prior.account_id == account
+                        && prior.instrument_id == command.instrument_id),
+            "explicit entry requires a flat native position"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_cash_order(
     command: &mut SubmitOrder,
     cached: &OrderAny,
@@ -60,43 +106,12 @@ pub(crate) fn resolve_cash_order(
                 }
             };
             anyhow::ensure!(
-                scoped
-                    && account.get_issuers_id() == journal.account()
-                    && cached.is_reduce_only() == command.order_init.reduce_only
-                    && cached.contingency_type().is_none()
-                    && cache.position_id(&command.client_order_id) == Some(&position_id)
-                    && cache.client_id(&command.client_order_id) == Some(&client)
-                    && !command.strategy_id.is_external()
-                    && cache.resolve_oms_type(command.strategy_id, Some(client))
-                        == OmsType::Netting
-                    && position_id
-                        == nautilus_common::cache::netting_position_id(
-                            command.instrument_id,
-                            command.strategy_id
-                        ),
+                scoped && account.get_issuers_id() == journal.account(),
                 "cash order NETTING routing mismatch"
             );
-            anyhow::ensure!(
-                cache
-                    .orders_for_position(&position_id)
-                    .iter()
-                    .all(|other| other.client_order_id() == command.client_order_id
-                        || other.is_closed()),
-                "cash position has another working order"
-            );
+            verify_netting_route(command, cached, cache, client, account, position_id)?;
 
             if command.order_init.order_side == OrderSide::Buy {
-                anyhow::ensure!(
-                    !command.order_init.reduce_only
-                        && cache
-                            .position(&position_id)
-                            .is_none_or(|prior| prior.is_closed()
-                                && prior.trader_id == command.trader_id
-                                && prior.strategy_id == command.strategy_id
-                                && prior.account_id == account
-                                && prior.instrument_id == command.instrument_id),
-                    "explicit cash entry requires a flat native position"
-                );
                 command.position_id = None;
                 return Ok(CashAdmission {
                     release_id: release,
