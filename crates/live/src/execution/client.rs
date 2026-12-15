@@ -592,6 +592,26 @@ impl ExecutionClient for LiveExecutionClient {
             .retained_release_submission(report)
     }
 
+    fn retained_list_submission(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        self.client
+            .try_borrow()?
+            .retained_list_submission(order, report)
+    }
+
+    fn retained_undispatched_list_members(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Vec<(ClientOrderId, nautilus_core::UUID4)>> {
+        self.client
+            .try_borrow()?
+            .retained_undispatched_list_members(order, report)
+    }
+
     fn order_clock_lag_tolerance_ns(&self) -> u64 {
         self.client.borrow().order_clock_lag_tolerance_ns()
     }
@@ -801,6 +821,30 @@ mod tests {
 
     #[async_trait(?Send)]
     impl ExecutionClient for ReportExecutionClient {
+        fn retained_list_submission(
+            &self,
+            order: &OrderAny,
+            report: &OrderStatusReport,
+        ) -> anyhow::Result<Option<OrderSubmitted>> {
+            anyhow::ensure!(
+                report.client_order_id == Some(order.client_order_id()),
+                "list recovery order mismatch"
+            );
+            self.report_result(None, 1)
+        }
+
+        fn retained_undispatched_list_members(
+            &self,
+            order: &OrderAny,
+            report: &OrderStatusReport,
+        ) -> anyhow::Result<Vec<(ClientOrderId, nautilus_core::UUID4)>> {
+            anyhow::ensure!(
+                report.client_order_id == Some(order.client_order_id()),
+                "list recovery order mismatch"
+            );
+            self.report_result(Vec::new(), 2)
+        }
+
         fn venue_order_ids(
             &self,
             mass_status: &ExecutionMassStatus,
@@ -976,6 +1020,44 @@ mod tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    #[rstest]
+    fn facade_forwards_both_list_recovery_queries() {
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            orders::{Order, OrderTestBuilder},
+        };
+
+        let adapter = ReportExecutionClient::default();
+        let calls = Rc::clone(&adapter.reports);
+        let client = LiveExecutionClient::new(Box::new(adapter));
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from("BOND.REPORT"))
+            .price(Price::from("100.00"))
+            .quantity(Quantity::from(1))
+            .build();
+        let report = OrderStatusReport::new(
+            client.account_id(),
+            order.instrument_id(),
+            Some(order.client_order_id()),
+            VenueOrderId::from("V1"),
+            OrderSide::Buy.into(),
+            OrderType::Limit,
+            TimeInForce::Day,
+            OrderStatus::Accepted,
+            order.quantity(),
+            Quantity::from(0),
+            1.into(),
+            1.into(),
+            2.into(),
+            None,
+        );
+        client.retained_list_submission(&order, &report).unwrap();
+        client
+            .retained_undispatched_list_members(&order, &report)
+            .unwrap();
+        assert_eq!(calls.get(), 3);
     }
 
     #[rstest]

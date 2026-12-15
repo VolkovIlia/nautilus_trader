@@ -1259,8 +1259,15 @@ dispatch and produces denials for unsent orders. An uncertain request
 stays under reconciliation. Already accepted orders remain active and
 can be canceled separately. On restart the client verifies journaled
 list submissions against broker reports and native initialization events.
-It never resends an interrupted list. An unsent leg can remain initialized
-after a crash. Check the original list and broker inventory before retrying.
+Recovery never resends an interrupted list. The first dispatch records
+the client order, initialization event and broker request IDs of the
+remaining members in the same journal entry. After reconciling the
+submitted orders, ExecutionEngine denies each still-initialized member
+whose request was never journaled. A conflicting identity or a gap
+between submitted members stops recovery. A restart cannot infer the
+remaining members from a legacy journal or a crash before the first
+entry. Check the original list and broker inventory before retrying
+any order that remains initialized.
 
 ### Local OCO pairs in sandbox
 

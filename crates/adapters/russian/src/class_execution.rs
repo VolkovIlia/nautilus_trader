@@ -1181,6 +1181,14 @@ impl ExecutionClient for ClassExecutionClient {
         submission::retained_leg(self.owner.try_lock()?.journal(), order, report)
     }
 
+    fn retained_undispatched_list_members(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Vec<(ClientOrderId, UUID4)>> {
+        submission::undispatched_members(self.owner.try_lock()?.journal(), order, report)
+    }
+
     fn order_clock_lag_tolerance_ns(&self) -> u64 {
         crate::orders::MAX_BROKER_CLOCK_LAG_NS
     }

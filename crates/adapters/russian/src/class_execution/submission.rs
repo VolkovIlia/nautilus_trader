@@ -33,6 +33,53 @@ pub(super) fn retained_leg(
     Ok(Some(event))
 }
 
+pub(super) fn undispatched_members(
+    journal: &crate::order_journal::OrderJournal,
+    order: &OrderAny,
+    report: &OrderStatusReport,
+) -> anyhow::Result<Vec<(ClientOrderId, UUID4)>> {
+    journal.require_consistent_executions()?;
+    let request = journal
+        .request_for_client(order.client_order_id())
+        .context("missing retained list head")?;
+    let intent = journal
+        .order(request)
+        .context("missing retained list intent")?;
+
+    if intent.list_tail.is_empty() {
+        return Ok(Vec::new());
+    }
+    retained_leg(journal, order, report)?.context("missing retained list submission")?;
+    let mut missing = Vec::new();
+
+    for &(id, init, request) in &intent.list_tail {
+        if let Some(member) = journal.order(request) {
+            let (list, event) = member
+                .list_submission()
+                .context("missing dispatched list member")?;
+            anyhow::ensure!(
+                missing.is_empty()
+                    && member.client_order_id() == id
+                    && member.side() == order.order_side()
+                    && Some(list) == order.order_list_id()
+                    && event.trader_id == order.trader_id()
+                    && event.strategy_id == order.strategy_id()
+                    && event.instrument_id == order.instrument_id()
+                    && event.causation_id == Some(init)
+                    && journal.request_for_client(id).is_some(),
+                "inconsistent retained list dispatch sequence"
+            );
+        } else {
+            anyhow::ensure!(
+                journal.request_for_client(id).is_none() && journal.proves_not_dispatched(request),
+                "uncertain retained list dispatch"
+            );
+            missing.push((id, init));
+        }
+    }
+    Ok(missing)
+}
+
 pub(super) fn list_event(
     intent: &PreparedOrder,
     order: &OrderAny,
@@ -459,6 +506,19 @@ impl Batch {
             };
             let request = order.request_id();
             let submitted = order.submission_event(cmd, self.account, release_id, clock());
+
+            if index == 0 {
+                order.list_tail = commands[1..]
+                    .iter()
+                    .map(|member| {
+                        (
+                            member.client_order_id,
+                            member.order_init.event_id,
+                            member.command_id,
+                        )
+                    })
+                    .collect();
+            }
 
             if let Err(e) = owner
                 .submit_after_admission(order, self.scope.max_age_ns, None, || {
@@ -945,9 +1005,88 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::journaled(true)]
-    #[case::different_initialization(false)]
-    fn restore_only_the_proven_leg_after_a_list_interruption(#[case] matching: bool) {
+    #[case::uncertain(false)]
+    #[case::gap(true)]
+    fn never_deny_a_journaled_request_without_a_broker_reply(#[case] gap: bool) {
+        use crate::orders::{BrokerOrderObservation, BrokerOrderStatus};
+
+        let (dir, adapter, cache, cmd, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let legs = adapter.list_commands(&cmd).unwrap();
+        let prepare = |leg: &SubmitOrder| {
+            let mut intent = PreparedOrder::prepare(
+                "account",
+                leg.command_id,
+                leg.client_order_id,
+                &config.reconciliation.instruments[0],
+                &config.terms[0],
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                Decimal::from(2),
+                Some(Decimal::from(100)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            intent.submission_event(leg, adapter.account, None, 12.into());
+            intent
+        };
+        let mut head = prepare(&legs[0]);
+        let second = &legs[1];
+        let member = (
+            second.client_order_id,
+            second.order_init.event_id,
+            second.command_id,
+        );
+        head.list_tail.push(member);
+
+        if gap {
+            head.list_tail.insert(
+                0,
+                (ClientOrderId::from("missing"), UUID4::new(), UUID4::new()),
+            );
+        }
+        let observation = BrokerOrderObservation {
+            request_id: head.request_id(),
+            venue_order_id: "venue-first".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: 2,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 14.into(),
+            order_date: Some(13.into()),
+        };
+        let report = reports::order_report(adapter.account, &head, &observation).unwrap();
+        let path = dir.path().join("interrupted.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(head).unwrap();
+        journal.observe(observation).unwrap();
+        journal.admit_submit(prepare(second)).unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        let order = cache
+            .borrow()
+            .try_order_owned(&legs[0].client_order_id)
+            .unwrap();
+        let result = undispatched_members(&journal, &order, &report);
+
+        if gap {
+            assert!(result.is_err());
+        } else {
+            assert!(result.unwrap().is_empty());
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::legacy(true, None)]
+    #[case::different_initialization(false, None)]
+    #[case::undispatched(true, Some(true))]
+    #[case::conflicting_tail(true, Some(false))]
+    fn restore_only_the_proven_leg_after_a_list_interruption(
+        #[case] matching: bool,
+        #[case] tail: Option<bool>,
+    ) {
         use nautilus_execution::engine::ExecutionEngine;
 
         use crate::orders::{BrokerOrderObservation, BrokerOrderStatus};
@@ -978,6 +1117,21 @@ mod tests {
         )
         .unwrap();
         let submitted = intent.submission_event(first, account, None, 12.into());
+
+        if let Some(valid) = tail {
+            let next = &legs[1];
+            let init = if valid {
+                next.order_init.event_id
+            } else {
+                UUID4::new()
+            };
+            intent
+                .list_tail
+                .push((next.client_order_id, init, next.command_id));
+            let mut duplicate = intent.clone();
+            duplicate.list_tail.push(duplicate.list_tail[0]);
+            assert!(duplicate.validate().is_err());
+        }
         let observation = BrokerOrderObservation {
             request_id: intent.request_id(),
             venue_order_id: "venue-first".into(),
@@ -996,7 +1150,9 @@ mod tests {
         journal.observe(observation).unwrap();
         drop(journal);
 
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut clock = VirtualClock::new();
+        clock.advance_time(15.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
         let adapter = ClassExecutionClient::new(
             client,
             cmd.trader_id,
@@ -1044,6 +1200,27 @@ mod tests {
             } else {
                 assert!(list_event(&intent, &first).is_err());
                 assert_eq!(first.status(), OrderStatus::Initialized);
+            }
+        }
+
+        if matching {
+            for _ in 0..2 {
+                let result = engine.recover_retained_order_terminal(client, &reports);
+                assert_eq!(result.is_ok(), tail != Some(false), "{result:?}");
+                let second = cache
+                    .borrow()
+                    .try_order_owned(&legs[1].client_order_id)
+                    .unwrap();
+
+                if tail == Some(true) {
+                    assert_eq!(second.status(), OrderStatus::Denied);
+                    assert_eq!(second.events_ref().len(), 2);
+                    assert!(matches!(second.last_event(), OrderEventAny::Denied(denied)
+                        if denied.causation_id == Some(second.init_id())));
+                } else {
+                    assert_eq!(second.status(), OrderStatus::Initialized);
+                    assert_eq!(second.events_ref().len(), 1);
+                }
             }
         }
     }

@@ -622,6 +622,20 @@ pub trait ExecutionClient {
         Ok(None)
     }
 
+    /// Returns client order IDs and initialization event IDs for independent
+    /// list members proven never dispatched by this client's durable journal.
+    /// The report belongs to the submitted first member of the same list.
+    ///
+    /// # Errors
+    /// Returns an error if the journal or dispatch evidence is inconsistent.
+    fn retained_undispatched_list_members(
+        &self,
+        _order: &OrderAny,
+        _report: &OrderStatusReport,
+    ) -> anyhow::Result<Vec<(ClientOrderId, nautilus_core::UUID4)>> {
+        Ok(Vec::new())
+    }
+
     /// Returns the maximum lag of broker order timestamps behind local submission receipts.
     fn order_clock_lag_tolerance_ns(&self) -> u64 {
         0

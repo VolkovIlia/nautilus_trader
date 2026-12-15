@@ -370,6 +370,10 @@ pub struct PreparedOrder {
     release_submission: Option<Box<OrderSubmitted>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     list_submission: Option<Box<(OrderListId, OrderSubmitted)>>,
+    // The first request durably identifies later members before any RPC.
+    // Store their initialization and broker request IDs in dispatch order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) list_tail: Vec<(ClientOrderId, UUID4, UUID4)>,
     // Local routing proof only. T-Bank has no reduce-only wire field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reduction: Option<(StrategyId, PositionId)>,
@@ -551,6 +555,7 @@ impl PreparedOrder {
                 .transpose()?,
             release_submission: None,
             list_submission: None,
+            list_tail: Vec::new(),
             reduction: None,
         };
         result.validate()?;
@@ -646,6 +651,27 @@ impl PreparedOrder {
             self.reduction.is_none() || self.side == OrderSide::Sell,
             "invalid retained cash reduction"
         );
+
+        if !self.list_tail.is_empty() {
+            let mut ids = HashSet::from([self.client_order_id]);
+            let mut requests = HashSet::from([self.request_id]);
+            let mut initializations = HashSet::new();
+            let (_, event) = self
+                .list_submission()
+                .context("missing list head submission")?;
+            initializations.insert(
+                event
+                    .causation_id
+                    .context("missing list head initialization")?,
+            );
+
+            for &(id, init, request) in &self.list_tail {
+                anyhow::ensure!(
+                    ids.insert(id) && initializations.insert(init) && requests.insert(request),
+                    "duplicate retained list member"
+                );
+            }
+        }
 
         if let Some(submission) = &self.list_submission {
             let event = &submission.1;
