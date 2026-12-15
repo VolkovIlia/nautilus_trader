@@ -20,7 +20,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
 | Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) reports equity, PnL and clean and accrued bond values for scheduled and broker accounts.                                                    | Confirm multi-issue broker valuations and coupon attribution. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                                  |
 | Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) uses the same class and frozen signal settings for replay, paper and broker nodes.                                        | Verify broker execution with open orders and positions across restart in each environment.                                                                                                               |
-| OrderEmulator      | [Native release checks](src/orders.rs) cover local OCO pairs, [cash brackets](src/bracket.rs), partial OTO recovery, stops and risk denial.                                               | Verify sandbox bracket execution and restart with a working broker leg. Production contingent orders, OUO and broker-side lists remain unsupported.                                                      |
+| OrderEmulator      | [Native release checks](src/orders.rs) cover local OCO pairs, [cash brackets](src/bracket.rs), partial OTO recovery, stops and risk denial.                                               | Verify sandbox bracket execution and broker partial fills for OCO. Production contingent orders, OUO and broker-side lists remain unsupported.                                                           |
 | LiveNode           | Native data and execution factories are registered for Rust and Python. Production requires live mode, risk checks and startup reconciliation.                                            | Verify long-running operation on the candidate build, resubscription, shared persistent state and account recovery under real failure conditions.                                                        |
 
 ## Native data configuration
@@ -1169,8 +1169,12 @@ Rust tests restore held legs from events and exercise partial fills,
 conflicting links and simultaneous triggers. The backtest crosses the
 triggers on successive quotes and in a single gap. The OBLG sandbox run
 confirmed one released DAY limit, a fill and local sibling cancellation.
-Restart with a working broker leg remains unverified. Production rejects
-these pairs.
+A separate OBLG run restored a working DAY limit and its cash reservation
+from PostgreSQL, the journal and broker reports. Canceling the working
+leg after restart canceled the local sibling. The reservation cleared
+after the account refresh. Active recovery checks the submitted event,
+its release ID and the reciprocal OCO links before resuming the strategy.
+Production rejects these pairs.
 
 The sandbox cash client holds local stops while startup reconciliation,
 a private stream outage, a pending account update or another command

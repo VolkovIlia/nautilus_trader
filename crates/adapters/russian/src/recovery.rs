@@ -387,6 +387,15 @@ pub(crate) fn verify_native_active_recovery(
     // Active and terminal recovery must inspect exactly the same owned
     // account scope. Validate ownership even when a broker order has no fills.
     let snapshots = capture_retained_orders(journal, cache, account_id, trader, client_id, None)?;
+    for (id, order) in &snapshots {
+        if journal
+            .latest(*id)
+            .is_some_and(|obs| !obs.status.is_terminal())
+        {
+            let intent = journal.order(*id).context("missing active order intent")?;
+            crate::orders::verify_active_oco(cache, order, client_id, intent)?;
+        }
+    }
     RecoveryFeeEvidence::capture(cache, account_id, &snapshots)?
         .verify_active_snapshots(owner, account_id, trader, &snapshots, verified, None)?;
     let positions = sandbox_position_quantities(journal, cache, account_id, trader)?;

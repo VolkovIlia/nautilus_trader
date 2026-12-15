@@ -136,6 +136,18 @@ pub(crate) fn validate_local_release(
 // Both members must still be identifiable from their events after restart.
 // A second released leg, even before broker acknowledgement, closes admission.
 fn verify_local_oco(cache: &Cache, order: &OrderAny, client: ClientId) -> anyhow::Result<()> {
+    anyhow::ensure!(order.account_id().is_none(), "OCO order already submitted");
+    verify_oco_link(cache, order, client, false)
+}
+
+// During recovery the peer may already have been canceled locally, including
+// after a partial fill. Never treat another released leg as a held sibling.
+fn verify_oco_link(
+    cache: &Cache,
+    order: &OrderAny,
+    client: ClientId,
+    recovering: bool,
+) -> anyhow::Result<()> {
     let own = order.client_order_id();
     let list_id = order.order_list_id().context("missing local OCO list")?;
     let Some(&[peer]) = order.linked_order_ids() else {
@@ -147,7 +159,6 @@ fn verify_local_oco(cache: &Cache, order: &OrderAny, client: ClientId) -> anyhow
             && cache.client_id(&own) == Some(&client)
             && cache.client_id(&peer) == Some(&client)
             && order.parent_order_id().is_none()
-            && order.account_id().is_none()
             && other.parent_order_id().is_none()
             && other.contingency_type() == Some(ContingencyType::Oco)
             && other.order_list_id() == Some(list_id)
@@ -157,8 +168,14 @@ fn verify_local_oco(cache: &Cache, order: &OrderAny, client: ClientId) -> anyhow
             && other.instrument_id() == order.instrument_id()
             && other.order_side() == order.order_side()
             && other.quantity() == order.quantity()
-            && other.is_emulated()
-            && other.emulation_trigger().is_some()
+            && ((other.is_emulated() && other.emulation_trigger().is_some())
+                || (recovering
+                    && other.status() == OrderStatus::Canceled
+                    && other.init_event().emulation_trigger.is_some()
+                    && !other.events_ref().iter().any(|event| matches!(
+                        event,
+                        OrderEventAny::Released(_) | OrderEventAny::Submitted(_)
+                    ))))
             && !other.is_post_only()
             && !other.is_reduce_only()
             && !other.is_quote_quantity()
@@ -183,6 +200,62 @@ fn verify_local_oco(cache: &Cache, order: &OrderAny, client: ClientId) -> anyhow
         );
     }
     Ok(())
+}
+
+// A broker status report identifies only the working leg. Prove the local
+// release and reciprocal ownership before the emulator reactivates its peer.
+pub(crate) fn verify_active_oco(
+    cache: &Cache,
+    order: &OrderAny,
+    client: ClientId,
+    intent: &PreparedOrder,
+) -> anyhow::Result<()> {
+    let original = order.init_event();
+    if original.contingency_type != Some(ContingencyType::Oco)
+        && order.contingency_type() != Some(ContingencyType::Oco)
+    {
+        return Ok(());
+    }
+    let expected = intent
+        .release_submission()
+        .context("missing OCO submission evidence")?;
+    let events = order.events_ref();
+    let index = events
+        .iter()
+        .position(|event| matches!(event, OrderEventAny::Submitted(_)))
+        .context("missing submitted OCO leg")?;
+    let [
+        ..,
+        OrderEventAny::Initialized(transformed),
+        OrderEventAny::Released(release),
+    ] = &events[..index]
+    else {
+        anyhow::bail!("missing OCO release history");
+    };
+    anyhow::ensure!(
+        events[index] == OrderEventAny::Submitted(expected)
+            && expected.causation_id == Some(release.event_id)
+            && events[..=index].iter().all(|event| {
+                event.client_order_id() == order.client_order_id()
+                    && event.trader_id() == order.trader_id()
+                    && event.strategy_id() == order.strategy_id()
+                    && event.instrument_id() == order.instrument_id()
+            })
+            && Some(expected.account_id) == order.account_id()
+            && original.emulation_trigger.is_some()
+            && original.contingency_type == Some(ContingencyType::Oco)
+            && original.order_list_id == order.order_list_id()
+            && original.linked_order_ids.as_deref() == order.linked_order_ids()
+            && original.event_id != transformed.event_id
+            && transformed.contingency_type == original.contingency_type
+            && transformed.order_list_id == original.order_list_id
+            && transformed.linked_order_ids == original.linked_order_ids
+            && transformed.emulation_trigger.is_none()
+            && order.emulation_trigger().is_none()
+            && order.contingency_type() == original.contingency_type,
+        "active OCO release differs from retained submission"
+    );
+    verify_oco_link(cache, order, client, true)
 }
 
 /// Explicit broker order policy; no implicit GTC-to-DAY translation.
@@ -2957,14 +3030,19 @@ pub(crate) mod tests {
                 assert!(result.is_err());
                 continue;
             }
-            assert!(result.unwrap().is_some());
+            let release = result.unwrap().unwrap();
             assert_eq!(wire.client_order_id, first);
             assert_eq!(cached.contingency_type(), Some(ContingencyType::Oco));
-            let prepared =
+            let mut prepared =
                 PreparedOrder::from_command("account", &wire, &verified, &terms, 11.into(), 10)
                     .unwrap();
             assert_eq!(prepared.request_body().unwrap()["quantity"], "2");
-            let submitted = TestOrderEventStubs::submitted(&cached, account);
+            let submitted = OrderEventAny::Submitted(prepared.submission_event(
+                &wire,
+                account,
+                Some(release),
+                12.into(),
+            ));
             cache.borrow_mut().update_order(&submitted).unwrap();
             let accepted =
                 TestOrderEventStubs::accepted(&cached, account, VenueOrderId::from("V-1"));
@@ -2972,6 +3050,16 @@ pub(crate) mod tests {
             emulator.on_quote_tick(tick);
             assert_eq!(execution.get_messages().len(), 1);
             cached = cache.borrow().order_owned(&first).unwrap();
+            verify_active_oco(&cache.borrow(), &cached, client, &prepared).unwrap();
+            assert!(verify_active_oco(&Cache::default(), &cached, client, &prepared).is_err());
+            let mut wrong_list = cached.clone();
+            wrong_list.set_order_list_id(OrderListId::from("OTHER"));
+            assert!(verify_active_oco(&cache.borrow(), &wrong_list, client, &prepared).is_err());
+            let mut changed = prepared.clone();
+            changed.release_submission.as_mut().unwrap().causation_id = Some(UUID4::new());
+            assert!(verify_active_oco(&cache.borrow(), &cached, client, &changed).is_err());
+            changed.release_submission = None;
+            assert!(verify_active_oco(&cache.borrow(), &cached, client, &changed).is_err());
             let instrument =
                 crate::live_instruments::spot_instrument(&verified, Currency::from("RUB"), None)
                     .unwrap();
@@ -3001,6 +3089,8 @@ pub(crate) mod tests {
                 cache.borrow().order(&first).unwrap().status(),
                 OrderStatus::PartiallyFilled
             );
+            let partial = cache.borrow().order_owned(&first).unwrap();
+            verify_active_oco(&cache.borrow(), &partial, client, &prepared).unwrap();
             assert_eq!(
                 cache.borrow().order(&second).unwrap().status(),
                 OrderStatus::Canceled
