@@ -12,53 +12,91 @@ use crate::{BarMapping, calendar::HistoricalCalendar, tbank::TBankClient};
 
 // One exchange-only GetCandles window, including any overlap.
 const MAX_WINDOW_NS: u64 = 43_200_000_000_000;
-// Allow a published week of sessions and closures, with two extra calls
-// for dated term changes. The broker still receives at most 12h per call.
-const SCHEDULED_WINDOW_NS: u64 = 14 * MAX_WINDOW_NS;
-const SCHEDULED_REQUESTS: usize = 16;
+// A scheduled recovery is opt-in beyond the default week. Reserve two
+// additional historical requests for changes in dated terms.
+const DEFAULT_DAYS: u8 = 7;
 
-// Unsubscribe retains the original subscription params even after the
-// cursor has aged out. Releasing a feed validates shape only.
-pub(crate) fn cursor(params: Option<&Params>) -> anyhow::Result<Option<u64>> {
-    let Some(params) = params else {
-        return Ok(None);
-    };
-    anyhow::ensure!(
-        params.keys().all(|key| key == "start_ns"),
-        "unsupported candle parameters"
-    );
-    let Some(value) = params.get("start_ns").filter(|v| !v.is_null()) else {
-        return Ok(None);
-    };
-    let start = value
-        .as_u64()
-        .context("expected an unsigned candle start_ns")?;
-    anyhow::ensure!(start > 0, "invalid zero candle start_ns");
-    Ok(Some(start))
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Cursor {
+    start: Option<u64>,
+    pub(crate) days: Option<u8>,
 }
 
-pub(crate) fn resume_start(
-    params: Option<&Params>,
-    now: UnixNanos,
-    calendar: Option<&HistoricalCalendar>,
-) -> anyhow::Result<Option<UnixNanos>> {
-    let Some(start) = cursor(params)? else {
-        return Ok(None);
-    };
-    anyhow::ensure!(
-        start <= now.as_u64()
-            && (now.as_u64() - start < MAX_WINDOW_NS
-                || calendar.is_some_and(|schedule| start > schedule.from.as_u64()
+impl Cursor {
+    // Unsubscribe can carry an expired cursor. Check shape independently
+    // of calendar coverage and age so callers can always release the feed.
+    pub(crate) fn parse(params: Option<&Params>) -> anyhow::Result<Self> {
+        let Some(params) = params else {
+            return Ok(Self::default());
+        };
+        anyhow::ensure!(
+            params
+                .keys()
+                .all(|key| key == "start_ns" || key == "recovery_days"),
+            "unsupported candle parameters"
+        );
+        let days = params
+            .get("recovery_days")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .filter(|n| (1..=31).contains(n))
+                    .context("recovery_days must be an integer from 1 through 31")
+            })
+            .transpose()?;
+        let start = params
+            .get("start_ns")
+            .filter(|v| !v.is_null())
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .context("expected a positive unsigned candle start_ns")
+            })
+            .transpose()?;
+        Ok(Self { start, days })
+    }
+
+    pub(crate) fn resume_start(
+        self,
+        now: UnixNanos,
+        calendar: Option<&HistoricalCalendar>,
+    ) -> anyhow::Result<Option<UnixNanos>> {
+        if self.days.is_some() {
+            let schedule = calendar.context("recovery_days requires a published calendar")?;
+            schedule.validate_schedule(now)?;
+            anyhow::ensure!(
+                schedule.from <= now
                     && now <= schedule.to
-                    && now.as_u64() - start < SCHEDULED_WINDOW_NS)),
-        "candle start_ns outside the live recovery window"
-    );
-    Ok(Some(start.into()))
+                    && self.start.is_none_or(|at| at > schedule.from.as_u64()),
+                "calendar does not cover scheduled recovery"
+            );
+        }
+        let Some(start) = self.start else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            start <= now.as_u64()
+                && (now.as_u64() - start < MAX_WINDOW_NS
+                    || calendar.is_some_and(|schedule| start > schedule.from.as_u64()
+                        && now <= schedule.to
+                        && now.as_u64() - start
+                            < scheduled_window(self.days.unwrap_or(DEFAULT_DAYS)))),
+            "candle start_ns outside the live recovery window"
+        );
+        Ok(Some(start.into()))
+    }
+}
+
+fn scheduled_window(days: u8) -> u64 {
+    u64::from(days) * 2 * MAX_WINDOW_NS
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Recovery {
     pub(crate) start: Option<UnixNanos>,
+    pub(crate) scheduled_days: Option<u8>,
     pub(crate) terms: Option<Arc<TermsBook>>,
     pub(crate) calendar: Option<HistoricalCalendar>,
 }
@@ -78,7 +116,7 @@ impl Window {
         previous: Option<Bar>,
         current: &Bar,
         reconnect: bool,
-        calendar: Option<&HistoricalCalendar>,
+        schedule: Option<(&HistoricalCalendar, u8)>,
     ) -> anyhow::Result<Option<Self>> {
         let step = u64::try_from(mapping.minutes()?)?
             .checked_mul(60_000_000_000)
@@ -112,7 +150,7 @@ impl Window {
             return Ok(None);
         };
 
-        if let Some(schedule) = calendar {
+        if let Some((schedule, days)) = schedule {
             anyhow::ensure!(
                 mapping.bar_type.instrument_id() == schedule.instrument
                     && schedule.from.as_u64() <= from
@@ -120,8 +158,8 @@ impl Window {
                 "calendar does not cover candle repair"
             );
             anyhow::ensure!(
-                to - from <= SCHEDULED_WINDOW_NS,
-                "scheduled candle repair exceeds one week"
+                to - from <= scheduled_window(days),
+                "candle repair exceeds the scheduled recovery window"
             );
         } else {
             anyhow::ensure!(
@@ -219,7 +257,9 @@ impl Recovery {
             previous,
             current,
             reconnect,
-            self.calendar.as_ref(),
+            self.calendar
+                .as_ref()
+                .map(|calendar| (calendar, self.scheduled_days.unwrap_or(DEFAULT_DAYS))),
         )?
         else {
             return Ok(Vec::new());
@@ -228,7 +268,7 @@ impl Recovery {
         let to = Timestamp::from_nanosecond(i128::from(window.to))?;
         let budget = if let Some(schedule) = &self.calendar {
             schedule.validate_schedule(get_atomic_clock_realtime().get_time_ns())?;
-            SCHEDULED_REQUESTS
+            usize::from(self.scheduled_days.unwrap_or(DEFAULT_DAYS)) * 2 + 2
         } else {
             1
         };
@@ -285,6 +325,14 @@ mod tests {
             .unwrap()
     }
 
+    fn resume_start(
+        params: Option<&Params>,
+        now: UnixNanos,
+        calendar: Option<&HistoricalCalendar>,
+    ) -> anyhow::Result<Option<UnixNanos>> {
+        Cursor::parse(params)?.resume_start(now, calendar)
+    }
+
     #[rstest::rstest]
     fn catalog_cursor_is_an_inclusive_lower_bound_on_bar_close() {
         let now = UnixNanos::from(12 * STEP);
@@ -305,7 +353,7 @@ mod tests {
             assert!(resume_start(Some(&params(value)), now, None).is_err());
         }
         let retained = params(json!(1));
-        assert_eq!(cursor(Some(&retained)).unwrap(), Some(1));
+        assert_eq!(Cursor::parse(Some(&retained)).unwrap().start, Some(1));
         assert!(resume_start(Some(&retained), (MAX_WINDOW_NS + 1).into(), None).is_err());
         let start = resume_start(Some(&params(json!(STEP * 8 + 1))), now, None).unwrap();
         let range = Window::plan(mapping(), start, None, &bar(12), false, None)
@@ -372,7 +420,7 @@ mod tests {
             Some(bar(2)),
             &current,
             true,
-            Some(&calendar),
+            Some((&calendar, DEFAULT_DAYS)),
         )
         .unwrap()
         .unwrap();
@@ -400,7 +448,17 @@ mod tests {
         assert!(Window::plan(mapping(), None, Some(bar(2)), &current, true, None).is_err());
         let mut short = calendar.clone();
         short.from = (2 * STEP).into();
-        assert!(Window::plan(mapping(), None, Some(bar(2)), &current, true, Some(&short)).is_err());
+        assert!(
+            Window::plan(
+                mapping(),
+                None,
+                Some(bar(2)),
+                &current,
+                true,
+                Some((&short, DEFAULT_DAYS))
+            )
+            .is_err()
+        );
         let mut long = calendar;
         long.to = (12000 * STEP).into();
         assert!(
@@ -410,7 +468,114 @@ mod tests {
                 Some(bar(2)),
                 &bar(11000),
                 true,
-                Some(&long)
+                Some((&long, DEFAULT_DAYS))
+            )
+            .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    fn longer_repair_needs_explicit_budget_and_complete_published_sessions() {
+        let session = |open: u64, close: u64| TradingSession {
+            open: (open * STEP).into(),
+            close: (close * STEP).into(),
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+        };
+        let calendar = HistoricalCalendar {
+            instrument: mapping().bar_type.instrument_id(),
+            board: "TQBR".into(),
+            from: STEP.into(),
+            to: (15000 * STEP).into(),
+            sessions: vec![session(1, 3), session(14401, 14410)],
+        };
+        let now = UnixNanos::from(14405 * STEP);
+        let params = |days| {
+            Params::new(
+                [
+                    ("start_ns".to_owned(), json!(2 * STEP)),
+                    ("recovery_days".to_owned(), days),
+                ]
+                .into_iter()
+                .collect(),
+            )
+        };
+
+        for days in [json!(0), json!(32), json!(10), json!(1.5), json!("11")] {
+            assert!(resume_start(Some(&params(days)), now, Some(&calendar)).is_err());
+        }
+        let params = params(json!(11));
+        assert!(resume_start(Some(&params), now, None).is_err());
+        let start = resume_start(Some(&params), now, Some(&calendar)).unwrap();
+        let days = Cursor::parse(Some(&params)).unwrap().days.unwrap();
+        let range = Window::plan(
+            mapping(),
+            start,
+            None,
+            &bar(14404),
+            false,
+            Some((&calendar, days)),
+        )
+        .unwrap()
+        .unwrap();
+        let mut rows = vec![bar(2), bar(3), bar(14402), bar(14403)];
+        assert_eq!(
+            range
+                .verify(mapping(), Some(&calendar), rows.clone(), now)
+                .unwrap(),
+            rows
+        );
+        rows.remove(1);
+        assert!(range.verify(mapping(), Some(&calendar), rows, now).is_err());
+    }
+
+    #[rstest::rstest]
+    fn scheduled_reconnect_counts_overlap_and_requires_current_coverage() {
+        let params = Params::new(
+            [("recovery_days".to_owned(), json!(31))]
+                .into_iter()
+                .collect(),
+        );
+        let cursor = Cursor::parse(Some(&params)).unwrap();
+        let days = cursor.days.unwrap();
+        let last = 31 * 1440 + 2;
+        let calendar = HistoricalCalendar {
+            instrument: mapping().bar_type.instrument_id(),
+            board: "TQBR".into(),
+            from: STEP.into(),
+            to: ((last + 1) * STEP).into(),
+            sessions: vec![],
+        };
+        let schedule = Some((&calendar, days));
+        let now = UnixNanos::from(last * STEP);
+        assert!(cursor.resume_start(now, None).is_err());
+        assert_eq!(cursor.resume_start(now, Some(&calendar)).unwrap(), None);
+        let expired = UnixNanos::from((last + 2) * STEP);
+        assert!(cursor.resume_start(expired, Some(&calendar)).is_err());
+
+        let range = Window::plan(mapping(), None, Some(bar(2)), &bar(last), true, schedule)
+            .unwrap()
+            .unwrap();
+        assert_eq!(range.to - range.from, 31 * 1440 * STEP);
+        assert!(
+            Window::plan(
+                mapping(),
+                None,
+                Some(bar(2)),
+                &bar(last + 1),
+                true,
+                schedule
+            )
+            .is_err()
+        );
+        assert!(
+            Window::plan(
+                mapping(),
+                None,
+                Some(bar(2)),
+                &bar(last),
+                true,
+                Some((&calendar, DEFAULT_DAYS))
             )
             .is_err()
         );

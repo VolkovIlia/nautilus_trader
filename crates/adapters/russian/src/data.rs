@@ -1068,6 +1068,7 @@ impl DataClient for RussianHistoryDataClient {
             anyhow::bail!("MOEX ISS streaming is unsupported");
         };
         let client = client.clone();
+        let cursor = candles::Cursor::parse(cmd.params.as_ref())?;
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
             let Selection::TBank(mapping, uid) = self
                 .selections
@@ -1077,13 +1078,14 @@ impl DataClient for RussianHistoryDataClient {
                 anyhow::bail!("provider mismatch");
             };
             let calendar = self.calendars.get(&bar_type).map(|p| &p.calendar);
-            let start = candles::resume_start(cmd.params.as_ref(), now, calendar)?;
+            let start = cursor.resume_start(now, calendar)?;
             self.streams.subscribe_candles(
                 client.clone(),
                 *mapping,
                 uid.clone(),
                 candles::Recovery {
                     start,
+                    scheduled_days: cursor.days,
                     terms: self.historical_terms.clone(),
                     calendar: calendar.cloned(),
                 },
@@ -1204,7 +1206,7 @@ impl DataClient for RussianHistoryDataClient {
     }
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
-        candles::cursor(cmd.params.as_ref())?;
+        candles::Cursor::parse(cmd.params.as_ref())?;
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
             self.streams.unsubscribe_candles(bar_type);
             Ok(())

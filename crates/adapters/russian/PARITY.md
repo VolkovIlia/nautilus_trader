@@ -1095,11 +1095,25 @@ OHLC and volume. A replay of this overlap is suppressed.
 
 Without a calendar, the cursor must be less than 12 hours old and every
 intervening slot must be present. A [published calendar](#session-coverage-for-historical-requests)
-allows a cursor less than seven days old. For longer cursors the schedule must
-cover the cursor through subscription time. The entire repair, including
-the overlap, must fit inside the schedule and the seven-day limit.
-The client uses at most 16 historical calls per scheduled repair, each
-covering at most 12 hours. Dated term boundaries share the same budget.
+allows a cursor less than seven days old by default. To change the
+limit for both startup and reconnect, set `recovery_days` to an integer
+from 1 through 31 in the standard Rust or Python subscription parameters.
+For example, the following Python strategy call requests up to 14 days.
+
+```python
+self.subscribe_bars(
+    bar_type,
+    client_id=TBANK_CLIENT_ID,
+    params={"start_ns": start_ns, "recovery_days": 14},
+)
+```
+
+An explicit limit requires a published schedule covering the cursor
+through subscription time. Keep prior schedules for historical coverage.
+The entire repair, including the overlap, must fit inside the schedule
+and the selected limit. Each scheduled repair allows two historical
+calls per configured day plus two extra calls for dated term changes.
+Each call covers at most 12 hours. The default budget remains 16 calls.
 No recovered bars are published until the whole batch passes validation.
 Breaks remain empty. Missing evidence, an unaligned interval or an unresolved
 conflict stops publication.
