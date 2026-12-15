@@ -1320,6 +1320,27 @@ def test_sandbox_next_cycle_checks_prior_broker_orders_and_current_lots(
         retained(journal, "restart", False, 3, 2)
 
 
+def test_open_bond_checkpoint_replay_ignores_subsequent_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Preserve the original point in time when replaying an open account.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_class_live.py"))
+    save = cycle["save"]
+    save(tmp_path, "manifest", {"mapping": {"lot_size": 1}})
+    save(tmp_path, "scenario", {"lots": 1})
+    buy = {"venue_order": "buy", "quantity": "1", "fee": "0.12"}
+    sell = {"venue_order": "sell", "quantity": "1", "fee": "0.13"}
+    save(tmp_path, "buy-native", {"fills": [buy]})
+    save(tmp_path, "sell-native", {"fills": [sell]})
+    recover = cycle["_recovered_fills"]
+    assert recover(tmp_path, "bond", 1, "reconcile", open_position=True) == [buy]
+    assert recover(tmp_path, "bond", 1, "reconcile", open_position=False) == [buy, sell]
+
+
 def test_sandbox_observe_completes_only_missing_evidence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

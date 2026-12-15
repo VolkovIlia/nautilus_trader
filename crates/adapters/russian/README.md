@@ -749,6 +749,22 @@ checks the collateral block against WithdrawLimits. Reported-only accounts use
 broker cash as authority. A native bond position tracks quantity, clean quotes
 and fees, while monetary bond valuation requires dated dirty prices.
 
+For this dedicated bond account the normal Rust and Python Portfolio queries
+use a reconciled `AccountState`. The client replays executed trades against
+dated terms, allocates clean and accrued basis on partial sales and compares
+the result with cash since the opening deposits. `realized_pnl` includes
+fees, completed cycles and confirmed coupon credits. `unrealized_pnl` compares
+the remaining dirty cost with the broker's current clean price plus accrued
+interest. `net_exposure` uses that same dirty mark. Account, instrument,
+quantity and final trade must agree with the cached net position.
+
+A missing or stale mark, a mismatch with the broker's bond total, an isolated
+price override or an unsupported conversion leaves open-position valuation
+unavailable. Query the account for a new observation. A missing mark does
+not invalidate settled income. These queries require no extra strategy
+callbacks. The dedicated sandbox account does not establish valuation support
+for a production account holding several issues.
+
 ```bash
 python/.venv/bin/python examples/live/russian/sandbox_class_live.py \
   init /tmp/tbank-live-bond --kind bond --token-file /path/to/sandbox-token

@@ -350,6 +350,7 @@ mod tests {
                 currency: Currency::RUB(),
                 amount_nanos: 901,
             }),
+            bond_dirty_mark: None,
             futures_margin: None,
         };
         (profile, snapshot, now)

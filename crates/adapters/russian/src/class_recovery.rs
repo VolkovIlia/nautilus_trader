@@ -10,7 +10,10 @@ use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::{AccountType, OrderSide},
     events::AccountState,
-    financial::{QuantityUnit, TermsBook},
+    financial::{
+        ExactMoney, FinancialPosition, PositionTreatment, QuantityUnit, ReportedBondValuation,
+        TermsBook,
+    },
     identifiers::{AccountId, InstrumentId},
     reports::{
         ExecutionFillFact, FillCommission, FillReport, OrderStatusReport,
@@ -41,6 +44,7 @@ pub(crate) struct ClassCut {
     pub at: UnixNanos,
     pub delivery: Option<OptionDelivery>,
     evidence: BTreeMap<String, Value>,
+    bond: Option<ReportedBondValuation>,
     futures_margin: Option<FuturesMarginObservation>,
 }
 
@@ -64,6 +68,10 @@ impl ClassCut {
         let mut info = Vec::new();
         if !self.evidence.is_empty() {
             info.push((ACCOUNT_EVIDENCE.to_owned(), json!(self.evidence)));
+        }
+
+        if let Some(bond) = self.bond {
+            info.push((ReportedBondValuation::KEY.to_owned(), bond.to_value()));
         }
 
         if let Some(margin) = &self.futures_margin {
@@ -464,6 +472,10 @@ impl ClassScope {
         let after = client
             .class_observation(owner.journal().account(), verified, reservation)
             .await?;
+        let basis = (self.verified.manifest.family == InstrumentFamily::Bond
+            && !executions.is_empty())
+        .then(|| bond_basis(&executions, &self.book, posted_cash))
+        .transpose()?;
         let (mut cash, mut units, fills) = exact_ledger(initial_cash, executions)?;
 
         if let Some(expiration) = &delivery {
@@ -497,7 +509,45 @@ impl ClassScope {
         );
         before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
         let balances = self.verify_inventory(&after, cash, units, guarantee, reservation)?;
+        let bond = if let Some((remaining_dirty_basis, realized_net)) = basis {
+            let last = fills.last().context("missing bond execution")?;
+            let observed_at = after.portfolio_window.received_at;
+            anyhow::ensure!(
+                last.ts_event <= observed_at
+                    && cash
+                        .checked_sub(initial_cash)
+                        .and_then(|change| change.checked_add(remaining_dirty_basis))
+                        == Some(realized_net),
+                "bond accounting diverged from verified cash"
+            );
+            Some(ReportedBondValuation {
+                account,
+                instrument: self.instrument(),
+                currency: Currency::RUB(),
+                quantity: units,
+                last_trade: last.trade_id,
+                last_fill_at: last.ts_event,
+                observed_at,
+                valid_until: after
+                    .portfolio_window
+                    .started_at
+                    .as_u64()
+                    .checked_add(self.max_age_ns)
+                    .context("bond mark expiry overflow")?
+                    .into(),
+                remaining_dirty_basis,
+                realized_net,
+                dirty_mark: if units.is_zero() {
+                    Some(0)
+                } else {
+                    after.bond_dirty_mark
+                },
+            })
+        } else {
+            None
+        };
         Ok(ClassCut {
+            bond,
             orders,
             facts: fills.iter().map(fact).collect(),
             units,
@@ -619,6 +669,112 @@ impl ClassScope {
             inventory.verify_positions(&HashMap::from([(self.instrument(), units)]))?;
         }
         Ok(balances)
+    }
+}
+
+// Replay only the reconciled operation set. The dated position owns cost allocation,
+// including the last residual on a partial close. It never mutates broker cash.
+fn bond_basis(
+    executions: &[SandboxSettlement],
+    terms: &TermsBook,
+    posted_income: i128,
+) -> anyhow::Result<(i128, i128)> {
+    let mut trades = Vec::new();
+
+    for settlement in executions {
+        let interest = settlement
+            .accrued_interest
+            .context("missing bond interest")?;
+        let quantity = settlement
+            .fills
+            .iter()
+            .try_fold(Decimal::ZERO, |sum, fill| {
+                sum.checked_add(fill.last_qty.as_decimal())
+                    .context("bond quantity overflow")
+            })?;
+        let per_unit = Decimal::try_from_i128_with_scale(interest.amount_nanos, 9)?
+            .checked_div(quantity)
+            .context("invalid bond quantity")?;
+        let mut payment = 0_i128;
+
+        for fill in &settlement.fills {
+            let money = terms
+                .resolve(fill.instrument_id, fill.ts_event, fill.ts_event)?
+                .money;
+            let quantity = fill.last_qty.as_decimal();
+            let delta = if fill.order_side == OrderSide::Buy {
+                quantity
+            } else {
+                -quantity
+            };
+            let dirty = money
+                .bond_consideration(
+                    fill.last_px.as_decimal(),
+                    delta,
+                    QuantityUnit::Native,
+                    per_unit,
+                )?
+                .dirty()?;
+            anyhow::ensure!(
+                dirty.currency == interest.currency && fill.commission.currency == dirty.currency,
+                "bond currency mismatch"
+            );
+            payment = payment
+                .checked_sub(dirty.amount_nanos)
+                .context("bond consideration overflow")?;
+            trades.push((fill, money, delta, per_unit));
+        }
+        anyhow::ensure!(
+            payment == settlement.reported_payment.amount_nanos,
+            "bond replay payment mismatch"
+        );
+    }
+    trades.sort_unstable_by_key(|(fill, ..)| (fill.ts_event, fill.trade_id));
+    let mut realized = posted_income;
+    let mut position = None;
+    for (fill, money, delta, accrued) in trades {
+        let prior = position.take().unwrap_or_else(|| {
+            FinancialPosition::empty(fill.instrument_id, PositionTreatment::Bond, money.currency)
+        });
+        let mut fee = fill.commission.as_decimal();
+        fee.rescale(9);
+        anyhow::ensure!(
+            fee.scale() == 9 && fee == fill.commission.as_decimal(),
+            "inexact bond fee"
+        );
+        let (next, _) = prior.prepare_fill(
+            money,
+            fill.trade_id.as_str(),
+            fill.ts_event,
+            delta,
+            fill.last_px.as_decimal(),
+            Some(accrued),
+            ExactMoney {
+                currency: money.currency,
+                amount_nanos: fee.mantissa(),
+            },
+        )?;
+        anyhow::ensure!(next.quantity() >= Decimal::ZERO, "short bond inventory");
+        if next.quantity().is_zero() {
+            realized = realized
+                .checked_add(next.realized(money.currency))
+                .context("bond realized overflow")?;
+        } else {
+            position = Some(next);
+        }
+    }
+
+    if let Some(position) = position {
+        let basis = position
+            .clean_basis()
+            .checked_add(position.accrued_basis())
+            .context("dirty basis overflow")?;
+        realized = realized
+            .checked_add(position.realized(position.currency()))
+            .context("bond realized overflow")?;
+        Ok((basis, realized))
+    } else {
+        Ok((0, realized))
     }
 }
 
@@ -1001,6 +1157,11 @@ mod tests {
                 )
                 .is_err()
             );
+            let book = TermsBook::new(vec![terms.clone()]).unwrap();
+            assert_eq!(
+                bond_basis(std::slice::from_ref(&settlement), &book, 0).unwrap(),
+                (2_996_000_000_000, -1_000_000_000)
+            );
             let (cash, units, fills) = exact_ledger(4_000_000_000_000, vec![settlement]).unwrap();
             assert_eq!(cash, 1_003_000_000_000);
             assert_eq!(units, Decimal::from(3));
@@ -1052,6 +1213,66 @@ mod tests {
     }
 
     #[rstest]
+    fn bond_basis_releases_partial_title_and_carries_paid_income_across_cycles() {
+        use nautilus_model::{
+            enums::LiquiditySide,
+            identifiers::{TradeId, VenueOrderId},
+            types::{Price, Quantity},
+        };
+        let (_, terms) = crate::orders::tests::bond_fixture();
+        let instrument = terms.instrument;
+        let book = TermsBook::new(vec![terms]).unwrap();
+        let currency = Currency::RUB();
+        let rub = |amount: i128| ExactMoney {
+            currency,
+            amount_nanos: amount * 1_000_000_000,
+        };
+        let execution =
+            |id: &str, at: u64, side, qty: u64, price: &str, accrued, payment| SandboxSettlement {
+                fills: vec![FillReport::new(
+                    AccountId::from("TBANK_SANDBOX-account"),
+                    instrument,
+                    VenueOrderId::from(id),
+                    TradeId::from(id),
+                    side,
+                    Quantity::from(qty),
+                    Price::from(price),
+                    Money::from("1 RUB"),
+                    LiquiditySide::NoLiquiditySide,
+                    None,
+                    None,
+                    at.into(),
+                    at.into(),
+                    None,
+                )],
+                reported_payment: rub(payment),
+                cash_principal: Some(rub(payment)),
+                accrued_interest: Some(rub(accrued)),
+            };
+        let mut operations = vec![
+            execution("B", 13, OrderSide::Sell, 1, "101.00", 3, 1013),
+            execution("A", 12, OrderSide::Buy, 3, "100.00", 6, -3006),
+        ];
+        let coupon = 12_000_000_000;
+        assert_eq!(
+            bond_basis(&operations, &book, coupon).unwrap(),
+            (2_004_000_000_000, 21_000_000_000)
+        );
+        operations.push(execution("C", 14, OrderSide::Sell, 2, "100.00", 8, 2008));
+        assert_eq!(
+            bond_basis(&operations, &book, coupon).unwrap(),
+            (0, 24_000_000_000)
+        );
+        operations.push(execution("D", 15, OrderSide::Buy, 1, "99.00", 1, -991));
+        assert_eq!(
+            bond_basis(&operations, &book, coupon).unwrap(),
+            (991_000_000_000, 23_000_000_000)
+        );
+        operations[1].reported_payment.amount_nanos += 1;
+        assert!(bond_basis(&operations, &book, coupon).is_err());
+    }
+
+    #[rstest]
     fn preserves_retained_lifecycle_history() {
         let credit =
             json!({"amount_nanos": "1000000000", "type": "OPERATION_TYPE_ACCRUING_VARMARGIN"});
@@ -1064,6 +1285,7 @@ mod tests {
             at: 2_u64.into(),
             delivery: None,
             evidence: BTreeMap::from([("operation:credit".to_owned(), credit.clone())]),
+            bond: None,
             futures_margin: None,
         };
         assert!(cut.answers_query(Some(1.into()), 3.into(), 2).unwrap());

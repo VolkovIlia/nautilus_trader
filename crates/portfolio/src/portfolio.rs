@@ -49,7 +49,7 @@ use nautilus_model::{
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
     financial::{
         CashAuthority, CashReason, FinancialAction, FinancialProjection, FuturesOrderReservations,
-        TermsBook,
+        ReportedBondValuation, TermsBook,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -2315,23 +2315,35 @@ impl Portfolio {
                 continue;
             }
 
-            let price = match self.get_price(&position) {
-                Some(p) => p,
-                None => {
+            let notional = if position.instrument_class == InstrumentClass::Bond {
+                let Some(value) = position_account
+                    .as_ref()
+                    .and_then(|account| self.reported_bond(account, &position))
+                    .and_then(ReportedBondValuation::market_value)
+                else {
                     unpriced.insert(position.instrument_id);
                     continue;
-                }
-            };
+                };
+                value
+            } else {
+                let price = match self.get_price(&position) {
+                    Some(p) => p,
+                    None => {
+                        unpriced.insert(position.instrument_id);
+                        continue;
+                    }
+                };
 
-            let notional = match position.try_notional_value(price) {
-                Ok(notional) => notional,
-                Err(e) => {
-                    log::error!(
-                        "Cannot calculate mark value: invalid notional value for {}: {e}",
-                        position.instrument_id
-                    );
-                    unpriced.insert(position.instrument_id);
-                    continue;
+                match position.try_notional_value(price) {
+                    Ok(notional) => notional,
+                    Err(e) => {
+                        log::error!(
+                            "Cannot calculate mark value: invalid notional value for {}: {e}",
+                            position.instrument_id
+                        );
+                        unpriced.insert(position.instrument_id);
+                        continue;
+                    }
                 }
             };
             let cost_currency = notional.currency;
@@ -2409,6 +2421,20 @@ impl Portfolio {
             return Some(Money::zero(
                 target_currency.unwrap_or_else(|| instrument.cost_currency()),
             ));
+        }
+
+        if instrument.instrument_class() == InstrumentClass::Bond {
+            if price.is_some() || target_currency.is_some_and(|c| c != instrument.cost_currency()) {
+                return None;
+            }
+            let mut total = Money::zero(instrument.cost_currency());
+
+            for position in &positions_open {
+                let account = cache.account(&position.account_id)?;
+                let value = self.reported_bond(&account, position)?.market_value()?;
+                total = checked_add_money(total, value, "bond exposure")?;
+            }
+            return Some(total);
         }
 
         let mut net_exposure = Decimal::ZERO;
@@ -3600,6 +3626,20 @@ impl Portfolio {
             .ok()
     }
 
+    // A reported bond position mirrors quantity, not cost. A bare quote cannot
+    // replace a reconciled dirty mark or identify the accrued interest date.
+    fn reported_bond(
+        &self,
+        account: &AccountAny,
+        position: &Position,
+    ) -> Option<ReportedBondValuation> {
+        if account.calculated_account_state() {
+            return None;
+        }
+        let state = account.last_event()?;
+        ReportedBondValuation::resolve(&state, position, self.clock.borrow().timestamp_ns())
+    }
+
     fn calculate_unrealized_pnl_result(
         &self,
         instrument_id: &InstrumentId,
@@ -3645,6 +3685,22 @@ impl Portfolio {
             log::error!("Cannot calculate unrealized PnL: no instrument for {instrument_id}");
             return Err(UnrealizedPnlError::Invalid);
         };
+
+        if instrument.instrument_class() == InstrumentClass::Bond {
+            let [position] = positions_open.as_slice() else {
+                return Err(UnrealizedPnlError::Invalid);
+            };
+
+            if price.is_some()
+                || conversion_currency.is_some_and(|c| c != position.settlement_currency)
+            {
+                return Err(UnrealizedPnlError::Invalid);
+            }
+            return self
+                .reported_bond(&account, position)
+                .and_then(ReportedBondValuation::unrealized)
+                .ok_or(UnrealizedPnlError::MissingInput);
+        }
 
         let mut total_pnl = Decimal::ZERO;
         // Market data stays immutably borrowed, so each side needs only one price lookup
@@ -3984,6 +4040,25 @@ impl Portfolio {
 
         let instrument = cache.instrument(instrument_id);
         let positions = cache.positions(None, Some(instrument_id), None, account_id, None);
+
+        // A reconciled netted balance includes prior closed cycles. Adding
+        // cached position snapshots here would count those executions twice.
+        if instrument.is_some_and(|i| i.instrument_class() == InstrumentClass::Bond)
+            && !account.calculated_account_state()
+            && !positions.is_empty()
+        {
+            let [position] = positions.as_slice() else {
+                return None;
+            };
+
+            if target_currency
+                .or_else(|| self.conversion_base_currency(&account))
+                .is_some_and(|c| c != position.settlement_currency)
+            {
+                return None;
+            }
+            return self.reported_bond(&account, position)?.realized();
+        }
 
         // Filter snapshots by account when requested so closed-position PnL
         // from other accounts on the same venue does not leak in. Sort the
@@ -4699,6 +4774,16 @@ fn update_order(
         .instrument(&event.instrument_id())
         .is_some_and(|instrument| instrument.instrument_class() == InstrumentClass::Bond)
     {
+        // Broker-reported cash already includes settlement and fees. The
+        // subsequent AccountState supplies the dated basis for PnL queries.
+        if event.account_id().is_some_and(|id| {
+            cache
+                .borrow()
+                .account(&id)
+                .is_some_and(|account| !account.calculated_account_state())
+        }) {
+            return;
+        }
         log::error!(
             "Ignoring generic bond portfolio order event; dated financial accounting required"
         );
@@ -5103,6 +5188,25 @@ fn update_position(
         log::debug!("position fresh from cache -> {refs:?}");
         let positions: Vec<&Position> = refs.iter().map(|r| &**r).collect();
         portfolio_clone.update_net_position(&instrument_id, &positions);
+    }
+
+    // The quantity event precedes the broker wallet and dated basis. Never
+    // publish the previous account cut as a new valuation for this fill or
+    // record the quantity mirror's commissions as the entire realized gain.
+    if cache
+        .borrow()
+        .instrument(&instrument_id)
+        .is_some_and(|instrument| instrument.instrument_class() == InstrumentClass::Bond)
+        && cache
+            .borrow()
+            .account(&account_id)
+            .is_some_and(|account| !account.calculated_account_state())
+    {
+        inner
+            .borrow_mut()
+            .unrealized_pnls
+            .shift_remove(&instrument_id);
+        return;
     }
 
     record_closed_position_pnl(cache, inner, config, event);
@@ -5661,6 +5765,33 @@ fn update_account(
         return;
     }
 
+    // A reconciled account cut can arrive after initialization attempted
+    // to value a restored position. No quote tick is required to resolve it.
+    if event
+        .info
+        .as_ref()
+        .is_some_and(|info| info.contains_key(ReportedBondValuation::KEY))
+        && !inner.borrow().pending_calcs.is_empty()
+    {
+        let now = clock.borrow().timestamp_ns();
+        let cache = cache.borrow();
+        let mut state = inner.borrow_mut();
+        for position in cache.positions(None, None, None, Some(&event.account_id), None) {
+            if state.pending_calcs.contains(&position.instrument_id)
+                && let Some(value) = ReportedBondValuation::resolve(event, &position, now)
+                && value.realized().is_some()
+                && value.unrealized().is_some()
+                && cache
+                    .positions(None, Some(&position.instrument_id), None, None, None)
+                    .len()
+                    == 1
+            {
+                state.pending_calcs.remove(&position.instrument_id);
+                state.initialized = state.pending_calcs.is_empty();
+            }
+        }
+    }
+
     // Throttled logging logic
     let mut inner_ref = inner.borrow_mut();
     let should_log = if inner_ref.min_account_state_logging_interval_ns.is_zero() {
@@ -5978,6 +6109,190 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn reported_bond_uses_dirty_mark_and_reconciled_net_result() {
+        use nautilus_core::Params;
+        use nautilus_model::{
+            accounts::CashAccount,
+            financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention},
+            instruments::Bond,
+        };
+
+        let currency = Currency::RUB();
+        let account_id = AccountId::from("MOEX-001");
+        let start = UnixNanos::from(1);
+        let day = 86_400_000_000_000_u64;
+        let instrument = InstrumentId::from("OFZ.MOEX");
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "bond".into(),
+            instrument,
+            effective_from: start,
+            effective_to: None,
+            available_at: start,
+            source_sha256: "a".repeat(64),
+            supersedes: None,
+            money: MoneyTerms {
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2),
+                margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: Decimal::from(800),
+                    nominal_currency: currency,
+                    nominal_fx: None,
+                },
+            },
+        }])
+        .unwrap();
+        let bond = Bond::new(
+            instrument,
+            Symbol::from("OFZ"),
+            start,
+            (10 * day).into(),
+            start,
+            start,
+            2,
+            &book,
+        )
+        .unwrap();
+        let fill = OrderFilledSpec::builder()
+            .account_id(account_id)
+            .instrument_id(instrument)
+            .position_id(PositionId::from("OFZ-001"))
+            .last_qty(Quantity::from(3))
+            .last_px(Price::from("99.00"))
+            .currency(currency)
+            .ts_event(10.into())
+            .build();
+        let bond = InstrumentAny::Bond(bond);
+        let valuation = ReportedBondValuation {
+            account: account_id,
+            instrument,
+            currency,
+            quantity: Decimal::from(3),
+            last_trade: fill.trade_id,
+            last_fill_at: fill.ts_event,
+            observed_at: 20.into(),
+            valid_until: 30.into(),
+            remaining_dirty_basis: 2_382_000_000_000,
+            realized_net: -748_830_000,
+            dirty_mark: Some(2_381_940_000_000),
+        };
+        let cash = Money::from("2000 RUB");
+        let event = AccountState::new(
+            account_id,
+            AccountType::Cash,
+            vec![AccountBalance::new(cash, Money::zero(currency), cash)],
+            vec![],
+            true,
+            UUID4::new(),
+            20.into(),
+            20.into(),
+            Some(currency),
+        )
+        .with_info(Some(Params::new(IndexMap::from([(
+            ReportedBondValuation::KEY.to_owned(),
+            valuation.to_value(),
+        )]))));
+        let position = Position::from_reported_bond_fill(&bond, fill).unwrap();
+
+        for wrong in [
+            ReportedBondValuation {
+                quantity: Decimal::ONE,
+                ..valuation
+            },
+            ReportedBondValuation {
+                last_fill_at: 9.into(),
+                ..valuation
+            },
+            ReportedBondValuation {
+                account: AccountId::from("MOEX-002"),
+                ..valuation
+            },
+            ReportedBondValuation {
+                observed_at: 19.into(),
+                ..valuation
+            },
+            ReportedBondValuation {
+                remaining_dirty_basis: 0,
+                ..valuation
+            },
+            ReportedBondValuation {
+                dirty_mark: Some(0),
+                ..valuation
+            },
+        ] {
+            let other = event.clone().with_info(Some(Params::new(IndexMap::from([(
+                ReportedBondValuation::KEY.to_owned(),
+                wrong.to_value(),
+            )]))));
+            assert!(ReportedBondValuation::resolve(&other, &position, 20.into()).is_none());
+        }
+        let mut cache = Cache::new(None, None);
+        cache.add_instrument(bond).unwrap();
+        cache
+            .add_account(AccountAny::Cash(CashAccount::new(
+                event.clone(),
+                false,
+                false,
+            )))
+            .unwrap();
+        cache.add_position(&position, OmsType::Netting).unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let portfolio_clock = Rc::clone(&clock);
+        let mut portfolio = Portfolio::new(portfolio_clock, Rc::new(RefCell::new(cache)), None);
+        clock.borrow_mut().set_time(19.into());
+        assert!(portfolio.total_pnl(&instrument).is_none());
+        portfolio.initialize_positions();
+        assert!(!portfolio.is_initialized());
+        clock.borrow_mut().set_time(30.into());
+        portfolio.update_account(&event);
+        assert!(portfolio.is_initialized());
+        assert_eq!(
+            portfolio.realized_pnl(&instrument).unwrap().as_decimal(),
+            Decimal::new(-74883, 5)
+        );
+        assert_eq!(
+            portfolio.unrealized_pnl(&instrument),
+            Some(Money::from("-0.06 RUB"))
+        );
+        assert_eq!(
+            portfolio.total_pnl(&instrument).unwrap().as_decimal(),
+            Decimal::new(-80883, 5)
+        );
+        assert_eq!(
+            portfolio.net_exposure(&instrument, None, Some(&account_id), None),
+            Some(Money::from("2381.94 RUB"))
+        );
+        assert!(
+            portfolio
+                .unrealized_pnl_for_account(
+                    &instrument,
+                    Some(Price::from("99.00")),
+                    Some(&account_id),
+                    None
+                )
+                .is_none()
+        );
+        assert!(
+            portfolio
+                .realized_pnl_for_account(&instrument, Some(&account_id), Some(Currency::USD()))
+                .is_none()
+        );
+        clock.borrow_mut().set_time(31.into());
+        assert!(portfolio.unrealized_pnl(&instrument).is_none());
+        assert!(
+            portfolio
+                .net_exposure(&instrument, None, None, None)
+                .is_none()
+        );
+        assert_eq!(
+            portfolio.realized_pnl(&instrument).unwrap().as_decimal(),
+            Decimal::new(-74883, 5)
+        );
+    }
 
     #[rstest::rstest]
     fn everdeep_bond_portfolio_native_samples_drive_checked_analyzer() {

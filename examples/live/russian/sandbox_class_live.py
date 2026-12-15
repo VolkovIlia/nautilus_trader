@@ -316,6 +316,8 @@ class ClassCycle(Strategy):
         """
         Record the native position, money and lifecycle evidence before stopping.
         """
+        if self.result is not None:
+            return
         self.result = self.capture_state()
         if self.result is not None:
             self.handle.stop()
@@ -359,6 +361,29 @@ class ClassCycle(Strategy):
         }
 
         info = account.last_event.info or {}
+        if "nautilus.reported_bond.v1" in info:
+            realized = self.portfolio.realized_pnl(self.instrument, account_id=self.account)
+            if realized is None:
+                raise RuntimeError("bond position differs from reconciled account")
+            # Only settled values belong in the immutable restart checkpoint.
+            result["bond_realized_rub"] = str(realized.as_decimal())
+            exposure = self.portfolio.net_exposure(self.instrument, account_id=self.account)
+            unrealized = self.portfolio.unrealized_pnl(self.instrument, account_id=self.account)
+            total = self.portfolio.total_pnl(self.instrument, account_id=self.account)
+            if exposure is not None and unrealized is not None and total is not None:
+                if total.as_decimal() != realized.as_decimal() + unrealized.as_decimal():
+                    raise RuntimeError("inconsistent bond portfolio totals")
+                print(
+                    "BOND_PORTFOLIO_RUB",
+                    realized.as_decimal(),
+                    unrealized.as_decimal(),
+                    total.as_decimal(),
+                    exposure.as_decimal(),
+                    flush=True,
+                )
+            elif not self.quantity():
+                raise RuntimeError("missing flat bond portfolio totals")
+
         result.update(
             (key, info[key])
             for key in ("tbank.lifecycle.v1", "tbank.futures_margin.v1")
@@ -630,6 +655,14 @@ def _audit_account(
 
 
 def _audit_lifecycle(operations: list[dict[str, Any]], native: dict[str, Any]) -> None:
+    if "bond_realized_rub" in native and not Decimal(native["position"]):
+        net = sum(
+            exact(row["payment"]) for row in operations if row["type"] != "OPERATION_TYPE_INPUT"
+        )
+
+        if net != Decimal(native["bond_realized_rub"]):
+            raise RuntimeError("native realized bond PnL differs from settled operations")
+
     by_id = {op["id"]: op for op in operations}
     by_trade = {
         trade["num"]: row
@@ -759,7 +792,14 @@ def _fund_fills(out: Path) -> list[dict[str, Any]]:
     return fills
 
 
-def _recovered_fills(out: Path, kind: str, cycle: int, phase: str) -> list[dict[str, Any]]:
+def _recovered_fills(
+    out: Path,
+    kind: str,
+    cycle: int,
+    phase: str,
+    *,
+    open_position: bool,
+) -> list[dict[str, Any]]:
     fills = []
 
     for number in range(1, cycle + 1):
@@ -770,7 +810,8 @@ def _recovered_fills(out: Path, kind: str, cycle: int, phase: str) -> list[dict[
                 number == cycle
                 and side == "sell"
                 and phase == "reconcile"
-                and not (out / f"{key}.json").exists()
+                # A sale recorded later does not belong to an earlier open checkpoint.
+                and (open_position or not (out / f"{key}.json").exists())
             ):
                 continue
             fills.extend(_phase_fills(out, kind, load(out, key), number))
@@ -800,7 +841,13 @@ def audit(out, phase, native, label=None, *, cycle=1) -> None:
     elif phase in {"restart", "reconcile"}:
         if _native_fills(native):
             raise RuntimeError("unexpected new fill during restart")
-        fills = _recovered_fills(out, kind, cycle, phase)
+        fills = _recovered_fills(
+            out,
+            kind,
+            cycle,
+            phase,
+            open_position=bool(Decimal(native["position"])),
+        )
     else:
         fills = _phase_fills(out, kind, native, cycle)
 

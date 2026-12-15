@@ -92,6 +92,7 @@ pub struct AccountObservation {
     /// Reconciled long-only securities value across the entire RUB cash account.
     pub reported_cash_exposure_rub_nanos: Option<i128>,
     pub reported_portfolio_value: Option<ExactMoney>,
+    pub(crate) bond_dirty_mark: Option<i128>,
     pub(crate) futures_margin: Option<FuturesMarginObservation>,
 }
 
@@ -174,6 +175,8 @@ struct PortfolioRow {
     #[serde(default)]
     blocked: bool,
     blocked_lots: Option<Quotation>,
+    current_price: Option<Value>,
+    current_nkd: Option<Value>,
     var_margin: Option<WireMoney>,
     var_margin_settled: Option<WireMoney>,
 }
@@ -201,6 +204,23 @@ struct CashValuation {
     total_amount_futures: Option<WireMoney>,
     total_amount_options: Option<WireMoney>,
     total_amount_sp: Option<WireMoney>,
+}
+
+// Only the isolated bond scope can attribute the account total to a single issue.
+// Some broker totals include accrued interest and others report only clean value.
+fn bond_mark(row: &PortfolioRow, quantity: i64, exposure: i128) -> Option<i128> {
+    let rub = |value: &Value| {
+        let amount = serde_json::from_value::<WireMoney>(value.clone())
+            .ok()?
+            .exact()
+            .ok()?;
+        (amount.currency == Currency::RUB() && amount.amount_nanos >= 0)
+            .then_some(amount.amount_nanos)
+    };
+    let clean = rub(row.current_price.as_ref()?)?.checked_mul(i128::from(quantity))?;
+    let accrued = rub(row.current_nkd.as_ref()?)?.checked_mul(i128::from(quantity))?;
+    let dirty = clean.checked_add(accrued)?;
+    (clean > 0 && (clean == exposure || dirty == exposure)).then_some(dirty)
 }
 
 impl CashValuation {
@@ -495,6 +515,8 @@ pub(crate) fn decode_scoped(
         None
     };
 
+    let mut bond_row = None;
+
     for row in f.positions {
         anyhow::ensure!(
             !row.instrument_uid.is_empty()
@@ -599,7 +621,9 @@ pub(crate) fn decode_scoped(
                 "portfolio inventory disagrees with Positions"
             );
 
-            if let Some(margin) = &mut futures_margin {
+            if verified.len() == 1 && item.manifest.family == InstrumentFamily::Bond {
+                bond_row = Some((row, h.quantity));
+            } else if let Some(margin) = &mut futures_margin {
                 margin.position_indicative = margin_amount(row.var_margin)?;
                 margin.position_scheduled = margin_amount(row.var_margin_settled)?;
             }
@@ -634,9 +658,15 @@ pub(crate) fn decode_scoped(
         currency_rows,
         reported_portfolio_value: f.total_amount_portfolio.map(WireMoney::exact).transpose()?,
         futures_margin,
+        bond_dirty_mark: None,
     };
     observation.reported_cash_exposure_rub_nanos =
         valuation.and_then(|v| v.exposure(&observation, &by_uid));
+    if let Some((row, quantity)) = bond_row {
+        observation.bond_dirty_mark = observation
+            .reported_cash_exposure_rub_nanos
+            .and_then(|exposure| bond_mark(&row, quantity, exposure));
+    }
     Ok(observation)
 }
 
@@ -1304,6 +1334,24 @@ mod tests {
         wallet.holdings[0].blocked = 0;
         wallet.holdings[0].unblocked = 20;
         verify_working_wallet(&sale, &wallet, current).unwrap();
+    }
+
+    #[rstest::rstest]
+    fn bond_position_mark_counts_current_interest_once() {
+        let mut row: PortfolioRow = serde_json::from_value(json!({
+            "instrumentUid":"uid", "positionUid":"pos", "instrumentType":"bond",
+            "quantity":{"units":"3"}, "currentPrice":{"currency":"rub","units":"499","nano":200_000_000},
+            "currentNkd":{"currency":"rub","units":"2","nano":720_000_000}
+        })).unwrap();
+        let dirty = 1_505_760_000_000;
+        let clean = 1_497_600_000_000;
+        assert_eq!(bond_mark(&row, 3, clean), Some(dirty));
+        assert_eq!(bond_mark(&row, 3, dirty), Some(dirty));
+        assert_eq!(bond_mark(&row, 3, clean + 1), None);
+        row.current_nkd = Some(json!({"currency":"usd","units":"3"}));
+        assert_eq!(bond_mark(&row, 3, clean), None);
+        row.current_nkd = None;
+        assert_eq!(bond_mark(&row, 3, clean), None);
     }
 
     #[rstest::rstest]

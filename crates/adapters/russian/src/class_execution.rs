@@ -78,6 +78,7 @@ pub(crate) struct ClassExecutionClient {
     tasks: TaskGroup,
     dispatches: Dispatches,
     commands: Arc<tokio::sync::Mutex<()>>,
+    queries: Arc<tokio::sync::Mutex<()>>,
     connected: bool,
     derivative_recovery: bool,
     interrupted_releases: crate::recovery::InterruptedReleases,
@@ -210,6 +211,7 @@ impl ClassExecutionClient {
             tasks: TaskGroup::new(),
             dispatches: Dispatches::default(),
             commands: Arc::default(),
+            queries: Arc::default(),
             connected: false,
             derivative_recovery,
             interrupted_releases: crate::recovery::InterruptedReleases::default(),
@@ -578,7 +580,14 @@ impl LifecyclePoll {
         if now < self.next.get() && self.requested_at.get().is_none() {
             return Ok(());
         }
-        self.next.set(now.saturating_add(30_000_000_000));
+        // Leave time for the request and the next timer tick before an
+        // open bond mark expires. Late responses still fail the age check.
+        let interval = if self.scope.verified.manifest.family == InstrumentFamily::Bond {
+            (self.scope.max_age_ns / 2).min(30_000_000_000)
+        } else {
+            30_000_000_000
+        };
+        self.next.set(now.saturating_add(interval));
         let (send_cut, receive_cut) = tokio::sync::oneshot::channel();
         let client = self.client.clone();
         let mut scope = self.scope.clone();
@@ -1299,7 +1308,15 @@ impl ClassExecutionClient {
     }
 
     fn schedule_order(&self, action: ClassOrderAction) -> anyhow::Result<()> {
-        let command = reserve_command(&self.commands)?;
+        // A LiveNode status probe can arrive before the submit response.
+        // Bound pending probes separately. Only reads may wait for a mutation.
+        let (reservation, wait_for) = match &action {
+            ClassOrderAction::Query(..) => (
+                reserve_command(&self.queries)?,
+                Some(Arc::clone(&self.commands)),
+            ),
+            ClassOrderAction::Cancel(..) => (reserve_command(&self.commands)?, None),
+        };
         anyhow::ensure!(self.connected, "class command lane unavailable");
         let sender = try_get_exec_event_sender().context("missing execution sender")?;
         let client = self.client.clone();
@@ -1309,7 +1326,13 @@ impl ClassExecutionClient {
         let id = self.id;
 
         self.tasks.spawn(async move {
-            let _command = command;
+            let _reservation = reservation;
+
+            if let Some(commands) = wait_for {
+                // Publication is serialized by the owner. Never retain the
+                // mutation permit during a broker status read.
+                drop(commands.lock().await);
+            }
             let result = async {
                 let mut owner = owner.lock().await;
                 let requests = match action {
