@@ -217,7 +217,7 @@ pub(crate) fn supervise(
         let order_health = health.clone();
         let order_reader = async move {
             loop {
-                let state = orders.next_state().await?;
+                let state = orders.next_journal_state().await?;
                 let _pending = order_health.pending();
                 let mut journal = tokio::time::timeout(MAX_PERSISTENCE_WAIT, order_owner.lock())
                     .await

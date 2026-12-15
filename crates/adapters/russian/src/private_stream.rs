@@ -559,6 +559,16 @@ impl PrivateOrderState {
     }
 
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        self.validate_inner(false)
+    }
+
+    // Only the journal can corroborate an immediate sandbox limit fill.
+    // Raw stream consumers must still reject an inverted creation clock.
+    pub(crate) fn validate_journal_candidate(&self) -> anyhow::Result<()> {
+        self.validate_inner(true)
+    }
+
+    fn validate_inner(&self, for_journal: bool) -> anyhow::Result<()> {
         for value in [
             &self.stream_id,
             &self.account,
@@ -639,8 +649,16 @@ impl PrivateOrderState {
                 "missing private state trade time"
             );
             anyhow::ensure!(
-                self.created_at
-                    .is_none_or(|at| self.trade_follows_creation(trade.execution_at, at)),
+                self.created_at.is_none_or(|at| {
+                    self.trade_follows_creation(trade.execution_at, at)
+                        || (for_journal
+                            && self.order_type == 1
+                            && self.time_in_force == 1
+                            && self.status == BrokerOrderStatus::Filled
+                            && self.request_id.is_some()
+                            && self.trades.len() == 1
+                            && crate::orders::broker_timestamp_since_intent(trade.execution_at, at))
+                }),
                 "private state trade precedes order creation",
             );
             anyhow::ensure!(
@@ -793,6 +811,7 @@ fn decode_state(
     row: wire::OrderState,
     gate: &Gate,
     received: UnixNanos,
+    validate: fn(&PrivateOrderState) -> anyhow::Result<()>,
 ) -> anyhow::Result<PrivateOrderState> {
     anyhow::ensure!(
         row.account_id == gate.account,
@@ -876,7 +895,7 @@ fn decode_state(
         trades,
         provisional,
     };
-    state.validate()?;
+    validate(&state)?;
     Ok(state)
 }
 
@@ -964,6 +983,18 @@ impl PrivateOrderStream {
     /// Read one cumulative state, validating acknowledgement and heartbeat.
     /// Dropping a pending read requires discarding the session.
     pub async fn next_state(&mut self) -> anyhow::Result<PrivateOrderState> {
+        self.read_state(PrivateOrderState::validate).await
+    }
+
+    pub(crate) async fn next_journal_state(&mut self) -> anyhow::Result<PrivateOrderState> {
+        self.read_state(PrivateOrderState::validate_journal_candidate)
+            .await
+    }
+
+    async fn read_state(
+        &mut self,
+        validate: fn(&PrivateOrderState) -> anyhow::Result<()>,
+    ) -> anyhow::Result<PrivateOrderState> {
         anyhow::ensure!(!self.gate.failed, "private order session invalidated");
         let result = async {
             loop {
@@ -987,7 +1018,7 @@ impl PrivateOrderStream {
                         .ordinal
                         .checked_add(1)
                         .context("ordinal overflow")?;
-                    return decode_state(row, &self.gate, received);
+                    return decode_state(row, &self.gate, received, validate);
                 }
                 self.gate.accept(
                     wire::Response {
@@ -1124,24 +1155,26 @@ mod tests {
                 trade_id: "trade".into(),
             }],
         };
-        let state = decode_state(row.clone(), &gate, now).unwrap();
+        let state = decode_state(row.clone(), &gate, now, PrivateOrderState::validate).unwrap();
         assert_eq!(state.created_at, Some(10_000_000_000_u64.into()));
         assert_eq!(state.completion_at.unwrap().as_u64(), 12_000_000_000);
         assert_eq!(state.trades[0].quantity, 20);
         let mut sparse = row.clone();
         sparse.created_at = None;
-        let sparse = decode_state(sparse, &gate, now).unwrap();
+        let sparse = decode_state(sparse, &gate, now, PrivateOrderState::validate).unwrap();
         assert_eq!(sparse.created_at, None);
         assert!(sparse.follows(&state, None).is_ok());
         let mut wrong = row;
         wrong.left = Some(1);
-        assert!(decode_state(wrong, &gate, now).is_err());
+        assert!(decode_state(wrong, &gate, now, PrivateOrderState::validate).is_err());
     }
 
     #[rstest::rstest]
     #[case(2, 19, true)]
     #[case(2, 9, false)]
     #[case(1, 19, false)]
+    #[case(1, 9, false)]
+    #[case(1, 24, false)]
     #[case(2, 24, false)]
     fn sandbox_market_trade_time_has_bounded_exchange_lag(
         #[case] order_type: i32,
@@ -1151,36 +1184,43 @@ mod tests {
         let mut gate = Gate::new("a".into());
         let received = 23_000_000_000_u64.into();
         gate.accept(ack(), received).unwrap();
-        let state = decode_state(
-            wire::OrderState {
-                order_id: "venue".into(),
-                request_id: Some("request".into()),
-                created_at: Some(ts(20)),
-                status: 1,
-                lot_size: 1,
-                direction: 1,
-                time_in_force: 1,
-                order_type,
-                account_id: "a".into(),
-                requested: 1,
-                executed: 1,
-                left: Some(0),
-                cancelled: Some(0),
-                completion_time: Some(ts(21)),
-                instrument_uid: "uid".into(),
-                trades: vec![wire::Trade {
-                    time: Some(ts(trade_time)),
-                    price: Some(wire::Quotation {
-                        units: 215,
-                        nano: 220_000_000,
-                    }),
-                    quantity: 1,
-                    trade_id: "trade".into(),
-                }],
-            },
+        let row = wire::OrderState {
+            order_id: "venue".into(),
+            request_id: Some("request".into()),
+            created_at: Some(ts(20)),
+            status: 1,
+            lot_size: 1,
+            direction: 1,
+            time_in_force: 1,
+            order_type,
+            account_id: "a".into(),
+            requested: 1,
+            executed: 1,
+            left: Some(0),
+            cancelled: Some(0),
+            completion_time: Some(ts(21)),
+            instrument_uid: "uid".into(),
+            trades: vec![wire::Trade {
+                time: Some(ts(trade_time)),
+                price: Some(wire::Quotation {
+                    units: 215,
+                    nano: 220_000_000,
+                }),
+                quantity: 1,
+                trade_id: "trade".into(),
+            }],
+        };
+        let candidate = decode_state(
+            row.clone(),
             &gate,
             received,
+            PrivateOrderState::validate_journal_candidate,
         );
+        assert_eq!(
+            candidate.is_ok(),
+            expected || (order_type == 1 && trade_time == 19)
+        );
+        let state = decode_state(row, &gate, received, PrivateOrderState::validate);
         assert_eq!(state.is_ok(), expected);
     }
 

@@ -371,7 +371,7 @@ impl SandboxOrderClient {
                 .verify_delayed_production_acknowledgement(instruments, max_pages)
                 .await;
         }
-        let Some(review) = self.journal.delayed_market_acknowledgement_review()? else {
+        let Some(review) = self.journal.delayed_sandbox_acknowledgement_review()? else {
             return Ok(());
         };
         let order = &review.original_order;
@@ -381,7 +381,7 @@ impl SandboxOrderClient {
                 i.manifest.mapping.instrument == order.instrument()
                     && i.manifest.mapping.uid == order.uid()
             })
-            .context("missing verified market execution instrument")?;
+            .context("missing verified sandbox execution instrument")?;
         let read = || async {
             let raw = self.client.order_state(order.query_body()).await?;
             let observation = BrokerOrderObservation::decode(order, raw, now())?;
@@ -400,10 +400,10 @@ impl SandboxOrderClient {
         let (second, repeated) = read().await?;
         anyhow::ensure!(
             costs == repeated,
-            "market execution costs changed during recheck"
+            "sandbox execution costs changed during recheck"
         );
         self.journal
-            .retain_rechecked_market_acknowledgement([first, second], costs)
+            .retain_rechecked_sandbox_acknowledgement([first, second], costs)
     }
 
     async fn verify_delayed_production_acknowledgement(
@@ -703,7 +703,7 @@ impl SandboxOrderClient {
         &mut self,
         stream: &mut crate::private_stream::PrivateOrderStream,
     ) -> anyhow::Result<crate::private_stream::PrivateOrderState> {
-        let state = stream.next_state().await?;
+        let state = stream.next_journal_state().await?;
         if let Err(e) = self.journal.observe_private_state(state.clone()) {
             stream.invalidate();
             return Err(e);
@@ -2518,13 +2518,13 @@ impl SandboxOrderClient {
                     .is_some_and(|stage| *stage == &cost.stage)),
                 "retained cost stage mismatch"
             );
+            self.journal.verify_private_spot_stages(
+                request_id,
+                &stages,
+                verified,
+                Some(matched),
+            )?;
             return crate::reports::fill_reports(account, order, obs, matched);
-        }
-        let private = self.journal.private_trades_for(request_id)?;
-        // Historic orders may predate private capture. Where private evidence
-        // exists, require complete agreement, never ignore a conflicting prefix.
-        if !private.is_empty() {
-            crate::reports::verify_private_spot(order, &stages, &private, verified)?;
         }
         let matched = crate::reconciliation::terminal_costs(
             &self.client,
@@ -2535,6 +2535,8 @@ impl SandboxOrderClient {
             max_pages,
         )
         .await?;
+        self.journal
+            .verify_private_spot_stages(request_id, &stages, verified, Some(&matched))?;
         let reports = crate::reports::fill_reports(account, order, obs, &matched)?;
         self.journal.retain_costs(request_id, matched)?;
         Ok(reports)

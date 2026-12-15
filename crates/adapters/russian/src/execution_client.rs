@@ -1329,10 +1329,9 @@ impl ExecutionClient for TBankReconciliationClient {
         let inner = Arc::downgrade(&self.inner);
 
         Some(Box::new(move |cache, order| {
-            let Some(parent) = order.parent_order_id() else {
-                return true;
-            };
-
+            // Keep the original stop and its sibling in the emulator while a
+            // private stream is reconciling or another command owns the client.
+            // Submission checks the generation again after release.
             if !startup.load(Ordering::Acquire)
                 || !health.borrow().is_healthy()
                 || !tasks
@@ -1351,7 +1350,14 @@ impl ExecutionClient for TBankReconciliationClient {
                 return false;
             };
             cash.as_ref().is_some_and(|cut| {
-                cut.allows_exit(owner.journal(), cache, account, trader, client, parent)
+                cut.allows_release(
+                    owner.journal(),
+                    cache,
+                    account,
+                    trader,
+                    client,
+                    order.parent_order_id(),
+                )
             })
         }))
     }

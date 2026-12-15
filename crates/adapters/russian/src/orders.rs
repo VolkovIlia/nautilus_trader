@@ -1965,7 +1965,7 @@ pub(crate) mod tests {
     fn sandbox_release_check_follows_client_registration(#[case] default_client: bool) {
         use nautilus_common::{cache::CacheView, factories::ExecutionClientFactory};
         use nautilus_execution::engine::ExecutionEngine;
-        use nautilus_model::identifiers::{ClientOrderId, TraderId};
+        use nautilus_model::identifiers::{ClientOrderId, OrderListId, TraderId};
 
         use crate::execution_client::{
             TBankReconciliationConfig, TBankSandboxExecutionConfig, TBankSandboxExecutionFactory,
@@ -1987,6 +1987,25 @@ pub(crate) mod tests {
             .emulation_trigger(TriggerType::BidAsk)
             .parent_order_id(ClientOrderId::from("ENTRY"))
             .reduce_only(true)
+            .build();
+        let stop = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(terms.instrument)
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("101.00"))
+            .quantity(Quantity::from(20))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        let oco = OrderTestBuilder::new(OrderType::StopLimit)
+            .instrument_id(terms.instrument)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(20))
+            .price(Price::from("101.25"))
+            .trigger_price(Price::from("101.00"))
+            .time_in_force(TimeInForce::Day)
+            .emulation_trigger(TriggerType::BidAsk)
+            .order_list_id(OrderListId::from("OL-1"))
+            .contingency_type(ContingencyType::Oco)
+            .linked_order_ids(vec![ClientOrderId::from("OTHER-LEG")])
             .build();
         let adapter = TBankSandboxExecutionFactory
             .create(
@@ -2014,6 +2033,18 @@ pub(crate) mod tests {
             assert!(!cache.borrow().can_release_order(None, &order));
         } else {
             engine.register_client(adapter).unwrap();
+        }
+
+        for pending in [&stop, &oco] {
+            assert!(!cache.borrow().can_release_order(Some(client), pending));
+            if default_client {
+                assert!(!cache.borrow().can_release_order(None, pending));
+            }
+            assert!(
+                cache
+                    .borrow()
+                    .can_release_order(Some(ClientId::from("OTHER")), pending)
+            );
         }
         assert!(!cache.borrow().can_release_order(Some(client), &order));
         assert!(
@@ -2361,7 +2392,14 @@ pub(crate) mod tests {
             crate::recovery::reported_rub_balance(&cache.account(&account).unwrap()).unwrap();
         let pending = CashCut::capture(journal, initial);
         let ready = |cut: &CashCut, journal: &OrderJournal, cache: &Cache| {
-            cut.allows_exit(journal, cache, account, parent.trader_id(), client, id)
+            cut.allows_release(
+                journal,
+                cache,
+                account,
+                parent.trader_id(),
+                client,
+                Some(id),
+            )
         };
         assert!(!ready(&pending, journal, cache));
         let rub = Currency::RUB();
@@ -2410,6 +2448,7 @@ pub(crate) mod tests {
         let balance = AccountBalance::new_checked(cash, Money::zero(rub), cash).unwrap();
         let settled = CashCut::capture(journal, balance);
         assert!(!ready(&settled, journal, cache));
+        assert!(!settled.allows_release(journal, cache, account, parent.trader_id(), client, None));
         let event = crate::recovery::cash_refresh_event(
             &cache.account(&account).unwrap(),
             balance,
@@ -2626,13 +2665,13 @@ pub(crate) mod tests {
             cache.borrow_mut().set_order_release_check(
                 client,
                 Some(Box::new(move |cache, order| {
-                    cut.allows_exit(
+                    cut.allows_release(
                         &retained,
                         cache,
                         account,
                         order.trader_id(),
                         client,
-                        order.parent_order_id().unwrap(),
+                        Some(order.parent_order_id().unwrap()),
                     )
                 })),
             );
@@ -2653,13 +2692,21 @@ pub(crate) mod tests {
                 .borrow_mut()
                 .update_account_state(&account_event)
                 .unwrap();
-            assert!(!cut.allows_exit(
+            assert!(cut.allows_release(
+                &journal,
+                &cache.borrow(),
+                account,
+                parent.trader_id(),
+                client,
+                None
+            ));
+            assert!(!cut.allows_release(
                 &journal,
                 &cache.borrow(),
                 account,
                 parent.trader_id(),
                 ClientId::from("OTHER"),
-                parent.client_order_id()
+                Some(parent.client_order_id())
             ));
             emulator.on_quote_tick(quote("100.00"));
             assert_eq!(execution.get_messages().len(), 1);

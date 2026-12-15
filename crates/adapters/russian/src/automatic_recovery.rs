@@ -122,23 +122,27 @@ impl CashCut {
     }
 
     // A terminal order event can precede both commission settlement and the
-    // account event. Keep the exit local until the same cut is visible in cache.
-    pub(crate) fn allows_exit(
+    // account event. Keep stops local until the same cut is visible in cache.
+    pub(crate) fn allows_release(
         &self,
         journal: &OrderJournal,
         cache: &Cache,
         account: AccountId,
         trader: TraderId,
         client: ClientId,
-        parent: ClientOrderId,
+        parent: Option<ClientOrderId>,
     ) -> bool {
-        let Some(request) = journal.request_for_client(parent) else {
-            return false;
-        };
+        if let Some(parent) = parent {
+            let Some(request) = journal.request_for_client(parent) else {
+                return false;
+            };
+
+            if !self.requests.contains(&request) || journal.matched_costs(request).is_none() {
+                return false;
+            }
+        }
 
         if !self.pending.is_empty()
-            || !self.requests.contains(&request)
-            || journal.matched_costs(request).is_none()
             || !journal.pending().is_empty()
             || self.requests != journal.requests()
             || !self.balance.locked.as_decimal().is_zero()

@@ -20,7 +20,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
 | Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) reports equity, PnL and clean and accrued bond values for scheduled and broker accounts.                                                    | Confirm multi-issue broker valuations and coupon attribution. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                                  |
 | Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) uses the same class and frozen signal settings for replay, paper and broker nodes.                                        | Verify broker execution with open orders and positions across restart in each environment.                                                                                                               |
-| OrderEmulator      | [Native release checks](src/orders.rs) cover local OCO pairs, [cash brackets](src/bracket.rs), partial OTO recovery, stops and risk denial.                                               | Prove local OCO and bracket acceptance and restart against sandbox. Production contingent orders, OUO and broker-side lists remain unsupported.                                                          |
+| OrderEmulator      | [Native release checks](src/orders.rs) cover local OCO pairs, [cash brackets](src/bracket.rs), partial OTO recovery, stops and risk denial.                                               | Verify sandbox bracket execution and restart with a working broker leg. Production contingent orders, OUO and broker-side lists remain unsupported.                                                      |
 | LiveNode           | Native data and execution factories are registered for Rust and Python. Production requires live mode, risk checks and startup reconciliation.                                            | Verify long-running operation on the candidate build, resubscription, shared persistent state and account recovery under real failure conditions.                                                        |
 
 ## Native data configuration
@@ -1167,8 +1167,39 @@ a released order at the broker until reconciliation.
 
 Rust tests restore held legs from events and exercise partial fills,
 conflicting links and simultaneous triggers. The backtest crosses the
-triggers on successive quotes and in a single gap. Broker acceptance and restart with a live
-leg are still unverified. Production rejects these pairs.
+triggers on successive quotes and in a single gap. The OBLG sandbox run
+confirmed one released DAY limit, a fill and local sibling cancellation.
+Restart with a working broker leg remains unverified. Production rejects
+these pairs.
+
+The sandbox cash client holds local stops while startup reconciliation,
+a private stream outage, a pending account update or another command
+prevents submission. The emulator checks the trigger again on the next
+price update. A transient crossing can disappear before the client
+becomes ready. For a subsequent direct order, wait for the reported
+balance and position to reflect the fill and fees. A fill callback
+can precede the broker balance update.
+
+A sandbox DAY limit can execute before its private NEW acknowledgement
+arrives. The journal keeps the fill when the request, account and venue
+order match a single complete allocation confirmed by Operations. This
+requires matching commission and execution time, with the creation time
+between order preparation and execution. If a previous version recorded
+this acknowledgement as a conflict, reconnect with the same journal and
+cache. Recovery checks order state and costs twice before appending the
+verification record. Different fees, stages or order dates keep the
+account blocked. This recovery does not cover partial or multi-stage fills.
+
+For a single full sandbox fill, Operations may use the venue order ID
+as the trade ID while the private stream provides a different trade ID.
+Native fill reports and execution facts use the retained allocation ID.
+The journal preserves the private ID and checks instrument, side, quantity,
+price and time against that allocation. Missing cost evidence or mismatched
+execution details prevent this mapping. For an immediate sandbox DAY limit
+fill, the private completion message can carry a creation timestamp later
+than the execution. The raw stream remains strict. Only journal ingestion
+can match this message within the broker clock bound against an already
+confirmed allocation. The journal preserves both timestamps.
 
 ### Cash brackets in sandbox
 

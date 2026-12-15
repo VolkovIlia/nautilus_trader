@@ -914,6 +914,35 @@ impl OrderJournal {
         self.observe(obs)
     }
 
+    pub(crate) fn verify_private_spot_stages(
+        &self,
+        request: UUID4,
+        stages: &[BrokerFillStage],
+        verified: &crate::provider::VerifiedInstrument,
+        matched: Option<&MatchedCosts>,
+    ) -> anyhow::Result<()> {
+        let mut private = self.private_trades_for(request)?;
+        if private.is_empty() {
+            return Ok(());
+        }
+        let entry = self.entries.get(&request).context("unknown spot request")?;
+        // Compare using the Operations identity only for the proven sandbox
+        // alias. The journal keeps the original private ID and timestamp.
+        if self.production_instrument.is_none()
+            && let ([trade], [stage], Some(costs), Some(observation)) = (
+                private.as_mut_slice(),
+                stages,
+                matched,
+                entry.latest.as_ref(),
+            )
+            && self.matches_operation_trade_alias(entry, observation, costs, trade)
+            && costs.costs.first().is_some_and(|cost| stage == &cost.stage)
+        {
+            trade.trade_id.clone_from(&stage.trade_id);
+        }
+        crate::reports::verify_private_spot(&entry.order, stages, &private, verified)
+    }
+
     pub(crate) fn spot_execution_facts(
         &self,
         account: AccountId,
@@ -925,10 +954,12 @@ impl OrderJournal {
             .latest(request_id)
             .context("missing retained observation")?;
         let stages = self.complete_execution_prefix(request_id)?;
-        let private = self.private_trades_for(request_id)?;
-        if !private.is_empty() {
-            crate::reports::verify_private_spot(order, &stages, &private, verified)?;
-        }
+        self.verify_private_spot_stages(
+            request_id,
+            &stages,
+            verified,
+            self.matched_costs(request_id),
+        )?;
         crate::reports::execution_fill_facts(
             account,
             order,
@@ -1461,7 +1492,36 @@ impl OrderJournal {
         Ok(false)
     }
 
-    fn is_confirmed_market_stream_observation(&self, state: &PrivateOrderState) -> bool {
+    // A crossing sandbox DAY limit can get the same sparse REST fill as a
+    // market order. Only accept the single allocation proved by Operations,
+    // with an exact fill clock, fee and venue identity. Never apply this to
+    // production, partial fills or multi-stage executions.
+    fn has_sandbox_day_allocation(
+        &self,
+        entry: &Entry,
+        observation: &BrokerOrderObservation,
+        matched: &MatchedCosts,
+    ) -> bool {
+        use crate::orders::{BrokerOrderStatus, OrderInstruction, PriceUnit};
+
+        let [cost] = matched.costs.as_slice() else {
+            return false;
+        };
+        self.production_instrument.is_none()
+            && entry.order.instruction() == OrderInstruction::LimitDay
+            && entry.order.price_unit() == PriceUnit::Currency
+            && observation.status == BrokerOrderStatus::Filled
+            && observation.lots_executed == entry.order.lots()
+            && observation.order_date == Some(cost.stage.execution_at)
+            && observation.actual_commission == Some(cost.commission)
+            && cost.stage.lots == entry.order.lots()
+            && cost.stage.trade_id == observation.venue_order_id
+            && matched.operation_id == observation.venue_order_id
+            && entry.stages.len() == 1
+            && entry.stages.get(&cost.stage.trade_id) == Some(&cost.stage)
+    }
+
+    fn is_confirmed_operation_stream_observation(&self, state: &PrivateOrderState) -> bool {
         use crate::orders::{BrokerOrderStatus, OrderInstruction};
 
         let Some(request) = self.request_for_venue(&state.venue_order_id) else {
@@ -1481,10 +1541,22 @@ impl OrderJournal {
         };
 
         if entry.order.instruction() != OrderInstruction::Market
-            || state.request_id.as_deref() != Some(request.as_str())
+            && !(self.has_sandbox_day_allocation(entry, latest, costs)
+                && !state.provisional
+                && (state.status != BrokerOrderStatus::New || state.completion_at.is_none())
+                && state.created_at.is_some_and(|at| {
+                    at >= entry.order.prepared_at()
+                        && (state.status == BrokerOrderStatus::Filled
+                            || at <= cost.stage.execution_at)
+                }))
+        {
+            return false;
+        }
+
+        if state.request_id.as_deref() != Some(request.as_str())
             || state.account != self.account
             || state.matches_order(&entry.order).is_err()
-            || state.validate().is_err()
+            || state.validate_journal_candidate().is_err()
             || latest.status != BrokerOrderStatus::Filled
             || latest.lots_executed != entry.order.lots()
             || cost.stage.lots != entry.order.lots()
@@ -1504,13 +1576,14 @@ impl OrderJournal {
             // order ID and truncate its timestamp to microseconds. Preserve an
             // equivalent stream fact without issuing a second fill under an alias.
             (BrokerOrderStatus::Filled, [trade]) => {
-                Self::matches_operation_trade_alias(entry, latest, costs, trade)
+                self.matches_operation_trade_alias(entry, latest, costs, trade)
             }
             _ => false,
         }
     }
 
     fn matches_operation_trade_alias(
+        &self,
         entry: &Entry,
         observation: &BrokerOrderObservation,
         matched: &MatchedCosts,
@@ -1522,7 +1595,8 @@ impl OrderJournal {
             return false;
         };
         let lots = entry.order.lots();
-        entry.order.instruction() == OrderInstruction::Market
+        (entry.order.instruction() == OrderInstruction::Market
+            || self.has_sandbox_day_allocation(entry, observation, matched))
             && observation.status == BrokerOrderStatus::Filled
             && observation.lots_executed == lots
             && cost.stage.lots == lots
@@ -1538,19 +1612,19 @@ impl OrderJournal {
             && execution_time_matches(trade.execution_at, cost.stage.execution_at)
     }
 
-    pub(crate) fn delayed_market_acknowledgement_review(
+    pub(crate) fn delayed_sandbox_acknowledgement_review(
         &self,
     ) -> anyhow::Result<Option<ExecutionConflictReview>> {
         if let Some(ExecutionConflictEvidence::PrivateState(state)) =
             self.execution_conflict.as_ref()
-            && self.is_confirmed_market_stream_observation(state)
+            && self.is_confirmed_operation_stream_observation(state)
         {
             return self.execution_conflict_review();
         }
         Ok(None)
     }
 
-    pub(crate) fn retain_rechecked_market_acknowledgement(
+    pub(crate) fn retain_rechecked_sandbox_acknowledgement(
         &mut self,
         observations: [BrokerOrderObservation; 2],
         matched: MatchedCosts,
@@ -1599,7 +1673,7 @@ impl OrderJournal {
     }
 
     fn is_obsolete_private_state(&self, state: &PrivateOrderState) -> bool {
-        self.is_confirmed_market_stream_observation(state)
+        self.is_confirmed_operation_stream_observation(state)
             || self.is_delayed_production_acknowledgement(state)
     }
 
@@ -2083,7 +2157,7 @@ impl OrderJournal {
                     .context("private trades lack matched costs")?;
 
                 if let [trade] = trades.as_slice()
-                    && Self::matches_operation_trade_alias(entry, obs, costs, trade)
+                    && self.matches_operation_trade_alias(entry, obs, costs, trade)
                 {
                     continue;
                 }
@@ -2533,23 +2607,32 @@ impl OrderJournal {
                 matched,
             } => {
                 let review = self
-                    .delayed_market_acknowledgement_review()?
-                    .context("missing delayed market acknowledgement to recheck")?;
+                    .delayed_sandbox_acknowledgement_review()?
+                    .context("missing delayed sandbox acknowledgement to recheck")?;
                 let [first, second] = observations.as_ref();
                 for observation in [first, second] {
                     observation.validate_retained(&review.original_order)?;
                     observation.follows(&review.retained_observation)?;
+                    if review.original_order.instruction()
+                        == crate::orders::OrderInstruction::LimitDay
+                    {
+                        anyhow::ensure!(
+                            observation.stages.is_empty()
+                                || observation.stages == review.retained_stages,
+                            "sandbox DAY limit execution changed during recheck"
+                        );
+                    }
                     anyhow::ensure!(
                         observation.order_date == review.retained_observation.order_date
                             && observation.actual_commission
                                 == review.retained_observation.actual_commission,
-                        "terminal market order date or costs changed"
+                        "terminal sandbox order date or costs changed"
                     );
                 }
                 second.follows(first)?;
                 anyhow::ensure!(
                     review.retained_costs.as_ref() == Some(matched),
-                    "independent market cost evidence differs from retained execution"
+                    "independent sandbox cost evidence differs from retained execution"
                 );
             }
             Record::RecheckedProductionAcknowledgement {
@@ -2704,7 +2787,6 @@ impl OrderJournal {
             }
             Record::PrivateState(state) => {
                 self.require_consistent_executions()?;
-                state.validate()?;
                 anyhow::ensure!(
                     state.account == self.account,
                     "private state account mismatch"
@@ -2724,6 +2806,7 @@ impl OrderJournal {
                     return Ok(());
                 }
 
+                state.validate()?;
                 if state.provisional {
                     let request = state
                         .request_id
@@ -3232,7 +3315,9 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn delayed_market_acknowledgement_keeps_confirmed_fill_and_fee() {
+    #[case::market(false)]
+    #[case::day_limit(true)]
+    fn delayed_sandbox_acknowledgement_keeps_confirmed_fill_and_fee(#[case] limit: bool) {
         use nautilus_model::{enums::OrderSide, financial::ExactMoney};
         use rust_decimal::Decimal;
 
@@ -3252,9 +3337,13 @@ mod tests {
             &instrument,
             &terms,
             OrderSide::Buy,
-            OrderInstruction::Market,
+            if limit {
+                OrderInstruction::LimitDay
+            } else {
+                OrderInstruction::Market
+            },
             Decimal::from(10),
-            None,
+            limit.then_some(Decimal::from(101)),
             12_u64.into(),
             5,
         )
@@ -3279,7 +3368,7 @@ mod tests {
             actual_commission: Some(fee),
             stages: vec![stage.clone()],
             observed_at: 15_u64.into(),
-            order_date: Some(13_u64.into()),
+            order_date: Some(if limit { 14_u64 } else { 13_u64 }.into()),
         };
         let matched = MatchedCosts {
             bond_cash: None,
@@ -3299,7 +3388,7 @@ mod tests {
             instrument_uid: order.uid().into(),
             side: OrderSide::Buy,
             status: BrokerOrderStatus::New,
-            order_type: 2,
+            order_type: if limit { 1 } else { 2 },
             time_in_force: 1,
             lot_size: 10,
             requested: 1,
@@ -3316,6 +3405,21 @@ mod tests {
         journal.admit_submit(order).unwrap();
         journal.observe(filled.clone()).unwrap();
         journal.retain_costs(request, matched.clone()).unwrap();
+
+        if limit {
+            for at in [11_u64, 15] {
+                let mut impossible = ack.clone();
+                impossible.created_at = Some(at.into());
+                assert!(!journal.is_confirmed_operation_stream_observation(&impossible));
+            }
+            let mut completed = ack.clone();
+            completed.completion_at = Some(14.into());
+            assert!(!journal.is_confirmed_operation_stream_observation(&completed));
+            let mut other = completed;
+            other.completion_at = None;
+            other.request_id = Some(UUID4::new().to_string());
+            assert!(!journal.is_confirmed_operation_stream_observation(&other));
+        }
         journal.observe_private_state(ack.clone()).unwrap();
         assert!(journal.private_state("venue").is_none());
         assert_eq!(journal.latest(request), Some(&filled));
@@ -3333,11 +3437,23 @@ mod tests {
             trades: vec![trade.clone()],
             ..ack.clone()
         };
-        assert!(journal.is_confirmed_market_stream_observation(&confirmation));
+        assert!(journal.is_confirmed_operation_stream_observation(&confirmation));
         let mut wrong_price = confirmation.clone();
         wrong_price.trades[0].quote_nanos += 1;
-        assert!(!journal.is_confirmed_market_stream_observation(&wrong_price));
-        journal.observe_private_state(confirmation).unwrap();
+        assert!(!journal.is_confirmed_operation_stream_observation(&wrong_price));
+
+        if limit {
+            let mut late_creation = confirmation;
+            late_creation.created_at = Some(15.into());
+            assert!(late_creation.validate().is_err());
+            assert!(late_creation.validate_journal_candidate().is_ok());
+            let mut invalid = late_creation.clone();
+            invalid.trades[0].quote_nanos += 1;
+            assert!(journal.observe_private_state(invalid).is_err());
+            journal.observe_private_state(late_creation).unwrap();
+        } else {
+            journal.observe_private_state(confirmation).unwrap();
+        }
         journal
             .observe_private(PrivateTradeBatch {
                 session: UUID4::new(),
@@ -3369,7 +3485,7 @@ mod tests {
         let mut journal = OrderJournal::reopen(&path, "account").unwrap();
         assert!(
             journal
-                .delayed_market_acknowledgement_review()
+                .delayed_sandbox_acknowledgement_review()
                 .unwrap()
                 .is_some()
         );
@@ -3381,15 +3497,29 @@ mod tests {
             observed_at: 19_u64.into(),
             ..next.clone()
         };
+
+        if limit {
+            let mut changed = repeated.clone();
+            changed.stages[0].trade_id = "unrelated".to_owned();
+            assert!(
+                journal
+                    .retain_rechecked_sandbox_acknowledgement(
+                        [next.clone(), changed],
+                        matched.clone()
+                    )
+                    .is_err()
+            );
+            assert!(journal.require_consistent_executions().is_err());
+        }
         let mut wrong = matched.clone();
         wrong.costs[0].commission.amount_nanos += 1;
         assert!(
             journal
-                .retain_rechecked_market_acknowledgement([next.clone(), repeated.clone()], wrong)
+                .retain_rechecked_sandbox_acknowledgement([next.clone(), repeated.clone()], wrong)
                 .is_err()
         );
         journal
-            .retain_rechecked_market_acknowledgement([next, repeated], matched.clone())
+            .retain_rechecked_sandbox_acknowledgement([next, repeated], matched.clone())
             .unwrap();
         drop(journal);
 
@@ -3397,6 +3527,21 @@ mod tests {
         assert!(journal.require_consistent_executions().is_ok());
         assert_eq!(journal.latest(request), Some(&filled));
         assert_eq!(journal.matched_costs(request), Some(&matched));
+        let facts = journal
+            .spot_execution_facts(journal.report_account().unwrap(), request, &instrument)
+            .unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].trade_id.as_str(), "venue");
+        assert_eq!(
+            journal.private_trades_for(request).unwrap()[0].trade_id,
+            "exchange-trade"
+        );
+        let stages = journal.complete_execution_prefix(request).unwrap();
+        assert!(
+            journal
+                .verify_private_spot_stages(request, &stages, &instrument, None)
+                .is_err()
+        );
     }
 
     #[rstest::rstest]
