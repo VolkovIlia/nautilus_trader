@@ -659,14 +659,27 @@ and actual coupon posting remain open.
 
 ### Working limits across instruments
 
-Use the usual strategy order API for independent DAY limits on distinct
-instruments in one T-Bank cash account. Sandbox supports shares and funds.
-Production requires explicit [order and exposure limits](README.md#production-cash-admission)
+Use the usual strategy order API for independent DAY limits in one T-Bank
+cash account. The sandbox supports shares and funds. Multiple limits on
+one security must belong to the same strategy and side, use the same
+broker UID and lot size, and have distinct client and request IDs.
+The client requires the opening REST history and checks the retained orders
+against the native cache. An explicit NETTING entry can share the same
+flat position route with other confirmed buys. A targeted reduction
+requires exclusive use of the security.
+
+Production requires distinct instruments and explicit
+[order and exposure limits](README.md#production-cash-admission)
 for more than one working order. The production bond restrictions still apply.
+
 Submit sequentially.
 Wait for acceptance and the reported account refresh before adding another
 order. The execution client serializes submissions. It does not queue a
-burst of commands or submit an atomic list.
+burst of commands or submit an atomic list. A status query for a matching
+local order awaiting admission or broker acknowledgement shares the
+submission worker's initial status read. A pending change or cancellation
+can cover a query only for the same native command and venue order ID.
+Once the worker exits, queries require a retained request as usual.
 
 The recovery timer, native account query and restart reconciliation verify each retained request,
 its venue identity, execution facts, positions and wallet. The account
@@ -929,9 +942,11 @@ whether trading is currently suspended.
 ## Exchange sessions
 
 Trade, index and status streams, REST last prices, REST order books,
-streaming depth snapshots and private stream heartbeats wait up to 250 ms
-for the local clock to reach the broker timestamp. They preserve exchange time and record local initialization
-after the wait. Larger leads fail the request or stream. Cancel replies use
+streaming depth snapshots, private order states, trade batches and stream
+heartbeats wait up to 250 ms for the local clock to reach the broker
+timestamp. A private order state uses the latest of its creation, trade
+and completion timestamps. The streams preserve exchange time and record
+local receipt after the wait. Inconsistent event sequences still fail. Larger leads fail the request or stream. Cancel replies use
 the same time bound before recording the acknowledgement. An uncertain
 reply requires a status query on the original order.
 

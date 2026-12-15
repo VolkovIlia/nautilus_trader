@@ -31,7 +31,19 @@ use crate::{execution::SandboxOrderClient, order_journal::OrderJournal};
 /// Cover the interval between accepting a task and writing its durable
 /// intent. A duplicate must never refuse a command queued by another task.
 #[derive(Debug, Default)]
-pub(crate) struct Dispatches(RefCell<HashMap<UUID4, Weak<()>>>);
+pub(crate) struct Dispatches(RefCell<HashMap<UUID4, (Weak<()>, Request)>>);
+
+impl Dispatches {
+    // Match the exact pending native command, including the original venue
+    // order ID. Never let a queued task for a peer hide a status query.
+    pub(crate) fn covers_query(&self, account: AccountId, order: &OrderAny) -> bool {
+        self.0.borrow().values().any(|(lease, request)| {
+            lease.strong_count() > 0
+                && order.status() == request.kind
+                && request.matches(account, order)
+        })
+    }
+}
 
 pub(crate) struct CommandScope<'a> {
     pub client: ClientId,
@@ -43,7 +55,7 @@ pub(crate) struct CommandScope<'a> {
     pub dispatches: &'a Dispatches,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Request {
     kind: OrderStatus,
     id: UUID4,
@@ -248,14 +260,14 @@ impl CommandScope<'_> {
         {
             let cache = self.cache.try_borrow()?;
             let mut active = self.dispatches.0.borrow_mut();
-            active.retain(|_, token| token.strong_count() > 0);
+            active.retain(|_, (token, _)| token.strong_count() > 0);
 
             for request in requests {
                 if active.contains_key(&request.id) {
                     duplicate = true;
                     continue;
                 }
-                active.insert(request.id, Arc::downgrade(&lease));
+                active.insert(request.id, (Arc::downgrade(&lease), request));
 
                 if request.trader == self.trader
                     && request.client.is_none_or(|id| id == self.client)
@@ -549,6 +561,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        assert!(!scope.dispatches.covers_query(scope.account, &order));
         let guard = owner.lock().await;
         assert!(
             scope
@@ -579,7 +592,14 @@ mod tests {
         order.apply(event).unwrap();
         assert!(order.has_pending_command(OrderStatus::PendingUpdate, update.command_id));
         assert_eq!(order.status(), OrderStatus::PendingUpdate);
+        assert!(scope.dispatches.covers_query(scope.account, &order));
+        assert!(
+            !scope
+                .dispatches
+                .covers_query(AccountId::from("TBANK_SANDBOX-other"), &order)
+        );
         drop(queued);
+        assert!(!scope.dispatches.covers_query(scope.account, &order));
         assert!(
             scope
                 .run([Request::from(&update)], |_| anyhow::bail!("refused"))

@@ -2212,7 +2212,7 @@ impl OrderJournal {
             self.unconfirmed_replacement.is_none(),
             "concurrent cash admission unavailable"
         );
-        let mut instruments = HashSet::new();
+        let mut instruments = HashMap::new();
         let mut uids = HashSet::new();
 
         for &id in pending {
@@ -2229,12 +2229,44 @@ impl OrderJournal {
                         .is_none_or(|state| state.status == obs.status && state.executed == 0)
                     && !self.cancelled_targets.contains(&id)
                     && intent.instruction() == crate::orders::OrderInstruction::LimitDay
-                    && intent.release_submission().is_none()
-                    && instruments.insert(intent.instrument())
-                    && uids.insert(intent.uid()),
-                "working orders must be independent unfilled DAY limits on distinct instruments"
+                    && intent.release_submission().is_none(),
+                "working orders must be independent unfilled DAY limits"
             );
+
+            if let Some(peer) = instruments.insert(intent.instrument(), intent) {
+                self.verify_cash_peer(peer, intent)?;
+            } else {
+                anyhow::ensure!(
+                    uids.insert(intent.uid()),
+                    "working orders alias one broker UID"
+                );
+            }
         }
+        Ok(())
+    }
+
+    // Per-order broker and client IDs remain authoritative even when a
+    // sandbox cash account holds several limits on the same security.
+    pub(crate) fn verify_cash_peer(
+        &self,
+        peer: &PreparedOrder,
+        next: &PreparedOrder,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.production_instrument.is_none()
+                && self.rest_spot_baseline.is_some()
+                && peer.instrument() == next.instrument()
+                && peer.uid() == next.uid()
+                && peer.side() == next.side()
+                && peer.native_units(1)? == next.native_units(1)?
+                && peer.request_id() != next.request_id()
+                && peer.client_order_id() != next.client_order_id()
+                && [peer, next].iter().all(|order| order.instruction()
+                    == crate::orders::OrderInstruction::LimitDay
+                    && order.reduction.is_none()
+                    && order.release_submission().is_none()),
+            "incompatible working cash orders on the same instrument"
+        );
         Ok(())
     }
 

@@ -28,7 +28,7 @@ pub(crate) fn verify_netting_route(
     client: ClientId,
     account: AccountId,
     position_id: PositionId,
-    peers: &[OrderAny],
+    owns_peer: impl Fn(&OrderAny) -> bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         cached.is_reduce_only() == command.order_init.reduce_only
@@ -58,9 +58,7 @@ pub(crate) fn verify_netting_route(
                     && other.strategy_id() == command.strategy_id
                     && other.account_id() == Some(account)
                     && other.contingency_type().is_none()
-                    && peers
-                        .iter()
-                        .any(|peer| peer.client_order_id() == other.client_order_id()))),
+                    && owns_peer(other))),
         "position has another working order"
     );
 
@@ -122,7 +120,26 @@ pub(crate) fn resolve_cash_order(
                 scoped && account.get_issuers_id() == journal.account(),
                 "cash order NETTING routing mismatch"
             );
-            verify_netting_route(command, cached, cache, client, account, position_id, &[])?;
+            // The execution client rechecks all pending requests, reservations
+            // and command states before dispatch. Only retained sandbox peers
+            // can share the explicit NETTING route during this earlier check.
+            verify_netting_route(
+                command,
+                cached,
+                cache,
+                client,
+                account,
+                position_id,
+                |peer| {
+                    environment == Environment::Sandbox
+                        && journal.rest_spot_baseline().is_some()
+                        && crate::recovery::standalone_day_limit(peer)
+                        && journal
+                            .request_for_client(peer.client_order_id())
+                            .and_then(|id| journal.latest(id))
+                            .is_some_and(|obs| obs.status == orders::BrokerOrderStatus::New)
+                },
+            )?;
 
             if command.order_init.order_side == OrderSide::Buy {
                 command.position_id = None;

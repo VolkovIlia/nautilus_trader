@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -452,6 +452,7 @@ pub struct TBankReconciliationClient {
     account: AccountId,
     inner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     tasks: Rc<TaskGroup>,
+    submission: RefCell<Weak<SubmitOrder>>,
     dispatches: Dispatches,
     private_tasks: TaskGroup,
     private_health: Rc<RefCell<crate::private_supervisor::PrivateHealth>>,
@@ -467,6 +468,35 @@ pub struct TBankReconciliationClient {
     recovery_timer: Option<String>,
     startup_verified: Arc<AtomicBool>,
     recovery_cash_cut: Arc<std::sync::Mutex<Option<crate::automatic_recovery::CashCut>>>,
+}
+
+// Until the broker acknowledges the request, the submission worker owns
+// both admission and the initial status read. Share that outcome with probes.
+// Its weak handle expires on every exit, including cancellation and errors.
+fn submission_covers_query(
+    pending: &Weak<SubmitOrder>,
+    account: AccountId,
+    query: &QueryOrder,
+    cached: &OrderAny,
+) -> bool {
+    pending.upgrade().is_some_and(|submit| {
+        query.venue_order_id.is_none()
+            && cached.venue_order_id().is_none()
+            && match cached.status() {
+                OrderStatus::Initialized | OrderStatus::Released => cached.account_id().is_none(),
+                OrderStatus::Submitted => cached.account_id() == Some(account),
+                _ => false,
+            }
+            && cached.init_id() == submit.order_init.event_id
+            && cached.client_order_id() == query.client_order_id
+            && cached.strategy_id() == query.strategy_id
+            && cached.instrument_id() == query.instrument_id
+            && cached.trader_id() == query.trader_id
+            && query.client_order_id == submit.client_order_id
+            && query.strategy_id == submit.strategy_id
+            && query.trader_id == submit.trader_id
+            && query.instrument_id == submit.instrument_id
+    })
 }
 
 pub(crate) fn cancel_all_targets(
@@ -605,6 +635,7 @@ impl TBankReconciliationClient {
             account,
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
             tasks: Rc::new(TaskGroup::new()),
+            submission: RefCell::default(),
             dispatches: Dispatches::default(),
             private_tasks: TaskGroup::new(),
             private_health: Rc::default(),
@@ -1763,6 +1794,11 @@ impl ExecutionClient for TBankReconciliationClient {
         let financial_source = self
             .financial_source
             .context("financial source unavailable")?;
+        let action = WorkingAction::Submit {
+            instrument: cmd.instrument_id,
+            strategy: cmd.strategy_id,
+            side: cmd.order_init.order_side,
+        };
         let bracket_entry = cmd.order_init.contingency_type == Some(ContingencyType::Oto);
         let (local_positions, prior_orders, local_cash, fee_evidence, admission, working) = {
             let owner = self
@@ -1829,7 +1865,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 mode.trader,
                 &prior_orders,
                 &self.instruments,
-                WorkingAction::Submit(cmd.instrument_id),
+                action,
             )?;
 
             if working.is_empty() {
@@ -1838,6 +1874,14 @@ impl ExecutionClient for TBankReconciliationClient {
                 anyhow::ensure!(
                     admission.release_id.is_none() && crate::recovery::standalone_day_limit(&order),
                     "additional cash orders must be standalone DAY limits"
+                );
+                anyhow::ensure!(
+                    admission.reduction.is_none()
+                        || prior_orders
+                            .iter()
+                            .all(|(id, peer)| peer.instrument_id() != cmd.instrument_id
+                                || !working.contains(&id.to_string())),
+                    "targeted reduction requires exclusive use of the instrument"
                 );
                 anyhow::ensure!(
                     self.recovery_cash_cut
@@ -1874,6 +1918,9 @@ impl ExecutionClient for TBankReconciliationClient {
         let inner = Arc::clone(&self.inner);
         let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
         let cancel = self.tasks.cancellation_token();
+        let cmd = Arc::new(cmd);
+        *self.submission.borrow_mut() = Arc::downgrade(&cmd);
+
         self.tasks.spawn(async move{
             let result=tokio::select!{
                 biased;
@@ -1888,7 +1935,7 @@ impl ExecutionClient for TBankReconciliationClient {
                         financial_source.verify_membership(owner.journal())?;
                         let check_working = |owner: &crate::execution::SandboxOrderClient| -> anyhow::Result<()> {
                             anyhow::ensure!(fee_evidence.working_limits(owner, account, trader, &prior_orders,
-                                &instruments, WorkingAction::Submit(cmd.instrument_id))? == working, "working inventory changed");
+                                &instruments, action)? == working, "working inventory changed");
                             Ok(())
                         };
                         check_working(&owner)?;
@@ -2152,6 +2199,43 @@ impl ExecutionClient for TBankReconciliationClient {
             cmd.params.is_none() && cmd.client_id.is_none_or(|id| id == self.id),
             "unsupported query parameters or client identity"
         );
+        let cached = if let Some(mode) = &self.sandbox {
+            let cache = mode.cache.try_borrow()?;
+            let order = cache.try_order_owned(&cmd.client_order_id)?;
+            anyhow::ensure!(
+                mode.trader == cmd.trader_id
+                    && order.trader_id() == mode.trader
+                    && order.strategy_id() == cmd.strategy_id
+                    && order.instrument_id() == cmd.instrument_id
+                    && cache.client_id(&cmd.client_order_id) == Some(&self.id),
+                "query cache identity mismatch"
+            );
+
+            if submission_covers_query(&self.submission.borrow(), self.account, &cmd, &order) {
+                log::debug!(
+                    "T-Bank query joined pending submission for {}",
+                    cmd.client_order_id
+                );
+                return Ok(());
+            }
+            anyhow::ensure!(
+                order.account_id() == Some(self.account),
+                "query account mismatch"
+            );
+
+            if cmd.venue_order_id == order.venue_order_id()
+                && self.dispatches.covers_query(self.account, &order)
+            {
+                log::debug!(
+                    "T-Bank query joined pending command for {}",
+                    cmd.client_order_id
+                );
+                return Ok(());
+            }
+            Some(order)
+        } else {
+            None
+        };
         anyhow::ensure!(self.tasks.len() < 4, "execution query capacity exhausted");
         // Validate scope on the core thread before starting an owned worker.
         let inner = self
@@ -2173,22 +2257,6 @@ impl ExecutionClient for TBankReconciliationClient {
             .find(|v| v.manifest.mapping.instrument == cmd.instrument_id)
             .context("missing verified instrument")?
             .clone();
-        let cached = if let Some(mode) = &self.sandbox {
-            let cache = mode.cache.try_borrow()?;
-            let order = cache.try_order_owned(&cmd.client_order_id)?;
-            anyhow::ensure!(
-                mode.trader == cmd.trader_id
-                    && order.trader_id() == mode.trader
-                    && order.strategy_id() == cmd.strategy_id
-                    && order.instrument_id() == cmd.instrument_id
-                    && order.account_id() == Some(self.account)
-                    && cache.client_id(&cmd.client_order_id) == Some(&self.id),
-                "query cache identity mismatch"
-            );
-            Some(order)
-        } else {
-            None
-        };
         drop(inner);
         let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
         let inner = Arc::clone(&self.inner);
@@ -3373,6 +3441,73 @@ mod tests {
         production_risk::CashPositionLimits,
         provider::tests::manifest,
     };
+
+    #[rstest]
+    fn only_a_live_matching_submission_covers_an_inflight_query(
+        #[values(false, true)] submitted: bool,
+    ) {
+        use nautilus_model::{
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::Quantity,
+        };
+
+        let mut order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(InstrumentId::from("TEST.MOEX"))
+            .quantity(Quantity::from(1))
+            .build();
+        let submit = Arc::new(SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            None,
+            None,
+            UUID4::new(),
+            1.into(),
+        ));
+        let pending = Arc::downgrade(&submit);
+        let query = QueryOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            None,
+            UUID4::new(),
+            2.into(),
+            None,
+            None,
+        );
+        let account = AccountId::from("TBANK_SANDBOX-account");
+
+        if submitted {
+            order
+                .apply(TestOrderEventStubs::submitted(&order, account))
+                .unwrap();
+            assert!(!submission_covers_query(
+                &pending,
+                AccountId::from("TBANK_SANDBOX-other"),
+                &query,
+                &order
+            ));
+        }
+        assert!(submission_covers_query(&pending, account, &query, &order));
+        let mut other = query.clone();
+        other.strategy_id = StrategyId::from("OTHER-001");
+        assert!(!submission_covers_query(&pending, account, &other, &order));
+        let mut venue = query.clone();
+        venue.venue_order_id = Some(VenueOrderId::from("V1"));
+        assert!(!submission_covers_query(&pending, account, &venue, &order));
+        let mut reused = (*submit).clone();
+        reused.order_init.event_id = UUID4::new();
+        let reused = Arc::new(reused);
+        assert!(!submission_covers_query(
+            &Arc::downgrade(&reused),
+            account,
+            &query,
+            &order
+        ));
+        drop(submit);
+        assert!(!submission_covers_query(&pending, account, &query, &order));
+    }
 
     #[rstest]
     fn broker_bars_use_verified_lots_and_preserve_order_scope() {

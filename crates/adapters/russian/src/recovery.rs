@@ -12,7 +12,7 @@ use nautilus_model::{
     enums::{AccountType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{AccountState, OrderEventAny, OrderFilled},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, TraderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
     },
     instruments::InstrumentAny,
     orders::{Order, OrderAny},
@@ -812,6 +812,7 @@ impl RecoveryFeeEvidence {
     ) -> anyhow::Result<()> {
         let journal = owner.journal();
         let mut ids: HashSet<_> = journal.requests().into_iter().collect();
+        let mut working = HashMap::new();
         journal.verify_private_recovery_inventory()?;
 
         for &(id, ref order) in snapshots {
@@ -827,6 +828,17 @@ impl RecoveryFeeEvidence {
             if obs.status.is_terminal() {
                 self.verify_order_applied(journal, account_id, trader, id, order)?;
             } else {
+                if let Some((peer, native)) = working.insert(intent.instrument(), (intent, order)) {
+                    journal.verify_cash_peer(peer, intent)?;
+                    anyhow::ensure!(
+                        order.strategy_id() == native.strategy_id()
+                            && standalone_day_limit(native)
+                            && standalone_day_limit(order)
+                            && !native.is_reduce_only()
+                            && !order.is_reduce_only(),
+                        "working cash orders must be independent limits from the same strategy"
+                    );
+                }
                 let report = order_report(account_id, intent, obs)?;
                 let instrument = verified
                     .iter()
@@ -890,17 +902,27 @@ impl RecoveryFeeEvidence {
         let journal = owner.journal();
         let pending = journal.pending();
         let update = match action {
-            WorkingAction::Submit(next) => {
+            WorkingAction::Submit {
+                instrument,
+                strategy,
+                side,
+            } => {
                 if pending.is_empty() {
                     self.verify_applied(journal, account, trader, snapshots)?;
                     return Ok(HashSet::new());
                 }
-                anyhow::ensure!(
-                    pending.iter().all(|id| journal
-                        .order(*id)
-                        .is_some_and(|order| order.instrument() != next)),
-                    "instrument already has a working order"
-                );
+
+                for (id, order) in snapshots {
+                    if pending.contains(id) && order.instrument_id() == instrument {
+                        anyhow::ensure!(
+                            owner.environment() == crate::tbank::Environment::Sandbox
+                                && journal.rest_spot_baseline().is_some()
+                                && order.strategy_id() == strategy
+                                && order.order_side() == side,
+                            "working order conflicts with the submitting strategy or side"
+                        );
+                    }
+                }
                 None
             }
             WorkingAction::Replace { target, command } => {
@@ -955,8 +977,15 @@ impl RecoveryFeeEvidence {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum WorkingAction {
-    Submit(InstrumentId),
-    Replace { target: UUID4, command: UUID4 },
+    Submit {
+        instrument: InstrumentId,
+        strategy: StrategyId,
+        side: OrderSide,
+    },
+    Replace {
+        target: UUID4,
+        command: UUID4,
+    },
 }
 
 pub(crate) fn standalone_day_limit(order: &OrderAny) -> bool {
@@ -1232,7 +1261,7 @@ fn verify_order_applied_with(
 pub(crate) mod tests {
     use nautilus_model::{
         enums::LiquiditySide,
-        identifiers::{ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
+        identifiers::{ClientOrderId, InstrumentId, OrderListId, StrategyId, VenueOrderId},
         types::{Currency, Price},
     };
 
@@ -1500,18 +1529,7 @@ pub(crate) mod tests {
             OrderJournal::create_scoped(path, "account", production.then_some(first)).unwrap();
 
         if production {
-            journal
-                .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
-                    bond_coupons: vec![],
-                    account: "account".into(),
-                    opened_at: 1.into(),
-                    as_of: 10.into(),
-                    cash_nanos: 5_000_000_000_000,
-                    positions: HashMap::new(),
-                    executions: vec![],
-                    orders: HashMap::new(),
-                })
-                .unwrap();
+            retain_cash_baseline(&mut journal);
             journal
                 .extend_production_scope(&HashSet::from([
                     first,
@@ -1579,6 +1597,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn working_pair(journal: &mut OrderJournal, acknowledged: bool) -> WorkingPair {
+        working_pair_on(journal, acknowledged, false)
+    }
+
+    pub(crate) fn working_pair_on(
+        journal: &mut OrderJournal,
+        acknowledged: bool,
+        same: bool,
+    ) -> WorkingPair {
         use nautilus_model::orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs};
         use rust_decimal::Decimal;
 
@@ -1591,11 +1617,13 @@ pub(crate) mod tests {
         let trader = TraderId::from("TRADER-001");
         let (first, _) = fixture();
         let (mut second, mut terms) = fixture();
-        terms.instrument = "SECOND.MOEX".parse().unwrap();
-        second.manifest.mapping.instrument = terms.instrument;
-        second.manifest.mapping.uid = "second-uid".into();
-        second.manifest.position_uid = "second-pos".into();
-        second.manifest.ticker = "SECOND".into();
+        if !same {
+            terms.instrument = "SECOND.MOEX".parse().unwrap();
+            second.manifest.mapping.instrument = terms.instrument;
+            second.manifest.mapping.uid = "second-uid".into();
+            second.manifest.position_uid = "second-pos".into();
+            second.manifest.ticker = "SECOND".into();
+        }
         let other = PreparedOrder::prepare(
             "account",
             UUID4::new(),
@@ -1665,12 +1693,90 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn retain_cash_baseline(journal: &mut OrderJournal) {
+        journal
+            .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                bond_coupons: vec![],
+                account: "account".into(),
+                opened_at: 1.into(),
+                as_of: 10.into(),
+                cash_nanos: 5_000_000_000_000,
+                positions: HashMap::new(),
+                executions: vec![],
+                orders: HashMap::new(),
+            })
+            .unwrap();
+    }
+
+    #[rstest::rstest]
+    fn same_security_cash_limits_restore_only_for_one_side_and_owner(
+        #[values(false, true)] baseline: bool,
+        #[values(false, true)] acknowledged: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        let account = working_account(false);
+        let mut journal = working_journal(&path, false);
+        if baseline {
+            retain_cash_baseline(&mut journal);
+        }
+        let pair = working_pair_on(&mut journal, acknowledged, true);
+        let first = &pair.snapshots[0].1;
+        let strategy = first.strategy_id();
+        drop(journal);
+        let owner = reopen_working(&path, false, strategy, 3);
+        let evidence = RecoveryFeeEvidence::capture(&pair.cache, account, &pair.snapshots).unwrap();
+        let check = |strategy, side| {
+            evidence.working_limits(
+                &owner,
+                account,
+                first.trader_id(),
+                &pair.snapshots,
+                &pair.instruments[..1],
+                WorkingAction::Submit {
+                    instrument: first.instrument_id(),
+                    strategy,
+                    side,
+                },
+            )
+        };
+        assert!(check(strategy, OrderSide::Sell).is_err());
+        assert!(check(StrategyId::from("OTHER-001"), OrderSide::Buy).is_err());
+        let result = check(strategy, OrderSide::Buy);
+        if baseline && acknowledged {
+            assert_eq!(result.unwrap().len(), 2);
+            assert_eq!(owner.journal().active_execution_venues().unwrap().len(), 2);
+
+            for index in 0..2 {
+                let mut linked = pair.snapshots.clone();
+                linked[index]
+                    .1
+                    .set_order_list_id(OrderListId::from("GROUP"));
+                assert!(
+                    evidence
+                        .verify_active_snapshots(
+                            &owner,
+                            account,
+                            first.trader_id(),
+                            &linked,
+                            &pair.instruments[..1],
+                            None
+                        )
+                        .is_err()
+                );
+            }
+        } else {
+            assert!(result.is_err());
+        }
+    }
+
     #[rstest::rstest]
     #[case::confirmed(true, false)]
     #[case::lost_ack(false, false)]
     #[case::pending_cancel(true, true)]
     fn working_limits_require_all_native_acceptances_after_restart(
         #[values(false, true)] production: bool,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
         #[case] acknowledged: bool,
         #[case] cancel: bool,
     ) {
@@ -1701,7 +1807,11 @@ pub(crate) mod tests {
                 trader,
                 orders,
                 &instruments,
-                WorkingAction::Submit(next),
+                WorkingAction::Submit {
+                    instrument: next,
+                    strategy: snapshots[0].1.strategy_id(),
+                    side,
+                },
             )
         };
         let next = "NEXT.MOEX".parse().unwrap();

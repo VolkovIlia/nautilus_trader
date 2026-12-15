@@ -1599,6 +1599,17 @@ impl SandboxOrderClient {
                 "cash admission requires a day limit order"
             );
         }
+
+        for id in self.journal.pending() {
+            let peer = self
+                .journal
+                .order(id)
+                .context("missing working cash order")?;
+
+            if peer.instrument() == order.instrument() || peer.uid() == order.uid() {
+                self.journal.verify_cash_peer(peer, &order)?;
+            }
+        }
         crate::risk::check_own_lots(&self.client, &order, terms.money.currency).await?;
         anyhow::ensure!(
             self.active_requests().await? == *working,
@@ -2797,7 +2808,7 @@ mod tests {
     #[case::peer_cancel(false, true)]
     #[case::lost_peer_ack(false, false)]
     fn concurrent_replacement_preserves_peer_across_reopen(
-        #[values(false, true)] production: bool,
+        #[values((false, false), (true, false), (false, true))] scope: (bool, bool),
         #[case] confirmed: bool,
         #[case] cancel: bool,
     ) {
@@ -2814,15 +2825,22 @@ mod tests {
             orders::{BrokerOrderStatus, tests::fixture},
             recovery::{
                 RecoveryFeeEvidence, WorkingAction,
-                tests::{reopen_working, working_account, working_journal, working_pair},
+                tests::{
+                    reopen_working, retain_cash_baseline, working_account, working_journal,
+                    working_pair_on,
+                },
             },
         };
+        let (production, same) = scope;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("peer.jsonl");
         let account = working_account(production);
         let mut journal = working_journal(&path, production);
         let anchor = journal.production_instrument();
-        let pair = working_pair(&mut journal, confirmed || cancel);
+        if same {
+            retain_cash_baseline(&mut journal);
+        }
+        let pair = working_pair_on(&mut journal, confirmed || cancel, same);
         let mut snapshots = pair.snapshots;
         let verified = pair.instruments;
         let target = snapshots[0].0;

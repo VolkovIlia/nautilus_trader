@@ -406,7 +406,19 @@ fn resolve_class_target(
         );
         return Ok(None);
     };
-    crate::bracket::verify_netting_route(command, cached, cache, client, account, target, peers)?;
+    crate::bracket::verify_netting_route(
+        command,
+        cached,
+        cache,
+        client,
+        account,
+        target,
+        |other| {
+            peers
+                .iter()
+                .any(|peer| peer.client_order_id() == other.client_order_id())
+        },
+    )?;
 
     if command.order_init.order_side == OrderSide::Buy {
         command.position_id = None;

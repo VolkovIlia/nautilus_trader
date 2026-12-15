@@ -501,8 +501,14 @@ impl PrivateTradeStream {
                     .map_err(|status| anyhow::anyhow!("private stream error: {:?}", status.code()))?
                     .context("private stream ended")?;
 
-                let received =
-                    stream_init_time(response.ping.as_ref().and_then(|ping| ping.time)).await?;
+                let received = stream_init_time(
+                    response
+                        .trades
+                        .as_ref()
+                        .and_then(|row| row.created_at)
+                        .or_else(|| response.ping.as_ref().and_then(|ping| ping.time)),
+                )
+                .await?;
 
                 if let Some(batch) = self.gate.accept(response, received)? {
                     return Ok::<_, anyhow::Error>(batch);
@@ -618,7 +624,10 @@ impl PrivateOrderState {
                 && self.completion_at.is_none_or(|at| at.as_u64() > 0
                     && self.created_at.is_none_or(|created| at >= created)
                     && at <= self.received_at),
-            "invalid private order timestamps"
+            "invalid private order timestamps: created={:?}, completed={:?}, received={}",
+            self.created_at,
+            self.completion_at,
+            self.received_at
         );
         anyhow::ensure!(
             !self.provisional
@@ -805,6 +814,22 @@ impl PrivateOrderState {
         );
         Ok(())
     }
+}
+
+// A state can carry trade times without a completion timestamp. Wait for
+// the latest event once, within the same bound as the stream heartbeat.
+// Validation still compares the original broker clocks against each other.
+async fn state_receipt_time(row: &wire::OrderState) -> anyhow::Result<UnixNanos> {
+    let mut latest = UnixNanos::default();
+    for time in row
+        .created_at
+        .into_iter()
+        .chain(row.completion_time)
+        .chain(row.trades.iter().filter_map(|trade| trade.time))
+    {
+        latest = latest.max(timestamp(time)?);
+    }
+    crate::common::receipt_time(latest).await
 }
 
 fn decode_state(
@@ -1003,7 +1028,6 @@ impl PrivateOrderStream {
                     .context("private order heartbeat timeout")?
                     .map_err(|s| anyhow::anyhow!("private order stream error: {:?}", s.code()))?
                     .context("private order stream ended")?;
-                let received = stream_init_time(r.ping.as_ref().and_then(|ping| ping.time)).await?;
                 anyhow::ensure!(
                     usize::from(r.state.is_some())
                         + usize::from(r.ack.is_some())
@@ -1013,6 +1037,7 @@ impl PrivateOrderStream {
                 );
 
                 if let Some(row) = r.state {
+                    let received = state_receipt_time(&row).await?;
                     self.gate.ordinal = self
                         .gate
                         .ordinal
@@ -1020,6 +1045,7 @@ impl PrivateOrderStream {
                         .context("ordinal overflow")?;
                     return decode_state(row, &self.gate, received, validate);
                 }
+                let received = stream_init_time(r.ping.as_ref().and_then(|ping| ping.time)).await?;
                 self.gate.accept(
                     wire::Response {
                         trades: None,
@@ -1234,6 +1260,29 @@ mod tests {
             .encode_to_vec(),
             vec![0x0a, 1, b'a', 0x78, 0x88, 0x27]
         );
+    }
+
+    #[tokio::test]
+    async fn private_state_waits_for_the_latest_bounded_broker_clock() {
+        let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+        let at = |ns: u64| prost_types::Timestamp {
+            seconds: i64::try_from(ns / 1_000_000_000).unwrap(),
+            nanos: i32::try_from(ns % 1_000_000_000).unwrap(),
+        };
+        let mut row = wire::OrderState {
+            created_at: Some(at(now)),
+            trades: vec![wire::Trade {
+                time: Some(at(now + 5_000_000)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(state_receipt_time(&row).await.unwrap().as_u64() >= now + 5_000_000);
+        row.completion_time = Some(at(now + 60_000_000_000));
+        assert!(state_receipt_time(&row).await.is_err());
+        row.completion_time = None;
+        row.created_at = Some(at(now + 60_000_000_000));
+        assert!(state_receipt_time(&row).await.is_err());
     }
 
     #[tokio::test]
