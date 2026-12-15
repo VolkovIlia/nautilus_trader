@@ -13,7 +13,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::CacheView,
+    cache::{Cache, CacheView},
     clients::{ExecutionClient, ExecutionStartupAccount, RetainedExecutionRecovery},
     clock::Clock,
     live::{runner::try_get_exec_event_sender, sender::EventSender},
@@ -22,8 +22,8 @@ use nautilus_common::{
         execution::{
             BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, ExecutionFactBatch,
             ExecutionReport, GenerateFillReports, GenerateOrderStatusReport,
-            GenerateOrderStatusReports, GeneratePositionStatusReports, ModifyOrder, QueryOrder,
-            SubmitOrder,
+            GenerateOrderStatusReports, GeneratePositionStatusReports, ModifyOrder, QueryAccount,
+            QueryOrder, SubmitOrder,
         },
     },
     timer::TimeEventCallback,
@@ -32,7 +32,7 @@ use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_live::task::{TaskGroup, TaskSpawner};
 use nautilus_model::{
     accounts::{Account, AccountAny, CashAccount, MarginAccount},
-    enums::{AccountType, OmsType, OrderSide},
+    enums::{AccountType, OmsType, OrderSide, OrderStatus},
     events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted},
     financial::{DatedTerms, QuantityUnit, TermsBook},
     identifiers::{
@@ -81,6 +81,7 @@ pub(crate) struct ClassExecutionClient {
     connected: bool,
     interrupted_releases: crate::recovery::InterruptedReleases,
     ready: Arc<AtomicBool>,
+    requested_at: Rc<Cell<Option<UnixNanos>>>,
     bond_reference: Arc<RwLock<VerifiedInstrument>>,
 }
 
@@ -132,6 +133,7 @@ impl ClassExecutionClient {
             connected: false,
             interrupted_releases: crate::recovery::InterruptedReleases::default(),
             ready: Arc::new(AtomicBool::new(false)),
+            requested_at: Rc::default(),
             bond_reference: Arc::new(RwLock::new(verified.clone())),
         })
     }
@@ -142,6 +144,7 @@ impl ClassExecutionClient {
             &self.scope,
             self.account,
             self.trader,
+            self.client_id(),
             cut,
             false,
         )?;
@@ -165,12 +168,7 @@ impl ClassExecutionClient {
     }
 
     fn install_lifecycle_poll(&self) -> anyhow::Result<()> {
-        if !matches!(
-            self.scope.verified.manifest.family,
-            InstrumentFamily::Bond | InstrumentFamily::Future | InstrumentFamily::Option
-        ) {
-            return Ok(());
-        }
+        self.requested_at.set(None);
         let poll = LifecyclePoll {
             cache: self.cache.clone(),
             owner: Arc::clone(&self.owner),
@@ -180,6 +178,7 @@ impl ClassExecutionClient {
             client_id: self.id,
             trader: self.trader,
             ready: Arc::clone(&self.ready),
+            requested_at: Rc::clone(&self.requested_at),
             bond_reference: Arc::clone(&self.bond_reference),
             spawner: self.tasks.spawner()?,
             sender: try_get_exec_event_sender().context("missing execution sender")?,
@@ -233,15 +232,59 @@ impl ClassExecutionClient {
     }
 }
 
+fn verify_class_working_orders(
+    cache: &Cache,
+    trader: TraderId,
+    client: ClientId,
+    account: AccountId,
+    reports: &[OrderStatusReport],
+) -> anyhow::Result<()> {
+    for report in reports
+        .iter()
+        .filter(|report| report.order_status.is_open())
+    {
+        let id = report
+            .client_order_id
+            .context("missing working class order ID")?;
+        let order = cache.try_order_owned(&id)?;
+        anyhow::ensure!(
+            report.account_id == account
+                && cache.client_id(&id) == Some(&client)
+                && matches!(
+                    order.status(),
+                    OrderStatus::Submitted
+                        | OrderStatus::Accepted
+                        | OrderStatus::PendingCancel
+                        | OrderStatus::PendingUpdate
+                )
+                && order.filled_qty().is_zero()
+                && order.is_reduce_only() == report.reduce_only,
+            "working class order ownership or state mismatch"
+        );
+        crate::recovery::verify_order_report_identity(&order, trader, report)?;
+    }
+    Ok(())
+}
+
 fn native_inventory(
     cache: &CacheView,
     scope: &ClassScope,
     account: AccountId,
     trader: TraderId,
+    client: ClientId,
     cut: &ClassCut,
     allow_pending_delivery: bool,
 ) -> anyhow::Result<AccountAny> {
     let cache = cache.try_borrow()?;
+    verify_class_working_orders(&cache, trader, client, account, &cut.orders)?;
+
+    for order in cache.orders_open_refs(None, None, None, Some(&account), None) {
+        anyhow::ensure!(
+            cut.orders.iter().any(|report| report.order_status.is_open()
+                && report.client_order_id == Some(order.client_order_id())),
+            "native working order missing from class inventory"
+        );
+    }
     let native = cache
         .account(&account)
         .context("missing scoped native account")?;
@@ -323,6 +366,7 @@ struct LifecyclePoll {
     account: AccountId,
     client_id: ClientId,
     ready: Arc<AtomicBool>,
+    requested_at: Rc<Cell<Option<UnixNanos>>>,
     bond_reference: Arc<RwLock<VerifiedInstrument>>,
     spawner: TaskSpawner,
     sender: EventSender<ExecutionEvent>,
@@ -347,7 +391,7 @@ impl LifecyclePoll {
             }
         }
         let now = clock().as_u64();
-        if now < self.next.get() {
+        if now < self.next.get() && self.requested_at.get().is_none() {
             return Ok(());
         }
         self.next.set(now.saturating_add(30_000_000_000));
@@ -379,16 +423,14 @@ impl LifecyclePoll {
     }
 
     fn publish(&self, cut: &ClassCut) -> anyhow::Result<()> {
-        let now = clock().as_u64();
-        anyhow::ensure!(
-            now.saturating_sub(cut.at.as_u64()) <= self.scope.max_age_ns,
-            "stale lifecycle cut"
-        );
+        let requested =
+            cut.answers_query(self.requested_at.get(), clock(), self.scope.max_age_ns)?;
         let native = native_inventory(
             &self.cache,
             &self.scope,
             self.account,
             self.trader,
+            self.client_id,
             cut,
             true,
         )?;
@@ -433,8 +475,13 @@ impl LifecyclePoll {
             }
         }
         let state = cut.account_state(self.account, &self.scope);
-        if last.balances != state.balances || last.info != state.info {
+
+        if requested || last.balances != state.balances || last.info != state.info {
             send(&self.sender, ExecutionEvent::Account(state))?;
+
+            if requested {
+                self.requested_at.set(None);
+            }
         }
         Ok(())
     }
@@ -739,6 +786,8 @@ impl ExecutionClient for ClassExecutionClient {
         &self,
     ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
         let cut = self.cut().await?;
+        let cache = self.cache.try_borrow()?;
+        verify_class_working_orders(&cache, self.trader, self.id, self.account, &cut.orders)?;
         Ok(Some(RetainedExecutionRecovery {
             orders: Some(cut.orders),
             facts: cut.facts,
@@ -902,6 +951,22 @@ impl ExecutionClient for ClassExecutionClient {
         })?;
         Ok(())
     }
+    fn query_account(&self, cmd: QueryAccount) -> anyhow::Result<()> {
+        self.check_report_scope(None)?;
+        anyhow::ensure!(
+            self.ready.load(Ordering::Acquire)
+                && cmd.account_id == self.account
+                && cmd.trader_id == self.trader
+                && cmd.client_id.is_none_or(|id| id == self.id)
+                && cmd.params.is_none(),
+            "invalid sandbox class account query"
+        );
+        // Coalesce requests on the node thread. A response must include a
+        // broker account observation made after the last request.
+        self.requested_at.set(Some(clock()));
+        Ok(())
+    }
+
     fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
         anyhow::ensure!(
             cmd.instrument_id == self.scope.instrument()
@@ -1085,6 +1150,13 @@ async fn prepare(
             .is_none(),
         "retained submission must be recovered"
     );
+    anyhow::ensure!(
+        cut.orders
+            .iter()
+            .all(|report| !report.order_status.is_open())
+            && owner.journal().pending().is_empty(),
+        "working class order blocks new admission"
+    );
     owner.verify_no_stops().await?;
     let verified = scope.verified.refreshed(client, &scope.book).await?;
     let mapping = &verified.manifest.mapping;
@@ -1264,7 +1336,9 @@ async fn publish_order(
         .order(request)
         .context("missing retained class order")?;
     let report = reports::order_report(account, order, &observation)?;
-    if !observation.status.is_terminal() {
+    if !observation.status.is_terminal()
+        && (order.instruction() != OrderInstruction::LimitDay || observation.lots_executed > 0)
+    {
         return send(
             sender,
             ExecutionEvent::Report(ExecutionReport::Order(Box::new(report))),
@@ -1276,6 +1350,22 @@ async fn publish_order(
         match scope.reconcile(client, owner, account).await {
             Ok(cut) => {
                 let state = cut.account_state(account, scope);
+                let report = cut
+                    .orders
+                    .into_iter()
+                    .find(|row| {
+                        row.client_order_id == report.client_order_id
+                            && row.venue_order_id == report.venue_order_id
+                    })
+                    .context("class order changed during publication")?;
+
+                if report.order_status.is_open() {
+                    send(
+                        sender,
+                        ExecutionEvent::Report(ExecutionReport::Order(Box::new(report))),
+                    )?;
+                    return send(sender, ExecutionEvent::Account(state));
+                }
                 let facts: Vec<_> = cut
                     .facts
                     .into_iter()
@@ -1323,6 +1413,126 @@ fn send(sender: &EventSender<ExecutionEvent>, event: ExecutionEvent) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn class_restart_matches_submitted_and_accepted_orders_to_the_retained_request() {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::{Price, Quantity},
+        };
+
+        use crate::{
+            order_journal::OrderJournal,
+            orders::{BrokerOrderObservation, BrokerOrderStatus, tests::bond_fixture},
+        };
+
+        let (verified, terms) = bond_fixture();
+        let client = ClientId::from("TBANK");
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let request = UUID4::new();
+        let id = ClientOrderId::from("working");
+        let order = PreparedOrder::prepare(
+            "account",
+            request,
+            id,
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(2),
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("working.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(order).unwrap();
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        let active = std::collections::HashSet::from([request.to_string()]);
+        assert_eq!(
+            ClassScope::working_intent(&journal, &active)
+                .unwrap()
+                .request_id(),
+            request
+        );
+        assert!(
+            ClassScope::working_intent(
+                &journal,
+                &std::collections::HashSet::from([UUID4::new().to_string()])
+            )
+            .is_err()
+        );
+        let mut foreign = active.clone();
+        foreign.insert(UUID4::new().to_string());
+        assert!(ClassScope::working_intent(&journal, &foreign).is_err());
+        journal
+            .observe(BrokerOrderObservation {
+                request_id: request,
+                venue_order_id: "venue".into(),
+                status: BrokerOrderStatus::New,
+                lots_requested: 2,
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 13.into(),
+                order_date: Some(12.into()),
+            })
+            .unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        let intent = ClassScope::working_intent(&journal, &active).unwrap();
+        let report =
+            reports::order_report(account, intent, journal.latest(request).unwrap()).unwrap();
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(intent.instrument())
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(2))
+            .price(Price::from("100.00"))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account))
+            .unwrap();
+
+        for accepted in [false, true] {
+            if accepted {
+                order
+                    .apply(TestOrderEventStubs::accepted(
+                        &order,
+                        account,
+                        report.venue_order_id,
+                    ))
+                    .unwrap();
+            }
+            let mut cache = Cache::default();
+            cache
+                .add_order(order.clone(), None, Some(client), false)
+                .unwrap();
+            let verify = |client, report| {
+                verify_class_working_orders(&cache, order.trader_id(), client, account, &[report])
+            };
+            verify(client, report.clone()).unwrap();
+            assert!(verify(ClientId::from("OTHER"), report.clone()).is_err());
+            let mut changed = report.clone();
+            changed.price = Some(Price::from("100.01"));
+            assert!(verify(client, changed).is_err());
+            let mut changed = report.clone();
+            changed.quantity = Quantity::from(3);
+            assert!(verify(client, changed).is_err());
+            if accepted {
+                let mut changed = report.clone();
+                changed.venue_order_id = VenueOrderId::from("other");
+                assert!(verify(client, changed).is_err());
+            }
+        }
+        assert_eq!(journal.pending(), vec![request]);
+    }
 
     #[rstest::rstest]
     #[case::bond(InstrumentFamily::Bond, 1, "1000", 3006, "3007.503")]

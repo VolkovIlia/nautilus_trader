@@ -898,6 +898,45 @@ impl PreparedOrder {
         }))
     }
 
+    pub(crate) fn verify_class_limit(&self, raw: &Value, terms: &DatedTerms) -> anyhow::Result<()> {
+        let wire: WireMoney = serde_json::from_value(
+            raw.get("initialSecurityPrice")
+                .context("missing working limit price")?
+                .clone(),
+        )?;
+        let amount = wire.value.decimal()?;
+        let expected = self.native_price.context("missing retained class limit")?;
+        let matched = match (self.price_unit, terms.money.quotation) {
+            (
+                PriceUnit::Points,
+                QuoteConvention::Points { .. } | QuoteConvention::CleanPercent { .. },
+            ) if wire.currency.eq_ignore_ascii_case("pt.") => expected == amount,
+            (
+                PriceUnit::Points,
+                QuoteConvention::CleanPercent {
+                    nominal,
+                    nominal_currency,
+                    nominal_fx: None,
+                },
+            ) if wire.currency.eq_ignore_ascii_case("rub")
+                && nominal_currency == Currency::RUB() =>
+            {
+                expected
+                    .checked_mul(nominal)
+                    .is_some_and(|value| amount.checked_mul(Decimal::from(100)) == Some(value))
+            }
+            (
+                PriceUnit::Currency,
+                QuoteConvention::CurrencyPerUnit | QuoteConvention::CurrencyPerQuoteNominal { .. },
+            ) if wire.currency.eq_ignore_ascii_case("rub") => {
+                self.price_nanos == Some(ratio(amount, Decimal::ONE, 9)?)
+            }
+            _ => false,
+        };
+        anyhow::ensure!(matched, "working class limit differs from durable intent");
+        Ok(())
+    }
+
     pub(crate) fn verify_replacement_price(&self, raw: &Value) -> anyhow::Result<()> {
         let price: WireMoney = serde_json::from_value(
             raw.get("initialSecurityPrice")

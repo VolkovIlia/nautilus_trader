@@ -1819,7 +1819,7 @@ impl SandboxOrderClient {
                 peers.insert(id.to_string());
             }
         }
-        let old = self.recover_order(target, production).await?;
+        let old = self.recover_order(target, production, None).await?;
         let new = match self.recover(request).await {
             Ok(observation) => observation,
             Err(e)
@@ -1856,13 +1856,26 @@ impl SandboxOrderClient {
     /// Returns an error if the response is absent or inconsistent. The original intent remains
     /// unresolved.
     pub async fn recover(&mut self, request_id: UUID4) -> anyhow::Result<BrokerOrderObservation> {
-        self.recover_order(request_id, false).await
+        self.recover_order(request_id, false, None).await
+    }
+
+    pub(crate) async fn recover_class_limit(
+        &mut self,
+        request: UUID4,
+        terms: &DatedTerms,
+    ) -> anyhow::Result<BrokerOrderObservation> {
+        anyhow::ensure!(
+            self.environment() == Environment::Sandbox,
+            "sandbox account required"
+        );
+        self.recover_order(request, false, Some(terms)).await
     }
 
     async fn recover_order(
         &mut self,
         request_id: UUID4,
         by_exchange: bool,
+        working_terms: Option<&DatedTerms>,
     ) -> anyhow::Result<BrokerOrderObservation> {
         let order = self
             .journal
@@ -1894,6 +1907,11 @@ impl SandboxOrderClient {
             query["orderDate"] = serde_json::json!(at.to_datetime_utc().to_string());
         }
         let raw = self.client.order_state(query).await?;
+
+        if let Some(terms) = working_terms {
+            order.verify_class_limit(&raw, terms)?;
+        }
+
         if self.journal.replacement_target(request_id).is_some() {
             order.verify_replacement_price(&raw)?;
         }

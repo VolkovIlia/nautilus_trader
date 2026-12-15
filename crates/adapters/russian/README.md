@@ -742,8 +742,9 @@ instrument on a dedicated sandbox account. The starting account must be flat
 with reconciled RUB deposits. The client admits whole-lot DAY and IOC limits,
 checks sales against owned quantities and checks purchases against broker
 capacity for the full order. It recovers fills using the retained journal
-and the actual trade IDs from broker operations. It reconciles the complete broker operation window, positions, fees
-and reported wallets before admitting further commands. The futures route also
+and the actual trade IDs from broker operations. It reconciles the complete
+broker operation window, positions, fees and reported wallets before admitting
+further commands. The futures route also
 checks the collateral block against WithdrawLimits. Reported-only accounts use
 broker cash as authority. A native bond position tracks quantity, clean quotes
 and fees, while monetary bond valuation requires dated dirty prices.
@@ -772,9 +773,17 @@ reopens the flat account and compares actual fills and fees without submitting
 orders. With `--observe`, a buy or sell phase can recover a previously filled
 leg without submitting another request.
 
+To recover a working DAY limit, restart LiveNode with the same cache and
+order journal. One unfilled class order can remain open when the request ID,
+limit, native ownership and broker reservations agree. Use the normal strategy
+order query and cancellation methods. An unconfirmed reservation or active
+partial fill requires reconciliation before restart. The client rejects
+new submissions until the working order closes. Use `QueryAccount` to
+request a fresh account observation, including locked balances.
+
 The class client checks executed broker operations against positions, cash and
 the durable order journal. It preserves the exact accrued interest and dirty
-payment for each bond fill. It credits an executed coupon and applies executed
+payment for each bond operation. It credits an executed coupon and applies executed
 variation margin credits and debits to reported cash. Portfolio indicative
 and scheduled variation margin are exposed separately in account-state
 metadata. They do not change the cash balance or replace a clearing price.

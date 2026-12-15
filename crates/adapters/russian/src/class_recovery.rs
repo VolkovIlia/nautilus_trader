@@ -10,7 +10,7 @@ use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::{AccountType, OrderSide},
     events::AccountState,
-    financial::TermsBook,
+    financial::{QuantityUnit, TermsBook},
     identifiers::{AccountId, InstrumentId},
     reports::{
         ExecutionFillFact, FillCommission, FillReport, OrderStatusReport,
@@ -25,6 +25,8 @@ use crate::{
     accounts::{AccountObservation, FuturesMarginObservation},
     execution::SandboxOrderClient,
     lifecycle::{self, ACCOUNT_EVIDENCE},
+    order_journal::OrderJournal,
+    orders::{BrokerOrderStatus, OrderInstruction, PreparedOrder},
     provider::{InstrumentFamily, VerifiedInstrument},
     reports::{self, SandboxSettlement},
     tbank::TBankClient,
@@ -35,6 +37,7 @@ pub(crate) struct ClassCut {
     pub facts: Vec<ExecutionFillFact>,
     pub units: Decimal,
     pub balances: Vec<AccountBalance>,
+    pub started_at: UnixNanos,
     pub at: UnixNanos,
     pub delivery: Option<OptionDelivery>,
     evidence: BTreeMap<String, Value>,
@@ -42,6 +45,21 @@ pub(crate) struct ClassCut {
 }
 
 impl ClassCut {
+    pub(crate) fn answers_query(
+        &self,
+        requested_at: Option<UnixNanos>,
+        now: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            self.started_at <= self.at
+                && self.at <= now
+                && now.as_u64() - self.started_at.as_u64() <= max_age_ns,
+            "invalid or stale lifecycle cut"
+        );
+        Ok(requested_at.is_some_and(|at| at <= self.started_at))
+    }
+
     pub(crate) fn account_state(&self, account: AccountId, scope: &ClassScope) -> AccountState {
         let mut info = Vec::new();
         if !self.evidence.is_empty() {
@@ -103,6 +121,22 @@ pub(crate) struct ClassScope {
     pub max_pages: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum ClassReservation {
+    #[default]
+    None,
+    Buy {
+        minimum_nanos: i128,
+    },
+    Sell {
+        units: i64,
+    },
+    Deliver {
+        asset: Currency,
+        amount_nanos: i128,
+    },
+}
+
 impl ClassScope {
     pub(crate) fn instrument(&self) -> InstrumentId {
         self.verified.manifest.mapping.instrument
@@ -120,6 +154,117 @@ impl ClassScope {
         self.asset_wallet.is_none().then_some(Currency::RUB())
     }
 
+    fn reservation(
+        &self,
+        order: &PreparedOrder,
+        margin: Option<Decimal>,
+    ) -> anyhow::Result<ClassReservation> {
+        let mapping = &self.verified.manifest.mapping;
+        let terms =
+            self.book
+                .resolve(self.instrument(), order.prepared_at(), order.prepared_at())?;
+        anyhow::ensure!(
+            order.instruction() == OrderInstruction::LimitDay
+                && order.instrument() == self.instrument()
+                && order.uid() == mapping.uid
+                && order.native_units(1)? == i64::from(mapping.lot_size)
+                && order.terms_id() == terms.id
+                && self.verified.terms_id == terms.id,
+            "working class limit differs from retained instrument terms"
+        );
+        let units = order.native_units(order.lots())?;
+        let size = Decimal::from(units);
+
+        if order.side() == OrderSide::Sell {
+            return match self.asset_wallet {
+                Some(asset) => Ok(ClassReservation::Deliver {
+                    asset,
+                    amount_nanos: i128::from(units) * 1_000_000_000,
+                }),
+                None => Ok(ClassReservation::Sell { units }),
+            };
+        }
+        let price = order.native_price().context("missing class limit")?;
+        let minimum_nanos = match self.verified.manifest.family {
+            InstrumentFamily::Future => {
+                let amount = margin
+                    .context("missing futures collateral")?
+                    .checked_mul(Decimal::from(order.lots()))
+                    .context("futures collateral overflow")?;
+                let mut nanos = amount;
+                nanos.rescale(9);
+                anyhow::ensure!(
+                    nanos.scale() == 9 && nanos == amount,
+                    "inexact futures collateral"
+                );
+                nanos.mantissa()
+            }
+            InstrumentFamily::Bond => {
+                let accrued = self.verified.bond_accrued()?;
+                anyhow::ensure!(accrued >= Decimal::ZERO, "invalid bond accrued interest");
+                terms
+                    .money
+                    .bond_consideration(price, size, QuantityUnit::Native, accrued)?
+                    .dirty()?
+                    .amount_nanos
+            }
+            _ => {
+                terms
+                    .money
+                    .consideration(price, size, QuantityUnit::Native)?
+                    .amount_nanos
+            }
+        };
+        anyhow::ensure!(minimum_nanos > 0, "invalid class limit reservation");
+        Ok(ClassReservation::Buy { minimum_nanos })
+    }
+
+    pub(crate) fn working_intent<'a>(
+        journal: &'a OrderJournal,
+        active: &HashSet<String>,
+    ) -> anyhow::Result<&'a PreparedOrder> {
+        let pending = journal.pending();
+        let [id] = pending.as_slice() else {
+            anyhow::bail!("active sandbox class order requires exactly one retained intent");
+        };
+        anyhow::ensure!(
+            active.len() == 1 && active.contains(&id.to_string()),
+            "unexpected active class order"
+        );
+        journal.order(*id).context("missing class intent")
+    }
+
+    async fn working_reservation(
+        &self,
+        client: &TBankClient,
+        owner: &SandboxOrderClient,
+        active: &HashSet<String>,
+    ) -> anyhow::Result<ClassReservation> {
+        if active.is_empty() {
+            return Ok(ClassReservation::None);
+        }
+        let order = Self::working_intent(owner.journal(), active)?.clone();
+
+        if self.verified.manifest.family == InstrumentFamily::Bond && order.side() == OrderSide::Buy
+        {
+            let mut current = self.clone();
+            current.verified = self.verified.refreshed(client, &self.book).await?;
+            return current.reservation(&order, None);
+        }
+        let margin = if self.verified.manifest.family == InstrumentFamily::Future
+            && order.side() == OrderSide::Buy
+        {
+            Some(
+                crate::live_instruments::futures_margin(client, &self.verified)
+                    .await?
+                    .0,
+            )
+        } else {
+            None
+        };
+        self.reservation(&order, margin)
+    }
+
     pub(crate) async fn reconcile(
         &self,
         client: &TBankClient,
@@ -128,11 +273,12 @@ impl ClassScope {
     ) -> anyhow::Result<ClassCut> {
         owner.journal().require_consistent_executions()?;
         let verified = std::slice::from_ref(&self.verified);
-        anyhow::ensure!(
-            owner.active_requests().await?.is_empty(),
-            "class reconciliation requires no active broker order"
-        );
-        let before = owner.account_observation(verified).await?;
+        owner.verify_no_stops().await?;
+        let active = owner.active_requests().await?;
+        let reservation = self.working_reservation(client, owner, &active).await?;
+        let before = client
+            .class_observation(owner.journal().account(), verified, reservation)
+            .await?;
         let baseline = owner
             .journal()
             .rest_spot_baseline()
@@ -175,14 +321,34 @@ impl ClassScope {
         let mut matched_ids = HashSet::new();
 
         for request in requests {
-            let observation = owner.recover(request).await?;
+            let working = active.contains(&request.to_string());
+            let observation = if working {
+                let at = owner
+                    .journal()
+                    .order(request)
+                    .context("missing working intent")?
+                    .prepared_at();
+                owner
+                    .recover_class_limit(request, self.book.resolve(self.instrument(), at, at)?)
+                    .await?
+            } else {
+                owner.recover(request).await?
+            };
             let order = owner
                 .journal()
                 .order(request)
                 .context("missing scoped order intent")?;
             anyhow::ensure!(
-                order.instrument() == self.instrument() && observation.status.is_terminal(),
-                "scoped class order is active or belongs to another instrument"
+                order.instrument() == self.instrument()
+                    && if working {
+                        observation.status == BrokerOrderStatus::New
+                            && observation
+                                .actual_commission
+                                .is_none_or(|fee| fee.amount_nanos == 0)
+                    } else {
+                        observation.status.is_terminal()
+                    },
+                "scoped class order changed or belongs to another instrument"
             );
             orders.push(reports::order_report(account, order, &observation)?);
             if observation.lots_executed == 0 {
@@ -289,17 +455,15 @@ impl ClassScope {
                 );
             }
         }
-        let after = owner.account_observation(verified).await?;
-        before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
-        anyhow::ensure!(
-            owner.active_requests().await?.is_empty(),
-            "broker order inventory changed during reconciliation"
-        );
+        let after = client
+            .class_observation(owner.journal().account(), verified, reservation)
+            .await?;
         let (mut cash, mut units, fills) = exact_ledger(initial_cash, executions)?;
 
         if let Some(expiration) = &delivery {
             anyhow::ensure!(
-                units == expiration.signed_qty
+                active.is_empty()
+                    && units == expiration.signed_qty
                     && fills
                         .last()
                         .is_some_and(|last| last.ts_event <= expiration.close.ts_event),
@@ -310,24 +474,29 @@ impl ClassScope {
         cash = cash
             .checked_add(posted_cash)
             .context("lifecycle balance overflow")?;
-        let locked = if self.verified.manifest.family == InstrumentFamily::Future {
-            owner
-                .withdrawal_observation()
-                .await?
-                .verify_futures_guarantee(&after, clock(), self.max_age_ns)?
+        let guarantee = if self.verified.manifest.family == InstrumentFamily::Future {
+            Some(
+                owner
+                    .withdrawal_observation()
+                    .await?
+                    .verify_futures_guarantee(&after, clock(), self.max_age_ns)?,
+            )
         } else {
-            anyhow::ensure!(
-                after.blocked_money.iter().all(|row| row.amount_nanos == 0),
-                "unexpected sandbox class cash reservation"
-            );
-            0
+            None
         };
-        let balances = self.verify_inventory(&after, cash, units, locked)?;
+        owner.verify_no_stops().await?;
+        anyhow::ensure!(
+            owner.active_requests().await? == active,
+            "broker order inventory changed during reconciliation"
+        );
+        before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
+        let balances = self.verify_inventory(&after, cash, units, guarantee, reservation)?;
         Ok(ClassCut {
             orders,
             facts: fills.iter().map(fact).collect(),
             units,
             balances,
+            started_at: before.positions_window.started_at,
             at: after.portfolio_window.received_at,
             delivery,
             evidence,
@@ -340,7 +509,8 @@ impl ClassScope {
         inventory: &AccountObservation,
         rub: i128,
         units: Decimal,
-        locked: i128,
+        guarantee: Option<i128>,
+        reservation: ClassReservation,
     ) -> anyhow::Result<Vec<AccountBalance>> {
         let wallet = |currency| {
             inventory
@@ -350,16 +520,71 @@ impl ClassScope {
                 .map_or(0, |row| row.amount_nanos)
         };
         let rub_currency = Currency::RUB();
+        let blocked = |currency| {
+            inventory
+                .blocked_money
+                .iter()
+                .find(|row| row.currency == currency)
+                .map_or(0, |row| row.amount_nanos)
+        };
+        let locked = blocked(rub_currency);
+        let expected_title = match reservation {
+            ClassReservation::Sell { units } => units,
+            _ => 0,
+        };
+        let asset_lock = match reservation {
+            ClassReservation::Deliver {
+                asset,
+                amount_nanos,
+            } => {
+                anyhow::ensure!(self.asset_wallet == Some(asset), "delivery wallet mismatch");
+                amount_nanos
+            }
+            _ => 0,
+        };
+        let held = inventory
+            .holdings
+            .iter()
+            .find(|row| row.instrument == self.instrument());
         anyhow::ensure!(
-            rub >= locked && wallet(rub_currency) == rub,
-            "class wallet or reservations disagree with executed operations"
+            held.map_or(0, |row| row.blocked) == expected_title
+                && inventory
+                    .holdings
+                    .iter()
+                    .all(|row| row.unblocked >= 0 && row.instrument == self.instrument()),
+            "unexplained class title reservation"
         );
         anyhow::ensure!(
             inventory
                 .money
                 .iter()
-                .all(|row| row.currency == rub_currency || Some(row.currency) == self.asset_wallet),
-            "unscoped broker wallet"
+                .chain(&inventory.blocked_money)
+                .all(|row| row.currency == rub_currency || Some(row.currency) == self.asset_wallet)
+                && self
+                    .asset_wallet
+                    .is_none_or(|asset| blocked(asset) == asset_lock),
+            "unscoped broker wallet or asset reservation"
+        );
+
+        if let ClassReservation::Buy { minimum_nanos } = reservation {
+            anyhow::ensure!(
+                locked >= minimum_nanos,
+                "insufficient class buy reservation"
+            );
+        } else if guarantee.is_none() {
+            anyhow::ensure!(locked == 0, "unexplained class cash block");
+        }
+        let total = if let Some(collateral) = guarantee {
+            anyhow::ensure!(collateral == locked, "futures guarantee changed");
+            wallet(rub_currency)
+        } else {
+            wallet(rub_currency)
+                .checked_add(locked)
+                .context("class RUB wallet overflow")?
+        };
+        anyhow::ensure!(
+            rub >= locked && total == rub,
+            "class wallet or reservations disagree with executed operations"
         );
         let mut balances = vec![balance(rub_currency, rub, locked)?];
 
@@ -376,12 +601,14 @@ impl ClassScope {
                     && position.map_or(Decimal::ZERO, |row| row.quantity) == units,
                 "deliverable asset portfolio quantity disagrees with operations"
             );
-            let amount = wallet(asset);
+            let amount = wallet(asset)
+                .checked_add(asset_lock)
+                .context("delivery wallet overflow")?;
             anyhow::ensure!(
                 Decimal::try_from_i128_with_scale(amount, 9)? == units,
                 "deliverable asset wallet differs from verified position"
             );
-            balances.push(balance(asset, amount, 0)?);
+            balances.push(balance(asset, amount, asset_lock)?);
         } else {
             inventory.verify_positions(&HashMap::from([(self.instrument(), units)]))?;
         }
@@ -476,6 +703,208 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::bond(InstrumentFamily::Bond, "pt.", "100", 2004)]
+    #[case::premium(InstrumentFamily::Option, "rub", "100", 200)]
+    #[case::currency(InstrumentFamily::Currency, "rub", "1", 2)]
+    #[case::collateral(InstrumentFamily::Future, "pt.", "100", 500)]
+    fn working_class_buy_recovers_only_the_verified_block(
+        #[case] family: InstrumentFamily,
+        #[case] currency: &str,
+        #[case] price: &str,
+        #[case] required: i64,
+    ) {
+        use nautilus_model::{financial::QuoteConvention, identifiers::ClientOrderId};
+
+        use crate::{
+            accounts::{ObservationWindow, decode_scoped},
+            orders::tests::bond_fixture,
+        };
+
+        let (mut verified, mut terms) = bond_fixture();
+        verified.manifest.family = family;
+        terms.money.quotation = match family {
+            InstrumentFamily::Currency => QuoteConvention::CurrencyPerQuoteNominal {
+                quote_nominal: Decimal::from(100),
+            },
+            InstrumentFamily::Future => QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            },
+            InstrumentFamily::Option => QuoteConvention::CurrencyPerUnit,
+            InstrumentFamily::Bond => terms.money.quotation,
+            _ => unreachable!(),
+        };
+        let future = family == InstrumentFamily::Future;
+        let scope = ClassScope {
+            verified,
+            book: Arc::new(TermsBook::new(vec![terms.clone()]).unwrap()),
+            asset_wallet: (family == InstrumentFamily::Currency).then(|| "CNY".parse().unwrap()),
+            max_age_ns: 10,
+            max_pages: 2,
+        };
+        let prepare = |instruction| {
+            PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("client"),
+                &scope.verified,
+                &terms,
+                OrderSide::Buy,
+                instruction,
+                Decimal::from(2),
+                Some(Decimal::from(100)),
+                11.into(),
+                5,
+            )
+            .unwrap()
+        };
+        let order = prepare(OrderInstruction::LimitDay);
+        let margin = future.then_some(Decimal::from(250));
+        let reserve = scope.reservation(&order, margin).unwrap();
+        assert!(
+            scope
+                .reservation(&prepare(OrderInstruction::LimitIoc), margin)
+                .is_err()
+        );
+        let check = |currency: &str, units: &str| {
+            order.verify_class_limit(
+                &json!({"initialSecurityPrice":{"currency":currency,"units":units}}),
+                &terms,
+            )
+        };
+        check(currency, price).unwrap();
+        assert!(check(currency, "101").is_err());
+        assert!(check("usd", price).is_err());
+
+        if family == InstrumentFamily::Bond {
+            check("rub", "1000").unwrap();
+            assert!(check("rub", "1002").is_err());
+        }
+        let window = ObservationWindow {
+            started_at: 12.into(),
+            received_at: 13.into(),
+        };
+        let inventory = |locked: i64| {
+            let wallet = if future { 3000 } else { 3000 - locked };
+            decode_scoped("account", json!({
+                "accountId":"account","money":[{"currency":"rub","units":wallet.to_string()}],
+                "blocked":[{"currency":"rub","units":locked.to_string()}]
+            }), json!({"accountId":"account","positions":[{
+                "instrumentUid":"rub-uid","positionUid":"rub-pos","instrumentType":"currency",
+                "ticker":"RUB000UTSTOM","quantity":{"units":"3000"},"blockedLots":{"units":locked.to_string()}
+            }]}), std::slice::from_ref(&scope.verified), (window, window), reserve).unwrap()
+        };
+        let verify = |locked: i64| {
+            scope.verify_inventory(
+                &inventory(locked),
+                3_000_000_000_000,
+                Decimal::ZERO,
+                future.then_some(i128::from(locked) * 1_000_000_000),
+                reserve,
+            )
+        };
+        let balances = verify(required).unwrap();
+        assert_eq!(balances[0].locked.as_decimal(), Decimal::from(required));
+        assert_eq!(
+            balances[0].free.as_decimal(),
+            Decimal::from(3000 - required)
+        );
+        assert!(verify(required - 1).is_err());
+        assert!(
+            scope
+                .verify_inventory(
+                    &inventory(required),
+                    3_000_000_000_001,
+                    Decimal::ZERO,
+                    None,
+                    reserve
+                )
+                .is_err()
+        );
+    }
+
+    #[rstest]
+    #[case::bond(InstrumentFamily::Bond, "bond")]
+    #[case::option(InstrumentFamily::Option, "option")]
+    #[case::future(InstrumentFamily::Future, "futures")]
+    #[case::asset(InstrumentFamily::Currency, "currency")]
+    fn working_class_sale_requires_matching_title_in_both_broker_views(
+        #[case] family: InstrumentFamily,
+        #[case] name: &str,
+    ) {
+        use crate::accounts::{ObservationWindow, decode_scoped};
+
+        let (mut verified, terms) = crate::orders::tests::bond_fixture();
+        verified.manifest.family = family;
+        let asset = (family == InstrumentFamily::Currency).then(|| "CNY".parse().unwrap());
+        let scope = ClassScope {
+            verified,
+            book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
+            asset_wallet: asset,
+            max_age_ns: 10,
+            max_pages: 2,
+        };
+        let reserve = match asset {
+            Some(asset) => ClassReservation::Deliver {
+                asset,
+                amount_nanos: 2_000_000_000,
+            },
+            None => ClassReservation::Sell { units: 2 },
+        };
+        let window = ObservationWindow {
+            started_at: 12.into(),
+            received_at: 13.into(),
+        };
+        let mut positions =
+            json!({"accountId":"account","money":[{"currency":"rub","units":"10"}]});
+
+        if asset.is_some() {
+            positions["money"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"currency":"cny","units":"1"}));
+            positions["blocked"] = json!([{"currency":"cny","units":"2"}]);
+        } else {
+            let key = match family {
+                InstrumentFamily::Future => "futures",
+                InstrumentFamily::Option => "options",
+                _ => "securities",
+            };
+            positions[key] =
+                json!([{"instrumentUid":"uid","positionUid":"pos","balance":"1","blocked":"2"}]);
+        }
+        let read = |blocked: &str| {
+            decode_scoped(
+                "account",
+                positions.clone(),
+                json!({
+                    "accountId":"account","positions":[{"instrumentUid":"uid","positionUid":"pos","instrumentType":name,
+                        "quantity":{"units":"3"},"blockedLots":{"units":blocked}}]
+                }),
+                std::slice::from_ref(&scope.verified),
+                (window, window),
+                reserve,
+            )
+        };
+        assert!(read("1").is_err());
+        let inventory = read("2").unwrap();
+        let verify = |reservation| {
+            scope.verify_inventory(
+                &inventory,
+                10_000_000_000,
+                Decimal::from(3),
+                (family == InstrumentFamily::Future).then_some(0),
+                reservation,
+            )
+        };
+        assert!(verify(ClassReservation::None).is_err());
+        let balances = verify(reserve).unwrap();
+        if asset.is_some() {
+            assert_eq!(balances[1].locked.as_decimal(), Decimal::from(2));
+            assert_eq!(balances[1].free.as_decimal(), Decimal::ONE);
+        }
+    }
 
     #[rstest]
     #[case::full(false)]
@@ -625,11 +1054,17 @@ mod tests {
             facts: vec![],
             units: Decimal::ONE,
             balances: vec![],
+            started_at: 1_u64.into(),
             at: 2_u64.into(),
             delivery: None,
             evidence: BTreeMap::from([("operation:credit".to_owned(), credit.clone())]),
             futures_margin: None,
         };
+        assert!(cut.answers_query(Some(1.into()), 3.into(), 2).unwrap());
+        assert!(!cut.answers_query(Some(2.into()), 3.into(), 2).unwrap());
+        assert!(!cut.answers_query(None, 3.into(), 2).unwrap());
+        assert!(cut.answers_query(Some(1.into()), 4.into(), 2).is_err());
+        assert!(cut.answers_query(Some(1.into()), 1.into(), 2).is_err());
         let retained = AccountState::new(
             AccountId::from("TBANK_SANDBOX-test"),
             AccountType::Margin,

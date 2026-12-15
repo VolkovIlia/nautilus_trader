@@ -761,9 +761,20 @@ can fill a whole order against one available lot. Sandbox execution cannot
 establish production liquidity or partial-fill behavior. Live multi-lot
 acceptance remains open.
 
-Position and fill
-queries require a reconciled account with no active orders. Single, batch
-and cancel-all requests validate ownership before sending cancellations.
+Position and fill queries can include a single retained unfilled DAY
+limit during class account reconciliation. Restart requires the original
+native cache, a matching order and a stable broker inventory. The client
+compares the limit against the broker's initial security price and checks
+the entire cash or title block in Positions and Portfolio. Futures also
+require independent confirmation from WithdrawLimits. A second submission
+is refused while the first order is working. An active partial fill or an
+unexplained block prevents startup. Live recovery of resting class orders
+still needs broker confirmation.
+
+`QueryAccount` requests a new reconciliation on the lifecycle timer.
+Requests may coalesce. A snapshot started before the latest request cannot
+satisfy it. Single, batch and cancel-all requests validate ownership before
+sending cancellations.
 A batch does not guarantee atomic cancellation at the broker.
 
 Python's `TBankProductionExecutionClientConfig.verify` is asynchronous and
