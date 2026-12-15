@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub use crate::common::ReplayAvailability;
 use crate::{
     BarMapping,
     common::{ordered, segment, transport},
@@ -73,17 +74,14 @@ pub(crate) fn evidence_digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-#[cfg(unix)]
 const MAX_ARCHIVE_BYTES: usize = MAX_HISTORY_BYTES + 64 * 1024;
 
-#[cfg(unix)]
 fn append_archive_field(out: &mut Vec<u8>, bytes: &[u8]) -> anyhow::Result<()> {
     out.extend_from_slice(&u32::try_from(bytes.len())?.to_le_bytes());
     out.extend_from_slice(bytes);
     Ok(())
 }
 
-#[cfg(unix)]
 fn take_archive_bytes<'a>(rest: &mut &'a [u8], len: usize) -> anyhow::Result<&'a [u8]> {
     let (head, tail) = rest
         .split_at_checked(len)
@@ -92,7 +90,6 @@ fn take_archive_bytes<'a>(rest: &mut &'a [u8], len: usize) -> anyhow::Result<&'a
     Ok(head)
 }
 
-#[cfg(unix)]
 fn take_archive_field<'a>(rest: &mut &'a [u8], limit: usize) -> anyhow::Result<&'a [u8]> {
     let len = u32::from_le_bytes(take_archive_bytes(rest, 4)?.try_into()?) as usize;
     anyhow::ensure!(len <= limit, "T-Bank archive field exceeds budget");
@@ -127,26 +124,19 @@ fn read_archive(directory: &std::path::Path, digest: &str) -> anyhow::Result<Vec
 }
 
 impl CandleHistory {
-    /// Write an immutable archive into a caller-owned directory. The archive
-    /// digest must be retained separately to authenticate subsequent reads.
-    /// The file contains original responses, not a broker token.
-    #[cfg(unix)]
-    pub fn persist(
+    /// Encode the verified responses in the same format as the Unix file archive.
+    /// Keep the returned SHA-256 separately from the bytes.
+    ///
+    /// # Errors
+    /// Returns an error if evidence, request identity or size checks fail.
+    pub fn to_archive(
         &self,
-        directory: &std::path::Path,
         environment: Environment,
         instrument: &str,
         mapping: BarMapping,
         from: Timestamp,
         to: Timestamp,
-    ) -> anyhow::Result<String> {
-        use std::{
-            fs,
-            io::Write,
-            os::unix::fs::OpenOptionsExt,
-            sync::atomic::{AtomicU64, Ordering},
-        };
-        static NONCE: AtomicU64 = AtomicU64::new(0);
+    ) -> anyhow::Result<(String, Vec<u8>)> {
         self.replay(environment, instrument, mapping, from, to)?;
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"TBHIST01");
@@ -172,6 +162,30 @@ impl CandleHistory {
             "T-Bank archive exceeds budget"
         );
         let digest = evidence_digest(&bytes);
+        Ok((digest, bytes))
+    }
+
+    /// Write an immutable archive into a caller-owned directory. The archive
+    /// digest must be retained separately to authenticate subsequent reads.
+    /// The file contains original responses, not a broker token.
+    #[cfg(unix)]
+    pub fn persist(
+        &self,
+        directory: &std::path::Path,
+        environment: Environment,
+        instrument: &str,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<String> {
+        use std::{
+            fs,
+            io::Write,
+            os::unix::fs::OpenOptionsExt,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let (digest, bytes) = self.to_archive(environment, instrument, mapping, from, to)?;
         let dir = fs::File::open(directory)?;
         anyhow::ensure!(
             dir.metadata()?.is_dir(),
@@ -235,7 +249,38 @@ impl CandleHistory {
         to: Timestamp,
     ) -> anyhow::Result<Self> {
         let bytes = read_archive(directory, digest)?;
-        let mut rest = bytes.as_slice();
+        Self::decode_archive(&bytes, environment, instrument, mapping, from, to)
+    }
+
+    /// Check a trusted digest and the expected request before decoding offline.
+    ///
+    /// # Errors
+    /// Returns an error if the digest, size or request identity fails validation.
+    pub fn from_archive(
+        bytes: &[u8],
+        digest: &str,
+        environment: Environment,
+        instrument: &str,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            bytes.len() <= MAX_ARCHIVE_BYTES && evidence_digest(bytes) == digest,
+            "T-Bank archive digest mismatch"
+        );
+        Self::decode_archive(bytes, environment, instrument, mapping, from, to)
+    }
+
+    fn decode_archive(
+        mut rest: &[u8],
+        environment: Environment,
+        instrument: &str,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<Self> {
+        segment(instrument)?;
         anyhow::ensure!(
             take_archive_bytes(&mut rest, 8)? == b"TBHIST01",
             "invalid T-Bank archive version"
@@ -309,6 +354,29 @@ impl CandleHistory {
         from: Timestamp,
         to: Timestamp,
     ) -> anyhow::Result<Vec<Bar>> {
+        self.replay_with_availability(
+            environment,
+            instrument,
+            mapping,
+            from,
+            to,
+            ReplayAvailability::Observed,
+        )
+    }
+
+    /// Verify the original receipt clocks before applying a simulated delay to a copy.
+    ///
+    /// # Errors
+    /// Returns an error if evidence is invalid or the simulated timestamp overflows.
+    pub fn replay_with_availability(
+        &self,
+        environment: Environment,
+        instrument: &str,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+        availability: ReplayAvailability,
+    ) -> anyhow::Result<Vec<Bar>> {
         segment(instrument)?;
         let windows = history_windows(mapping, from, to, self.evidence.len())?;
         let period = interval(mapping.minutes()?)?;
@@ -349,6 +417,7 @@ impl CandleHistory {
             bars == self.bars,
             "T-Bank normalized history differs from evidence"
         );
+        availability.apply(&mut bars)?;
         Ok(bars)
     }
 }
@@ -1854,6 +1923,63 @@ mod tests {
         );
         assert!(history_windows(mapping(), from, to, 2).is_err());
         assert!(history_windows(mapping(), to, from, 3).is_err());
+    }
+
+    #[rstest::rstest]
+    fn portable_archive_preserves_observations_and_checks_simulated_clocks() {
+        let (from, to, received_at) = window();
+        let bytes = br#"{"candles":[{"open":{"units":"100"},"high":{"units":"100"},"low":{"units":"100"},"close":{"units":"100"},"volume":"3","time":"2025-02-03T07:00:00Z","isComplete":true}]}"#.to_vec();
+        let env = Environment::Sandbox;
+        let history = CandleHistory {
+            bars: decode(&bytes, mapping(), from, to, received_at).unwrap(),
+            evidence: vec![CandleEvidence {
+                environment: env,
+                instrument: "uid".into(),
+                interval: interval(1).unwrap().into(),
+                from,
+                to,
+                received_at,
+                sha256: evidence_digest(&bytes),
+                bytes,
+            }],
+        };
+        let (digest, mut archive) = history.to_archive(env, "uid", mapping(), from, to).unwrap();
+        let load = |bytes: &[u8], id: &str, digest: &str| {
+            CandleHistory::from_archive(bytes, digest, env, id, mapping(), from, to)
+        };
+        assert!(load(&archive, "other", &digest).is_err());
+        let restored = load(&archive, "uid", &digest).unwrap();
+        let simulate = |delay| {
+            restored.replay_with_availability(
+                env,
+                "uid",
+                mapping(),
+                from,
+                to,
+                ReplayAvailability::AssumedDelayNs(delay),
+            )
+        };
+        let simulated = simulate(1_000_000_000).unwrap();
+        assert_eq!(
+            simulated[0].ts_init.as_u64(),
+            simulated[0].ts_event.as_u64() + 1_000_000_000
+        );
+        assert_eq!(simulated[0].volume, history.bars[0].volume);
+        assert!(simulate(u64::MAX).is_err());
+        assert_eq!(
+            restored.replay(env, "uid", mapping(), from, to).unwrap()[0].ts_init,
+            received_at
+        );
+        assert_eq!(
+            restored
+                .to_archive(env, "uid", mapping(), from, to)
+                .unwrap()
+                .0,
+            digest
+        );
+        archive.push(0);
+        assert!(load(&archive, "uid", &digest).is_err());
+        assert!(load(&archive, "uid", &evidence_digest(&archive)).is_err());
     }
 
     #[rstest::rstest]

@@ -16,6 +16,7 @@ __all__ = [
     "MoexHistoryClient",
     "MoexSecurity",
     "RussianBarMapping",
+    "TBankCandleHistory",
     "TBankDataClientConfig",
     "TBankDataClientFactory",
     "TBankHistoryClient",
@@ -58,6 +59,32 @@ class RussianBarMapping:
         size_precision: int,
         volume_multiplier: str,
     ) -> RussianBarMapping: ...
+
+@typing.final
+class TBankCandleHistory:
+    @property
+    def instrument_id(self) -> str: ...
+    @property
+    def mapping(self) -> RussianBarMapping: ...
+    @property
+    def start(self) -> datetime.datetime: ...
+    @property
+    def end(self) -> datetime.datetime: ...
+    @property
+    def receipts(self) -> list[tuple[int, str]]: ...
+    @staticmethod
+    def from_archive(
+        archive: bytes,
+        digest: str,
+        *,
+        environment: str,
+        instrument_id: str,
+        mapping: RussianBarMapping,
+        start: datetime.datetime,
+        end: datetime.datetime,
+    ) -> TBankCandleHistory: ...
+    def to_archive(self) -> tuple[str, bytes]: ...
+    def replay(self, *, assumed_delay_ns: int | None = None) -> list[model.Bar]: ...
 
 @typing.final
 class TBankDataClientConfig:
@@ -114,6 +141,33 @@ class TBankHistoryClient:
     def trading_schedule(
         self, exchange: str, start: datetime.datetime, end: datetime.datetime
     ) -> typing.Awaitable[tuple[str, int, list[tuple[str, bool, list[tuple[str, str, str]]]]]]: ...
+    def bars_range(
+        self,
+        instrument_id: str,
+        mapping: RussianBarMapping,
+        start: datetime.datetime,
+        end: datetime.datetime,
+        *,
+        max_requests: int,
+    ) -> typing.Awaitable[list[model.Bar]]: ...
+    def history(
+        self,
+        instrument_id: str,
+        mapping: RussianBarMapping,
+        start: datetime.datetime,
+        end: datetime.datetime,
+        *,
+        max_requests: int,
+    ) -> typing.Awaitable[TBankCandleHistory]: ...
+    def dated_history(
+        self,
+        provider: TBankInstrumentProvider,
+        bar_type: model.BarType,
+        start: datetime.datetime,
+        end: datetime.datetime,
+        *,
+        max_requests: int,
+    ) -> typing.Awaitable[list[tuple[str, str, TBankCandleHistory]]]: ...
     def bars(
         self,
         instrument_id: str,

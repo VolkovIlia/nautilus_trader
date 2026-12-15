@@ -16,8 +16,10 @@
 Exercise T-Bank instrument discovery, replay and native data-client registration.
 """
 
+import hashlib
 import json
 import runpy
+import struct
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -25,6 +27,8 @@ from pathlib import Path
 
 import pytest
 
+from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.adapters.russian import TBankCandleHistory
 from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
 from nautilus_trader.adapters.russian import TBankHistoryClient
@@ -486,6 +490,181 @@ async def test_position_reports_require_scope_and_age_before_broker_io() -> None
     ambiguous, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE, other]), 100)
     with pytest.raises(RuntimeError, match="ambiguous position UID"):
         await client.position_status_reports("account", ambiguous, 1_000_000_000)
+
+
+def test_candle_archive_replays_observed_and_simulated_clocks(tmp_path: Path) -> None:
+    """
+    Decode a portable TBHIST01 record independently of the Rust archive writer.
+    """
+    bar_type = BarType.from_str("SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL")
+    start = datetime(2026, 3, 16, 7, tzinfo=UTC)
+    end = datetime(2026, 3, 16, 7, 2, tzinfo=UTC)
+    received = int(end.timestamp()) * 1_000_000_000 + 123
+    mapping = RussianBarMapping(bar_type, 2, 0, "10")
+    metadata = json.dumps(
+        [
+            "Sandbox",
+            "share-uid",
+            str(bar_type),
+            2,
+            0,
+            "10",
+            "2026-03-16T07:00:00Z",
+            "2026-03-16T07:02:00Z",
+        ],
+        separators=(",", ":"),
+    ).encode()
+
+    row = {
+        "time": "2026-03-16T07:00:00Z",
+        "isComplete": True,
+        "volume": "3",
+        **{field: {"units": "100"} for field in ("open", "high", "low", "close")},
+    }
+
+    body = json.dumps({"candles": [row]}).encode()
+    archive = (
+        b"TBHIST01"
+        + struct.pack("<I", len(metadata))
+        + metadata
+        + struct.pack("<IQI", 1, received, len(body))
+        + body
+    )
+    digest = hashlib.sha256(archive).hexdigest()
+
+    request = {
+        "environment": "sandbox",
+        "instrument_id": "share-uid",
+        "mapping": mapping,
+        "start": start,
+        "end": end,
+    }
+
+    history = TBankCandleHistory.from_archive(archive, digest, **request)
+    assert history.receipts == [(received, hashlib.sha256(body).hexdigest())]
+    assert history.instrument_id == "share-uid"
+    assert history.start == start
+    assert history.end == end
+    (observed,) = history.replay()
+    (simulated,) = history.replay(assumed_delay_ns=1_000_000_000)
+    assert observed.ts_init == received
+    assert observed.ts_event == simulated.ts_event == received - 60_000_000_123
+    assert simulated.ts_init == simulated.ts_event + 1_000_000_000
+    assert simulated.volume == observed.volume == Quantity.from_str("30")
+    assert simulated.bar_type == bar_type
+    assert history.to_archive() == (digest, archive)
+    assert history.replay() == [observed]
+
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_bars([simulated])
+    assert catalog.query_bars([str(bar_type)]) == [simulated]
+    with pytest.raises(ValueError, match="clock overflow"):
+        history.replay(assumed_delay_ns=2**64 - 1)
+    with pytest.raises(ValueError, match="digest mismatch"):
+        TBankCandleHistory.from_archive(archive[:-1], digest, **request)
+
+    for change in [
+        {"environment": "production"},
+        {"instrument_id": "other"},
+        {"mapping": RussianBarMapping(bar_type, 2, 0, "1")},
+        {"end": start},
+    ]:
+        with pytest.raises(ValueError, match="request mismatch"):
+            TBankCandleHistory.from_archive(archive, digest, **(request | change))
+
+
+@pytest.mark.asyncio
+async def test_history_requires_dated_provider_and_valid_budget() -> None:
+    """
+    Reject current-only snapshots and out-of-budget history before broker I/O.
+    """
+    provider, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    client = TBankHistoryClient("sandbox", "test-token")
+    bar_type = BarType.from_str(f"{equity.id}-1-HOUR-LAST-EXTERNAL")
+    start = datetime(2026, 3, 16, tzinfo=UTC)
+    end = datetime(2026, 3, 17, tzinfo=UTC)
+    with pytest.raises(ValueError, match="dated instrument definitions required"):
+        await client.dated_history(provider, bar_type, start, end, max_requests=2)
+    mapping = RussianBarMapping(bar_type, 2, 0, "10")
+    with pytest.raises(RuntimeError, match="budget exhausted"):
+        await client.history("share-uid", mapping, start, end, max_requests=1)
+
+
+@pytest.mark.asyncio
+async def test_history_rejects_lot_change_inside_hour_before_io() -> None:
+    """
+    Refuse to convert an hourly candle using two lot sizes.
+    """
+    client = TBankHistoryClient("sandbox", "test-token")
+    symbol = "SBER-TQBR.MOEX"
+
+    manifest = {
+        "mapping": {
+            "instrument": symbol,
+            "uid": SHARE["uid"],
+            "price_precision": 2,
+            "size_precision": 0,
+            "lot_size": 10,
+        },
+        "family": "share",
+        "position_uid": SHARE["positionUid"],
+        "ticker": SHARE["ticker"],
+        "class_code": SHARE["classCode"],
+        "exchange": SHARE["exchange"],
+        "isin": SHARE["isin"],
+    }
+
+    start = datetime(2026, 3, 16, 7, tzinfo=UTC)
+    end = datetime(2026, 3, 16, 8, tzinfo=UTC)
+    change = (int(start.timestamp()) + 1800) * 1_000_000_000
+    terms = [
+        {
+            "id": name,
+            "instrument": symbol,
+            "effective_from": effective,
+            "effective_to": expiry,
+            "available_at": effective,
+            "source_sha256": "a" * 64,
+            "money": {
+                "currency": "RUB",
+                "lot_size": lot,
+                "quantity_increment": "1",
+                "price_increment": "0.01",
+                "quotation": "CurrencyPerUnit",
+                "margin": {},
+            },
+        }
+        for name, effective, expiry, lot in [("old", 1, change, "10"), ("new", change, None, "1")]
+    ]
+    provider = TBankInstrumentProvider([json.dumps(manifest)], json.dumps(terms))
+    bar_type = BarType.from_str(f"{symbol}-1-HOUR-LAST-EXTERNAL")
+    with pytest.raises(RuntimeError, match="dated terms change inside a candle"):
+        await client.dated_history(provider, bar_type, start, end, max_requests=2)
+    other = BarType.from_str("OTHER.MOEX-1-HOUR-LAST-EXTERNAL")
+    with pytest.raises(ValueError, match="outside provider inventory"):
+        await client.dated_history(provider, other, start, end, max_requests=2)
+
+
+@pytest.mark.asyncio
+async def test_history_range_rejects_invalid_windows_before_io() -> None:
+    """
+    Reject malformed or underfunded ranges before sending the first request.
+    """
+    client = TBankHistoryClient("sandbox", "test-token")
+    bar = BarType.from_str("SBER-TQBR.MOEX-1-HOUR-LAST-EXTERNAL")
+    mapping = RussianBarMapping(bar, 2, 0, "10")
+    start = datetime(2026, 3, 16, 7, 30, tzinfo=UTC)
+    end = datetime(2026, 3, 17, 7, 30, tzinfo=UTC)
+    with pytest.raises(RuntimeError, match="budget exhausted"):
+        await client.bars_range("share-uid", mapping, start, end, max_requests=2)
+
+    for budget in (0, 1001):
+        with pytest.raises(RuntimeError, match="range or budget"):
+            await client.bars_range("share-uid", mapping, start, end, max_requests=budget)
+    with pytest.raises(RuntimeError, match="range or budget"):
+        await client.bars_range("share-uid", mapping, end, start, max_requests=3)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.bars_range("../other", mapping, start, end, max_requests=3)
 
 
 def test_catalog_rejects_non_catalog_method_before_io() -> None:

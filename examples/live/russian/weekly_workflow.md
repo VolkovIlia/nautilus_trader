@@ -23,6 +23,25 @@ python/.venv/bin/python examples/live/russian/weekly_backtest.py \
   /path/to/capture /path/to/research
 ```
 
+To use T-Bank sandbox history, supply a token file. This short example
+captures three listings for a single research window. For the full set of
+training and holdout weeks, omit the date and ticker overrides.
+
+```bash
+python/.venv/bin/python examples/live/russian/weekly_catalog.py \
+  /path/to/Shares.json /path/to/tbank-capture \
+  --sandbox-token-file /path/to/sandbox-token --tickers SBER GAZP LKOH \
+  --start 2026-12-03T00:00:00+03:00 --end 2026-12-12T00:00:00+03:00
+```
+
+The example checks the current UID, lot, tick and currency against the
+retained reference. It assumes these terms held over the requested period.
+Use [dated history](../../../crates/adapters/russian/PARITY.md#historical-candles-and-receipt-times)
+for changes in lot or price increments. T-Bank captures keep each instrument's
+original responses in a `.tbhist` file and record its SHA-256 and the modeled
+delay in `universe.json`. Preserve a trusted copy of this metadata separately.
+Times with offsets are converted to UTC. Dates without offsets use UTC.
+
 The comparison covers two EMA trend settings, two Donchian breakout settings,
 two RSI mean reversion settings, and buy-and-hold over the same trading window.
 Twelve independent training weeks start with 300,000 virtual RUB apiece. The

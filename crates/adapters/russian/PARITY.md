@@ -46,6 +46,68 @@ data = TBankDataClientConfig([], "sandbox", token, provider=provider)
 builder = builder.add_data_client(None, TBankDataClientFactory(), data)
 ```
 
+### Historical candles and receipt times
+
+`TBankHistoryClient.bars` reads a single window of up to 12 hours.
+`bars_range` and `history` plan the entire interval before the first
+request. The caller sets `max_requests` between 1 and 1,000. The client
+aligns internal boundaries to UTC candle starts, excludes partial candles
+and rejects duplicate or out-of-order bars. A successful response can
+include empty sessions. Validate coverage against the trading calendar.
+
+Use a fixed mapping only for a period with independently verified terms.
+The volume multiplier converts broker lots to native units. For example,
+given the broker UID, native equity and timezone-aware request bounds,
+the following code retains the original observations.
+
+```python
+from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.adapters.russian import TBankCandleHistory
+from nautilus_trader.model import BarType
+
+mapping = RussianBarMapping(
+    BarType.from_str(f"{equity.id}-1-HOUR-LAST-EXTERNAL"),
+    equity.price_precision,
+    equity.size_precision,
+    str(equity.lot_size),
+)
+history = await client.history(uid, mapping, start, end, max_requests=32)
+digest, payload = history.to_archive()
+observed = history.replay()
+```
+
+Store the SHA-256 in a trusted record separate from the archive. The
+`TBHIST01` archive contains the request identity and original responses.
+`history.receipts` lists the receipt time in nanoseconds and response digest
+for each page. The archive can be verified without a network connection.
+
+```python
+restored = TBankCandleHistory.from_archive(
+    payload,
+    digest,
+    environment="sandbox",
+    instrument_id=uid,
+    mapping=mapping,
+    start=start,
+    end=end,
+)
+catalog.write_bars(restored.replay(assumed_delay_ns=1_000_000_000))
+```
+
+Observed bars retain the actual response time in `ts_init`. For a simulated
+backtest, the example explicitly assumes availability one second after the
+exclusive close in `ts_event`. Write the two series to separate catalogs.
+In Rust, `CandleHistory::replay_with_availability` accepts
+`ReplayAvailability::Observed` or `ReplayAvailability::AssumedDelayNs`.
+The original receipt clocks are checked before applying a simulated delay.
+
+For a changing grid, construct `TBankInstrumentProvider` from manifests and
+dated terms. Call `await client.dated_history(provider, bar_type, start, end,
+max_requests=32)`. Each result contains the terms ID, publication SHA-256
+and a `TBankCandleHistory` for one window. Retain the publication and its
+identity alongside the archive. The archive alone only binds the conversion
+grid. Current listing snapshots cannot establish historical lot sizes.
+
 ### Broker identity discovery
 
 Use `await client.moex_catalog("Shares")` to enumerate the MOEX rows of

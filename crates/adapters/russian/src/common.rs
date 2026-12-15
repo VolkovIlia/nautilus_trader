@@ -206,6 +206,30 @@ pub(crate) fn segment(s: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Explicit replay clock policy. Retrieval clocks are never confused with
+/// simulated historical availability. The latency is a caller assumption.
+#[derive(Clone, Copy, Debug)]
+pub enum ReplayAvailability {
+    Observed,
+    AssumedDelayNs(u64),
+}
+
+impl ReplayAvailability {
+    pub(crate) fn apply(self, bars: &mut [Bar]) -> anyhow::Result<()> {
+        if let Self::AssumedDelayNs(delay) = self {
+            for bar in bars {
+                bar.ts_init = bar
+                    .ts_event
+                    .as_u64()
+                    .checked_add(delay)
+                    .context("replay clock overflow")?
+                    .into();
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn ordered(bars: &[Bar]) -> anyhow::Result<()> {
     anyhow::ensure!(
         bars.windows(2)

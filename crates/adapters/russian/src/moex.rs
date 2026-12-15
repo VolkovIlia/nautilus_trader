@@ -10,6 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
 
+pub use crate::common::ReplayAvailability;
 use crate::{
     BarMapping,
     common::{ordered, segment, transport},
@@ -58,14 +59,6 @@ pub struct IssPage {
 pub struct IssHistory {
     pub bars: Vec<Bar>,
     pub pages: Vec<IssPage>,
-}
-
-/// Explicit replay clock policy. Retrieval clocks are never confused with
-/// simulated historical availability. The latency is a caller assumption.
-#[derive(Clone, Copy, Debug)]
-pub enum ReplayAvailability {
-    Observed,
-    AssumedDelayNs(u64),
 }
 
 const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -939,16 +932,7 @@ impl IssHistory {
             "normalized ISS history differs from retained bytes"
         );
 
-        if let ReplayAvailability::AssumedDelayNs(delay) = availability {
-            for bar in &mut result {
-                bar.ts_init = bar
-                    .ts_event
-                    .as_u64()
-                    .checked_add(delay)
-                    .context("replay clock overflow")?
-                    .into();
-            }
-        }
+        availability.apply(&mut result)?;
         Ok(result)
     }
 }

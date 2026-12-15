@@ -19,7 +19,7 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{BarType, QuoteTick},
+    data::{Bar, BarType, QuoteTick},
     financial::{DatedTerms, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
@@ -29,7 +29,7 @@ use nautilus_model::{
     reports::{FillReport, OrderStatusReport},
 };
 use nautilus_system::get_global_pyo3_registry;
-use pyo3::{IntoPyObjectExt, prelude::*};
+use pyo3::{IntoPyObjectExt, prelude::*, types::PyBytes};
 use rust_decimal::Decimal;
 
 pub use self::{PyMoexSecurity as PySecurity, PyRussianBarMapping as PyBarMapping};
@@ -48,7 +48,7 @@ use crate::{
     provider::{
         InstrumentManifest, TBankInstrumentProvider, TBankInstrumentUniverse, VerifiedInstrument,
     },
-    tbank::{Environment, InstrumentKind, TBankClient},
+    tbank::{CandleHistory, Environment, InstrumentKind, ReplayAvailability, TBankClient},
 };
 
 fn opening_order_query(
@@ -247,6 +247,139 @@ impl PyMoexHistoryClient {
                 .map_err(to_pyruntime_err)?;
             Python::attach(|py| records.into_py_any(py))
         })
+    }
+}
+
+/// A verified T-Bank request range with its original receipt clocks and response bytes.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankCandleHistory",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyTBankCandleHistory {
+    inner: CandleHistory,
+    environment: Environment,
+    instrument_id: String,
+    mapping: BarMapping,
+    start: Timestamp,
+    end: Timestamp,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankCandleHistory {
+    /// Verify a trusted SHA-256 and expected request identity without a broker connection.
+    #[staticmethod]
+    #[pyo3(signature = (archive, digest, *, environment, instrument_id, mapping, start, end))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "offline replay requires the complete request identity"
+    )]
+    fn from_archive(
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        digest: &str,
+        environment: &str,
+        instrument_id: String,
+        mapping: PyRussianBarMapping,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> PyResult<Self> {
+        let environment = parse_tbank_environment(environment)?;
+        try_datetime_to_unix_nanos(start).map_err(to_pyvalue_err)?;
+        try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
+        let inner = py
+            .detach(|| {
+                CandleHistory::from_archive(
+                    archive,
+                    digest,
+                    environment,
+                    &instrument_id,
+                    mapping.inner,
+                    start,
+                    end,
+                )
+            })
+            .map_err(to_pyvalue_err)?;
+        Ok(Self {
+            inner,
+            environment,
+            instrument_id,
+            mapping: mapping.inner,
+            start,
+            end,
+        })
+    }
+
+    /// Return the SHA-256 and portable archive bytes. Store the digest separately.
+    fn to_archive<'py>(&self, py: Python<'py>) -> PyResult<(String, Bound<'py, PyBytes>)> {
+        let (digest, bytes) = py
+            .detach(|| {
+                self.inner.to_archive(
+                    self.environment,
+                    &self.instrument_id,
+                    self.mapping,
+                    self.start,
+                    self.end,
+                )
+            })
+            .map_err(to_pyvalue_err)?;
+        Ok((digest, PyBytes::new(py, &bytes)))
+    }
+
+    /// Replay observed bars or explicitly model availability after the close.
+    #[pyo3(signature = (*, assumed_delay_ns=None))]
+    fn replay(&self, py: Python<'_>, assumed_delay_ns: Option<u64>) -> PyResult<Vec<Bar>> {
+        let availability = assumed_delay_ns.map_or(
+            ReplayAvailability::Observed,
+            ReplayAvailability::AssumedDelayNs,
+        );
+        py.detach(|| {
+            self.inner.replay_with_availability(
+                self.environment,
+                &self.instrument_id,
+                self.mapping,
+                self.start,
+                self.end,
+                availability,
+            )
+        })
+        .map_err(to_pyvalue_err)
+    }
+
+    /// Broker UID used for this request.
+    #[getter]
+    fn instrument_id(&self) -> &str {
+        &self.instrument_id
+    }
+
+    /// Native grid used to convert this segment.
+    #[getter]
+    fn mapping(&self) -> PyRussianBarMapping {
+        PyRussianBarMapping {
+            inner: self.mapping,
+        }
+    }
+
+    #[getter]
+    fn start(&self) -> Timestamp {
+        self.start
+    }
+
+    #[getter]
+    fn end(&self) -> Timestamp {
+        self.end
+    }
+
+    /// Receipt time in UTC nanoseconds and SHA-256 per response, including empty pages.
+    #[getter]
+    fn receipts(&self) -> Vec<(u64, String)> {
+        self.inner
+            .evidence
+            .iter()
+            .map(|page| (page.received_at.as_u64(), page.sha256.clone()))
+            .collect()
     }
 }
 
@@ -453,6 +586,116 @@ impl PyTBankHistoryClient {
                 })
                 .collect::<Vec<_>>();
             Ok((evidence.sha256, evidence.received_at.as_u64(), days))
+        })
+    }
+
+    /// Fetch fully contained bars in bounded windows on one verified instrument grid.
+    /// Split the range at lot or tick changes. Receipt times are preserved for every page.
+    #[pyo3(signature = (instrument_id, mapping, start, end, *, max_requests))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.Bar]]", imports = ("typing", "nautilus_trader.model")))]
+    fn bars_range<'py>(
+        &self,
+        py: Python<'py>,
+        instrument_id: String,
+        mapping: PyRussianBarMapping,
+        start: Timestamp,
+        end: Timestamp,
+        max_requests: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        try_datetime_to_unix_nanos(start).map_err(to_pyvalue_err)?;
+        try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let records = client
+                .bars_range(&instrument_id, mapping.inner, start, end, max_requests)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Python::attach(|py| records.into_py_any(py))
+        })
+    }
+
+    /// Fetch fully contained bars and retain all source responses for offline verification.
+    #[pyo3(signature = (instrument_id, mapping, start, end, *, max_requests))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankCandleHistory]", imports = ("typing",)))]
+    fn history<'py>(
+        &self,
+        py: Python<'py>,
+        instrument_id: String,
+        mapping: PyRussianBarMapping,
+        start: Timestamp,
+        end: Timestamp,
+        max_requests: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        try_datetime_to_unix_nanos(start).map_err(to_pyvalue_err)?;
+        try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .history(&instrument_id, mapping.inner, start, end, max_requests)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankCandleHistory {
+                inner,
+                environment: client.environment(),
+                instrument_id,
+                mapping: mapping.inner,
+                start,
+                end,
+            })
+        })
+    }
+
+    /// Resolve lot and tick changes from a provider with explicitly dated definitions.
+    /// Return the terms ID, source SHA-256 and verified history for each request window.
+    #[pyo3(signature = (provider, bar_type, start, end, *, max_requests))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[tuple[str, str, TBankCandleHistory]]]", imports = ("typing",)))]
+    fn dated_history<'py>(
+        &self,
+        py: Python<'py>,
+        provider: &PyTBankInstrumentProvider,
+        bar_type: BarType,
+        start: Timestamp,
+        end: Timestamp,
+        max_requests: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        try_datetime_to_unix_nanos(start).map_err(to_pyvalue_err)?;
+        try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
+        let book = provider
+            .universe
+            .historical_terms()
+            .ok_or_else(|| to_pyvalue_err("dated instrument definitions required"))?;
+        let market = provider
+            .universe
+            .mappings()
+            .find(|m| m.instrument == bar_type.instrument_id())
+            .ok_or_else(|| to_pyvalue_err("bar instrument outside provider inventory"))?;
+        let mapping = BarMapping {
+            bar_type,
+            price_precision: market.price_precision,
+            size_precision: market.size_precision,
+            volume_multiplier: Decimal::from(market.lot_size),
+        };
+        let uid = market.uid.clone();
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let windows = client
+                .dated_history(&uid, mapping, &book, start, end, max_requests)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(windows
+                .into_iter()
+                .map(|(window, inner)| {
+                    let history = PyTBankCandleHistory {
+                        inner,
+                        environment: client.environment(),
+                        instrument_id: uid.clone(),
+                        mapping: window.mapping,
+                        start: window.from,
+                        end: window.to,
+                    };
+                    (window.terms_id, window.source_sha256, history)
+                })
+                .collect::<Vec<_>>())
         })
     }
 
@@ -1522,6 +1765,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRussianBarMapping>()?;
     m.add_class::<PyMoexSecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
+    m.add_class::<PyTBankCandleHistory>()?;
     m.add_class::<PyTBankHistoryClient>()?;
     m.add_class::<PyTBankInstrumentProvider>()?;
     m.add_class::<TBankDataClientConfig>()?;

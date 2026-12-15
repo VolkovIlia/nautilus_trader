@@ -27,6 +27,7 @@ __all__ = [
     "MoexHistoryClient",
     "MoexSecurity",
     "RussianBarMapping",
+    "TBankCandleHistory",
     "TBankDataClientConfig",
     "TBankDataClientFactory",
     "TBankHistoryClient",
