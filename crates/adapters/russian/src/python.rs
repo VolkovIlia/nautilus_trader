@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use nautilus_common::{
     factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
-    messages::execution::{GenerateFillReports, GenerateOrderStatusReports},
+    messages::execution::{
+        GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
+    },
     providers::InstrumentProvider,
 };
 use nautilus_core::{
@@ -19,7 +21,7 @@ use nautilus_core::{
 use nautilus_model::{
     data::{BarType, QuoteTick},
     financial::{DatedTerms, TermsBook},
-    identifiers::{AccountId, ClientId, InstrumentId, Venue, VenueOrderId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue, VenueOrderId},
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
     reports::{FillReport, OrderStatusReport},
@@ -46,6 +48,22 @@ use crate::{
     },
     tbank::{Environment, InstrumentKind, TBankClient},
 };
+
+fn opening_order_query(
+    venue_order_id: Option<VenueOrderId>,
+    client_order_id: Option<ClientOrderId>,
+    instrument_id: Option<InstrumentId>,
+) -> GenerateOrderStatusReport {
+    GenerateOrderStatusReport::new(
+        UUID4::new(),
+        get_atomic_clock_realtime().get_time_ns(),
+        instrument_id,
+        client_order_id,
+        venue_order_id,
+        None,
+        None,
+    )
+}
 
 fn read_retained_orders(
     py: Python<'_>,
@@ -1094,6 +1112,28 @@ impl TBankSandboxExecutionClientConfig {
         })
     }
 
+    /// Refresh one executed opening order against current broker evidence.
+    /// Requires an unlocked journal and at least one order identifier.
+    #[pyo3(signature = (venue_order_id=None, *, client_order_id=None, instrument_id=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[nautilus_trader.model.OrderStatusReport]", imports = ("typing", "nautilus_trader.model")))]
+    fn opening_order_status_report<'py>(
+        &self,
+        py: Python<'py>,
+        venue_order_id: Option<VenueOrderId>,
+        client_order_id: Option<ClientOrderId>,
+        instrument_id: Option<InstrumentId>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cmd = opening_order_query(venue_order_id, client_order_id, instrument_id);
+        let config = self.reconciliation.clone();
+        let max_age_ns = self.max_age_ns;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .opening_order_status_report(&cmd, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Read the last durable status of each native order from an offline journal.
     /// No broker refresh. Inclusive bounds filter first terminal observations only.
     #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, open_only=false))]
@@ -1288,6 +1328,27 @@ impl PyTBankProductionExecutionClientConfig {
                 exposure_limits,
                 max_working_orders,
             })
+        })
+    }
+
+    /// Refresh one executed opening order against current broker evidence.
+    /// Requires an unlocked journal and at least one order identifier.
+    #[pyo3(signature = (venue_order_id=None, *, client_order_id=None, instrument_id=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[nautilus_trader.model.OrderStatusReport]", imports = ("typing", "nautilus_trader.model")))]
+    fn opening_order_status_report<'py>(
+        &self,
+        py: Python<'py>,
+        venue_order_id: Option<VenueOrderId>,
+        client_order_id: Option<ClientOrderId>,
+        instrument_id: Option<InstrumentId>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cmd = opening_order_query(venue_order_id, client_order_id, instrument_id);
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .opening_order_status_report(&cmd)
+                .await
+                .map_err(to_pyruntime_err)
         })
     }
 

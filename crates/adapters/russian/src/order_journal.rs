@@ -12,7 +12,9 @@ use std::{
 };
 
 use anyhow::Context;
-use nautilus_common::messages::execution::{GenerateFillReports, GenerateOrderStatusReports};
+use nautilus_common::messages::execution::{
+    GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
+};
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::execution::reports::retain_order_status_reports;
 use nautilus_model::{
@@ -25,7 +27,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     common::segment,
     financial_stream::{FinancialObservation, FinancialPayload},
-    history_recovery::{BondCouponPosting, ReconciledSpotHistory, verify_coupon_postings},
+    history_recovery::{
+        BondCouponPosting, HistoricalSpotExecution, HistoricalSpotOrder, ReconciledSpotHistory,
+        verify_coupon_postings,
+    },
     orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
     private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch, execution_time_matches},
     reports::{MatchedCosts, SandboxSettlementEvidence},
@@ -756,6 +761,46 @@ impl OrderJournal {
         instruments: &[crate::provider::VerifiedInstrument],
     ) -> anyhow::Result<Vec<FillReport>> {
         self.fill_reports_for_scope(cmd, Some(instruments))
+    }
+
+    pub(crate) fn opening_order(
+        &self,
+        cmd: &GenerateOrderStatusReport,
+    ) -> anyhow::Result<Option<(&HistoricalSpotExecution, &HistoricalSpotOrder)>> {
+        let client = cmd.client_order_id;
+        let venue = cmd.venue_order_id;
+        anyhow::ensure!(
+            cmd.params.is_none() && (client.is_some() || venue.is_some()),
+            "explicit opening order identity required"
+        );
+        let Some(history) = self.rest_spot_baseline() else {
+            return Ok(None);
+        };
+        let Some((id, order)) = history.orders.iter().find(|(_, order)| {
+            venue == Some(order.venue_order_id)
+                || client.is_some_and(|id| id.as_str() == order.request_id)
+        }) else {
+            return Ok(None);
+        };
+        self.verify_private_recovery_inventory()?;
+        anyhow::ensure!(
+            self.unconfirmed_replacement.is_none()
+                && venue.is_none_or(|id| id == order.venue_order_id)
+                && client.is_none_or(|id| id.as_str() == order.request_id)
+                && client.is_none_or(|id| self.request_for_client(id).is_none()),
+            "ambiguous or conflicting opening order identity"
+        );
+        let execution = history
+            .executions
+            .iter()
+            .find(|row| row.operation_id == *id)
+            .context("missing opening execution")?;
+        anyhow::ensure!(
+            cmd.instrument_id
+                .is_none_or(|id| id == execution.instrument_id),
+            "opening order instrument mismatch"
+        );
+        Ok(Some((execution, order)))
     }
 
     // Only the opening history has order evidence but no local request.

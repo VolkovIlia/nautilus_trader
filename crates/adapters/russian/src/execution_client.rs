@@ -266,6 +266,37 @@ pub struct TBankReconciliationConfig {
 }
 
 impl TBankReconciliationConfig {
+    /// Refresh one executed order from the sandbox opening history.
+    ///
+    /// # Errors
+    /// Returns an error if the identity, execution evidence or order terms cannot be verified.
+    pub async fn opening_order_status_report(
+        &self,
+        cmd: &GenerateOrderStatusReport,
+        max_age_ns: u64,
+    ) -> anyhow::Result<OrderStatusReport> {
+        let owner = SandboxOrderClient::reopen(
+            &self.journal_path,
+            &self.broker_account,
+            self.token.clone(),
+            self.timeout_secs,
+        )?;
+        self.query_opening_order(&owner, cmd, max_age_ns).await
+    }
+
+    async fn query_opening_order(
+        &self,
+        owner: &SandboxOrderClient,
+        cmd: &GenerateOrderStatusReport,
+        max_age_ns: u64,
+    ) -> anyhow::Result<OrderStatusReport> {
+        reconciliation_ids(self.instruments.iter().map(|item| &item.manifest))?;
+        owner
+            .opening_order_report(cmd, &self.instruments, self.max_operation_pages, max_age_ns)
+            .await?
+            .context("order not in verified opening history")
+    }
+
     /// Verify and journal the sandbox opening inventory before the first local order.
     /// Uses the same broker reconciliation as cash client startup, without trading.
     ///
@@ -2127,6 +2158,17 @@ impl ExecutionClient for TBankReconciliationClient {
         self.ready()?;
         anyhow::ensure!(cmd.params.is_none(), "unsupported query parameters");
         let mut inner = self.inner.lock().await;
+        let max_age_ns = self
+            .sandbox
+            .as_ref()
+            .map_or(self.observation_budget_ns, |mode| mode.max_age_ns);
+
+        if let Some(report) = inner
+            .opening_order_report(cmd, &self.instruments, self.max_pages, max_age_ns)
+            .await?
+        {
+            return Ok(Some(report));
+        }
         let id = inner.retained_request(cmd.client_order_id, cmd.venue_order_id)?;
         let order = inner
             .journal()
@@ -2945,6 +2987,28 @@ impl ClientConfig for ProfiledProductionConfig {
 }
 
 impl TBankProductionExecutionConfig {
+    /// Refresh one executed order from this production journal's opening history.
+    ///
+    /// # Errors
+    /// Returns an error if the identity, execution evidence or order terms cannot be verified.
+    pub async fn opening_order_status_report(
+        &self,
+        cmd: &GenerateOrderStatusReport,
+    ) -> anyhow::Result<OrderStatusReport> {
+        let config = &self.reconciliation;
+        let owner = SandboxOrderClient::reopen_production(
+            &config.journal_path,
+            &config.broker_account,
+            config.token.clone(),
+            config.timeout_secs,
+            self.instrument,
+            None,
+        )?;
+        config
+            .query_opening_order(&owner, cmd, self.max_age_ns)
+            .await
+    }
+
     /// Binds immutable operator limits. Plain configurations permit recovery and cancellation only.
     #[must_use]
     pub fn with_risk(
@@ -3556,6 +3620,28 @@ mod tests {
                 .retained_fill_reports_with_opening(cmd, &[])
                 .is_err()
         );
+        let mut order_query = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            cmd.ts_init,
+            Some(expected.instrument_id),
+            expected.client_order_id,
+            Some(expected.venue_order_id),
+            None,
+            None,
+        );
+        let (execution, order) = journal.opening_order(&order_query).unwrap().unwrap();
+        assert_eq!(execution.instrument_id, expected.instrument_id);
+        assert_eq!(order.venue_order_id, expected.venue_order_id);
+        order_query.venue_order_id = None;
+        assert!(journal.opening_order(&order_query).unwrap().is_some());
+        order_query.venue_order_id = Some(VenueOrderId::from("unknown"));
+        assert!(journal.opening_order(&order_query).is_err());
+        order_query.client_order_id = None;
+        assert!(journal.opening_order(&order_query).unwrap().is_none());
+        order_query.venue_order_id = Some(expected.venue_order_id);
+        order_query.instrument_id = Some(InstrumentId::from("OTHER.MOEX"));
+        assert!(journal.opening_order(&order_query).is_err());
+
         let mut selected = cmd.clone();
         selected.start = Some(20.into());
         selected.end = Some(20.into());

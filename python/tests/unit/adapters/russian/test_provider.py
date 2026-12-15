@@ -1682,3 +1682,19 @@ async def test_opening_fills_require_verified_instruments_before_io(tmp_path: Pa
     with pytest.raises(RuntimeError, match="verified sandbox shares or funds"):
         await config.reconcile_opening_fills()
     assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_opening_order_requires_retained_identity_before_io(tmp_path: Path) -> None:
+    """
+    Reject missing and unknown identities without issuing a broker request.
+    """
+    path = tmp_path / "opening.jsonl"
+    config = TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]")
+    config.create_journal()
+    original = path.read_bytes()
+    with pytest.raises(RuntimeError, match="explicit opening order identity"):
+        await config.opening_order_status_report()
+    with pytest.raises(RuntimeError, match="not in verified opening history"):
+        await config.opening_order_status_report(client_order_id=ClientOrderId("unknown"))
+    assert path.read_bytes() == original

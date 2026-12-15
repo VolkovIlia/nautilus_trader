@@ -7,14 +7,14 @@ use jiff::Timestamp;
 use nautilus_common::cache::external_netting_position_id;
 use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
-    enums::{LiquiditySide, OrderSide, OrderType},
+    enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::OrderFilled,
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
     position::Position,
-    reports::{ExecutionFillFact, FillCommission},
+    reports::{ExecutionFillFact, FillCommission, OrderStatusReport},
     types::{Currency, Money as NativeMoney, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -773,6 +773,96 @@ pub(crate) fn verify_order(
     })
 }
 
+// The opening journal retains trades and identity, but cannot distinguish
+// a full fill from a canceled remainder. Require the authenticated order
+// state and both current operation cuts before publishing a status.
+pub(crate) fn opening_order_report(
+    account: AccountId,
+    execution: &HistoricalSpotExecution,
+    order: &HistoricalSpotOrder,
+    verified: &VerifiedInstrument,
+    state: &Value,
+    requested_units: i64,
+    observed_at: UnixNanos,
+) -> anyhow::Result<OrderStatusReport> {
+    let mapping = &verified.manifest.mapping;
+    let units = |field: &str| -> anyhow::Result<i64> {
+        integer(&state[field])?
+            .checked_mul(i64::from(mapping.lot_size))
+            .context("opening order quantity overflow")
+    };
+    let filled = units("lotsExecuted")?;
+    anyhow::ensure!(
+        requested_units == units("lotsRequested")?
+            && filled > 0
+            && order.placed_at <= observed_at
+            && execution.instrument_id == mapping.instrument,
+        "opening order quantity, instrument or timestamp mismatch"
+    );
+    let status = match state["executionReportStatus"].as_str() {
+        Some("EXECUTION_REPORT_STATUS_FILL") if requested_units == filled => OrderStatus::Filled,
+        Some("EXECUTION_REPORT_STATUS_CANCELLED") if requested_units > filled => {
+            OrderStatus::Canceled
+        }
+        _ => anyhow::bail!("inconsistent terminal opening order status"),
+    };
+    let tif = match (
+        order.order_type,
+        state.get("timeInForce").and_then(Value::as_str),
+    ) {
+        // Market orders use the same DAY mapping as locally submitted orders.
+        (OrderType::Market, None) if state.get("timeInForce").is_none() => TimeInForce::Day,
+        (OrderType::Market | OrderType::Limit, Some("TIME_IN_FORCE_DAY")) => TimeInForce::Day,
+        (OrderType::Limit, Some("TIME_IN_FORCE_FILL_AND_KILL")) => TimeInForce::Ioc,
+        (OrderType::Limit, Some("TIME_IN_FORCE_FILL_OR_KILL")) if filled == requested_units => {
+            TimeInForce::Fok
+        }
+        _ => anyhow::bail!("opening order time in force unavailable or inconsistent"),
+    };
+    let mut report = OrderStatusReport::new(
+        account,
+        mapping.instrument,
+        Some(ClientOrderId::new_checked(&order.request_id)?),
+        order.venue_order_id,
+        Some(execution.side),
+        order.order_type,
+        tif,
+        status,
+        Quantity::from_decimal_dp(Decimal::from(requested_units), mapping.size_precision)?,
+        Quantity::from_decimal_dp(Decimal::from(filled), mapping.size_precision)?,
+        order.placed_at,
+        observed_at,
+        observed_at,
+        None,
+    );
+
+    if order.order_type == OrderType::Limit {
+        let wire = Money::deserialize(&state["initialSecurityPrice"])?;
+        let nanos = if execution.bond_cash.is_some() {
+            if wire.currency.eq_ignore_ascii_case("pt.") {
+                wire.value.decimal()?.mantissa()
+            } else {
+                clean_bond_quote(wire.rub_nanos(false)?, verified.production_bond_nominal()?)?
+            }
+        } else {
+            wire.rub_nanos(false)?
+        };
+        let exact = Decimal::try_from_i128_with_scale(nanos, 9)?;
+        let price = Price::from_decimal_dp(exact, mapping.price_precision)?;
+        anyhow::ensure!(
+            nanos > 0
+                && price.as_decimal() == exact
+                && execution.trades.iter().all(|trade| match execution.side {
+                    OrderSide::Buy => trade.price_nanos <= nanos,
+                    OrderSide::Sell => trade.price_nanos >= nanos,
+                }),
+            "opening limit price disagrees with execution"
+        );
+        report.price = Some(price);
+    }
+    Ok(report)
+}
+
 pub(crate) fn replay(
     account: &str,
     opened_at: UnixNanos,
@@ -1262,6 +1352,74 @@ mod tests {
         accounts::{Holding, ObservationWindow},
         provider::InstrumentManifest,
     };
+
+    #[rstest::rstest]
+    fn opening_order_requires_verified_terminal_quantities_and_explicit_limit_terms() {
+        let (instrument, _) = crate::orders::tests::fixture();
+        let at = try_datetime_to_unix_nanos("2026-01-03T10:00:00Z".parse().unwrap()).unwrap();
+        let execution = HistoricalSpotExecution {
+            bond_cash: None,
+            operation_id: "opening".into(),
+            instrument_id: instrument.manifest.mapping.instrument,
+            side: OrderSide::Buy,
+            commission_nanos: 3_000_000_000,
+            trades: vec![HistoricalSpotTrade {
+                id: TradeId::from("first"),
+                at,
+                units: 10,
+                price_nanos: 10_000_000_000,
+            }],
+        };
+        let money = |units| json!({"currency": "rub", "units": units});
+        let mut state = json!({
+            "orderId":"opening","orderRequestId":"request","orderType":"ORDER_TYPE_MARKET",
+            "orderDate":"2026-01-03T10:00:00Z","instrumentUid":instrument.manifest.mapping.uid,
+            "direction":"ORDER_DIRECTION_BUY","executionReportStatus":"EXECUTION_REPORT_STATUS_FILL",
+            "lotsExecuted":"1","lotsRequested":"1","executedOrderPrice":money(100),
+            "executedCommission":money(3)
+        });
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let read = |state: &Value, requested| {
+            let order = verify_order(&execution, &instrument, state.clone(), false, false)?;
+            opening_order_report(
+                account,
+                &execution,
+                &order,
+                &instrument,
+                state,
+                requested,
+                at,
+            )
+        };
+        let full = read(&state, 10).unwrap();
+        assert_eq!(full.order_status, OrderStatus::Filled);
+        assert_eq!(full.time_in_force, TimeInForce::Day);
+        assert!(full.price.is_none());
+        assert_eq!(full.quantity, full.filled_qty);
+        assert_eq!(full.filled_qty.as_decimal(), Decimal::TEN);
+        assert!(read(&state, 20).is_err());
+        state["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        assert!(read(&state, 10).is_err());
+        state["lotsRequested"] = json!("2");
+        let canceled = read(&state, 20).unwrap();
+        assert_eq!(canceled.order_status, OrderStatus::Canceled);
+        assert_eq!(canceled.quantity.as_decimal(), Decimal::from(20));
+        assert_eq!(canceled.filled_qty.as_decimal(), Decimal::TEN);
+        state["orderType"] = json!("ORDER_TYPE_LIMIT");
+        state["initialSecurityPrice"] = money(11);
+        assert!(read(&state, 20).is_err());
+        state["timeInForce"] = json!("TIME_IN_FORCE_FILL_OR_KILL");
+        assert!(read(&state, 20).is_err());
+        state["timeInForce"] = json!("TIME_IN_FORCE_FILL_AND_KILL");
+        let limit = read(&state, 20).unwrap();
+        assert_eq!(limit.time_in_force, TimeInForce::Ioc);
+        assert_eq!(limit.price.unwrap().as_decimal(), Decimal::from(11));
+        state["initialSecurityPrice"] = money(9);
+        assert!(read(&state, 20).is_err());
+        state["initialSecurityPrice"] = money(11);
+        state["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_PARTIALLYFILL");
+        assert!(read(&state, 20).is_err());
+    }
 
     #[rstest::rstest]
     fn active_production_partial_fill_reconciles_posted_cash_without_inventing_trade_fees() {

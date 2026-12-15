@@ -4,7 +4,9 @@ use std::{collections::HashSet, path::Path, sync::Arc};
 
 use anyhow::Context;
 use jiff::Timestamp;
-use nautilus_common::messages::execution::{GenerateOrderStatusReports, ModifyOrder, SubmitOrder};
+use nautilus_common::messages::execution::{
+    GenerateOrderStatusReport, GenerateOrderStatusReports, ModifyOrder, SubmitOrder,
+};
 use nautilus_core::{
     UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos, string::secret::SecretString,
     time::get_atomic_clock_realtime,
@@ -807,6 +809,58 @@ impl SandboxOrderClient {
         crate::history_recovery::ReconciledSpotHistory,
         crate::accounts::AccountObservation,
     )> {
+        let (history, inventory, _) = self
+            .spot_snapshot(verified, max_pages, max_age_ns, None)
+            .await?;
+        Ok((history, inventory))
+    }
+
+    pub(crate) async fn opening_order_report(
+        &self,
+        cmd: &GenerateOrderStatusReport,
+        verified: &[crate::provider::VerifiedInstrument],
+        max_pages: usize,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Option<OrderStatusReport>> {
+        let Some((execution, order)) = self.journal.opening_order(cmd)? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            (1..=100).contains(&max_pages)
+                && max_age_ns > 0
+                && verified
+                    .iter()
+                    .any(|instrument| instrument.manifest.mapping.instrument
+                        == execution.instrument_id),
+            "invalid opening order reconciliation scope"
+        );
+        let (history, _, report) = self
+            .spot_snapshot(
+                verified,
+                max_pages,
+                max_age_ns,
+                Some(&execution.operation_id),
+            )
+            .await?;
+        anyhow::ensure!(
+            history.executions.contains(execution)
+                && history.orders.get(&execution.operation_id) == Some(order),
+            "opening order or execution changed since reconciliation"
+        );
+        Ok(Some(report.context("missing opening order report")?))
+    }
+
+    async fn spot_snapshot(
+        &self,
+        verified: &[crate::provider::VerifiedInstrument],
+        max_pages: usize,
+        max_age_ns: u64,
+        selected: Option<&str>,
+    ) -> anyhow::Result<(
+        crate::history_recovery::ReconciledSpotHistory,
+        crate::accounts::AccountObservation,
+        Option<OrderStatusReport>,
+    )> {
         let access = self.account_access().await?;
         let opened_at = access
             .opened_at
@@ -822,6 +876,19 @@ impl SandboxOrderClient {
             max_pages,
         )
         .await?;
+        let requested_units = |rows: &[serde_json::Value]| -> anyhow::Result<Option<i64>> {
+            selected
+                .map(|id| {
+                    let row = rows
+                        .iter()
+                        .find(|row| row["id"] == id)
+                        .context("missing opening order operation")?;
+                    crate::tbank::integer(&row["quantity"])
+                })
+                .transpose()
+        };
+        let requested = requested_units(&operations)?;
+        let mut report = None;
         let after = self.account_observation(verified).await?;
         before.verify_convergence(&after, now(), max_age_ns, max_age_ns)?;
         let replay = match self.client.environment() {
@@ -880,6 +947,8 @@ impl SandboxOrderClient {
                         .request_for_venue(&execution.operation_id)
                         .is_some_and(|id| id.to_string() == request)
             });
+            let selected_state =
+                (Some(execution.operation_id.as_str()) == selected).then(|| raw.clone());
             let order = crate::history_recovery::verify_order(
                 execution,
                 instrument,
@@ -891,6 +960,18 @@ impl SandboxOrderClient {
                 requests.insert(order.request_id.clone()),
                 "duplicate historical order request"
             );
+
+            if let Some(state) = selected_state {
+                report = Some(crate::history_recovery::opening_order_report(
+                    self.account_id()?,
+                    execution,
+                    &order,
+                    instrument,
+                    &state,
+                    requested.context("missing requested units")?,
+                    now(),
+                )?);
+            }
             history.orders.insert(execution.operation_id.clone(), order);
         }
         let next_cut = now();
@@ -902,6 +983,10 @@ impl SandboxOrderClient {
             max_pages,
         )
         .await?;
+        anyhow::ensure!(
+            requested_units(&next_operations)? == requested,
+            "opening order quantity changed during reconciliation"
+        );
         let final_inventory = self.account_observation(verified).await?;
         anyhow::ensure!(
             active == self.active_requests().await?,
@@ -919,7 +1004,7 @@ impl SandboxOrderClient {
         history.verify_replay(&next)?;
         history.as_of = next_cut;
         self.journal.verify_spot_coupons(&history)?;
-        Ok((history, final_inventory))
+        Ok((history, final_inventory, report))
     }
 
     pub(crate) async fn retain_rest_spot_baseline(

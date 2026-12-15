@@ -201,6 +201,13 @@ class TBankProductionExecutionClientConfig:
         exposure_limits_json: str | None = None,
         max_working_orders: int = 1,
     ) -> typing.Awaitable[TBankProductionExecutionClientConfig]: ...
+    def opening_order_status_report(
+        self,
+        venue_order_id: model.VenueOrderId | None = None,
+        *,
+        client_order_id: model.ClientOrderId | None = None,
+        instrument_id: model.InstrumentId | None = None,
+    ) -> typing.Awaitable[model.OrderStatusReport]: ...
     def retained_order_status_reports(
         self,
         instrument_id: model.InstrumentId | None = None,
@@ -288,6 +295,13 @@ class TBankSandboxExecutionClientConfig:
         max_age_ns: int = ...,
     ) -> TBankSandboxExecutionClientConfig: ...
     def reconcile_opening_fills(self) -> typing.Awaitable[list[model.FillReport]]: ...
+    def opening_order_status_report(
+        self,
+        venue_order_id: model.VenueOrderId | None = None,
+        *,
+        client_order_id: model.ClientOrderId | None = None,
+        instrument_id: model.InstrumentId | None = None,
+    ) -> typing.Awaitable[model.OrderStatusReport]: ...
     def retained_order_status_reports(
         self,
         instrument_id: model.InstrumentId | None = None,

@@ -1116,6 +1116,33 @@ for order_id in {fill.venue_order_id for fill in opening}:
     print(order_id, [(trade.trade_id, trade.commission) for trade in trades])
 ```
 
+For a single executed order from that opening history, the cash client's
+`generate_order_status_report` refreshes broker state. With the node stopped,
+the sandbox and production execution configs expose the same query through
+`opening_order_status_report`. Rust provides this method on
+`TBankReconciliationConfig` for sandbox and `TBankProductionExecutionConfig`
+for production. Use at least one order ID from an opening fill. The client
+ID here is the original broker request ID used by opening position replay.
+
+```python
+report = await execution_config.opening_order_status_report(
+    fill.venue_order_id,
+    client_order_id=fill.client_order_id,
+    instrument_id=fill.instrument_id,
+)
+print(report.order_status, report.quantity, report.filled_qty)
+```
+
+This online query compares two operation reads with broker order state and
+the original journal evidence. A canceled remainder retains the original
+requested quantity and the actual filled quantity. The broker order date
+supplies `ts_accepted`. The current state observation supplies `ts_last` and
+`ts_init`, so neither gives the cancellation time. The adapter maps market
+orders to DAY as it does for local orders. Limit orders require explicit
+time in force and an exact initial limit price. If either is missing the
+query fails. These individual reports leave local order ownership, periodic
+open-order checks and the journal unchanged.
+
 An optional `venue_order_id` selects one retained exchange order. Missing
 trade detail, unresolved private evidence and unknown fees on selected
 executions prevent a final report. Cash orders use matched costs. Class
