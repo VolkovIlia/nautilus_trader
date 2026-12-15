@@ -2294,6 +2294,7 @@ impl OrderJournal {
                 && peer.instrument() == next.instrument()
                 && peer.uid() == next.uid()
                 && peer.side() == next.side()
+                && peer.short_strategy == next.short_strategy
                 && peer.native_units(1)? == next.native_units(1)?
                 && peer.request_id() != next.request_id()
                 && peer.client_order_id() != next.client_order_id()

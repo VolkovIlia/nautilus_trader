@@ -1893,6 +1893,8 @@ impl PyTBankSandboxAccount {
 )]
 pub struct TBankSandboxExecutionClientConfig {
     derivative_recovery: bool,
+    #[pyo3(get)]
+    max_short_lots: Option<i64>,
     reconciliation: TBankReconciliationConfig,
     terms: Vec<DatedTerms>,
     max_age_ns: u64,
@@ -1932,7 +1934,7 @@ impl TBankSandboxExecutionClientConfig {
 
     #[new]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (broker_account, token, journal_path, instruments, terms_json, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000))]
+    #[pyo3(signature = (broker_account, token, journal_path, instruments, terms_json, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, *, max_short_lots=None))]
     fn new(
         broker_account: String,
         token: String,
@@ -1942,9 +1944,11 @@ impl TBankSandboxExecutionClientConfig {
         timeout_secs: u64,
         max_operation_pages: usize,
         max_age_ns: u64,
+        max_short_lots: Option<i64>,
     ) -> PyResult<Self> {
-        Ok(Self {
+        let config = Self {
             derivative_recovery: false,
+            max_short_lots,
             reconciliation: TBankReconciliationConfig {
                 broker_account,
                 token: token.into(),
@@ -1958,7 +1962,13 @@ impl TBankSandboxExecutionClientConfig {
             },
             terms: parse_terms(terms_json)?,
             max_age_ns,
-        })
+        };
+
+        if let Some(limit) = max_short_lots {
+            crate::execution_client::validate_short_limit(&config.reconciliation, limit)
+                .map_err(to_pyvalue_err)?;
+        }
+        Ok(config)
     }
 
     /// Reconcile a retained sandbox derivative without a current listing. Trading is disabled.
@@ -1995,6 +2005,7 @@ impl TBankSandboxExecutionClientConfig {
         .0;
         Ok(Self {
             derivative_recovery: true,
+            max_short_lots: None,
             reconciliation: config.reconciliation,
             terms: config.terms,
             max_age_ns,
@@ -2644,6 +2655,11 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                 if config.derivative_recovery {
                     Ok(Box::new(TBankSandboxDerivativeRecoveryConfig(base))
                         as Box<dyn ClientConfig>)
+                } else if let Some(limit) = config.max_short_lots {
+                    Ok(Box::new(
+                        base.with_futures_short_limit(limit)
+                            .map_err(to_pyvalue_err)?,
+                    ) as Box<dyn ClientConfig>)
                 } else {
                     Ok(Box::new(base) as Box<dyn ClientConfig>)
                 }

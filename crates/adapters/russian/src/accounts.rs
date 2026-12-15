@@ -572,8 +572,10 @@ pub(crate) fn decode_scoped(
                     _ => {
                         anyhow::ensure!(
                             row.ticker == "RUB000UTSTOM"
-                                && (matches!(reservation, ClassReservation::Buy { .. })
-                                    || money.len() == 1 && blocked_money.len() == 1),
+                                && (matches!(
+                                    reservation,
+                                    ClassReservation::Buy { .. } | ClassReservation::Short { .. }
+                                ) || money.len() == 1 && blocked_money.len() == 1),
                             "blocked portfolio currency lacks one scoped RUB wallet"
                         );
                         (Currency::RUB(), &mut rub_reservation_matched)
@@ -590,7 +592,10 @@ pub(crate) fn decode_scoped(
                 let future_guarantee_scope = matches!(verified, [instrument]
                     if instrument.manifest.family == InstrumentFamily::Future)
                     && (holdings.iter().any(|holding| holding.quantity != 0)
-                        || matches!(reservation, ClassReservation::Buy { .. }));
+                        || matches!(
+                            reservation,
+                            ClassReservation::Buy { .. } | ClassReservation::Short { .. }
+                        ));
                 // Futures Positions already reports total RUB alongside the
                 // guarantee block. Class recovery independently checks WithdrawLimits.
                 let total = if future_guarantee_scope {
@@ -600,11 +605,14 @@ pub(crate) fn decode_scoped(
                         .checked_add(reserve.amount_nanos)
                         .context("broker recovery wallet total overflow")?
                 };
-                // An unfilled futures buy can lock cash separately from position
+                // An unfilled futures entry can lock cash separately from position
                 // collateral. Positions then reports free RUB, Portfolio reports
                 // total RUB. WithdrawLimits must independently prove the split.
                 let order_only = future_guarantee_scope
-                    && matches!(reservation, ClassReservation::Buy { .. })
+                    && matches!(
+                        reservation,
+                        ClassReservation::Buy { .. } | ClassReservation::Short { .. }
+                    )
                     && holdings.iter().all(|holding| holding.quantity == 0)
                     && currency == Currency::RUB()
                     && available
@@ -668,7 +676,8 @@ pub(crate) fn decode_scoped(
     anyhow::ensure!(
         match reservation {
             ClassReservation::Deliver { .. } => delivery_matched,
-            ClassReservation::Buy { .. } => rub_reservation_matched,
+            ClassReservation::Buy { .. } | ClassReservation::Short { .. } =>
+                rub_reservation_matched,
             _ => true,
         },
         "missing class reservation in portfolio"

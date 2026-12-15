@@ -154,7 +154,28 @@ impl Snapshot {
                 .all(|p| p.trader_id == cmd.trader_id && p.instrument_id == cmd.instrument_id),
             "unscoped native class position"
         );
-        let units = positions.iter().map(|p| p.signed_qty).sum();
+        let units: Decimal = positions.iter().map(|p| p.signed_qty).sum();
+
+        if matches!(
+            cache.instrument(&cmd.instrument_id),
+            Some(InstrumentAny::FuturesContract(_))
+        ) && (units < Decimal::ZERO || cmd.order_init.order_side == OrderSide::Sell)
+        {
+            anyhow::ensure!(
+                cache.resolve_oms_type(cmd.strategy_id, Some(client)) == OmsType::Netting
+                    && !cmd.strategy_id.is_external()
+                    && positions
+                        .iter()
+                        .filter(|p| p.is_open())
+                        .all(|p| p.strategy_id == cmd.strategy_id
+                            && p.id
+                                == nautilus_common::cache::netting_position_id(
+                                    cmd.instrument_id,
+                                    cmd.strategy_id
+                                )),
+                "futures sale or cover requires an owned netting position"
+            );
+        }
         Ok(Self {
             peers,
             state: native
@@ -622,7 +643,7 @@ impl Batch {
                 );
                 let mut child = next.as_ref().clone();
                 child.order_init.order_list_id = None;
-                let pending = PreparedOrder::from_command(
+                let mut pending = PreparedOrder::from_command(
                     owner.journal().account(),
                     &child,
                     &verified,
@@ -631,7 +652,12 @@ impl Batch {
                     self.scope.max_age_ns,
                 )?;
 
-                if verified.manifest.family == InstrumentFamily::Bond {
+                if matches!(
+                    verified.manifest.family,
+                    InstrumentFamily::Bond | InstrumentFamily::Future
+                ) {
+                    pending.short_strategy = order.short_strategy;
+                    pending.validate()?;
                     tail.push(pending);
                 }
             }
@@ -643,7 +669,14 @@ impl Batch {
                     &order,
                     &verified,
                     terms,
-                    &class_funding(&self.client, &order, &verified, &cut).await?,
+                    &class_funding(
+                        &self.client,
+                        &order,
+                        &verified,
+                        &cut,
+                        self.scope.max_short_lots,
+                    )
+                    .await?,
                     &tail,
                 )?;
             }
@@ -897,6 +930,7 @@ mod tests {
             })
             .collect();
         let funding = ClassFunding {
+            max_short_lots: None,
             balances: &[
                 AccountBalance::new_checked(total, Money::zero(Currency::RUB()), total).unwrap(),
             ],

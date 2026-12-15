@@ -2572,6 +2572,49 @@ def test_sandbox_derivative_recovery_binds_reference_and_requires_original_journ
         builder.build()
 
 
+def test_sandbox_futures_short_limit_is_explicit_and_scoped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Register a capped futures route without using broker credentials.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_reference_cycle.py"))
+    row = _future_listing("TYPE_SECURITY", "SBER")
+    row["firstTradeDate"] = "1970-01-01T00:00:01Z"
+    row["lastTradeDate"] = "1970-12-30T00:00:00Z"
+    source = json.dumps(row).encode()
+    manifest, terms = cycle["native_metadata"](source, "future")
+    terms["available_at"] = terms["effective_from"] = 2_000_000_000
+    metadata = json.dumps([terms])
+    path = tmp_path / "short.journal"
+    retained = TBankSandboxExecutionClientConfig.for_derivative_recovery(
+        "demo-42",
+        "test-token",
+        path,
+        json.dumps(manifest),
+        metadata,
+        source,
+    )
+    assert retained.max_short_lots is None
+    args = ("demo-42", "test-token", path, retained.instruments, metadata)
+    assert TBankSandboxExecutionClientConfig(*args).max_short_lots is None
+
+    for limit in (0, -1):
+        with pytest.raises(ValueError, match="max_short_lots"):
+            TBankSandboxExecutionClientConfig(*args, max_short_lots=limit)
+    with pytest.raises(ValueError, match="max_short_lots"):
+        TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]", max_short_lots=1)
+    config = TBankSandboxExecutionClientConfig(*args, max_short_lots=2)
+    assert config.max_short_lots == 2
+    config.create_journal()
+    builder = LiveNode.builder("SHORT", TraderId("TESTER-042"), Environment.SANDBOX)
+    builder = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), config)
+    node = builder.build()
+    node.dispose()
+
+
 def test_sandbox_replay_excludes_only_unfilled_cancellations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

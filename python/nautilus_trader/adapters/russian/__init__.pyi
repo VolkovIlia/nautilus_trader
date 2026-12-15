@@ -456,6 +456,8 @@ class TBankSandboxAccount:
 @typing.final
 class TBankSandboxExecutionClientConfig:
     @property
+    def max_short_lots(self) -> int | None: ...
+    @property
     def equity_order_scope(self) -> list[model.InstrumentId]: ...
     @property
     def account_id(self) -> model.AccountId: ...
@@ -484,6 +486,8 @@ class TBankSandboxExecutionClientConfig:
         timeout_secs: int = 30,
         max_operation_pages: int = 10,
         max_age_ns: int = ...,
+        *,
+        max_short_lots: int | None = None,
     ) -> TBankSandboxExecutionClientConfig: ...
     @staticmethod
     def for_derivative_recovery(

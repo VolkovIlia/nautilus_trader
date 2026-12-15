@@ -3015,6 +3015,48 @@ impl ClientConfig for TBankSandboxExecutionConfig {
     }
 }
 
+/// Opt-in short exposure for a single verified sandbox futures contract.
+#[derive(Clone, Debug)]
+pub struct TBankSandboxFuturesConfig {
+    base: TBankSandboxExecutionConfig,
+    max_short_lots: i64,
+}
+
+impl TBankSandboxExecutionConfig {
+    /// Cap the combined held and outstanding short exposure in broker lots.
+    ///
+    /// # Errors
+    /// Returns an error if the limit is nonpositive or the scope is not a single future.
+    pub fn with_futures_short_limit(
+        self,
+        max_short_lots: i64,
+    ) -> anyhow::Result<TBankSandboxFuturesConfig> {
+        validate_short_limit(&self.reconciliation, max_short_lots)?;
+        Ok(TBankSandboxFuturesConfig {
+            base: self,
+            max_short_lots,
+        })
+    }
+}
+
+pub(crate) fn validate_short_limit(
+    config: &TBankReconciliationConfig,
+    limit: i64,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        limit > 0
+            && matches!(config.instruments.as_slice(), [item] if item.manifest.family == InstrumentFamily::Future),
+        "max_short_lots requires a positive limit and one sandbox future"
+    );
+    Ok(())
+}
+
+impl ClientConfig for TBankSandboxFuturesConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Read-only sandbox settlement for a derivative retained in the native cache.
 /// Pass this configuration to the normal sandbox execution factory.
 #[derive(Clone, Debug)]
@@ -3078,8 +3120,10 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
         let recovery = config
             .as_any()
             .downcast_ref::<TBankSandboxDerivativeRecoveryConfig>();
+        let futures = config.as_any().downcast_ref::<TBankSandboxFuturesConfig>();
         let config = recovery
             .map(|c| &c.0)
+            .or_else(|| futures.map(|c| &c.base))
             .or_else(|| {
                 config
                     .as_any()
@@ -3093,14 +3137,17 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
                 InstrumentFamily::Share | InstrumentFamily::Fund
             )
         }) {
-            return Ok(Box::new(crate::class_execution::ClassExecutionClient::new(
+            let client = crate::class_execution::ClassExecutionClient::new(
                 ClientId::from(name),
                 trader,
                 cache,
                 clock,
                 config,
                 recovery.is_some(),
-            )?));
+            )?;
+            return Ok(Box::new(
+                client.with_short_limit(futures.map(|c| c.max_short_lots)),
+            ));
         }
         let client = TBankReconciliationClient::new(ClientId::from(name), &config.reconciliation)?
             .with_sandbox(config, trader, cache, clock)?;

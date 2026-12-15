@@ -83,6 +83,11 @@ fn requires_class_capacity(
     order: &PreparedOrder,
     original: Option<&PreparedOrder>,
 ) -> anyhow::Result<bool> {
+    if order.opens_short() {
+        // Recheck the sell margin bucket on every replacement, even a price decrease.
+        return Ok(true);
+    }
+
     if order.side() != OrderSide::Buy {
         return Ok(false);
     }
@@ -98,7 +103,10 @@ fn class_limit_requests(
     order: &PreparedOrder,
     terms: &DatedTerms,
 ) -> anyhow::Result<(OrderFunding, Vec<Value>)> {
-    anyhow::ensure!(order.side() == OrderSide::Buy, "expected class buy");
+    anyhow::ensure!(
+        order.side() == OrderSide::Buy || order.opens_short(),
+        "expected funded class limit"
+    );
     let price = order.class_unit_limit(terms)?;
     let request = |price: &Value| json!({"accountId":order.account(),"instrumentId":order.uid(),"price":price});
     let mut requests = vec![request(&price)];
@@ -272,6 +280,48 @@ mod tests {
         .unwrap();
         let err = class_limit_requests(&order, &terms).unwrap_err();
         assert!(err.to_string().contains("inexact monetary price"));
+    }
+
+    #[rstest::rstest]
+    fn short_futures_require_sell_margin_for_both_price_conventions() {
+        use nautilus_model::{financial::QuoteConvention, identifiers::StrategyId};
+        let (mut verified, mut terms) = bond_fixture();
+        verified.manifest.family = InstrumentFamily::Future;
+        terms.money.quotation = QuoteConvention::Points {
+            tick_value: Decimal::new(25, 2),
+        };
+        let mut order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("short"),
+            &verified,
+            &terms,
+            OrderSide::Sell,
+            OrderInstruction::LimitDay,
+            Decimal::from(2),
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        assert!(!requires_class_capacity(&order, None).unwrap());
+        order.short_strategy = Some(StrategyId::from("SHORT-001"));
+        assert!(requires_class_capacity(&order, None).unwrap());
+        assert!(requires_class_capacity(&order, Some(&order)).unwrap());
+        let (funding, requests) = class_limit_requests(&order, &terms).unwrap();
+        assert_eq!(funding, OrderFunding::Margin);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["price"]["units"], "2500");
+        assert_eq!(requests[1]["price"]["units"], "100");
+        let limits = |lots: i64| {
+            json!({"currency":"rub","sellLimits":{"sellMaxLots":"100"},
+            "buyMarginLimits":{"buyMaxLots":"100"},"sellMarginLimits":{"sellMaxLots":lots.to_string()}})
+        };
+        assert!(verify(&order, limits(1), Currency::RUB(), funding).is_err());
+        assert_eq!(
+            verify(&order, limits(2), Currency::RUB(), funding).unwrap(),
+            2
+        );
     }
 
     #[rstest::rstest]

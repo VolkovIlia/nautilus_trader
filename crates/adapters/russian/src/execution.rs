@@ -1914,6 +1914,26 @@ impl SandboxOrderClient {
         )
     }
 
+    // The generic order encoder never grants margin consent. Authorize it
+    // only at the scoped sandbox boundary after native admission.
+    fn apply_short_consent(
+        &self,
+        order: &PreparedOrder,
+        body: &mut serde_json::Value,
+    ) -> anyhow::Result<()> {
+        if order.short_strategy.is_some() {
+            anyhow::ensure!(
+                self.environment() == Environment::Sandbox
+                    && self.class_terms.is_some()
+                    && order.account() == self.journal.account()
+                    && order.has_futures_tick(),
+                "short futures require a scoped sandbox owner"
+            );
+            body["confirmMarginTrade"] = order.opens_short().into();
+        }
+        Ok(())
+    }
+
     // The callback may dispatch a native Submitted event only after durable
     // intent admission. Failure leaves the intent unresolved and sends no RPC.
     pub(crate) async fn submit_after_admission<F>(
@@ -1943,7 +1963,8 @@ impl SandboxOrderClient {
             self.check_production_risk(strategy, &order, snapshot, at, max_age_ns, estimate)
                 .context(crate::production_risk::AdmissionDenied::Risk)?;
         }
-        let body = order.request_body()?;
+        let mut body = order.request_body()?;
+        self.apply_short_consent(&order, &mut body)?;
         if self.environment() == Environment::Production
             && self.journal.pending().iter().any(|id| {
                 self.journal
@@ -2148,8 +2169,10 @@ impl SandboxOrderClient {
         &mut self,
         target: UUID4,
         revised: PreparedOrder,
-        body: serde_json::Value,
+        mut body: serde_json::Value,
     ) -> anyhow::Result<UUID4> {
+        self.apply_short_consent(&revised, &mut body)?;
+
         if self.class_terms.is_some() {
             self.journal.admit_class_replace(target, revised)?;
         } else {
@@ -2685,6 +2708,71 @@ mod tests {
         assert!(read(&[row("one", 1)]).is_err());
         assert!(read(&[row("one", 1), row("two", 2), row("two", 2)]).is_err());
         assert!(read(&[row("one", 1), row("two", 0)]).is_err());
+    }
+
+    #[rstest::rstest]
+    fn short_margin_consent_is_exclusive_to_sandbox_futures_entries() {
+        use nautilus_model::financial::QuoteConvention;
+        use rust_decimal::Decimal;
+
+        use crate::{orders::OrderInstruction, provider::InstrumentFamily};
+
+        let (mut verified, mut terms) = crate::orders::tests::bond_fixture();
+        verified.manifest.family = InstrumentFamily::Future;
+        terms.money.quotation = QuoteConvention::Points {
+            tick_value: Decimal::ONE,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.jsonl");
+        OrderJournal::create(&path, "account").unwrap();
+        let token = || "test-token".to_owned().into();
+        let mut owner = SandboxOrderClient::reopen_class(
+            &path,
+            "account",
+            token(),
+            1,
+            Arc::new(TermsBook::new(vec![terms.clone()]).unwrap()),
+        )
+        .unwrap();
+        let prepare = |side, lots: i64| {
+            let mut order = PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("short"),
+                &verified,
+                &terms,
+                side,
+                OrderInstruction::LimitDay,
+                Decimal::from(lots),
+                Some(Decimal::from(100)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            order.short_strategy = Some(StrategyId::from("SHORT-001"));
+            order
+        };
+
+        for side in [OrderSide::Buy, OrderSide::Sell] {
+            let order = prepare(side, 1);
+            let mut body = order.request_body().unwrap();
+            assert_eq!(body["confirmMarginTrade"], false);
+            owner.apply_short_consent(&order, &mut body).unwrap();
+            assert_eq!(body["confirmMarginTrade"], side == OrderSide::Sell);
+            let next = prepare(side, 2);
+            let mut body = next.replace_body(&order, "venue").unwrap();
+            owner.apply_short_consent(&next, &mut body).unwrap();
+            assert_eq!(body["confirmMarginTrade"], side == OrderSide::Sell);
+        }
+        let order = prepare(OrderSide::Sell, 1);
+        let mut body = order.request_body().unwrap();
+        owner.client = TBankClient::new(Environment::Production, token(), 1).unwrap();
+        assert!(owner.apply_short_consent(&order, &mut body).is_err());
+        assert_eq!(body["confirmMarginTrade"], false);
+        drop(owner);
+        let owner = SandboxOrderClient::reopen(&path, "account", token(), 1).unwrap();
+        assert!(owner.apply_short_consent(&order, &mut body).is_err());
+        assert_eq!(body["confirmMarginTrade"], false);
     }
 
     #[tokio::test]

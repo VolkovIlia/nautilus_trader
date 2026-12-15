@@ -244,6 +244,7 @@ impl ClassExecutionClient {
             client,
             owner: Arc::new(tokio::sync::Mutex::new(owner)),
             scope: ClassScope {
+                max_short_lots: None,
                 verified: verified.clone(),
                 book,
                 asset_wallet: None,
@@ -265,6 +266,11 @@ impl ClassExecutionClient {
             requested_at: Rc::default(),
             bond_reference: Arc::new(RwLock::new(verified.clone())),
         })
+    }
+
+    pub(crate) fn with_short_limit(mut self, limit: Option<i64>) -> Self {
+        self.scope.max_short_lots = limit;
+        self
     }
 
     fn scoped_bond_economics(
@@ -442,7 +448,22 @@ fn resolve_class_target(
         },
     )?;
 
-    if command.order_init.order_side == OrderSide::Buy {
+    if !command.order_init.reduce_only {
+        if command.order_init.order_side == OrderSide::Sell {
+            anyhow::ensure!(
+                matches!(
+                    cache.instrument(&command.instrument_id),
+                    Some(InstrumentAny::FuturesContract(_))
+                ) && cache
+                    .position(&target)
+                    .is_none_or(|position| position.is_closed()
+                        && position.account_id == account
+                        && position.trader_id == command.trader_id
+                        && position.strategy_id == command.strategy_id
+                        && position.instrument_id == command.instrument_id),
+                "explicit futures sale entry requires a flat net position"
+            );
+        }
         command.position_id = None;
         return Ok(None);
     }
@@ -472,14 +493,19 @@ fn class_reduction_entry(
     let entry = cache.try_order_owned(&position.opening_order_id)?;
     anyhow::ensure!(
         cached.is_reduce_only()
-            && cached.order_side() == OrderSide::Sell
+            && (cached.order_side() == OrderSide::Sell
+                || matches!(
+                    cache.instrument(&cached.instrument_id()),
+                    Some(InstrumentAny::FuturesContract(_))
+                ))
+            && position.is_opposite_side(cached.order_side())
             && position.trader_id == cached.trader_id()
             && position.strategy_id == cached.strategy_id()
             && position.account_id == account
             && position.instrument_id == cached.instrument_id()
-            && position.signed_qty >= cached.quantity().as_decimal()
+            && position.quantity >= cached.quantity()
             && entry.is_closed()
-            && entry.order_side() == OrderSide::Buy
+            && entry.order_side() != cached.order_side()
             && entry.account_id() == Some(account)
             && entry.instrument_id() == cached.instrument_id()
             && entry.trader_id() == cached.trader_id()
@@ -533,12 +559,25 @@ fn verify_class_reductions(
             );
         }
 
+        if let Some(strategy) = intent.short_strategy {
+            anyhow::ensure!(
+                order.strategy_id() == strategy
+                    && order.trader_id() == trader
+                    && order.order_side() == intent.side()
+                    && order.instrument_id() == intent.instrument()
+                    && order.account_id().is_none_or(|id| id == account)
+                    && cache.client_id(&id) == Some(&client)
+                    && cache.resolve_oms_type(strategy, Some(client)) == OmsType::Netting,
+                "retained short futures route differs from native cache"
+            );
+        }
+
         if let Some((strategy, target)) = intent.reduction {
             anyhow::ensure!(
                 order.trader_id() == trader
                     && order.strategy_id() == strategy
                     && order.instrument_id() == intent.instrument()
-                    && order.order_side() == OrderSide::Sell
+                    && order.order_side() == intent.side()
                     && order.account_id().is_none_or(|id| id == account)
                     && cache.client_id(&id) == Some(&client)
                     && cache.position_id(&id) == Some(&target)
@@ -1890,6 +1929,13 @@ impl ClassExecutionClient {
                 let derivative =
                     matches!(family, InstrumentFamily::Future | InstrumentFamily::Option);
 
+                if let Some(strategy) = revised.short_strategy {
+                    anyhow::ensure!(
+                        strategy == cmd.strategy_id && units <= Decimal::ZERO,
+                        "short futures replacement scope changed"
+                    );
+                }
+
                 if group.len() > 1 {
                     owner.journal().verify_class_replacement(target, &revised)?;
                 }
@@ -1905,7 +1951,7 @@ impl ClassExecutionClient {
 
                     if reduction.is_some() {
                         anyhow::ensure!(
-                            units >= Decimal::from(revised.native_units(revised.lots())?),
+                            units.abs() >= Decimal::from(revised.native_units(revised.lots())?),
                             "derivative reduction exceeds retained holdings"
                         );
                     } else {
@@ -1925,7 +1971,8 @@ impl ClassExecutionClient {
                         &revised,
                         &verified,
                         terms,
-                        &class_funding(&client, &revised, &verified, &cut).await?,
+                        &class_funding(&client, &revised, &verified, &cut, scope.max_short_lots)
+                            .await?,
                     )?;
                 }
 
@@ -2194,7 +2241,7 @@ fn reserve_command(
         .context("class command lane unavailable")
 }
 
-// A sell reserves native units independently of the cash wallet. Count
+// A covered sale reserves native units independently of the cash wallet. Count
 // only the remaining units of each confirmed peer, including partial fills.
 fn verify_class_peers(
     journal: &crate::order_journal::OrderJournal,
@@ -2235,6 +2282,9 @@ fn verify_class_peers(
             pending.remove(&request)
                 && peer.instrument_id() == order.instrument()
                 && peer.order_side() == order.side()
+                && journal
+                    .order(request)
+                    .is_some_and(|prior| prior.short_strategy == order.short_strategy)
                 && !peer.is_reduce_only()
                 && !report.reduce_only
                 && peer.venue_order_id() == Some(report.venue_order_id),
@@ -2270,7 +2320,7 @@ fn verify_class_peers(
         }
     }
 
-    if order.side() == OrderSide::Sell {
+    if order.side() == OrderSide::Sell && !order.opens_short() {
         let units = Decimal::from(order.native_units(order.lots())?);
         let required = reserved
             .checked_add(units)
@@ -2328,7 +2378,7 @@ async fn prepare(
     let mapping = &verified.manifest.mapping;
     let at = clock();
     let terms = scope.book.resolve(mapping.instrument, at, at)?;
-    let order = PreparedOrder::from_command(
+    let mut order = PreparedOrder::from_command(
         owner.journal().account(),
         command,
         &verified,
@@ -2343,6 +2393,17 @@ async fn prepare(
         ),
         "scoped sandbox requires a limit order"
     );
+
+    if verified.manifest.family == InstrumentFamily::Future
+        && (cut.units < Decimal::ZERO || (cut.units.is_zero() && order.side() == OrderSide::Sell))
+    {
+        anyhow::ensure!(
+            order.side() == OrderSide::Buy || scope.max_short_lots.is_some(),
+            "short futures disabled"
+        );
+        order.short_strategy = Some(command.strategy_id);
+        order.validate()?;
+    }
     verify_class_peers(
         owner.journal(),
         command.trader_id,
@@ -2368,7 +2429,7 @@ async fn prepare(
             &order,
             &verified,
             terms,
-            &class_funding(client, &order, &verified, cut).await?,
+            &class_funding(client, &order, &verified, cut, scope.max_short_lots).await?,
         )?;
     }
 
@@ -2399,6 +2460,7 @@ async fn prepare(
 }
 
 struct ClassFunding<'a> {
+    max_short_lots: Option<i64>,
     balances: &'a [AccountBalance],
     holdings: Decimal,
     margin_per_lot: Option<Decimal>,
@@ -2409,14 +2471,20 @@ async fn class_funding<'a>(
     order: &PreparedOrder,
     verified: &VerifiedInstrument,
     cut: &'a ClassCut,
+    max_short_lots: Option<i64>,
 ) -> anyhow::Result<ClassFunding<'a>> {
-    let margin_per_lot =
-        if verified.manifest.family == InstrumentFamily::Future && order.side() == OrderSide::Buy {
-            Some(live_instruments::futures_margin(client, verified).await?.0)
-        } else {
-            None
-        };
+    let margin_per_lot = if order.opens_short() {
+        Some(live_instruments::futures_margin(client, verified).await?.1)
+    } else if verified.manifest.family == InstrumentFamily::Future
+        && order.side() == OrderSide::Buy
+        && !order.covers_short()
+    {
+        Some(live_instruments::futures_margin(client, verified).await?.0)
+    } else {
+        None
+    };
     Ok(ClassFunding {
+        max_short_lots,
         balances: &cut.balances,
         holdings: cut.units,
         margin_per_lot,
@@ -2452,44 +2520,44 @@ fn verify_pending_cash(
         .filter(|row| row.currency == Currency::RUB())
         .context("missing class settlement wallet")?;
     let margin = funding.margin_per_lot;
-    let mut proposed = class_cash_requirement(order, verified, terms, margin)?;
-    // verify_class_peers already covers a single submission or replacement.
-    let selling_bonds = !tail.is_empty() && order.side() == OrderSide::Sell;
-    let mut title = Decimal::ZERO;
-    if selling_bonds {
-        title = Decimal::from(order.native_units(order.lots())?);
+
+    if order.short_strategy.is_some() {
+        order.validate()?;
     }
+    let mut proposed = class_cash_requirement(order, verified, terms, margin)?;
+    let mut requested = order.lots();
 
     for child in tail {
         anyhow::ensure!(
-            verified.manifest.family == InstrumentFamily::Bond
-                && child.side() == order.side()
+            matches!(
+                verified.manifest.family,
+                InstrumentFamily::Bond | InstrumentFamily::Future
+            ) && child.side() == order.side()
+                && child.short_strategy == order.short_strategy
                 && child.instrument() == order.instrument(),
-            "invalid pending bond list"
+            "invalid pending class list"
         );
+        requested = requested
+            .checked_add(child.lots())
+            .context("pending class lots overflow")?;
         proposed = proposed
             .checked_add(class_cash_requirement(child, verified, terms, margin)?)
-            .context("pending bond cash overflow")?;
-
-        if selling_bonds {
-            title = title
-                .checked_add(Decimal::from(child.native_units(child.lots())?))
-                .context("pending bond title overflow")?;
-        }
+            .context("pending class cash overflow")?;
     }
     let mut required = proposed;
 
     // The guarantee covers both held contracts and working lots. Never
-    // release the portion attributable to an existing long position.
+    // release the portion attributable to an existing position.
     if let Some(per_lot) = margin {
         let lot = terms.money.lot_size;
         anyhow::ensure!(
-            funding.holdings >= Decimal::ZERO
+            (funding.holdings >= Decimal::ZERO || order.opens_short())
                 && funding.holdings.checked_rem(lot) == Some(Decimal::ZERO),
             "invalid futures contract inventory"
         );
         required = funding
             .holdings
+            .abs()
             .checked_div(lot)
             .and_then(|lots| lots.checked_mul(per_lot))
             .and_then(|held| held.checked_add(required))
@@ -2501,7 +2569,7 @@ fn verify_pending_cash(
     // Only a sole replacement can use the original order's reservation.
     if let Some(target) = replacing
         && pending.as_slice() == [target]
-        && order.side() == OrderSide::Buy
+        && (order.opens_short() || (order.side() == OrderSide::Buy && !order.covers_short()))
     {
         let original = journal
             .order(target)
@@ -2520,15 +2588,17 @@ fn verify_pending_cash(
                 .context("missing class peer status")?
                 .lots_executed;
 
-            if selling_bonds {
-                let leaves = peer
-                    .lots()
-                    .checked_sub(executed)
-                    .context("invalid bond execution quantity")?;
-                title = title
-                    .checked_add(Decimal::from(peer.native_units(leaves)?))
-                    .context("working bond title overflow")?;
-            }
+            anyhow::ensure!(
+                peer.side() == order.side() && peer.short_strategy == order.short_strategy,
+                "incompatible working class exposure"
+            );
+            let leaves = peer
+                .lots()
+                .checked_sub(executed)
+                .context("invalid class execution quantity")?;
+            requested = requested
+                .checked_add(leaves)
+                .context("working class lots overflow")?;
             required = required
                 .checked_add(remaining_cash_requirement(
                     peer, verified, terms, executed, margin,
@@ -2536,15 +2606,47 @@ fn verify_pending_cash(
                 .context("working class cash overflow")?;
         }
     }
-    anyhow::ensure!(
-        !selling_bonds || funding.holdings >= title,
-        "insufficient unreserved bonds"
-    );
-    let aggregate = if order.side() == OrderSide::Buy {
-        rub.total
-    } else {
-        rub.free
-    };
+
+    if order.short_strategy.is_some() {
+        let lot = terms.money.lot_size;
+        anyhow::ensure!(
+            verified.manifest.family == InstrumentFamily::Future
+                && funding.holdings <= Decimal::ZERO
+                && funding.holdings.checked_rem(lot) == Some(Decimal::ZERO),
+            "invalid signed futures inventory"
+        );
+        let held = funding
+            .holdings
+            .abs()
+            .checked_div(lot)
+            .context("invalid futures lot")?;
+        if order.opens_short() {
+            let limit = funding.max_short_lots.context("short futures disabled")?;
+            anyhow::ensure!(
+                verified.source["instrument"]["shortEnabledFlag"].as_bool() == Some(true)
+                    && held
+                        .checked_add(Decimal::from(requested))
+                        .is_some_and(|total| total <= Decimal::from(limit)),
+                "short sale unavailable or lot limit exceeded"
+            );
+        } else {
+            anyhow::ensure!(
+                Decimal::from(requested) <= held,
+                "purchase exceeds uncovered short position"
+            );
+        }
+    } else if !tail.is_empty() && order.side() == OrderSide::Sell {
+        anyhow::ensure!(
+            funding.holdings >= Decimal::from(order.native_units(requested)?),
+            "insufficient unreserved class holdings"
+        );
+    }
+    let aggregate =
+        if order.opens_short() || (order.side() == OrderSide::Buy && !order.covers_short()) {
+            rub.total
+        } else {
+            rub.free
+        };
     anyhow::ensure!(
         available >= proposed && aggregate.as_decimal() >= required,
         "insufficient funds for working class orders"
@@ -2664,18 +2766,19 @@ fn remaining_cash_requirement(
         .money
         .consideration(price, units, QuantityUnit::Native)?;
     let notional = Decimal::try_from_i128_with_scale(notional.amount_nanos, 9)?.abs();
-    // Sales cannot open short positions. Title is checked separately.
-    let principal = if order.side() == OrderSide::Sell {
-        Decimal::ZERO
-    } else if verified.manifest.family == InstrumentFamily::Future {
-        margin_per_lot
-            .filter(|value| *value > Decimal::ZERO)
-            .context("missing futures margin")?
-            .checked_mul(Decimal::from(order.lots() - executed))
-            .context("futures collateral overflow")?
-    } else {
-        notional
-    };
+    // Closing either side consumes commission without opening new exposure.
+    let principal =
+        if (order.side() == OrderSide::Sell && !order.opens_short()) || order.covers_short() {
+            Decimal::ZERO
+        } else if verified.manifest.family == InstrumentFamily::Future {
+            margin_per_lot
+                .filter(|value| *value > Decimal::ZERO)
+                .context("missing futures margin")?
+                .checked_mul(Decimal::from(order.lots() - executed))
+                .context("futures collateral overflow")?
+        } else {
+            notional
+        };
     notional
         .checked_mul(Decimal::new(5, 4))
         .and_then(|fee| principal.checked_add(fee))
@@ -3291,6 +3394,7 @@ mod tests {
                 verified,
                 terms,
                 &ClassFunding {
+                    max_short_lots: None,
                     balances: &[wallet],
                     holdings,
                     margin_per_lot: margin,
@@ -3383,6 +3487,101 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn short_futures_cap_cash_and_cover_include_the_entire_list() {
+        use nautilus_model::{identifiers::StrategyId, types::Money};
+
+        use crate::order_journal::OrderJournal;
+
+        let (mut verified, mut terms) = crate::orders::tests::bond_fixture();
+        verified.manifest.family = InstrumentFamily::Future;
+        verified.source["instrument"]["shortEnabledFlag"] = true.into();
+        terms.money.quotation = QuoteConvention::Points {
+            tick_value: Decimal::new(25, 2),
+        };
+        let strategy = StrategyId::from("SHORT-001");
+        let prepare = |id: &str, side, price: i64| {
+            let mut order = PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from(id),
+                &verified,
+                &terms,
+                side,
+                OrderInstruction::LimitDay,
+                Decimal::ONE,
+                Some(Decimal::from(price)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            order.short_strategy = Some(strategy);
+            order.validate().unwrap();
+            order
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let sell = prepare("sell", OrderSide::Sell, 100);
+        let peer = prepare("peer", OrderSide::Sell, 100);
+        let buy = prepare("buy", OrderSide::Buy, 100);
+        let second = prepare("second", OrderSide::Buy, 100);
+        let money = |v| Money::from_decimal_exact(v, Currency::RUB()).unwrap();
+        let check = |order: &PreparedOrder, tail: &[PreparedOrder], held: i64, cap, free| {
+            let locked = Decimal::from(held.abs() * 150);
+            let balances = [AccountBalance::new(
+                money(locked + free),
+                money(locked),
+                money(free),
+            )];
+            verify_pending_cash(
+                &journal,
+                None,
+                order,
+                &verified,
+                &terms,
+                &ClassFunding {
+                    balances: &balances,
+                    holdings: Decimal::from(held),
+                    max_short_lots: cap,
+                    margin_per_lot: order.opens_short().then_some(Decimal::from(150)),
+                },
+                tail,
+            )
+        };
+        let margin_and_fees = Decimal::new(3025, 1);
+        let tail = std::slice::from_ref(&peer);
+        check(&sell, tail, -1, Some(3), margin_and_fees).unwrap();
+        assert!(check(&sell, tail, -1, Some(2), margin_and_fees).is_err());
+        assert!(
+            check(
+                &sell,
+                tail,
+                -1,
+                Some(3),
+                margin_and_fees - Decimal::new(1, 9)
+            )
+            .is_err()
+        );
+        assert!(check(&sell, &[], 0, None, margin_and_fees).is_err());
+        assert!(check(&sell, &[], 1, Some(3), margin_and_fees).is_err());
+        assert!(check(&buy, tail, -2, Some(3), margin_and_fees).is_err());
+        let covers = std::slice::from_ref(&second);
+        let fees = Decimal::new(25, 1);
+        check(&buy, covers, -2, None, fees).unwrap();
+        assert!(check(&buy, covers, -1, Some(3), fees).is_err());
+        assert!(check(&buy, covers, -2, Some(3), fees - Decimal::new(1, 9)).is_err());
+        let mut replacement = prepare("sell", OrderSide::Sell, 101);
+        replacement.validate_replacement(&sell).unwrap();
+        replacement.short_strategy = None;
+        assert!(replacement.validate_replacement(&sell).is_err());
+        let request = sell.request_id();
+        journal.admit_submit(sell.clone()).unwrap();
+        drop(journal);
+        let reopened = OrderJournal::reopen(&path, "account").unwrap();
+        assert_eq!(reopened.order(request).unwrap(), &sell);
+    }
+
+    #[rstest::rstest]
     fn futures_replacement_never_spends_collateral_for_held_contracts() {
         use nautilus_model::types::Money;
 
@@ -3427,6 +3626,7 @@ mod tests {
                 &verified,
                 &terms,
                 &ClassFunding {
+                    max_short_lots: None,
                     balances: &[wallet],
                     holdings,
                     margin_per_lot: Some(Decimal::from(150)),
@@ -4505,6 +4705,7 @@ mod tests {
         )
         .unwrap();
         let scope = ClassScope {
+            max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
             asset_wallet: None,
@@ -4870,6 +5071,66 @@ mod tests {
                     .unwrap()
                     .total,
                 total
+            );
+        }
+
+        if signed_qty < Decimal::ZERO {
+            let mut cache = cache.borrow_mut();
+            let target = *cache.position_id(&id).unwrap();
+            let strategy = order.strategy_id();
+            let trader = order.trader_id();
+            let cover = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument)
+                .client_order_id(ClientOrderId::from("cover"))
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(2))
+                .price(Price::from("98.00"))
+                .time_in_force(TimeInForce::Day)
+                .reduce_only(true)
+                .build();
+            cache
+                .add_order(cover.clone(), Some(target), Some(client), false)
+                .unwrap();
+            let mut cmd = SubmitOrder::new(
+                trader,
+                Some(client),
+                strategy,
+                instrument,
+                cover.client_order_id(),
+                cover.init_event().clone(),
+                None,
+                Some(target),
+                None,
+                UUID4::new(),
+                21.into(),
+                None,
+            );
+            let entry = resolve_class_target(&mut cmd, &cover, &cache, client, account, &[])
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.client_order_id(), id);
+            verify_class_entry(&entry, &canceled).unwrap();
+            let terms = scope
+                .book
+                .resolve(instrument, 22.into(), 22.into())
+                .unwrap();
+            let mut intent =
+                PreparedOrder::from_command("account", &cmd, &scope.verified, terms, 22.into(), 20)
+                    .unwrap();
+            intent.reduction = Some((strategy, target));
+            assert!(intent.validate().is_err());
+            intent.short_strategy = Some(strategy);
+            intent.validate().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("cover.jsonl");
+            let mut journal = crate::order_journal::OrderJournal::create(&path, "account").unwrap();
+            journal.admit_submit(intent).unwrap();
+            drop(journal);
+            let journal = crate::order_journal::OrderJournal::reopen(&path, "account").unwrap();
+            verify_class_reductions(&cache, &journal, trader, client, account).unwrap();
+            assert!(
+                verify_class_reductions(&cache, &journal, trader, ClientId::from("OTHER"), account)
+                    .is_err()
             );
         }
         working

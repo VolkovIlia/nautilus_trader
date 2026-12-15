@@ -858,7 +858,7 @@ set again. A new fill during this check requires reconciliation.
 
 Free RUB must cover the proposed purchase. Total RUB must cover the
 remaining lots across the group, including fees and accrued interest
-where applicable. For sales, the proposed quantity and the remaining lots
+where applicable. For covered sales, the proposed quantity and remaining lots
 of other orders must fit the verified holdings. Free RUB must cover the
 fees for all outstanding sales.
 
@@ -871,8 +871,8 @@ the dated tick size and RUB tick value. Both must match the independent
 margin and checks coverage for held contracts, remaining working lots
 and estimated fees. A larger purchase also requires the broker's margin
 buy limit to cover the full revised quantity. An option uses the premium
-in RUB and the broker's cash buy limit. A sale may only reduce an existing
-long position. A targeted reduce-only order must remain on its original
+in RUB and the broker's cash buy limit. Option sales and default futures
+sales may only reduce an existing long position. A targeted reduce-only order must remain on its original
 netting position, cannot grow and requires exclusive admission.
 
 The T-Bank cash client and single-instrument sandbox clients accept a
@@ -1676,20 +1676,59 @@ the cash reconciliation only. Individual trade fees remain unknown until
 terminal settlement. Missing evidence, a changing order or a native fill
 without its matching position fragment prevents resume.
 
-The scoped sandbox futures ledger preserves the sign of settled trades.
-To reconcile a net short, the execution history, Positions and Portfolio
-must agree on the negative quantity. The account must have a positive RUB
-block fully confirmed as guarantee by WithdrawLimits and no working
-reservations. Futures notional never credits the wallet. The native
-execution engine can replay multiple fills of a sale with pending fees
-on the opted-in broker margin account under NETTING and settle their
-commissions once. This does not enable new short sales or recovery of
-a still-working short sale. Opening and covering shorts require separate
-admission and reservation support. Cash class recovery remains long-only.
+### Sandbox futures shorts
 
-For futures buys, Positions and WithdrawLimits must report the same RUB
+Short entry is disabled by default. To opt in for a single verified
+futures contract on an exclusively controlled sandbox account, set
+`max_short_lots` on `TBankSandboxExecutionClientConfig` in Python.
+In Rust, pass the result of `config.with_futures_short_limit(2)?` to
+the same sandbox execution factory. Both routes require a positive
+integer lot limit. Strategy quantities remain in native units.
+
+```python
+execution = TBankSandboxExecutionClientConfig(
+    account,
+    token,
+    journal_path,
+    [verified_future],
+    terms_json,
+    max_short_lots=2,
+)
+```
+
+With NETTING, submit an ordinary DAY or IOC sell limit from flat or
+while short. A sale against a long position still requires enough free
+contracts to cover it. Close the long before opening a short. A buy while
+short can cover at most the unreserved short quantity. To target a
+specific position use a reduce-only buy with its native position ID.
+The client verifies the strategy, account, original sale and remaining
+position locally. Covering does not require enabling new short sales.
+
+Short entry requires the broker's short permission and sell margin lot
+limit, including on replacement. Admission counts held lots, unfilled
+peers and the proposed list together. It checks collateral using the
+sell amount from `GetFuturesMargin` plus estimated commissions. Only
+the scoped sandbox owner sets `confirmMarginTrade` for opening or
+increasing a short. Covers and production requests retain the default
+false value. Do not rely on a locally computed limit to prevent trades
+from other applications using the same account.
+
+The journal retains the strategy and distinguishes opening and covering
+requests across restarts. The execution history, Positions and Portfolio
+must agree on the signed quantity. A negative position requires a
+positive RUB block fully confirmed by WithdrawLimits. An active short
+sale must also cover the remaining lots and held contracts at the
+current sell margin. A cover cannot exceed the outstanding short.
+Futures notional never credits the wallet. The native execution engine
+can replay multiple fills with pending fees and settle each commission
+once. Broker confirmation of the short lifecycle, including a restart
+with a partially filled order, remains outstanding.
+
+### Sandbox class reservations
+
+For opening futures orders, Positions and WithdrawLimits must report the same RUB
 block. A position guarantee is included in the Positions wallet. With no
-position, a working purchase can instead reserve cash with zero guarantee.
+position, a working entry can instead reserve cash with zero guarantee.
 In that case Positions reports free cash, and free cash plus the entire
 block must match both Portfolio and WithdrawLimits totals. The reserve
 must still cover the required margin. A mixed block with a nonzero
@@ -1763,8 +1802,9 @@ before append, and an incomplete tail prevents reopening. Keep the journal
 private because it contains broker transaction data.
 
 Class sandbox accounts remain scoped to one instrument. DAY and IOC
-limits accept multiple whole lots. The account must own the full sale
-quantity. A purchase must fit both the broker lot limit and available
+limits accept multiple whole lots. Except for explicitly enabled futures
+shorts, the account must own the full sale quantity. A purchase must fit
+both the broker lot limit and available
 cash, including collateral per futures lot or accrued interest for bonds.
 
 The sandbox requests `GetSandboxMaxLots` at the limit price on submission

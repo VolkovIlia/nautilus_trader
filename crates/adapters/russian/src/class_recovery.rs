@@ -124,6 +124,7 @@ impl ClassCut {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ClassScope {
+    pub max_short_lots: Option<i64>,
     pub verified: VerifiedInstrument,
     pub book: Arc<TermsBook>,
     pub asset_wallet: Option<Currency>,
@@ -137,6 +138,13 @@ pub(crate) enum ClassReservation {
     None,
     Buy {
         minimum_nanos: i128,
+    },
+    Short {
+        remaining_lots: i64,
+        per_lot: Decimal,
+    },
+    Cover {
+        units: i64,
     },
     Sell {
         units: i64,
@@ -155,6 +163,22 @@ impl ClassReservation {
                 minimum_nanos: a
                     .checked_add(b)
                     .context("class cash reservation overflow")?,
+            }),
+            (
+                Self::Short {
+                    remaining_lots: a,
+                    per_lot,
+                },
+                Self::Short {
+                    remaining_lots: b,
+                    per_lot: other,
+                },
+            ) if per_lot == other => Ok(Self::Short {
+                remaining_lots: a.checked_add(b).context("short reservation overflow")?,
+                per_lot,
+            }),
+            (Self::Cover { units: a }, Self::Cover { units: b }) => Ok(Self::Cover {
+                units: a.checked_add(b).context("short cover overflow")?,
             }),
             (Self::Sell { units: a }, Self::Sell { units: b }) => Ok(Self::Sell {
                 units: a
@@ -227,6 +251,25 @@ impl ClassScope {
         let remaining = order.lots() - executed;
         let units = order.native_units(remaining)?;
         let size = Decimal::from(units);
+
+        if order.short_strategy.is_some() {
+            anyhow::ensure!(
+                self.verified.manifest.family == InstrumentFamily::Future
+                    && self.asset_wallet.is_none(),
+                "unexpected short reservation"
+            );
+            order.verify_futures_tick(terms)?;
+            return if order.opens_short() {
+                Ok(ClassReservation::Short {
+                    remaining_lots: remaining,
+                    per_lot: margin
+                        .filter(|v| *v > Decimal::ZERO)
+                        .context("missing short futures collateral")?,
+                })
+            } else {
+                Ok(ClassReservation::Cover { units })
+            };
+        }
 
         if order.side() == OrderSide::Sell {
             return match self.asset_wallet {
@@ -333,7 +376,14 @@ impl ClassScope {
                 "working class order closed during reservation"
             );
 
-            if observed.is_empty() && order.side() == OrderSide::Buy {
+            if observed.is_empty() && order.opens_short() {
+                margin = Some(
+                    crate::live_instruments::futures_margin(client, &self.verified)
+                        .await?
+                        .1,
+                );
+            } else if observed.is_empty() && order.side() == OrderSide::Buy && !order.covers_short()
+            {
                 match self.verified.manifest.family {
                     InstrumentFamily::Bond => {
                         current.verified = self.verified.refreshed(client, &self.book).await?;
@@ -732,10 +782,44 @@ impl ClassScope {
             anyhow::ensure!(
                 self.verified.manifest.family == InstrumentFamily::Future
                     && self.asset_wallet.is_none()
-                    && matches!(reservation, ClassReservation::None)
+                    && matches!(
+                        reservation,
+                        ClassReservation::None
+                            | ClassReservation::Short { .. }
+                            | ClassReservation::Cover { .. }
+                    )
                     && locked > 0
                     && guarantee == Some(locked),
                 "unverified short futures inventory"
+            );
+        }
+
+        if let ClassReservation::Short {
+            remaining_lots,
+            per_lot,
+        } = reservation
+        {
+            let lot = Decimal::from(self.verified.manifest.mapping.lot_size);
+            let minimum = units
+                .abs()
+                .checked_div(lot)
+                .and_then(|held| held.checked_add(Decimal::from(remaining_lots)))
+                .and_then(|lots| lots.checked_mul(per_lot))
+                .context("short collateral overflow")?;
+            anyhow::ensure!(
+                self.verified.manifest.family == InstrumentFamily::Future
+                    && guarantee.is_some()
+                    && units <= Decimal::ZERO
+                    && units.checked_rem(lot) == Some(Decimal::ZERO)
+                    && Decimal::try_from_i128_with_scale(locked, 9)? >= minimum,
+                "insufficient short futures collateral"
+            );
+        }
+
+        if let ClassReservation::Cover { units: pending } = reservation {
+            anyhow::ensure!(
+                short && Decimal::from(pending) <= units.abs(),
+                "working purchase exceeds short inventory"
             );
         }
         let expected_title = match reservation {
@@ -786,7 +870,10 @@ impl ClassScope {
         }
         let total = if guarantee == Some(0) && locked > 0 {
             anyhow::ensure!(
-                matches!(reservation, ClassReservation::Buy { .. }) && units.is_zero(),
+                matches!(
+                    reservation,
+                    ClassReservation::Buy { .. } | ClassReservation::Short { .. }
+                ) && units.is_zero(),
                 "unexpected futures order block"
             );
             wallet(rub_currency)
@@ -972,7 +1059,7 @@ pub(crate) fn clock() -> UnixNanos {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::financial::ExactMoney;
+    use nautilus_model::{financial::ExactMoney, identifiers::StrategyId};
     use rstest::rstest;
 
     use super::*;
@@ -997,7 +1084,7 @@ mod tests {
             tick_value: Decimal::new(25, 2),
         };
         let request = UUID4::new();
-        let order = PreparedOrder::prepare(
+        let mut order = PreparedOrder::prepare(
             "account",
             request,
             ClientOrderId::from("partial"),
@@ -1011,6 +1098,10 @@ mod tests {
             5,
         )
         .unwrap();
+
+        if side == OrderSide::Sell {
+            order.short_strategy = Some(StrategyId::from("SHORT-001"));
+        }
         let account = AccountId::from("TBANK_SANDBOX-account");
         let timestamp = "1970-01-01T00:00:00.000000012Z";
         let price = json!({"currency":"pt.", "units":points.to_string()});
@@ -1119,6 +1210,23 @@ mod tests {
             book.clone(),
         )
         .unwrap();
+
+        if side == OrderSide::Sell {
+            let scope = ClassScope {
+                verified: verified.clone(),
+                book: book.clone(),
+                asset_wallet: None,
+                max_short_lots: Some(3),
+                max_age_ns: 10,
+                max_pages: 1,
+            };
+            let restored = owner.journal().order(request).unwrap();
+            assert!(scope.reservation(restored, 1, None).is_err());
+            assert!(matches!(
+                scope.reservation(restored, 1, Some(Decimal::from(125))).unwrap(),
+                ClassReservation::Short { remaining_lots: 2, per_lot } if per_lot == Decimal::from(125)
+            ));
+        }
         owner
             .retain_working_class_stages(request, stages.clone())
             .unwrap();
@@ -1169,6 +1277,7 @@ mod tests {
         let (mut verified, terms) = crate::orders::tests::bond_fixture();
         verified.manifest.family = InstrumentFamily::Future;
         let scope = ClassScope {
+            max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
             asset_wallet: None,
@@ -1229,6 +1338,18 @@ mod tests {
             assert!(check(-2, block, none).is_err());
         }
         assert!(check(-2, Some(guarantee), ClassReservation::Sell { units: 1 }).is_err());
+        let sale = ClassReservation::Short {
+            remaining_lots: 1,
+            per_lot: Decimal::from(125),
+        };
+        let pair = sale.combine(sale).unwrap();
+        check(-2, Some(guarantee), pair).unwrap();
+        assert!(check(-2, Some(guarantee), pair.combine(sale).unwrap()).is_err());
+        let cover = ClassReservation::Cover { units: 1 };
+        check(-2, Some(guarantee), cover.combine(cover).unwrap()).unwrap();
+        assert!(check(-2, Some(guarantee), ClassReservation::Cover { units: 3 }).is_err());
+        assert!(sale.combine(cover).is_err());
+        assert!(sale.combine(ClassReservation::Sell { units: 1 }).is_err());
     }
 
     #[rstest]
@@ -1359,6 +1480,7 @@ mod tests {
         };
         let future = family == InstrumentFamily::Future;
         let scope = ClassScope {
+            max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms.clone()]).unwrap()),
             asset_wallet: (family == InstrumentFamily::Currency).then(|| "CNY".parse().unwrap()),
@@ -1389,6 +1511,12 @@ mod tests {
         let remaining = scope.reservation(&order, 1, margin);
 
         if future {
+            let mut cover = prepare(OrderInstruction::LimitDay, OrderSide::Buy);
+            cover.short_strategy = Some(StrategyId::from("SHORT-001"));
+            assert!(matches!(
+                scope.reservation(&cover, 1, None).unwrap(),
+                ClassReservation::Cover { units: 1 }
+            ));
             assert!(matches!(
                 remaining.unwrap(),
                 ClassReservation::Buy {
@@ -1560,6 +1688,7 @@ mod tests {
         verified.manifest.family = family;
         let asset = (family == InstrumentFamily::Currency).then(|| "CNY".parse().unwrap());
         let scope = ClassScope {
+            max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
             asset_wallet: asset,

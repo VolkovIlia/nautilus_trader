@@ -374,6 +374,10 @@ pub struct PreparedOrder {
     // Store their initialization and broker request IDs in dispatch order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) list_tail: Vec<(ClientOrderId, UUID4, UUID4)>,
+    // A sell adds short exposure, a buy covers it. Never reinterpret a
+    // request on restart from the current (possibly already filled) position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) short_strategy: Option<StrategyId>,
     // Local routing proof only. T-Bank has no reduce-only wire field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reduction: Option<(StrategyId, PositionId)>,
@@ -555,6 +559,7 @@ impl PreparedOrder {
                 .transpose()?,
             release_submission: None,
             list_submission: None,
+            short_strategy: None,
             list_tail: Vec::new(),
             reduction: None,
         };
@@ -647,10 +652,24 @@ impl PreparedOrder {
             wire_price(nanos)?;
         }
 
-        anyhow::ensure!(
-            self.reduction.is_none() || self.side == OrderSide::Sell,
-            "invalid retained cash reduction"
-        );
+        if let Some(strategy) = self.short_strategy {
+            anyhow::ensure!(
+                self.has_futures_tick()
+                    && !strategy.is_external()
+                    && self
+                        .reduction
+                        .is_none_or(|(owner, _)| owner == strategy && self.side == OrderSide::Buy)
+                    && self
+                        .list_submission()
+                        .is_none_or(|(_, event)| event.strategy_id == strategy),
+                "invalid retained short futures intent"
+            );
+        } else {
+            anyhow::ensure!(
+                self.reduction.is_none() || self.side == OrderSide::Sell,
+                "invalid retained cash reduction"
+            );
+        }
 
         if !self.list_tail.is_empty() {
             let mut ids = HashSet::from([self.client_order_id]);
@@ -827,6 +846,14 @@ impl PreparedOrder {
             .and_then(|amount| amount.checked_div(Decimal::from(100)))
             .context("bond limit cash conversion failed")?;
         Ok(Some(ratio(clean, Decimal::ONE, 9)?))
+    }
+
+    pub(crate) fn opens_short(&self) -> bool {
+        self.short_strategy.is_some() && self.side == OrderSide::Sell
+    }
+
+    pub(crate) fn covers_short(&self) -> bool {
+        self.short_strategy.is_some() && self.side == OrderSide::Buy
     }
 
     pub(crate) fn has_futures_tick(&self) -> bool {
@@ -1166,6 +1193,7 @@ impl PreparedOrder {
         )?;
         revised.production_bond_nominal = self.production_bond_nominal;
         revised.reduction = self.reduction;
+        revised.short_strategy = self.short_strategy;
         revised.validate_replacement(self)?;
         Ok(revised)
     }
@@ -1179,6 +1207,7 @@ impl PreparedOrder {
                 && self.instrument == original.instrument
                 && self.uid == original.uid
                 && self.side == original.side
+                && self.short_strategy == original.short_strategy
                 && self.reduction == original.reduction
                 && self.instruction == OrderInstruction::LimitDay
                 && original.instruction == OrderInstruction::LimitDay

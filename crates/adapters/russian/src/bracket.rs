@@ -62,16 +62,15 @@ pub(crate) fn verify_netting_route(
         "position has another working order"
     );
 
-    if command.order_init.order_side == OrderSide::Buy {
+    if command.order_init.order_side == OrderSide::Buy && !command.order_init.reduce_only {
         anyhow::ensure!(
-            !command.order_init.reduce_only
-                && cache
-                    .position(&position_id)
-                    .is_none_or(|prior| prior.is_closed()
-                        && prior.trader_id == command.trader_id
-                        && prior.strategy_id == command.strategy_id
-                        && prior.account_id == account
-                        && prior.instrument_id == command.instrument_id),
+            cache
+                .position(&position_id)
+                .is_none_or(|prior| prior.is_closed()
+                    && prior.trader_id == command.trader_id
+                    && prior.strategy_id == command.strategy_id
+                    && prior.account_id == account
+                    && prior.instrument_id == command.instrument_id),
             "explicit entry requires a flat native position"
         );
     }
@@ -90,7 +89,8 @@ pub(crate) fn resolve_cash_order(
     let bracket = cached.contingency_type() == Some(ContingencyType::Oto)
         || cached.parent_order_id().is_some();
     anyhow::ensure!(
-        !command.order_init.reduce_only || command.position_id.is_some(),
+        !command.order_init.reduce_only
+            || (command.position_id.is_some() && command.order_init.order_side == OrderSide::Sell),
         "reduce-only cash sale requires a target position"
     );
     let release = if bracket {
