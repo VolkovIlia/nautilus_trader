@@ -46,6 +46,13 @@ mod wire {
     pub(super) struct Request {
         #[prost(message, optional, tag = "2")]
         pub(super) book: Option<SubscribeBook>,
+        #[prost(message, required, tag = "15")]
+        pub(super) ping: PingSettings,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct PingSettings {
+        #[prost(int32, tag = "15")]
+        pub(super) delay_ms: i32,
     }
     #[derive(Clone, PartialEq, Message)]
     pub(super) struct SubscribeBook {
@@ -126,7 +133,12 @@ mod wire {
         pub(super) nano: i32,
     }
     #[derive(Clone, PartialEq, Message)]
-    pub(super) struct Ping {}
+    pub(super) struct Ping {
+        #[prost(message, optional, tag = "1")]
+        pub(super) time: Option<prost_types::Timestamp>,
+        #[prost(string, tag = "2")]
+        pub(super) stream_id: String,
+    }
 }
 
 fn endpoint(environment: Environment) -> &'static str {
@@ -143,6 +155,7 @@ fn request(mapping: &MarketMapping, depth: usize) -> anyhow::Result<wire::Reques
         "unsupported T-Bank stream depth"
     );
     Ok(wire::Request {
+        ping: wire::PingSettings { delay_ms: 5000 },
         book: Some(wire::SubscribeBook {
             action: SUBSCRIBE,
             instruments: vec![wire::BookInstrument {
@@ -220,6 +233,7 @@ struct Gate {
     depth: usize,
     identity: Option<SubscriptionIdentity>,
     last_event: Option<UnixNanos>,
+    last_ping: Option<UnixNanos>,
     failed: bool,
 }
 
@@ -230,8 +244,22 @@ impl Gate {
             depth,
             identity: None,
             last_event: None,
+            last_ping: None,
             failed: false,
         }
+    }
+
+    fn confirmed_idle(
+        &self,
+        previous: Option<UnixNanos>,
+        now: UnixNanos,
+        timeout: Duration,
+    ) -> bool {
+        self.identity.is_some()
+            && self.last_ping > previous
+            && self.last_ping.is_some_and(|at| {
+                at <= now && Duration::from_nanos(now.as_u64() - at.as_u64()) <= timeout
+            })
     }
 
     fn accept(
@@ -277,6 +305,21 @@ impl Gate {
                 stream_id: ack.stream_id,
                 subscription_id: ack.subscription_id,
             });
+            return Ok(None);
+        }
+
+        if let Some(ping) = response.ping {
+            let at = timestamp(ping.time.context("missing book heartbeat time")?)?;
+            anyhow::ensure!(
+                self.identity
+                    .as_ref()
+                    .is_some_and(|id| id.stream_id == ping.stream_id)
+                    && at.as_u64() > 0
+                    && at <= received
+                    && self.last_ping.is_none_or(|last| at > last),
+                "invalid book heartbeat"
+            );
+            self.last_ping = Some(at);
             return Ok(None);
         }
 
@@ -467,7 +510,18 @@ impl BookStream {
     /// # Errors
     /// Returns an error if a timeout, EOF, or malformed data invalidates the session.
     pub async fn next_snapshot(&mut self) -> anyhow::Result<MarketSnapshot> {
+        self.read_window(false).await?.context(SnapshotTimeout)
+    }
+
+    // Only the supervised subscription can corroborate an idle window
+    // independently. Direct callers still require a book before the deadline.
+    pub(crate) async fn read_window(
+        &mut self,
+        supervised: bool,
+    ) -> anyhow::Result<Option<MarketSnapshot>> {
         anyhow::ensure!(!self.gate.failed, "subscription session has failed");
+        let previous_ping = self.gate.last_ping;
+        let mut processing_frame = false;
         let result = tokio::time::timeout(self.idle_timeout, async {
             loop {
                 let response = self
@@ -479,17 +533,37 @@ impl BookStream {
                     })?
                     .context("T-Bank stream ended")?;
 
-                let init =
-                    stream_init_time(response.book.as_ref().and_then(|book| book.time)).await?;
+                processing_frame = true;
+                let init = stream_init_time(
+                    response
+                        .book
+                        .as_ref()
+                        .and_then(|book| book.time)
+                        .or_else(|| response.ping.as_ref().and_then(|ping| ping.time)),
+                )
+                .await?;
+
                 if let Some(snapshot) = self.gate.accept(response, init)? {
                     return Ok(snapshot);
                 }
+                processing_frame = false;
             }
         })
         .await;
 
         match result {
-            Ok(Ok(snapshot)) => Ok(snapshot),
+            Ok(Ok(snapshot)) => Ok(Some(snapshot)),
+            Err(_)
+                if supervised
+                    && !processing_frame
+                    && self.gate.confirmed_idle(
+                        previous_ping,
+                        get_atomic_clock_realtime().get_time_ns(),
+                        self.idle_timeout,
+                    ) =>
+            {
+                Ok(None)
+            }
             other => {
                 self.gate.failed = true;
                 let acknowledged = self.gate.identity.take().is_some();
@@ -573,10 +647,62 @@ mod tests {
             body,
             vec![
                 0x12, 0x0d, 0x08, 0x01, 0x12, 0x09, 0x10, 0x01, 0x1a, 0x03, b'u', b'i', b'd', 0x20,
-                0x01
+                0x01, 0x7a, 0x03, 0x78, 0x88, 0x27
             ]
         );
         assert!(request(&mapping(), 2).is_err());
+    }
+
+    #[rstest::rstest]
+    fn idle_window_requires_a_new_recent_heartbeat_from_the_acknowledged_stream() {
+        let ping = |id: &str, seconds| wire::Response {
+            ping: Some(wire::Ping {
+                stream_id: id.into(),
+                time: Some(prost_types::Timestamp { seconds, nanos: 0 }),
+            }),
+            ..Default::default()
+        };
+        let now = 11_000_000_000_u64.into();
+        let timeout = Duration::from_secs(5);
+        let mut gate = Gate::new(mapping(), 1);
+        assert!(gate.accept(ping("stream", 10), now).is_err());
+
+        for bad in [ping("wrong", 11), ping("stream", 10), ping("stream", 12)] {
+            let mut gate = Gate::new(mapping(), 1);
+            gate.accept(ack(), now).unwrap();
+            assert!(!gate.confirmed_idle(None, now, timeout));
+            assert!(gate.accept(ping("stream", 10), now).unwrap().is_none());
+            assert!(gate.confirmed_idle(None, now, timeout));
+            assert!(!gate.confirmed_idle(gate.last_ping, now, timeout));
+            assert!(!gate.confirmed_idle(None, 16_000_000_000_u64.into(), timeout));
+            assert!(gate.last_event.is_none());
+            assert!(gate.accept(bad, now).is_err());
+            assert!(!gate.confirmed_idle(None, now, timeout));
+        }
+    }
+
+    #[rstest::rstest]
+    fn heartbeat_does_not_replace_the_exchange_book_timestamp() {
+        let mut gate = Gate::new(mapping(), 1);
+        let now = 11_000_000_000_u64.into();
+        gate.accept(ack(), now).unwrap();
+        gate.accept(
+            wire::Response {
+                ping: Some(wire::Ping {
+                    stream_id: "stream".into(),
+                    time: Some(prost_types::Timestamp {
+                        seconds: 11,
+                        nanos: 0,
+                    }),
+                }),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        let snapshot = gate.accept(book(), now).unwrap().unwrap();
+        assert_eq!(snapshot.depth.ts_event.as_u64(), 10_000_000_000);
+        assert_eq!(snapshot.quote.unwrap().ts_init, now);
     }
 
     #[rstest::rstest]

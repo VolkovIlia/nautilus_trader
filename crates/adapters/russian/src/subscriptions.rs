@@ -24,7 +24,7 @@ use nautilus_live::{
     task::{TaskGroup, TaskRef},
 };
 use nautilus_model::{
-    data::{BarType, Data, InstrumentStatus},
+    data::{BarType, BookOrder, Data, InstrumentStatus},
     enums::MarketStatusAction,
     identifiers::{ClientId, InstrumentId},
 };
@@ -996,6 +996,35 @@ async fn wait_for_exchange(client: &TBankClient, mapping: &MarketMapping) -> any
     }
 }
 
+// A heartbeat proves transport liveness only. Require an independent
+// same-depth exchange snapshot before continuing without a new publication.
+fn unchanged_book(
+    last: Option<&MarketSnapshot>,
+    current: &MarketSnapshot,
+    consumer: Consumer,
+    opened: UnixNanos,
+    floor: Option<UnixNanos>,
+) -> bool {
+    let b = &current.depth;
+
+    if consumer == Consumer::Quote && current.quote.is_none() {
+        return false;
+    }
+
+    let Some(last) = last else {
+        // Some instruments send no initial book until a level changes.
+        // Never accept a missed change or regress behind a prior session.
+        return b.ts_event <= opened && floor.is_none_or(|at| b.ts_event >= at);
+    };
+    // BookOrder equality uses only order_id, which is zero for L2 levels.
+    let level = |order: &BookOrder| (order.side, order.price, order.size);
+    let a = &last.depth;
+    a.instrument_id == b.instrument_id
+        && a.ts_event == b.ts_event
+        && a.bids.iter().map(level).eq(b.bids.iter().map(level))
+        && a.asks.iter().map(level).eq(b.asks.iter().map(level))
+}
+
 async fn run(
     client: TBankClient,
     mapping: MarketMapping,
@@ -1018,57 +1047,105 @@ async fn run(
                     return;
                 };
 
+                let opened = get_atomic_clock_realtime().get_time_ns();
+                let Ok(floor) = publication.lock().map(|state| state.last_event) else {
+                    return;
+                };
+                let mut last: Option<MarketSnapshot> = None;
+
                 loop {
                     let snapshot = tokio::select! {
                         biased;
                         () = cancel.cancelled() => return,
                         () = transport.reconnect.cancelled() => break,
-                        result = stream.next_snapshot() => result,
+                        result = stream.read_window(true) => result,
                     };
 
-                    match snapshot {
-                        Ok(snapshot) => {
+                    let gap = match snapshot {
+                        Ok(Some(snapshot)) => {
+                            if last
+                                .as_ref()
+                                .is_some_and(|book| snapshot.depth.ts_event < book.depth.ts_event)
+                            {
+                                log::warn!("T-Bank book regressed behind idle observation");
+                                break;
+                            }
+                            last = Some(snapshot.clone());
+
                             if let Err(e) =
                                 publish(snapshot, consumer, &sender, &publication, &cancel)
                             {
                                 log::warn!("T-Bank snapshot publication stopped: {e:#}");
                                 break;
                             }
+                            continue;
                         }
-                        Err(e) if e.is::<SnapshotTimeout>() => {
-                            drop(stream);
-                            drop(transport);
-                            {
-                                let Ok(mut state) = publication.lock() else {
-                                    return;
-                                };
-
-                                if !state.await_snapshot() {
-                                    return;
-                                }
-                            }
-                            let result = tokio::select! {
+                        Ok(None) => {
+                            let check = tokio::select! {
                                 biased;
                                 () = cancel.cancelled() => return,
-                                result = wait_for_exchange(&client, &mapping) => result,
+                                () = transport.reconnect.cancelled() => break,
+                                result = client.order_book(&mapping, depth) => result,
                             };
 
-                            match result {
-                                Ok(true) => continue 'session,
-                                Ok(false) => log::warn!("T-Bank subscription gap: {e}"),
-                                Err(status_error) => {
-                                    log::warn!(
-                                        "T-Bank subscription gap: {e}, status failed: {status_error:#}"
+                            match check {
+                                Ok(current)
+                                    if unchanged_book(
+                                        last.as_ref(),
+                                        &current,
+                                        consumer,
+                                        opened,
+                                        floor,
+                                    ) =>
+                                {
+                                    last = Some(current);
+                                    log::debug!(
+                                        "T-Bank confirmed unchanged book for {}",
+                                        mapping.instrument
                                     );
+                                    continue;
                                 }
+                                Ok(_) => anyhow::anyhow!(
+                                    "T-Bank idle book differs from REST for {}",
+                                    mapping.instrument
+                                ),
+                                Err(e) => e.context("T-Bank idle book verification failed"),
                             }
-                            break;
                         }
+                        Err(e) if e.is::<SnapshotTimeout>() => e,
                         Err(e) => {
                             log::warn!("T-Bank subscription gap: {e:#}");
                             break;
                         }
+                    };
+
+                    drop(stream);
+                    drop(transport);
+                    {
+                        let Ok(mut state) = publication.lock() else {
+                            return;
+                        };
+
+                        if !state.await_snapshot() {
+                            return;
+                        }
                     }
+                    let result = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        result = wait_for_exchange(&client, &mapping) => result,
+                    };
+
+                    match result {
+                        Ok(true) => continue 'session,
+                        Ok(false) => log::warn!("T-Bank subscription gap: {gap:#}"),
+                        Err(status_error) => {
+                            log::warn!(
+                                "T-Bank subscription gap: {gap:#}, status failed: {status_error:#}"
+                            );
+                        }
+                    }
+                    break;
                 }
             }
             Err(e) => log::warn!("T-Bank subscription connection failed: {e:#}"),
@@ -1097,10 +1174,7 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::{
-        data::{BookOrder, OrderBookDepth},
-        enums::RecordFlag,
-    };
+    use nautilus_model::{data::OrderBookDepth, enums::RecordFlag};
 
     use super::*;
 
@@ -1336,6 +1410,74 @@ mod tests {
             .unwrap(),
             quote: None,
         }
+    }
+
+    #[rstest::rstest]
+    fn idle_book_requires_an_unchanged_exchange_view_and_never_renews_a_quote() {
+        let last = snapshot(10);
+        let confirms = |previous, book: &MarketSnapshot| {
+            unchanged_book(previous, book, Consumer::Depth, 11.into(), Some(9.into()))
+        };
+        assert!(confirms(None, &last));
+        assert!(!confirms(None, &snapshot(8)));
+        assert!(!confirms(None, &snapshot(12)));
+        let mut current = last.clone();
+        current.depth.ts_init = 15.into();
+        assert!(confirms(Some(&last), &current));
+        assert!(!unchanged_book(
+            Some(&last),
+            &current,
+            Consumer::Quote,
+            11.into(),
+            None
+        ));
+        assert!(!confirms(Some(&last), &snapshot(11)));
+        current.depth.instrument_id = "OTHER.MOEX".parse().unwrap();
+        assert!(!confirms(Some(&last), &current));
+    }
+
+    #[rstest::rstest]
+    fn idle_quote_rejects_changed_levels_even_at_the_same_timestamp() {
+        use nautilus_model::{
+            data::QuoteTick,
+            enums::OrderSide,
+            types::{Price, Quantity},
+        };
+
+        let mut current = snapshot(10);
+        let price = Price::from("99.00");
+        let ask = Price::from("100.00");
+        let size = Quantity::from(2);
+        current
+            .depth
+            .bids
+            .push(BookOrder::new(OrderSide::Buy, price, size, 0));
+        current
+            .depth
+            .asks
+            .push(BookOrder::new(OrderSide::Sell, ask, size, 0));
+        current.quote = Some(
+            QuoteTick::new_checked(
+                current.depth.instrument_id,
+                price,
+                ask,
+                size,
+                size,
+                10.into(),
+                15.into(),
+            )
+            .unwrap(),
+        );
+        let last = current.clone();
+        let same = |book: &MarketSnapshot| {
+            unchanged_book(Some(&last), book, Consumer::Quote, 11.into(), None)
+        };
+        assert!(same(&current));
+        current.depth.bids[0].size = Quantity::from(3);
+        assert!(!same(&current));
+        current.depth.bids[0].size = size;
+        current.depth.asks[0].price = Price::from("100.01");
+        assert!(!same(&current));
     }
 
     #[rstest::rstest]

@@ -899,6 +899,17 @@ exhaustion and deliberate unsubscribe do not add a disconnect event.
 worker fails permanently. Release the failed subscription and repair any
 required history before subscribing again.
 
+Quiet quote and depth subscriptions can stay connected without publishing
+a new price. Each idle window requires a new timestamped heartbeat from
+the acknowledged stream and an independent REST book at the subscribed
+depth. The exchange time and levels must match the preceding book. If the
+stream has yet to send its first book, the REST observation must predate
+or coincide with opening the connection and cannot precede the previous
+session's last event. Quote checks require both sides. A successful check
+leaves the event timestamp and retry budget untouched. Missing heartbeats
+and mismatched books trigger the normal gap handling. Direct calls to
+`BookStream::next_snapshot` still time out without a snapshot.
+
 Use `self.reconnect_socket(event.client_id, event.endpoint)` for a selected
 active quote, depth, status, index or candle transport. The request keeps
 the normal retry limits and candle overlap checks. Duplicate requests
