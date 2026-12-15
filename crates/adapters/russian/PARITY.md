@@ -1040,6 +1040,12 @@ The inclusive time filter uses the first durable observation of closure
 without moving closure into a new window. Neither timestamp is an exchange execution
 time. Only the current request in a replacement chain represents a native order.
 
+The broker's first reported order date supplies `ts_accepted`. Later
+responses for that request and venue order can omit the date. Replay
+preserves the original date and rejects a different one even after an
+omission. Without any broker date the client cannot issue a status report.
+A sparse response does not inherit a previous commission.
+
 After stopping the node, call `retained_order_status_reports()` on the sandbox
 or production execution config to read the same journal offline. Optional
 `instrument_id`, `start_ns`, `end_ns` and `open_only` select reports. A running
@@ -1074,12 +1080,19 @@ limits accept multiple whole lots. The account must own the full sale
 quantity. A purchase must fit both the broker lot limit and available
 cash, including collateral per futures lot or accrued interest for bonds.
 A terminal order can have multiple trades. Reconciliation checks the
-executed quantity and remainder, matches each reported stage to a trade,
-and books the operation payment and bond interest once. Native fills
-allocate the confirmed aggregate commission by lots with deterministic
-rounding. The Rust `reports::sandbox_settlement` function returns these
+executed quantity and remainder, matches each retained stage to a trade
+in the final operation, and books payment and bond interest once.
+An omitted stage still constrains the trade ID, timestamp, price and lot
+count after restart. Native fills allocate the confirmed aggregate
+commission by lots with deterministic rounding. The Rust `reports::sandbox_settlement` function returns these
 fills and the operation totals. The original `sandbox_execution` helper
 still requires one fully executed lot.
+
+The sandbox example also checks unfiltered operation history. A canceled
+buy or sell can still carry the proposed payment. The example excludes
+that amount only when the full quantity remains, no trades or child
+operations are present and commission and accrued interest are zero.
+Unresolved operations stop the audit.
 
 Offline tests cover split fills and cancellation of an unfilled remainder.
 The [broker sandbox](https://developer.tbank.ru/invest/intro/developer/sandbox)

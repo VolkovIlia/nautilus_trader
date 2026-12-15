@@ -679,6 +679,26 @@ impl OrderJournal {
         Ok(reports)
     }
 
+    // A terminal broker response may omit trades already seen on a partial fill.
+    // Preserve every stage for comparison with the operation, which can supply
+    // missing trades but must agree with the entire retained history.
+    pub(crate) fn settlement_observation(
+        &self,
+        id: UUID4,
+    ) -> anyhow::Result<BrokerOrderObservation> {
+        self.require_consistent_executions()?;
+        let mut observation = self
+            .latest(id)
+            .context("missing settlement observation")?
+            .clone();
+        anyhow::ensure!(
+            observation.status.is_terminal() && observation.lots_executed > 0,
+            "terminal execution required for settlement"
+        );
+        observation.stages = self.stages(id).context("missing settlement stages")?;
+        Ok(observation)
+    }
+
     /// All retained actual stages, including those absent from a later unary response.
     #[must_use]
     pub fn stages(&self, id: UUID4) -> Option<Vec<BrokerFillStage>> {
@@ -2333,7 +2353,7 @@ impl OrderJournal {
                 self.abandoned_replacements.insert(request_id);
                 self.unconfirmed_replacement = None;
             }
-            Record::Observe(obs) => {
+            Record::Observe(mut obs) => {
                 self.aliases
                     .insert(obs.venue_order_id.clone(), obs.request_id);
                 let entry = self
@@ -2347,6 +2367,12 @@ impl OrderJournal {
 
                 if obs.status.is_terminal() {
                     entry.terminal_at.get_or_insert(obs.observed_at);
+                }
+                // The date belongs to the validated request and venue alias.
+                // Keep sparse wire records intact on disk and restore the same
+                // accepted time during replay. Fees remain observation-specific.
+                if obs.order_date.is_none() {
+                    obs.order_date = entry.latest.as_ref().and_then(|prior| prior.order_date);
                 }
                 entry.latest = Some(obs);
             }

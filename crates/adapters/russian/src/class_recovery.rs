@@ -382,7 +382,7 @@ impl ClassScope {
             let settlement = reports::sandbox_settlement(
                 account,
                 order,
-                &observation,
+                &owner.journal().settlement_observation(request)?,
                 &self.verified,
                 terms,
                 operation.clone(),
@@ -986,9 +986,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::full(false)]
-    #[case::cancelled_remainder(true)]
-    fn sandbox_split_bond_settlement_survives_reopen(#[case] cancelled: bool) {
+    #[case::full(false, false)]
+    #[case::cancelled_remainder(true, false)]
+    #[case::sparse_fill(false, true)]
+    #[case::sparse_cancel(true, true)]
+    fn sandbox_split_bond_settlement_survives_reopen(
+        #[case] cancelled: bool,
+        #[case] sparse: bool,
+    ) {
         use nautilus_model::{
             identifiers::ClientOrderId,
             types::{Price, Quantity},
@@ -1044,13 +1049,35 @@ mod tests {
         let path = dir.path().join("bonds.jsonl");
         let mut journal = OrderJournal::create(&path, "account").unwrap();
         journal.admit_submit(order).unwrap();
+        let mut observation = observation;
+
+        if sparse {
+            let partial = BrokerOrderObservation {
+                status: BrokerOrderStatus::Partial,
+                lots_executed: 1,
+                actual_commission: None,
+                observed_at: 13.into(),
+                order_date: Some(11.into()),
+                ..observation.clone()
+            };
+            journal.observe(partial).unwrap();
+            assert!(journal.settlement_observation(request).is_err());
+            drop(journal);
+            journal = OrderJournal::reopen(&path, "account").unwrap();
+            observation.stages.clear();
+        }
         journal.observe(observation).unwrap();
         drop(journal);
 
         for _ in 0..2 {
             let journal = OrderJournal::reopen(&path, "account").unwrap();
             let order = journal.order(request).unwrap();
-            let observation = journal.latest(request).unwrap();
+            let observation = &journal.settlement_observation(request).unwrap();
+            assert_eq!(observation.stages.len(), 1);
+            if sparse {
+                assert!(journal.latest(request).unwrap().stages.is_empty());
+                assert_eq!(observation.order_date, Some(11.into()));
+            }
             let settle = |op| {
                 reports::sandbox_settlement(
                     account,
@@ -1062,6 +1089,13 @@ mod tests {
                     Some(&debit),
                 )
             };
+            // The operation still balances if a different trade replaces A.
+            // The earlier authenticated stage must prevent that substitution.
+            let mut substituted = operation.clone();
+            let trades = substituted["tradesInfo"]["trades"].as_array_mut().unwrap();
+            let first = trades.iter_mut().find(|row| row["num"] == "A").unwrap();
+            first["num"] = json!("C");
+            assert!(settle(substituted).is_err());
             let settlement = settle(operation.clone()).unwrap();
             assert_eq!(
                 settlement.accrued_interest.unwrap().amount_nanos,

@@ -2054,8 +2054,11 @@ impl SandboxOrderClient {
             order.verify_replacement_price(&raw)?;
         }
         let obs = BrokerOrderObservation::decode(order, raw, at)?;
-        self.journal.observe(obs.clone())?;
-        Ok(obs)
+        self.journal.observe(obs)?;
+        self.journal
+            .latest(request_id)
+            .cloned()
+            .context("missing recorded broker observation")
     }
 
     pub(crate) fn retained_request(
@@ -2356,6 +2359,68 @@ impl SandboxOrderClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn sparse_order_state_preserves_acceptance_across_restart_without_copying_fees() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.jsonl");
+        let order = crate::orders::tests::prepared();
+        let request = order.request_id();
+        OrderJournal::create(&path, "account")
+            .unwrap()
+            .admit_submit(order)
+            .unwrap();
+        let reopen = || {
+            SandboxOrderClient::reopen(&path, "account", "test-token".to_owned().into(), 1).unwrap()
+        };
+        let mut raw = json!({
+            "orderId":"venue", "orderRequestId":request.to_string(), "instrumentUid":"uid",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
+            "lotsRequested":"2","lotsExecuted":"1","direction":"ORDER_DIRECTION_BUY",
+            "orderType":"ORDER_TYPE_LIMIT","orderDate":"1970-01-01T00:00:00.000000012Z",
+            "executedCommission":{"currency":"rub","units":"1"}
+        });
+        let mut owner = reopen();
+        let first = owner
+            .record_order_state(request, raw.clone(), 13.into())
+            .unwrap();
+        assert!(first.actual_commission.is_some());
+        raw.as_object_mut().unwrap().remove("orderDate");
+        raw.as_object_mut().unwrap().remove("executedCommission");
+        let later = owner
+            .record_order_state(request, raw.clone(), 14.into())
+            .unwrap();
+        assert_eq!(later.order_date, Some(12.into()));
+        assert!(later.actual_commission.is_none());
+        assert_eq!(owner.journal.latest(request), Some(&later));
+        drop(owner);
+
+        let retained = std::fs::read(&path).unwrap();
+        let mut owner = reopen();
+        assert_eq!(owner.journal.latest(request), Some(&later));
+        raw["orderDate"] = json!("1970-01-01T00:00:00.000000013Z");
+        assert!(
+            owner
+                .record_order_state(request, raw.clone(), 15.into())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), retained);
+        raw["orderDate"] = json!(null);
+        raw["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        let terminal = owner.record_order_state(request, raw, 16.into()).unwrap();
+        let report = crate::reports::order_report(
+            AccountId::from("TBANK_SANDBOX-account"),
+            owner.journal.order(request).unwrap(),
+            &terminal,
+        )
+        .unwrap();
+        assert_eq!(report.ts_accepted, UnixNanos::from(12_u64));
+        assert_eq!(report.ts_last, UnixNanos::from(16_u64));
+        drop(owner);
+        assert_eq!(reopen().journal.latest(request), Some(&terminal));
+    }
 
     #[rstest::rstest]
     fn class_recovery_verifies_working_prices_before_journaling() {

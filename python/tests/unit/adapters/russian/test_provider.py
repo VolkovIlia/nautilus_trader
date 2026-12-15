@@ -1415,6 +1415,57 @@ def test_sandbox_derivative_recovery_binds_reference_and_requires_original_journ
         builder.build()
 
 
+def test_sandbox_replay_excludes_only_unfilled_cancellations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Exclude proposed payments while preserving actual bond cash and fees.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_class_live.py"))
+
+    canceled = {
+        "id": "cancel",
+        "type": "OPERATION_TYPE_BUY",
+        "state": "OPERATION_STATE_CANCELED",
+        "payment": {"units": "-966"},
+        "quantity": "2",
+        "quantityDone": "0",
+        "quantityRest": "2",
+        "childOperations": [],
+        "commission": {"units": "0", "nano": 0},
+        "accruedInt": {"units": "0", "nano": 0},
+    }
+
+    debit = {
+        "id": "fee",
+        "type": "OPERATION_TYPE_BROKER_FEE",
+        "state": "OPERATION_STATE_EXECUTED",
+        "payment": {"nano": -25_000_000},
+    }
+
+    select = cycle["_settled_operations"]
+    settled = select([canceled, debit])
+    assert settled == [debit]
+    assert select([canceled | {"type": "OPERATION_TYPE_SELL"}]) == []
+    cycle["_audit_lifecycle"](settled, {"bond_realized_rub": "-0.025", "position": "0"})
+
+    for change in (
+        {"state": "OPERATION_STATE_PROGRESS"},
+        {"type": "OPERATION_TYPE_BROKER_FEE"},
+        {"quantityDone": "1", "quantityRest": "1"},
+        {"quantityDone": None},
+        {"quantityRest": "0"},
+        {"tradesInfo": {"trades": [{"num": "A"}]}},
+        {"childOperations": [{"id": "fee"}]},
+        {"commission": {"units": "0", "nano": -1}},
+        {"commission": {}},
+        {"accruedInt": {"units": "0", "nano": 1}},
+    ):
+        with pytest.raises(RuntimeError, match="unresolved sandbox operation"):
+            select([canceled | change])
+
+
 def test_sandbox_replay_requires_account_margin_without_contract_attribution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -675,6 +675,35 @@ def _audit_account(
                 raise RuntimeError("native variation margin differs from broker")
 
 
+def _settled_operations(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Sandbox history can include the full proposed payment on canceled orders.
+    # Only skip a cancellation with explicit evidence of zero execution.
+    settled = []
+
+    for row in rows:
+        if row.get("state") == "OPERATION_STATE_EXECUTED":
+            settled.append(row)
+            continue
+
+        if (
+            row.get("state") != "OPERATION_STATE_CANCELED"
+            or row.get("type") not in {"OPERATION_TYPE_BUY", "OPERATION_TYPE_SELL"}
+            or not re.fullmatch(r"[1-9][0-9]*", str(row.get("quantity")))
+            or row.get("quantityDone") != "0"
+            or row.get("quantityRest") != row["quantity"]
+            or row.get("childOperations") != []
+            or row.get("tradesInfo") is not None
+            or any(
+                not isinstance(row.get(field), dict)
+                or row[field].get("units") != "0"
+                or row[field].get("nano") != 0
+                for field in ("commission", "accruedInt")
+            )
+        ):
+            raise RuntimeError("unresolved sandbox operation")
+    return settled
+
+
 def _audit_lifecycle(operations: list[dict[str, Any]], native: dict[str, Any]) -> None:
     if "bond_realized_rub" in native and not Decimal(native["position"]):
         net = sum(
@@ -880,9 +909,9 @@ def audit(out, phase, native, label=None, *, cycle=1) -> None:
     operations = load(out, f"{label}-operations")
     if operations.get("hasNext"):
         raise RuntimeError("recorded operations are incomplete")
-    _audit_lifecycle(operations["items"], native)
-
-    _audit_fills(out, kind, fills, operations["items"])
+    settled = _settled_operations(operations["items"])
+    _audit_lifecycle(settled, native)
+    _audit_fills(out, kind, fills, settled)
     print(json.dumps({"phase": phase, **native}), flush=True)
 
 
