@@ -169,6 +169,28 @@ impl ExecutionClientAdapter {
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
         let mass_status = self.client.generate_mass_status(lookback_mins).await?;
 
+        self.validate_mass_status(mass_status)
+    }
+
+    /// Collects and scope-checks mass status after retained execution recovery.
+    ///
+    /// # Errors
+    /// Returns an error if verification, collection or report identity checks fail.
+    pub async fn generate_recovered_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        let mass_status = self
+            .client
+            .generate_recovered_mass_status(lookback_mins)
+            .await?;
+        self.validate_mass_status(mass_status)
+    }
+
+    fn validate_mass_status(
+        &self,
+        mass_status: Option<ExecutionMassStatus>,
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
         if let Some(mass_status) = &mass_status {
             anyhow::ensure!(
                 mass_status.client_id == self.client_id,
@@ -293,6 +315,7 @@ mod tests {
     struct MassStatusClient {
         stub: StubExecutionClient,
         mass_status: ExecutionMassStatus,
+        verification: Option<bool>,
         lookbacks: Rc<RefCell<Vec<Option<u64>>>>,
     }
 
@@ -309,6 +332,7 @@ mod tests {
             Self {
                 stub,
                 mass_status,
+                verification: None,
                 lookbacks,
             }
         }
@@ -358,6 +382,12 @@ mod tests {
 
         fn stop(&mut self) -> anyhow::Result<()> {
             self.stub.stop()
+        }
+
+        async fn verify_retained_financial_state(&self) -> anyhow::Result<bool> {
+            assert!(self.lookbacks.borrow().is_empty());
+            self.verification
+                .ok_or_else(|| anyhow::anyhow!("wallet mismatch"))
         }
 
         async fn generate_mass_status(
@@ -420,5 +450,49 @@ mod tests {
         }
 
         assert_eq!(lookbacks.borrow().as_slice(), &[Some(23)]);
+    }
+
+    #[rstest]
+    #[case::verified(Some(true), "SIM-001", true)]
+    #[case::unsupported(Some(false), "SIM-001", true)]
+    #[case::wrong_account(Some(true), "SIM-002", false)]
+    #[case::mismatch(None, "SIM-001", false)]
+    fn recovered_mass_status_requires_verification_before_collection(
+        #[case] verification: Option<bool>,
+        #[case] account: &str,
+        #[case] accepted: bool,
+    ) {
+        let status = ExecutionMassStatus::new(
+            ClientId::from("SIM"),
+            AccountId::from(account),
+            Venue::from("SIM"),
+            UnixNanos::from(42),
+            None,
+        );
+        let lookbacks = Rc::new(RefCell::new(Vec::new()));
+        let mut client = MassStatusClient::new(status.clone(), Rc::clone(&lookbacks));
+        client.verification = verification;
+        let adapter = ExecutionClientAdapter::new(Box::new(client));
+        let result = adapter
+            .generate_recovered_mass_status(Some(17))
+            .now_or_never()
+            .unwrap();
+
+        if accepted {
+            assert_eq!(result.unwrap(), Some(status));
+        } else if verification.is_none() {
+            assert_eq!(
+                result.unwrap_err().root_cause().to_string(),
+                "wallet mismatch"
+            );
+        } else {
+            assert!(result.unwrap_err().to_string().contains("account ID"));
+        }
+
+        if verification.is_none() {
+            assert!(lookbacks.borrow().is_empty());
+        } else {
+            assert_eq!(lookbacks.borrow().as_slice(), &[Some(17)]);
+        }
     }
 }

@@ -667,6 +667,32 @@ pub trait ExecutionClient {
         Ok(false)
     }
 
+    /// Collects mass status after startup has applied retained executions and opening cash.
+    ///
+    /// The default verifies financial state first. Clients with an authoritative
+    /// account snapshot may verify native inventory and build the full report
+    /// from that same snapshot. Scoped verification alone never supplies a report.
+    ///
+    /// # Errors
+    /// Returns an error if financial verification or status generation fails.
+    async fn generate_recovered_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        let client_id = self.client_id();
+
+        if self
+            .verify_retained_financial_state()
+            .await
+            .with_context(|| {
+                format!("Failed to verify retained financial state from {client_id}")
+            })?
+        {
+            log::info!("Verified scoped native financial inventory for {client_id}");
+        }
+        self.generate_mass_status(lookback_mins).await
+    }
+
     /// Generates mass status for executions.
     ///
     /// The default composes the granular report generators using the realtime atomic clock.

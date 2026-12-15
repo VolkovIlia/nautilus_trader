@@ -378,6 +378,12 @@ impl ClassExecutionClient {
         )
     }
 
+    async fn verified_cut(&self) -> anyhow::Result<ClassCut> {
+        let cut = self.cut().await?;
+        self.native_cut(&cut, true)?;
+        Ok(cut)
+    }
+
     async fn cut(&self) -> anyhow::Result<ClassCut> {
         let cut = self
             .scope
@@ -1339,16 +1345,23 @@ impl ExecutionClient for ClassExecutionClient {
         Ok(Some(cut.account_state(self.account, &self.scope)))
     }
     async fn verify_retained_financial_state(&self) -> anyhow::Result<bool> {
-        let cut = self.cut().await?;
-        self.native_cut(&cut, true)?;
+        self.verified_cut().await?;
         Ok(true)
     }
+    async fn generate_recovered_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        // The class mass report already checks the native wallet, holdings
+        // and lifecycle evidence against the exact cut used for the report.
+        self.generate_mass_status(lookback_mins).await
+    }
+
     async fn generate_mass_status(
         &self,
         _: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
-        let cut = self.cut().await?;
-        self.native_cut(&cut, true)?;
+        let cut = self.verified_cut().await?;
         let mut status =
             ExecutionMassStatus::new(self.id, self.account, self.venue(), cut.at, None);
         status.add_position_reports(vec![self.position_report(&cut)?]);

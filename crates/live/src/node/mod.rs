@@ -1061,6 +1061,7 @@ impl LiveNode {
 
             // A refreshed retained-order journal is useful evidence, but
             // cannot replace complete broker account reconciliation.
+            let mut recovered = false;
             let remaining = if self.config.exec_engine.load_cache {
                 let recovery = dst::time::timeout(
                     remaining,
@@ -1163,25 +1164,7 @@ impl LiveNode {
                         while drain_callback_batch()? {}
                         Self::check_startup_callbacks()?;
                     }
-                    let remaining = timeout
-                        .checked_sub(start.elapsed())
-                        .filter(|duration| !duration.is_zero())
-                        .ok_or_else(|| anyhow::anyhow!("Startup reconciliation timeout reached"))?;
-                    let verified = dst::time::timeout(
-                        remaining,
-                        client.verify_retained_financial_state(),
-                    )
-                    .await
-                    .map_err(|_| anyhow::anyhow!(
-                        "Startup reconciliation timeout while checking financial state from {client_id}"
-                    ))?
-                    .with_context(|| format!("Failed to verify retained financial state from {client_id}"))?;
-
-                    if verified {
-                        log::info!("Verified scoped native financial inventory for {client_id}");
-                    }
-                    // Scoped financial verification does not establish full
-                    // account history or remove the mass-status requirement.
+                    recovered = true;
                 }
                 timeout
                     .checked_sub(start.elapsed())
@@ -1191,7 +1174,13 @@ impl LiveNode {
                 remaining
             };
 
-            let mass_status_query = client.generate_mass_status(lookback_mins);
+            let mass_status_query = async {
+                if recovered {
+                    client.generate_recovered_mass_status(lookback_mins).await
+                } else {
+                    client.generate_mass_status(lookback_mins).await
+                }
+            };
 
             let mass_status_result = dst::time::timeout(remaining, mass_status_query)
             .await

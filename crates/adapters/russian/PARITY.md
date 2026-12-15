@@ -1612,6 +1612,14 @@ from the broker's active list still requires a terminal status. An
 incomplete execution prefix, an unconfirmed debit or an unexplained block
 prevents startup.
 
+After replaying retained executions, LiveNode applies the broker's opening
+cash update. For a sandbox class account it then obtains a fresh snapshot
+and checks the native wallets, holdings and lifecycle entries against it.
+The same snapshot supplies the order, position and execution reports.
+Each restart repeats these checks. A mismatch stops startup before the
+strategy runs. The execution adapter checks client, account and venue
+identity before LiveNode reconciles the report.
+
 In the T-Bank sandbox, LiveNode recovered two simultaneous one-lot OFZ
 26238 DAY buys with a combined reservation of 974.9245 RUB. Cancelling
 the first left the second open with 486.962 RUB blocked. After another

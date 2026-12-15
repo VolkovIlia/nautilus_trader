@@ -632,6 +632,16 @@ impl ExecutionClient for LiveExecutionClient {
             .await
     }
 
+    async fn generate_recovered_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        self.collect_retained_report(async |client| {
+            client.generate_recovered_mass_status(lookback_mins).await
+        })
+        .await
+    }
+
     async fn generate_mass_status(
         &self,
         lookback_mins: Option<u64>,
@@ -921,6 +931,14 @@ mod tests {
             }
 
             Ok(Some(Money::from("0.37 USDT")))
+        }
+
+        async fn generate_recovered_mass_status(
+            &self,
+            lookback_mins: Option<u64>,
+        ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+            assert_eq!(lookback_mins, Some(21));
+            self.report_result(None, 16)
         }
 
         async fn generate_mass_status(
@@ -1712,6 +1730,23 @@ mod tests {
         assert_eq!(next, 73);
         assert!(!client.report_collecting.get());
         assert!(client.report_task.borrow().is_none());
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "current_thread")]
+    async fn recovered_mass_status_forwards_override_and_releases_guard(
+        #[values(true, false)] fail: bool,
+    ) {
+        let inner = ReportExecutionClient {
+            fail,
+            ..Default::default()
+        };
+        let reports = inner.reports.clone();
+        let client = LiveExecutionClient::new(Box::new(inner));
+        let result = client.generate_recovered_mass_status(Some(21)).await;
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(reports.get(), 16);
+        assert!(!client.report_collecting.get());
     }
 
     #[tokio::test(flavor = "current_thread")]
