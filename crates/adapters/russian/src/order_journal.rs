@@ -1882,7 +1882,7 @@ impl OrderJournal {
         venue: VenueOrderId,
         command_id: UUID4,
     ) -> bool {
-        self.order(command_id).is_none()
+        self.proves_not_dispatched(command_id)
             && self.unconfirmed_replacement().is_none()
             && self
                 .request_for_client(id)
@@ -3433,6 +3433,46 @@ impl OrderJournal {
 mod tests {
     use super::*;
     use crate::orders::tests::prepared;
+
+    #[rstest::rstest]
+    fn modification_recovery_requires_an_unused_command_and_healthy_journal() {
+        use crate::orders::BrokerOrderStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        let order = prepared();
+        let id = order.client_order_id();
+        let target = order.request_id();
+        let venue = VenueOrderId::from("venue");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(order).unwrap();
+        journal
+            .observe(BrokerOrderObservation {
+                request_id: target,
+                venue_order_id: venue.to_string(),
+                status: BrokerOrderStatus::New,
+                lots_requested: 2,
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 15_u64.into(),
+                order_date: Some(11_u64.into()),
+            })
+            .unwrap();
+        let command = UUID4::new();
+        assert!(journal.modify_undispatched(id, venue, command));
+        journal
+            .admit_cancel(command, target, 16_u64.into())
+            .unwrap();
+        assert!(!journal.modify_undispatched(id, venue, command));
+        drop(journal);
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        assert!(!journal.modify_undispatched(id, venue, command));
+        let unused = UUID4::new();
+        assert!(journal.modify_undispatched(id, venue, unused));
+        journal.poisoned = true;
+        assert!(!journal.modify_undispatched(id, venue, unused));
+    }
 
     #[rstest::rstest]
     fn production_journal_rejects_sandbox_and_out_of_scope_recovery() {

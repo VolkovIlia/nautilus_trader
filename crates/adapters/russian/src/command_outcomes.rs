@@ -233,14 +233,28 @@ impl Dispatch {
         command: Option<UUID4>,
         sender: &EventSender<ExecutionEvent>,
     ) -> anyhow::Result<()> {
-        for request in &self.pending {
-            if command.is_none_or(|id| id == request.id)
-                && let Some(event) = request.denial(journal, self.account)
-            {
-                sender
-                    .send(ExecutionEvent::Order(event))
-                    .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
-            }
+        Self::publish_denials(self.denials(journal, command), sender)
+    }
+
+    fn denials<'a>(
+        &'a self,
+        journal: &'a OrderJournal,
+        command: Option<UUID4>,
+    ) -> impl Iterator<Item = OrderEventAny> + 'a {
+        self.pending
+            .iter()
+            .filter(move |request| command.is_none_or(|id| id == request.id))
+            .filter_map(move |request| request.denial(journal, self.account))
+    }
+
+    fn publish_denials(
+        events: impl IntoIterator<Item = OrderEventAny>,
+        sender: &EventSender<ExecutionEvent>,
+    ) -> anyhow::Result<()> {
+        for event in events {
+            sender
+                .send(ExecutionEvent::Order(event))
+                .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
         }
         Ok(())
     }
@@ -299,10 +313,16 @@ impl CommandScope<'_> {
                 dispatch.deny(owner.journal(), None, &sender)?;
             } else {
                 let owner = Arc::clone(self.owner);
-                self.tasks.spawn(async move {
-                    let owner = owner.lock().await;
 
-                    if let Err(e) = dispatch.deny(owner.journal(), None, &sender) {
+                self.tasks.spawn(async move {
+                    // Validate the entire refusal under the journal lock, but
+                    // release it before the receiver can issue its next command.
+                    let events: Vec<_> = {
+                        let guard = owner.lock().await;
+                        dispatch.denials(guard.journal(), None).collect()
+                    };
+
+                    if let Err(e) = Dispatch::publish_denials(events, &sender) {
                         log::warn!("T-Bank command denial delivery failed: {e:#}");
                     }
                 })?;
@@ -589,6 +609,7 @@ mod tests {
         assert!(
             matches!(&event, OrderEventAny::CancelDenied(d) if d.causation_id == Some(cancel.command_id))
         );
+        assert!(owner.try_lock().is_ok());
         order.apply(event).unwrap();
         assert!(order.has_pending_command(OrderStatus::PendingUpdate, update.command_id));
         assert_eq!(order.status(), OrderStatus::PendingUpdate);
