@@ -4,6 +4,8 @@
 //! acknowledgement generation, never claims trade or book history recovery.
 //! Cancellation fences all subsequent publication for the released consumer.
 
+pub(crate) mod status;
+
 mod definitions;
 
 use std::{
@@ -27,7 +29,7 @@ use crate::{
     BarMapping,
     grpc::SnapshotTimeout,
     market::{MarketMapping, MarketSnapshot},
-    market_stream::{MarketObservation, interval},
+    market_stream::{MarketObservation, Selection, interval},
     tbank::TBankClient,
 };
 
@@ -136,11 +138,17 @@ impl OwnedStream {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Feed {
+    Bars(BarType),
+    Trades(InstrumentId),
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Subscriptions {
     tasks: TaskGroup,
     streams: HashMap<(InstrumentId, Consumer), OwnedStream>,
-    candles: HashMap<BarType, OwnedStream>,
+    feeds: HashMap<Feed, OwnedStream>,
     statuses: HashMap<InstrumentId, OwnedStream>,
     definitions: Option<tokio::sync::watch::Sender<Arc<definitions::Selection>>>,
 }
@@ -148,7 +156,7 @@ pub(crate) struct Subscriptions {
 impl Subscriptions {
     fn ensure_capacity(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.streams.len() + self.candles.len() + self.statuses.len() < MAX_STREAMS
+            self.streams.len() + self.feeds.len() + self.statuses.len() < MAX_STREAMS
                 && self.tasks.len() < MAX_STREAMS,
             "stream capacity exhausted"
         );
@@ -279,29 +287,53 @@ impl Subscriptions {
             mapping.volume_multiplier.fract().is_zero(),
             "lot size must be integral"
         );
-        let key = mapping.bar_type;
-        if let Some(prior) = self.candles.get(&key) {
+        self.subscribe_feed(client, Selection::Candles(mapping, uid), sender)
+    }
+
+    pub(crate) fn subscribe_trades(
+        &mut self,
+        client: TBankClient,
+        mapping: MarketMapping,
+        sender: EventSender<DataEvent>,
+    ) -> anyhow::Result<()> {
+        mapping.validate()?;
+        self.subscribe_feed(client, Selection::Trades(mapping), sender)
+    }
+
+    fn subscribe_feed(
+        &mut self,
+        client: TBankClient,
+        selection: Selection,
+        sender: EventSender<DataEvent>,
+    ) -> anyhow::Result<()> {
+        let (key, name) = match &selection {
+            Selection::Candles(mapping, _) => (Feed::Bars(mapping.bar_type), "tbank-candle-stream"),
+            Selection::Trades(mapping) => (Feed::Trades(mapping.instrument), "tbank-trade-stream"),
+        };
+
+        if let Some(prior) = self.feeds.get(&key) {
             if prior.task.is_active() {
                 return Ok(());
             }
             // A gap requires explicit unsubscribe/backfill/resubscribe, not a silent retry.
-            anyhow::bail!("candle session failed; repair history and release before resubscribing");
+            anyhow::bail!(
+                "{key:?} session failed; repair history and release before resubscribing"
+            );
         }
         self.ensure_capacity()?;
         let cancel = self.tasks.cancellation_token();
         let publication = Arc::new(Mutex::new(Publication::new()));
         let task = self.tasks.spawn_named(
-            "tbank-candle-stream",
-            run_candles(
+            name,
+            run_feed(
                 client,
-                mapping,
-                uid,
+                selection,
                 sender,
                 cancel.clone(),
                 Arc::clone(&publication),
             ),
         )?;
-        self.candles.insert(
+        self.feeds.insert(
             key,
             OwnedStream {
                 depth: 0,
@@ -314,7 +346,13 @@ impl Subscriptions {
     }
 
     pub(crate) fn unsubscribe_candles(&mut self, bar_type: BarType) {
-        if let Some(stream) = self.candles.remove(&bar_type) {
+        if let Some(stream) = self.feeds.remove(&Feed::Bars(bar_type)) {
+            stream.release();
+        }
+    }
+
+    pub(crate) fn unsubscribe_trades(&mut self, instrument: InstrumentId) {
+        if let Some(stream) = self.feeds.remove(&Feed::Trades(instrument)) {
             stream.release();
         }
     }
@@ -325,13 +363,13 @@ impl Subscriptions {
         for stream in self
             .streams
             .values()
-            .chain(self.candles.values())
+            .chain(self.feeds.values())
             .chain(self.statuses.values())
         {
             stream.release();
         }
         self.streams.clear();
-        self.candles.clear();
+        self.feeds.clear();
         self.statuses.clear();
     }
 
@@ -366,23 +404,32 @@ impl Drop for Subscriptions {
     }
 }
 
-// A candle stream stops at the first discontinuity. Reconnecting without
-// historical coverage can silently omit a bar, so unlike book snapshots no
-// automatic recovery is allowed.
-async fn run_candles(
+// Reopening either feed after a disconnect can silently lose observations.
+async fn run_feed(
     client: TBankClient,
-    mapping: BarMapping,
-    uid: String,
+    selection: Selection,
     sender: EventSender<DataEvent>,
     cancel: CancellationToken,
     publication: Arc<Mutex<Publication>>,
 ) {
     let result = async {
-        let mut stream = client.candle_stream(mapping, uid).await?;
+        let mut stream = match selection.clone() {
+            Selection::Candles(mapping, uid) => client.candle_stream(mapping, uid).await?,
+            Selection::Trades(mapping) => client.trade_stream(mapping).await?,
+        };
+        let mut sequence = 0_u64;
+
         loop {
-            let observation = stream.next_observation().await?;
-            let MarketObservation::Candle(bar) = observation else {
-                anyhow::bail!("unexpected candle stream observation");
+            let (data, at, equal_allowed) = match stream.next_live_observation().await? {
+                MarketObservation::Candle(bar) => (Data::Bar(bar), bar.ts_event, false),
+                MarketObservation::Trade(trade) => {
+                    let identity = stream.identity().context("missing trade subscription")?;
+                    sequence = sequence
+                        .checked_add(1)
+                        .context("trade sequence exhausted")?;
+                    let tick = trade.to_tick(identity, sequence)?;
+                    (Data::Trade(tick), tick.ts_event, true)
+                }
             };
             let mut state = publication
                 .lock()
@@ -391,13 +438,15 @@ async fn run_candles(
                 return Ok::<(), anyhow::Error>(());
             }
             anyhow::ensure!(
-                state.last_event.is_none_or(|last| bar.ts_event > last),
-                "duplicate candle"
+                state
+                    .last_event
+                    .is_none_or(|last| at > last || (equal_allowed && at == last)),
+                "duplicate candle or regressing market event"
             );
-            state.last_event = Some(bar.ts_event);
+            state.last_event = Some(at);
             state.state = Readiness::Ready;
             sender
-                .send(DataEvent::Data(Data::Bar(bar)))
+                .send(DataEvent::Data(data))
                 .map_err(|_| anyhow::anyhow!("market data receiver closed"))?;
         }
     };
@@ -414,7 +463,7 @@ async fn run_candles(
         {
             state.state = Readiness::Failed;
         }
-        log::error!("T-Bank candle stream stopped; history repair required: {e:#}");
+        log::error!("T-Bank {selection:?} stream stopped; history repair required: {e:#}");
     }
 }
 
@@ -510,56 +559,95 @@ async fn run_status(
     cancel: CancellationToken,
     publication: Arc<Mutex<Publication>>,
 ) {
-    let mut previous = None;
+    let mut observer = status::Observer::default();
+    let observe = async {
+        let retry = Duration::from_secs(30);
 
-    loop {
-        let result = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            result = client.trading_status(&mapping) => result,
-        };
-        let (source, observed_at) = match result {
-            Ok(status) => (status.source_status, status.observed_at),
-            Err(e) => {
-                log::warn!(
-                    "T-Bank status unavailable for {}: {e:#}",
-                    mapping.instrument
-                );
-                (
-                    "STATUS_UNAVAILABLE".to_owned(),
-                    get_atomic_clock_realtime().get_time_ns(),
-                )
-            }
-        };
+        loop {
+            let event = observer.snapshot(&client, &mapping).await;
 
-        if previous.as_ref() != Some(&source) {
-            let Ok(state) = publication.lock() else {
+            if !publish_status(event, &publication, &cancel, &sender) {
                 return;
+            }
+            let mut stream = match client.status_stream(&mapping).await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    log::warn!(
+                        "T-Bank status subscription failed for {}: {e:#}",
+                        mapping.instrument
+                    );
+                    tokio::time::sleep(retry).await;
+                    continue;
+                }
             };
+            // Reconcile changes between the initial read and acknowledgement.
+            let event = observer.snapshot(&client, &mapping).await;
 
-            if state.state == Readiness::Released || cancel.is_cancelled() {
+            if !publish_status(event, &publication, &cancel, &sender) {
                 return;
             }
+            let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + retry, retry);
+            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-            if sender
-                .send(DataEvent::Data(Data::InstrumentStatus(status_event(
-                    mapping.instrument,
-                    &source,
-                    observed_at,
-                ))))
-                .is_err()
-            {
-                log::error!("T-Bank instrument status receiver closed");
+            loop {
+                let event = tokio::select! {
+                    _ = refresh.tick() => observer.snapshot(&client, &mapping).await,
+                    result = stream.next(&mapping) => match result {
+                        Ok((source, at)) => observer.update(
+                            mapping.instrument,
+                            source,
+                            at,
+                            get_atomic_clock_realtime().get_time_ns(),
+                        ),
+                        Err(e) => {
+                            log::warn!("T-Bank status stream interrupted for {}: {e:#}", mapping.instrument);
+                            break;
+                        }
+                    },
+                };
+
+                if !publish_status(event, &publication, &cancel, &sender) {
+                    return;
+                }
+            }
+            let event = observer.snapshot(&client, &mapping).await;
+
+            if !publish_status(event, &publication, &cancel, &sender) {
                 return;
             }
-            previous = Some(source);
+            tokio::time::sleep(retry).await;
         }
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            () = tokio::time::sleep(Duration::from_secs(30)) => {},
-        }
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {},
+        () = observe => {},
     }
+}
+
+fn publish_status(
+    event: Option<InstrumentStatus>,
+    publication: &Mutex<Publication>,
+    cancel: &CancellationToken,
+    sender: &EventSender<DataEvent>,
+) -> bool {
+    let Ok(state) = publication.lock() else {
+        return false;
+    };
+
+    if state.state == Readiness::Released || cancel.is_cancelled() {
+        return false;
+    }
+
+    if let Some(event) = event
+        && sender
+            .send(DataEvent::Data(Data::InstrumentStatus(event)))
+            .is_err()
+    {
+        log::error!("T-Bank instrument status receiver closed");
+        return false;
+    }
+    true
 }
 
 async fn wait_for_exchange(client: &TBankClient, mapping: &MarketMapping) -> anyhow::Result<bool> {
@@ -730,6 +818,27 @@ mod tests {
         assert_eq!(event.ts_init, at);
         assert_eq!(event.action, action);
         assert_eq!(event.is_trading, trading);
+    }
+
+    #[rstest::rstest]
+    fn released_or_cancelled_status_observer_cannot_publish() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = EventSender::new(tx);
+        let cancel = CancellationToken::new();
+        let publication = Mutex::new(Publication::new());
+        let event = status_event(
+            InstrumentId::from("SBER-TQBR.MOEX"),
+            "SECURITY_TRADING_STATUS_NORMAL_TRADING",
+            UnixNanos::from(1_u64),
+        );
+        assert!(publish_status(Some(event), &publication, &cancel, &sender));
+        assert!(rx.try_recv().is_ok());
+        publication.lock().unwrap().state = Readiness::Released;
+        assert!(!publish_status(Some(event), &publication, &cancel, &sender));
+        cancel.cancel();
+        let fresh = Mutex::new(Publication::new());
+        assert!(!publish_status(Some(event), &fresh, &cancel, &sender));
+        assert!(rx.try_recv().is_err());
     }
 
     fn snapshot(at: u64) -> MarketSnapshot {

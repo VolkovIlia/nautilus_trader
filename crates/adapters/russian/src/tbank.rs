@@ -1082,6 +1082,19 @@ impl TBankClient {
         .await
     }
 
+    pub(crate) async fn status_stream(
+        &self,
+        mapping: &crate::market::MarketMapping,
+    ) -> anyhow::Result<crate::subscriptions::status::StatusStream> {
+        crate::subscriptions::status::StatusStream::connect(
+            self.environment,
+            self.token.clone(),
+            mapping,
+            self.timeout_secs,
+        )
+        .await
+    }
+
     /// Opens an acknowledged exchange candle stream.
     pub async fn candle_stream(
         &self,

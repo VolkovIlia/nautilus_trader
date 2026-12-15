@@ -863,8 +863,21 @@ impl DataClient for RussianHistoryDataClient {
         })
     }
 
-    fn subscribe_trades(&mut self, _cmd: SubscribeTrades) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn subscribe_trades(&mut self, cmd: SubscribeTrades) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            is_live_subscription(cmd.params.as_ref()),
+            "trade resume offsets and provider-specific params are unsupported"
+        );
+        anyhow::ensure!(self.connected, "market client is disconnected");
+        let Provider::TBank(client) = &self.provider else {
+            anyhow::bail!("MOEX ISS streaming is unsupported");
+        };
+        let client = client.clone();
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            let mapping = self.market_mapping(id)?;
+            self.streams
+                .subscribe_trades(client.clone(), mapping, self.sender.clone())
+        })
     }
 
     fn subscribe_mark_prices(&mut self, _cmd: SubscribeMarkPrices) -> anyhow::Result<()> {
@@ -983,8 +996,15 @@ impl DataClient for RussianHistoryDataClient {
         })
     }
 
-    fn unsubscribe_trades(&mut self, _cmd: &UnsubscribeTrades) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn unsubscribe_trades(&mut self, cmd: &UnsubscribeTrades) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            cmd.params.is_none(),
+            "provider-specific unsubscribe params are unsupported"
+        );
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            self.streams.unsubscribe_trades(id);
+            Ok(())
+        })
     }
 
     fn unsubscribe_mark_prices(&mut self, _cmd: &UnsubscribeMarkPrices) -> anyhow::Result<()> {

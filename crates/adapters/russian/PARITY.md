@@ -13,7 +13,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | Component          | Current native path                                                                                                                                                                       | Remaining acceptance work                                                                                                                                                                                |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | InstrumentProvider | [TBankInstrumentProvider](src/provider.rs) implements ordered load, load by ID and full configured refresh using InstrumentStore. Mixed selections cover six MOEX families.               | Detect corporate-action revisions, source dated nominal FX for cross-currency bonds and test refresh across listing changes.                                                                             |
-| DataClient         | [TBankDataClientFactory](src/data.rs) publishes and refreshes verified definitions. Bars, L2 snapshots, status and quotes use the native data channel.                                    | Add push status, trades with source identity semantics, index streams and continuous candle repair. The public trade feed lacks stable venue trade IDs.                                                  |
+| DataClient         | [TBankDataClientFactory](src/data.rs) publishes and refreshes verified definitions. Bars, L2 snapshots, trades, status and quotes use the native data channel.                            | Add index streams and continuous candle repair. Verify historical trade coverage. The public trade feed lacks stable venue trade IDs.                                                                    |
 | ExecutionClient    | [Cash](src/execution_client.rs) and [class sandbox](src/class_execution.rs) clients support native order, fill and position queries and scoped cancellation. Cash replacement is limited. | Exercise partial fills and command timeouts with multiple open instruments. Complete standard lists, amendments and independent historical reports. Prove simultaneous account recovery across families. |
 | BacktestEngine     | [Engine](../../backtest/src/engine.rs) hosts settlement, clearing and mixed strategy routes. Equity replay uses the ordinary simulated exchange.                                          | Make dated instruments selectable through the normal venue setup. Verify partials, matching, clearing, expiry and corrections without caller-managed cash writers.                                       |
 | BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs.                                                               | Validate the scheduled strategy across research folds and support catalog-driven streaming of dated inputs.                                                                                              |
@@ -575,13 +575,28 @@ applies to the mixed backtest. The broker limitations above still apply.
 
 ## Exchange sessions
 
+Trade and status streams wait up to 250 ms for the local clock to reach
+the exchange timestamp. They preserve exchange time and record local
+initialization after the wait. Larger clock leads fail the session.
+
+Use `subscribe_trades` and `unsubscribe_trades` with the T-Bank data client.
+The client publishes exchange trades as `TradeTick` after acknowledgement.
+Each `TBM-` identifier encodes a hash of the stream, subscription and
+observation number. It distinguishes equal observations within a session.
+It cannot identify a broker fill or deduplicate overlapping history across
+sessions. A failed session stops and requires explicit release and repair.
+
 Use the standard strategy subscription `subscribe_instrument_status` with
-the T-Bank data client. It polls [GetTradingStatus](https://developer.tbank.ru/invest/services/quotes/marketdata/)
-on subscription and every 30 seconds. The initial observation and changes
-arrive as `InstrumentStatus`. Both timestamps record the local observation.
-Transitions between polls can be missed. The reason carries the source enum
-or `STATUS_UNAVAILABLE` after a failed read. An unknown status leaves
-`is_trading` unset. Order permissions require separate broker checks.
+the T-Bank data client. It obtains an initial [GetTradingStatus](https://developer.tbank.ru/invest/services/quotes/marketdata/)
+snapshot and opens a [status stream](src/subscriptions/status.rs) for that UID.
+It reconciles after acknowledgement, every 30 seconds and after interruption.
+The client retries failed stream subscriptions after 30 seconds. A gap can
+hide intermediate transitions. Snapshots carry local observation time.
+Stream changes carry broker event time and local initialization time. Unchanged
+observations advance the watermark without repeating the callback.
+The reason carries the source enum or `STATUS_UNAVAILABLE` after a failed
+read. Unknown states leave `is_trading` unset. Order permissions require
+separate broker checks.
 
 Dealer liquidity does not count as exchange trading. After an acknowledged
 exchange book times out, a confirmed break, closure or dealer session pauses

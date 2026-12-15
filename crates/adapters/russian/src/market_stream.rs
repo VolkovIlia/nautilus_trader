@@ -6,14 +6,19 @@ use std::{fmt::Debug, time::Duration};
 
 use anyhow::Context;
 use jiff::Timestamp;
-use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
-use nautilus_model::data::Bar;
+use nautilus_core::{UnixNanos, string::secret::SecretString};
+use nautilus_model::{
+    data::{Bar, TradeTick},
+    enums::AggressorSide,
+    identifiers::TradeId,
+};
 use rust_decimal::Decimal;
+use sha2::{Digest, Sha256};
 use tonic::Streaming;
 
 use crate::{
     BarMapping,
-    grpc::{SubscriptionIdentity, open_stream, timestamp},
+    grpc::{SubscriptionIdentity, market_init_time, open_stream, timestamp},
     market::{AnonymousTrade, MarketMapping, TradeDirection},
     tbank::Environment,
 };
@@ -75,7 +80,10 @@ mod wire {
         pub(super) ping: Option<Ping>,
     }
     #[derive(Clone, PartialEq, Message)]
-    pub(super) struct Ping {}
+    pub(super) struct Ping {
+        #[prost(string, tag = "2")]
+        pub(super) stream_id: String,
+    }
     #[derive(Clone, PartialEq, Message)]
     pub(super) struct CandleAck {
         #[prost(message, repeated, tag = "2")]
@@ -200,7 +208,7 @@ fn decimal(q: Option<wire::Quotation>) -> anyhow::Result<Decimal> {
     ))
 }
 #[derive(Clone, Debug)]
-enum Selection {
+pub(crate) enum Selection {
     Candles(BarMapping, String),
     Trades(MarketMapping),
 }
@@ -315,7 +323,13 @@ impl Gate {
             + usize::from(r.ping.is_some());
         anyhow::ensure!(count == 1, "unexpected or ambiguous stream response");
 
-        if r.ping.is_some() {
+        if let Some(ping) = r.ping {
+            if let Some(identity) = &self.identity {
+                anyhow::ensure!(
+                    ping.stream_id == identity.stream_id,
+                    "market stream heartbeat mismatch"
+                );
+            }
             return Ok(None);
         }
 
@@ -419,7 +433,8 @@ impl Gate {
                     ts_event.as_u64() > 0
                         && ts_event <= received
                         && self.last.is_none_or(|last| ts_event >= last),
-                    "invalid or regressed trade timestamp"
+                    "invalid or regressed trade timestamp: event={ts_event}, received={received}, previous={:?}",
+                    self.last
                 );
                 let direction = match trade.direction {
                     0 => Some(TradeDirection::Unspecified),
@@ -441,6 +456,43 @@ impl Gate {
         }
     }
 }
+impl AnonymousTrade {
+    // This ID identifies a public feed observation, never a private execution.
+    // Equal price, time and quantity can describe distinct exchange trades.
+    pub(crate) fn to_tick(
+        self,
+        identity: &SubscriptionIdentity,
+        sequence: u64,
+    ) -> anyhow::Result<TradeTick> {
+        let mut digest = Sha256::new();
+
+        for value in [
+            identity.stream_id.as_bytes(),
+            identity.subscription_id.as_bytes(),
+        ] {
+            digest.update(u64::try_from(value.len())?.to_be_bytes());
+            digest.update(value);
+        }
+        digest.update(sequence.to_be_bytes());
+        let hash = format!("{:x}", digest.finalize());
+        let id = TradeId::new_checked(format!("TBM-{}", &hash[..32]))?;
+        let side = match self.direction {
+            Some(TradeDirection::Buy) => AggressorSide::Buy,
+            Some(TradeDirection::Sell) => AggressorSide::Sell,
+            Some(TradeDirection::Unspecified) | None => AggressorSide::NoAggressor,
+        };
+        TradeTick::new_checked(
+            self.instrument,
+            self.price,
+            self.quantity,
+            side,
+            id,
+            self.ts_event,
+            self.ts_init,
+        )
+    }
+}
+
 /// Fixed acknowledged session. No gap recovery is implied.
 pub struct MarketStream {
     stream: Streaming<wire::Response>,
@@ -510,7 +562,7 @@ impl MarketStream {
         result
     }
 
-    async fn read_observation(&mut self) -> anyhow::Result<MarketObservation> {
+    async fn wait_for_ack(&mut self) -> anyhow::Result<()> {
         if self.gate.identity.is_none() {
             tokio::time::timeout(self.timeout, async {
                 while self.gate.identity.is_none() {
@@ -522,6 +574,30 @@ impl MarketStream {
             .context("T-Bank subscription acknowledgement timeout")??;
         }
 
+        Ok(())
+    }
+
+    // Illiquid instruments can be quiet for longer than the RPC timeout.
+    // The server sends a heartbeat every 120 seconds by default.
+    pub(crate) async fn next_live_observation(&mut self) -> anyhow::Result<MarketObservation> {
+        if matches!(self.gate.selection, Selection::Candles(..)) {
+            return self.next_observation().await;
+        }
+        self.wait_for_ack().await?;
+
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(150), self.receive())
+                .await
+                .context("trade stream heartbeat timeout")??;
+
+            if let Some(value) = frame {
+                return Ok(value);
+            }
+        }
+    }
+
+    async fn read_observation(&mut self) -> anyhow::Result<MarketObservation> {
+        self.wait_for_ack().await?;
         // The venue publishes closed candles at the end of their bar interval
         let timeout = self.gate.selection.observation_timeout(self.timeout)?;
         tokio::time::timeout(timeout, async {
@@ -542,8 +618,8 @@ impl MarketStream {
             .await
             .map_err(|status| anyhow::anyhow!("T-Bank stream failure: {:?}", status.code()))?
             .context("T-Bank stream ended")?;
-        self.gate
-            .accept(response, get_atomic_clock_realtime().get_time_ns())
+        let init = market_init_time(response.trade.as_ref().and_then(|trade| trade.time)).await?;
+        self.gate.accept(response, init)
     }
 }
 #[cfg(test)]
@@ -713,5 +789,46 @@ mod tests {
                 0x1a, 0x0b, 0x08, 1, 0x12, 5, 0x12, 3, b'u', b'i', b'd', 0x18, 1
             ]
         );
+    }
+
+    #[rstest::rstest]
+    fn native_ticks_preserve_multiplicity_and_separate_subscriptions() {
+        let mut gate = Gate::new(Selection::Trades(mapping()));
+        let received = UnixNanos::from(11_000_000_000_u64);
+        gate.accept(trade_ack(), received).unwrap();
+        let MarketObservation::Trade(mut observation) =
+            gate.accept(trade(), received).unwrap().unwrap()
+        else {
+            panic!("expected trade");
+        };
+        let mut identity = gate.identity.clone().unwrap();
+        let first = observation.to_tick(&identity, 1).unwrap();
+        assert_eq!(first.size.to_string(), "30");
+        assert_eq!(first.ts_event.as_u64(), 10_000_000_000);
+        assert_eq!(first.ts_init, received);
+        assert_eq!(first.aggressor_side, AggressorSide::Buy);
+        assert!(first.trade_id.to_string().starts_with("TBM-"));
+        assert_ne!(
+            first.trade_id,
+            observation.to_tick(&identity, 2).unwrap().trade_id
+        );
+        identity.subscription_id.push('x');
+        assert_ne!(
+            first.trade_id,
+            observation.to_tick(&identity, 1).unwrap().trade_id
+        );
+        observation.direction = Some(TradeDirection::Unspecified);
+        assert_eq!(
+            observation.to_tick(&identity, 2).unwrap().aggressor_side,
+            AggressorSide::NoAggressor
+        );
+        let wrong_ping = wire::Response {
+            ping: Some(wire::Ping {
+                stream_id: "other".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(gate.accept(wrong_ping, received).is_err());
+        assert!(gate.accept(trade(), received).is_err());
     }
 }
