@@ -1732,7 +1732,9 @@ impl ExecutionClient for TBankReconciliationClient {
         Ok(())
     }
     fn submit_order_list(&self, _: SubmitOrderList) -> anyhow::Result<()> {
-        blocked()
+        // ExecutionEngine denies each order on error. Returning success would
+        // mark the entire list as dispatched without a broker submission.
+        anyhow::bail!("T-Bank direct order list submission is unsupported")
     }
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
         self.command_scope()?

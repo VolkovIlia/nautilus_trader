@@ -23,7 +23,7 @@ use nautilus_common::{
             BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, ExecutionFactBatch,
             ExecutionReport, GenerateFillReports, GenerateOrderStatusReport,
             GenerateOrderStatusReports, GeneratePositionStatusReports, ModifyOrder, QueryAccount,
-            QueryOrder, SubmitOrder,
+            QueryOrder, SubmitOrder, SubmitOrderList,
         },
     },
     timer::TimeEventCallback,
@@ -1193,6 +1193,11 @@ impl ExecutionClient for ClassExecutionClient {
             }
         })?;
         Ok(())
+    }
+    fn submit_order_list(&self, _: SubmitOrderList) -> anyhow::Result<()> {
+        // ExecutionEngine denies each order on error. Returning success would
+        // mark the entire list as dispatched without a broker submission.
+        anyhow::bail!("T-Bank direct order list submission is unsupported")
     }
     fn query_account(&self, cmd: QueryAccount) -> anyhow::Result<()> {
         self.check_report_scope(None)?;

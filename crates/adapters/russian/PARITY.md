@@ -698,6 +698,13 @@ them with broker order and trade history. Resolve the discrepancy before
 reconnecting. A restart with the same unresolved release keeps the block.
 Never resubmit a stop based solely on a missing local acknowledgement.
 
+### Direct order lists
+
+The T-Bank clients reject direct `SubmitOrderList` commands before dispatch.
+`ExecutionEngine` denies each eligible order so the strategy can observe
+the refusal. No leg is sent to T-Bank. Locally emulated groups follow the
+separate release checks below and reach the client as individual orders.
+
 ### Local OCO pairs in sandbox
 
 The [Python strategy test](../../../python/tests/unit/adapters/russian/test_provider.py)

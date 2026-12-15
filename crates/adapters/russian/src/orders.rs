@@ -1688,6 +1688,123 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
+    #[case::cash(false)]
+    #[case::bond(true)]
+    fn direct_order_list_denies_every_leg_without_dispatch(#[case] bond: bool) {
+        use nautilus_common::{
+            cache::CacheView, factories::ExecutionClientFactory,
+            messages::execution::SubmitOrderList,
+        };
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::{
+            events::OrderEventAny,
+            financial::TermsBook,
+            identifiers::{ClientOrderId, OrderListId, TraderId},
+            orders::OrderList,
+        };
+
+        use crate::execution_client::{
+            TBankReconciliationConfig, TBankSandboxExecutionConfig, TBankSandboxExecutionFactory,
+        };
+
+        let (mut verified, terms) = if bond { bond_fixture() } else { fixture() };
+        if bond {
+            verified.source["instrument"]
+                .as_object_mut()
+                .unwrap()
+                .extend(
+                    json!({
+                        "uid":"uid", "positionUid":"pos", "ticker":"TEST", "classCode":"TQBR",
+                        "exchange":"MOEX", "currency":"rub", "lot":1,
+                        "minPriceIncrement":{"nano":10_000_000}, "apiTradeAvailableFlag":true,
+                        "placementDate":"1970-01-01T00:00:00.000000001Z",
+                        "maturityDate":"1971-01-01T00:00:00Z"
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                );
+        }
+        let client = ClientId::from("TBANK");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        drop(OrderJournal::create(&path, "account").unwrap());
+        let original = std::fs::read(&path).unwrap();
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let book = TermsBook::new(vec![terms.clone()]).unwrap();
+        let instrument =
+            crate::live_instruments::spot_instrument(&verified, Currency::RUB(), Some(&book))
+                .unwrap();
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+        let orders = ["first", "second"].map(|id| {
+            OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(TraderId::from("TRADER-001"))
+                .instrument_id(terms.instrument)
+                .client_order_id(ClientOrderId::from(id))
+                .order_list_id(OrderListId::from("LIST-001"))
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(20))
+                .price(Price::from("100.25"))
+                .build()
+        });
+        let adapter = TBankSandboxExecutionFactory
+            .create(
+                TraderId::from("TRADER-001"),
+                "TBANK",
+                &TBankSandboxExecutionConfig {
+                    reconciliation: TBankReconciliationConfig {
+                        broker_account: "account".to_owned(),
+                        token: "test-token".to_owned().into(),
+                        journal_path: path.clone(),
+                        timeout_secs: 1,
+                        max_operation_pages: 1,
+                        instruments: vec![verified],
+                    },
+                    terms: vec![terms],
+                    max_age_ns: 10,
+                },
+                CacheView::new(cache.clone()),
+                clock,
+            )
+            .unwrap();
+
+        engine.register_client(adapter).unwrap();
+
+        for order in &orders {
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, Some(client), true)
+                .unwrap();
+        }
+        let list = SubmitOrderList::new(
+            orders[0].trader_id(),
+            Some(client),
+            orders[0].strategy_id(),
+            OrderList::from_orders(&orders, 1.into()),
+            orders.iter().map(|o| o.init_event().clone()).collect(),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            1.into(),
+            None,
+        );
+        engine.execute(TradingCommand::SubmitOrderList(list));
+
+        let cache = cache.borrow();
+        for order in orders {
+            let cached = cache.order(&order.client_order_id()).unwrap();
+            let OrderEventAny::Denied(denied) = cached.last_event() else {
+                panic!("expected direct order list denial");
+            };
+            assert!(denied.reason.contains("direct order list"));
+        }
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[rstest::rstest]
     #[case::registered(false)]
     #[case::default_client(true)]
     fn sandbox_release_check_follows_client_registration(#[case] default_client: bool) {
