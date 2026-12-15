@@ -23,6 +23,7 @@ use tonic::{
     metadata::MetadataValue,
     transport::{Channel, ClientTlsConfig, Endpoint},
 };
+pub(crate) use wire::Quotation;
 
 use crate::{
     market::{MarketMapping, MarketSnapshot, native_snapshot},
@@ -118,7 +119,7 @@ mod wire {
         pub(super) quantity: i64,
     }
     #[derive(Clone, Copy, PartialEq, Message)]
-    pub(super) struct Quotation {
+    pub(crate) struct Quotation {
         #[prost(int64, tag = "1")]
         pub(super) units: i64,
         #[prost(int32, tag = "2")]
@@ -153,7 +154,7 @@ fn request(mapping: &MarketMapping, depth: usize) -> anyhow::Result<wire::Reques
     })
 }
 
-fn decimal(q: wire::Quotation) -> anyhow::Result<Decimal> {
+pub(crate) fn decimal(q: wire::Quotation) -> anyhow::Result<Decimal> {
     anyhow::ensure!(
         (-999_999_999..=999_999_999).contains(&q.nano),
         "invalid quotation nano"

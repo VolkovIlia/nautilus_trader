@@ -99,6 +99,31 @@ pub struct CatalogIdentity {
     pub exchange: Option<String>,
 }
 
+// These aliases have no realExchange field. Only a pinned, board-qualified
+// reference identity is eligible for the non-tradable index feed.
+const MOEX_INDICES: [(&str, &str, &str); 2] = [
+    (
+        "IMOEX",
+        "imoex_index",
+        "4821c9aa-36e8-4743-b37c-861e58581b25",
+    ),
+    (
+        "IMOEX2",
+        "imoex_two_index",
+        "83ef5122-e41e-4cf4-bbe4-b11a2b3f953e",
+    ),
+];
+
+pub(crate) fn index_uid(id: InstrumentId) -> anyhow::Result<&'static str> {
+    MOEX_INDICES
+        .iter()
+        .find(|(ticker, _, _)| {
+            id.venue.as_str() == "MOEX" && id.symbol.as_str() == format!("{ticker}-TQBR")
+        })
+        .map(|(_, _, uid)| *uid)
+        .context("unverified MOEX index identity")
+}
+
 impl CatalogIdentity {
     /// Returns a board-qualified native identifier.
     ///
@@ -112,18 +137,13 @@ impl CatalogIdentity {
             .unwrap_or_default();
         let venue = venue.strip_prefix("REAL_EXCHANGE_").unwrap_or(venue);
         // Broker feed aliases are scoped to the exact board and reference identity
-        let venue = match (
-            self.real_exchange.as_deref(),
-            venue,
-            self.class_code.as_str(),
-            self.ticker.as_str(),
-            self.uid.as_str(),
-        ) {
-            (None, "imoex_index", "TQBR", "IMOEX", "4821c9aa-36e8-4743-b37c-861e58581b25")
-            | (None, "imoex_two_index", "TQBR", "IMOEX2", "83ef5122-e41e-4cf4-bbe4-b11a2b3f953e") => {
-                "MOEX"
-            }
-            _ => venue,
+        let venue = if self.real_exchange.is_none()
+            && self.class_code == "TQBR"
+            && MOEX_INDICES.contains(&(self.ticker.as_str(), venue, self.uid.as_str()))
+        {
+            "MOEX"
+        } else {
+            venue
         };
 
         for field in [self.uid.as_str(), &self.ticker, &self.class_code, venue] {
@@ -264,6 +284,21 @@ mod tests {
         let catalog = InstrumentCatalog::new([row("a", "A"), row("b", "A"), row("c", "")]).unwrap();
         for uid in ["a", "b", "c"] {
             assert!(catalog.by_uid(uid).is_err());
+        }
+    }
+
+    #[rstest::rstest]
+    fn index_subscription_uses_only_exact_catalog_aliases() {
+        for (ticker, exchange, uid) in MOEX_INDICES {
+            let mut reference = row(uid, "TQBR");
+            reference.ticker = ticker.into();
+            reference.real_exchange = None;
+            reference.exchange = Some(exchange.into());
+            assert_eq!(index_uid(reference.instrument_id().unwrap()).unwrap(), uid);
+        }
+
+        for id in ["IMOEX-TQBR.XNAS", "IMOEX-TQTF.MOEX", "SBER-TQBR.MOEX"] {
+            assert!(index_uid(InstrumentId::from(id)).is_err());
         }
     }
 

@@ -4,7 +4,7 @@
 //! acknowledgement generation, never claims trade or book history recovery.
 //! Cancellation fences all subsequent publication for the released consumer.
 
-pub(crate) mod status;
+pub(crate) mod snapshot;
 
 mod definitions;
 
@@ -25,6 +25,7 @@ use nautilus_model::{
 };
 use tokio_util::sync::CancellationToken;
 
+use self::snapshot::{Kind, Observation};
 use crate::{
     BarMapping,
     grpc::SnapshotTimeout,
@@ -149,51 +150,56 @@ pub(crate) struct Subscriptions {
     tasks: TaskGroup,
     streams: HashMap<(InstrumentId, Consumer), OwnedStream>,
     feeds: HashMap<Feed, OwnedStream>,
-    statuses: HashMap<InstrumentId, OwnedStream>,
+    snapshots: HashMap<(InstrumentId, Kind), OwnedStream>,
     definitions: Option<tokio::sync::watch::Sender<Arc<definitions::Selection>>>,
 }
 
 impl Subscriptions {
     fn ensure_capacity(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.streams.len() + self.feeds.len() + self.statuses.len() < MAX_STREAMS
+            self.streams.len() + self.feeds.len() + self.snapshots.len() < MAX_STREAMS
                 && self.tasks.len() < MAX_STREAMS,
             "stream capacity exhausted"
         );
         Ok(())
     }
 
-    pub(crate) fn subscribe_status(
+    pub(crate) fn subscribe_snapshot(
         &mut self,
         client: TBankClient,
         mapping: MarketMapping,
+        kind: Kind,
         sender: EventSender<DataEvent>,
     ) -> anyhow::Result<()> {
         mapping.validate()?;
-        let id = mapping.instrument;
+        let id = (mapping.instrument, kind);
 
         if self
-            .statuses
+            .snapshots
             .get(&id)
             .is_some_and(|prior| prior.task.is_active())
         {
             return Ok(());
         }
-        self.unsubscribe_status(id);
+        self.unsubscribe_snapshot(mapping.instrument, kind);
         self.ensure_capacity()?;
         let cancel = self.tasks.cancellation_token();
         let publication = Arc::new(Mutex::new(Publication::new()));
         let task = self.tasks.spawn_named(
-            "tbank-instrument-status",
-            run_status(
+            match kind {
+                Kind::Status => "tbank-instrument-status",
+                Kind::Index => "tbank-index-price",
+            },
+            run_snapshot(
                 client,
                 mapping,
+                kind,
                 sender,
                 cancel.clone(),
                 Arc::clone(&publication),
             ),
         )?;
-        self.statuses.insert(
+        self.snapshots.insert(
             id,
             OwnedStream {
                 depth: 0,
@@ -205,8 +211,8 @@ impl Subscriptions {
         Ok(())
     }
 
-    pub(crate) fn unsubscribe_status(&mut self, instrument: InstrumentId) {
-        if let Some(stream) = self.statuses.remove(&instrument) {
+    pub(crate) fn unsubscribe_snapshot(&mut self, instrument: InstrumentId, kind: Kind) {
+        if let Some(stream) = self.snapshots.remove(&(instrument, kind)) {
             stream.release();
         }
     }
@@ -364,13 +370,13 @@ impl Subscriptions {
             .streams
             .values()
             .chain(self.feeds.values())
-            .chain(self.statuses.values())
+            .chain(self.snapshots.values())
         {
             stream.release();
         }
         self.streams.clear();
         self.feeds.clear();
-        self.statuses.clear();
+        self.snapshots.clear();
     }
 
     pub(crate) fn stop(&mut self) {
@@ -552,28 +558,29 @@ fn status_event(
     )
 }
 
-async fn run_status(
+async fn run_snapshot(
     client: TBankClient,
     mapping: MarketMapping,
+    kind: Kind,
     sender: EventSender<DataEvent>,
     cancel: CancellationToken,
     publication: Arc<Mutex<Publication>>,
 ) {
-    let mut observer = status::Observer::default();
+    let mut observer = snapshot::Observer::default();
     let observe = async {
         let retry = Duration::from_secs(30);
 
         loop {
-            let event = observer.snapshot(&client, &mapping).await;
+            let event = observer.snapshot(&client, &mapping, kind).await;
 
-            if !publish_status(event, &publication, &cancel, &sender) {
+            if !publish_snapshot(event, &publication, &cancel, &sender) {
                 return;
             }
-            let mut stream = match client.status_stream(&mapping).await {
+            let mut stream = match client.snapshot_stream(&mapping, kind).await {
                 Ok(stream) => stream,
                 Err(e) => {
                     log::warn!(
-                        "T-Bank status subscription failed for {}: {e:#}",
+                        "T-Bank {kind:?} subscription failed for {}: {e:#}",
                         mapping.instrument
                     );
                     tokio::time::sleep(retry).await;
@@ -581,38 +588,57 @@ async fn run_status(
                 }
             };
             // Reconcile changes between the initial read and acknowledgement.
-            let event = observer.snapshot(&client, &mapping).await;
+            let event = observer.snapshot(&client, &mapping, kind).await;
 
-            if !publish_status(event, &publication, &cancel, &sender) {
+            if !publish_snapshot(event, &publication, &cancel, &sender) {
                 return;
             }
             let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + retry, retry);
             refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             loop {
-                let event = tokio::select! {
-                    _ = refresh.tick() => observer.snapshot(&client, &mapping).await,
-                    result = stream.next(&mapping) => match result {
-                        Ok((source, at)) => observer.update(
+                // A frame may already have been read while waiting for the
+                // exchange clock. Keep it alive across periodic reconciliation.
+                let next = stream.next(&mapping);
+                tokio::pin!(next);
+                let result = loop {
+                    tokio::select! {
+                        result = &mut next => break result,
+                        _ = refresh.tick() => {
+                            let event = observer.snapshot(&client, &mapping, kind).await;
+
+                            if !publish_snapshot(event, &publication, &cancel, &sender) {
+                                return;
+                            }
+                        },
+                    }
+                };
+                let event = match result {
+                    Ok(Observation::Index(price)) => observer.index(price),
+                    Ok(Observation::Status(source, at)) => observer
+                        .update(
                             mapping.instrument,
                             source,
                             at,
                             get_atomic_clock_realtime().get_time_ns(),
-                        ),
-                        Err(e) => {
-                            log::warn!("T-Bank status stream interrupted for {}: {e:#}", mapping.instrument);
-                            break;
-                        }
-                    },
+                        )
+                        .map(Data::InstrumentStatus),
+                    Err(e) => {
+                        log::warn!(
+                            "T-Bank {kind:?} stream interrupted for {}: {e:#}",
+                            mapping.instrument
+                        );
+                        break;
+                    }
                 };
 
-                if !publish_status(event, &publication, &cancel, &sender) {
+                if !publish_snapshot(event, &publication, &cancel, &sender) {
                     return;
                 }
             }
-            let event = observer.snapshot(&client, &mapping).await;
+            let event = observer.snapshot(&client, &mapping, kind).await;
 
-            if !publish_status(event, &publication, &cancel, &sender) {
+            if !publish_snapshot(event, &publication, &cancel, &sender) {
                 return;
             }
             tokio::time::sleep(retry).await;
@@ -625,8 +651,8 @@ async fn run_status(
     }
 }
 
-fn publish_status(
-    event: Option<InstrumentStatus>,
+fn publish_snapshot(
+    event: Option<Data>,
     publication: &Mutex<Publication>,
     cancel: &CancellationToken,
     sender: &EventSender<DataEvent>,
@@ -640,11 +666,9 @@ fn publish_status(
     }
 
     if let Some(event) = event
-        && sender
-            .send(DataEvent::Data(Data::InstrumentStatus(event)))
-            .is_err()
+        && sender.send(DataEvent::Data(event)).is_err()
     {
-        log::error!("T-Bank instrument status receiver closed");
+        log::error!("T-Bank snapshot receiver closed");
         return false;
     }
     true
@@ -831,13 +855,28 @@ mod tests {
             "SECURITY_TRADING_STATUS_NORMAL_TRADING",
             UnixNanos::from(1_u64),
         );
-        assert!(publish_status(Some(event), &publication, &cancel, &sender));
+        assert!(publish_snapshot(
+            Some(Data::InstrumentStatus(event)),
+            &publication,
+            &cancel,
+            &sender
+        ));
         assert!(rx.try_recv().is_ok());
         publication.lock().unwrap().state = Readiness::Released;
-        assert!(!publish_status(Some(event), &publication, &cancel, &sender));
+        assert!(!publish_snapshot(
+            Some(Data::InstrumentStatus(event)),
+            &publication,
+            &cancel,
+            &sender
+        ));
         cancel.cancel();
         let fresh = Mutex::new(Publication::new());
-        assert!(!publish_status(Some(event), &fresh, &cancel, &sender));
+        assert!(!publish_snapshot(
+            Some(Data::InstrumentStatus(event)),
+            &fresh,
+            &cancel,
+            &sender
+        ));
         assert!(rx.try_recv().is_err());
     }
 

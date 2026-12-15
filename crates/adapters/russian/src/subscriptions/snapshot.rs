@@ -1,24 +1,40 @@
-//! T-Bank `MarketDataServerSideStream`, `SubscribeInfoRequest`.
+//! T-Bank trading status and index snapshots over `MarketDataServerSideStream`.
 //! Protocol: RussianInvestments/investAPI@3eaf23a25f598fe483c913184acdbd9132bc68d2.
 
 use std::time::Duration;
 
 use anyhow::Context;
 use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
-use nautilus_model::{data::InstrumentStatus, identifiers::InstrumentId};
+use nautilus_model::{
+    data::{Data, IndexPriceUpdate, InstrumentStatus},
+    identifiers::InstrumentId,
+};
 use prost::Message;
 use tonic::Streaming;
 
 use crate::{
-    grpc::{market_init_time, open_stream, timestamp},
-    market::MarketMapping,
+    grpc::{Quotation, decimal, market_init_time, open_stream, timestamp},
+    market::{MarketLastPrice, MarketMapping},
     tbank::{Environment, TBankClient},
 };
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Kind {
+    Status,
+    Index,
+}
+
+pub(super) enum Observation {
+    Status(&'static str, UnixNanos),
+    Index(MarketLastPrice),
+}
+
 #[derive(Clone, PartialEq, Message)]
 struct Request {
-    #[prost(message, required, tag = "4")]
-    info: Subscribe,
+    #[prost(message, optional, tag = "4")]
+    info: Option<Subscribe>,
+    #[prost(message, optional, tag = "5")]
+    index: Option<Subscribe>,
     #[prost(message, required, tag = "15")]
     ping: PingSettings,
 }
@@ -51,6 +67,22 @@ struct Response {
     status: Option<Status>,
     #[prost(message, optional, tag = "9")]
     ping: Option<Ping>,
+    #[prost(message, optional, tag = "10")]
+    index_ack: Option<Ack>,
+    #[prost(message, optional, tag = "11")]
+    index: Option<LastPrice>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct LastPrice {
+    #[prost(message, optional, tag = "2")]
+    price: Option<Quotation>,
+    #[prost(message, optional, tag = "3")]
+    time: Option<prost_types::Timestamp>,
+    #[prost(string, tag = "11")]
+    uid: String,
+    #[prost(int32, tag = "12")]
+    source: i32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -112,17 +144,17 @@ fn source(code: i32) -> anyhow::Result<&'static str> {
     }
 }
 
-fn acknowledge(response: Response, mapping: &MarketMapping) -> anyhow::Result<String> {
-    let Response {
-        ack: Some(ack),
-        ping: None,
-        status: None,
-    } = response
-    else {
-        anyhow::bail!("expected a trading status acknowledgement");
+fn acknowledge(response: Response, mapping: &MarketMapping, kind: Kind) -> anyhow::Result<String> {
+    let ack = match (kind, response.ack, response.index_ack) {
+        (Kind::Status, Some(ack), None) | (Kind::Index, None, Some(ack))
+            if response.ping.is_none() && response.index.is_none() && response.status.is_none() =>
+        {
+            ack
+        }
+        _ => anyhow::bail!("expected a matching snapshot acknowledgement"),
     };
     let [subscription] = ack.subscriptions.as_slice() else {
-        anyhow::bail!("expected exactly one status subscription");
+        anyhow::bail!("expected exactly one snapshot subscription");
     };
     mapping.identity(&subscription.uid)?;
     anyhow::ensure!(
@@ -130,37 +162,62 @@ fn acknowledge(response: Response, mapping: &MarketMapping) -> anyhow::Result<St
             && subscription.action == 1
             && !subscription.subscription_id.trim().is_empty()
             && !subscription.stream_id.trim().is_empty(),
-        "invalid status subscription acknowledgement ({})",
+        "invalid snapshot subscription acknowledgement ({})",
         subscription.status
     );
     Ok(subscription.stream_id.clone())
 }
 
 fn decode(
+    kind: Kind,
     response: Response,
     mapping: &MarketMapping,
     stream_id: &str,
     now: UnixNanos,
-) -> anyhow::Result<Option<(&'static str, UnixNanos)>> {
-    match (response.ack, response.status, response.ping) {
-        (None, Some(status), None) => {
+) -> anyhow::Result<Option<Observation>> {
+    anyhow::ensure!(
+        response.ack.is_none() && response.index_ack.is_none(),
+        "duplicate snapshot acknowledgement"
+    );
+
+    match (kind, response.status, response.index, response.ping) {
+        (Kind::Index, None, Some(last), None) => {
+            mapping.identity(&last.uid)?;
+            anyhow::ensure!(last.source == 1, "index source is not exchange");
+            let ts_event = timestamp(last.time.context("missing index time")?)?;
+            anyhow::ensure!(
+                ts_event.as_u64() > 0 && ts_event <= now,
+                "invalid index event time"
+            );
+            let price =
+                mapping.price_decimal(decimal(last.price.context("missing index price")?)?)?;
+            anyhow::ensure!(price.is_positive(), "non-positive MOEX index");
+            Ok(Some(Observation::Index(MarketLastPrice {
+                instrument: mapping.instrument,
+                price,
+                ts_event,
+                ts_init: now,
+            })))
+        }
+        (Kind::Status, Some(status), None, None) => {
             mapping.identity(&status.uid)?;
             let at = timestamp(status.time.context("missing status time")?)?;
             anyhow::ensure!(at.as_u64() > 0 && at <= now, "invalid status event time");
-            Ok(Some((source(status.code)?, at)))
+            Ok(Some(Observation::Status(source(status.code)?, at)))
         }
-        (None, None, Some(ping)) if ping.stream_id == stream_id => Ok(None),
-        _ => anyhow::bail!("unexpected trading status frame"),
+        (_, None, None, Some(ping)) if ping.stream_id == stream_id => Ok(None),
+        _ => anyhow::bail!("unexpected snapshot frame"),
     }
 }
 
-pub(crate) struct StatusStream {
+pub(crate) struct SnapshotStream {
+    kind: Kind,
     stream: Streaming<Response>,
     id: String,
     deadline: tokio::time::Instant,
 }
 
-impl StatusStream {
+impl SnapshotStream {
     const IDLE: Duration = Duration::from_secs(35);
 
     pub(crate) async fn connect(
@@ -168,52 +225,61 @@ impl StatusStream {
         token: SecretString,
         mapping: &MarketMapping,
         timeout_secs: u64,
+        kind: Kind,
     ) -> anyhow::Result<Self> {
         mapping.validate()?;
+        let subscribe = || Subscribe {
+            action: 1,
+            instruments: vec![Instrument {
+                uid: mapping.uid.clone(),
+            }],
+        };
         let body = Request {
-            info: Subscribe {
-                action: 1,
-                instruments: vec![Instrument {
-                    uid: mapping.uid.clone(),
-                }],
-            },
+            info: (kind == Kind::Status).then(subscribe),
+            index: (kind == Kind::Index).then(subscribe),
             ping: PingSettings { delay_ms: 10_000 },
         };
         let duration = Duration::from_secs(timeout_secs);
         let mut stream = open_stream(environment, token, body, duration).await?;
         let frame = tokio::time::timeout(duration, stream.message())
             .await?
-            .map_err(|status| anyhow::anyhow!("T-Bank status stream failure: {:?}", status.code()))?
-            .context("status stream closed before acknowledgement")?;
-        let id = acknowledge(frame, mapping)?;
+            .map_err(|status| {
+                anyhow::anyhow!("T-Bank snapshot stream failure: {:?}", status.code())
+            })?
+            .context("snapshot stream closed before acknowledgement")?;
+        let id = acknowledge(frame, mapping, kind)?;
         log::info!(
-            "T-Bank trading status stream acknowledged for {}",
+            "T-Bank {kind:?} stream acknowledged for {}",
             mapping.instrument
         );
         Ok(Self {
+            kind,
             stream,
             id,
             deadline: tokio::time::Instant::now() + Self::IDLE,
         })
     }
 
-    pub(super) async fn next(
-        &mut self,
-        mapping: &MarketMapping,
-    ) -> anyhow::Result<(&'static str, UnixNanos)> {
+    pub(super) async fn next(&mut self, mapping: &MarketMapping) -> anyhow::Result<Observation> {
         loop {
             let frame = tokio::time::timeout_at(self.deadline, self.stream.message())
                 .await?
                 .map_err(|status| {
-                    anyhow::anyhow!("T-Bank status stream failure: {:?}", status.code())
+                    anyhow::anyhow!("T-Bank snapshot stream failure: {:?}", status.code())
                 })?
-                .context("status stream closed")?;
+                .context("snapshot stream closed")?;
             self.deadline = tokio::time::Instant::now() + Self::IDLE;
 
-            let init =
-                market_init_time(frame.status.as_ref().and_then(|status| status.time)).await?;
+            let init = market_init_time(
+                frame
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.time)
+                    .or_else(|| frame.index.as_ref().and_then(|index| index.time)),
+            )
+            .await?;
 
-            if let Some(update) = decode(frame, mapping, &self.id, init)? {
+            if let Some(update) = decode(self.kind, frame, mapping, &self.id, init)? {
                 return Ok(update);
             }
         }
@@ -222,6 +288,7 @@ impl StatusStream {
 
 #[derive(Default)]
 pub(super) struct Observer {
+    last_index: Option<IndexPriceUpdate>,
     previous: Option<String>,
     last_event: Option<UnixNanos>,
 }
@@ -231,7 +298,18 @@ impl Observer {
         &mut self,
         client: &TBankClient,
         mapping: &MarketMapping,
-    ) -> Option<InstrumentStatus> {
+        kind: Kind,
+    ) -> Option<Data> {
+        if kind == Kind::Index {
+            return match client.last_price(mapping).await {
+                Ok(value) => self.index(value),
+                Err(e) => {
+                    log::warn!("T-Bank index unavailable for {}: {e:#}", mapping.instrument);
+                    None
+                }
+            };
+        }
+
         let (source, at) = match client.trading_status(mapping).await {
             Ok(status) => (status.source_status, status.observed_at),
             Err(e) => {
@@ -246,6 +324,31 @@ impl Observer {
             }
         };
         self.update(mapping.instrument, &source, at, at)
+            .map(Data::InstrumentStatus)
+    }
+
+    pub(super) fn index(&mut self, value: MarketLastPrice) -> Option<Data> {
+        if !value.price.is_positive() {
+            log::warn!("Invalid MOEX index value for {}", value.instrument);
+            return None;
+        }
+
+        if let Some(last) = self.last_index
+            && value.ts_event <= last.ts_event
+        {
+            if value.ts_event == last.ts_event && value.price != last.value {
+                log::warn!(
+                    "Conflicting MOEX index values at {} for {}",
+                    value.ts_event,
+                    value.instrument
+                );
+            }
+            return None;
+        }
+        let update =
+            IndexPriceUpdate::new(value.instrument, value.price, value.ts_event, value.ts_init);
+        self.last_index = Some(update);
+        Some(Data::IndexPrice(update))
     }
 
     pub(super) fn update(
@@ -299,12 +402,12 @@ mod tests {
     #[rstest::rstest]
     fn only_a_single_matching_acknowledgement_opens_a_session() {
         let map = mapping();
-        assert_eq!(acknowledge(ack(), &map).unwrap(), "s");
-        assert!(acknowledge(update(), &map).is_err());
+        assert_eq!(acknowledge(ack(), &map, Kind::Status).unwrap(), "s");
+        assert!(acknowledge(update(), &map, Kind::Status).is_err());
         let mut frame = ack();
         let subs = &mut frame.ack.as_mut().unwrap().subscriptions;
         subs.push(subs[0].clone());
-        assert!(acknowledge(frame, &map).is_err());
+        assert!(acknowledge(frame, &map, Kind::Status).is_err());
 
         for field in 0..5 {
             let mut frame = ack();
@@ -316,7 +419,7 @@ mod tests {
                 3 => sub.stream_id.clear(),
                 _ => sub.subscription_id.clear(),
             }
-            assert!(acknowledge(frame, &map).is_err());
+            assert!(acknowledge(frame, &map, Kind::Status).is_err());
         }
     }
 
@@ -324,14 +427,23 @@ mod tests {
     fn stream_checks_identity_time_and_session_after_acknowledgement() {
         let map = mapping();
         let now = UnixNanos::from(1_000_000_020_u64);
-        let (source, at) = decode(update(), &map, "s", now).unwrap().unwrap();
+        let Observation::Status(source, at) = decode(Kind::Status, update(), &map, "s", now)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected status")
+        };
         assert_eq!(source, "SECURITY_TRADING_STATUS_NORMAL_TRADING");
         assert_eq!(at.as_u64(), 1_000_000_000);
-        assert!(decode(ack(), &map, "s", now).is_err());
-        assert!(decode(update(), &map, "s", UnixNanos::default()).is_err());
+        assert!(decode(Kind::Status, ack(), &map, "s", now).is_err());
+        assert!(decode(Kind::Status, update(), &map, "s", UnixNanos::default()).is_err());
         let ping = Response::decode(&b"\x4a\x03\x12\x01s"[..]).unwrap();
-        assert!(decode(ping.clone(), &map, "s", now).unwrap().is_none());
-        assert!(decode(ping.clone(), &map, "other", now).is_err());
+        assert!(
+            decode(Kind::Status, ping.clone(), &map, "s", now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(decode(Kind::Status, ping.clone(), &map, "other", now).is_err());
 
         for field in 0..4 {
             let mut frame = update();
@@ -342,7 +454,7 @@ mod tests {
                 2 => status.time = None,
                 _ => frame.ping = ping.ping.clone(),
             }
-            assert!(decode(frame, &map, "s", now).is_err());
+            assert!(decode(Kind::Status, frame, &map, "s", now).is_err());
         }
     }
 
@@ -369,5 +481,70 @@ mod tests {
             .update(id, source(14).unwrap(), ns(12), ns(13))
             .unwrap();
         assert_eq!(dealer.is_trading, Some(false));
+    }
+
+    #[rstest::rstest]
+    fn index_frames_require_matching_ack_source_identity_and_time() {
+        let map = mapping();
+        let now = UnixNanos::from(1_000_000_020_u64);
+        let frame =
+            Response::decode(&b"\x52\x0f\x12\x0d\x10\x01\x1a\x01u\x22\x01s\x2a\x01i\x30\x01"[..])
+                .unwrap();
+        assert_eq!(acknowledge(frame.clone(), &map, Kind::Index).unwrap(), "s");
+        assert!(acknowledge(frame, &map, Kind::Status).is_err());
+        assert!(acknowledge(ack(), &map, Kind::Index).is_err());
+        assert!(decode(Kind::Index, update(), &map, "s", now).is_err());
+
+        let valid =
+            Response::decode(&b"\x5a\x0d\x12\x02\x08\x7b\x1a\x02\x08\x01\x5a\x01u\x60\x01"[..])
+                .unwrap();
+        assert!(decode(Kind::Status, valid.clone(), &map, "s", now).is_err());
+        let Some(Observation::Index(price)) =
+            decode(Kind::Index, valid.clone(), &map, "s", now).unwrap()
+        else {
+            panic!("expected index");
+        };
+        assert_eq!(price.price.to_string(), "123.00");
+        assert_eq!(price.ts_event.as_u64(), 1_000_000_000);
+        assert_eq!(price.ts_init, now);
+
+        for field in 0..6 {
+            let mut frame = valid.clone();
+            let index = frame.index.as_mut().unwrap();
+            match field {
+                0 => index.uid.clear(),
+                1 => index.source = 2,
+                2 => index.time = None,
+                3 => index.price = None,
+                4 => index.price = Some(Quotation::default()),
+                _ => frame.status = update().status,
+            }
+            assert!(decode(Kind::Index, frame, &map, "s", now).is_err());
+        }
+    }
+
+    #[rstest::rstest]
+    fn index_refresh_and_reconnect_suppress_replays_without_losing_flat_ticks() {
+        let mut observer = Observer::default();
+        let mut sample = MarketLastPrice {
+            instrument: InstrumentId::from("IMOEX-TQBR.MOEX"),
+            price: "2200.000000001".parse().unwrap(),
+            ts_event: UnixNanos::from(100_u64),
+            ts_init: UnixNanos::from(120_u64),
+        };
+        let Some(Data::IndexPrice(first)) = observer.index(sample) else {
+            panic!("expected index price");
+        };
+        assert_eq!(first.instrument_id, sample.instrument);
+        assert_eq!(first.value, sample.price);
+        assert_eq!(first.ts_event, sample.ts_event);
+        assert_eq!(first.ts_init, sample.ts_init);
+        assert!(observer.index(sample).is_none());
+        sample.ts_event = UnixNanos::from(99_u64);
+        assert!(observer.index(sample).is_none());
+        sample.ts_event = UnixNanos::from(101_u64);
+        assert!(observer.index(sample).is_some());
+        sample.price = "2200.000000002".parse().unwrap();
+        assert!(observer.index(sample).is_none());
     }
 }

@@ -41,7 +41,7 @@ use crate::{
     market::MarketMapping,
     moex::{MoexIssClient, Security},
     provider::{TBankInstrumentProvider, TBankInstrumentUniverse},
-    subscriptions::{Consumer, Subscriptions},
+    subscriptions::{Consumer, Subscriptions, snapshot::Kind},
     tbank::{Environment, TBankClient},
 };
 
@@ -884,8 +884,47 @@ impl DataClient for RussianHistoryDataClient {
         anyhow::bail!("historical-only client does not support subscriptions")
     }
 
-    fn subscribe_index_prices(&mut self, _cmd: SubscribeIndexPrices) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn subscribe_index_prices(&mut self, cmd: SubscribeIndexPrices) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            is_live_subscription(cmd.params.as_ref()),
+            "index resume offsets and provider-specific params are unsupported"
+        );
+        anyhow::ensure!(self.connected, "market client is disconnected");
+        anyhow::ensure!(
+            !self
+                .history_cache
+                .as_ref()
+                .is_some_and(|policy| policy.offline),
+            "offline history client does not support live market requests"
+        );
+        let Provider::TBank(client) = &self.provider else {
+            anyhow::bail!("MOEX ISS streaming is unsupported");
+        };
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            let uid = crate::catalog::index_uid(id)?;
+
+            for selection in self.selections.values() {
+                if let Selection::TBank(bar, configured) = selection
+                    && bar.bar_type.instrument_id() == id
+                {
+                    anyhow::ensure!(configured == uid, "index UID conflicts with bar mapping");
+                }
+            }
+            // Index points use the full precision of the broker quotation.
+            let mapping = MarketMapping {
+                instrument: id,
+                uid: uid.to_owned(),
+                price_precision: 9,
+                size_precision: 0,
+                lot_size: 1,
+            };
+            self.streams.subscribe_snapshot(
+                client.clone(),
+                mapping,
+                Kind::Index,
+                self.sender.clone(),
+            )
+        })
     }
 
     fn subscribe_funding_rates(&mut self, _cmd: SubscribeFundingRates) -> anyhow::Result<()> {
@@ -933,8 +972,12 @@ impl DataClient for RussianHistoryDataClient {
                 anyhow::bail!("MOEX ISS streaming is unsupported");
             };
             let mapping = self.market_mapping(id)?;
-            self.streams
-                .subscribe_status(client.clone(), mapping, self.sender.clone())
+            self.streams.subscribe_snapshot(
+                client.clone(),
+                mapping,
+                Kind::Status,
+                self.sender.clone(),
+            )
         })
     }
 
@@ -1011,8 +1054,15 @@ impl DataClient for RussianHistoryDataClient {
         anyhow::bail!("historical-only client does not support subscriptions")
     }
 
-    fn unsubscribe_index_prices(&mut self, _cmd: &UnsubscribeIndexPrices) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn unsubscribe_index_prices(&mut self, cmd: &UnsubscribeIndexPrices) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            cmd.params.is_none(),
+            "provider-specific unsubscribe params are unsupported"
+        );
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            self.streams.unsubscribe_snapshot(id, Kind::Index);
+            Ok(())
+        })
     }
 
     fn unsubscribe_funding_rates(&mut self, _cmd: &UnsubscribeFundingRates) -> anyhow::Result<()> {
@@ -1039,7 +1089,7 @@ impl DataClient for RussianHistoryDataClient {
             "provider-specific unsubscribe params are unsupported"
         );
         execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
-            self.streams.unsubscribe_status(id);
+            self.streams.unsubscribe_snapshot(id, Kind::Status);
             Ok(())
         })
     }
