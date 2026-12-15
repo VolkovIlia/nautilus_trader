@@ -691,7 +691,7 @@ The manifest does not supply a tradable lot or tick for the index.
 
 ### MOEX UAT and T-Bank sandbox execution
 
-The sandbox examples use dedicated simulated accounts and one lot per order.
+The reference cycles use dedicated simulated accounts and one lot per order.
 The reference script retains broker order state, executed operations, actual fees
 and account snapshots. The Rust example sends both orders through
 `SandboxOrderClient`, reopens its journal between orders and emits native
@@ -739,9 +739,10 @@ restart.
 For a bond, currency pair, gold instrument, future or upfront-premium cash-settled
 option, the same execution factory selects a scoped client for one verified
 instrument on a dedicated sandbox account. The starting account must be flat
-with reconciled RUB deposits. The client admits one-lot limit orders, checks sales
-against owned quantities, and recovers order facts from the original durable
-journal. It reconciles the complete broker operation window, positions, fees
+with reconciled RUB deposits. The client admits whole-lot DAY and IOC limits,
+checks sales against owned quantities and checks purchases against broker
+capacity for the full order. It recovers fills using the retained journal
+and the actual trade IDs from broker operations. It reconciles the complete broker operation window, positions, fees
 and reported wallets before admitting further commands. The futures route also
 checks the collateral block against WithdrawLimits. Reported-only accounts use
 broker cash as authority. A native bond position tracks quantity, clean quotes
@@ -762,8 +763,11 @@ Use the same PostgreSQL database and journal for all three phases of one
 scenario, and a separate empty database for each new account. Other values of
 `--kind` are `currency`, `metal`, `future` and `option`. Set `--ticker` during
 `init` to select an active contract on the same board when the default future
-or option expires. The `sell` phase starts
-a new node and verifies the open lot before closing it. The `restart` phase
+or option expires. Set `--lots 3` during `init` for a three-lot cycle. The
+default is one lot. Later phases read the recorded size and check all
+trades against the order quantity. The example stops on a partial cycle
+and requires reconciliation before the next leg. The `sell` phase starts
+a new node and verifies the open quantity before closing it. The `restart` phase
 reopens the flat account and compares actual fills and fees without submitting
 orders. With `--observe`, a buy or sell phase can recover a previously filled
 leg without submitting another request.

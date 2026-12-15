@@ -743,7 +743,25 @@ of subsequent trades. Venue-specific queries use retained order identity.
 Fill windows include both endpoints. A selected trade with unresolved fees
 cannot produce a final fill report. Partial execution facts preserve pending fees.
 
-Class sandbox accounts remain scoped to one instrument. Position and fill
+Class sandbox accounts remain scoped to one instrument. DAY and IOC
+limits accept multiple whole lots. The account must own the full sale
+quantity. A purchase must fit both the broker lot limit and available
+cash, including collateral per futures lot or accrued interest for bonds.
+A terminal order can have multiple trades. Reconciliation checks the
+executed quantity and remainder, matches each reported stage to a trade,
+and books the operation payment and bond interest once. Native fills
+allocate the confirmed aggregate commission by lots with deterministic
+rounding. The Rust `reports::sandbox_settlement` function returns these
+fills and the operation totals. The original `sandbox_execution` helper
+still requires one fully executed lot.
+
+Offline tests cover split fills and cancellation of an unfilled remainder.
+The [broker sandbox](https://developer.tbank.ru/invest/intro/developer/sandbox)
+can fill a whole order against one available lot. Sandbox execution cannot
+establish production liquidity or partial-fill behavior. Live multi-lot
+acceptance remains open.
+
+Position and fill
 queries require a reconciled account with no active orders. Single, batch
 and cancel-all requests validate ownership before sending cancellations.
 A batch does not guarantee atomic cancellation at the broker.

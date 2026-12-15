@@ -1121,3 +1121,46 @@ def test_weekly_day_backtest_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert result["orders"] == 2
     assert result["closed_positions"] == 1
     assert result["denied_orders"] == 0
+
+
+def test_sandbox_class_replay_checks_all_fills_and_aggregate_debit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Recover a multi-lot cycle and refuse missing trades or an incorrect broker debit.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_class_live.py"))
+    (tmp_path / "manifest.json").write_text(json.dumps({"mapping": {"lot_size": 10}}))
+    (tmp_path / "scenario.json").write_text(json.dumps({"lots": 3}))
+
+    fills = [
+        {"venue_order": "venue", "trade": "one", "quantity": "10", "price": "10", "fee": "0.01"},
+        {"venue_order": "venue", "trade": "two", "quantity": "20", "price": "11", "fee": "0.02"},
+    ]
+
+    trades = [
+        {"num": "two", "quantity": "20", "price": {"units": "11"}},
+        {"num": "one", "quantity": "10", "price": {"units": "10"}},
+    ]
+
+    operations = [
+        {"id": "venue", "tradesInfo": {"trades": trades}},
+        {
+            "id": "debit",
+            "parentOperationId": "venue",
+            "type": "OPERATION_TYPE_BROKER_FEE",
+            "payment": {"nano": -30_000_000},
+        },
+    ]
+
+    assert cycle["_phase_fills"](tmp_path, "option", {"fills": fills}) == fills
+    cycle["_audit_fills"](tmp_path, "option", fills, operations)
+    with pytest.raises(RuntimeError, match="configured sandbox order"):
+        cycle["_phase_fills"](tmp_path, "option", {"fills": fills[:1]})
+    with pytest.raises(RuntimeError, match="coverage"):
+        cycle["_audit_fills"](tmp_path, "option", fills[:1], operations)
+    fills[1]["fee"] = "0.03"
+    with pytest.raises(RuntimeError, match="commissions"):
+        cycle["_audit_fills"](tmp_path, "option", fills, operations)

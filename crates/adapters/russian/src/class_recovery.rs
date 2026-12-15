@@ -26,7 +26,7 @@ use crate::{
     execution::SandboxOrderClient,
     lifecycle::{self, ACCOUNT_EVIDENCE},
     provider::{InstrumentFamily, VerifiedInstrument},
-    reports::{self, SandboxExecution},
+    reports::{self, SandboxSettlement},
     tbank::TBankClient,
 };
 
@@ -211,7 +211,7 @@ impl ClassScope {
             let terms =
                 self.book
                     .resolve(order.instrument(), order.prepared_at(), order.prepared_at())?;
-            let settlement = reports::sandbox_execution(
+            let settlement = reports::sandbox_settlement(
                 account,
                 order,
                 &observation,
@@ -269,13 +269,22 @@ impl ClassScope {
             "opening class cash differs from confirmed deposits"
         );
 
-        for execution in &executions {
-            if let Some(interest) = execution.accrued_interest {
+        for settlement in &executions {
+            if let Some(interest) = settlement.accrued_interest {
+                let first = settlement
+                    .fills
+                    .first()
+                    .context("missing settlement fills")?;
+                let key = if settlement.fills.len() == 1 {
+                    format!("trade:{}", first.trade_id)
+                } else {
+                    format!("bond_order:{}", first.venue_order_id)
+                };
                 evidence.insert(
-                    format!("trade:{}", execution.fill.trade_id),
+                    key,
                     json!({
                         "accrued_interest_nanos": interest.amount_nanos.to_string(),
-                        "dirty_payment_nanos": execution.reported_payment.amount_nanos.to_string(),
+                        "dirty_payment_nanos": settlement.reported_payment.amount_nanos.to_string(),
                     }),
                 );
             }
@@ -286,14 +295,14 @@ impl ClassScope {
             owner.active_requests().await?.is_empty(),
             "broker order inventory changed during reconciliation"
         );
-        let (mut cash, mut units) = exact_ledger(initial_cash, &mut executions)?;
+        let (mut cash, mut units, fills) = exact_ledger(initial_cash, executions)?;
 
         if let Some(expiration) = &delivery {
             anyhow::ensure!(
                 units == expiration.signed_qty
-                    && executions
+                    && fills
                         .last()
-                        .is_some_and(|last| last.fill.ts_event <= expiration.close.ts_event),
+                        .is_some_and(|last| last.ts_event <= expiration.close.ts_event),
                 "option expiration differs from the retained trade inventory"
             );
             units = Decimal::ZERO;
@@ -316,10 +325,7 @@ impl ClassScope {
         let balances = self.verify_inventory(&after, cash, units, locked)?;
         Ok(ClassCut {
             orders,
-            facts: executions
-                .into_iter()
-                .map(|execution| fact(&execution.fill))
-                .collect(),
+            facts: fills.iter().map(fact).collect(),
             units,
             balances,
             at: after.portfolio_window.received_at,
@@ -385,15 +391,24 @@ impl ClassScope {
 
 fn exact_ledger(
     initial: i128,
-    executions: &mut [SandboxExecution],
-) -> anyhow::Result<(i128, Decimal)> {
-    executions.sort_unstable_by_key(|row| (row.fill.ts_event, row.fill.trade_id));
+    executions: Vec<SandboxSettlement>,
+) -> anyhow::Result<(i128, Decimal, Vec<FillReport>)> {
     let mut cash = initial;
     let mut quantity = Decimal::ZERO;
     let mut seen = HashSet::new();
+    let mut fills = Vec::new();
 
-    for execution in executions {
-        let fill = &execution.fill;
+    for settlement in executions {
+        if let Some(principal) = settlement.cash_principal {
+            cash = cash
+                .checked_add(principal.amount_nanos)
+                .context("class principal overflow")?;
+        }
+        fills.extend(settlement.fills);
+    }
+    fills.sort_unstable_by_key(|fill| (fill.ts_event, fill.trade_id));
+
+    for fill in &fills {
         anyhow::ensure!(
             seen.insert(fill.trade_id),
             "duplicate settlement trade identity"
@@ -413,15 +428,11 @@ fn exact_ledger(
             fee == fill.commission.as_decimal() && fee.scale() == 9,
             "inexact settlement fee"
         );
-        let principal = execution
-            .cash_principal
-            .map_or(0, |payment| payment.amount_nanos);
         cash = cash
-            .checked_add(principal)
-            .and_then(|cash| cash.checked_sub(fee.mantissa()))
+            .checked_sub(fee.mantissa())
             .context("class settlement cash overflow")?;
     }
-    Ok((cash, quantity))
+    Ok((cash, quantity, fills))
 }
 
 pub(crate) fn fact(fill: &FillReport) -> ExecutionFillFact {
@@ -465,6 +476,145 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::full(false)]
+    #[case::cancelled_remainder(true)]
+    fn sandbox_split_bond_settlement_survives_reopen(#[case] cancelled: bool) {
+        use nautilus_model::{
+            identifiers::ClientOrderId,
+            types::{Price, Quantity},
+        };
+
+        use crate::{
+            order_journal::OrderJournal,
+            orders::{
+                BrokerOrderObservation, OrderInstruction, PreparedOrder, tests::bond_fixture,
+            },
+        };
+
+        let (verified, terms) = bond_fixture();
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let request = UUID4::new();
+        let requested = if cancelled { 4 } else { 3 };
+        let order = PreparedOrder::prepare(
+            "account",
+            request,
+            ClientOrderId::from("bond"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(requested),
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let observation = BrokerOrderObservation::decode(&order, json!({
+            "orderId":"venue", "orderRequestId":request.to_string(), "instrumentUid":"uid",
+            "executionReportStatus":if cancelled { "EXECUTION_REPORT_STATUS_CANCELLED" } else { "EXECUTION_REPORT_STATUS_FILL" },
+            "lotsRequested":requested.to_string(),"lotsExecuted":"3","direction":"ORDER_DIRECTION_BUY",
+            "orderType":"ORDER_TYPE_LIMIT","executedCommission":{"currency":"rub","units":"1"},
+            "stages":[{"tradeId":"A","quantity":"1","executionTime":"1970-01-01T00:00:00.000000012Z",
+            "price":{"currency":"rub","units":"990"}}]
+        }),20.into()).unwrap();
+        let mut operation = json!({
+            "id":"venue","brokerAccountId":"account","instrumentUid":"uid","positionUid":"pos",
+            "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BUY",
+            "quantity":requested.to_string(),"quantityDone":"3","quantityRest":(requested-3).to_string(),
+            "commission":{"currency":"rub","units":"-1"},"payment":{"currency":"rub","units":"-2996"},
+            "accruedInt":{"currency":"rub","units":"6"},
+            "tradesInfo":{"trades":[
+                {"num":"B","quantity":"2","date":"1970-01-01T00:00:00.000000013Z","price":{"currency":"rub","units":"1000"}},
+                {"num":"A","quantity":"1","date":"1970-01-01T00:00:00.000000012Z","price":{"currency":"rub","units":"990"}}
+            ]}
+        });
+        let debit = json!({"parentOperationId":"venue","brokerAccountId":"account","type":"OPERATION_TYPE_BROKER_FEE",
+            "state":"OPERATION_STATE_EXECUTED","payment":{"currency":"rub","units":"-1"}});
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bonds.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(order).unwrap();
+        journal.observe(observation).unwrap();
+        drop(journal);
+
+        for _ in 0..2 {
+            let journal = OrderJournal::reopen(&path, "account").unwrap();
+            let order = journal.order(request).unwrap();
+            let observation = journal.latest(request).unwrap();
+            let settle = |op| {
+                reports::sandbox_settlement(
+                    account,
+                    order,
+                    observation,
+                    &verified,
+                    &terms,
+                    op,
+                    Some(&debit),
+                )
+            };
+            let settlement = settle(operation.clone()).unwrap();
+            assert_eq!(
+                settlement.accrued_interest.unwrap().amount_nanos,
+                6_000_000_000
+            );
+            assert!(
+                exact_ledger(
+                    4_000_000_000_000,
+                    vec![settlement.clone(), settlement.clone()]
+                )
+                .is_err()
+            );
+            let (cash, units, fills) = exact_ledger(4_000_000_000_000, vec![settlement]).unwrap();
+            assert_eq!(cash, 1_003_000_000_000);
+            assert_eq!(units, Decimal::from(3));
+            assert_eq!(fills.len(), 2);
+            assert_eq!(fills[0].last_px, Price::from("99.00"));
+            assert_eq!(fills[1].last_qty, Quantity::from(2));
+            assert_eq!(
+                fills[0].commission.as_decimal(),
+                Decimal::new(333_333_333, 9)
+            );
+            assert_eq!(
+                fills[1].commission.as_decimal(),
+                Decimal::new(666_666_667, 9)
+            );
+            assert!(
+                reports::sandbox_execution(
+                    account,
+                    order,
+                    observation,
+                    &verified,
+                    &terms,
+                    operation.clone(),
+                    Some(&debit)
+                )
+                .is_err()
+            );
+
+            for (key, value) in [
+                ("/quantityDone", "2"),
+                ("/accruedInt/units", "2"),
+                ("/payment/units", "-2995"),
+                (
+                    "/tradesInfo/trades/0/num",
+                    operation["tradesInfo"]["trades"][1]["num"]
+                        .as_str()
+                        .unwrap(),
+                ),
+                ("/tradesInfo/trades/0/price/units", "1001"),
+            ] {
+                let mut wrong = operation.clone();
+                *wrong.pointer_mut(key).unwrap() = json!(value);
+                assert!(settle(wrong).is_err(), "{key}");
+            }
+            operation["tradesInfo"]["trades"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+        }
+    }
 
     #[rstest]
     fn preserves_retained_lifecycle_history() {

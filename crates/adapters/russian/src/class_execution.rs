@@ -639,12 +639,14 @@ impl ExecutionClient for ClassExecutionClient {
         &self,
         command: &SubmitOrder,
     ) -> anyhow::Result<BondOrderEconomics> {
+        let quantity = command.order_init.quantity.as_decimal();
+        let lot = Decimal::from(self.scope.verified.manifest.mapping.lot_size);
         anyhow::ensure!(
             self.reported_bond_instrument() == Some(command.instrument_id)
                 && command.trader_id == self.trader
                 && command.client_id.is_none_or(|id| id == self.id)
-                && command.order_init.quantity.as_decimal()
-                    == Decimal::from(self.scope.verified.manifest.mapping.lot_size),
+                && quantity > Decimal::ZERO
+                && quantity.checked_rem(lot) == Some(Decimal::ZERO),
             "reported bond order out of adapter scope"
         );
         let at = clock();
@@ -662,7 +664,7 @@ impl ExecutionClient for ClassExecutionClient {
             &verified,
             terms,
             command.order_init.order_side,
-            command.order_init.quantity.as_decimal(),
+            quantity,
             command
                 .order_init
                 .price
@@ -1097,14 +1099,13 @@ async fn prepare(
         scope.max_age_ns,
     )?;
     anyhow::ensure!(
-        order.lots() == 1
-            && matches!(
-                order.instruction(),
-                OrderInstruction::LimitDay | OrderInstruction::LimitIoc
-            ),
-        "scoped sandbox supports one-lot limit orders"
+        matches!(
+            order.instruction(),
+            OrderInstruction::LimitDay | OrderInstruction::LimitIoc
+        ),
+        "scoped sandbox requires a limit order"
     );
-    let units = Decimal::from(mapping.lot_size);
+    let units = Decimal::from(order.native_units(order.lots())?);
     if order.side() == OrderSide::Sell {
         anyhow::ensure!(cut.units >= units, "class sale exceeds confirmed holdings");
     } else {
@@ -1127,7 +1128,7 @@ async fn prepare(
             raw["currency"]
                 .as_str()
                 .is_some_and(|code| code.eq_ignore_ascii_case("RUB"))
-                && integer(&raw[key]["buyMaxLots"])? >= 1,
+                && integer(&raw[key]["buyMaxLots"])? >= order.lots(),
             "broker buy capacity insufficient"
         );
         let available = cut
@@ -1137,26 +1138,12 @@ async fn prepare(
             .context("no RUB wallet")?
             .free
             .as_decimal();
-        let price = order.native_price().context("missing scoped order limit")?;
-        let notional = terms
-            .money
-            .consideration(price, units, QuantityUnit::Native)?;
-        let notional = Decimal::try_from_i128_with_scale(notional.amount_nanos, 9)?.abs();
-        let required = match verified.manifest.family {
-            InstrumentFamily::Bond => Decimal::try_from_i128_with_scale(
-                bond_economics(&verified, terms, order.side(), units, price)?
-                    .cash_required
-                    .amount_nanos,
-                9,
-            )?,
-            InstrumentFamily::Future => {
-                live_instruments::futures_margin(client, &scope.verified)
-                    .await?
-                    .0
-                    + notional * Decimal::new(5, 4)
-            }
-            _ => notional + notional * Decimal::new(5, 4),
+        let margin = if future {
+            Some(live_instruments::futures_margin(client, &verified).await?.0)
+        } else {
+            None
         };
+        let required = purchase_requirement(&order, &verified, terms, margin)?;
         anyhow::ensure!(available >= required, "insufficient scoped sandbox cash");
     }
     anyhow::ensure!(
@@ -1173,6 +1160,37 @@ async fn prepare(
         );
     }
     Ok(order)
+}
+
+fn purchase_requirement(
+    order: &PreparedOrder,
+    verified: &VerifiedInstrument,
+    terms: &DatedTerms,
+    margin_per_lot: Option<Decimal>,
+) -> anyhow::Result<Decimal> {
+    let price = order.native_price().context("missing scoped order limit")?;
+    let units = Decimal::from(order.native_units(order.lots())?);
+    if verified.manifest.family == InstrumentFamily::Bond {
+        let cash = bond_economics(verified, terms, order.side(), units, price)?.cash_required;
+        return Ok(Decimal::try_from_i128_with_scale(cash.amount_nanos, 9)?);
+    }
+    let notional = terms
+        .money
+        .consideration(price, units, QuantityUnit::Native)?;
+    let notional = Decimal::try_from_i128_with_scale(notional.amount_nanos, 9)?.abs();
+    let principal = if verified.manifest.family == InstrumentFamily::Future {
+        margin_per_lot
+            .filter(|value| *value > Decimal::ZERO)
+            .context("missing futures margin")?
+            .checked_mul(Decimal::from(order.lots()))
+            .context("futures collateral overflow")?
+    } else {
+        notional
+    };
+    notional
+        .checked_mul(Decimal::new(5, 4))
+        .and_then(|fee| principal.checked_add(fee))
+        .context("sandbox purchase cost overflow")
 }
 
 fn bond_economics(
@@ -1305,6 +1323,101 @@ fn send(sender: &EventSender<ExecutionEvent>, event: ExecutionEvent) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::bond(InstrumentFamily::Bond, 1, "1000", 3006, "3007.503")]
+    #[case::currency(InstrumentFamily::Currency, 10, "1", 30, "30.015")]
+    #[case::future(InstrumentFamily::Future, 1, "100", 30000, "765")]
+    #[case::option(InstrumentFamily::Option, 1, "100", 300, "300.15")]
+    fn sandbox_class_sizes_the_full_order_and_reconciles_native_units(
+        #[case] family: InstrumentFamily,
+        #[case] lot: u32,
+        #[case] wire_price: &str,
+        #[case] payment: i64,
+        #[case] expected_requirement: &str,
+    ) {
+        use nautilus_model::{financial::QuoteConvention, types::Quantity};
+
+        use crate::orders::{BrokerOrderObservation, tests::bond_fixture};
+
+        let (mut verified, mut terms) = bond_fixture();
+        verified.manifest.family = family;
+        verified.manifest.mapping.lot_size = lot;
+        terms.money.lot_size = Decimal::from(lot);
+        terms.money.quotation = match family {
+            InstrumentFamily::Currency => QuoteConvention::CurrencyPerQuoteNominal {
+                quote_nominal: Decimal::from(100),
+            },
+            InstrumentFamily::Future => QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            },
+            InstrumentFamily::Option => QuoteConvention::CurrencyPerUnit,
+            InstrumentFamily::Bond => terms.money.quotation,
+            _ => unreachable!(),
+        };
+        let request = UUID4::new();
+        let size = 3 * lot;
+        let order = PreparedOrder::prepare(
+            "account",
+            request,
+            ClientOrderId::from("multi"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitIoc,
+            Decimal::from(size),
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let future = family == InstrumentFamily::Future;
+        let margin = future.then_some(Decimal::from(250));
+        assert_eq!(
+            purchase_requirement(&order, &verified, &terms, margin).unwrap(),
+            expected_requirement.parse::<Decimal>().unwrap()
+        );
+
+        if future {
+            assert!(purchase_requirement(&order, &verified, &terms, None).is_err());
+        }
+        let observation = BrokerOrderObservation::decode(
+            &order,
+            json!({
+                "orderId":"venue", "orderRequestId":request.to_string(), "instrumentUid":"uid",
+                "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL",
+                "lotsRequested":"3", "lotsExecuted":"3", "direction":"ORDER_DIRECTION_BUY",
+                "orderType":"ORDER_TYPE_LIMIT", "executedCommission":{"currency":"rub","units":"0"}
+            }),
+            20.into(),
+        )
+        .unwrap();
+        let operation = json!({
+            "id":"venue", "brokerAccountId":"account", "instrumentUid":"uid", "positionUid":"pos",
+            "state":"OPERATION_STATE_EXECUTED", "type":"OPERATION_TYPE_BUY",
+            "quantity":size.to_string(), "quantityDone":size.to_string(),
+            "commission":{"currency":"rub","units":"0"}, "payment":{"currency":"rub","units":(-payment).to_string()},
+            "accruedInt":{"currency":"rub","units":if family == InstrumentFamily::Bond {"6"} else {"0"}},
+            "tradesInfo":{"trades":[{
+                "num":"A", "quantity":size.to_string(),"date":"1970-01-01T00:00:00.000000012Z",
+                "price":{"currency":if future {"pt."} else {"rub"},"units":wire_price}
+            }]}
+        });
+        let settlement = reports::sandbox_settlement(
+            AccountId::from("TBANK_SANDBOX-account"),
+            &order,
+            &observation,
+            &verified,
+            &terms,
+            operation,
+            None,
+        )
+        .unwrap();
+        assert_eq!(settlement.cash_principal.is_some(), !future);
+        assert_eq!(settlement.fills.len(), 1);
+        assert_eq!(settlement.fills[0].last_qty, Quantity::from(size));
+        assert_eq!(settlement.fills[0].last_px.as_decimal(), Decimal::from(100));
+    }
 
     #[tokio::test]
     async fn lifecycle_read_allows_one_command_and_cancellation_releases_lane() {

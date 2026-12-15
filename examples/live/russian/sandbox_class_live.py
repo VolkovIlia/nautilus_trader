@@ -13,7 +13,7 @@
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
 """
-One-lot LiveNode sandbox verification with a restart between buy and sell.
+Whole-lot LiveNode sandbox verification with a restart between buy and sell.
 """
 
 import argparse
@@ -70,10 +70,12 @@ DATA = ClientId("TBANK")
 EXEC = ClientId("TBANK_SANDBOX_EXECUTION")
 
 
-def initialize(api, out, kind, ticker) -> None:
+def initialize(api, out, kind, ticker, lots: int = 1) -> None:
     """
     Create the scoped sandbox account and persist its instrument reference data.
     """
+    if lots <= 0:
+        raise ValueError("expected a positive lot count")
     method, board, default, _ = SAMPLES[kind]
     ticker = ticker or default
     instrument = api.read(
@@ -96,7 +98,7 @@ def initialize(api, out, kind, ticker) -> None:
     out.mkdir(mode=0o700)
     save(out, "manifest", manifest)
     save(out, "terms", [terms])
-    save(out, "scenario", {"kind": kind, "ticker": ticker})
+    save(out, "scenario", {"kind": kind, "ticker": ticker, "lots": lots})
     (out / "instrument.json").write_bytes(source)
     name = f"nautilus-live-{kind}-{uuid.uuid4().hex[:8]}"
     save(out, "account-intent", {"name": name})
@@ -153,7 +155,7 @@ class ClassCycle(Strategy):
         self.observed_order = observed_order
         self.wait_secs = wait_secs
         self.intent = None
-        self.fill = None
+        self.fills: list[OrderFilled] = []
         self.result = None
 
     def on_start(self) -> None:
@@ -166,7 +168,7 @@ class ClassCycle(Strategy):
                 if order is None:
                     raise RuntimeError("retained order is unavailable after reconciliation")
                 events = order.events() if callable(order.events) else order.events
-                (self.fill,) = (event for event in events if isinstance(event, OrderFilled))
+                self.fills = [event for event in events if isinstance(event, OrderFilled)]
 
             if self.wait_secs:
                 self.clock.set_timer(
@@ -267,7 +269,7 @@ class ClassCycle(Strategy):
         """
         if event.client_order_id == self.intent:
             print("NATIVE_FILL", event, flush=True)
-            self.fill = event
+            self.fills.append(event)
 
     def on_order_denied(self, event: OrderDenied | OrderRejected) -> None:
         """
@@ -287,7 +289,7 @@ class ClassCycle(Strategy):
         """
         Stop when the phase order cancels without a fill.
         """
-        if event.client_order_id == self.intent and self.fill is None:
+        if event.client_order_id == self.intent and not self.fills:
             print("NATIVE_CANCELLED", event, flush=True)
             self.handle.stop()
 
@@ -299,7 +301,10 @@ class ClassCycle(Strategy):
             self.request_book_snapshot(self.instrument, depth=10, client_id=DATA)
             self.next_book_request = time.monotonic() + 8
 
-        if self.fill is not None:
+        if (
+            self.fills
+            and sum(event.last_qty.as_decimal() for event in self.fills) == self.lot.as_decimal()
+        ):
             account = self.cache.account(self.account)
             if account is not None and account.last_event.event_id != self.opening_event:
                 self.finish()
@@ -320,6 +325,21 @@ class ClassCycle(Strategy):
         if account is None:
             return None
 
+        fills = []
+
+        for event in self.fills:
+            if event.commission is None:
+                raise RuntimeError("native trade commission unresolved")
+            fills.append(
+                {
+                    "trade": str(event.trade_id),
+                    "venue_order": str(event.venue_order_id),
+                    "price": str(event.last_px),
+                    "quantity": str(event.last_qty),
+                    "fee": str(event.commission.as_decimal()),
+                },
+            )
+
         result = {
             "position": str(self.quantity()),
             "money": {
@@ -331,15 +351,8 @@ class ClassCycle(Strategy):
                 for currency, balance in account.balances().items()
                 if balance.locked.as_decimal()
             },
-            "fill": None
-            if self.fill is None
-            else {
-                "trade": str(self.fill.trade_id),
-                "venue_order": str(self.fill.venue_order_id),
-                "price": str(self.fill.last_px),
-                "quantity": str(self.fill.last_qty),
-                "fee": str(self.fill.commission.as_decimal()),
-            },
+            "fills": fills,
+            "fill": fills[0] if len(fills) == 1 else None,
         }
 
         info = account.last_event.info or {}
@@ -357,6 +370,13 @@ def _cycle_kind(out: Path, manifest: dict[str, Any], phase: str, observe: bool) 
             raise RuntimeError("retained fund cycles support read-only reconciliation")
         return "fund"
     return load(out, "scenario")["kind"]
+
+
+def _scenario_lots(out: Path, kind: str) -> int:
+    lots = 1 if kind == "fund" else load(out, "scenario").get("lots", 1)
+    if type(lots) is not int or lots <= 0:
+        raise ValueError("invalid scenario lot count")
+    return lots
 
 
 def run_live(
@@ -377,6 +397,7 @@ def run_live(
     terms = json.dumps(load(out, "terms"))
     account = load(out, "account")["accountId"]
     kind = _cycle_kind(out, manifest, phase, observe)
+    lots = _scenario_lots(out, kind)
 
     async def verify() -> TBankVerifiedInstrument:
         """
@@ -414,7 +435,13 @@ def run_live(
         for order in intents
     ):
         raise RuntimeError("an unresolved submission requires recovery before this phase")
-    retained = [order for order in intents if states[order["request_id"]]["lots_executed"] == 1]
+    retained = [order for order in intents if states[order["request_id"]]["lots_executed"] > 0]
+
+    if any(
+        order["lots"] != lots or states[order["request_id"]]["lots_executed"] != lots
+        for order in retained
+    ):
+        raise RuntimeError("partial or mismatched order requires reconciliation before this phase")
     actual = [order["side"] for order in retained]
 
     if phase == "reconcile":
@@ -449,7 +476,7 @@ def run_live(
     strategy.configure(
         AccountId(f"TBANK_SANDBOX-{account}"),
         InstrumentId.from_str(mapping["instrument"]),
-        Quantity.from_str(str(mapping["lot_size"])),
+        Quantity.from_str(str(mapping["lot_size"] * lots)),
         phase,
         node.handle(),
         ClientOrderId(retained[-1]["client_order_id"]) if observe else None,
@@ -509,10 +536,11 @@ def _audit_account(
         asset = load(out, "instrument")["nominal"]["currency"].upper()
         broker_units = broker_money.get(asset, Decimal(0))
 
+    order_units = Decimal(mapping["lot_size"]) * _scenario_lots(out, kind)
     if phase == "reconcile":
-        permitted_units = {Decimal(0), Decimal(mapping["lot_size"])}
+        permitted_units = {Decimal(0), order_units}
     else:
-        permitted_units = {Decimal(mapping["lot_size"]) if phase == "buy" else Decimal(0)}
+        permitted_units = {order_units if phase == "buy" else Decimal(0)}
 
     if (
         broker_money != native_money
@@ -547,8 +575,8 @@ def _audit_lifecycle(operations: list[dict[str, Any]], native: dict[str, Any]) -
 
     for key, evidence in native.get("tbank.lifecycle.v1", {}).items():
         source, identity = key.split(":", 1)
-        if source == "trade":
-            row = by_trade[identity]
+        if source in {"trade", "bond_order"}:
+            row = by_trade[identity] if source == "trade" else by_id[identity]
             if exact(row["accruedInt"]).scaleb(9) != Decimal(
                 evidence["accrued_interest_nanos"],
             ) or exact(row["payment"]).scaleb(9) != Decimal(evidence["dirty_payment_nanos"]):
@@ -567,27 +595,59 @@ def _audit_fills(
     fills: list[dict[str, Any]],
     operations: list[dict[str, Any]],
 ) -> None:
-    for fill in fills:
-        (trade,) = (op for op in operations if op["id"] == fill["venue_order"])
-        (execution,) = trade["tradesInfo"]["trades"]
-        wire = exact(execution["price"])
-        if kind == "bond":
-            wire = wire * 100 / exact(load(out, "instrument")["nominal"])
+    for venue in {fill["venue_order"] for fill in fills}:
+        (trade,) = (op for op in operations if op["id"] == venue)
+        executions = trade["tradesInfo"]["trades"]
+        reported = {row["num"]: row for row in executions}
+        group = [fill for fill in fills if fill["venue_order"] == venue]
 
-        if execution["num"] != fill["trade"] or (
-            Decimal(execution["quantity"]),
-            wire,
-        ) != (Decimal(fill["quantity"]), Decimal(fill["price"])):
-            raise RuntimeError("native trade identity or economics differ from executed operation")
+        if (
+            len(reported) != len(executions)
+            or len(group) != len(executions)
+            or set(reported) != {fill["trade"] for fill in group}
+        ):
+            raise RuntimeError("sandbox operation trade coverage differs from native fills")
+
+        for fill in group:
+            execution = reported[fill["trade"]]
+            wire = exact(execution["price"])
+            if kind == "bond":
+                wire = wire * 100 / exact(load(out, "instrument")["nominal"])
+            elif kind in {"metal", "currency"}:
+                wire *= exact(load(out, "instrument")["nominal"])
+
+            if (Decimal(execution["quantity"]), wire) != (
+                Decimal(fill["quantity"]),
+                Decimal(fill["price"]),
+            ):
+                raise RuntimeError("native trade economics differ from executed operation")
         (fee,) = (
             op
             for op in operations
-            if op.get("parentOperationId") == trade["id"]
-            and op["type"] == "OPERATION_TYPE_BROKER_FEE"
+            if op.get("parentOperationId") == venue and op["type"] == "OPERATION_TYPE_BROKER_FEE"
         )
 
-        if -exact(fee["payment"]) != Decimal(fill["fee"]):
-            raise RuntimeError("native fill commission differs from broker debit")
+        if -exact(fee["payment"]) != sum(Decimal(fill["fee"]) for fill in group):
+            raise RuntimeError("native fill commissions differ from broker debit")
+
+
+def _native_fills(native: dict[str, Any]) -> list[dict[str, Any]]:
+    if "fills" in native:
+        return native["fills"]
+    return [] if native["fill"] is None else [native["fill"]]
+
+
+def _phase_fills(out: Path, kind: str, native: dict[str, Any]) -> list[dict[str, Any]]:
+    fills = _native_fills(native)
+    units = Decimal(load(out, "manifest")["mapping"]["lot_size"]) * _scenario_lots(out, kind)
+
+    if (
+        len({fill["venue_order"] for fill in fills}) != 1
+        or any(Decimal(fill["quantity"]) <= 0 or Decimal(fill["fee"]) < 0 for fill in fills)
+        or sum(Decimal(fill["quantity"]) for fill in fills) != units
+    ):
+        raise RuntimeError("native fills do not cover the configured sandbox order")
+    return fills
 
 
 def _fund_fills(out: Path) -> list[dict[str, Any]]:
@@ -629,22 +689,22 @@ def audit(out, phase, native, label=None) -> None:
     if fund:
         if (
             phase != "reconcile"
-            or native["fill"] is not None
+            or _native_fills(native)
             or Decimal(native["position"])
             or native["blocked"]
         ):
             raise RuntimeError("fund observation requires flat reconciliation")
         fills = _fund_fills(out)
     elif phase in {"restart", "reconcile"}:
-        if native["fill"] is not None:
+        if _native_fills(native):
             raise RuntimeError("unexpected new fill during restart")
-        fills = [load(out, "buy-native")["fill"]]
+        fills = list(_phase_fills(out, kind, load(out, "buy-native")))
         if phase == "restart" or (out / "sell-native.json").exists():
-            fills.append(load(out, "sell-native")["fill"])
+            fills.extend(_phase_fills(out, kind, load(out, "sell-native")))
     else:
-        fills = [native["fill"]]
+        fills = _phase_fills(out, kind, native)
 
-    if any(fill is None for fill in fills):
+    if not fills or any(fill is None for fill in fills):
         raise RuntimeError("missing native fill event")
 
     if len({fill["trade"] for fill in fills}) != len(fills):
@@ -667,12 +727,16 @@ def main() -> None:
     parser.add_argument("output", type=Path)
     parser.add_argument("--kind", choices=("bond", "currency", "metal", "future", "option"))
     parser.add_argument("--ticker")
+    parser.add_argument("--lots", type=int)
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--postgres", type=Path)
     parser.add_argument("--observe", action="store_true")
     parser.add_argument("--label")
     parser.add_argument("--wait-secs", type=int, default=0)
     args = parser.parse_args()
+    if args.lots is not None and (args.phase != "init" or args.lots <= 0):
+        parser.error("--lots requires init and a positive lot count")
+
     if args.label is not None and (
         args.phase not in {"reconcile", "replay"}
         or not re.fullmatch(r"reconcile-[a-zA-Z0-9-]+", args.label)
@@ -700,7 +764,7 @@ def main() -> None:
         return
     api = Sandbox(args.token_file)
     if args.phase == "init":
-        initialize(api, args.output, args.kind, args.ticker)
+        initialize(api, args.output, args.kind, args.ticker, args.lots or 1)
         return
     observed = run_live(
         args.output,

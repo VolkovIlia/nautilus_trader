@@ -2870,7 +2870,7 @@ pub(crate) mod tests {
         )
         .unwrap()
     }
-    fn bond_fixture() -> (VerifiedInstrument, DatedTerms) {
+    pub(crate) fn bond_fixture() -> (VerifiedInstrument, DatedTerms) {
         let (mut verified, mut terms) = fixture();
         verified.manifest.family = InstrumentFamily::Bond;
         verified.manifest.mapping.lot_size = 1;
