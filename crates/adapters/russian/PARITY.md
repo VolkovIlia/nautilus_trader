@@ -1014,6 +1014,32 @@ For T-Bank, a configured instrument provider supplies the authoritative
 class code. Without a provider, use board-qualified native symbols. An
 unqualified symbol alone cannot independently establish a board.
 
+T-Bank accepts prospective schedule requests from the current UTC day
+up to seven days ahead. Retain successive publications for longer recovery
+windows. In Rust, use `TradingScheduleEvidence::to_archive` and
+`TradingScheduleEvidence::from_archive`. In Python, fetch once and
+decode offline without a client or credentials:
+
+```python
+from nautilus_trader.adapters.russian import TBankHistoryClient
+
+digest, archive = await client.trading_schedule_archive("MOEX", start, end)
+source_sha256, received_ns, days = TBankHistoryClient.trading_schedule_from_archive(
+    archive,
+    digest,
+    environment="sandbox",
+    exchange="MOEX",
+    start=start,
+    end=end,
+)
+```
+
+Keep the archive digest in a separate trusted record with the environment,
+exchange and exact request bounds. It covers the request, receipt time and
+raw response. Use the returned response digest `source_sha256` for the
+calendar. As with `trading_schedule`, verify the applicable board and
+phases separately. A publication cannot establish actual trading activity.
+
 Each session is a half-open interval with UTC nanosecond bounds, the time
 the evidence became available and the source SHA-256. The caller must
 verify source authenticity, choose the relevant trading phases, normalize
@@ -1107,6 +1133,11 @@ self.subscribe_bars(
     params={"start_ns": start_ns, "recovery_days": 14},
 )
 ```
+
+Subscribers to the same bar type share a stream. Repeating
+`subscribe_bars` leaves the active cursor and recovery limit unchanged.
+To change them, unsubscribe all consumers of that stream before subscribing
+with the new parameters.
 
 An explicit limit requires a published schedule covering the cursor
 through subscription time. Keep prior schedules for historical coverage.

@@ -253,6 +253,19 @@ class TBankHistoryClient:
     def trading_schedule(
         self, exchange: str, start: datetime.datetime, end: datetime.datetime
     ) -> typing.Awaitable[tuple[str, int, list[tuple[str, bool, list[tuple[str, str, str]]]]]]: ...
+    def trading_schedule_archive(
+        self, exchange: str, start: datetime.datetime, end: datetime.datetime
+    ) -> typing.Awaitable[tuple[str, bytes]]: ...
+    @staticmethod
+    def trading_schedule_from_archive(
+        archive: bytes,
+        digest: str,
+        *,
+        environment: str,
+        exchange: str,
+        start: datetime.datetime,
+        end: datetime.datetime,
+    ) -> tuple[str, int, list[tuple[str, bool, list[tuple[str, str, str]]]]]: ...
     def bars_range(
         self,
         instrument_id: str,

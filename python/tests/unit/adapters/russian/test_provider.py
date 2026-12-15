@@ -1173,6 +1173,57 @@ async def test_position_reports_require_scope_and_age_before_broker_io() -> None
         await client.position_status_reports("account", ambiguous, 1_000_000_000)
 
 
+def test_schedule_archive_verifies_publication_and_request_offline() -> None:
+    """
+    Replay an independently encoded schedule without credentials.
+    """
+    start = datetime(2025, 2, 3, 7, tzinfo=UTC)
+    end = datetime(2025, 2, 3, 7, 2, tzinfo=UTC)
+    received = int(start.timestamp()) * 1_000_000_000 + 123
+    raw = (
+        b'{"exchanges":[{"exchange":"MOEX","days":[{"date":"2025-02-03T00:00:00Z",'
+        b'"isTradingDay":true,"intervals":[{"type":"provider-type","interval":'
+        b'{"startTs":"2025-02-03T07:00:00Z","endTs":"2025-02-03T07:02:00Z"}}]}]}]}'
+    )
+    source_digest = hashlib.sha256(raw).hexdigest()
+
+    publication = {
+        "environment": "Sandbox",
+        "exchange": "MOEX",
+        "from": "2025-02-03T07:00:00Z",
+        "to": "2025-02-03T07:02:00Z",
+        "received_at": received,
+        "sha256": source_digest,
+        "bytes": list(raw),
+    }
+
+    archive = json.dumps(publication).encode()
+    digest = hashlib.sha256(archive).hexdigest()
+    request = {"environment": "sandbox", "exchange": "moex", "start": start, "end": end}
+    restore = TBankHistoryClient.trading_schedule_from_archive
+    window = ("provider-type", "2025-02-03T07:00:00Z", "2025-02-03T07:02:00Z")
+    assert restore(archive, digest, **request) == (
+        source_digest,
+        received,
+        [("2025-02-03T00:00:00Z", True, [window])],
+    )
+
+    for change in ({"environment": "production"}, {"exchange": "MOEX_FX"}):
+        with pytest.raises(ValueError, match="scope mismatch"):
+            restore(archive, digest, **(request | change))
+
+    for boundary in ({"start": end}, {"end": start}):
+        with pytest.raises(ValueError, match="window mismatch"):
+            restore(archive, digest, **(request | boundary))
+    with pytest.raises(ValueError, match="digest mismatch"):
+        restore(archive + b" ", digest, **request)
+    with pytest.raises(ValueError, match="digest mismatch"):
+        restore(archive, source_digest, **request)
+    altered = json.dumps(publication | {"bytes": list(raw + b" ")}).encode()
+    with pytest.raises(ValueError, match="invalid T-Bank schedule evidence"):
+        restore(altered, hashlib.sha256(altered).hexdigest(), **request)
+
+
 def test_candle_archive_replays_observed_and_simulated_clocks(tmp_path: Path) -> None:
     """
     Decode a portable TBHIST01 record independently of the Rust archive writer.

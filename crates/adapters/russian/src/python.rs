@@ -54,7 +54,10 @@ use crate::{
     provider::{
         InstrumentManifest, TBankInstrumentProvider, TBankInstrumentUniverse, VerifiedInstrument,
     },
-    tbank::{CandleHistory, Environment, InstrumentKind, ReplayAvailability, TBankClient},
+    tbank::{
+        CandleHistory, Environment, InstrumentKind, ReplayAvailability, TBankClient,
+        TradingScheduleEvidence,
+    },
 };
 
 fn opening_order_query(
@@ -681,6 +684,34 @@ impl PyTBankCandleHistory {
     }
 }
 
+type ScheduleResult = (
+    String,
+    u64,
+    Vec<(String, bool, Vec<(String, String, String)>)>,
+);
+
+fn schedule_result(evidence: TradingScheduleEvidence) -> anyhow::Result<ScheduleResult> {
+    let days = evidence
+        .days()?
+        .into_iter()
+        .map(|day| {
+            let windows = day
+                .intervals
+                .into_iter()
+                .map(|item| {
+                    (
+                        item.kind,
+                        item.interval.start_ts.to_string(),
+                        item.interval.end_ts.to_string(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (day.date.to_string(), day.is_trading_day, windows)
+        })
+        .collect::<Vec<_>>();
+    Ok((evidence.sha256, evidence.received_at.as_u64(), days))
+}
+
 /// Read-only T-Bank history client with explicit sandbox or production endpoint.
 #[derive(Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -864,27 +895,58 @@ impl PyTBankHistoryClient {
                 .trading_schedule(&exchange, start, end)
                 .await
                 .map_err(to_pyruntime_err)?;
-            let days = evidence
-                .days()
-                .map_err(to_pyruntime_err)?
-                .into_iter()
-                .map(|day| {
-                    let windows = day
-                        .intervals
-                        .into_iter()
-                        .map(|item| {
-                            (
-                                item.kind,
-                                item.interval.start_ts.to_string(),
-                                item.interval.end_ts.to_string(),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    (day.date.to_string(), day.is_trading_day, windows)
-                })
-                .collect::<Vec<_>>();
-            Ok((evidence.sha256, evidence.received_at.as_u64(), days))
+            schedule_result(evidence).map_err(to_pyruntime_err)
         })
+    }
+
+    /// Return the archive digest and original schedule publication for offline verification.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[str, bytes]]", imports = ("typing",)))]
+    fn trading_schedule_archive<'py>(
+        &self,
+        py: Python<'py>,
+        exchange: String,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let evidence = client
+                .trading_schedule(&exchange, start, end)
+                .await
+                .map_err(to_pyruntime_err)?;
+            let (digest, bytes) = evidence.to_archive().map_err(to_pyruntime_err)?;
+            Python::attach(|py| (digest, PyBytes::new(py, &bytes)).into_py_any(py))
+        })
+    }
+
+    /// Replay the same schedule result offline after verifying the archive and request identity.
+    #[staticmethod]
+    #[pyo3(signature = (archive, digest, *, environment, exchange, start, end))]
+    #[gen_stub(override_return_type(
+        type_repr = "tuple[str, int, list[tuple[str, bool, list[tuple[str, str, str]]]]]"
+    ))]
+    fn trading_schedule_from_archive(
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "bytes"))] archive: &[u8],
+        digest: &str,
+        environment: &str,
+        exchange: &str,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> PyResult<ScheduleResult> {
+        let environment = parse_tbank_environment(environment)?;
+        py.detach(|| {
+            let evidence = TradingScheduleEvidence::from_archive(
+                archive,
+                digest,
+                environment,
+                exchange,
+                start,
+                end,
+            )?;
+            schedule_result(evidence)
+        })
+        .map_err(to_pyvalue_err)
     }
 
     /// Fetch fully contained bars in bounded windows on one verified instrument grid.

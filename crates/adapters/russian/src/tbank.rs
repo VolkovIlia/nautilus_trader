@@ -771,7 +771,63 @@ pub struct ScheduleTimes {
     pub end_ts: Timestamp,
 }
 
+const MAX_SCHEDULE_ARCHIVE_BYTES: usize = 40 * 1024 * 1024;
+
 impl TradingScheduleEvidence {
+    /// Encode the request, receipt time and original broker response for offline replay.
+    /// Keep the returned archive SHA-256 separately from the bytes.
+    ///
+    /// # Errors
+    /// Returns an error if the source cannot be verified or the archive exceeds its size limit.
+    pub fn to_archive(&self) -> anyhow::Result<(String, Vec<u8>)> {
+        self.days()?;
+        let bytes = serde_json::to_vec(self)?;
+        anyhow::ensure!(
+            bytes.len() <= MAX_SCHEDULE_ARCHIVE_BYTES,
+            "schedule archive exceeds budget"
+        );
+        Ok((evidence_digest(&bytes), bytes))
+    }
+
+    /// Verify a retained publication against a trusted digest and the complete request.
+    ///
+    /// # Errors
+    /// Returns an error if the archive is corrupt, malformed or from another request.
+    pub fn from_archive(
+        bytes: &[u8],
+        digest: &str,
+        environment: Environment,
+        exchange: &str,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<Self> {
+        let evidence = Self::decode_archive(bytes, digest, environment, exchange)?;
+        anyhow::ensure!(
+            evidence.from == from && evidence.to == to,
+            "schedule archive request window mismatch"
+        );
+        Ok(evidence)
+    }
+
+    fn decode_archive(
+        bytes: &[u8],
+        digest: &str,
+        environment: Environment,
+        exchange: &str,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            bytes.len() <= MAX_SCHEDULE_ARCHIVE_BYTES && evidence_digest(bytes) == digest,
+            "schedule archive digest mismatch"
+        );
+        let evidence: Self = serde_json::from_slice(bytes)?;
+        anyhow::ensure!(
+            evidence.environment == environment && evidence.exchange.eq_ignore_ascii_case(exchange),
+            "schedule archive scope mismatch"
+        );
+        evidence.days()?;
+        Ok(evidence)
+    }
+
     /// Persist a prospective publication with its request and receipt identity.
     /// The returned digest must be retained independently; this does not prove
     /// that scheduled sessions actually occurred.
@@ -784,13 +840,7 @@ impl TradingScheduleEvidence {
             sync::atomic::{AtomicU64, Ordering},
         };
         static NONCE: AtomicU64 = AtomicU64::new(0);
-        self.days()?;
-        let bytes = serde_json::to_vec(self)?;
-        anyhow::ensure!(
-            bytes.len() <= 40 * 1024 * 1024,
-            "schedule archive exceeds budget"
-        );
-        let digest = evidence_digest(&bytes);
+        let (digest, bytes) = self.to_archive()?;
         let dir = fs::File::open(directory)?;
         anyhow::ensure!(
             dir.metadata()?.is_dir(),
@@ -854,7 +904,7 @@ impl TradingScheduleEvidence {
         exchange: &str,
     ) -> anyhow::Result<Self> {
         use std::{fs, io::Read};
-        const LIMIT: u64 = 40 * 1024 * 1024;
+        let limit = u64::try_from(MAX_SCHEDULE_ARCHIVE_BYTES)?;
         segment(exchange)?;
         anyhow::ensure!(
             digest.len() == 64
@@ -866,24 +916,14 @@ impl TradingScheduleEvidence {
         let path = directory.join(format!("{digest}.tbschedule"));
         let meta = fs::symlink_metadata(&path)?;
         anyhow::ensure!(
-            meta.file_type().is_file() && meta.len() <= LIMIT,
+            meta.file_type().is_file() && meta.len() <= limit,
             "invalid schedule archive file"
         );
         let mut bytes = Vec::new();
         fs::File::open(path)?
-            .take(LIMIT + 1)
+            .take(limit + 1)
             .read_to_end(&mut bytes)?;
-        anyhow::ensure!(
-            u64::try_from(bytes.len())? <= LIMIT && evidence_digest(&bytes) == digest,
-            "schedule archive digest mismatch"
-        );
-        let evidence: Self = serde_json::from_slice(&bytes)?;
-        anyhow::ensure!(
-            evidence.environment == environment && evidence.exchange.eq_ignore_ascii_case(exchange),
-            "schedule archive scope mismatch"
-        );
-        evidence.days()?;
-        Ok(evidence)
+        Self::decode_archive(&bytes, digest, environment, exchange)
     }
 
     /// Decode the selected exchange without inventing absent interval types.
@@ -2139,10 +2179,35 @@ mod tests {
         let days = evidence.days().unwrap();
         assert_eq!(days.len(), 1);
         assert_eq!(days[0].intervals[0].kind, "provider-type");
+        let (digest, archive) = evidence.to_archive().unwrap();
+        let restore = |env, exchange, start, end| {
+            TradingScheduleEvidence::from_archive(&archive, &digest, env, exchange, start, end)
+        };
+        let sandbox = Environment::Sandbox;
+        let restored = restore(sandbox, "moex", from, to).unwrap();
+        assert_eq!(restored.bytes, evidence.bytes);
+        assert_eq!(restored.received_at, evidence.received_at);
+        assert_eq!(restored.to_archive().unwrap().1, archive);
+        assert!(restore(sandbox, "MOEX_FX", from, to).is_err());
+        assert!(restore(Environment::Production, "MOEX", from, to).is_err());
+        assert!(restore(sandbox, "MOEX", from, from).is_err());
+        assert!(restore(sandbox, "MOEX", to, to).is_err());
+        assert!(
+            TradingScheduleEvidence::from_archive(
+                &archive,
+                &evidence.sha256,
+                sandbox,
+                "MOEX",
+                from,
+                to,
+            )
+            .is_err()
+        );
         #[cfg(unix)]
         {
             let dir = tempfile::tempdir().unwrap();
             let hash = evidence.persist(dir.path()).unwrap();
+            assert_eq!(hash, digest);
             assert_eq!(evidence.persist(dir.path()).unwrap(), hash);
             let restored =
                 TradingScheduleEvidence::load(dir.path(), &hash, Environment::Sandbox, "MOEX")
