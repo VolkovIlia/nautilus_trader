@@ -15,14 +15,18 @@
 
 use nautilus_core::{
     UUID4,
-    python::{IntoPyObjectNautilusExt, serialization::from_dict_pyo3},
+    python::{
+        IntoPyObjectNautilusExt,
+        serialization::{from_dict_pyo3, to_dict_pyo3},
+        to_pyvalue_err,
+    },
 };
 use pyo3::{basic::CompareOp, prelude::*, types::PyDict};
 
 use crate::{
     enums::{LiquiditySide, OrderSide},
     identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, TradeId, VenueOrderId},
-    reports::fill::FillReport,
+    reports::fill::{ExecutionFillFact, FillCommission, FillReport},
     types::{Money, Price, Quantity},
 };
 
@@ -241,5 +245,120 @@ impl FillReport {
         }
 
         Ok(dict.into())
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl ExecutionFillFact {
+    #[getter]
+    #[pyo3(name = "account_id")]
+    const fn py_account_id(&self) -> AccountId {
+        self.account_id
+    }
+
+    #[getter]
+    #[pyo3(name = "instrument_id")]
+    const fn py_instrument_id(&self) -> InstrumentId {
+        self.instrument_id
+    }
+
+    #[getter]
+    #[pyo3(name = "venue_order_id")]
+    const fn py_venue_order_id(&self) -> VenueOrderId {
+        self.venue_order_id
+    }
+
+    #[getter]
+    #[pyo3(name = "trade_id")]
+    const fn py_trade_id(&self) -> TradeId {
+        self.trade_id
+    }
+
+    #[getter]
+    #[pyo3(name = "order_side")]
+    fn py_order_side(&self) -> OrderSide {
+        self.order_side
+    }
+
+    #[getter]
+    #[pyo3(name = "last_qty")]
+    const fn py_last_qty(&self) -> Quantity {
+        self.last_qty
+    }
+
+    #[getter]
+    #[pyo3(name = "last_px")]
+    const fn py_last_px(&self) -> Price {
+        self.last_px
+    }
+
+    #[getter]
+    #[pyo3(name = "commission")]
+    const fn py_commission(&self) -> Option<Money> {
+        match self.commission {
+            FillCommission::Unknown => None,
+            FillCommission::Provisional(value) | FillCommission::Final(value) => Some(value),
+        }
+    }
+
+    /// Commission authority as recorded by the execution client.
+    #[getter]
+    #[pyo3(name = "commission_state")]
+    const fn py_commission_state(&self) -> &'static str {
+        match self.commission {
+            FillCommission::Unknown => "unknown",
+            FillCommission::Provisional(_) => "provisional",
+            FillCommission::Final(_) => "final",
+        }
+    }
+
+    #[getter]
+    #[pyo3(name = "liquidity_side")]
+    const fn py_liquidity_side(&self) -> LiquiditySide {
+        self.liquidity_side
+    }
+
+    #[getter]
+    #[pyo3(name = "ts_event")]
+    const fn py_ts_event(&self) -> u64 {
+        self.ts_event.as_u64()
+    }
+
+    #[getter]
+    #[pyo3(name = "ts_init")]
+    const fn py_ts_init(&self) -> u64 {
+        self.ts_init.as_u64()
+    }
+
+    #[getter]
+    #[pyo3(name = "client_order_id")]
+    const fn py_client_order_id(&self) -> Option<ClientOrderId> {
+        self.client_order_id
+    }
+
+    #[getter]
+    #[pyo3(name = "venue_position_id")]
+    const fn py_venue_position_id(&self) -> Option<PositionId> {
+        self.venue_position_id
+    }
+
+    /// Return a fill report only when the commission is final.
+    #[pyo3(name = "to_fill_report")]
+    fn py_to_fill_report(&self) -> PyResult<FillReport> {
+        self.clone().into_final_report().map_err(to_pyvalue_err)
+    }
+
+    #[pyo3(name = "to_dict")]
+    fn py_to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        to_dict_pyo3(py, self)
+    }
+
+    #[staticmethod]
+    #[pyo3(name = "from_dict")]
+    fn py_from_dict(py: Python<'_>, values: Py<PyDict>) -> PyResult<Self> {
+        let fact: Self = from_dict_pyo3(py, values)?;
+        fact.validate().map_err(to_pyvalue_err)?;
+        Ok(fact)
     }
 }

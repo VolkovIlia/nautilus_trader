@@ -32,6 +32,14 @@ use crate::{
 
 /// Venue evidence for the delivery of a dated option in one account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(module = "nautilus_trader.model", frozen, from_py_object, eq)
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
+)]
 pub struct OptionDelivery {
     /// Contract expiration and payout per unit, in settlement currency.
     pub close: InstrumentClose,

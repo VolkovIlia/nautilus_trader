@@ -34,10 +34,12 @@ from nautilus_trader.model import ClientId
 from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import ContingencyType
 from nautilus_trader.model import ExecAlgorithmId
+from nautilus_trader.model import ExecutionFillFact
 from nautilus_trader.model import ExecutionMassStatus
 from nautilus_trader.model import FillReport
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Money
+from nautilus_trader.model import OptionDelivery
 from nautilus_trader.model import OrderInitialized
 from nautilus_trader.model import OrderListId
 from nautilus_trader.model import OrderSide
@@ -437,3 +439,97 @@ def test_position_event_classes_expose_create_surface() -> None:
     assert hasattr(PositionClosed, "closing_order_id")
     assert hasattr(PositionClosed, "peak_qty")
     assert hasattr(PositionClosed, "ts_closed")
+
+
+@pytest.mark.parametrize(
+    ("state", "amount"),
+    [("unknown", None), ("provisional", "0.12 RUB"), ("final", "0.00 RUB"), ("final", "0.15 RUB")],
+)
+def test_mass_status_preserves_execution_commission_authority(
+    state: str,
+    amount: str | None,
+) -> None:
+    """
+    Preserve execution identity and fee authority independently of final reports.
+    """
+    status = ExecutionMassStatus(ClientId("TBANK"), AccountId("TBANK-001"), Venue("MOEX"), 99)
+    data = status.to_dict()
+    assert "execution_facts" not in data
+    assert status.execution_facts == []
+
+    row = {
+        "account_id": "TBANK-001",
+        "instrument_id": "SBER-TQBR.MOEX",
+        "venue_order_id": "v-1",
+        "trade_id": "t-1",
+        "order_side": "BUY",
+        "last_qty": "10",
+        "last_px": "271.01",
+        "commission": {"state": state, "amount": amount} if amount else {"state": state},
+        "liquidity_side": "NO_LIQUIDITY_SIDE",
+        "client_order_id": "c-1",
+        "venue_position_id": None,
+        "ts_event": 90,
+        "ts_init": 95,
+    }
+
+    data["execution_facts"] = [row]
+    restored = ExecutionMassStatus.from_dict(data)
+    (fact,) = restored.execution_facts
+    assert isinstance(fact, ExecutionFillFact)
+    assert fact == ExecutionFillFact.from_dict(fact.to_dict())
+    assert fact.client_order_id == ClientOrderId("c-1")
+    assert fact.venue_order_id == VenueOrderId("v-1")
+    assert fact.ts_event == 90
+    assert fact.ts_init == 95
+    assert fact.commission_state == state
+    assert fact.commission == (Money.from_str(amount) if amount else None)
+    assert restored.fill_reports == {}
+    assert ExecutionMassStatus.from_dict(restored.to_dict()) == restored
+
+    if state == "final":
+        report = fact.to_fill_report()
+        assert report.commission == fact.commission
+        assert report.trade_id == fact.trade_id
+        assert report.last_px == fact.last_px
+        assert report.last_qty == fact.last_qty
+    else:
+        with pytest.raises(ValueError, match="final commission authority required"):
+            fact.to_fill_report()
+
+    with pytest.raises(ValueError, match="zero execution quantity"):
+        ExecutionFillFact.from_dict({**row, "last_qty": "0"})
+    with pytest.raises(ValueError, match="before occurrence"):
+        ExecutionMassStatus.from_dict({**data, "execution_facts": [{**row, "ts_init": 89}]})
+
+
+def test_mass_status_exposes_option_delivery() -> None:
+    """
+    Preserve the signed quantity and close event across Python serialization.
+    """
+    status = ExecutionMassStatus(ClientId("TBANK"), AccountId("TBANK-001"), Venue("MOEX"), 99)
+    data = status.to_dict()
+    assert "option_deliveries" not in data
+    assert status.option_deliveries == []
+
+    data["option_deliveries"] = [
+        {
+            "close": {
+                "type": "InstrumentClose",
+                "instrument_id": "TEST.MOEX",
+                "close_price": "1.25",
+                "close_type": "CONTRACT_EXPIRED",
+                "ts_event": 90,
+                "ts_init": 95,
+            },
+            "signed_qty": "-2",
+        },
+    ]
+
+    restored = ExecutionMassStatus.from_dict(data)
+    (delivery,) = restored.option_deliveries
+    assert isinstance(delivery, OptionDelivery)
+    assert delivery.signed_qty == Decimal(-2)
+    assert delivery.close.instrument_id == InstrumentId.from_str("TEST.MOEX")
+    assert delivery.close.close_price == Price.from_str("1.25")
+    assert ExecutionMassStatus.from_dict(restored.to_dict()) == restored

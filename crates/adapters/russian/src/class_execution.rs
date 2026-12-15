@@ -1111,6 +1111,7 @@ impl ExecutionClient for ClassExecutionClient {
         status.add_position_reports(vec![self.position_report(&cut)?]);
         status.add_order_reports(cut.orders);
         status.set_execution_facts(cut.facts);
+        status.set_option_deliveries(cut.delivery.into_iter().collect());
         self.ready.store(true, Ordering::Release);
         Ok(Some(status))
     }

@@ -277,9 +277,11 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::orders::TrailingStopMarketOrder>()?;
     // Reports
     m.add_class::<crate::reports::fill::FillReport>()?;
+    m.add_class::<crate::reports::fill::ExecutionFillFact>()?;
     m.add_class::<crate::reports::order::OrderStatusReport>()?;
     m.add_class::<crate::reports::position::PositionStatusReport>()?;
     m.add_class::<crate::reports::mass_status::ExecutionMassStatus>()?;
+    m.add_class::<crate::reports::mass_status::OptionDelivery>()?;
     // Position
     m.add_class::<crate::position::Position>()?;
     m.add_function(wrap_pyfunction!(

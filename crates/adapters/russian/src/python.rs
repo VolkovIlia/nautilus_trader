@@ -26,7 +26,7 @@ use nautilus_model::{
     },
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
-    reports::{FillReport, OrderStatusReport},
+    reports::{ExecutionFillFact, FillReport, OrderStatusReport},
 };
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{IntoPyObjectExt, prelude::*, types::PyBytes};
@@ -112,6 +112,24 @@ fn read_retained_orders(
     })
 }
 
+fn fill_query(
+    instrument_id: Option<InstrumentId>,
+    venue_order_id: Option<VenueOrderId>,
+    start_ns: Option<u64>,
+    end_ns: Option<u64>,
+) -> GenerateFillReports {
+    GenerateFillReports::new(
+        UUID4::new(),
+        get_atomic_clock_realtime().get_time_ns(),
+        instrument_id,
+        venue_order_id,
+        start_ns.map(Into::into),
+        end_ns.map(Into::into),
+        None,
+        None,
+    )
+}
+
 #[expect(clippy::too_many_arguments)]
 fn read_retained_fills(
     py: Python<'_>,
@@ -123,16 +141,7 @@ fn read_retained_fills(
     end_ns: Option<u64>,
     include_opening: bool,
 ) -> PyResult<Vec<FillReport>> {
-    let cmd = GenerateFillReports::new(
-        UUID4::new(),
-        get_atomic_clock_realtime().get_time_ns(),
-        instrument_id,
-        venue_order_id,
-        start_ns.map(Into::into),
-        end_ns.map(Into::into),
-        None,
-        None,
-    );
+    let cmd = fill_query(instrument_id, venue_order_id, start_ns, end_ns);
     py.detach(|| {
         if include_opening {
             OrderJournal::read_fill_reports_with_opening(
@@ -2050,6 +2059,33 @@ impl TBankSandboxExecutionClientConfig {
         )
     }
 
+    /// Read confirmed journal executions, preserving unknown spot commissions.
+    /// Include verified pre-journal trades only when explicitly requested.
+    #[pyo3(signature = (instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None, *, include_opening=false))]
+    fn retained_execution_facts(
+        &self,
+        py: Python<'_>,
+        instrument_id: Option<InstrumentId>,
+        venue_order_id: Option<VenueOrderId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+        include_opening: bool,
+    ) -> PyResult<Vec<ExecutionFillFact>> {
+        let cmd = fill_query(instrument_id, venue_order_id, start_ns, end_ns);
+        let config = &self.reconciliation;
+        py.detach(|| {
+            OrderJournal::read_execution_facts(
+                &config.journal_path,
+                &config.broker_account,
+                None,
+                &cmd,
+                &config.instruments,
+                include_opening,
+            )
+            .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Read reconciled local fills from an offline journal with inclusive trade-time bounds.
     /// Missing execution evidence or unresolved commissions fail the query.
     /// Set `include_opening` to include verified cash executions predating the journal.
@@ -2311,6 +2347,33 @@ impl PyTBankProductionExecutionClientConfig {
             end_ns,
             open_only,
         )
+    }
+
+    /// Read confirmed journal executions, preserving unknown spot commissions.
+    /// Include verified pre-journal trades only when explicitly requested.
+    #[pyo3(signature = (instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None, *, include_opening=false))]
+    fn retained_execution_facts(
+        &self,
+        py: Python<'_>,
+        instrument_id: Option<InstrumentId>,
+        venue_order_id: Option<VenueOrderId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+        include_opening: bool,
+    ) -> PyResult<Vec<ExecutionFillFact>> {
+        let cmd = fill_query(instrument_id, venue_order_id, start_ns, end_ns);
+        let config = &self.execution.reconciliation;
+        py.detach(|| {
+            OrderJournal::read_execution_facts(
+                &config.journal_path,
+                &config.broker_account,
+                Some(self.execution.instrument),
+                &cmd,
+                &config.instruments,
+                include_opening,
+            )
+            .map_err(to_pyruntime_err)
+        })
     }
 
     /// Read reconciled local fills from an offline journal with inclusive trade-time bounds.

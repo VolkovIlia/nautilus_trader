@@ -243,6 +243,14 @@ impl FillCommission {
 /// Kept separate from legacy `FillReport` to prevent consumers accidentally
 /// treating a provisional commission as a final accounting entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(module = "nautilus_trader.model", frozen, from_py_object, eq)
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
+)]
 pub struct ExecutionFillFact {
     pub account_id: AccountId,
     pub instrument_id: InstrumentId,

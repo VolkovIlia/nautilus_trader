@@ -26,7 +26,9 @@ use pyo3::{basic::CompareOp, prelude::*, types::PyDict};
 use crate::{
     identifiers::{AccountId, ClientId, InstrumentId, Venue, VenueOrderId},
     reports::{
-        fill::FillReport, mass_status::ExecutionMassStatus, order::OrderStatusReport,
+        fill::{ExecutionFillFact, FillReport},
+        mass_status::{ExecutionMassStatus, OptionDelivery},
+        order::OrderStatusReport,
         position::PositionStatusReport,
     },
 };
@@ -122,6 +124,20 @@ impl ExecutionMassStatus {
         self.fill_reports()
     }
 
+    /// Returns native execution observations without converting unknown fees to zero.
+    #[getter]
+    #[pyo3(name = "execution_facts")]
+    fn py_execution_facts(&self) -> Vec<ExecutionFillFact> {
+        self.execution_facts().to_vec()
+    }
+
+    /// Returns the confirmed option deliveries for this account.
+    #[getter]
+    #[pyo3(name = "option_deliveries")]
+    fn py_option_deliveries(&self) -> Vec<OptionDelivery> {
+        self.option_deliveries().to_vec()
+    }
+
     /// Get a copy of the position reports map.
     #[getter]
     #[pyo3(name = "position_reports")]
@@ -155,7 +171,12 @@ impl ExecutionMassStatus {
     #[staticmethod]
     #[pyo3(name = "from_dict")]
     pub fn py_from_dict(py: Python<'_>, values: Py<PyDict>) -> PyResult<Self> {
-        from_dict_pyo3(py, values)
+        let status: Self = from_dict_pyo3(py, values)?;
+        for fact in status.execution_facts() {
+            fact.validate()
+                .map_err(nautilus_core::python::to_pyvalue_err)?;
+        }
+        Ok(status)
     }
 
     #[pyo3(name = "to_dict")]
@@ -196,6 +217,13 @@ impl ExecutionMassStatus {
 
         dict.set_item("position_reports", position_reports_dict)?;
 
+        if !self.execution_facts().is_empty() {
+            dict.set_item(
+                "execution_facts",
+                to_pyobject_pyo3(py, &self.execution_facts())?,
+            )?;
+        }
+
         if !self.option_deliveries().is_empty() {
             let deliveries = to_pyobject_pyo3(py, &self.option_deliveries())?;
             dict.set_item("option_deliveries", deliveries)?;
@@ -205,16 +233,29 @@ impl ExecutionMassStatus {
     }
 }
 
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl OptionDelivery {
+    #[getter]
+    #[pyo3(name = "close")]
+    const fn py_close(&self) -> crate::data::InstrumentClose {
+        self.close
+    }
+
+    #[getter]
+    #[pyo3(name = "signed_qty")]
+    const fn py_signed_qty(&self) -> rust_decimal::Decimal {
+        self.signed_qty
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
     use rust_decimal_macros::dec;
 
     use super::*;
-    use crate::{
-        data::InstrumentClose, enums::InstrumentCloseType, reports::mass_status::OptionDelivery,
-        types::Price,
-    };
+    use crate::{data::InstrumentClose, enums::InstrumentCloseType, types::Price};
 
     #[rstest]
     fn test_execution_mass_status_python_dict_round_trip_preserves_option_delivery() {

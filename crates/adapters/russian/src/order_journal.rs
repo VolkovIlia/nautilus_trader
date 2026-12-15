@@ -20,7 +20,7 @@ use nautilus_live::execution::reports::retain_order_status_reports;
 use nautilus_model::{
     enums::OrderSide,
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
-    reports::{FillReport, OrderStatusReport},
+    reports::{ExecutionFillFact, FillReport, OrderStatusReport},
 };
 use serde::{Deserialize, Serialize};
 
@@ -748,7 +748,10 @@ impl OrderJournal {
         &self,
         cmd: &GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        self.fill_reports_for_scope(cmd, None)
+        self.execution_facts_for_scope(cmd, None, false)?
+            .into_iter()
+            .map(ExecutionFillFact::into_final_report)
+            .collect()
     }
 
     /// Include executions from the verified opening cash history alongside local fills.
@@ -762,7 +765,10 @@ impl OrderJournal {
         cmd: &GenerateFillReports,
         instruments: &[crate::provider::VerifiedInstrument],
     ) -> anyhow::Result<Vec<FillReport>> {
-        self.fill_reports_for_scope(cmd, Some(instruments))
+        self.execution_facts_for_scope(cmd, Some(instruments), true)?
+            .into_iter()
+            .map(ExecutionFillFact::into_final_report)
+            .collect()
     }
 
     pub(crate) fn opening_order_scope(
@@ -871,11 +877,58 @@ impl OrderJournal {
         Ok(true)
     }
 
-    fn fill_reports_for_scope(
+    pub(crate) fn spot_execution_facts(
+        &self,
+        account: AccountId,
+        request_id: UUID4,
+        verified: &crate::provider::VerifiedInstrument,
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        let order = self.order(request_id).context("unknown retained order")?;
+        let observation = self
+            .latest(request_id)
+            .context("missing retained observation")?;
+        let stages = self.complete_execution_prefix(request_id)?;
+        let private = self.private_trades_for(request_id)?;
+        if !private.is_empty() {
+            crate::reports::verify_private_spot(order, &stages, &private, verified)?;
+        }
+        crate::reports::execution_fill_facts(
+            account,
+            order,
+            observation,
+            &stages,
+            verified,
+            self.matched_costs(request_id),
+        )
+    }
+
+    /// Read confirmed executions from a closed journal, retaining commission authority.
+    /// Use the original production header instrument or `None` for sandbox.
+    ///
+    /// # Errors
+    /// Returns an error if it encounters inconsistent ownership, incomplete execution stages,
+    /// unsupported unsettled instruments or missing requested opening history.
+    pub fn read_execution_facts(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+        cmd: &GenerateFillReports,
+        instruments: &[crate::provider::VerifiedInstrument],
+        include_opening: bool,
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        Self::reopen_scoped(path, account, production_instrument)?.execution_facts_for_scope(
+            cmd,
+            Some(instruments),
+            include_opening,
+        )
+    }
+
+    fn execution_facts_for_scope(
         &self,
         cmd: &GenerateFillReports,
         instruments: Option<&[crate::provider::VerifiedInstrument]>,
-    ) -> anyhow::Result<Vec<FillReport>> {
+        include_opening: bool,
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
         crate::reports::validate_fill_window(cmd)?;
         self.verify_private_recovery_inventory()?;
         anyhow::ensure!(
@@ -885,24 +938,43 @@ impl OrderJournal {
         let account = self.report_account()?;
         let mut facts = Vec::new();
 
+        let opening = include_opening
+            .then(|| {
+                self.rest_spot_baseline()
+                    .context("verified opening history missing")
+            })
+            .transpose()?;
+        let mut inventory = HashMap::new();
+
         if let Some(instruments) = instruments {
-            let history = self
-                .rest_spot_baseline()
-                .context("verified opening history missing")?;
             crate::reports::validate_fill_query(cmd, instruments)?;
-            let scope = crate::execution_client::reconciliation_ids(
+            crate::execution_client::reconciliation_ids(
                 instruments.iter().map(|item| &item.manifest),
             )?;
-            anyhow::ensure!(
-                self.clients
-                    .values()
-                    .all(|id| scope.contains(&self.entries[id].order.instrument())),
-                "local fill outside verified inventory"
+            inventory.extend(
+                instruments
+                    .iter()
+                    .map(|item| (item.manifest.mapping.instrument, item)),
             );
+
+            for id in self.clients.values() {
+                let order = &self.entries[id].order;
+                let verified = inventory
+                    .get(&order.instrument())
+                    .context("local fill outside verified inventory")?;
+                anyhow::ensure!(
+                    verified.manifest.mapping.uid == order.uid(),
+                    "local execution instrument UID mismatch"
+                );
+            }
+        }
+
+        if let Some(history) = opening {
+            let instruments = instruments.context("missing opening instruments")?;
             facts = history.opening_execution_facts(account, instruments)?;
 
             if self.opening_fill_query(cmd)? {
-                return crate::reports::selected_fills(cmd, account, facts);
+                return crate::reports::selected_execution_facts(cmd, account, facts);
             }
         }
         let requests = if let Some(venue) = cmd.venue_order_id {
@@ -943,6 +1015,9 @@ impl OrderJournal {
                     .fills
             } else if let Some(costs) = &entry.costs {
                 crate::reports::fill_reports(account, order, obs, costs)?
+            } else if let Some(verified) = inventory.get(&order.instrument()) {
+                facts.extend(self.spot_execution_facts(account, id, verified)?);
+                continue;
             } else {
                 // A window can exclude known executions. Sparse detail cannot
                 // prove that an omitted trade is outside the requested window.
@@ -958,7 +1033,7 @@ impl OrderJournal {
             };
             facts.extend(fills.iter().map(crate::class_recovery::fact));
         }
-        crate::reports::selected_fills(cmd, account, facts)
+        crate::reports::selected_execution_facts(cmd, account, facts)
     }
 
     // Compare the entire broker cut before appending any new proof. A failed
@@ -3880,7 +3955,7 @@ mod tests {
 
     #[rstest::rstest]
     fn offline_fill_reports_require_final_fees_only_inside_the_window() {
-        use nautilus_model::{financial::ExactMoney, types::Currency};
+        use nautilus_model::{financial::ExactMoney, reports::FillCommission, types::Currency};
 
         use crate::{orders::BrokerOrderStatus, reports::AllocatedTradeCost};
 
@@ -3923,8 +3998,25 @@ mod tests {
             None,
             None,
         );
+        let (verified, _) = crate::orders::tests::fixture();
+        let instruments = [verified];
+        let query = |cmd: &GenerateFillReports| {
+            OrderJournal::read_execution_facts(&path, account, None, cmd, &instruments, false)
+        };
         assert!(journal.retained_fill_reports(&cmd).unwrap().is_empty());
+        drop(journal);
+        assert!(query(&cmd).unwrap().is_empty());
         cmd.start = Some(12.into());
+        let facts = query(&cmd).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].commission, FillCommission::Unknown);
+        assert!(facts[0].clone().into_final_report().is_err());
+        let mut other = instruments.clone();
+        other[0].manifest.mapping.uid = "other".into();
+        assert!(
+            OrderJournal::read_execution_facts(&path, account, None, &cmd, &other, false).is_err()
+        );
+        let mut journal = OrderJournal::reopen(&path, account).unwrap();
         assert!(journal.retained_fill_reports(&cmd).is_err());
         journal
             .observe(BrokerOrderObservation {
@@ -3950,6 +4042,18 @@ mod tests {
             )
             .unwrap();
         drop(journal);
+        let settled = query(&cmd).unwrap();
+        assert_eq!(settled.len(), 1);
+        assert!(facts[0].same_execution(&settled[0]));
+        assert_eq!(
+            settled[0]
+                .clone()
+                .into_final_report()
+                .unwrap()
+                .commission
+                .as_decimal(),
+            rust_decimal::Decimal::new(1, 2)
+        );
         let rows = OrderJournal::read_fill_reports(&path, account, None, &cmd).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].trade_id.as_str(), "one");

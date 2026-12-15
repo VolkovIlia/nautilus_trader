@@ -628,28 +628,9 @@ impl SandboxOrderClient {
         request_id: UUID4,
         verified: &crate::provider::VerifiedInstrument,
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
-        let order = self
-            .journal
-            .order(request_id)
-            .context("unknown retained order")?;
-        let observation = self
-            .journal
-            .latest(request_id)
-            .context("missing retained observation")?;
-        let stages = self.journal.complete_execution_prefix(request_id)?;
-        let private = self.journal.private_trades_for(request_id)?;
-        if !private.is_empty() {
-            crate::reports::verify_private_spot(order, &stages, &private, verified)?;
-        }
         let account = self.client.scoped_account(self.journal.account())?;
-        crate::reports::execution_fill_facts(
-            account,
-            order,
-            observation,
-            &stages,
-            verified,
-            self.journal.matched_costs(request_id),
-        )
+        self.journal
+            .spot_execution_facts(account, request_id, verified)
     }
 
     /// Open one private trades session bound to this journal's account.

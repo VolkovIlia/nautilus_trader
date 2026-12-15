@@ -91,6 +91,17 @@ pub(crate) fn selected_fills(
     account: AccountId,
     facts: Vec<ExecutionFillFact>,
 ) -> anyhow::Result<Vec<FillReport>> {
+    selected_execution_facts(cmd, account, facts)?
+        .into_iter()
+        .map(ExecutionFillFact::into_final_report)
+        .collect()
+}
+
+pub(crate) fn selected_execution_facts(
+    cmd: &GenerateFillReports,
+    account: AccountId,
+    facts: Vec<ExecutionFillFact>,
+) -> anyhow::Result<Vec<ExecutionFillFact>> {
     let mut seen = HashSet::new();
     let mut reports = Vec::new();
 
@@ -107,7 +118,7 @@ pub(crate) fn selected_fills(
             && cmd.start.is_none_or(|at| fact.ts_event >= at)
             && cmd.end.is_none_or(|at| fact.ts_event <= at)
         {
-            reports.push(fact.into_final_report()?);
+            reports.push(fact);
         }
     }
     reports.sort_unstable_by_key(|row| (row.ts_event, row.instrument_id, row.trade_id));

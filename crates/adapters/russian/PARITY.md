@@ -1340,6 +1340,27 @@ account snapshot. Both time bounds are inclusive on that timestamp, which
 stays fixed across later coupon credits. It does not identify the exact
 terminal event time. The fresh broker observation supplies `ts_init`.
 
+Use `retained_execution_facts` on either execution config to inspect
+confirmed trades while a spot commission is still pending. The method reads
+an unlocked journal and checks the configured instruments. Rust exposes
+`OrderJournal::read_execution_facts`. The time bounds include both endpoints
+and apply to trade time. Set `include_opening=True` to include verified
+executions from the opening cash history.
+
+```python
+for fact in execution_config.retained_execution_facts():
+    print(fact.trade_id, fact.last_qty, fact.commission_state, fact.commission)
+    if fact.commission_state == "final":
+        report = fact.to_fill_report()
+```
+
+The native `ExecutionMassStatus.execution_facts` property exposes the same
+model in Python. Unknown commission has no amount. A provisional commission
+carries an estimate. Only a final commission, including an explicit zero,
+allows conversion to a fill report. The separate `option_deliveries` property
+provides the signed quantity and close event for each reported option delivery.
+Both collections survive a `to_dict()` and `from_dict()` round trip.
+
 An optional `venue_order_id` selects one retained exchange order. Missing
 trade detail, unresolved private evidence and unknown fees on selected
 executions prevent a final report. Cash orders use matched costs. Class
