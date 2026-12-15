@@ -1667,6 +1667,14 @@ to the native quote, including zero and negative points. This notional
 does not move the cash balance. Legacy futures orders without retained
 tick data still require terminal settlement evidence.
 
+For standalone DAY and IOC limits on these sandbox routes, the client
+journals the original `OrderSubmitted` event before dispatch. If the
+native cache still shows `Initialized` on restart, the execution engine
+can replay that event after verifying the initialization ID, route,
+original order terms and broker report. A mismatch stops recovery before
+publication. The engine never retries the broker submission. Older
+journals without this evidence still need the native submission event.
+
 Restart with one partially filled DAY limit requires the original native
 cache, a complete trade prefix, and an executed operation covering exactly
 that prefix. The operation must agree with the reported cumulative fee,
@@ -1703,6 +1711,8 @@ short can cover at most the unreserved short quantity. To target a
 specific position use a reduce-only buy with its native position ID.
 The client verifies the strategy, account, original sale and remaining
 position locally. Covering does not require enabling new short sales.
+After a restart the current cap applies to replacements that open short
+exposure. A retained sell does not grant permission to replace it.
 
 Short entry requires the broker's short permission and sell margin lot
 limit, including on replacement. Admission counts held lots, unfilled

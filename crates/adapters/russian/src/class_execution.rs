@@ -550,12 +550,12 @@ fn verify_class_reductions(
             "retained class reduction flag differs from cache"
         );
 
-        if let Some(event) = submission::list_event(intent, &order)? {
+        if let Some(event) = submission::retained_event(intent, &order)? {
             anyhow::ensure!(
                 event.trader_id == trader
                     && event.account_id == account
                     && cache.client_id(&id) == Some(&client),
-                "retained list leg ownership differs from cache"
+                "retained class order ownership differs from cache"
             );
         }
 
@@ -619,7 +619,7 @@ fn verify_class_working_orders(
 
             if order.status() == OrderStatus::Initialized {
                 let event = submission::retained_leg(journal, &order, report)?
-                    .context("missing list leg submission")?;
+                    .context("missing class order submission")?;
                 order.apply(OrderEventAny::Submitted(event))?;
             }
 
@@ -1212,11 +1212,21 @@ impl ExecutionClient for ClassExecutionClient {
         self.owner.try_lock()?.retained_release_submission(report)
     }
 
+    fn retained_direct_submission(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        anyhow::ensure!(order.order_list_id().is_none(), "expected standalone order");
+        submission::retained_leg(self.owner.try_lock()?.journal(), order, report)
+    }
+
     fn retained_list_submission(
         &self,
         order: &OrderAny,
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderSubmitted>> {
+        anyhow::ensure!(order.order_list_id().is_some(), "expected list member");
         submission::retained_leg(self.owner.try_lock()?.journal(), order, report)
     }
 
@@ -3579,6 +3589,31 @@ mod tests {
         drop(journal);
         let reopened = OrderJournal::reopen(&path, "account").unwrap();
         assert_eq!(reopened.order(request).unwrap(), &sell);
+        let replacement = prepare("sell", OrderSide::Sell, 101);
+        let balances = [AccountBalance::new(
+            money(Decimal::from(450)),
+            money(Decimal::from(150)),
+            money(Decimal::from(300)),
+        )];
+        let replace = |cap| {
+            verify_pending_cash(
+                &reopened,
+                Some(request),
+                &replacement,
+                &verified,
+                &terms,
+                &ClassFunding {
+                    balances: &balances,
+                    holdings: -Decimal::ONE,
+                    max_short_lots: cap,
+                    margin_per_lot: Some(Decimal::from(150)),
+                },
+                &[],
+            )
+        };
+        replace(Some(2)).unwrap();
+        assert!(replace(Some(1)).is_err());
+        assert!(replace(None).is_err());
     }
 
     #[rstest::rstest]
@@ -4653,16 +4688,19 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::bond(InstrumentFamily::Bond, 1, 990_000_000_000, OrderSide::Buy)]
-    #[case::future(InstrumentFamily::Future, 1, 9_900_000_000_000, OrderSide::Buy)]
-    #[case::yuan(InstrumentFamily::Currency, 10, 990_000_000, OrderSide::Buy)]
-    #[case::option(InstrumentFamily::Option, 1, 99_000_000_000, OrderSide::Buy)]
-    #[case::short_future(InstrumentFamily::Future, 1, 9_900_000_000_000, OrderSide::Sell)]
+    #[case::bond(InstrumentFamily::Bond, 1, 990_000_000_000, OrderSide::Buy, false)]
+    #[case::future(InstrumentFamily::Future, 1, 9_900_000_000_000, OrderSide::Buy, false)]
+    #[case::yuan(InstrumentFamily::Currency, 10, 990_000_000, OrderSide::Buy, false)]
+    #[case::option(InstrumentFamily::Option, 1, 99_000_000_000, OrderSide::Buy, false)]
+    #[case::short_future(InstrumentFamily::Future, 1, 9_900_000_000_000, OrderSide::Sell, false)]
+    #[case::direct_bond(InstrumentFamily::Bond, 1, 990_000_000_000, OrderSide::Buy, true)]
+    #[case::direct_short(InstrumentFamily::Future, 1, 9_900_000_000_000, OrderSide::Sell, true)]
     fn class_partial_stages_survive_restart_before_final_fee(
         #[case] family: InstrumentFamily,
         #[case] lot: u32,
         #[case] amount_nanos: i128,
         #[case] side: OrderSide,
+        #[case] direct: bool,
     ) {
         use nautilus_model::{financial::ExactMoney, reports::FillCommission};
 
@@ -4690,7 +4728,7 @@ mod tests {
         };
         let lots = if side == OrderSide::Sell { 4 } else { 3 };
         let request = UUID4::new();
-        let order = PreparedOrder::prepare(
+        let mut order = PreparedOrder::prepare(
             "account",
             request,
             ClientOrderId::from("partial"),
@@ -4735,6 +4773,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("partial.jsonl");
         let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let initialized = direct.then(|| {
+            use nautilus_model::{
+                enums::{OrderType, TimeInForce},
+                orders::OrderTestBuilder,
+            };
+
+            let account = AccountId::from("TBANK_SANDBOX-account");
+            let report = reports::order_report(account, &order, &partial).unwrap();
+            let build = || {
+                OrderTestBuilder::new(OrderType::Limit)
+                    .instrument_id(report.instrument_id)
+                    .client_order_id(report.client_order_id.unwrap())
+                    .side(side)
+                    .quantity(report.quantity)
+                    .price(report.price.unwrap())
+                    .time_in_force(TimeInForce::Day)
+                    .build()
+            };
+            let native = build();
+            let cmd = SubmitOrder::new(
+                native.trader_id(),
+                Some(ClientId::from("TBANK")),
+                native.strategy_id(),
+                native.instrument_id(),
+                native.client_order_id(),
+                native.init_event().clone(),
+                None,
+                None,
+                None,
+                request,
+                11.into(),
+                None,
+            );
+
+            if side == OrderSide::Sell {
+                order.short_strategy = Some(native.strategy_id());
+            }
+            let event = order.class_submission_event(&cmd, account, None, 12.into());
+            assert_eq!(event.causation_id, Some(native.init_id()));
+            assert!(submission::retained_event(&order, &build()).is_err());
+            (native, event)
+        });
         journal.admit_submit(order.clone()).unwrap();
         journal.observe(partial.clone()).unwrap();
         drop(journal);
@@ -4770,7 +4850,7 @@ mod tests {
             assert_eq!(facts.len(), if side == OrderSide::Sell { 2 } else { 1 });
             let report = reports::order_report(facts[0].account_id, &order, &partial).unwrap();
             drop(journal);
-            let native = replay_working_order(&path, &scope, report.clone(), &facts);
+            let native = replay_working_order(&path, &scope, report.clone(), &facts, initialized);
             journal = OrderJournal::reopen(&path, "account").unwrap();
 
             if family == InstrumentFamily::Bond {
@@ -4849,6 +4929,7 @@ mod tests {
         scope: &ClassScope,
         report: OrderStatusReport,
         facts: &[ExecutionFillFact],
+        initialized: Option<(OrderAny, OrderSubmitted)>,
     ) -> OrderAny {
         use nautilus_common::clock::VirtualClock;
         use nautilus_execution::engine::ExecutionEngine;
@@ -4865,17 +4946,22 @@ mod tests {
         let account = report.account_id;
         let client = ClientId::from("TBANK");
         let id = report.client_order_id.unwrap();
-        let mut order = OrderTestBuilder::new(OrderType::Limit)
-            .instrument_id(instrument)
-            .client_order_id(id)
-            .side(report.order_side.unwrap())
-            .quantity(report.quantity)
-            .price(report.price.unwrap())
-            .time_in_force(TimeInForce::Day)
-            .build();
-        order
-            .apply(TestOrderEventStubs::submitted(&order, account))
-            .unwrap();
+        let (order, expected) = if let Some((native, event)) = initialized {
+            (native, Some(event))
+        } else {
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument)
+                .client_order_id(id)
+                .side(report.order_side.unwrap())
+                .quantity(report.quantity)
+                .price(report.price.unwrap())
+                .time_in_force(TimeInForce::Day)
+                .build();
+            order
+                .apply(TestOrderEventStubs::submitted(&order, account))
+                .unwrap();
+            (order, None)
+        };
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let mut cache = Cache::default();
 
@@ -4930,6 +5016,23 @@ mod tests {
         cache
             .add_order(order.clone(), None, Some(client), false)
             .unwrap();
+
+        if expected.is_some() {
+            cache.set_strategy_oms_type(order.strategy_id(), OmsType::Netting);
+            let journal = crate::order_journal::OrderJournal::reopen(path, "account").unwrap();
+            verify_class_reductions(&cache, &journal, order.trader_id(), client, account).unwrap();
+            verify_class_working_orders(
+                &cache,
+                order.trader_id(),
+                client,
+                account,
+                std::slice::from_ref(&report),
+                facts,
+                Some(&journal),
+            )
+            .unwrap();
+            assert_eq!(cache.order(&id).unwrap().status(), OrderStatus::Initialized);
+        }
         let cache = Rc::new(RefCell::new(cache));
         let config = TBankSandboxExecutionConfig {
             reconciliation: TBankReconciliationConfig {
@@ -4965,6 +5068,17 @@ mod tests {
         } else {
             Decimal::from(-2)
         };
+
+        if expected.is_some() {
+            let mut conflict = report.clone();
+            conflict.venue_order_id = VenueOrderId::from("unrelated");
+            assert!(
+                engine
+                    .recover_retained_order_acceptance(client, &[conflict], facts)
+                    .is_err()
+            );
+            assert_eq!(cache.borrow().order(&id).unwrap().events_ref().len(), 1);
+        }
         let reports = [report];
 
         for _ in 0..2 {
@@ -4979,6 +5093,9 @@ mod tests {
                 .unwrap();
             let cache = cache.borrow();
             let native = cache.order(&id).unwrap();
+            if let Some(event) = expected {
+                assert_eq!(native.events_ref()[1], OrderEventAny::Submitted(event));
+            }
             assert_eq!(native.status(), OrderStatus::PartiallyFilled);
             assert_eq!(native.leaves_qty().as_decimal(), Decimal::from(2));
             assert_eq!(native.trade_ids().len(), facts.len());

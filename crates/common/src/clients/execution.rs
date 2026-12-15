@@ -609,6 +609,19 @@ pub trait ExecutionClient {
         Ok(None)
     }
 
+    /// Returns the journaled submission of a standalone initialized order.
+    /// The client must verify the native initialization and the refreshed broker report.
+    ///
+    /// # Errors
+    /// Returns an error if the retained submission conflicts with either source.
+    fn retained_direct_submission(
+        &self,
+        _order: &OrderAny,
+        _report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        Ok(None)
+    }
+
     /// Returns the journaled submission of an initialized independent list leg.
     /// The client must verify native membership and the refreshed broker report.
     ///

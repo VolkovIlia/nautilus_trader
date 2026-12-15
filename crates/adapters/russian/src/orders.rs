@@ -369,6 +369,8 @@ pub struct PreparedOrder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release_submission: Option<Box<OrderSubmitted>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_submission: Option<Box<OrderSubmitted>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     list_submission: Option<Box<(OrderListId, OrderSubmitted)>>,
     // The first request durably identifies later members before any RPC.
     // Store their initialization and broker request IDs in dispatch order.
@@ -559,6 +561,7 @@ impl PreparedOrder {
                 .transpose()?,
             release_submission: None,
             list_submission: None,
+            direct_submission: None,
             short_strategy: None,
             list_tail: Vec::new(),
             reduction: None,
@@ -692,19 +695,39 @@ impl PreparedOrder {
             }
         }
 
-        if let Some(submission) = &self.list_submission {
-            let event = &submission.1;
+        if let Some(event) = self.direct_submission() {
+            anyhow::ensure!(
+                self.list_submission.is_none()
+                    && matches!(
+                        self.instruction,
+                        OrderInstruction::LimitDay | OrderInstruction::LimitIoc
+                    )
+                    && self
+                        .short_strategy
+                        .is_none_or(|owner| owner == event.strategy_id)
+                    && self
+                        .reduction
+                        .is_none_or(|(owner, _)| owner == event.strategy_id),
+                "invalid retained direct submission"
+            );
+        }
+
+        if let Some(event) = self
+            .direct_submission()
+            .or_else(|| self.list_submission().map(|(_, event)| event))
+        {
             anyhow::ensure!(
                 self.release_submission.is_none()
-                    && self.reduction.is_none()
-                    && self.instruction == OrderInstruction::LimitDay
+                    && (self.list_submission.is_none()
+                        || (self.reduction.is_none()
+                            && self.instruction == OrderInstruction::LimitDay))
                     && event.account_id == Environment::Sandbox.account_id(&self.account)?
                     && event.client_order_id == self.client_order_id
                     && event.instrument_id == self.instrument
                     && event.ts_event == event.ts_init
                     && event.ts_event >= self.prepared_at
                     && event.causation_id.is_some_and(|id| id != event.event_id),
-                "invalid retained list submission"
+                "invalid retained class submission"
             );
         }
 
@@ -780,6 +803,25 @@ impl PreparedOrder {
         event.causation_id = release_id;
         self.release_submission = release_id.map(|_| Box::new(event));
         event
+    }
+
+    pub(crate) fn class_submission_event(
+        &mut self,
+        command: &SubmitOrder,
+        account: AccountId,
+        release_id: Option<UUID4>,
+        at: UnixNanos,
+    ) -> OrderSubmitted {
+        let mut event = self.submission_event(command, account, release_id, at);
+        if release_id.is_none() && command.order_init.order_list_id.is_none() {
+            event.causation_id = Some(command.order_init.event_id);
+            self.direct_submission = Some(Box::new(event));
+        }
+        event
+    }
+
+    pub(crate) fn direct_submission(&self) -> Option<OrderSubmitted> {
+        self.direct_submission.as_deref().copied()
     }
 
     pub(crate) fn list_submission(&self) -> Option<(OrderListId, OrderSubmitted)> {

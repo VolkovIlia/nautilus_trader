@@ -592,6 +592,16 @@ impl ExecutionClient for LiveExecutionClient {
             .retained_release_submission(report)
     }
 
+    fn retained_direct_submission(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        self.client
+            .try_borrow()?
+            .retained_direct_submission(order, report)
+    }
+
     fn retained_list_submission(
         &self,
         order: &OrderAny,
@@ -821,6 +831,18 @@ mod tests {
 
     #[async_trait(?Send)]
     impl ExecutionClient for ReportExecutionClient {
+        fn retained_direct_submission(
+            &self,
+            order: &OrderAny,
+            report: &OrderStatusReport,
+        ) -> anyhow::Result<Option<OrderSubmitted>> {
+            anyhow::ensure!(
+                report.client_order_id == Some(order.client_order_id()),
+                "direct recovery order mismatch"
+            );
+            self.report_result(None, 4)
+        }
+
         fn retained_list_submission(
             &self,
             order: &OrderAny,
@@ -1023,7 +1045,7 @@ mod tests {
     }
 
     #[rstest]
-    fn facade_forwards_both_list_recovery_queries() {
+    fn facade_forwards_direct_and_list_recovery_queries() {
         use nautilus_model::{
             enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
             orders::{Order, OrderTestBuilder},
@@ -1053,11 +1075,12 @@ mod tests {
             2.into(),
             None,
         );
+        client.retained_direct_submission(&order, &report).unwrap();
         client.retained_list_submission(&order, &report).unwrap();
         client
             .retained_undispatched_list_members(&order, &report)
             .unwrap();
-        assert_eq!(calls.get(), 3);
+        assert_eq!(calls.get(), 7);
     }
 
     #[rstest]

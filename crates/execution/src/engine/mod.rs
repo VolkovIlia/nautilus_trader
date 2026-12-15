@@ -1357,7 +1357,7 @@ impl ExecutionEngine {
     }
 
     /// Recover missing venue acceptance for explicitly owned submitted orders.
-    /// A locally released order first requires its original journaled submission.
+    /// Initialized and locally released orders require their original journaled submission.
     /// Order reports and executions must describe the same broker cut.
     /// A changed venue ID requires a confirmed replacement chain from the client.
     /// No new orders or inferred fills are admitted here.
@@ -1395,8 +1395,7 @@ impl ExecutionEngine {
                     .ok_or_else(|| anyhow::anyhow!("missing native retained order {id}"))?;
                 let mut restored;
                 let order = if order.status() == OrderStatus::Released
-                    || (order.status() == OrderStatus::Initialized
-                        && order.order_list_id().is_some())
+                    || order.status() == OrderStatus::Initialized
                 {
                     let (cause, retained) = match order.last_event() {
                         OrderEventAny::Released(release) => (
@@ -1411,7 +1410,11 @@ impl ExecutionEngine {
                         {
                             (
                                 init.event_id,
-                                client.client.retained_list_submission(&order, report)?,
+                                if order.order_list_id().is_some() {
+                                    client.client.retained_list_submission(&order, report)?
+                                } else {
+                                    client.client.retained_direct_submission(&order, report)?
+                                },
                             )
                         }
                         _ => anyhow::bail!("missing local submission source for {id}"),
