@@ -52,13 +52,18 @@ impl ClassCut {
         now: UnixNanos,
         max_age_ns: u64,
     ) -> anyhow::Result<bool> {
+        self.require_fresh(now, max_age_ns)?;
+        Ok(requested_at.is_some_and(|at| at <= self.started_at))
+    }
+
+    pub(crate) fn require_fresh(&self, now: UnixNanos, max_age_ns: u64) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.started_at <= self.at
                 && self.at <= now
                 && now.as_u64() - self.started_at.as_u64() <= max_age_ns,
             "invalid or stale lifecycle cut"
         );
-        Ok(requested_at.is_some_and(|at| at <= self.started_at))
+        Ok(())
     }
 
     pub(crate) fn account_state(&self, account: AccountId, scope: &ClassScope) -> AccountState {
@@ -279,6 +284,9 @@ impl ClassScope {
         owner.journal().require_consistent_executions()?;
         let verified = std::slice::from_ref(&self.verified);
         owner.verify_no_stops().await?;
+        // A crash can leave two pending identities for one logical order.
+        // Resolve them before computing the sole working reservation.
+        owner.reconcile_replacement().await?;
         let active = owner.active_requests().await?;
         let reservation = self.working_reservation(client, owner, &active).await?;
         let before = client

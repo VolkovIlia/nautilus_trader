@@ -1246,6 +1246,35 @@ impl OrderJournal {
         self.clients.get(&id).copied()
     }
 
+    // A native status probe can queue behind a replacement. Only follow
+    // venue IDs on the confirmed predecessor chain for this client order.
+    pub(crate) fn current_query_request(
+        &self,
+        client: ClientOrderId,
+        venue: Option<VenueOrderId>,
+    ) -> anyhow::Result<UUID4> {
+        anyhow::ensure!(
+            self.unconfirmed_replacement.is_none(),
+            "unresolved replacement"
+        );
+        let current = self
+            .request_for_client(client)
+            .context("unknown query client order")?;
+
+        if let Some(venue) = venue {
+            let target = self
+                .request_for_venue(venue.as_str())
+                .context("unknown query venue")?;
+            let mut cursor = current;
+            while cursor != target {
+                cursor = self
+                    .replacement_target(cursor)
+                    .context("query venue outside replacement chain")?;
+            }
+        }
+        Ok(current)
+    }
+
     /// Find a retained request by observed venue alias.
     #[must_use]
     pub fn request_for_venue(&self, id: &str) -> Option<UUID4> {

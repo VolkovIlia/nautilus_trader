@@ -784,6 +784,21 @@ impl PreparedOrder {
     ) -> anyhow::Result<Self> {
         match (verified.manifest.family, self.production_bond_nominal) {
             (InstrumentFamily::Share | InstrumentFamily::Fund, None) => {}
+            (InstrumentFamily::Bond, None) => {
+                let nominal = crate::live_instruments::money(
+                    &verified.source["instrument"]["nominal"],
+                    Currency::RUB(),
+                )?;
+                anyhow::ensure!(
+                    self.price_unit == PriceUnit::Points
+                        && self.terms_id == terms.id
+                        && terms.money.currency == Currency::RUB()
+                        && matches!(terms.money.quotation, QuoteConvention::CleanPercent {
+                            nominal: amount, nominal_currency, nominal_fx: None
+                        } if amount == nominal && nominal_currency == Currency::RUB()),
+                    "sandbox bond replacement terms changed"
+                );
+            }
             (InstrumentFamily::Bond, Some(retained)) => {
                 anyhow::ensure!(
                     verified.production_bond_nominal()? == retained
@@ -859,9 +874,16 @@ impl PreparedOrder {
                 && original.instruction == OrderInstruction::LimitDay
                 && (self.reduction.is_none() || self.lots <= original.lots)
                 && self.production_bond_nominal == original.production_bond_nominal
-                && (self.production_bond_nominal.is_none() || self.terms_id == original.terms_id)
+                && (self.price_unit != PriceUnit::Points || self.terms_id == original.terms_id)
                 && self.lot_size == original.lot_size
                 && self.price_unit == original.price_unit
+                && (self.price_unit != PriceUnit::Points
+                    || self.price_nanos
+                        == Some(ratio(
+                            self.native_price.context("missing points limit")?,
+                            Decimal::ONE,
+                            9
+                        )?))
                 && self.price_precision == original.price_precision
                 && self.size_precision == original.size_precision
                 && self.prepared_at >= original.prepared_at,
@@ -3210,6 +3232,8 @@ pub(crate) mod tests {
     #[case::production(true, false, OrderSide::Buy)]
     #[case::production_bond(true, true, OrderSide::Buy)]
     #[case::production_bond_sale(true, true, OrderSide::Sell)]
+    #[case::sandbox_bond(false, true, OrderSide::Buy)]
+    #[case::sandbox_bond_sale(false, true, OrderSide::Sell)]
     fn replacement_chain_recovers_only_missing_native_updates(
         #[case] production: bool,
         #[case] bond: bool,
@@ -3225,7 +3249,7 @@ pub(crate) mod tests {
         let (verified, terms) = if bond { bond_fixture() } else { fixture() };
         let lot = verified.manifest.mapping.lot_size;
         let initial = if bond {
-            PreparedOrder::prepare(
+            let order = PreparedOrder::prepare(
                 "account",
                 UUID4::new(),
                 ClientOrderId::from("client"),
@@ -3238,9 +3262,15 @@ pub(crate) mod tests {
                 11.into(),
                 5,
             )
-            .unwrap()
-            .with_production_bond_nominal(Decimal::from(1000))
-            .unwrap()
+            .unwrap();
+
+            if production {
+                order
+                    .with_production_bond_nominal(Decimal::from(1000))
+                    .unwrap()
+            } else {
+                order
+            }
         } else {
             prepared()
         };
@@ -3390,20 +3420,37 @@ pub(crate) mod tests {
                     body["price"]["nano"],
                     if price.is_some() { 0 } else { 250_000_000 }
                 );
-                assert_eq!(replacement.query_body()["priceType"], "PRICE_TYPE_CURRENCY");
-                let check = |units: &str, nano: i32| {
-                    replacement.verify_replacement_price(
+
+                if production {
+                    assert_eq!(replacement.query_body()["priceType"], "PRICE_TYPE_CURRENCY");
+                    let check = |units: &str, nano: i32| {
+                        replacement.verify_replacement_price(
                     &json!({"initialSecurityPrice":{"currency":"rub","units":units,"nano":nano}}))
-                };
-                let clean = match (price, side) {
-                    (None, _) => "1002",
-                    (Some(_), OrderSide::Buy) => "1000",
-                    (Some(_), OrderSide::Sell) => "1010",
-                };
-                let nano = if price.is_some() { 0 } else { 500_000_000 };
-                check(clean, nano).unwrap();
-                assert!(check(clean, nano + 1).is_err());
-                assert!(check(units, nano / 2).is_err());
+                    };
+                    let clean = match (price, side) {
+                        (None, _) => "1002",
+                        (Some(_), OrderSide::Buy) => "1000",
+                        (Some(_), OrderSide::Sell) => "1010",
+                    };
+                    let nano = if price.is_some() { 0 } else { 500_000_000 };
+                    check(clean, nano).unwrap();
+                    assert!(check(clean, nano + 1).is_err());
+                    assert!(check(units, nano / 2).is_err());
+                } else {
+                    assert_eq!(replacement.query_body()["priceType"], "PRICE_TYPE_POINT");
+                    let mut raw = json!({"initialSecurityPrice":body["price"]});
+                    raw["initialSecurityPrice"]["currency"] = json!("pt.");
+                    replacement.verify_class_limit(&raw, &terms).unwrap();
+                    raw["initialSecurityPrice"]["nano"] = json!(1);
+                    assert!(replacement.verify_class_limit(&raw, &terms).is_err());
+                    let mut other = verified.clone();
+                    other.source["instrument"]["nominal"]["units"] = json!("500");
+                    assert!(
+                        original
+                            .prepare_replacement(&cmd, &native, &other, &terms, at.into(), 10)
+                            .is_err()
+                    );
+                }
                 let mut changed = replacement.clone();
                 changed.price_nanos = Some(1);
                 assert!(changed.validate_replacement(original).is_err());
@@ -3444,6 +3491,22 @@ pub(crate) mod tests {
             journal.confirm_replace(request).unwrap();
             drop(journal);
             journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+            assert_eq!(
+                journal
+                    .current_query_request(id, Some(VenueOrderId::from("V0")))
+                    .unwrap(),
+                request
+            );
+            assert!(
+                journal
+                    .current_query_request(id, Some(VenueOrderId::from("OTHER")))
+                    .is_err()
+            );
+            assert!(
+                journal
+                    .current_query_request(ClientOrderId::from("foreign"), None)
+                    .is_err()
+            );
             let events = retained_replacement_updates(&journal, request, &native).unwrap();
             assert_eq!(events.len(), 1);
             for event in events {

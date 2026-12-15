@@ -33,7 +33,7 @@ use nautilus_live::task::{TaskGroup, TaskSpawner};
 use nautilus_model::{
     accounts::{Account, AccountAny, CashAccount, MarginAccount},
     enums::{AccountType, OmsType, OrderSide, OrderStatus},
-    events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted},
+    events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted, OrderUpdated},
     financial::{DatedTerms, QuantityUnit, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue, VenueOrderId,
@@ -54,8 +54,8 @@ use crate::{
     command_outcomes::{CommandScope, Dispatch, Dispatches, Request},
     execution::SandboxOrderClient,
     execution_client::{
-        TBankSandboxExecutionConfig, cancel_all_targets, validate_cancel_batch,
-        validate_cancel_targets,
+        TBankSandboxExecutionConfig, cancel_all_targets, retained_replacement_updates,
+        single_modification, validate_cancel_batch, validate_cancel_targets,
     },
     live_instruments,
     orders::{OrderInstruction, PreparedOrder},
@@ -220,6 +220,38 @@ impl ClassExecutionClient {
             requested_at: Rc::default(),
             bond_reference: Arc::new(RwLock::new(verified.clone())),
         })
+    }
+
+    fn scoped_bond_economics(
+        &self,
+        instrument: InstrumentId,
+        trader: TraderId,
+        client: Option<ClientId>,
+        side: OrderSide,
+        quantity: Decimal,
+        price: Decimal,
+    ) -> anyhow::Result<BondOrderEconomics> {
+        let lot = Decimal::from(self.scope.verified.manifest.mapping.lot_size);
+        anyhow::ensure!(
+            self.reported_bond_instrument() == Some(instrument)
+                && trader == self.trader
+                && client.is_none_or(|id| id == self.id)
+                && quantity > Decimal::ZERO
+                && quantity.checked_rem(lot) == Some(Decimal::ZERO),
+            "reported bond order out of adapter scope"
+        );
+        let at = clock();
+        let verified = self
+            .bond_reference
+            .read()
+            .map_err(|_| anyhow::anyhow!("bond reference lock poisoned"))?;
+        anyhow::ensure!(
+            at >= verified.observed_at
+                && at.as_u64() - verified.observed_at.as_u64() <= self.scope.max_age_ns,
+            "reported bond accrued interest is stale"
+        );
+        let terms = self.scope.book.resolve(instrument, at, at)?;
+        bond_economics(&verified, terms, side, quantity, price)
     }
 
     fn native_cut(&self, cut: &ClassCut, require_cash: bool) -> anyhow::Result<()> {
@@ -425,15 +457,36 @@ fn verify_class_working_orders(
     client: ClientId,
     account: AccountId,
     reports: &[OrderStatusReport],
+    recovery: Option<&crate::order_journal::OrderJournal>,
 ) -> anyhow::Result<()> {
-    for report in reports
-        .iter()
-        .filter(|report| report.order_status.is_open())
-    {
+    for report in reports {
+        if !report.order_status.is_open() {
+            continue;
+        }
         let id = report
             .client_order_id
             .context("missing working class order ID")?;
-        let order = cache.try_order_owned(&id)?;
+        let mut order = cache.try_order_owned(&id)?;
+
+        if let Some(journal) = recovery {
+            let request = journal
+                .request_for_client(id)
+                .context("missing class recovery request")?;
+
+            if journal.replacement_target(request).is_some() {
+                anyhow::ensure!(
+                    cache.client_id(&id) == Some(&client)
+                        && order.trader_id() == trader
+                        && order.account_id() == Some(account),
+                    "class replacement recovery ownership mismatch"
+                );
+
+                for update in retained_replacement_updates(journal, request, &order)? {
+                    order.apply(update)?;
+                }
+            }
+        }
+
         anyhow::ensure!(
             report.account_id == account
                 && cache.client_id(&id) == Some(&client)
@@ -463,7 +516,7 @@ fn native_inventory(
     allow_pending_delivery: bool,
 ) -> anyhow::Result<AccountAny> {
     let cache = cache.try_borrow()?;
-    verify_class_working_orders(&cache, trader, client, account, &cut.orders)?;
+    verify_class_working_orders(&cache, trader, client, account, &cut.orders, None)?;
 
     for order in cache.orders_open_refs(None, None, None, Some(&account), None) {
         anyhow::ensure!(
@@ -723,6 +776,19 @@ impl ExecutionClient for ClassExecutionClient {
     fn settles_contract_expirations(&self) -> bool {
         true
     }
+    fn retained_order_updates(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Vec<OrderUpdated>> {
+        crate::execution_client::confirmed_updates(
+            self.owner.try_lock()?.journal(),
+            order,
+            report,
+            self.trader,
+        )
+    }
+
     fn retained_release_submission(
         &self,
         report: &OrderStatusReport,
@@ -906,32 +972,12 @@ impl ExecutionClient for ClassExecutionClient {
         &self,
         command: &SubmitOrder,
     ) -> anyhow::Result<BondOrderEconomics> {
-        let quantity = command.order_init.quantity.as_decimal();
-        let lot = Decimal::from(self.scope.verified.manifest.mapping.lot_size);
-        anyhow::ensure!(
-            self.reported_bond_instrument() == Some(command.instrument_id)
-                && command.trader_id == self.trader
-                && command.client_id.is_none_or(|id| id == self.id)
-                && quantity > Decimal::ZERO
-                && quantity.checked_rem(lot) == Some(Decimal::ZERO),
-            "reported bond order out of adapter scope"
-        );
-        let at = clock();
-        let verified = self
-            .bond_reference
-            .read()
-            .map_err(|_| anyhow::anyhow!("bond reference lock poisoned"))?;
-        anyhow::ensure!(
-            at >= verified.observed_at
-                && at.as_u64() - verified.observed_at.as_u64() <= self.scope.max_age_ns,
-            "reported bond accrued interest is stale"
-        );
-        let terms = self.scope.book.resolve(command.instrument_id, at, at)?;
-        bond_economics(
-            &verified,
-            terms,
+        self.scoped_bond_economics(
+            command.instrument_id,
+            command.trader_id,
+            command.client_id,
             command.order_init.order_side,
-            quantity,
+            command.order_init.quantity.as_decimal(),
             command
                 .order_init
                 .price
@@ -939,6 +985,30 @@ impl ExecutionClient for ClassExecutionClient {
                 .as_decimal(),
         )
     }
+
+    fn reported_bond_modify_economics(
+        &self,
+        command: &ModifyOrder,
+        order: &OrderAny,
+    ) -> anyhow::Result<BondOrderEconomics> {
+        anyhow::ensure!(
+            order.account_id() == Some(self.account),
+            "reported bond modification account mismatch"
+        );
+        self.scoped_bond_economics(
+            command.instrument_id,
+            command.trader_id,
+            command.client_id,
+            order.order_side(),
+            command.quantity.unwrap_or(order.quantity()).as_decimal(),
+            command
+                .price
+                .or(order.price())
+                .context("missing replacement limit")?
+                .as_decimal(),
+        )
+    }
+
     async fn generate_order_status_report(
         &self,
         cmd: &GenerateOrderStatusReport,
@@ -1005,8 +1075,15 @@ impl ExecutionClient for ClassExecutionClient {
         &self,
     ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
         let cut = self.cut().await?;
-        let cache = self.cache.try_borrow()?;
-        verify_class_working_orders(&cache, self.trader, self.id, self.account, &cut.orders)?;
+        let owner = self.owner.lock().await;
+        verify_class_working_orders(
+            &*self.cache.try_borrow()?,
+            self.trader,
+            self.id,
+            self.account,
+            &cut.orders,
+            Some(owner.journal()),
+        )?;
         Ok(Some(RetainedExecutionRecovery {
             orders: Some(cut.orders),
             facts: cut.facts,
@@ -1230,15 +1307,15 @@ impl ExecutionClient for ClassExecutionClient {
         self.schedule_order(ClassOrderAction::Query(pending))
     }
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        self.command_scope().run([Request::from(&cmd)], |_| {
-            anyhow::bail!("class order requires cancellation and resubmission")
+        self.command_scope().run([Request::from(&cmd)], |dispatch| {
+            self.schedule_modification(cmd, dispatch)
         })
     }
 
     fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
         self.command_scope()
-            .run(cmd.modifies.iter().map(Request::from), |_| {
-                anyhow::bail!("class orders require cancellation and resubmission")
+            .run(cmd.modifies.iter().map(Request::from), |dispatch| {
+                self.schedule_modification(single_modification(&cmd)?.clone(), dispatch)
             })
     }
 
@@ -1311,6 +1388,125 @@ impl ClassExecutionClient {
             })
     }
 
+    fn schedule_modification(&self, cmd: ModifyOrder, dispatch: Dispatch) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.connected && self.ready.load(Ordering::Acquire) && !self.derivative_recovery,
+            "class modification unavailable"
+        );
+        let permit = reserve_command(&self.commands)?;
+        let cache = self.cache.try_borrow()?;
+        self.interrupted_releases
+            .require_clear(&cache, self.account)?;
+        let cached = cache.try_order_owned(&cmd.client_order_id)?;
+        anyhow::ensure!(
+            cache.client_id(&cmd.client_order_id) == Some(&self.id)
+                && cached.trader_id() == self.trader
+                && cached.instrument_id() == cmd.instrument_id
+                && cached.strategy_id() == cmd.strategy_id
+                && cached.venue_order_id() == cmd.venue_order_id
+                && cached.has_pending_command(OrderStatus::PendingUpdate, cmd.command_id),
+            "bond modification differs from pending native request"
+        );
+        let economics = self.reported_bond_modify_economics(&cmd, &cached)?;
+        let native = cache
+            .try_account(&self.account)?
+            .last_event()
+            .context("missing native class wallet")?;
+        let positions = cache.positions(None, None, None, Some(&self.account), None);
+        anyhow::ensure!(
+            positions
+                .iter()
+                .all(|p| p.trader_id == self.trader && p.instrument_id == self.scope.instrument()),
+            "unscoped native class position"
+        );
+        let units: Decimal = positions.iter().map(|p| p.signed_qty).sum();
+        let sender = try_get_exec_event_sender().context("missing execution sender")?;
+        let client = self.client.clone();
+        let scope = self.scope.clone();
+        let owner = Arc::clone(&self.owner);
+        let ready = Arc::clone(&self.ready);
+        let account = self.account;
+        let id = self.id;
+
+        self.tasks.spawn(async move {
+            let _permit = permit;
+            let mut owner = owner.lock().await;
+            let outcome = async {
+                let cut = scope.reconcile(&client, &mut owner, account).await?;
+                cut.verify_evidence(&native)?;
+                anyhow::ensure!(
+                    cut.units == units && cut.balances == native.balances,
+                    "class inventory changed before modification"
+                );
+                let target =
+                    owner.retained_request(Some(cmd.client_order_id), cmd.venue_order_id)?;
+                let verified = scope.verified.refreshed(&client, &scope.book).await?;
+                let at = clock();
+                let terms = scope.book.resolve(cmd.instrument_id, at, at)?;
+                let original = owner
+                    .journal()
+                    .order(target)
+                    .context("missing working bond")?;
+                let revised = original.prepare_replacement(
+                    &cmd,
+                    &cached,
+                    &verified,
+                    terms,
+                    at,
+                    scope.max_age_ns,
+                )?;
+                verify_bond_replacement(
+                    &revised,
+                    &verified,
+                    terms,
+                    &economics,
+                    &cut.balances,
+                    units,
+                )?;
+
+                if revised.side() == OrderSide::Buy && revised.lots() > original.lots() {
+                    check_class_buy_capacity(&client, &revised, false).await?;
+                }
+
+                let observed = owner.recover(target).await?;
+                let original = owner
+                    .journal()
+                    .order(target)
+                    .context("missing original bond")?;
+                let report = reports::order_report(account, original, &observed)?;
+                crate::recovery::verify_order_report_identity(&cached, cmd.trader_id, &report)?;
+                owner.journal().verify_working_limits(&[target])?;
+                let active = owner.active_requests().await?;
+                anyhow::ensure!(
+                    ClassScope::working_intent(owner.journal(), &active)?.request_id() == target,
+                    "broker inventory changed before bond modification"
+                );
+                client
+                    .trading_status(&verified.manifest.mapping)
+                    .await?
+                    .require_exchange_order(revised.instruction())?;
+                cut.require_fresh(clock(), scope.max_age_ns)?;
+                let request = owner.replace_class_bond(target, revised).await?;
+                for update in retained_replacement_updates(owner.journal(), request, &cached)? {
+                    send(&sender, ExecutionEvent::Order(update))?;
+                }
+                publish_order(&client, &mut owner, &scope, account, id, request, &sender).await
+            }
+            .await;
+
+            if let Err(modify_error) = outcome {
+                if !owner.journal().proves_not_dispatched(cmd.command_id) {
+                    ready.store(false, Ordering::Release);
+                } else if let Err(e) = dispatch.deny(owner.journal(), None, &sender) {
+                    ready.store(false, Ordering::Release);
+                    log::warn!("T-Bank modification denial delivery failed: {e:#}");
+                }
+                log::warn!("T-Bank bond modification needs reconciliation: {modify_error:#}");
+            }
+        })?;
+        Ok(())
+    }
+
     fn schedule_cancels(
         &self,
         commands: Vec<CancelOrder>,
@@ -1358,7 +1554,7 @@ impl ClassExecutionClient {
                 let mut owner = owner.lock().await;
                 let requests = match action {
                     ClassOrderAction::Query(query) => {
-                        let request = owner.retained_request(Some(query.0), query.1)?;
+                        let request = owner.journal().current_query_request(query.0, query.1)?;
                         drop(query);
                         anyhow::ensure!(
                             owner
@@ -1464,28 +1660,8 @@ async fn prepare(
     if order.side() == OrderSide::Sell {
         anyhow::ensure!(cut.units >= units, "class sale exceeds confirmed holdings");
     } else {
-        let raw = client
-            .post(
-                "SandboxService",
-                "GetSandboxMaxLots",
-                json!({
-                    "accountId": order.account(), "instrumentId": order.uid(),
-                }),
-            )
-            .await?;
         let future = verified.manifest.family == InstrumentFamily::Future;
-        let key = if future {
-            "buyMarginLimits"
-        } else {
-            "buyLimits"
-        };
-        anyhow::ensure!(
-            raw["currency"]
-                .as_str()
-                .is_some_and(|code| code.eq_ignore_ascii_case("RUB"))
-                && integer(&raw[key]["buyMaxLots"])? >= order.lots(),
-            "broker buy capacity insufficient"
-        );
+        check_class_buy_capacity(client, &order, future).await?;
         let available = cut
             .balances
             .iter()
@@ -1515,6 +1691,73 @@ async fn prepare(
         );
     }
     Ok(order)
+}
+
+async fn check_class_buy_capacity(
+    client: &TBankClient,
+    order: &PreparedOrder,
+    future: bool,
+) -> anyhow::Result<()> {
+    let raw = client
+        .post(
+            "SandboxService",
+            "GetSandboxMaxLots",
+            json!({
+                "accountId": order.account(), "instrumentId": order.uid(),
+            }),
+        )
+        .await?;
+    let key = if future {
+        "buyMarginLimits"
+    } else {
+        "buyLimits"
+    };
+    anyhow::ensure!(
+        raw["currency"]
+            .as_str()
+            .is_some_and(|code| code.eq_ignore_ascii_case("RUB"))
+            && integer(&raw[key]["buyMaxLots"])? >= order.lots(),
+        "broker buy capacity insufficient"
+    );
+    Ok(())
+}
+
+fn verify_bond_replacement(
+    revised: &PreparedOrder,
+    verified: &VerifiedInstrument,
+    terms: &DatedTerms,
+    admitted: &BondOrderEconomics,
+    balances: &[AccountBalance],
+    units: Decimal,
+) -> anyhow::Result<()> {
+    let [wallet] = balances else {
+        anyhow::bail!("expected one bond wallet");
+    };
+    let quantity = Decimal::from(revised.native_units(revised.lots())?);
+    let current = bond_economics(
+        verified,
+        terms,
+        revised.side(),
+        quantity,
+        revised
+            .native_price()
+            .context("missing replacement limit")?,
+    )?;
+    // Class reconciliation already attributed the sole block to this request.
+    let available = if revised.side() == OrderSide::Buy {
+        wallet.total
+    } else {
+        wallet.free
+    };
+    anyhow::ensure!(
+        &current == admitted
+            && wallet.currency == Currency::RUB()
+            && available.as_decimal()
+                >= Decimal::try_from_i128_with_scale(current.cash_required.amount_nanos, 9)?
+            && units >= current.title_required,
+        "bond terms changed or replacement exceeds cash or title"
+    );
+    Ok(())
 }
 
 fn purchase_requirement(
@@ -1700,6 +1943,56 @@ fn send(sender: &EventSender<ExecutionEvent>, event: ExecutionEvent) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn bond_modification_reuses_only_verified_cash_and_checks_title_and_accrual() {
+        use nautilus_model::types::Money;
+
+        use crate::orders::tests::bond_fixture;
+
+        let (verified, terms) = bond_fixture();
+        let qty = Decimal::from(2);
+        let price = Decimal::from(100);
+        let wallet = |total, locked| {
+            let rub =
+                |units| Money::from_decimal_exact(Decimal::from(units), Currency::RUB()).unwrap();
+            AccountBalance::new(rub(total), rub(locked), rub(total - locked))
+        };
+
+        for side in [OrderSide::Buy, OrderSide::Sell] {
+            let revised = PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("bond"),
+                &verified,
+                &terms,
+                side,
+                OrderInstruction::LimitDay,
+                qty,
+                Some(price),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            let admitted = bond_economics(&verified, &terms, side, qty, price).unwrap();
+            let check = |reference: &VerifiedInstrument, balance, units| {
+                verify_bond_replacement(&revised, reference, &terms, &admitted, &[balance], units)
+            };
+            check(&verified, wallet(2006, 1000), qty).unwrap();
+            let mut changed = verified.clone();
+            changed.source["instrument"]["aciValue"]["nano"] = json!(1);
+            assert!(check(&changed, wallet(5000, 0), qty).is_err());
+
+            if side == OrderSide::Buy {
+                // Clean 2000, accrued 4, commission 1.002.
+                assert!(check(&verified, wallet(2005, 1000), qty).is_err());
+                check(&verified, wallet(2006, 1000), Decimal::ZERO).unwrap();
+            } else {
+                assert!(check(&verified, wallet(2006, 0), Decimal::ONE).is_err());
+                assert!(check(&verified, wallet(2006, 2005), qty).is_err());
+            }
+        }
+    }
 
     #[rstest::rstest]
     fn only_identical_probes_share_a_pending_class_read() {
@@ -1968,7 +2261,14 @@ mod tests {
                 .add_order(order.clone(), None, Some(client), false)
                 .unwrap();
             let verify = |client, report| {
-                verify_class_working_orders(&cache, order.trader_id(), client, account, &[report])
+                verify_class_working_orders(
+                    &cache,
+                    order.trader_id(),
+                    client,
+                    account,
+                    &[report],
+                    None,
+                )
             };
             verify(client, report.clone()).unwrap();
             assert!(verify(ClientId::from("OTHER"), report.clone()).is_err());

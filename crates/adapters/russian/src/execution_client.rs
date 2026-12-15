@@ -210,6 +210,50 @@ pub(crate) fn retained_replacement_updates(
     Ok(updates)
 }
 
+pub(crate) fn confirmed_updates(
+    journal: &OrderJournal,
+    order: &OrderAny,
+    report: &OrderStatusReport,
+    trader: TraderId,
+) -> anyhow::Result<Vec<OrderUpdated>> {
+    let request = journal
+        .request_for_client(order.client_order_id())
+        .context("missing retained replacement identity")?;
+    anyhow::ensure!(
+        order.trader_id() == trader
+            && order.account_id() == Some(report.account_id)
+            && journal.request_for_venue(report.venue_order_id.as_str()) == Some(request)
+            && journal.unconfirmed_replacement().is_none(),
+        "replacement report is outside confirmed journal scope"
+    );
+    retained_replacement_updates(journal, request, order)?
+        .into_iter()
+        .map(|event| {
+            let OrderEventAny::Updated(update) = event else {
+                anyhow::bail!("unexpected replacement event");
+            };
+            Ok(update)
+        })
+        .collect()
+}
+
+pub(crate) fn single_modification(cmd: &BatchModifyOrders) -> anyhow::Result<&ModifyOrder> {
+    let [change] = cmd.modifies.as_slice() else {
+        anyhow::bail!("T-Bank replacement requires one working order");
+    };
+    anyhow::ensure!(
+        cmd.trader_id == change.trader_id
+            && cmd.strategy_id == change.strategy_id
+            && cmd.instrument_id == change.instrument_id
+            && cmd.client_id == change.client_id
+            && cmd.command_id != change.command_id
+            && cmd.ts_init == change.ts_init
+            && cmd.params.is_none(),
+        "invalid T-Bank replacement envelope"
+    );
+    Ok(change)
+}
+
 /// Read-only sandbox reconciliation configuration; the journal must already exist.
 #[derive(Clone, Debug)]
 pub struct TBankReconciliationConfig {
@@ -1748,19 +1792,7 @@ impl ExecutionClient for TBankReconciliationClient {
             .run(cmd.modifies.iter().map(Request::from), |dispatch| {
                 // Each replacement requires a fresh check of the peer orders. Never
                 // dispatch a prefix when the envelope cannot be admitted.
-                let [change] = cmd.modifies.as_slice() else {
-                    anyhow::bail!("T-Bank cash replacement requires one working order");
-                };
-                anyhow::ensure!(
-                    cmd.trader_id == change.trader_id
-                        && cmd.strategy_id == change.strategy_id
-                        && cmd.instrument_id == change.instrument_id
-                        && cmd.client_id == change.client_id
-                        && cmd.command_id != change.command_id
-                        && cmd.ts_init == change.ts_init
-                        && cmd.params.is_none(),
-                    "invalid T-Bank replacement envelope"
-                );
+                let change = single_modification(&cmd)?;
                 self.schedule_modification(change.clone(), dispatch)
             })
     }
@@ -2134,7 +2166,6 @@ impl ExecutionClient for TBankReconciliationClient {
 
         if let Some(mode) = &self.sandbox {
             let cache = mode.cache.try_borrow()?;
-            let mut updates = Vec::new();
 
             for id in inner.journal().requests() {
                 if inner.journal().replacement_target(id).is_none() {
@@ -2155,18 +2186,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     "replacement recovery account mismatch"
                 );
 
-                updates.extend(retained_replacement_updates(inner.journal(), id, &cached)?);
-            }
-
-            if !updates.is_empty() {
-                let sender =
-                    try_get_exec_event_sender().context("execution event sender unavailable")?;
-
-                for update in updates {
-                    sender
-                        .send(ExecutionEvent::Order(update))
-                        .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
-                }
+                retained_replacement_updates(inner.journal(), id, &cached)?;
             }
         }
         facts.sort_by_cached_key(|fact| {
@@ -2182,6 +2202,18 @@ impl ExecutionClient for TBankReconciliationClient {
             option_deliveries: Vec::new(),
         }))
     }
+    fn retained_order_updates(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Vec<OrderUpdated>> {
+        let mode = self
+            .sandbox
+            .as_ref()
+            .context("missing native replacement scope")?;
+        confirmed_updates(self.inner.try_lock()?.journal(), order, report, mode.trader)
+    }
+
     fn retained_release_submission(
         &self,
         report: &OrderStatusReport,

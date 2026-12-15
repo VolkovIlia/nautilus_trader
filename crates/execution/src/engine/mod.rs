@@ -183,6 +183,68 @@ impl Debug for ExecutionEngine {
     }
 }
 
+// Verify every link on a copy. No update reaches the cache until all
+// reports and execution quantities in this recovery pass agree.
+fn project_retained_updates(
+    cache: &Cache,
+    order: &OrderAny,
+    report: &OrderStatusReport,
+    updates: &[OrderUpdated],
+) -> anyhow::Result<OrderAny> {
+    let id = order.client_order_id();
+    let mut projected = order.clone();
+    let mut venues: HashSet<_> = order.venue_order_ids().into_iter().copied().collect();
+    venues.extend(order.venue_order_id());
+    let mut event_ids: HashSet<_> = order
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Updated(prior) => Some(prior.event_id),
+            _ => None,
+        })
+        .collect();
+
+    for update in updates {
+        let next = update
+            .venue_order_id
+            .ok_or_else(|| anyhow::anyhow!("missing replacement venue for {id}"))?;
+        anyhow::ensure!(
+            update.reconciliation
+                && update.trader_id == order.trader_id()
+                && update.strategy_id == order.strategy_id()
+                && update.instrument_id == order.instrument_id()
+                && update.client_order_id == id
+                && update.account_id == order.account_id()
+                && update.quantity.non_zero()
+                && update.price.is_some()
+                && update.trigger_price.is_none()
+                && update.protection_price.is_none()
+                && update.is_quote_quantity == order.is_quote_quantity()
+                && update.ts_event >= projected.ts_last()
+                && update.ts_event <= report.ts_init
+                && update.ts_event <= update.ts_init
+                && venues.insert(next)
+                && cache
+                    .client_order_id(&next)
+                    .is_none_or(|owner| *owner == id)
+                && event_ids.insert(update.event_id),
+            "invalid retained replacement for {id}"
+        );
+        projected.apply(OrderEventAny::Updated(*update))?;
+        anyhow::ensure!(
+            projected.status() == OrderStatus::Accepted,
+            "unresolved retained replacement for {id}"
+        );
+    }
+    anyhow::ensure!(
+        projected.venue_order_id() == Some(report.venue_order_id)
+            && projected.price() == report.price
+            && projected.quantity() == report.quantity,
+        "incomplete retained replacement chain for {id}"
+    );
+    Ok(projected)
+}
+
 fn fill_affects_quantity(apply_position: bool, restatement: bool) -> bool {
     apply_position && !restatement
 }
@@ -1297,7 +1359,8 @@ impl ExecutionEngine {
     /// Recover missing venue acceptance for explicitly owned submitted orders.
     /// A locally released order first requires its original journaled submission.
     /// Order reports and executions must describe the same broker cut.
-    /// No new orders, inferred fills, or order amendments are admitted here.
+    /// A changed venue ID requires a confirmed replacement chain from the client.
+    /// No new orders or inferred fills are admitted here.
     ///
     /// # Errors
     /// Returns an error if it encounters inconsistent order identity, cumulative quantity, source
@@ -1365,6 +1428,37 @@ impl ExecutionEngine {
                     restored = order.cloned();
                     restored.apply(event.clone())?;
                     planned.push((id, event, OrderStatus::Submitted));
+                    &restored
+                } else if let Some(venue) = order.venue_order_id()
+                    && venue != report.venue_order_id
+                {
+                    anyhow::ensure!(
+                        cache.client_id(&id) == Some(&client_id)
+                            && client.account_id == report.account_id
+                            && client.handles_order_venue(report.instrument_id.venue)
+                            && order.account_id() == Some(report.account_id)
+                            && order.instrument_id() == report.instrument_id
+                            && order.order_type() == OrderType::Limit
+                            && order.filled_qty().is_zero()
+                            && matches!(
+                                order.status(),
+                                OrderStatus::Accepted | OrderStatus::PendingUpdate
+                            ),
+                        "invalid retained replacement target {id}"
+                    );
+                    let updates = client.client.retained_order_updates(&order, report)?;
+                    restored = project_retained_updates(&cache, &order, report, &updates)?;
+                    for update in updates {
+                        if let Some(alias) = update.venue_order_id
+                            && alias != report.venue_order_id
+                        {
+                            anyhow::ensure!(
+                                by_venue.insert(alias),
+                                "duplicate retained replacement venue"
+                            );
+                        }
+                        planned.push((id, OrderEventAny::Updated(update), OrderStatus::Accepted));
+                    }
                     &restored
                 } else {
                     &*order
@@ -9458,6 +9552,101 @@ mod tests {
             engine.cache.borrow().order(&order_id).unwrap().filled_qty(),
             Quantity::from(40)
         );
+    }
+
+    #[rstest]
+    fn retained_replacements_require_a_complete_owned_sequence() {
+        let (_, instrument, _) = nack_engine();
+        let cache = Cache::default();
+        let account = AccountId::from("SIM-001");
+        let id = ClientOrderId::from("O-RECOVERY-AMEND");
+        let old = VenueOrderId::from("V0");
+        let final_id = VenueOrderId::from("V2");
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(100))
+            .price(Price::from("1.00000"))
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(&order, account, old))
+            .unwrap();
+        let at = order.ts_last();
+        let update = |venue, quantity| {
+            OrderUpdated::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument.id(),
+                id,
+                quantity,
+                UUID4::new(),
+                at,
+                at,
+                true,
+                Some(venue),
+                Some(account),
+                order.price(),
+                None,
+                None,
+                false,
+            )
+        };
+        let first = update(VenueOrderId::from("V1"), Quantity::from(80));
+        let last = update(final_id, Quantity::from(60));
+        let report = OrderStatusReport::new(
+            account,
+            instrument.id(),
+            Some(id),
+            final_id,
+            Some(order.order_side()),
+            order.order_type(),
+            order.time_in_force(),
+            OrderStatus::Accepted,
+            last.quantity,
+            Quantity::from(0),
+            at,
+            at,
+            at,
+            None,
+        )
+        .with_price(Price::from("1.00000"));
+        let project =
+            |updates: &[OrderUpdated]| project_retained_updates(&cache, &order, &report, updates);
+        assert!(project(&[]).is_err());
+        assert!(project(std::slice::from_ref(&first)).is_err());
+        for invalid in [
+            OrderUpdated {
+                account_id: Some(AccountId::from("SIM-002")),
+                ..last
+            },
+            OrderUpdated {
+                venue_order_id: Some(old),
+                ..last
+            },
+            OrderUpdated {
+                reconciliation: false,
+                ..last
+            },
+            OrderUpdated {
+                event_id: first.event_id,
+                ..last
+            },
+            OrderUpdated {
+                quantity: Quantity::from(61),
+                ..last
+            },
+        ] {
+            assert!(project(&[first, invalid]).is_err());
+        }
+        let projected = project(&[first, last]).unwrap();
+        assert_eq!(projected.quantity(), Quantity::from(60));
+        assert_eq!(projected.venue_order_id(), Some(final_id));
+        assert_eq!(order.venue_order_id(), Some(old));
+        assert_eq!(order.quantity(), Quantity::from(100));
     }
 
     #[rstest]

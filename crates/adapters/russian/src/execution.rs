@@ -1874,6 +1874,38 @@ impl SandboxOrderClient {
             estimate.as_ref(),
         )?;
         admit()?;
+        self.dispatch_replacement(target, revised, body).await
+    }
+
+    pub(crate) async fn replace_class_bond(
+        &mut self,
+        target: UUID4,
+        revised: PreparedOrder,
+    ) -> anyhow::Result<UUID4> {
+        anyhow::ensure!(
+            self.environment() == Environment::Sandbox
+                && self.class_terms.is_some()
+                && revised.production_bond_nominal().is_none(),
+            "replacement requires a scoped sandbox owner"
+        );
+        let original = self
+            .journal
+            .order(target)
+            .context("missing original class order")?;
+        let observed = self
+            .journal
+            .latest(target)
+            .context("missing original observation")?;
+        let body = revised.replace_body(original, &observed.venue_order_id)?;
+        self.dispatch_replacement(target, revised, body).await
+    }
+
+    async fn dispatch_replacement(
+        &mut self,
+        target: UUID4,
+        revised: PreparedOrder,
+        body: serde_json::Value,
+    ) -> anyhow::Result<UUID4> {
         self.journal.admit_replace(target, revised)?;
         // The reply can be lost after the mutation. Recovery reads both retained
         // identities and never repeats this RPC.

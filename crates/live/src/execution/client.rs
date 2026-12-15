@@ -52,7 +52,7 @@ use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     accounts::AccountAny,
     enums::{LiquiditySide, OmsType},
-    events::{AccountState, OrderSubmitted},
+    events::{AccountState, OrderSubmitted, OrderUpdated},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
     },
@@ -555,6 +555,16 @@ impl ExecutionClient for LiveExecutionClient {
             client.generate_retained_execution_recovery().await
         })
         .await
+    }
+
+    fn retained_order_updates(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Vec<OrderUpdated>> {
+        self.client
+            .try_borrow()?
+            .retained_order_updates(order, report)
     }
 
     fn retained_release_submission(

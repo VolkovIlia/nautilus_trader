@@ -512,8 +512,19 @@ For a bond, keep the strategy price in percent of nominal. RiskEngine
 checks the entire revised dirty consideration against the monetary limit
 and checks cash or title. Execution verifies the current nominal, accrued
 interest and dated terms again. The replacement request carries points.
-Recovery requests currency and requires an exact clean RUB price per
-security. A mismatched price leaves the replacement unresolved.
+Production recovery requests currency and requires an exact clean RUB
+price per security. A mismatched price leaves the replacement unresolved.
+
+The single-instrument sandbox client supports one unfilled DAY limit
+on a RUB bond. It verifies the current nominal, lot size, accrued interest,
+settlement currency and dated terms. The sole confirmed reservation can be
+reused. A larger purchase also requires broker buy capacity for the entire
+revised quantity. A sale requires sufficient holdings and free cash for
+the fee. A changed price must move away from the market. The sandbox
+queries the successor in points and validates the exact price against
+the retained intent. A queued status query may follow a confirmed prior
+venue ID for the same native order. Modification and cancellation still
+require the current identity.
 
 When other cash limits are working, change one order at a time after
 the reported balance has caught up. The full revised purchase including
@@ -529,12 +540,22 @@ its own request UUID and venue ID. Recovery checks the superseded order
 for cancellation without fills and the successor for matching price and
 lots. It applies the missing native updates in order, starting at the
 cached venue ID. An unknown outcome blocks new admission. A restart
-never resends the replacement. Repeated resizing has local tests for both
-account scopes and still needs broker confirmation.
+never resends the replacement. The execution client supplies journaled
+updates to ExecutionEngine through `retained_order_updates`. The engine
+validates each update on a copy and checks all reports and execution
+quantities before applying the missing events. A client with no journal
+evidence cannot change the cached venue identity during startup.
 
-The T-Bank cash client accepts a single change in a batch under the same
-conditions as an individual replacement. Larger batches are refused before
-dispatch. The separate class client requires cancellation and resubmission.
+In the sandbox, an OFZ 26238 buy was repriced and resized from one to two
+lots, reduced to one lot at the revised price, then repriced and increased
+to two lots. A restart from the original cache and a journal ending at the
+third replacement intent recovered all three updates in sequence.
+Production broker confirmation is still outstanding.
+
+The T-Bank cash and sandbox bond clients accept a single change in a batch
+under the same conditions as an individual replacement. Larger batches are
+refused before dispatch. Other instruments in the single-instrument class
+client require cancellation and resubmission.
 A local refusal produces `OrderModifyDenied` or `OrderCancelDenied` for each
 matching pending command. These events leave the original order in place.
 A queued duplicate or a retained broker request cannot be treated as an
@@ -560,7 +581,7 @@ The reservation covers the revised leaves and their fee ceiling. Prior fills
 keep their original accrued interest, commission and settlement. Unsettled
 sales still consume settled title. If a batch exceeds available cash or title,
 all its changes are denied and the original reservations retain priority.
-The class sandbox client still requires cancellation and resubmission.
+Partial-fill amendments and GTD changes are restricted to mixed replay.
 
 Use distinct order IDs for one instrument and one client per batch. For example,
 a Python strategy can reprice one limit and resize a second limit together.

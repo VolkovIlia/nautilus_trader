@@ -19,7 +19,8 @@ fn event_delay(at: UnixNanos, now: UnixNanos) -> anyhow::Result<Duration> {
     let delay = Duration::from_nanos(at.as_u64().saturating_sub(now.as_u64()));
     anyhow::ensure!(
         delay <= Duration::from_millis(250),
-        "broker event exceeds clock skew limit"
+        "broker event exceeds clock skew limit: lead={}ns, limit=250ms",
+        delay.as_nanos()
     );
     Ok(delay)
 }
@@ -232,7 +233,12 @@ mod tests {
             event_delay(UnixNanos::from(1_120_000_000_u64), now).unwrap(),
             Duration::from_millis(120)
         );
-        assert!(event_delay(UnixNanos::from(1_250_000_001_u64), now).is_err());
+        assert_eq!(
+            event_delay(UnixNanos::from(1_250_000_000_u64), now).unwrap(),
+            Duration::from_millis(250)
+        );
+        let excessive = event_delay(UnixNanos::from(1_250_000_001_u64), now).unwrap_err();
+        assert!(excessive.to_string().contains("lead=250000001ns"));
         assert!(event_delay(UnixNanos::from(u64::MAX), now).is_err());
     }
 

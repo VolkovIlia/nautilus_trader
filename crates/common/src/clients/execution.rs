@@ -24,7 +24,7 @@ use nautilus_core::{DurationNanos, Params, UnixNanos, time::get_atomic_clock_rea
 use nautilus_model::{
     accounts::AccountAny,
     enums::{LiquiditySide, OmsType},
-    events::{AccountState, OrderSubmitted},
+    events::{AccountState, OrderSubmitted, OrderUpdated},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
     },
@@ -546,6 +546,19 @@ pub trait ExecutionClient {
                 facts,
                 option_deliveries: Vec::new(),
             }))
+    }
+
+    /// Return missing confirmed venue replacements from the retained broker journal.
+    /// The engine checks the complete sequence before restoring the order.
+    ///
+    /// # Errors
+    /// Returns an error if the journal does not link the cached and reported venue IDs.
+    fn retained_order_updates(
+        &self,
+        _order: &OrderAny,
+        _report: &OrderStatusReport,
+    ) -> anyhow::Result<Vec<OrderUpdated>> {
+        Ok(Vec::new())
     }
 
     /// Returns the exact journaled submission caused by a local release.
