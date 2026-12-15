@@ -1132,8 +1132,11 @@ def test_sandbox_class_replay_checks_all_fills_and_aggregate_debit(
     """
     monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
     cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_class_live.py"))
-    (tmp_path / "manifest.json").write_text(json.dumps({"mapping": {"lot_size": 10}}))
-    (tmp_path / "scenario.json").write_text(json.dumps({"lots": 3}))
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"mapping": {"lot_size": 10}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "scenario.json").write_text(json.dumps({"lots": 3}), encoding="utf-8")
 
     fills = [
         {"venue_order": "venue", "trade": "one", "quantity": "10", "price": "10", "fee": "0.01"},
