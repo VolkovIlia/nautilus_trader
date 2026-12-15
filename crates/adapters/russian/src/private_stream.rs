@@ -15,7 +15,7 @@ use tonic::Streaming;
 
 use crate::{
     common::segment,
-    grpc::{StreamRpc, open_rpc_stream, timestamp},
+    grpc::{StreamRpc, open_rpc_stream, stream_init_time, timestamp},
     orders::{BrokerOrderStatus, OrderInstruction, PreparedOrder},
     tbank::Environment,
 };
@@ -454,7 +454,8 @@ impl PrivateTradeStream {
                         anyhow::anyhow!("private trade stream error: {:?}", status.code())
                     })?
                     .context("private trade stream ended before acknowledgement")?;
-                let received = get_atomic_clock_realtime().get_time_ns();
+                let received =
+                    stream_init_time(response.ping.as_ref().and_then(|ping| ping.time)).await?;
 
                 if response.ack.is_some() {
                     self.gate.accept(response, received)?;
@@ -500,10 +501,10 @@ impl PrivateTradeStream {
                     .map_err(|status| anyhow::anyhow!("private stream error: {:?}", status.code()))?
                     .context("private stream ended")?;
 
-                if let Some(batch) = self
-                    .gate
-                    .accept(response, get_atomic_clock_realtime().get_time_ns())?
-                {
+                let received =
+                    stream_init_time(response.ping.as_ref().and_then(|ping| ping.time)).await?;
+
+                if let Some(batch) = self.gate.accept(response, received)? {
                     return Ok::<_, anyhow::Error>(batch);
                 }
             }
@@ -971,7 +972,7 @@ impl PrivateOrderStream {
                     .context("private order heartbeat timeout")?
                     .map_err(|s| anyhow::anyhow!("private order stream error: {:?}", s.code()))?
                     .context("private order stream ended")?;
-                let received = get_atomic_clock_realtime().get_time_ns();
+                let received = stream_init_time(r.ping.as_ref().and_then(|ping| ping.time)).await?;
                 anyhow::ensure!(
                     usize::from(r.state.is_some())
                         + usize::from(r.ack.is_some())
@@ -1193,5 +1194,40 @@ mod tests {
             .encode_to_vec(),
             vec![0x0a, 1, b'a', 0x78, 0x88, 0x27]
         );
+    }
+
+    #[tokio::test]
+    async fn private_heartbeat_waits_for_local_time_and_rejects_excessive_lead() {
+        let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+        let ping_at = |ns: u64| wire::Ping {
+            time: Some(prost_types::Timestamp {
+                seconds: i64::try_from(ns / 1_000_000_000).unwrap(),
+                nanos: i32::try_from(ns % 1_000_000_000).unwrap(),
+            }),
+            stream_id: "trades".into(),
+        };
+        let mut orders = Gate::new("a".into());
+        orders.accept(ack(), now.into()).unwrap();
+        let mut trades = Gate::new("a".into());
+        let ping = ping_at(now + 5_000_000);
+        let received = stream_init_time(ping.time).await.unwrap();
+        assert!(received.as_u64() >= now + 5_000_000);
+        trades
+            .accept_first_heartbeat(ping, &orders, received)
+            .unwrap();
+        let future = ping_at(now + 60_000_000_000);
+        assert!(stream_init_time(future.time).await.is_err());
+        assert!(
+            trades
+                .accept(
+                    wire::Response {
+                        ping: Some(future),
+                        ..Default::default()
+                    },
+                    received
+                )
+                .is_err()
+        );
+        assert!(trades.failed);
     }
 }

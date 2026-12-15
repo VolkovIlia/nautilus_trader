@@ -19,7 +19,7 @@ use tonic::Streaming;
 
 use crate::{
     common::segment,
-    grpc::{StreamRpc, open_rpc_stream, timestamp},
+    grpc::{StreamRpc, open_rpc_stream, stream_init_time, timestamp},
     tbank::Environment,
 };
 
@@ -759,13 +759,15 @@ impl FinancialStream {
         loop {
             let observation = if let Some(stream) = &mut self.positions {
                 let response = receive(stream).await?;
-                self.gate
-                    .positions(response, get_atomic_clock_realtime().get_time_ns())?
+                let received =
+                    stream_init_time(response.ping.as_ref().and_then(|ping| ping.time)).await?;
+                self.gate.positions(response, received)?
             } else {
                 let response =
                     receive(self.portfolio.as_mut().context("portfolio stream absent")?).await?;
-                self.gate
-                    .portfolio(response, get_atomic_clock_realtime().get_time_ns())?
+                let received =
+                    stream_init_time(response.ping.as_ref().and_then(|ping| ping.time)).await?;
+                self.gate.portfolio(response, received)?
             };
 
             if let Some(observation) = observation {

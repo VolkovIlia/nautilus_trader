@@ -4,20 +4,23 @@
 
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 use anyhow::Context;
 use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_live::{SocketControl, SocketReconnectRequestOutcome as Outcome};
 use nautilus_model::identifiers::AccountId;
+use nautilus_network::{SocketState, SocketStateSink};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     execution::SandboxOrderClient,
     financial_stream::FinancialStream,
+    order_journal::FinancialSource,
     private_stream::{PrivateOrderStream, PrivateTradeStream},
     provider::VerifiedInstrument,
 };
@@ -25,41 +28,144 @@ use crate::{
 const MAX_PERSISTENCE_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Default)]
-struct HealthState {
-    active: AtomicBool,
-    reconciled: AtomicBool,
-    pending: AtomicUsize,
+enum Phase {
+    #[default]
+    Idle,
+    Active {
+        reconnect: CancellationToken,
+        reconciled: bool,
+    },
+    Closed,
 }
+
+#[derive(Debug, Default)]
+struct HealthState {
+    phase: Phase,
+    sink: Option<SocketStateSink>,
+    pending: usize,
+}
+
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PrivateHealth(Arc<HealthState>);
+pub(crate) struct PrivateHealth(Arc<Mutex<HealthState>>);
+
 impl PrivateHealth {
+    pub(crate) fn bind(
+        control: &SocketControl,
+        recoverable: bool,
+        startup: Arc<AtomicBool>,
+    ) -> Self {
+        let health = Self(Arc::new(Mutex::new(HealthState {
+            sink: Some(control.sink()),
+            ..Default::default()
+        })));
+        let weak = Arc::downgrade(&health.0);
+        control.register(move || {
+            let Some(state) = weak.upgrade() else {
+                return Outcome::Closed;
+            };
+            let mut state = state.lock().unwrap();
+
+            if matches!(state.phase, Phase::Closed) {
+                return Outcome::Closed;
+            }
+
+            // Financial session IDs are pinned until a full client restart.
+            if !recoverable {
+                return Outcome::Unsupported;
+            }
+
+            let Phase::Active {
+                reconnect,
+                reconciled: true,
+            } = &state.phase
+            else {
+                return Outcome::AlreadyReconnecting;
+            };
+
+            if !startup.load(Ordering::Acquire) || state.pending != 0 {
+                return Outcome::Unsupported;
+            }
+
+            // Fence admission before waking the reader. Its lease must not
+            // publish the same disconnect a second time.
+            let wake = reconnect.clone();
+            state.phase = Phase::Idle;
+
+            if let Some(sink) = &state.sink {
+                sink.publish(SocketState::Disconnected);
+            }
+            drop(state);
+            wake.cancel();
+            Outcome::Accepted
+        });
+        health
+    }
+
     pub(crate) fn is_active(&self) -> bool {
-        self.0.active.load(Ordering::Acquire)
+        matches!(self.0.lock().unwrap().phase, Phase::Active { .. })
     }
 
     pub(crate) fn is_healthy(&self) -> bool {
-        self.is_active()
-            && self.0.reconciled.load(Ordering::Acquire)
-            && self.0.pending.load(Ordering::Acquire) == 0
-    }
-    pub(crate) fn clear(&self) {
-        self.0.active.store(false, Ordering::Release);
-        self.0.reconciled.store(false, Ordering::Release);
+        let state = self.0.lock().unwrap();
+        matches!(
+            state.phase,
+            Phase::Active {
+                reconciled: true,
+                ..
+            }
+        ) && state.pending == 0
     }
 
-    fn activate(&self, reconciled: bool) {
-        self.0.reconciled.store(reconciled, Ordering::Release);
-        self.0.active.store(true, Ordering::Release);
+    pub(crate) fn clear(&self) {
+        let old = std::mem::replace(&mut self.0.lock().unwrap().phase, Phase::Closed);
+
+        if let Phase::Active { reconnect, .. } = old {
+            reconnect.cancel();
+        }
     }
+
+    fn activate(&self, reconciled: bool) -> CancellationToken {
+        let reconnect = CancellationToken::new();
+        let mut state = self.0.lock().unwrap();
+
+        if matches!(state.phase, Phase::Closed) {
+            reconnect.cancel();
+            return reconnect;
+        }
+
+        state.phase = Phase::Active {
+            reconnect: reconnect.clone(),
+            reconciled,
+        };
+
+        if let Some(sink) = &state.sink {
+            sink.publish(SocketState::Connected);
+        }
+        reconnect
+    }
+
+    fn mark_reconciled(&self) -> anyhow::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        anyhow::ensure!(
+            state.pending == 0,
+            "private observations pending during reconciliation"
+        );
+        let Phase::Active { reconciled, .. } = &mut state.phase else {
+            anyhow::bail!("private streams ended during reconciliation");
+        };
+        *reconciled = true;
+        Ok(())
+    }
+
     fn pending(&self) -> Pending {
-        self.0.pending.fetch_add(1, Ordering::AcqRel);
+        self.0.lock().unwrap().pending += 1;
         Pending(self.clone())
     }
 }
 struct Pending(PrivateHealth);
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.0.0.pending.fetch_sub(1, Ordering::AcqRel);
+        self.0.0.lock().unwrap().pending -= 1;
     }
 }
 
@@ -68,7 +174,15 @@ impl Drop for Pending {
 struct Lease(PrivateHealth);
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.0.clear();
+        let mut state = self.0.0.lock().unwrap();
+
+        if matches!(state.phase, Phase::Active { .. }) {
+            state.phase = Phase::Idle;
+
+            if let Some(sink) = &state.sink {
+                sink.publish(SocketState::Disconnected);
+            }
+        }
     }
 }
 
@@ -81,7 +195,7 @@ pub(crate) fn supervise(
     cancel: CancellationToken,
     reconciled: bool,
 ) -> impl Future<Output = ()> + Send {
-    health.activate(reconciled);
+    let reconnect = health.activate(reconciled);
     let lease = Lease(health.clone());
     async move {
         let _lease = lease;
@@ -125,6 +239,7 @@ pub(crate) fn supervise(
         let result = tokio::select! {
             biased;
             ()=cancel.cancelled()=>return,
+            ()=reconnect.cancelled()=>return,
             result=trade_reader=>result,
             result=order_reader=>result,
             result=financial_reader=>result,
@@ -172,7 +287,7 @@ impl RestPrivateRecovery {
             };
 
             if let Err(e) = result {
-                log::warn!("T-Bank sandbox private reconnection deferred: {e:#}");
+                log::warn!("T-Bank private reconnection deferred: {e:#}");
             }
         }
     }
@@ -198,8 +313,8 @@ impl RestPrivateRecovery {
             () = &mut reader => anyhow::bail!("new private streams ended during REST reconciliation"),
             result = self.verify_inventory() => result?,
         }
-        self.health.0.reconciled.store(true, Ordering::Release);
-        log::info!("Restored T-Bank sandbox private streams after REST reconciliation");
+        self.health.mark_reconciled()?;
+        log::info!("Restored T-Bank private streams after REST reconciliation");
         reader.await;
         Ok(())
     }
@@ -250,6 +365,7 @@ impl RestPrivateRecovery {
             self.max_age,
             self.max_age,
         )?;
+        FinancialSource::Rest.verify_inventory(owner.journal(), &after, true)?;
         owner.journal().verify_private_recovery_inventory()?;
         Ok(())
     }
@@ -287,5 +403,88 @@ mod tests {
         assert!(health.is_healthy());
         drop(lease);
         assert!(!health.is_healthy());
+    }
+
+    #[rstest::rstest]
+    fn private_socket_fences_admission_until_reconciled() {
+        use nautilus_common::{
+            live::set_system_event_sender,
+            messages::{SystemEvent, system::SocketState as State},
+        };
+        use nautilus_live::SocketReconnectRegistry;
+        use nautilus_model::identifiers::ClientId;
+
+        std::thread::spawn(|| {
+            let client = ClientId::from("TBANK");
+            let registry = SocketReconnectRegistry::default();
+            let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+            set_system_event_sender(sender);
+            let control = registry.scope(|| SocketControl::new(client, None, "tbank-private"));
+            let startup = Arc::new(AtomicBool::new(false));
+            let health = PrivateHealth::bind(&control, true, startup.clone());
+            let handle = registry.handle(client, "tbank-private".into()).unwrap();
+            let first = health.activate(true);
+            let lease = Lease(health.clone());
+            assert_eq!(handle.request_reconnect(), Outcome::Unsupported);
+            startup.store(true, Ordering::Release);
+            let pending = health.pending();
+            assert_eq!(handle.request_reconnect(), Outcome::Unsupported);
+            assert!(!first.is_cancelled());
+            drop(pending);
+            assert_eq!(handle.request_reconnect(), Outcome::Accepted);
+            assert!(!health.is_active());
+            assert!(!health.is_healthy());
+            assert!(first.is_cancelled());
+            drop(lease);
+            assert_eq!(handle.request_reconnect(), Outcome::AlreadyReconnecting);
+
+            let second = health.activate(false);
+            let lease = Lease(health.clone());
+            assert!(health.is_active());
+            assert!(!health.is_healthy());
+            assert_eq!(handle.request_reconnect(), Outcome::AlreadyReconnecting);
+            let pending = health.pending();
+            assert!(health.mark_reconciled().is_err());
+            drop(pending);
+            assert!(!health.is_healthy());
+            health.mark_reconciled().unwrap();
+            assert!(health.is_healthy());
+            assert!(!second.is_cancelled());
+            drop(lease);
+            assert!(!health.is_healthy());
+            assert!(health.mark_reconciled().is_err());
+
+            health.clear();
+            control.deregister();
+            assert!(registry.handle(client, "tbank-private".into()).is_none());
+            assert!(health.activate(true).is_cancelled());
+            let pinned = PrivateHealth::bind(&control, false, startup);
+            let token = pinned.activate(true);
+            let lease = Lease(pinned.clone());
+            let current = registry.handle(client, "tbank-private".into()).unwrap();
+            assert_eq!(handle.request_reconnect(), Outcome::Closed);
+            assert_eq!(current.request_reconnect(), Outcome::Unsupported);
+            assert!(!token.is_cancelled());
+            pinned.clear();
+            assert!(token.is_cancelled());
+            drop(lease);
+            assert_eq!(current.request_reconnect(), Outcome::Closed);
+
+            for state in [
+                State::Connected,
+                State::Disconnected,
+                State::Connected,
+                State::Disconnected,
+                State::Connected,
+            ] {
+                let SystemEvent::SocketState(event) = events.try_recv().unwrap();
+                assert_eq!(event.client_id, client);
+                assert_eq!(event.endpoint.as_str(), "tbank-private");
+                assert_eq!(event.state, state);
+            }
+            assert!(events.try_recv().is_err());
+        })
+        .join()
+        .unwrap();
     }
 }

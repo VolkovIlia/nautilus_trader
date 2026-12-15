@@ -657,11 +657,34 @@ the normal retry limits and candle overlap checks. Duplicate requests
 coalesce during recovery. Anonymous trades require explicit history repair
 and resubscription. A socket event cannot confirm an order outcome.
 
+### Private execution streams
+
+For T-Bank execution clients with private readers, subscribe to
+`tbank-private` on the execution client ID. The endpoint groups orders,
+trades and any required financial streams. The loss of any reader
+invalidates the group. A deliberate client shutdown releases the handle
+without publishing a transport failure.
+
+When REST supplies the financial baseline, a strategy can call
+`self.reconnect_socket(event.client_id, event.endpoint)` after startup
+reconciliation. An accepted request immediately suspends order admission.
+The supervisor reopens both streams together after the normal retry delay.
+A connected event reports transport availability. Order admission also
+requires successful reconciliation of the broker inventory and journal
+and completion of pending private writes. During startup and while a write
+is pending, manual requests are unsupported. Duplicate requests during
+recovery leave the current attempt in place.
+
+When the financial baseline is bound to positions and portfolio stream
+sessions, replacing only the order and trade readers is unsupported.
+Restart the client and reconcile all four streams together. REST-only
+clients without private readers do not register this endpoint.
+
 ## Exchange sessions
 
-Trade, index and status streams, REST last prices, REST order books and
-streaming depth snapshots wait up to 250 ms for the local clock to reach
-the exchange timestamp. They preserve exchange time and record local initialization
+Trade, index and status streams, REST last prices, REST order books,
+streaming depth snapshots and private stream heartbeats wait up to 250 ms
+for the local clock to reach the broker timestamp. They preserve exchange time and record local initialization
 after the wait. Larger leads fail the request or stream. Cancel replies use
 the same time bound before recording the acknowledgement. An uncertain
 reply requires a status query on the original order.

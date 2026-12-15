@@ -13,7 +13,7 @@ use prost::Message;
 use tonic::Streaming;
 
 use crate::{
-    grpc::{Quotation, decimal, market_init_time, open_stream, timestamp},
+    grpc::{Quotation, decimal, open_stream, stream_init_time, timestamp},
     market::{MarketLastPrice, MarketMapping},
     tbank::{Environment, TBankClient},
 };
@@ -270,7 +270,7 @@ impl SnapshotStream {
                 .context("snapshot stream closed")?;
             self.deadline = tokio::time::Instant::now() + Self::IDLE;
 
-            let init = market_init_time(
+            let init = stream_init_time(
                 frame
                     .status
                     .as_ref()

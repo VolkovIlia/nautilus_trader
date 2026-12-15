@@ -34,7 +34,7 @@ use nautilus_common::{
 use nautilus_core::{
     Params, UUID4, UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime,
 };
-use nautilus_live::task::TaskGroup;
+use nautilus_live::{SocketControl, task::TaskGroup};
 use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, ContingencyType, OmsType, OrderSide, OrderStatus},
@@ -472,6 +472,7 @@ impl TBankReconciliationClient {
             "explicit instrument manifests required"
         );
         self.sandbox = Some(SandboxMode {
+            control: SocketControl::new(self.id, None, "tbank-private"),
             trader,
             cache,
             clock,
@@ -479,6 +480,14 @@ impl TBankReconciliationClient {
             max_age_ns: config.max_age_ns,
         });
         Ok(self)
+    }
+
+    fn close_private_streams(&self) {
+        self.private_health.borrow().clear();
+
+        if let Some(mode) = &self.sandbox {
+            mode.control.deregister();
+        }
     }
 
     fn cancel_recovery_timer(&mut self) {
@@ -1209,7 +1218,7 @@ impl ExecutionClient for TBankReconciliationClient {
         self.connected = false;
         self.cancel_recovery_timer();
         self.startup_verified.store(false, Ordering::Release);
-        self.private_health.borrow().clear();
+        self.close_private_streams();
         self.financial_source = None;
         self.opening_account = None;
         self.private_tasks.abort();
@@ -1228,7 +1237,7 @@ impl ExecutionClient for TBankReconciliationClient {
             "disconnect before opening a new private generation"
         );
         self.startup_verified.store(false, Ordering::Release);
-        self.private_health.borrow().clear();
+        self.close_private_streams();
 
         if !self.tasks.is_open() {
             self.tasks
@@ -1272,11 +1281,11 @@ impl ExecutionClient for TBankReconciliationClient {
                     owner.financial_stream(false)
                 )?
             };
-            orders.acknowledge().await.inspect_err(|_| {
-                log::warn!("T-Bank sandbox OrderStateStream acknowledgement failed");
+            orders.acknowledge().await.inspect_err(|e| {
+                log::warn!("T-Bank OrderStateStream acknowledgement failed: {e:#}");
             })?;
-            trades.acknowledge(&orders).await.inspect_err(|_| {
-                log::warn!("T-Bank sandbox TradesStream handshake failed");
+            trades.acknowledge(&orders).await.inspect_err(|e| {
+                log::warn!("T-Bank TradesStream handshake failed: {e:#}");
             })?;
 
             let (initial_positions, initial_portfolio) =
@@ -1316,10 +1325,14 @@ impl ExecutionClient for TBankReconciliationClient {
             };
             // Do not reuse health across generations: a delayed old task drop
             // must never clear a new generation.
-            *self.private_health.borrow_mut() = crate::private_supervisor::PrivateHealth::default();
+            *self.private_health.borrow_mut() = crate::private_supervisor::PrivateHealth::bind(
+                &mode.control,
+                matches!(financial_source, FinancialSource::Rest),
+                self.startup_verified.clone(),
+            );
             let private_cancel = self.private_tasks.cancellation_token();
 
-            if matches!(financial_source, FinancialSource::Rest) {
+            let spawned = if matches!(financial_source, FinancialSource::Rest) {
                 let recovery = crate::private_supervisor::RestPrivateRecovery {
                     owner: Arc::clone(&self.inner),
                     health: self.private_health.borrow().clone(),
@@ -1330,7 +1343,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     max_pages: self.max_pages,
                 };
                 self.private_tasks
-                    .spawn_named("tbank-private-supervisor", recovery.run(trades, orders))?;
+                    .spawn_named("tbank-private-supervisor", recovery.run(trades, orders))
             } else {
                 self.private_tasks.spawn_named(
                     "tbank-private-supervisor",
@@ -1343,7 +1356,12 @@ impl ExecutionClient for TBankReconciliationClient {
                         private_cancel,
                         true,
                     ),
-                )?;
+                )
+            };
+
+            if let Err(e) = spawned {
+                self.close_private_streams();
+                return Err(e.into());
             }
             let reconciled = async {
                 let mut owner = self.inner.lock().await;
@@ -1476,7 +1494,7 @@ impl ExecutionClient for TBankReconciliationClient {
             let opening_account = match reconciled {
                 Ok(opening_account) => opening_account,
                 Err(e) => {
-                    self.private_health.borrow().clear();
+                    self.close_private_streams();
                     self.private_tasks.abort();
                     log::warn!("T-Bank startup reconciliation failed: {e:#}");
                     return Err(e);
@@ -1511,7 +1529,7 @@ impl ExecutionClient for TBankReconciliationClient {
             match install {
                 Ok(name) => self.recovery_timer = Some(name),
                 Err(e) => {
-                    self.private_health.borrow().clear();
+                    self.close_private_streams();
                     self.private_tasks.abort();
                     self.tasks.abort();
                     return Err(e);
@@ -1524,7 +1542,7 @@ impl ExecutionClient for TBankReconciliationClient {
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.connected = false;
         self.startup_verified.store(false, Ordering::Release);
-        self.private_health.borrow().clear();
+        self.close_private_streams();
         self.financial_source = None;
         self.opening_account = None;
         self.private_tasks.begin_shutdown();
@@ -2713,6 +2731,7 @@ impl ClientConfig for TBankSandboxDerivativeRecoveryConfig {
 
 #[derive(Debug)]
 struct SandboxMode {
+    control: SocketControl,
     trader: TraderId,
     cache: CacheView,
     clock: Rc<RefCell<dyn Clock>>,

@@ -22,7 +22,7 @@ use tonic::Streaming;
 
 use crate::{
     BarMapping,
-    grpc::{SubscriptionIdentity, market_init_time, open_stream, timestamp},
+    grpc::{SubscriptionIdentity, open_stream, stream_init_time, timestamp},
     market::{AnonymousTrade, MarketMapping, TradeDirection},
     tbank::Environment,
 };
@@ -711,7 +711,7 @@ impl MarketStream {
             }
             _ => response.trade.as_ref().and_then(|trade| trade.time),
         };
-        let init = market_init_time(time).await?;
+        let init = stream_init_time(time).await?;
         self.gate.accept(response, init)
     }
 }

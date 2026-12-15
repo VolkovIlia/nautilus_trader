@@ -182,7 +182,7 @@ pub(crate) fn timestamp(t: prost_types::Timestamp) -> anyhow::Result<UnixNanos> 
     Ok(nanos.into())
 }
 
-pub(crate) async fn market_init_time(
+pub(crate) async fn stream_init_time(
     time: Option<prost_types::Timestamp>,
 ) -> anyhow::Result<UnixNanos> {
     match time {
@@ -480,7 +480,7 @@ impl BookStream {
                     .context("T-Bank stream ended")?;
 
                 let init =
-                    market_init_time(response.book.as_ref().and_then(|book| book.time)).await?;
+                    stream_init_time(response.book.as_ref().and_then(|book| book.time)).await?;
                 if let Some(snapshot) = self.gate.accept(response, init)? {
                     return Ok(snapshot);
                 }
