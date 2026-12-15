@@ -37,7 +37,7 @@ use crate::{
     BarMapping,
     grpc::SnapshotTimeout,
     market::{MarketMapping, MarketSnapshot},
-    market_stream::{Interrupted, MarketObservation, Selection, interval},
+    market_stream::{Interrupted, MarketObservation, ObservationTimeout, Selection, interval},
     tbank::TBankClient,
 };
 
@@ -559,6 +559,46 @@ impl Drop for Subscriptions {
     }
 }
 
+#[derive(Debug, Default)]
+struct CandleReconnect {
+    attempts: u32,
+    needs_overlap: bool,
+}
+
+impl CandleReconnect {
+    // A verified break preserves the remaining budget. The first subsequent
+    // close must still agree with history, even if it is adjacent.
+    fn delay(&mut self, paused: bool) -> Option<Duration> {
+        self.needs_overlap = true;
+
+        if paused {
+            return Some(Duration::ZERO);
+        }
+
+        if self.attempts >= MAX_RECONNECTS {
+            return None;
+        }
+        self.attempts += 1;
+        Some(Duration::from_secs(1 << self.attempts))
+    }
+}
+
+async fn candle_pause(
+    client: &TBankClient,
+    selection: &Selection,
+    error: &anyhow::Error,
+) -> anyhow::Result<bool> {
+    let Selection::Candles(mapping, uid) = selection else {
+        return Ok(false);
+    };
+
+    if !error.is::<ObservationTimeout>() {
+        return Ok(false);
+    }
+    let market = MarketMapping::from_bar(*mapping, uid)?;
+    wait_for_exchange(client, &market).await
+}
+
 // Anonymous trades have no reliable overlap identity. Only candles can be repaired.
 async fn run_feed(
     client: TBankClient,
@@ -573,7 +613,7 @@ async fn run_feed(
         let mut recovery = recovery;
         let mut sequence = 0_u64;
         let mut previous = None;
-        let mut retries = 0_u32;
+        let mut reconnect = CandleReconnect::default();
 
         'session: loop {
             let opened = match selection.clone() {
@@ -582,10 +622,12 @@ async fn run_feed(
             };
             let mut stream = match opened {
                 Ok(stream) => stream,
-                Err(e) if retries > 0 && retries < MAX_RECONNECTS => {
+                Err(e) if reconnect.needs_overlap => {
+                    let Some(delay) = reconnect.delay(false) else {
+                        return Err(e);
+                    };
                     log::warn!("T-Bank candle reconnect failed: {e:#}");
-                    retries += 1;
-                    tokio::time::sleep(Duration::from_secs(1 << retries)).await;
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -604,18 +646,30 @@ async fn run_feed(
                 let next = match observation {
                     Ok(next) => next,
                     Err(e)
-                        if matches!(selection, Selection::Candles(..))
-                            && e.is::<Interrupted>()
-                            && retries < MAX_RECONNECTS =>
+                        if matches!(selection, Selection::Candles(..)) && e.is::<Interrupted>() =>
                     {
                         if previous.is_none() {
                             recovery.start.get_or_insert(joined);
                         }
-                        retries += 1;
-                        log::warn!("T-Bank candle stream interrupted, reconnect {retries}: {e:#}");
                         drop(stream);
                         drop(session);
-                        tokio::time::sleep(Duration::from_secs(1 << retries)).await;
+                        let paused = candle_pause(&client, &selection, &e).await.unwrap_or_else(
+                            |status_error| {
+                                log::warn!("T-Bank candle status check failed: {status_error:#}");
+                                false
+                            },
+                        );
+                        let Some(delay) = reconnect.delay(paused) else {
+                            return Err(e);
+                        };
+
+                        if !paused {
+                            log::warn!(
+                                "T-Bank candle stream interrupted, reconnect {}: {e:#}",
+                                reconnect.attempts
+                            );
+                            tokio::time::sleep(delay).await;
+                        }
                         continue 'session;
                     }
                     Err(e) => return Err(e),
@@ -639,10 +693,17 @@ async fn run_feed(
                             continue;
                         }
                         repaired = recovery
-                            .reconcile(&client, *mapping, uid, previous, &mut bar, retries > 0)
+                            .reconcile(
+                                &client,
+                                *mapping,
+                                uid,
+                                previous,
+                                &mut bar,
+                                reconnect.needs_overlap,
+                            )
                             .await?;
                         previous = Some(bar);
-                        retries = 0;
+                        reconnect = CandleReconnect::default();
                         (Data::Bar(bar), bar.ts_event, false)
                     }
                     MarketObservation::Trade(trade) => {
@@ -925,7 +986,7 @@ async fn wait_for_exchange(client: &TBankClient, mapping: &MarketMapping) -> any
 
         if !paused {
             log::info!(
-                "T-Bank exchange book paused for {} ({})",
+                "T-Bank exchange paused for {} ({})",
                 mapping.instrument,
                 status.source_status
             );
@@ -1156,6 +1217,22 @@ mod tests {
         assert_eq!(escaped, endpoint("quotes", "symbol/with/slash.MOEX"));
         assert_ne!(escaped, endpoint("quotes", "symbol-with-slash.MOEX"));
         crate::common::segment(&endpoint("bars", "Z".repeat(150))).unwrap();
+    }
+
+    #[rstest::rstest]
+    fn candle_break_preserves_reconnect_budget_and_requires_overlap() {
+        let mut state = CandleReconnect::default();
+        assert!(!state.needs_overlap);
+        assert_eq!(state.delay(true), Some(Duration::ZERO));
+        assert!(state.needs_overlap);
+        assert_eq!(state.attempts, 0);
+
+        for attempt in 1..=MAX_RECONNECTS {
+            assert_eq!(state.delay(false), Some(Duration::from_secs(1 << attempt)));
+            assert_eq!(state.delay(true), Some(Duration::ZERO));
+            assert_eq!(state.attempts, attempt);
+        }
+        assert_eq!(state.delay(false), None);
     }
 
     #[rstest::rstest]

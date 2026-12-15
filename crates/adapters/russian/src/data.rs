@@ -1062,10 +1062,7 @@ impl DataClient for RussianHistoryDataClient {
                 .is_some_and(|policy| policy.offline),
             "offline history client does not support live market requests"
         );
-        let start = candles::resume_start(
-            cmd.params.as_ref(),
-            get_atomic_clock_realtime().get_time_ns(),
-        )?;
+        let now = get_atomic_clock_realtime().get_time_ns();
         let Provider::TBank(client) = &self.provider else {
             anyhow::bail!("MOEX ISS streaming is unsupported");
         };
@@ -1078,6 +1075,8 @@ impl DataClient for RussianHistoryDataClient {
             else {
                 anyhow::bail!("provider mismatch");
             };
+            let calendar = self.calendars.get(&bar_type).map(|p| &p.calendar);
+            let start = candles::resume_start(cmd.params.as_ref(), now, calendar)?;
             self.streams.subscribe_candles(
                 client.clone(),
                 *mapping,
@@ -1085,7 +1084,7 @@ impl DataClient for RussianHistoryDataClient {
                 candles::Recovery {
                     start,
                     terms: self.historical_terms.clone(),
-                    calendar: self.calendars.get(&bar_type).map(|p| p.calendar.clone()),
+                    calendar: calendar.cloned(),
                 },
                 self.sender.clone(),
             )

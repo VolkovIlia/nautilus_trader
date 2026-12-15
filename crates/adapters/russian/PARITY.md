@@ -955,18 +955,30 @@ with a new timestamp is a new observation. A failed stream falls back to
 
 For closed exchange bars, `subscribe_bars` accepts the data engine's
 `start_ns` as an inclusive lower bound on close time. A non-null cursor
-must be a positive integer less than 12 hours old. At the next live close
+must be a positive integer in the recovery window. At the next live close
 the client retrieves missing completed bars from `GetCandles`. The same
 [reconciliation](src/subscriptions/candles.rs) runs on a gap or transport
 reconnect. The previous published bar must agree with history on time,
 OHLC and volume. A replay of this overlap is suppressed.
 
-The limit is one 12-hour window including the overlap. Configured dated
-terms and calendar coverage must validate the repair. Without a calendar
-every intervening slot must be present. The client never invents empty
-bars. Missing evidence, an unaligned interval or an unresolved conflict
-stops publication. A maximum of three reconnect attempts applies until
-the next validated close. Recovered bars keep their original exchange
+Without a calendar, the cursor must be less than 12 hours old and every
+intervening slot must be present. A [published calendar](#session-coverage-for-historical-requests)
+allows a cursor less than seven days old. For longer cursors the schedule must
+cover the cursor through subscription time. The entire repair, including
+the overlap, must fit inside the schedule and the seven-day limit.
+The client uses at most 16 historical calls per scheduled repair, each
+covering at most 12 hours. Dated term boundaries share the same budget.
+No recovered bars are published until the whole batch passes validation.
+Breaks remain empty. Missing evidence, an unaligned interval or an unresolved
+conflict stops publication.
+
+After an acknowledged candle stream times out, the client queries trading
+status. A confirmed exchange break, closure or dealer-only period pauses
+retries and triggers a status check every 30 seconds. On reopening, the
+client still verifies the overlap. Transport failures, failed status checks
+and silence during open trading consume the bounded retry budget. A maximum
+of three retries applies until the next validated close. Protocol errors
+and excessive clock skew stop publication. Recovered bars keep their original exchange
 close and historical receipt time. The pending live bar becomes available
 only after validation. Each bar follows the standard live callback path.
 

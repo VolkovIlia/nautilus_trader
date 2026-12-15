@@ -12,6 +12,10 @@ use crate::{BarMapping, calendar::HistoricalCalendar, tbank::TBankClient};
 
 // One exchange-only GetCandles window, including any overlap.
 const MAX_WINDOW_NS: u64 = 43_200_000_000_000;
+// Allow a published week of sessions and closures, with two extra calls
+// for dated term changes. The broker still receives at most 12h per call.
+const SCHEDULED_WINDOW_NS: u64 = 14 * MAX_WINDOW_NS;
+const SCHEDULED_REQUESTS: usize = 16;
 
 // Unsubscribe retains the original subscription params even after the
 // cursor has aged out. Releasing a feed validates shape only.
@@ -36,12 +40,17 @@ pub(crate) fn cursor(params: Option<&Params>) -> anyhow::Result<Option<u64>> {
 pub(crate) fn resume_start(
     params: Option<&Params>,
     now: UnixNanos,
+    calendar: Option<&HistoricalCalendar>,
 ) -> anyhow::Result<Option<UnixNanos>> {
     let Some(start) = cursor(params)? else {
         return Ok(None);
     };
     anyhow::ensure!(
-        start <= now.as_u64() && now.as_u64() - start < MAX_WINDOW_NS,
+        start <= now.as_u64()
+            && (now.as_u64() - start < MAX_WINDOW_NS
+                || calendar.is_some_and(|schedule| start > schedule.from.as_u64()
+                    && now <= schedule.to
+                    && now.as_u64() - start < SCHEDULED_WINDOW_NS)),
         "candle start_ns outside the live recovery window"
     );
     Ok(Some(start.into()))
@@ -69,6 +78,7 @@ impl Window {
         previous: Option<Bar>,
         current: &Bar,
         reconnect: bool,
+        calendar: Option<&HistoricalCalendar>,
     ) -> anyhow::Result<Option<Self>> {
         let step = u64::try_from(mapping.minutes()?)?
             .checked_mul(60_000_000_000)
@@ -101,10 +111,24 @@ impl Window {
         } else {
             return Ok(None);
         };
-        anyhow::ensure!(
-            to - from <= MAX_WINDOW_NS,
-            "candle repair window exceeds 12 hours"
-        );
+
+        if let Some(schedule) = calendar {
+            anyhow::ensure!(
+                mapping.bar_type.instrument_id() == schedule.instrument
+                    && schedule.from.as_u64() <= from
+                    && to <= schedule.to.as_u64(),
+                "calendar does not cover candle repair"
+            );
+            anyhow::ensure!(
+                to - from <= SCHEDULED_WINDOW_NS,
+                "scheduled candle repair exceeds one week"
+            );
+        } else {
+            anyhow::ensure!(
+                to - from <= MAX_WINDOW_NS,
+                "candle repair window exceeds 12 hours"
+            );
+        }
         Ok(Some(Self {
             from,
             to,
@@ -189,20 +213,34 @@ impl Recovery {
         current: &mut Bar,
         reconnect: bool,
     ) -> anyhow::Result<Vec<Bar>> {
-        let Some(window) = Window::plan(mapping, self.start, previous, current, reconnect)? else {
+        let Some(window) = Window::plan(
+            mapping,
+            self.start,
+            previous,
+            current,
+            reconnect,
+            self.calendar.as_ref(),
+        )?
+        else {
             return Ok(Vec::new());
         };
         let from = Timestamp::from_nanosecond(i128::from(window.from))?;
         let to = Timestamp::from_nanosecond(i128::from(window.to))?;
+        let budget = if let Some(schedule) = &self.calendar {
+            schedule.validate_schedule(get_atomic_clock_realtime().get_time_ns())?;
+            SCHEDULED_REQUESTS
+        } else {
+            1
+        };
         let rows = if let Some(book) = &self.terms {
             client
-                .dated_history(uid, mapping, book, from, to, 1)
+                .dated_history(uid, mapping, book, from, to, budget)
                 .await?
                 .into_iter()
                 .flat_map(|(_, segment)| segment.bars)
                 .collect()
         } else {
-            client.bars(uid, mapping, from, to).await?
+            client.bars_range(uid, mapping, from, to, budget).await?
         };
         let now = get_atomic_clock_realtime().get_time_ns();
         let repaired = window.verify(mapping, self.calendar.as_ref(), rows, now)?;
@@ -251,8 +289,11 @@ mod tests {
     fn catalog_cursor_is_an_inclusive_lower_bound_on_bar_close() {
         let now = UnixNanos::from(12 * STEP);
         let params = |value| Params::new([("start_ns".to_owned(), value)].into_iter().collect());
-        assert_eq!(resume_start(None, now).unwrap(), None);
-        assert_eq!(resume_start(Some(&params(json!(null))), now).unwrap(), None);
+        assert_eq!(resume_start(None, now, None).unwrap(), None);
+        assert_eq!(
+            resume_start(Some(&params(json!(null))), now, None).unwrap(),
+            None
+        );
 
         for value in [
             json!(-1),
@@ -261,20 +302,27 @@ mod tests {
             json!("5"),
             json!(1.5),
         ] {
-            assert!(resume_start(Some(&params(value)), now).is_err());
+            assert!(resume_start(Some(&params(value)), now, None).is_err());
         }
         let retained = params(json!(1));
         assert_eq!(cursor(Some(&retained)).unwrap(), Some(1));
-        assert!(resume_start(Some(&retained), (MAX_WINDOW_NS + 1).into()).is_err());
-        let start = resume_start(Some(&params(json!(STEP * 8 + 1))), now).unwrap();
-        let range = Window::plan(mapping(), start, None, &bar(12), false)
+        assert!(resume_start(Some(&retained), (MAX_WINDOW_NS + 1).into(), None).is_err());
+        let start = resume_start(Some(&params(json!(STEP * 8 + 1))), now, None).unwrap();
+        let range = Window::plan(mapping(), start, None, &bar(12), false, None)
             .unwrap()
             .unwrap();
         assert_eq!(range.from, 8 * STEP);
         assert_eq!(range.to, 11 * STEP);
-        let exact = Window::plan(mapping(), Some((STEP * 8).into()), None, &bar(12), false)
-            .unwrap()
-            .unwrap();
+        let exact = Window::plan(
+            mapping(),
+            Some((STEP * 8).into()),
+            None,
+            &bar(12),
+            false,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(exact.from, 7 * STEP);
         assert!(
             Window::plan(
@@ -282,23 +330,101 @@ mod tests {
                 Some((STEP * 11 + 1).into()),
                 None,
                 &bar(12),
-                false
+                false,
+                None
             )
             .unwrap()
             .is_none()
         );
-        assert!(Window::plan(mapping(), Some(STEP.into()), None, &bar(724), false).is_err());
+        assert!(Window::plan(mapping(), Some(STEP.into()), None, &bar(724), false, None).is_err());
+    }
+
+    #[rstest::rstest]
+    fn published_weekend_repairs_only_verified_trading_slots() {
+        let session = |open: u64, close: u64| TradingSession {
+            open: (open * STEP).into(),
+            close: (close * STEP).into(),
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+        };
+        let calendar = HistoricalCalendar {
+            instrument: mapping().bar_type.instrument_id(),
+            board: "TQBR".into(),
+            from: STEP.into(),
+            to: (4400 * STEP).into(),
+            sessions: vec![session(1, 3), session(4321, 4400)],
+        };
+        let now = UnixNanos::from(4325 * STEP);
+        let params = Params::new(
+            [("start_ns".to_owned(), json!(2 * STEP))]
+                .into_iter()
+                .collect(),
+        );
+        assert!(resume_start(Some(&params), now, None).is_err());
+        assert_eq!(
+            resume_start(Some(&params), now, Some(&calendar)).unwrap(),
+            Some((2 * STEP).into())
+        );
+        let current = bar(4324);
+        let range = Window::plan(
+            mapping(),
+            None,
+            Some(bar(2)),
+            &current,
+            true,
+            Some(&calendar),
+        )
+        .unwrap()
+        .unwrap();
+        let rows = vec![bar(2), bar(3), bar(4322), bar(4323)];
+        assert_eq!(
+            range
+                .verify(mapping(), Some(&calendar), rows.clone(), now)
+                .unwrap(),
+            rows[1..]
+        );
+        let mut missing = rows.clone();
+        missing.remove(1);
+        assert!(
+            range
+                .verify(mapping(), Some(&calendar), missing, now)
+                .is_err()
+        );
+        let mut unexpected = rows;
+        unexpected.insert(2, bar(40));
+        assert!(
+            range
+                .verify(mapping(), Some(&calendar), unexpected, now)
+                .is_err()
+        );
+        assert!(Window::plan(mapping(), None, Some(bar(2)), &current, true, None).is_err());
+        let mut short = calendar.clone();
+        short.from = (2 * STEP).into();
+        assert!(Window::plan(mapping(), None, Some(bar(2)), &current, true, Some(&short)).is_err());
+        let mut long = calendar;
+        long.to = (12000 * STEP).into();
+        assert!(
+            Window::plan(
+                mapping(),
+                None,
+                Some(bar(2)),
+                &bar(11000),
+                true,
+                Some(&long)
+            )
+            .is_err()
+        );
     }
 
     #[rstest::rstest]
     fn reconnect_requires_overlap_even_when_the_next_close_is_adjacent() {
         let last = bar(3);
         assert!(
-            Window::plan(mapping(), None, Some(last), &bar(4), false)
+            Window::plan(mapping(), None, Some(last), &bar(4), false, None)
                 .unwrap()
                 .is_none()
         );
-        let range = Window::plan(mapping(), None, Some(last), &bar(4), true)
+        let range = Window::plan(mapping(), None, Some(last), &bar(4), true, None)
             .unwrap()
             .unwrap();
         let mut replay = last;
@@ -317,13 +443,13 @@ mod tests {
                 .verify(mapping(), None, vec![replay], replay.ts_init)
                 .is_err()
         );
-        assert!(Window::plan(mapping(), None, Some(last), &bar(2), true).is_err());
+        assert!(Window::plan(mapping(), None, Some(last), &bar(2), true, None).is_err());
     }
 
     #[rstest::rstest]
     fn gap_must_be_complete_ordered_and_anchored_before_publication() {
         let now = UnixNanos::from(6 * STEP);
-        let range = Window::plan(mapping(), None, Some(bar(2)), &bar(6), false)
+        let range = Window::plan(mapping(), None, Some(bar(2)), &bar(6), false, None)
             .unwrap()
             .unwrap();
         let rows = vec![bar(2), bar(3), bar(4), bar(5)];
@@ -352,7 +478,7 @@ mod tests {
     #[rstest::rstest]
     fn reconnect_during_a_published_session_checks_only_elapsed_slots() {
         let now = UnixNanos::from(6 * STEP);
-        let range = Window::plan(mapping(), None, Some(bar(2)), &bar(6), true)
+        let range = Window::plan(mapping(), None, Some(bar(2)), &bar(6), true, None)
             .unwrap()
             .unwrap();
         let mut schedule = HistoricalCalendar {
@@ -391,7 +517,7 @@ mod tests {
     #[rstest::rstest]
     fn a_verified_break_needs_no_synthetic_bars() {
         let now = UnixNanos::from(6 * STEP);
-        let range = Window::plan(mapping(), None, Some(bar(2)), &bar(6), false)
+        let range = Window::plan(mapping(), None, Some(bar(2)), &bar(6), false, None)
             .unwrap()
             .unwrap();
         let session = |open: u64, close: u64| TradingSession {

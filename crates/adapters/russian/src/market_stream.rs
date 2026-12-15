@@ -553,6 +553,16 @@ impl Display for Interrupted {
     }
 }
 
+// Only an acknowledged but silent stream can represent an exchange break.
+#[derive(Debug)]
+pub(crate) struct ObservationTimeout;
+
+impl Display for ObservationTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("T-Bank observation timeout")
+    }
+}
+
 fn stream_error(status: &tonic::Status) -> anyhow::Error {
     let error = anyhow::anyhow!("T-Bank stream failure: {:?}", status.code());
 
@@ -686,7 +696,7 @@ impl MarketStream {
         })
         .await
         .context(Interrupted)
-        .context("T-Bank observation timeout")?
+        .context(ObservationTimeout)?
     }
 
     async fn receive(&mut self) -> anyhow::Result<Option<MarketObservation>> {
