@@ -1,6 +1,6 @@
 //! Journaled T-Bank order RPCs for sandbox and scoped production execution.
 
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -37,6 +37,7 @@ pub struct SandboxOrderClient {
     journal: OrderJournal,
     client: TBankClient,
     bonds: Option<BondReferences>,
+    class_terms: Option<Arc<TermsBook>>,
     risk: Option<crate::production_risk::ProductionAdmissionRisk>,
 }
 
@@ -159,6 +160,7 @@ impl SandboxOrderClient {
             client,
             risk: None,
             bonds: None,
+            class_terms: None,
         })
     }
 
@@ -178,7 +180,20 @@ impl SandboxOrderClient {
             client,
             risk: None,
             bonds: None,
+            class_terms: None,
         })
+    }
+
+    pub(crate) fn reopen_class(
+        path: &Path,
+        account: &str,
+        token: SecretString,
+        timeout_secs: u64,
+        book: Arc<TermsBook>,
+    ) -> anyhow::Result<Self> {
+        let mut owner = Self::reopen(path, account, token, timeout_secs)?;
+        owner.class_terms = Some(book);
+        Ok(owner)
     }
 
     pub(crate) fn reopen_production(
@@ -196,6 +211,7 @@ impl SandboxOrderClient {
             client,
             risk,
             bonds: None,
+            class_terms: None,
         })
     }
 
@@ -1702,8 +1718,12 @@ impl SandboxOrderClient {
             .await
             .context("T-Bank submission outcome unknown; recover original request")?;
 
-        if order.production_bond_nominal().is_some() {
-            // PostOrder uses a different bond quotation dialect
+        if order.production_bond_nominal().is_some()
+            || (self.class_terms.is_some()
+                && order.instruction() == crate::orders::OrderInstruction::LimitDay)
+        {
+            // PostOrder uses a different bond quotation dialect. Verify a
+            // resting class limit through GetOrderState before retaining it.
             return self.recover(order.request_id()).await;
         }
         let obs = BrokerOrderObservation::decode(&order, raw, now())
@@ -1893,7 +1913,7 @@ impl SandboxOrderClient {
                 peers.insert(id.to_string());
             }
         }
-        let old = self.recover_order(target, production, None).await?;
+        let old = self.recover_order(target, production).await?;
         let new = match self.recover(request).await {
             Ok(observation) => observation,
             Err(e)
@@ -1930,32 +1950,18 @@ impl SandboxOrderClient {
     /// Returns an error if the response is absent or inconsistent. The original intent remains
     /// unresolved.
     pub async fn recover(&mut self, request_id: UUID4) -> anyhow::Result<BrokerOrderObservation> {
-        self.recover_order(request_id, false, None).await
-    }
-
-    pub(crate) async fn recover_class_limit(
-        &mut self,
-        request: UUID4,
-        terms: &DatedTerms,
-    ) -> anyhow::Result<BrokerOrderObservation> {
-        anyhow::ensure!(
-            self.environment() == Environment::Sandbox,
-            "sandbox account required"
-        );
-        self.recover_order(request, false, Some(terms)).await
+        self.recover_order(request_id, false).await
     }
 
     async fn recover_order(
         &mut self,
         request_id: UUID4,
         by_exchange: bool,
-        working_terms: Option<&DatedTerms>,
     ) -> anyhow::Result<BrokerOrderObservation> {
         let order = self
             .journal
             .order(request_id)
-            .context("unknown original request")?
-            .clone();
+            .context("unknown original request")?;
         let mut query = order.query_body();
         let previous = self.journal.latest(request_id);
 
@@ -1982,14 +1988,40 @@ impl SandboxOrderClient {
         }
         let raw = self.client.order_state(query).await?;
 
-        if let Some(terms) = working_terms {
-            order.verify_class_limit(&raw, terms)?;
-        }
+        self.record_order_state(request_id, raw, now())
+    }
 
-        if self.journal.replacement_target(request_id).is_some() {
+    fn record_order_state(
+        &mut self,
+        request_id: UUID4,
+        raw: serde_json::Value,
+        at: UnixNanos,
+    ) -> anyhow::Result<BrokerOrderObservation> {
+        use crate::orders::{BrokerOrderStatus, OrderInstruction};
+
+        let order = self
+            .journal
+            .order(request_id)
+            .context("unknown original request")?;
+        let replacement = self.journal.replacement_target(request_id).is_some();
+
+        // Apply the same price proof to startup, periodic checks and explicit
+        // queries before any of them can advance the durable observation.
+        if let Some(book) = &self.class_terms {
+            let status: BrokerOrderStatus =
+                serde_json::from_value(raw["executionReportStatus"].clone())?;
+
+            if replacement
+                || (!status.is_terminal() && order.instruction() == OrderInstruction::LimitDay)
+            {
+                let prepared = order.prepared_at();
+                let terms = book.resolve(order.instrument(), prepared, prepared)?;
+                order.verify_class_limit(&raw, terms)?;
+            }
+        } else if replacement {
             order.verify_replacement_price(&raw)?;
         }
-        let obs = BrokerOrderObservation::decode(&order, raw, now())?;
+        let obs = BrokerOrderObservation::decode(order, raw, at)?;
         self.journal.observe(obs.clone())?;
         Ok(obs)
     }
@@ -2279,7 +2311,7 @@ impl SandboxOrderClient {
             .context("T-Bank cancel outcome unknown; recover original request")?;
         let response: CancelResponse = serde_json::from_value(raw)?;
         let timestamp = try_datetime_to_unix_nanos(response.time)?;
-        let received = now();
+        let received = crate::common::receipt_time(timestamp).await?;
         anyhow::ensure!(
             crate::orders::broker_timestamp_in_window(timestamp, at, received),
             "invalid cancel timestamp"
@@ -2292,6 +2324,88 @@ impl SandboxOrderClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn class_recovery_verifies_working_prices_before_journaling() {
+        use nautilus_model::identifiers::ClientOrderId;
+        use rust_decimal::Decimal;
+        use serde_json::json;
+
+        use crate::orders::{OrderInstruction, tests::bond_fixture};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bond.jsonl");
+        let (verified, terms) = bond_fixture();
+        let request = UUID4::new();
+        let order = PreparedOrder::prepare(
+            "account",
+            request,
+            ClientOrderId::from("bond"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(2),
+            Some(Decimal::new(485, 1)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        OrderJournal::create(&path, "account")
+            .unwrap()
+            .admit_submit(order)
+            .unwrap();
+        let reopen = |terms| {
+            SandboxOrderClient::reopen_class(
+                &path,
+                "account",
+                "test-token".to_owned().into(),
+                1,
+                Arc::new(TermsBook::new(vec![terms]).unwrap()),
+            )
+            .unwrap()
+        };
+        let mut raw = json!({
+            "orderId":"venue", "orderRequestId":request.to_string(),"instrumentUid":"uid",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_NEW",
+            "lotsRequested":"2","lotsExecuted":"0","direction":"ORDER_DIRECTION_BUY",
+            "orderType":"ORDER_TYPE_LIMIT",
+            "initialSecurityPrice":{"currency":"pt.","units":"48","nano":500_000_000}
+        });
+        let mut changed = terms.clone();
+        changed.id.push_str("-other");
+        assert!(
+            reopen(changed)
+                .record_order_state(request, raw.clone(), 12.into())
+                .is_err()
+        );
+        let mut owner = reopen(terms.clone());
+        assert!(owner.journal.latest(request).is_none());
+        owner
+            .record_order_state(request, raw.clone(), 13.into())
+            .unwrap();
+        raw["initialSecurityPrice"] = json!({"currency":"rub","units":"485"});
+        owner
+            .record_order_state(request, raw.clone(), 14.into())
+            .unwrap();
+        let retained = std::fs::read(&path).unwrap();
+        raw["initialSecurityPrice"]["nano"] = json!(1);
+        assert!(
+            owner
+                .record_order_state(request, raw.clone(), 15.into())
+                .is_err()
+        );
+        raw["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_PARTIALLYFILL");
+        raw["lotsExecuted"] = json!("1");
+        raw["initialSecurityPrice"] = json!(null);
+        assert!(owner.record_order_state(request, raw, 16.into()).is_err());
+        drop(owner);
+        assert_eq!(std::fs::read(&path).unwrap(), retained);
+        let owner = reopen(terms);
+        let latest = owner.journal.latest(request).unwrap();
+        assert_eq!(latest.observed_at, UnixNanos::from(14_u64));
+        assert_eq!(latest.lots_executed, 0);
+    }
 
     #[rstest::rstest]
     fn missing_replacement_must_leave_exact_peer_inventory_after_restart() {

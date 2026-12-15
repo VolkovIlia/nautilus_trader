@@ -182,33 +182,13 @@ pub(crate) fn timestamp(t: prost_types::Timestamp) -> anyhow::Result<UnixNanos> 
     Ok(nanos.into())
 }
 
-// A small lead of the exchange clock must not result in future data reaching
-// a strategy. Wait once, without rewriting the event or advancing the clock.
-fn event_delay(at: UnixNanos, now: UnixNanos) -> anyhow::Result<Duration> {
-    let delay = Duration::from_nanos(at.as_u64().saturating_sub(now.as_u64()));
-    anyhow::ensure!(
-        delay <= Duration::from_millis(250),
-        "market event exceeds clock skew limit"
-    );
-    Ok(delay)
-}
-
 pub(crate) async fn market_init_time(
     time: Option<prost_types::Timestamp>,
 ) -> anyhow::Result<UnixNanos> {
-    let clock = get_atomic_clock_realtime();
-    let now = clock.get_time_ns();
-    let Some(time) = time else {
-        return Ok(now);
-    };
-    let delay = event_delay(timestamp(time)?, now)?;
-
-    if delay.is_zero() {
-        return Ok(now);
+    match time {
+        Some(time) => crate::common::receipt_time(timestamp(time)?).await,
+        None => Ok(get_atomic_clock_realtime().get_time_ns()),
     }
-    tokio::time::sleep(delay).await;
-    // The decoder checks event <= init again, including after clock changes.
-    Ok(clock.get_time_ns())
 }
 
 fn orders(
@@ -499,10 +479,9 @@ impl BookStream {
                     })?
                     .context("T-Bank stream ended")?;
 
-                if let Some(snapshot) = self
-                    .gate
-                    .accept(response, get_atomic_clock_realtime().get_time_ns())?
-                {
+                let init =
+                    market_init_time(response.book.as_ref().and_then(|book| book.time)).await?;
+                if let Some(snapshot) = self.gate.accept(response, init)? {
                     return Ok(snapshot);
                 }
             }
@@ -531,22 +510,6 @@ mod tests {
     use prost::Message;
 
     use super::*;
-
-    #[rstest::rstest]
-    fn market_clock_wait_is_bounded_and_never_wraps() {
-        let now = UnixNanos::from(1_000_000_000_u64);
-        assert_eq!(
-            event_delay(UnixNanos::default(), now).unwrap(),
-            Duration::ZERO
-        );
-        assert_eq!(event_delay(now, now).unwrap(), Duration::ZERO);
-        assert_eq!(
-            event_delay(UnixNanos::from(1_120_000_000_u64), now).unwrap(),
-            Duration::from_millis(120)
-        );
-        assert!(event_delay(UnixNanos::from(1_250_000_001_u64), now).is_err());
-        assert!(event_delay(UnixNanos::from(u64::MAX), now).is_err());
-    }
 
     fn mapping() -> MarketMapping {
         MarketMapping {

@@ -287,6 +287,11 @@ pub(crate) enum FuturesMark {
     Close(Price, UnixNanos),
 }
 
+fn empty_book(value: &Value) -> bool {
+    value["bids"].as_array().is_some_and(Vec::is_empty)
+        && value["asks"].as_array().is_some_and(Vec::is_empty)
+}
+
 // A closed session can have a dated close and no book timestamp. Never turn
 // this price into a quote, or use it to repair a malformed or one-sided book.
 fn futures_mark(
@@ -294,9 +299,7 @@ fn futures_mark(
     mapping: &MarketMapping,
     received: UnixNanos,
 ) -> anyhow::Result<FuturesMark> {
-    if value["bids"].as_array().is_some_and(Vec::is_empty)
-        && value["asks"].as_array().is_some_and(Vec::is_empty)
-    {
+    if empty_book(&value) {
         mapping.identity(
             value["instrumentUid"]
                 .as_str()
@@ -316,6 +319,12 @@ fn futures_mark(
         .quote
         .context("no futures quote for margin")?;
     Ok(FuturesMark::Bid(quote.bid_price, quote.ts_event))
+}
+
+async fn book_receipt_time(value: &Value) -> anyhow::Result<UnixNanos> {
+    let time = value.get("orderbookTs").unwrap_or(&value["orderBookTs"]);
+    let event = try_datetime_to_unix_nanos(serde_json::from_value(time.clone())?)?;
+    crate::common::receipt_time(event).await
 }
 
 fn decode_book(
@@ -498,12 +507,8 @@ impl TBankClient {
         depth: usize,
     ) -> anyhow::Result<MarketSnapshot> {
         let value = self.book_response(mapping, depth).await?;
-        decode_book(
-            value,
-            mapping,
-            depth,
-            get_atomic_clock_realtime().get_time_ns(),
-        )
+        let received = book_receipt_time(&value).await?;
+        decode_book(value, mapping, depth, received)
     }
 
     pub(crate) async fn futures_mark(
@@ -511,7 +516,12 @@ impl TBankClient {
         mapping: &MarketMapping,
     ) -> anyhow::Result<FuturesMark> {
         let value = self.book_response(mapping, 1).await?;
-        futures_mark(value, mapping, get_atomic_clock_realtime().get_time_ns())
+        let received = if empty_book(&value) {
+            get_atomic_clock_realtime().get_time_ns()
+        } else {
+            book_receipt_time(&value).await?
+        };
+        futures_mark(value, mapping, received)
     }
 
     async fn book_response(&self, mapping: &MarketMapping, depth: usize) -> anyhow::Result<Value> {
@@ -688,6 +698,28 @@ mod tests {
             "bids": [{"price":{"units":"100","nano":250_000_000},"quantity":"3"},
                 {"price":{"units":"100"},"quantity":"1"}],
             "asks": [{"price":{"units":"101"},"quantity":"2"}]})
+    }
+
+    #[tokio::test]
+    async fn snapshot_receipt_preserves_exchange_time_and_rejects_excessive_lead() {
+        for key in ["orderbookTs", "orderBookTs"] {
+            let mut row = book();
+            row.as_object_mut().unwrap().remove("orderbookTs");
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let at = UnixNanos::from(now.as_u64() + 5_000_000);
+            row[key] = json!(at.to_datetime_utc().to_string());
+            assert!(decode_book(row.clone(), &mapping(), 2, now).is_err());
+            let init = book_receipt_time(&row).await.unwrap();
+            let quote = decode_book(row.clone(), &mapping(), 2, init)
+                .unwrap()
+                .quote
+                .unwrap();
+            assert_eq!(quote.ts_event, at);
+            assert!(quote.ts_init >= at);
+            let invalid = UnixNanos::from(now.as_u64() + 60_000_000_000);
+            row[key] = json!(invalid.to_datetime_utc().to_string());
+            assert!(book_receipt_time(&row).await.is_err());
+        }
     }
 
     #[rstest::rstest]

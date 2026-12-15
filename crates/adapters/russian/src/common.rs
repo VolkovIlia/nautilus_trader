@@ -1,6 +1,10 @@
+use std::time::Duration;
+
 use anyhow::Context;
 use jiff::Timestamp;
-use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
+use nautilus_core::{
+    UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
+};
 use nautilus_model::{
     data::{Bar, BarType},
     enums::{BarAggregation, PriceType},
@@ -8,6 +12,33 @@ use nautilus_model::{
 };
 use nautilus_network::http::{HttpClient, HttpRedirectPolicy, create_standard_nautilus_headers};
 use rust_decimal::Decimal;
+
+// A small lead of the exchange clock must not result in future data reaching
+// a strategy. Wait once, without rewriting the event or advancing the clock.
+fn event_delay(at: UnixNanos, now: UnixNanos) -> anyhow::Result<Duration> {
+    let delay = Duration::from_nanos(at.as_u64().saturating_sub(now.as_u64()));
+    anyhow::ensure!(
+        delay <= Duration::from_millis(250),
+        "broker event exceeds clock skew limit"
+    );
+    Ok(delay)
+}
+
+pub(crate) async fn receipt_time(event: UnixNanos) -> anyhow::Result<UnixNanos> {
+    let clock = get_atomic_clock_realtime();
+    let now = clock.get_time_ns();
+    let delay = event_delay(event, now)?;
+    if delay.is_zero() {
+        return Ok(now);
+    }
+    tokio::time::sleep(delay).await;
+    let received = clock.get_time_ns();
+    anyhow::ensure!(
+        received >= event,
+        "local clock regressed during broker event wait"
+    );
+    Ok(received)
+}
 
 /// Explicit mapping from a verified instrument definition. The multiplier
 /// converts source volume into Nautilus instrument units, not monetary value.
@@ -126,7 +157,6 @@ pub(crate) fn retry_delay(
     now: Timestamp,
     retries: u32,
 ) -> (std::time::Duration, bool) {
-    use std::time::Duration;
     let fallback = Duration::from_secs(1_u64 << (retries.min(3) + 1));
     let server = headers
         .iter()
@@ -186,9 +216,25 @@ pub(crate) fn ordered(bars: &[Bar]) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, time::Duration};
+    use std::collections::HashMap;
 
     use super::*;
+
+    #[rstest::rstest]
+    fn market_clock_wait_is_bounded_and_never_wraps() {
+        let now = UnixNanos::from(1_000_000_000_u64);
+        assert_eq!(
+            event_delay(UnixNanos::default(), now).unwrap(),
+            Duration::ZERO
+        );
+        assert_eq!(event_delay(now, now).unwrap(), Duration::ZERO);
+        assert_eq!(
+            event_delay(UnixNanos::from(1_120_000_000_u64), now).unwrap(),
+            Duration::from_millis(120)
+        );
+        assert!(event_delay(UnixNanos::from(1_250_000_001_u64), now).is_err());
+        assert!(event_delay(UnixNanos::from(u64::MAX), now).is_err());
+    }
 
     #[rstest::rstest]
     fn retry_after_respects_server_delay_and_bounded_retry_horizon() {

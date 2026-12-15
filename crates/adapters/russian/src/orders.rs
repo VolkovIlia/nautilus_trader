@@ -899,6 +899,12 @@ impl PreparedOrder {
     }
 
     pub(crate) fn verify_class_limit(&self, raw: &Value, terms: &DatedTerms) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.instrument == terms.instrument
+                && self.terms_id == terms.id
+                && terms.money.lot_size == Decimal::from(self.lot_size),
+            "working class limit terms differ from durable intent"
+        );
         let wire: WireMoney = serde_json::from_value(
             raw.get("initialSecurityPrice")
                 .context("missing working limit price")?

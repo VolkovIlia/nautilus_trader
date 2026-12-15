@@ -4,7 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     sync::{
-        Arc, RwLock,
+        Arc, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -78,7 +78,7 @@ pub(crate) struct ClassExecutionClient {
     tasks: TaskGroup,
     dispatches: Dispatches,
     commands: Arc<tokio::sync::Mutex<()>>,
-    queries: Arc<tokio::sync::Mutex<()>>,
+    queries: RefCell<Weak<ClassQuery>>,
     connected: bool,
     derivative_recovery: bool,
     interrupted_releases: crate::recovery::InterruptedReleases,
@@ -147,13 +147,14 @@ impl ClassExecutionClient {
                 && (1..=120_000_000_000).contains(&config.max_age_ns),
             "invalid class recovery budget"
         );
-        let book = TermsBook::new(config.terms.clone())?;
+        let book = Arc::new(TermsBook::new(config.terms.clone())?);
         let account = Environment::Sandbox.account_id(&rc.broker_account)?;
-        let owner = SandboxOrderClient::reopen(
+        let owner = SandboxOrderClient::reopen_class(
             &rc.journal_path,
             &rc.broker_account,
             rc.token.clone(),
             rc.timeout_secs,
+            Arc::clone(&book),
         )?;
 
         if derivative_recovery {
@@ -202,7 +203,7 @@ impl ClassExecutionClient {
             owner: Arc::new(tokio::sync::Mutex::new(owner)),
             scope: ClassScope {
                 verified: verified.clone(),
-                book: Arc::new(book),
+                book,
                 asset_wallet: None,
                 max_age_ns: config.max_age_ns,
                 max_pages: rc.max_operation_pages,
@@ -211,7 +212,7 @@ impl ClassExecutionClient {
             tasks: TaskGroup::new(),
             dispatches: Dispatches::default(),
             commands: Arc::default(),
-            queries: Arc::default(),
+            queries: RefCell::default(),
             connected: false,
             derivative_recovery,
             interrupted_releases: crate::recovery::InterruptedReleases::default(),
@@ -1222,10 +1223,11 @@ impl ExecutionClient for ClassExecutionClient {
                 && cmd.params.is_none(),
             "class query scope mismatch"
         );
-        self.schedule_order(ClassOrderAction::Query(
-            cmd.client_order_id,
-            cmd.venue_order_id,
-        ))
+        let query = ClassQuery(cmd.client_order_id, cmd.venue_order_id);
+        let Some(pending) = query.reserve(&self.queries)? else {
+            return Ok(());
+        };
+        self.schedule_order(ClassOrderAction::Query(pending))
     }
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
         self.command_scope().run([Request::from(&cmd)], |_| {
@@ -1266,8 +1268,26 @@ impl ExecutionClient for ClassExecutionClient {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ClassQuery(ClientOrderId, Option<VenueOrderId>);
+
+impl ClassQuery {
+    // At most one probe may wait behind the owner. Identical probes can share
+    // the same future read until the worker acquires the owner and starts it.
+    fn reserve(self, slot: &RefCell<Weak<Self>>) -> anyhow::Result<Option<Arc<Self>>> {
+        let mut slot = slot.borrow_mut();
+        if let Some(pending) = slot.upgrade() {
+            anyhow::ensure!(*pending == self, "different class query already pending");
+            return Ok(None);
+        }
+        let query = Arc::new(self);
+        *slot = Arc::downgrade(&query);
+        Ok(Some(query))
+    }
+}
+
 enum ClassOrderAction {
-    Query(ClientOrderId, Option<VenueOrderId>),
+    Query(Arc<ClassQuery>),
     Cancel(Vec<CancelOrder>, Dispatch),
 }
 
@@ -1315,11 +1335,8 @@ impl ClassExecutionClient {
         // A LiveNode status probe can arrive before the submit response.
         // Bound pending probes separately. Only reads may wait for a mutation.
         let (reservation, wait_for) = match &action {
-            ClassOrderAction::Query(..) => (
-                reserve_command(&self.queries)?,
-                Some(Arc::clone(&self.commands)),
-            ),
-            ClassOrderAction::Cancel(..) => (reserve_command(&self.commands)?, None),
+            ClassOrderAction::Query(..) => (None, Some(Arc::clone(&self.commands))),
+            ClassOrderAction::Cancel(..) => (Some(reserve_command(&self.commands)?), None),
         };
         anyhow::ensure!(self.connected, "class command lane unavailable");
         let sender = try_get_exec_event_sender().context("missing execution sender")?;
@@ -1340,8 +1357,9 @@ impl ClassExecutionClient {
             let result = async {
                 let mut owner = owner.lock().await;
                 let requests = match action {
-                    ClassOrderAction::Query(order, venue) => {
-                        let request = owner.retained_request(Some(order), venue)?;
+                    ClassOrderAction::Query(query) => {
+                        let request = owner.retained_request(Some(query.0), query.1)?;
+                        drop(query);
                         anyhow::ensure!(
                             owner
                                 .journal()
@@ -1588,9 +1606,13 @@ async fn publish_order(
     request: UUID4,
     sender: &EventSender<ExecutionEvent>,
 ) -> anyhow::Result<()> {
+    let resting = owner
+        .journal()
+        .order(request)
+        .is_some_and(|order| order.instruction() == OrderInstruction::LimitDay);
     let mut observation = owner.recover(request).await?;
     for _ in 0..5 {
-        if observation.status.is_terminal() {
+        if observation.status.is_terminal() || (resting && observation.lots_executed == 0) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(350)).await;
@@ -1678,6 +1700,27 @@ fn send(sender: &EventSender<ExecutionEvent>, event: ExecutionEvent) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn only_identical_probes_share_a_pending_class_read() {
+        let slot = RefCell::default();
+        let id = ClientOrderId::from("first");
+        let probe = || ClassQuery(id, None).reserve(&slot);
+        let pending = probe().unwrap().unwrap();
+        assert!(probe().unwrap().is_none());
+        assert!(
+            ClassQuery(id, Some(VenueOrderId::from("venue")))
+                .reserve(&slot)
+                .is_err()
+        );
+        assert!(
+            ClassQuery(ClientOrderId::from("other"), None)
+                .reserve(&slot)
+                .is_err()
+        );
+        drop(pending);
+        assert!(probe().unwrap().is_some());
+    }
 
     #[rstest::rstest]
     fn class_reduction_requires_an_owned_net_position_and_matching_broker_entry() {

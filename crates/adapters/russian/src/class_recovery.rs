@@ -327,18 +327,7 @@ impl ClassScope {
 
         for request in requests {
             let working = active.contains(&request.to_string());
-            let observation = if working {
-                let at = owner
-                    .journal()
-                    .order(request)
-                    .context("missing working intent")?
-                    .prepared_at();
-                owner
-                    .recover_class_limit(request, self.book.resolve(self.instrument(), at, at)?)
-                    .await?
-            } else {
-                owner.recover(request).await?
-            };
+            let observation = owner.recover(request).await?;
             let order = owner
                 .journal()
                 .order(request)

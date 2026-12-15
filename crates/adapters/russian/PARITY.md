@@ -584,9 +584,12 @@ applies to the mixed backtest. The broker limitations above still apply.
 
 ## Exchange sessions
 
-Trade, index and status streams wait up to 250 ms for the local clock to reach
-the exchange timestamp. They preserve exchange time and record local
-initialization after the wait. Larger clock leads fail the session.
+Trade, index and status streams, REST order books and streaming depth
+snapshots wait up to 250 ms for the local clock to reach the exchange
+timestamp. They preserve exchange time and record local initialization
+after the wait. Larger leads fail the request or stream. Cancel replies use
+the same time bound before recording the acknowledgement. An uncertain
+reply requires a status query on the original order.
 
 Use `subscribe_index_prices` and `unsubscribe_index_prices` on a strategy
 with the T-Bank data client. The supported reference identities are
@@ -899,12 +902,19 @@ acceptance remains open.
 Position and fill queries can include a single retained unfilled DAY
 limit during class account reconciliation. Restart requires the original
 native cache, a matching order and a stable broker inventory. The client
-compares the limit against the broker's initial security price and checks
-the entire cash or title block in Positions and Portfolio. Futures also
+checks the lot size, dated terms and broker's initial security price
+before recording a working DAY status. This applies to individual and bulk
+queries as well as startup. A bond price in points must match the clean
+limit. A RUB price must match its exact nominal conversion. Concurrent
+queries with identical client and venue IDs can share a pending read until
+the worker starts it. Reconciliation checks the entire cash or title
+block in Positions and Portfolio. Futures also
 require independent confirmation from WithdrawLimits. A second submission
 is refused while the first order is working. An active partial fill or an
-unexplained block prevents startup. Live recovery of resting class orders
-still needs broker confirmation.
+unexplained block prevents startup. In the T-Bank sandbox, a second
+LiveNode process recovered an unfilled one-lot OFZ 26238 DAY buy with its
+reservation and cancelled it. The broker released the full RUB block.
+Other instrument classes still require separate broker confirmation.
 
 `QueryAccount` requests a new reconciliation on the lifecycle timer.
 Requests may coalesce. A snapshot started before the latest request cannot
