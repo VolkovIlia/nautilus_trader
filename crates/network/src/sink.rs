@@ -115,7 +115,11 @@ impl SocketStateSink {
         Ok(())
     }
 
-    pub(crate) fn publish_websocket(&self, state: SocketState) {
+    /// Reports an availability edge for a transport with its own synchronized lifecycle.
+    ///
+    /// The caller must suppress duplicate transitions, initial failures and deliberate shutdown.
+    /// Callbacks run synchronously and must not re-enter this sink.
+    pub fn publish(&self, state: SocketState) {
         let _guard = self.transition_lock.lock();
         self.notify(state);
     }

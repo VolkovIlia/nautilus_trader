@@ -288,7 +288,7 @@ impl RussianHistoryDataClient {
             sender,
             tasks: TaskGroup::new(),
             connected: false,
-            streams: Subscriptions::default(),
+            streams: Subscriptions::new(id),
             historical_terms: None,
             iss_volume_units: HashMap::new(),
             calendars: HashMap::new(),
@@ -465,15 +465,19 @@ impl DataClient for RussianHistoryDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected
+        self.connected && self.streams.healthy()
     }
 
     fn is_disconnected(&self) -> bool {
-        !self.connected
+        !self.is_connected()
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
         if self.connected {
+            anyhow::ensure!(
+                self.streams.healthy(),
+                "release failed subscriptions before reconnecting the data client"
+            );
             return Ok(());
         }
 

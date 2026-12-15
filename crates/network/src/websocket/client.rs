@@ -2665,7 +2665,7 @@ where
     on_handoff();
 
     if let Some(sink) = state_sink {
-        sink.publish_websocket(SocketState::Disconnected);
+        sink.publish(SocketState::Disconnected);
     }
 
     ReconnectRequestOutcome::Accepted

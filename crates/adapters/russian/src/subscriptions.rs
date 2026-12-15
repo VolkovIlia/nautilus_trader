@@ -11,6 +11,7 @@ mod definitions;
 
 use std::{
     collections::HashMap,
+    fmt::Display,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -18,12 +19,17 @@ use std::{
 use anyhow::Context;
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_live::task::{TaskGroup, TaskRef};
+use nautilus_live::{
+    SocketControl, SocketControlFactory, SocketReconnectRequestOutcome,
+    task::{TaskGroup, TaskRef},
+};
 use nautilus_model::{
     data::{BarType, Data, InstrumentStatus},
     enums::MarketStatusAction,
-    identifiers::InstrumentId,
+    identifiers::{ClientId, InstrumentId},
 };
+use nautilus_network::{SocketState, SocketStateSink};
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use self::snapshot::{Kind, Observation};
@@ -57,15 +63,35 @@ struct Publication {
     state: Readiness,
     last_event: Option<UnixNanos>,
     reconnects: u32,
+    sink: SocketStateSink,
+    transport: Option<CancellationToken>,
 }
 
 impl Publication {
-    fn new() -> Self {
+    fn new(sink: SocketStateSink) -> Self {
         Self {
             state: Readiness::AwaitingSnapshot,
             last_event: None,
             reconnects: 0,
+            sink,
+            transport: None,
         }
+    }
+
+    fn request_reconnect(&self) -> SocketReconnectRequestOutcome {
+        use SocketReconnectRequestOutcome as Outcome;
+        if matches!(self.state, Readiness::Released | Readiness::Failed) {
+            return Outcome::Closed;
+        }
+        let Some(token) = &self.transport else {
+            return Outcome::AlreadyReconnecting;
+        };
+
+        if token.is_cancelled() {
+            return Outcome::AlreadyReconnecting;
+        }
+        token.cancel();
+        Outcome::Accepted
     }
 
     fn await_snapshot(&mut self) -> bool {
@@ -119,12 +145,60 @@ impl Publication {
     }
 }
 
+// A worker owns one RPC at a time. The transport lifetime is independent of
+// the first usable quote, candle recovery and exchange trading status.
+struct Session {
+    publication: Arc<Mutex<Publication>>,
+    reconnect: CancellationToken,
+}
+
+impl Session {
+    fn open(publication: &Arc<Mutex<Publication>>) -> Option<Self> {
+        let mut state = publication.lock().ok()?;
+        if matches!(state.state, Readiness::Released | Readiness::Failed)
+            || state.transport.is_some()
+        {
+            return None;
+        }
+        let reconnect = CancellationToken::new();
+        state.transport = Some(reconnect.clone());
+        state.sink.publish(SocketState::Connected);
+        Some(Self {
+            publication: Arc::clone(publication),
+            reconnect,
+        })
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let mut state = self
+            .publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.transport = None;
+        if state.state != Readiness::Released {
+            state.sink.publish(SocketState::Disconnected);
+        }
+    }
+}
+
+fn endpoint(kind: &str, instrument: impl Display) -> String {
+    let label = format!("tbank-{kind}-{instrument}");
+    if crate::common::segment(&label).is_ok() {
+        label
+    } else {
+        format!("tbank-{kind}-{:x}", Sha256::digest(label.as_bytes()))
+    }
+}
+
 #[derive(Debug)]
 struct OwnedStream {
     depth: usize,
     cancel: CancellationToken,
     publication: Arc<Mutex<Publication>>,
     task: TaskRef,
+    control: SocketControl,
 }
 
 impl OwnedStream {
@@ -137,6 +211,8 @@ impl OwnedStream {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.state = Readiness::Released;
         self.cancel.cancel();
+        drop(state);
+        self.control.deregister();
     }
 }
 
@@ -146,8 +222,9 @@ enum Feed {
     Trades(InstrumentId),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Subscriptions {
+    sockets: SocketControlFactory,
     tasks: TaskGroup,
     streams: HashMap<(InstrumentId, Consumer), OwnedStream>,
     feeds: HashMap<Feed, OwnedStream>,
@@ -156,6 +233,54 @@ pub(crate) struct Subscriptions {
 }
 
 impl Subscriptions {
+    pub(crate) fn new(client_id: ClientId) -> Self {
+        Self {
+            sockets: SocketControlFactory::new(client_id, None),
+            tasks: TaskGroup::new(),
+            streams: HashMap::new(),
+            feeds: HashMap::new(),
+            snapshots: HashMap::new(),
+            definitions: None,
+        }
+    }
+
+    pub(crate) fn healthy(&self) -> bool {
+        self.streams
+            .values()
+            .chain(self.feeds.values())
+            .chain(self.snapshots.values())
+            .all(|stream| {
+                stream.task.is_active()
+                    && stream
+                        .publication
+                        .lock()
+                        .is_ok_and(|state| state.state != Readiness::Failed)
+            })
+            && self
+                .definitions
+                .as_ref()
+                .is_none_or(|sender| !sender.is_closed())
+    }
+
+    fn publication(
+        &self,
+        label: String,
+        recoverable: bool,
+    ) -> (SocketControl, Arc<Mutex<Publication>>) {
+        let control = self.sockets.control(label);
+        let publication = Arc::new(Mutex::new(Publication::new(control.sink())));
+        let weak = Arc::downgrade(&publication);
+        control.register(move || {
+            if !recoverable {
+                return SocketReconnectRequestOutcome::Unsupported;
+            }
+            weak.upgrade()
+                .and_then(|owner| owner.lock().ok().map(|state| state.request_reconnect()))
+                .unwrap_or(SocketReconnectRequestOutcome::Closed)
+        });
+        (control, publication)
+    }
+
     fn ensure_capacity(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.streams.len() + self.feeds.len() + self.snapshots.len() < MAX_STREAMS
@@ -185,7 +310,11 @@ impl Subscriptions {
         self.unsubscribe_snapshot(mapping.instrument, kind);
         self.ensure_capacity()?;
         let cancel = self.tasks.cancellation_token();
-        let publication = Arc::new(Mutex::new(Publication::new()));
+        let label = match kind {
+            Kind::Index => "index",
+            Kind::Status => "status",
+        };
+        let (control, publication) = self.publication(endpoint(label, mapping.instrument), true);
         let task = self.tasks.spawn_named(
             match kind {
                 Kind::Status => "tbank-instrument-status",
@@ -207,6 +336,7 @@ impl Subscriptions {
                 cancel,
                 publication,
                 task,
+                control,
             },
         );
         Ok(())
@@ -250,7 +380,11 @@ impl Subscriptions {
         }
         self.ensure_capacity()?;
         let cancel = self.tasks.cancellation_token();
-        let publication = Arc::new(Mutex::new(Publication::new()));
+        let label = match consumer {
+            Consumer::Quote => "quotes",
+            Consumer::Depth => "depth",
+        };
+        let (control, publication) = self.publication(endpoint(label, mapping.instrument), true);
         let task = self.tasks.spawn_named(
             "tbank-book-stream",
             run(
@@ -270,6 +404,7 @@ impl Subscriptions {
                 cancel,
                 publication,
                 task,
+                control,
             },
         );
         Ok(())
@@ -336,7 +471,11 @@ impl Subscriptions {
         }
         self.ensure_capacity()?;
         let cancel = self.tasks.cancellation_token();
-        let publication = Arc::new(Mutex::new(Publication::new()));
+        let (label, recoverable) = match key {
+            Feed::Bars(bar) => (endpoint("bars", bar), true),
+            Feed::Trades(id) => (endpoint("trades", id), false),
+        };
+        let (control, publication) = self.publication(label, recoverable);
         let task = self.tasks.spawn_named(
             name,
             run_feed(
@@ -355,6 +494,7 @@ impl Subscriptions {
                 cancel,
                 publication,
                 task,
+                control,
             },
         );
         Ok(())
@@ -451,8 +591,17 @@ async fn run_feed(
                 Err(e) => return Err(e),
             };
 
+            let Some(session) = Session::open(&publication) else {
+                return Ok(());
+            };
+
             loop {
-                let next = match stream.next_live_observation().await {
+                let observation = tokio::select! {
+                    biased;
+                    () = session.reconnect.cancelled() => Err(anyhow::anyhow!("reconnect requested").context(Interrupted)),
+                    result = stream.next_live_observation() => result,
+                };
+                let next = match observation {
                     Ok(next) => next,
                     Err(e)
                         if matches!(selection, Selection::Candles(..))
@@ -465,6 +614,7 @@ async fn run_feed(
                         retries += 1;
                         log::warn!("T-Bank candle stream interrupted, reconnect {retries}: {e:#}");
                         drop(stream);
+                        drop(session);
                         tokio::time::sleep(Duration::from_secs(1 << retries)).await;
                         continue 'session;
                     }
@@ -661,6 +811,9 @@ async fn run_snapshot(
                     continue;
                 }
             };
+            let Some(session) = Session::open(&publication) else {
+                return;
+            };
             // Reconcile changes between the initial read and acknowledgement.
             let event = observer.snapshot(&client, &mapping, kind).await;
 
@@ -677,7 +830,9 @@ async fn run_snapshot(
                 tokio::pin!(next);
                 let result = loop {
                     tokio::select! {
-                        result = &mut next => break result,
+                        biased;
+                        () = session.reconnect.cancelled() => break None,
+                        result = &mut next => break Some(result),
                         _ = refresh.tick() => {
                             let event = observer.snapshot(&client, &mapping, kind).await;
 
@@ -686,6 +841,9 @@ async fn run_snapshot(
                             }
                         },
                     }
+                };
+                let Some(result) = result else {
+                    break;
                 };
                 let event = match result {
                     Ok(Observation::Index(price)) => observer.index(price),
@@ -709,6 +867,13 @@ async fn run_snapshot(
                 if !publish_snapshot(event, &publication, &cancel, &sender) {
                     return;
                 }
+            }
+            drop(stream);
+            let requested = session.reconnect.is_cancelled();
+            drop(session);
+
+            if requested {
+                continue;
             }
             let event = observer.snapshot(&client, &mapping, kind).await;
 
@@ -787,55 +952,64 @@ async fn run(
         };
 
         match session {
-            Ok(mut stream) => loop {
-                let snapshot = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return,
-                    result = stream.next_snapshot() => result,
+            Ok(mut stream) => {
+                let Some(transport) = Session::open(&publication) else {
+                    return;
                 };
 
-                match snapshot {
-                    Ok(snapshot) => {
-                        if let Err(e) = publish(snapshot, consumer, &sender, &publication, &cancel)
-                        {
-                            log::warn!("T-Bank snapshot publication stopped: {e:#}");
+                loop {
+                    let snapshot = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        () = transport.reconnect.cancelled() => break,
+                        result = stream.next_snapshot() => result,
+                    };
+
+                    match snapshot {
+                        Ok(snapshot) => {
+                            if let Err(e) =
+                                publish(snapshot, consumer, &sender, &publication, &cancel)
+                            {
+                                log::warn!("T-Bank snapshot publication stopped: {e:#}");
+                                break;
+                            }
+                        }
+                        Err(e) if e.is::<SnapshotTimeout>() => {
+                            drop(stream);
+                            drop(transport);
+                            {
+                                let Ok(mut state) = publication.lock() else {
+                                    return;
+                                };
+
+                                if !state.await_snapshot() {
+                                    return;
+                                }
+                            }
+                            let result = tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => return,
+                                result = wait_for_exchange(&client, &mapping) => result,
+                            };
+
+                            match result {
+                                Ok(true) => continue 'session,
+                                Ok(false) => log::warn!("T-Bank subscription gap: {e}"),
+                                Err(status_error) => {
+                                    log::warn!(
+                                        "T-Bank subscription gap: {e}, status failed: {status_error:#}"
+                                    );
+                                }
+                            }
+                            break;
+                        }
+                        Err(e) => {
+                            log::warn!("T-Bank subscription gap: {e:#}");
                             break;
                         }
                     }
-                    Err(e) if e.is::<SnapshotTimeout>() => {
-                        drop(stream);
-                        {
-                            let Ok(mut state) = publication.lock() else {
-                                return;
-                            };
-
-                            if !state.await_snapshot() {
-                                return;
-                            }
-                        }
-                        let result = tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => return,
-                            result = wait_for_exchange(&client, &mapping) => result,
-                        };
-
-                        match result {
-                            Ok(true) => continue 'session,
-                            Ok(false) => log::warn!("T-Bank subscription gap: {e}"),
-                            Err(status_error) => {
-                                log::warn!(
-                                    "T-Bank subscription gap: {e}, status failed: {status_error:#}"
-                                );
-                            }
-                        }
-                        break;
-                    }
-                    Err(e) => {
-                        log::warn!("T-Bank subscription gap: {e:#}");
-                        break;
-                    }
                 }
-            },
+            }
             Err(e) => log::warn!("T-Bank subscription connection failed: {e:#}"),
         }
         let delay = {
@@ -868,6 +1042,121 @@ mod tests {
     };
 
     use super::*;
+
+    #[rstest::rstest]
+    fn native_socket_reconnect_targets_only_the_live_generation() {
+        use nautilus_common::{
+            live::set_system_event_sender,
+            messages::{SystemEvent, system::SocketState as State},
+        };
+        use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome as Outcome};
+
+        // The runner sender is scoped to one thread for its entire lifetime.
+        std::thread::spawn(|| {
+            let client = ClientId::from("TBANK");
+            let registry = SocketReconnectRegistry::default();
+            let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+            set_system_event_sender(sender);
+            let streams = registry.scope(|| Subscriptions::new(client));
+            let quotes = endpoint("quotes", "SBER-TQBR.MOEX");
+            let trades = endpoint("trades", "SBER-TQBR.MOEX");
+            let (control, publication) = streams.publication(quotes.clone(), true);
+            let (_trades, other) = streams.publication(trades.clone(), false);
+            let handle = registry.handle(client, quotes.as_str().into()).unwrap();
+            assert_eq!(handle.request_reconnect(), Outcome::AlreadyReconnecting);
+            assert!(events.try_recv().is_err());
+
+            let first = Session::open(&publication).unwrap();
+            let peer = Session::open(&other).unwrap();
+            assert!(Session::open(&publication).is_none());
+            assert_eq!(handle.request_reconnect(), Outcome::Accepted);
+            assert_eq!(handle.request_reconnect(), Outcome::AlreadyReconnecting);
+            assert!(first.reconnect.is_cancelled());
+            assert!(!peer.reconnect.is_cancelled());
+            let trade = registry.handle(client, trades.as_str().into()).unwrap();
+            assert_eq!(trade.request_reconnect(), Outcome::Unsupported);
+            drop(first);
+            assert_eq!(handle.request_reconnect(), Outcome::AlreadyReconnecting);
+            let second = Session::open(&publication).unwrap();
+            assert!(!second.reconnect.is_cancelled());
+            publication.lock().unwrap().state = Readiness::Released;
+            control.deregister();
+            drop(second);
+            assert!(registry.handle(client, quotes.as_str().into()).is_none());
+            assert!(Session::open(&publication).is_none());
+            let (_replacement, fresh) = streams.publication(quotes.clone(), true);
+            let current = Session::open(&fresh).unwrap();
+            assert_eq!(handle.request_reconnect(), Outcome::Closed);
+            assert!(!current.reconnect.is_cancelled());
+
+            for (endpoint, state) in [
+                (&quotes, State::Connected),
+                (&trades, State::Connected),
+                (&quotes, State::Disconnected),
+                (&quotes, State::Connected),
+                (&quotes, State::Connected),
+            ] {
+                let SystemEvent::SocketState(event) = events.try_recv().unwrap();
+                assert_eq!(event.client_id, client);
+                assert_eq!(event.endpoint.as_str(), endpoint);
+                assert_eq!(event.state, state);
+            }
+            assert!(events.try_recv().is_err());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn terminal_book_failure_invalidates_health_until_release() {
+        let mut streams = Subscriptions::new(ClientId::from("TBANK"));
+        let id = InstrumentId::from("SBER-TQBR.MOEX");
+        let (control, publication) = streams.publication(endpoint("quotes", id), true);
+        let cancel = streams.tasks.cancellation_token();
+        let task = streams
+            .tasks
+            .spawn_named("book", cancel.clone().cancelled_owned())
+            .unwrap();
+        streams.streams.insert(
+            (id, Consumer::Quote),
+            OwnedStream {
+                depth: 1,
+                cancel,
+                publication: Arc::clone(&publication),
+                task,
+                control,
+            },
+        );
+
+        for _ in 0..MAX_RECONNECTS {
+            assert!(publication.lock().unwrap().gap().is_some());
+            assert!(streams.healthy());
+        }
+        assert!(publication.lock().unwrap().gap().is_none());
+        assert!(!streams.healthy());
+        assert!(Session::open(&publication).is_none());
+        assert_eq!(
+            publication.lock().unwrap().request_reconnect(),
+            SocketReconnectRequestOutcome::Closed
+        );
+        streams.unsubscribe(id, Consumer::Quote);
+        assert!(streams.healthy());
+        streams.disconnect().await.unwrap();
+    }
+
+    #[rstest::rstest]
+    fn endpoint_labels_are_stable_bounded_and_distinguish_instruments() {
+        assert_eq!(
+            endpoint("status", "SBER-TQBR.MOEX"),
+            "tbank-status-SBER-TQBR.MOEX"
+        );
+        let escaped = endpoint("quotes", "symbol/with/slash.MOEX");
+        crate::common::segment(&escaped).unwrap();
+        assert_eq!(escaped, endpoint("quotes", "symbol/with/slash.MOEX"));
+        assert_ne!(escaped, endpoint("quotes", "symbol-with-slash.MOEX"));
+        crate::common::segment(&endpoint("bars", "Z".repeat(150))).unwrap();
+    }
 
     #[rstest::rstest]
     fn only_confirmed_exchange_breaks_and_dealer_sessions_pause_snapshot_retries() {
@@ -923,7 +1212,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sender = EventSender::new(tx);
         let cancel = CancellationToken::new();
-        let publication = Mutex::new(Publication::new());
+        let publication = Mutex::new(Publication::new(SocketStateSink::new(|_| {})));
         let event = status_event(
             InstrumentId::from("SBER-TQBR.MOEX"),
             "SECURITY_TRADING_STATUS_NORMAL_TRADING",
@@ -944,7 +1233,7 @@ mod tests {
             &sender
         ));
         cancel.cancel();
-        let fresh = Mutex::new(Publication::new());
+        let fresh = Mutex::new(Publication::new(SocketStateSink::new(|_| {})));
         assert!(!publish_snapshot(
             Some(Data::InstrumentStatus(event)),
             &fresh,
@@ -974,7 +1263,7 @@ mod tests {
 
     #[rstest::rstest]
     fn one_sided_book_does_not_create_quote_and_reconnect_cannot_regress() {
-        let mut state = Publication::new();
+        let mut state = Publication::new(SocketStateSink::new(|_| {}));
         assert!(!state.admit(&snapshot(10), Consumer::Quote).unwrap());
         assert_eq!(state.state, Readiness::AwaitingSnapshot);
         assert!(state.admit(&snapshot(11), Consumer::Depth).unwrap());
@@ -988,7 +1277,7 @@ mod tests {
 
     #[rstest::rstest]
     fn exchange_pause_preserves_watermark_retry_budget_and_terminal_states() {
-        let mut state = Publication::new();
+        let mut state = Publication::new(SocketStateSink::new(|_| {}));
         assert_eq!(state.gap(), Some(Duration::from_secs(1)));
         assert!(state.admit(&snapshot(10), Consumer::Depth).unwrap());
         assert!(state.await_snapshot());
@@ -1006,7 +1295,7 @@ mod tests {
 
     #[rstest::rstest]
     fn advancing_books_restore_budget_across_independent_gaps() {
-        let mut state = Publication::new();
+        let mut state = Publication::new(SocketStateSink::new(|_| {}));
 
         for session in 1..=u64::from(MAX_RECONNECTS) + 2 {
             assert!(
@@ -1028,7 +1317,7 @@ mod tests {
 
     #[rstest::rstest]
     fn repeated_books_and_unusable_quotes_cannot_extend_reconnects() {
-        let mut state = Publication::new();
+        let mut state = Publication::new(SocketStateSink::new(|_| {}));
         for delay in [1, 2, 4] {
             assert_eq!(state.gap(), Some(Duration::from_secs(delay)));
             assert!(state.admit(&snapshot(10), Consumer::Depth).unwrap());
@@ -1036,7 +1325,7 @@ mod tests {
         }
         assert!(state.gap().is_none());
         assert!(state.admit(&snapshot(11), Consumer::Depth).is_err());
-        let mut state = Publication::new();
+        let mut state = Publication::new(SocketStateSink::new(|_| {}));
         for event in 1..=u64::from(MAX_RECONNECTS) {
             assert!(state.gap().is_some());
             assert!(!state.admit(&snapshot(event), Consumer::Quote).unwrap());

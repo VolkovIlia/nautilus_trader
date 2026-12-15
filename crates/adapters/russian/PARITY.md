@@ -615,11 +615,53 @@ precedes all successful `OrderUpdated` events. A checkpoint restores the
 confirmed changes, remaining reservations and rate usage. This batch behavior
 applies to the mixed backtest. The broker limitations above still apply.
 
+## Live transport events
+
+The T-Bank data client publishes gRPC transport changes through
+`SocketStateChanged`. In Rust and Python, subscribe to socket state before
+requesting market data. The event carries the configured data client ID.
+Use the endpoint received in the event when requesting a reconnect.
+
+```python
+def on_start(self):
+    self.subscribe_socket_state(client_id=self.data_client_id)
+    self.subscribe_quotes(self.instrument_id, client_id=self.data_client_id)
+
+
+def on_socket_state(self, event):
+    self.log.info(f"{event.endpoint} {event.state}")
+
+
+def on_stop(self):
+    self.unsubscribe_quotes(self.instrument_id, client_id=self.data_client_id)
+    self.unsubscribe_socket_state(client_id=self.data_client_id)
+```
+
+Quotes, book depth, trades, instrument status and index prices use
+`tbank-quotes-`, `tbank-depth-`, `tbank-trades-`, `tbank-status-` and
+`tbank-index-` followed by the instrument ID. The candle endpoint uses
+`tbank-bars-` followed by the full bar type. A label outside the native
+endpoint character or length limits uses a SHA-256 digest after its prefix.
+
+A connected event marks an open transport. Continue to require a fresh,
+validated observation before acting on prices. An active stream loss
+publishes one disconnected event. Failed connection attempts, retry
+exhaustion and deliberate unsubscribe do not add a disconnect event.
+`DataClient.is_connected()` becomes false when a retained subscription
+worker fails permanently. Release the failed subscription and repair any
+required history before subscribing again.
+
+Use `self.reconnect_socket(event.client_id, event.endpoint)` for a selected
+active quote, depth, status, index or candle transport. The request keeps
+the normal retry limits and candle overlap checks. Duplicate requests
+coalesce during recovery. Anonymous trades require explicit history repair
+and resubscription. A socket event cannot confirm an order outcome.
+
 ## Exchange sessions
 
-Trade, index and status streams, REST order books and streaming depth
-snapshots wait up to 250 ms for the local clock to reach the exchange
-timestamp. They preserve exchange time and record local initialization
+Trade, index and status streams, REST last prices, REST order books and
+streaming depth snapshots wait up to 250 ms for the local clock to reach
+the exchange timestamp. They preserve exchange time and record local initialization
 after the wait. Larger leads fail the request or stream. Cancel replies use
 the same time bound before recording the acknowledgement. An uncertain
 reply requires a status query on the original order.

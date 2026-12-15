@@ -398,11 +398,7 @@ pub(crate) fn native_snapshot(
     Ok(MarketSnapshot { depth, quote })
 }
 
-fn decode_last(
-    value: Value,
-    mapping: &MarketMapping,
-    received: UnixNanos,
-) -> anyhow::Result<MarketLastPrice> {
+async fn decode_last(value: Value, mapping: &MarketMapping) -> anyhow::Result<MarketLastPrice> {
     let mut wire: LastPrices = serde_json::from_value(value)?;
     anyhow::ensure!(wire.last_prices.len() == 1, "expected one last price");
     let row = wire.last_prices.pop().context("last price unavailable")?;
@@ -411,11 +407,15 @@ fn decode_last(
         row.last_price_type == "LAST_PRICE_EXCHANGE",
         "last price source is not exchange"
     );
+    let price = mapping.price(&row.price)?;
+    let ts_event = try_datetime_to_unix_nanos(row.time)?;
+    anyhow::ensure!(ts_event.as_u64() > 0, "invalid exchange timestamp");
+    let ts_init = crate::common::receipt_time(ts_event).await?;
     Ok(MarketLastPrice {
         instrument: mapping.instrument,
-        price: mapping.price(&row.price)?,
-        ts_event: timestamp(row.time, received)?,
-        ts_init: received,
+        price,
+        ts_event,
+        ts_init,
     })
 }
 
@@ -548,7 +548,7 @@ impl TBankClient {
                 json!({"instrumentId": [mapping.uid], "lastPriceType": "LAST_PRICE_EXCHANGE"}),
             )
             .await?;
-        decode_last(value, mapping, get_atomic_clock_realtime().get_time_ns())
+        decode_last(value, mapping).await
     }
 
     /// Read anonymous exchange trades in a bounded recent interval.
@@ -698,6 +698,32 @@ mod tests {
             "bids": [{"price":{"units":"100","nano":250_000_000},"quantity":"3"},
                 {"price":{"units":"100"},"quantity":"1"}],
             "asks": [{"price":{"units":"101"},"quantity":"2"}]})
+    }
+
+    #[tokio::test]
+    async fn last_price_reconciliation_checks_identity_source_and_clock_lead() {
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let at = UnixNanos::from(now.as_u64() + 5_000_000);
+        let mut row = json!({"lastPrices": [{
+            "instrumentUid": "verified-uid",
+            "price": {"units": "100", "nano": 250_000_000},
+            "lastPriceType": "LAST_PRICE_EXCHANGE",
+            "time": at.to_datetime_utc().to_string(),
+        }]});
+        let price = decode_last(row.clone(), &mapping()).await.unwrap();
+        assert_eq!(price.ts_event, at);
+        assert!(price.ts_init >= at);
+        let invalid = UnixNanos::from(now.as_u64() + 60_000_000_000);
+        row["lastPrices"][0]["time"] = json!(invalid.to_datetime_utc().to_string());
+        assert!(decode_last(row.clone(), &mapping()).await.is_err());
+        row["lastPrices"][0]["time"] = json!("1970-01-01T00:00:00Z");
+        assert!(decode_last(row.clone(), &mapping()).await.is_err());
+        row["lastPrices"][0]["time"] = json!(now.to_datetime_utc().to_string());
+        row["lastPrices"][0]["instrumentUid"] = json!("other");
+        assert!(decode_last(row.clone(), &mapping()).await.is_err());
+        row["lastPrices"][0]["instrumentUid"] = json!("verified-uid");
+        row["lastPrices"][0]["lastPriceType"] = json!("LAST_PRICE_DEALER");
+        assert!(decode_last(row, &mapping()).await.is_err());
     }
 
     #[tokio::test]
