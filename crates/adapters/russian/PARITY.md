@@ -552,10 +552,22 @@ to two lots. A restart from the original cache and a journal ending at the
 third replacement intent recovered all three updates in sequence.
 Production broker confirmation is still outstanding.
 
-The T-Bank cash and sandbox bond clients accept a single change in a batch
-under the same conditions as an individual replacement. Larger batches are
-refused before dispatch. Other instruments in the single-instrument class
-client require cancellation and resubmission.
+The single-instrument sandbox client also accepts changes to an unfilled
+DAY limit for a deliverable currency or metal settled in RUB. Pass the
+new total in native units and the price per quote nominal. For example,
+when the lot size is 1,000 CNY, a two-lot replacement uses quantity 2,000.
+The client checks the retained quote nominal against the refreshed broker
+definition and verifies the RUB wire price per unit. It reconciles both
+wallets and the delivery position before reusing the original reservation.
+A larger buy requires broker capacity for the entire new quantity. A sale
+requires the full asset quantity and free RUB for the commission.
+The price may stay unchanged when resizing or move away from the market.
+
+The T-Bank cash client and the sandbox bond, currency and metal routes
+accept a single change in a batch under the same conditions as an
+individual replacement. Larger batches are refused before dispatch.
+The single-instrument futures and options routes require cancellation
+and resubmission.
 A local refusal produces `OrderModifyDenied` or `OrderCancelDenied` for each
 matching pending command. These events leave the original order in place.
 A queued duplicate or a retained broker request cannot be treated as an
@@ -611,6 +623,13 @@ timestamp. They preserve exchange time and record local initialization
 after the wait. Larger leads fail the request or stream. Cancel replies use
 the same time bound before recording the acknowledgement. An uncertain
 reply requires a status query on the original order.
+
+Keep the host clock synchronized and monitor its offset independently
+of market data latency. A lagging host can exhaust the subscription
+reconnect budget even when the network is healthy. If logs report
+`broker event exceeds clock skew limit`, compare the reported lead
+with the host offset. Restore clock synchronization and verify fresh
+data after resubscribing. Reconcile open orders before resuming trading.
 
 Use `subscribe_index_prices` and `unsubscribe_index_prices` on a strategy
 with the T-Bank data client. The supported reference identities are

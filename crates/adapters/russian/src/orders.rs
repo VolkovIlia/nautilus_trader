@@ -784,6 +784,26 @@ impl PreparedOrder {
     ) -> anyhow::Result<Self> {
         match (verified.manifest.family, self.production_bond_nominal) {
             (InstrumentFamily::Share | InstrumentFamily::Fund, None) => {}
+            (InstrumentFamily::Currency, None) => {
+                let QuoteConvention::CurrencyPerQuoteNominal { quote_nominal } =
+                    terms.money.quotation
+                else {
+                    anyhow::bail!("missing deliverable quote nominal");
+                };
+                anyhow::ensure!(
+                    self.price_unit == PriceUnit::Currency
+                        && self.terms_id == terms.id
+                        && terms.money.currency == Currency::RUB()
+                        && quote_nominal > Decimal::ZERO
+                        && self.price_nanos
+                            == Some(ratio(
+                                self.native_price.context("missing deliverable limit")?,
+                                quote_nominal,
+                                9,
+                            )?),
+                    "deliverable replacement terms changed"
+                );
+            }
             (InstrumentFamily::Bond, None) => {
                 let nominal = crate::live_instruments::money(
                     &verified.source["instrument"]["nominal"],
@@ -953,11 +973,17 @@ impl PreparedOrder {
                     .checked_mul(nominal)
                     .is_some_and(|value| amount.checked_mul(Decimal::from(100)) == Some(value))
             }
-            (
-                PriceUnit::Currency,
-                QuoteConvention::CurrencyPerUnit | QuoteConvention::CurrencyPerQuoteNominal { .. },
-            ) if wire.currency.eq_ignore_ascii_case("rub") => {
+            (PriceUnit::Currency, QuoteConvention::CurrencyPerUnit)
+                if wire.currency.eq_ignore_ascii_case("rub") =>
+            {
                 self.price_nanos == Some(ratio(amount, Decimal::ONE, 9)?)
+            }
+            (PriceUnit::Currency, QuoteConvention::CurrencyPerQuoteNominal { quote_nominal })
+                if wire.currency.eq_ignore_ascii_case("rub")
+                    && terms.money.currency == Currency::RUB() =>
+            {
+                self.price_nanos == Some(ratio(amount, Decimal::ONE, 9)?)
+                    && self.price_nanos == Some(ratio(expected, quote_nominal, 9)?)
             }
             _ => false,
         };
@@ -3228,15 +3254,17 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
-    #[case::sandbox(false, false, OrderSide::Buy)]
-    #[case::production(true, false, OrderSide::Buy)]
-    #[case::production_bond(true, true, OrderSide::Buy)]
-    #[case::production_bond_sale(true, true, OrderSide::Sell)]
-    #[case::sandbox_bond(false, true, OrderSide::Buy)]
-    #[case::sandbox_bond_sale(false, true, OrderSide::Sell)]
+    #[case::sandbox(false, InstrumentFamily::Share, OrderSide::Buy)]
+    #[case::production(true, InstrumentFamily::Share, OrderSide::Buy)]
+    #[case::production_bond(true, InstrumentFamily::Bond, OrderSide::Buy)]
+    #[case::production_bond_sale(true, InstrumentFamily::Bond, OrderSide::Sell)]
+    #[case::sandbox_bond(false, InstrumentFamily::Bond, OrderSide::Buy)]
+    #[case::sandbox_bond_sale(false, InstrumentFamily::Bond, OrderSide::Sell)]
+    #[case::delivery(false, InstrumentFamily::Currency, OrderSide::Buy)]
+    #[case::delivery_sale(false, InstrumentFamily::Currency, OrderSide::Sell)]
     fn replacement_chain_recovers_only_missing_native_updates(
         #[case] production: bool,
-        #[case] bond: bool,
+        #[case] family: InstrumentFamily,
         #[case] side: OrderSide,
     ) {
         use nautilus_model::{
@@ -3246,33 +3274,36 @@ pub(crate) mod tests {
 
         use crate::execution_client::retained_replacement_updates;
 
-        let (verified, terms) = if bond { bond_fixture() } else { fixture() };
+        let bond = family == InstrumentFamily::Bond;
+        let (mut verified, mut terms) = if bond { bond_fixture() } else { fixture() };
+        if family == InstrumentFamily::Currency {
+            verified.manifest.family = family;
+            terms.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+                quote_nominal: Decimal::from(100),
+            };
+        }
         let lot = verified.manifest.mapping.lot_size;
-        let initial = if bond {
-            let order = PreparedOrder::prepare(
-                "account",
-                UUID4::new(),
-                ClientOrderId::from("client"),
-                &verified,
-                &terms,
-                side,
-                OrderInstruction::LimitDay,
-                Decimal::from(20),
-                Some(Decimal::new(10025, 2)),
-                11.into(),
-                5,
-            )
-            .unwrap();
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("client"),
+            &verified,
+            &terms,
+            side,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::new(10025, 2)),
+            11.into(),
+            5,
+        )
+        .unwrap();
 
-            if production {
-                order
-                    .with_production_bond_nominal(Decimal::from(1000))
-                    .unwrap()
-            } else {
-                order
-            }
+        let initial = if production && bond {
+            order
+                .with_production_bond_nominal(Decimal::from(1000))
+                .unwrap()
         } else {
-            prepared()
+            order
         };
         let id = initial.client_order_id();
         let instrument = initial.instrument();
@@ -3408,6 +3439,32 @@ pub(crate) mod tests {
             assert_eq!(body["confirmMarginTrade"], false);
             assert_eq!(body["idempotencyKey"], cmd.command_id.to_string());
             assert_eq!(body["orderId"], prior.venue_order_id);
+            if family == InstrumentFamily::Currency {
+                assert_eq!(body["priceType"], "PRICE_TYPE_CURRENCY");
+                assert_eq!(body["price"]["units"], "1");
+                assert_eq!(
+                    body["price"]["nano"],
+                    match (price, side) {
+                        (None, _) => 2_500_000,
+                        (Some(_), OrderSide::Buy) => 0,
+                        (Some(_), OrderSide::Sell) => 10_000_000,
+                    }
+                );
+                let mut raw = json!({"initialSecurityPrice":body["price"]});
+                raw["initialSecurityPrice"]["currency"] = json!("rub");
+                replacement.verify_class_limit(&raw, &terms).unwrap();
+                let mut changed = terms.clone();
+                changed.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+                    quote_nominal: Decimal::ONE,
+                };
+                assert!(replacement.verify_class_limit(&raw, &changed).is_err());
+                assert!(
+                    original
+                        .prepare_replacement(&cmd, &native, &verified, &changed, at.into(), 10)
+                        .is_err()
+                );
+            }
+
             if bond {
                 assert_eq!(body["priceType"], "PRICE_TYPE_POINT");
                 let units = if price.is_some() && side == OrderSide::Sell {

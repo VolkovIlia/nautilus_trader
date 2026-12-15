@@ -1877,7 +1877,7 @@ impl SandboxOrderClient {
         self.dispatch_replacement(target, revised, body).await
     }
 
-    pub(crate) async fn replace_class_bond(
+    pub(crate) async fn replace_class_limit(
         &mut self,
         target: UUID4,
         revised: PreparedOrder,
