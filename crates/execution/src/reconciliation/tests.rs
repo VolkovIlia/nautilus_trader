@@ -5838,6 +5838,7 @@ fn test_create_inferred_reconciliation_trade_id_differs_across_instruments() {
 #[rstest]
 fn test_inferred_reconciliation_trade_ids_returns_only_verified_reconciliation_fills(
     instrument: InstrumentAny,
+    #[values(false, true)] released: bool,
 ) {
     let account_id = AccountId::from("TEST-001");
     let venue_order_id = VenueOrderId::from("V-INFERRED-FILLS");
@@ -5879,6 +5880,36 @@ fn test_inferred_reconciliation_trade_ids_returns_only_verified_reconciliation_f
         .quantity(Quantity::from(200))
         .price(Price::from("1.00000"))
         .build();
+
+    if released {
+        use nautilus_model::{enums::TriggerType, events::OrderReleased};
+
+        let mut limit = order.init_event().clone();
+        limit.trigger_instrument_id = Some(instrument.id());
+        let mut held = limit.clone();
+        held.order_type = OrderType::StopLimit;
+        held.emulation_trigger = Some(TriggerType::BidAsk);
+        held.trigger_type = Some(TriggerType::BidAsk);
+        held.trigger_price = Some(Price::from("0.99999"));
+        held.event_id = UUID4::new();
+        let release = OrderReleased::new(
+            order.trader_id(),
+            order.strategy_id(),
+            instrument.id(),
+            order.client_order_id(),
+            Price::from("1.00000"),
+            UUID4::new(),
+            1.into(),
+            1.into(),
+        );
+        order = OrderAny::from_events(vec![
+            OrderEventAny::Initialized(held),
+            OrderEventAny::Initialized(limit),
+            OrderEventAny::Released(release),
+        ])
+        .unwrap();
+    }
+
     submit_accept(&mut order, account_id, venue_order_id);
 
     for (trade_id, last_qty, ts_event, reconciliation) in [

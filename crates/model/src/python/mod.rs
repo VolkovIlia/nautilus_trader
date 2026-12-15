@@ -265,6 +265,10 @@ pub fn model(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     // Orders
+    m.add_function(wrap_pyfunction!(
+        crate::python::orders::py_order_from_events,
+        m
+    )?)?;
     m.add_class::<crate::orders::LimitOrder>()?;
     m.add_class::<crate::orders::LimitIfTouchedOrder>()?;
     m.add_class::<crate::orders::MarketIfTouchedOrder>()?;

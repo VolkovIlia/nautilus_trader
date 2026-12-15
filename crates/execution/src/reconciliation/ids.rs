@@ -164,7 +164,7 @@ pub fn create_position_reconciliation_venue_order_id(
 ///
 /// Returns an error if candidate order history cannot be replayed.
 pub fn inferred_reconciliation_trade_ids(order: &OrderAny) -> anyhow::Result<Vec<TradeId>> {
-    let events = order.events();
+    let events = order.events_ref();
     let trade_ids = order.trade_ids();
 
     let is_candidate = |fill: &OrderFilled| {
@@ -173,18 +173,18 @@ pub fn inferred_reconciliation_trade_ids(order: &OrderAny) -> anyhow::Result<Vec
             && trade_ids.contains(&&fill.trade_id)
     };
 
-    if !events
+    let Some(first_candidate) = events
         .iter()
-        .any(|event| matches!(event, OrderEventAny::Filled(fill) if is_candidate(fill)))
-    {
-        return Ok(Vec::new());
-    }
-
-    let Some((first, remaining)) = events.split_first() else {
+        .position(|event| matches!(event, OrderEventAny::Filled(fill) if is_candidate(fill)))
+    else {
         return Ok(Vec::new());
     };
 
-    let mut projected = OrderAny::from_events(vec![(*first).clone()]).map_err(|e| {
+    // Replay the complete prefix so an emulator release can replace the held
+    // order before we inspect each candidate fill's cumulative quantity.
+    let (prefix, remaining) = events.split_at(first_candidate);
+
+    let mut projected = OrderAny::from_events(prefix.to_vec()).map_err(|e| {
         anyhow::anyhow!(
             "cannot replay order {} for inferred fill detection: {e}",
             order.client_order_id(),
@@ -194,7 +194,7 @@ pub fn inferred_reconciliation_trade_ids(order: &OrderAny) -> anyhow::Result<Vec
     let mut inferred_trade_ids = Vec::new();
 
     for event in remaining {
-        projected.apply((*event).clone()).map_err(|e| {
+        projected.apply(event.clone()).map_err(|e| {
             anyhow::anyhow!(
                 "cannot replay order {} for inferred fill detection: {e}",
                 order.client_order_id(),

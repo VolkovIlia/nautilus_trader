@@ -27,8 +27,8 @@ use super::{
     trailing_stop_limit::TrailingStopLimitOrder, trailing_stop_market::TrailingStopMarketOrder,
 };
 use crate::{
-    enums::{LiquiditySide, OrderStatus},
-    events::OrderEventAny,
+    enums::{LiquiditySide, OrderStatus, OrderType, TimeInForce},
+    events::{OrderEventAny, OrderInitialized, OrderReleased},
     identifiers::OrderListId,
     types::Price,
 };
@@ -75,6 +75,9 @@ pub enum OrderAny {
 impl OrderAny {
     /// Creates a new [`OrderAny`] instance from the given `events`.
     ///
+    /// Replays an emulator transformation only when the replacement initialization
+    /// matches the held order and immediately precedes its release.
+    ///
     /// # Errors
     ///
     /// Returns an error if:
@@ -95,13 +98,92 @@ impl OrderAny {
         let mut order = Self::try_from(init.clone())
             .map_err(|source| OrderReplayError::InvalidInitialization { source })?;
 
-        for event in events.into_iter().skip(1) {
+        let mut remaining = events.into_iter().skip(1).peekable();
+        while let Some(event) = remaining.next() {
+            if let OrderEventAny::Initialized(init) = &event
+                && let Some(OrderEventAny::Released(release)) = remaining.peek()
+                && order.matches_release(init, release)
+            {
+                let mut next = Self::try_from(init.clone())
+                    .map_err(|source| OrderReplayError::InvalidInitialization { source })?;
+                let history = order.events_ref().iter().cloned();
+
+                match &mut next {
+                    Self::Limit(target) => {
+                        target.liquidity_side = order.liquidity_side();
+                        target.prepend_events(history);
+                    }
+                    Self::Market(target) => target.prepend_events(history),
+                    _ => {
+                        return Err(OrderReplayError::ApplyFailed {
+                            source: OrderError::AlreadyInitialized,
+                        });
+                    }
+                }
+                order = next;
+                continue;
+            }
+
             order
                 .apply(event)
                 .map_err(|source| OrderReplayError::ApplyFailed { source })?;
         }
 
         Ok(order)
+    }
+
+    // The emulator persists a new initialization immediately before OrderReleased.
+    // Reconstruct that specific transition without allowing arbitrary reinitialization.
+    fn matches_release(&self, init: &OrderInitialized, release: &OrderReleased) -> bool {
+        if !matches!(
+            self.status(),
+            OrderStatus::Initialized | OrderStatus::Emulated
+        ) || self.emulation_trigger().is_none()
+            || init.event_id == self.init_id()
+            || release.client_order_id != self.client_order_id()
+            || release.instrument_id != self.instrument_id()
+            || release.trader_id != self.trader_id()
+            || release.strategy_id != self.strategy_id()
+        {
+            return false;
+        }
+
+        let mut expected = OrderInitialized::from(self);
+        expected.event_id = init.event_id;
+        expected.ts_event = init.ts_event;
+        expected.ts_init = init.ts_init;
+        expected.emulation_trigger = None;
+        expected.trigger_price = None;
+        expected.trigger_type = None;
+        expected.activation_price = None;
+        expected.limit_offset = None;
+        expected.trailing_offset = None;
+        expected.trailing_offset_type = None;
+
+        match self.order_type() {
+            OrderType::StopLimit | OrderType::LimitIfTouched | OrderType::TrailingStopLimit => {
+                expected.order_type = OrderType::Limit;
+                expected.trigger_instrument_id =
+                    Some(self.trigger_instrument_id().unwrap_or(self.instrument_id()));
+            }
+            OrderType::Limit
+            | OrderType::StopMarket
+            | OrderType::MarketIfTouched
+            | OrderType::TrailingStopMarket => {
+                expected.order_type = OrderType::Market;
+                expected.price = None;
+                expected.display_qty = None;
+                expected.post_only = false;
+                expected.expire_time = None;
+                expected.trigger_instrument_id = None;
+                if expected.time_in_force == TimeInForce::Gtd {
+                    expected.time_in_force = TimeInForce::Gtc;
+                }
+            }
+            _ => return false,
+        }
+
+        &expected == init
     }
 
     /// Returns a reference to the [`crate::events::OrderInitialized`] event.

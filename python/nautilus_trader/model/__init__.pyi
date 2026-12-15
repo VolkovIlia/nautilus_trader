@@ -221,6 +221,7 @@ __all__ = [
     "margin_account_from_account_events",
     "moex_calculate_nanos",
     "new_generic_spread_id",
+    "order_from_events",
     "probability_to_bet",
     "refine_vol_and_greeks",
     "register_custom_data_class",
@@ -9174,6 +9175,19 @@ def moex_calculate_nanos(terms_json: str, request_json: str) -> int: ...
 def new_generic_spread_id(
     instrument_ratios: typing.Sequence[tuple[InstrumentId, int]],
 ) -> InstrumentId: ...
+def order_from_events(
+    events: typing.Sequence[typing.Any],
+) -> (
+    LimitOrder
+    | LimitIfTouchedOrder
+    | MarketIfTouchedOrder
+    | MarketOrder
+    | MarketToLimitOrder
+    | StopLimitOrder
+    | StopMarketOrder
+    | TrailingStopLimitOrder
+    | TrailingStopMarketOrder
+): ...
 def probability_to_bet(
     probability: decimal.Decimal, volume: decimal.Decimal, side: OrderSide
 ) -> Bet: ...

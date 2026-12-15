@@ -14,7 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use nautilus_core::{UUID4, python::to_pyvalue_err};
-use pyo3::{IntoPyObjectExt, Py, PyAny, PyResult, Python};
+use pyo3::{IntoPyObjectExt, Py, PyAny, PyResult, Python, pyfunction};
 use rust_decimal::Decimal;
 
 use crate::{
@@ -25,9 +25,28 @@ use crate::{
         Order, OrderAny, StopLimitOrder, StopMarketOrder, TrailingStopLimitOrder,
         TrailingStopMarketOrder,
     },
-    python::events::order::order_event_to_pyobject,
+    python::events::order::{order_event_to_pyobject, pyobject_to_order_event},
     types::Quantity,
 };
+
+/// Replays native order events and returns the resulting concrete order.
+///
+/// # Errors
+///
+/// Returns an error if an event is unsupported or the history cannot be replayed.
+#[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
+#[pyfunction(name = "order_from_events")]
+#[gen_stub(override_return_type(
+    type_repr = "LimitOrder | LimitIfTouchedOrder | MarketIfTouchedOrder | MarketOrder | MarketToLimitOrder | StopLimitOrder | StopMarketOrder | TrailingStopLimitOrder | TrailingStopMarketOrder"
+))]
+pub fn py_order_from_events(py: Python, events: Vec<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+    let events = events
+        .into_iter()
+        .map(|event| pyobject_to_order_event(py, event))
+        .collect::<PyResult<Vec<_>>>()?;
+    let order = OrderAny::from_events(events).map_err(to_pyvalue_err)?;
+    order_any_to_pyobject(py, order)
+}
 
 pub mod limit;
 pub mod limit_if_touched;

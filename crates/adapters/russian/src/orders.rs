@@ -3051,6 +3051,8 @@ pub(crate) mod tests {
             assert_eq!(execution.get_messages().len(), 1);
             cached = cache.borrow().order_owned(&first).unwrap();
             verify_active_oco(&cache.borrow(), &cached, client, &prepared).unwrap();
+            let replayed = OrderAny::from_events(cached.events_ref().to_vec()).unwrap();
+            verify_active_oco(&cache.borrow(), &replayed, client, &prepared).unwrap();
             assert!(verify_active_oco(&Cache::default(), &cached, client, &prepared).is_err());
             let mut wrong_list = cached.clone();
             wrong_list.set_order_list_id(OrderListId::from("OTHER"));

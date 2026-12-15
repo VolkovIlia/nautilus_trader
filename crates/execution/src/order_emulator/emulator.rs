@@ -5774,6 +5774,24 @@ mod tests {
             OrderInitialized::from(&*cached_order),
             expected_command.order_init
         );
+        let replayed = OrderAny::from_events(cached_order.events_ref().to_vec()).unwrap();
+        assert_eq!(replayed.events_ref(), cached_order.events_ref());
+        assert_eq!(replayed.status(), OrderStatus::Released);
+        assert_eq!(
+            OrderInitialized::from(&replayed),
+            expected_command.order_init
+        );
+        let mut tampered = replayed.events_ref().to_vec();
+        let [
+            ..,
+            OrderEventAny::Initialized(replacement),
+            OrderEventAny::Released(_),
+        ] = tampered.as_mut_slice()
+        else {
+            panic!("expected initialization and release");
+        };
+        replacement.quantity = Quantity::from(3);
+        assert!(OrderAny::from_events(tampered).is_err());
         assert!(other_commands.is_empty());
     }
 

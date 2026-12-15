@@ -41,9 +41,11 @@ from nautilus_trader.model import Money
 from nautilus_trader.model import OrderAccepted
 from nautilus_trader.model import OrderCanceled
 from nautilus_trader.model import OrderDenied
+from nautilus_trader.model import OrderEmulated
 from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderInitialized
 from nautilus_trader.model import OrderRejected
+from nautilus_trader.model import OrderReleased
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderStatus
 from nautilus_trader.model import OrderSubmitted
@@ -62,6 +64,82 @@ from nautilus_trader.model import TrailingStopLimitOrder
 from nautilus_trader.model import TrailingStopMarketOrder
 from nautilus_trader.model import TriggerType
 from nautilus_trader.model import VenueOrderId
+from nautilus_trader.model import order_from_events
+
+
+def test_order_from_events_restores_released_limit() -> None:
+    """
+    Replay a stop-limit release and reject incomplete or unrelated events.
+    """
+    trader = TraderId("TRADER-001")
+    strategy = StrategyId("S-001")
+    instrument = InstrumentId.from_str("OBLG-TQBR.MOEX")
+    key = ClientOrderId("O-001")
+    price = Price.from_str("205.00")
+    trigger = Price.from_str("214.00")
+
+    held = StopLimitOrder(
+        trader_id=trader,
+        strategy_id=strategy,
+        instrument_id=instrument,
+        client_order_id=key,
+        order_side=OrderSide.BUY,
+        quantity=Quantity.from_int(1),
+        price=price,
+        trigger_price=trigger,
+        trigger_type=TriggerType.BID_ASK,
+        time_in_force=TimeInForce.DAY,
+        post_only=False,
+        reduce_only=False,
+        quote_quantity=False,
+        emulation_trigger=TriggerType.BID_ASK,
+        init_id=UUID4(),
+        ts_init=1,
+    )
+
+    limit = LimitOrder(
+        trader_id=trader,
+        strategy_id=strategy,
+        instrument_id=instrument,
+        client_order_id=key,
+        order_side=OrderSide.BUY,
+        quantity=held.quantity,
+        price=price,
+        time_in_force=TimeInForce.DAY,
+        post_only=False,
+        reduce_only=False,
+        quote_quantity=False,
+        trigger_instrument_id=instrument,
+        init_id=UUID4(),
+        ts_init=3,
+    )
+
+    emulated = OrderEmulated(trader, strategy, instrument, key, UUID4(), 2, 2)
+    release = OrderReleased(trader, strategy, instrument, key, trigger, UUID4(), 4, 4)
+    events = [*held.events(), emulated, *limit.events(), release]
+
+    restored = order_from_events(events)
+
+    assert isinstance(restored, LimitOrder)
+    assert restored.status == OrderStatus.RELEASED
+    assert restored.price == price
+    assert restored.events() == events
+    with pytest.raises(ValueError, match="already initialized"):
+        order_from_events(events[:-1])
+
+    other = OrderReleased(
+        trader,
+        strategy,
+        instrument,
+        ClientOrderId("O-002"),
+        trigger,
+        UUID4(),
+        4,
+        4,
+    )
+
+    with pytest.raises(ValueError, match="already initialized"):
+        order_from_events([*events[:-1], other])
 
 
 def test_market_order_construction() -> None:

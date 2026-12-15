@@ -188,6 +188,18 @@ emulator cancels its child before strategy order-event callbacks are active.
 Spread fills do not create positions. A child of a filled spread order can resume when the parent
 instrument definition remains cached.
 
+### Replaying an order history
+
+To reconstruct an order from its events in Python, import `order_from_events` from
+`nautilus_trader.model` and call `order_from_events(order.events())`. In Rust, use
+`OrderAny::from_events(order.events_ref().to_vec())`. Both calls create an independent order
+without updating the cache or submitting commands.
+
+Keep both initialization events in the history of a released order. Replay checks that the
+replacement matches the held order and that the next event releases that same order. A history
+that ends at the second initialization fails replay. After release, the result is a market or
+limit order and retains the original events.
+
 ## Best practices
 
 **Best practices**: when working with emulated orders, follow these rules.
