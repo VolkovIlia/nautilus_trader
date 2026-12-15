@@ -23,7 +23,8 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     accounts::{
         Account, AccountAny, BaseAccount, BettingAccount, CashAccount, MarginAccount,
-        WalletAccount, margin_model::FUTURES_MARGIN_PER_LOT,
+        WalletAccount,
+        margin_model::{FUTURES_MARGIN_PER_LOT, MarginModel},
     },
     enums::{AccountType, OptionPremiumStyle, OrderSide, OrderType, PriceType},
     events::{AccountState, OrderFilled},
@@ -249,23 +250,7 @@ impl AccountsManager {
             log::error!("Bond maintenance margin requires dated settlement accounting");
             return None;
         }
-        let mut ordered: Vec<&Position> = positions;
-        ordered.sort_by_key(|p| (p.ts_opened, p.id));
-
-        let legs: Vec<(Decimal, Decimal, u64)> = ordered
-            .iter()
-            .map(|p| {
-                assert_eq!(
-                    p.instrument_id,
-                    instrument.id(),
-                    "Position not for instrument {}",
-                    instrument.id()
-                );
-                (p.signed_decimal_qty(), p.avg_px_open, p.ts_opened.as_u64())
-            })
-            .collect();
-
-        let (net_signed_qty, net_avg_px) = fold_net_position(&legs);
+        let (net_signed_qty, net_avg_px) = Self::net_position(instrument, positions);
 
         let mut currency = account
             .base_currency
@@ -382,6 +367,20 @@ impl AccountsManager {
         }
 
         let margin_maint = Money::from_decimal(total_margin_maint, currency).ok()?;
+
+        if Self::reserves_futures_position(account, instrument) {
+            let cache = self.cache.borrow();
+            let orders = cache.orders_open(
+                None,
+                Some(&instrument.id()),
+                None,
+                Some(&account.id()),
+                None,
+            );
+            let orders = orders.iter().map(|order| &**order).collect::<Vec<_>>();
+            self.apply_initial_margin(account, instrument, &orders, net_signed_qty, net_avg_px)?;
+        }
+
         if total_margin_maint.is_zero() {
             account.clear_maintenance_margin(instrument.id());
         } else {
@@ -657,6 +656,35 @@ impl AccountsManager {
         Some(self.generate_unleveraged_account_state(account, ts_event))
     }
 
+    fn net_position(instrument: &InstrumentAny, positions: Vec<&Position>) -> (Decimal, Decimal) {
+        let mut ordered: Vec<&Position> = positions;
+        ordered.sort_by_key(|p| (p.ts_opened, p.id));
+
+        let legs: Vec<(Decimal, Decimal, u64)> = ordered
+            .iter()
+            .map(|p| {
+                assert_eq!(
+                    p.instrument_id,
+                    instrument.id(),
+                    "Position not for instrument {}",
+                    instrument.id()
+                );
+                (p.signed_decimal_qty(), p.avg_px_open, p.ts_opened.as_u64())
+            })
+            .collect();
+
+        fold_net_position(&legs)
+    }
+
+    fn reserves_futures_position(account: &MarginAccount, instrument: &InstrumentAny) -> bool {
+        matches!(instrument, InstrumentAny::FuturesContract(_))
+            && account.calculate_account_state
+            && instrument
+                .info()
+                .is_some_and(|info| info.contains_key(FUTURES_MARGIN_PER_LOT))
+            && account.margin_model().reserves_futures_position_margin()
+    }
+
     fn update_margin_init(
         &self,
         account: &mut MarginAccount,
@@ -664,6 +692,36 @@ impl AccountsManager {
         orders_open: &[&OrderAny],
         ts_event: UnixNanos,
     ) -> Option<AccountState> {
+        let (net_qty, net_price) = if Self::reserves_futures_position(account, instrument) {
+            let cache = self.cache.borrow();
+            let positions = cache.positions_open(
+                None,
+                Some(&instrument.id()),
+                None,
+                Some(&account.id()),
+                None,
+            );
+            Self::net_position(
+                instrument,
+                positions.iter().map(|position| &**position).collect(),
+            )
+        } else {
+            (Decimal::ZERO, Decimal::ZERO)
+        };
+        self.apply_initial_margin(account, instrument, orders_open, net_qty, net_price)?;
+        Some(self.generate_margin_account_state(account, ts_event))
+    }
+
+    // Open orders and net positions share the initial collateral balance.
+    // Rebuild both on either event so a fill cannot release the held lots.
+    fn apply_initial_margin(
+        &self,
+        account: &mut MarginAccount,
+        instrument: &InstrumentAny,
+        orders_open: &[&OrderAny],
+        net_qty: Decimal,
+        net_price: Decimal,
+    ) -> Option<()> {
         if matches!(instrument, InstrumentAny::Bond(_)) {
             log::error!("Bond initial margin requires dated settlement accounting");
             return None;
@@ -671,6 +729,28 @@ impl AccountsManager {
         let mut total_margin_init = Decimal::ZERO;
         let mut currency = instrument.settlement_currency();
         let mut source_currency: Option<Currency> = None;
+
+        if !net_qty.is_zero() {
+            let side = if net_qty.is_sign_positive() {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            let quantity = Quantity::from_decimal(net_qty.abs().normalize()).ok()?;
+            let price = Price::from_decimal_dp(net_price, instrument.price_precision()).ok()?;
+            let required = account
+                .calculate_initial_margin_for_side(instrument, quantity, price, side, None)
+                .ok()?;
+            let rate = self.calculate_xrate_to_base(
+                account.base_currency,
+                instrument,
+                required.currency,
+                side,
+            )?;
+            currency = account.base_currency.unwrap_or(required.currency);
+            source_currency = Some(required.currency);
+            total_margin_init = required.as_decimal().checked_mul(rate)?;
+        }
 
         for order in orders_open {
             assert_eq!(
@@ -790,7 +870,7 @@ impl AccountsManager {
                 source_currency = Some(margin_currency);
             }
 
-            total_margin_init += margin_init;
+            total_margin_init = total_margin_init.checked_add(margin_init)?;
         }
 
         // A per-lot requirement can carry sub-minor units. Keep the
@@ -833,7 +913,7 @@ impl AccountsManager {
 
         log::info!("{} margin_init={margin_init}", instrument.id());
 
-        Some(self.generate_margin_account_state(account, ts_event))
+        Some(())
     }
 
     fn update_balance_locked_betting(
@@ -5685,6 +5765,64 @@ mod tests {
                 expected,
                 Some(instrument.id()),
             )]
+        );
+    }
+
+    #[rstest]
+    #[case(OrderSide::Buy, dec!(20.002))]
+    #[case(OrderSide::Sell, dec!(30.004))]
+    fn test_fixed_futures_initial_margin_tracks_net_position(
+        #[case] side: OrderSide,
+        #[case] expected: Decimal,
+    ) {
+        let mut future = nautilus_model::instruments::stubs::futures_contract_es(None, None);
+        let spec = r#"{"instrument":"ESZ21.GLBX","currency":"USD","lot_size":"1","buy":"10.001","sell":"15.002"}"#;
+        future.info = Some(nautilus_core::Params::new(
+            [(FUTURES_MARGIN_PER_LOT.to_string(), spec.parse().unwrap())]
+                .into_iter()
+                .collect(),
+        ));
+        let instrument = InstrumentAny::FuturesContract(future);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::new(None, None)));
+        let manager = AccountsManager::new(clock, cache);
+        let mut account = build_margin_account_usd(100.0);
+        account.base.calculate_account_state = true;
+        let opposite = if side == OrderSide::Buy {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
+        let open = build_hedging_position(&instrument, side, "3", "100.00", "OPEN");
+        let offset = build_hedging_position(&instrument, opposite, "1", "101.00", "OFFSET");
+        let state = manager
+            .update_positions_in_place(
+                &mut account,
+                &instrument,
+                vec![&open, &offset],
+                UnixNanos::default(),
+            )
+            .unwrap();
+        assert_eq!(state.margins.len(), 1);
+        assert_eq!(state.margins[0].initial.as_decimal(), expected);
+        assert!(state.margins[0].maintenance.is_zero());
+        assert_eq!(
+            account
+                .balance_locked(Some(Currency::USD()))
+                .unwrap()
+                .as_decimal(),
+            expected
+        );
+        manager
+            .update_positions_in_place(&mut account, &instrument, Vec::new(), UnixNanos::default())
+            .unwrap();
+        assert!(account.margin(&instrument.id()).is_none());
+        assert_eq!(
+            account
+                .balance_free(Some(Currency::USD()))
+                .unwrap()
+                .as_decimal(),
+            dec!(100)
         );
     }
 

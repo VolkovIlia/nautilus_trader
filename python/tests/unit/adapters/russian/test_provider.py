@@ -561,26 +561,25 @@ class _MarginHistoryProbe(Strategy):
         self.observations.append((ts, contract.ts_init, Decimal(buy)))
 
 
-@pytest.mark.parametrize("chunk_size", [None, 1])
-@pytest.mark.parametrize("start", [None, 50, 150, 500, 550])
-def test_backtest_node_replays_futures_margin(
+def _margin_run(
     tmp_path: Path,
     start: int | None,
     chunk_size: int | None,
-) -> None:
-    """
-    Expose the last known margin at startup and subsequent revisions on time.
-    """
+    *,
+    balance: str,
+    quotes: list[tuple[int, str]],
+    definitions_first: bool,
+) -> tuple[BacktestRunConfig, InstrumentId]:
     row = _future_listing("TYPE_SECURITY", "SBER")
     provider = TBankInstrumentProvider.from_listings(json.dumps([["future", row]]), 100)
     instrument_id = provider.mappings[0][0]
     size = Quantity.from_int(1)
 
-    def quote(ts: int) -> QuoteTick:
+    def quote(ts: int, ask: str = "100.01") -> QuoteTick:
         return QuoteTick(
             instrument_id,
             Price.from_str("100.00"),
-            Price.from_str("100.01"),
+            Price.from_str(ask),
             size,
             size,
             ts,
@@ -596,7 +595,7 @@ def test_backtest_node_replays_futures_margin(
     )
     catalog = ParquetDataCatalog(str(tmp_path))
     catalog.write_instruments([first, next_contract])
-    catalog.write_quotes([quote(ts) for ts in (200, 400, 600, 700)])
+    catalog.write_quotes([quote(ts, ask) for ts, ask in quotes])
 
     venue = BacktestVenueConfig(
         name="MOEX",
@@ -604,9 +603,13 @@ def test_backtest_node_replays_futures_margin(
         account_type=AccountType.MARGIN,
         book_type=BookType.L1_MBP,
         base_currency=Currency.from_str("RUB"),
-        starting_balances=["1000 RUB"],
+        starting_balances=[balance],
         fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
     )
+
+    streams = [NautilusDataType.QuoteTick, NautilusDataType.Instrument]
+    if definitions_first:
+        streams.reverse()
 
     config = BacktestRunConfig(
         venues=[venue],
@@ -616,7 +619,7 @@ def test_backtest_node_replays_futures_margin(
                 catalog=DataCatalogConfig(path=str(tmp_path)),
                 instrument_id=instrument_id,
             )
-            for kind in (NautilusDataType.QuoteTick, NautilusDataType.Instrument)
+            for kind in streams
         ],
         engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
         start=start,
@@ -626,6 +629,131 @@ def test_backtest_node_replays_futures_margin(
         dispose_on_completion=False,
     )
 
+    return config, instrument_id
+
+
+class _FuturesPositionProbe(Strategy):
+    instrument_id: InstrumentId
+    balances: dict[int, tuple[Decimal, Decimal]]
+
+    fill_margins: list[tuple[int, Decimal]]
+
+    def on_order_filled(self, event: OrderFilled) -> None:
+        account = self.cache.account_for_venue(self.instrument_id.venue)
+        margin = account.initial_margin(self.instrument_id)
+        self.fill_margins.append(
+            (event.ts_event, margin.as_decimal() if margin is not None else Decimal(0)),
+        )
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.instrument_id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        ts = quote.ts_init
+        if ts == 200:
+            self.submit_order(
+                self.order_factory.stop_limit(
+                    self.instrument_id,
+                    OrderSide.BUY,
+                    Quantity.from_int(2),
+                    price=Price.from_str("101.00"),
+                    trigger_price=Price.from_str("101.00"),
+                    trigger_type=TriggerType.BID_ASK,
+                    emulation_trigger=TriggerType.BID_ASK,
+                    time_in_force=TimeInForce.DAY,
+                ),
+            )
+            return
+
+        account = self.cache.account_for_venue(self.instrument_id.venue)
+        margin = account.initial_margin(self.instrument_id)
+
+        self.balances[ts] = (
+            margin.as_decimal() if margin is not None else Decimal(0),
+            account.balance_free().as_decimal(),
+        )
+
+        if ts in (500, 600):
+            closing = ts == 600
+            self.submit_order(
+                self.order_factory.limit(
+                    self.instrument_id,
+                    OrderSide.SELL if closing else OrderSide.BUY,
+                    Quantity.from_int(2 if closing else 1),
+                    Price.from_str("100.00" if closing else "90.00"),
+                    reduce_only=closing,
+                    time_in_force=TimeInForce.DAY,
+                ),
+            )
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+def test_futures_margin_survives_emulator_fill_and_reprices_before_risk(
+    tmp_path: Path,
+    chunk_size: int | None,
+) -> None:
+    """
+    Revalue a filled stop before a same-time quote, deny expansion and allow exit.
+    """
+    config, instrument_id = _margin_run(
+        tmp_path,
+        150,
+        chunk_size,
+        balance="60 RUB",
+        quotes=[(200, "100.01"), *[(ts, "101.00") for ts in (300, 400, 500, 600, 700)]],
+        definitions_first=True,
+    )
+    node = BacktestNode([config])
+    try:
+        node.build()
+        probe = _FuturesPositionProbe(StrategyConfig())
+        probe.instrument_id = instrument_id
+        probe.balances = {}
+        probe.fill_margins = []
+        node.add_strategy(config.id, probe)
+        assert len(node.run()) == 1
+        # Each quote displays one lot. Partial entry holds the outstanding
+        # lot plus the filled lot. A reduce-only exit releases one at a time.
+        assert probe.fill_margins == [
+            (300, Decimal("20.002")),
+            (300, Decimal("20.002")),
+            (600, Decimal("25.001")),
+            (600, Decimal(0)),
+        ]
+        assert probe.balances[400] == (Decimal("20.002"), Decimal("39.998"))
+        assert probe.balances[500] == (Decimal("50.002"), Decimal("9.998"))
+        assert probe.balances[600] == probe.balances[500]
+        assert probe.balances[700] == (Decimal(0), Decimal(58))
+        orders = sorted(probe.cache.orders(), key=lambda order: order.ts_init)
+        assert [order.status for order in orders] == [
+            OrderStatus.FILLED,
+            OrderStatus.DENIED,
+            OrderStatus.FILLED,
+        ]
+        assert any(isinstance(event, OrderReleased) for event in orders[0].events())
+        assert not probe.cache.positions_open()
+    finally:
+        node.dispose()
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("start", [None, 50, 150, 500, 550])
+def test_backtest_node_replays_futures_margin(
+    tmp_path: Path,
+    start: int | None,
+    chunk_size: int | None,
+) -> None:
+    """
+    Expose the last known margin at startup and subsequent revisions on time.
+    """
+    config, instrument_id = _margin_run(
+        tmp_path,
+        start,
+        chunk_size,
+        balance="1000 RUB",
+        quotes=[(ts, "100.01") for ts in (200, 400, 600, 700)],
+        definitions_first=False,
+    )
     node = BacktestNode([config])
     try:
         if start is None:

@@ -85,6 +85,12 @@ pub trait MarginModel: Send + Sync {
     #[must_use]
     fn name(&self) -> &'static str;
 
+    /// Whether fixed per-lot initial margin also covers open futures exposure.
+    /// Custom models retain their own position margin policy by default.
+    fn reserves_futures_position_margin(&self) -> bool {
+        false
+    }
+
     /// Calculates the initial (order) margin requirement.
     ///
     /// # Errors
@@ -165,6 +171,10 @@ impl MarginModel for MarginModelHandle {
         self.0.name()
     }
 
+    fn reserves_futures_position_margin(&self) -> bool {
+        self.0.reserves_futures_position_margin()
+    }
+
     fn calculate_initial_margin(
         &self,
         instrument: &dyn Instrument,
@@ -235,6 +245,15 @@ impl MarginModel for MarginModelAny {
             Self::Leveraged(model) => model.name(),
             #[cfg(feature = "python")]
             Self::Python(model) => model.name(),
+        }
+    }
+
+    fn reserves_futures_position_margin(&self) -> bool {
+        match self {
+            Self::Standard(model) => model.reserves_futures_position_margin(),
+            Self::Leveraged(model) => model.reserves_futures_position_margin(),
+            #[cfg(feature = "python")]
+            Self::Python(model) => model.reserves_futures_position_margin(),
         }
     }
 
@@ -368,6 +387,10 @@ impl MarginModel for StandardMarginModel {
         "standard"
     }
 
+    fn reserves_futures_position_margin(&self) -> bool {
+        true
+    }
+
     fn calculate_initial_margin(
         &self,
         instrument: &dyn Instrument,
@@ -449,6 +472,10 @@ pub struct LeveragedMarginModel;
 impl MarginModel for LeveragedMarginModel {
     fn name(&self) -> &'static str {
         "leveraged"
+    }
+
+    fn reserves_futures_position_margin(&self) -> bool {
+        true
     }
 
     fn calculate_initial_margin(
@@ -814,6 +841,8 @@ mod tests {
     #[rstest]
     fn test_margin_model_any_default_is_leveraged() {
         let model = MarginModelAny::default();
+        assert!(model.reserves_futures_position_margin());
+        assert!(MarginModelHandle::new(StandardMarginModel).reserves_futures_position_margin());
         let instrument = ethusdt();
         let quantity = Quantity::from("10.000");
         let price = Price::from("5000.00");
@@ -902,6 +931,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(cloned_handle.name(), "fixed");
+        assert!(!cloned_handle.reserves_futures_position_margin());
         assert_eq!(initial_result, initial);
         assert_eq!(maintenance_result, maintenance);
     }

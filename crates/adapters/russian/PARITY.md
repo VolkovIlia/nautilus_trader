@@ -264,7 +264,13 @@ in `future.info["nautilus.futures_margin_per_lot.v1"]`. The built-in
 standard and leveraged margin models use these amounts without scaling
 them by the limit price or dividing them by leverage. RiskEngine passes
 the side on submission and modification. Portfolio uses each resting
-order's side and remaining quantity. Contracts without this specification
+order's side and remaining quantity. For locally calculated accounts the
+built-in models retain initial collateral for the net position as well.
+Long positions use the buy amount and shorts use the sell amount.
+Closing the position releases its share of the initial balance. This
+simulation policy uses no inferred maintenance rate. Custom margin
+models retain their existing position policy by default.
+Contracts without this specification
 retain their existing rate calculation. A malformed specification or a
 fractional lot fails the calculation.
 
@@ -283,8 +289,11 @@ contract covering the run alongside the quote config. Set the run start
 explicitly. BacktestNode registers the latest definition available at
 that instant and replays subsequent revisions in both streaming and
 oneshot runs. A revision of per-lot requirements also recalculates
-reservations for resting orders on a simulated margin account with
-locally calculated balances. Broker-reported balances are preserved.
+reservations for resting orders and net positions on a simulated margin
+account with locally calculated balances. For equal timestamps, feed
+order sets priority. Put the instrument config first to apply a revision
+before a simultaneous quote can trigger a stop or a new order.
+Broker-reported balances are preserved.
 The node rejects missing opening definitions and conflicting
 versions with identical availability times. Without a complete instrument
 stream, conflicting definitions still fail registration.

@@ -3390,8 +3390,8 @@ fn liquidation_bar_types(cache: &Cache) -> AHashMap<InstrumentId, Vec<BarType>> 
     by_instrument
 }
 
-// A resting order can span a change in exchange collateral requirements.
-// Revalue it before exposing the new contract to strategies. Reported
+// Orders and positions can span a change in collateral requirements.
+// Revalue them before exposing the new contract to strategies. Reported
 // reservations remain authoritative for externally managed accounts.
 fn revised_futures_reservation(
     cache: &Rc<RefCell<Cache>>,
@@ -3413,7 +3413,9 @@ fn revised_futures_reservation(
     let cache_ref = cache.borrow();
     let orders = cache_ref.orders_open(None, Some(&id), None, None, None);
 
-    if orders.is_empty() {
+    let positions = cache_ref.positions_open(None, Some(&id), None, None, None);
+
+    if orders.is_empty() && positions.is_empty() {
         return Ok(None);
     }
 
@@ -3431,13 +3433,17 @@ fn revised_futures_reservation(
             .is_none_or(|account_id| account_id == account.id())),
         "Open orders on {id} belong to another account"
     );
+    anyhow::ensure!(
+        positions
+            .iter()
+            .all(|position| position.account_id == account.id()),
+        "Open positions on {id} belong to another account"
+    );
     let orders = orders.iter().map(|order| &**order).collect::<Vec<_>>();
     let manager = AccountsManager::new(clock.clone(), cache.clone());
     let (updated, _) = manager
         .update_orders(&account, instrument, &orders, clock.borrow().timestamp_ns())
-        .ok_or_else(|| {
-            anyhow::anyhow!("Cannot recalculate initial margin for open orders on {id}")
-        })?;
+        .ok_or_else(|| anyhow::anyhow!("Cannot recalculate initial margin for {id}"))?;
     Ok(Some(updated))
 }
 
