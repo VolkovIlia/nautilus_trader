@@ -270,9 +270,13 @@ Long positions use the buy amount and shorts use the sell amount.
 Opposite orders share the available closing quantity. A two-lot long
 position with a three-lot sell limit retains the two buy requirements
 and adds one sell requirement. Other sell orders cannot reuse those
-two lots. Portfolio allocates closing capacity to reduce-only orders
-first, since they may execute before ordinary limits. RiskEngine checks
-the incremental opening quantity when a limit is amended.
+two lots. Portfolio and RiskEngine allocate closing capacity to
+reduce-only orders first, since they may execute before ordinary limits.
+If an ordinary limit already covers the position, adding a reduce-only
+exit can turn part of that limit into opening exposure. RiskEngine checks
+the extra collateral on submission and amendment, including batch
+amendments. Overlapping reduce-only exits displace at most the held
+quantity in total.
 
 Closing the position releases its share of the initial balance. This
 simulation policy uses no inferred maintenance rate. Custom margin

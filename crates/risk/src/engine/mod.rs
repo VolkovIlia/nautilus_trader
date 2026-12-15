@@ -2629,7 +2629,7 @@ impl RiskEngine {
 
         let net_futures = matches!(&account, AccountAny::Margin(margin)
             if AccountsManager::reserves_futures_position(margin, instrument));
-        let available_long_qty_raw = self.available_position_quantity(
+        let long_capacity = self.available_position_quantity(
             instrument.id(),
             account.id(),
             net_futures,
@@ -2638,19 +2638,18 @@ impl RiskEngine {
             orders,
         );
 
-        let available_short_qty_raw =
-            if matches!(account, AccountAny::Margin(_) | AccountAny::Betting(_)) {
-                self.available_position_quantity(
-                    instrument.id(),
-                    account.id(),
-                    net_futures,
-                    OrderSide::Buy,
-                    check,
-                    orders,
-                )
-            } else {
-                0
-            };
+        let short_capacity = if matches!(account, AccountAny::Margin(_) | AccountAny::Betting(_)) {
+            self.available_position_quantity(
+                instrument.id(),
+                account.id(),
+                net_futures,
+                OrderSide::Buy,
+                check,
+                orders,
+            )
+        } else {
+            ClosingCapacity::default()
+        };
 
         let mut risk = AccountRisk {
             engine: self,
@@ -2661,8 +2660,8 @@ impl RiskEngine {
             full_position_exit,
             max_notional,
             allow_borrowing,
-            available_long_qty_raw,
-            available_short_qty_raw,
+            long_capacity,
+            short_capacity,
             net_futures,
             cum_sell_qty_raw: 0,
             cum_buy_qty_raw: 0,
@@ -2709,7 +2708,7 @@ impl RiskEngine {
         order_side: OrderSide,
         check: RiskCheck<'_>,
         orders: &[&OrderAny],
-    ) -> QuantityRaw {
+    ) -> ClosingCapacity {
         let cache = self.cache.borrow();
         let (position_side, opposite) = match order_side {
             OrderSide::Buy => (PositionSide::Short, PositionSide::Long),
@@ -2735,9 +2734,10 @@ impl RiskEngine {
         }
 
         if position_quantity == 0 {
-            return 0;
+            return ClosingCapacity::default();
         }
 
+        let mut reduce_only_capacity = position_quantity;
         let pending_quantity: QuantityRaw = cache
             .orders_open(
                 None,
@@ -2748,8 +2748,14 @@ impl RiskEngine {
             )
             .iter()
             .filter(|order| check.original(order).is_none())
-            .map(|order| order.leaves_qty().raw())
-            .sum();
+            .map(|order| {
+                let quantity = order.leaves_qty().raw();
+                if net_futures && order.is_reduce_only() {
+                    reduce_only_capacity = reduce_only_capacity.saturating_sub(quantity);
+                }
+                quantity
+            })
+            .fold(0, QuantityRaw::saturating_add);
 
         let reserved_quantity = self
             .reservations
@@ -2765,7 +2771,13 @@ impl RiskEngine {
                     instrument_id: held_instrument,
                     side,
                     quantity,
-                } if held_instrument == instrument_id && side == order_side => Some(quantity.raw()),
+                    reduce_only,
+                } if held_instrument == instrument_id && side == order_side => {
+                    if net_futures && reduce_only {
+                        reduce_only_capacity = reduce_only_capacity.saturating_sub(quantity.raw());
+                    }
+                    Some(quantity.raw())
+                }
                 _ => None,
             })
             .fold(0, QuantityRaw::saturating_add);
@@ -2780,7 +2792,11 @@ impl RiskEngine {
             );
         }
 
-        available
+        ClosingCapacity {
+            available,
+            reduce_only: reduce_only_capacity,
+            original_reduce_only: reduce_only_capacity,
+        }
     }
 
     fn order_risk_quantity(
@@ -3282,6 +3298,7 @@ enum ReservedExposure {
         instrument_id: InstrumentId,
         side: OrderSide,
         quantity: Quantity,
+        reduce_only: bool,
     },
 }
 
@@ -3341,6 +3358,15 @@ impl<'a> RiskCheck<'a> {
     }
 }
 
+#[derive(Default)]
+struct ClosingCapacity {
+    available: QuantityRaw,
+    // Only reduce-only peers consume this higher-priority allocation.
+    // Track amendments separately from the orders they replace.
+    reduce_only: QuantityRaw,
+    original_reduce_only: QuantityRaw,
+}
+
 // Account balances and quotes stay fixed within one check; cached values expire before the next
 // command so it observes new balances, order states, and quotes.
 struct AccountRisk<'a> {
@@ -3352,8 +3378,8 @@ struct AccountRisk<'a> {
     full_position_exit: bool,
     max_notional: Option<Money>,
     allow_borrowing: bool,
-    available_long_qty_raw: QuantityRaw,
-    available_short_qty_raw: QuantityRaw,
+    long_capacity: ClosingCapacity,
+    short_capacity: ClosingCapacity,
     net_futures: bool,
     cum_sell_qty_raw: QuantityRaw,
     cum_buy_qty_raw: QuantityRaw,
@@ -3558,10 +3584,10 @@ impl AccountRisk<'_> {
                 && (matches!(self.account, AccountAny::Margin(_)) || original.is_sell()))
                 || (original.is_sell()
                     && self.cum_original_sell_qty_raw + quantity.raw()
-                        <= self.available_long_qty_raw)
+                        <= self.long_capacity.available)
                 || (original.is_buy()
                     && self.cum_original_buy_qty_raw + quantity.raw()
-                        <= self.available_short_qty_raw));
+                        <= self.short_capacity.available));
 
         if original.is_sell() {
             self.cum_original_sell_qty_raw += quantity.raw();
@@ -3585,7 +3611,7 @@ impl AccountRisk<'_> {
                         && (order.is_reduce_only()
                             || (order.is_sell()
                                 && (self.cum_sell_qty_raw + order.quantity().raw())
-                                    <= self.available_long_qty_raw));
+                                    <= self.long_capacity.available));
 
                     if !order.is_quote_quantity()
                         && order.is_sell()
@@ -3881,46 +3907,65 @@ impl AccountRisk<'_> {
         // Price only the excess lots, using the original allocation separately
         // so an earlier amendment cannot change the prior exposure of a peer.
         let (quantity_to_fund, original) = if self.net_futures {
-            let (available, pending, prior) = match order.order_side() {
+            let (capacity, pending, prior) = match order.order_side() {
                 OrderSide::Buy => (
-                    self.available_short_qty_raw,
+                    &mut self.short_capacity,
                     self.cum_buy_qty_raw,
                     self.cum_original_buy_qty_raw,
                 ),
                 OrderSide::Sell => (
-                    self.available_long_qty_raw,
+                    &mut self.long_capacity,
                     self.cum_sell_qty_raw,
                     self.cum_original_sell_qty_raw,
                 ),
             };
-            let opening = |qty: Quantity, used: QuantityRaw| {
-                AccountsManager::futures_opening_quantity(
-                    self.instrument,
-                    qty,
-                    available.saturating_sub(used),
+            let available = capacity.available;
+            let opening = |qty: Quantity, used: QuantityRaw, remaining: QuantityRaw| {
+                let free = available.saturating_sub(used);
+                // A reduce-only exit can displace an ordinary exit into opening
+                // exposure, but only up to the position other exits can still close.
+                let offset = if order.is_reduce_only() {
+                    qty.raw() - qty.raw().min(remaining).saturating_sub(free)
+                } else {
+                    free
+                };
+                AccountsManager::futures_opening_quantity(self.instrument, qty, offset).map_err(
+                    |e| {
+                        self.check.reject(
+                            self.engine,
+                            order,
+                            &OrderDeniedReason::InitialMarginCalculationFailed {
+                                detail: e.to_string(),
+                            }
+                            .to_string(),
+                        );
+                    },
                 )
-                .map_err(|e| {
-                    self.check.reject(
-                        self.engine,
-                        order,
-                        &OrderDeniedReason::InitialMarginCalculationFailed {
-                            detail: e.to_string(),
-                        }
-                        .to_string(),
-                    );
-                })
             };
-            let Ok(current) = opening(quantity, pending) else {
+            let Ok(current) = opening(quantity, pending, capacity.reduce_only) else {
                 return false;
             };
             let previous = if let Some((price, qty, reducing)) = original {
-                let Ok(uncovered) = opening(qty, prior.saturating_sub(qty.raw())) else {
+                let Ok(uncovered) = opening(
+                    qty,
+                    prior.saturating_sub(qty.raw()),
+                    capacity.original_reduce_only,
+                ) else {
                     return false;
                 };
-                Some((price, uncovered, reducing))
+
+                if order.is_reduce_only() {
+                    capacity.original_reduce_only =
+                        capacity.original_reduce_only.saturating_sub(qty.raw());
+                }
+                Some((price, uncovered, reducing && !order.is_reduce_only()))
             } else {
                 None
             };
+
+            if order.is_reduce_only() {
+                capacity.reduce_only = capacity.reduce_only.saturating_sub(reserved_quantity);
+            }
             (current, previous)
         } else {
             (quantity, original)
@@ -3933,7 +3978,9 @@ impl AccountRisk<'_> {
             log::debug!("Initial margin required: {required}");
         }
 
-        if self.reserve_position(order, quantity, reserved_quantity) {
+        if self.reserve_position(order, quantity, reserved_quantity)
+            && (!self.net_futures || quantity_to_fund.is_zero())
+        {
             if self.engine.config.debug {
                 log::debug!("Position-reducing order skips margin check");
             }
@@ -4203,8 +4250,8 @@ impl AccountRisk<'_> {
         reserved: QuantityRaw,
     ) -> bool {
         let (cumulative, available) = match order.order_side() {
-            OrderSide::Buy => (&mut self.cum_buy_qty_raw, self.available_short_qty_raw),
-            OrderSide::Sell => (&mut self.cum_sell_qty_raw, self.available_long_qty_raw),
+            OrderSide::Buy => (&mut self.cum_buy_qty_raw, self.short_capacity.available),
+            OrderSide::Sell => (&mut self.cum_sell_qty_raw, self.long_capacity.available),
         };
 
         let reducing = self.full_position_exit
@@ -4239,6 +4286,7 @@ impl AccountRisk<'_> {
                     instrument_id: self.instrument.id(),
                     side: order.order_side(),
                     quantity,
+                    reduce_only: order.is_reduce_only(),
                 },
                 wallet: false,
             });

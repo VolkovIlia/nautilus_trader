@@ -854,6 +854,92 @@ def test_futures_margin_offsets_exit_once_across_orders_and_amendments(
         node.dispose()
 
 
+class _FuturesExitPriorityProbe(Strategy):
+    instrument_id: InstrumentId
+    reduce_first: bool
+    amend: bool
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.instrument_id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        ts = quote.ts_init
+        if ts not in (200, 500, 550, 600):
+            return
+
+        if ts == 600 and self.amend:
+            orders = sorted(self.cache.orders_open(), key=lambda order: order.ts_init)
+            self.modify_orders(
+                [(order.client_order_id, Quantity.from_int(2), None, None) for order in orders],
+            )
+            return
+
+        entry = ts == 200
+        self.submit_order(
+            self.order_factory.limit(
+                self.instrument_id,
+                OrderSide.BUY if entry else OrderSide.SELL,
+                Quantity.from_int(1 if self.amend and not entry else 2),
+                quote.ask_price if entry else Price.from_str("110.00"),
+                time_in_force=TimeInForce.DAY,
+                reduce_only=ts in (600, 500 if self.reduce_first else 550),
+            ),
+        )
+
+
+@pytest.mark.parametrize("reduce_first", [False, True])
+@pytest.mark.parametrize("funded", [False, True])
+@pytest.mark.parametrize("amend", [False, True])
+def test_futures_margin_reserves_displaced_exit_once(
+    tmp_path: Path,
+    reduce_first: bool,
+    funded: bool,
+    amend: bool,
+) -> None:
+    """
+    Two reduce-only exits may displace the ordinary sell only once.
+    """
+    config, instrument_id = _margin_run(
+        tmp_path,
+        150,
+        1,
+        balance="90 RUB" if funded else "60 RUB",
+        quotes=[(ts, "100.01") for ts in (200, 300, 500, 550, 600, 700)],
+        definitions_first=True,
+    )
+    node = BacktestNode([config])
+    try:
+        node.build()
+        probe = _FuturesExitPriorityProbe(StrategyConfig())
+        probe.instrument_id = instrument_id
+        probe.reduce_first = reduce_first
+        probe.amend = amend
+        node.add_strategy(config.id, probe)
+        assert len(node.run()) == 1
+        orders = sorted(probe.cache.orders(), key=lambda order: order.ts_init)
+        if amend:
+            entry, first, second = orders
+            assert entry.status == OrderStatus.FILLED
+
+            for order in (first, second):
+                assert order.status == OrderStatus.ACCEPTED
+                assert order.quantity == Quantity.from_int(2 if funded else 1)
+                assert isinstance(order.events()[-1], OrderModifyDenied) == (not funded)
+        else:
+            assert [order.status for order in orders] == [
+                OrderStatus.FILLED,
+                OrderStatus.ACCEPTED,
+                OrderStatus.ACCEPTED if funded else OrderStatus.DENIED,
+                OrderStatus.ACCEPTED if funded or reduce_first else OrderStatus.DENIED,
+            ]
+        account = probe.cache.account_for_venue(instrument_id.venue)
+        expected = Decimal("80.002" if funded else "50.002")
+        assert account.initial_margin(instrument_id).as_decimal() == expected
+        assert account.balance_free().as_decimal() == Decimal("9.998")
+    finally:
+        node.dispose()
+
+
 @pytest.mark.parametrize("chunk_size", [None, 1])
 @pytest.mark.parametrize("start", [None, 50, 150, 500, 550])
 def test_backtest_node_replays_futures_margin(
