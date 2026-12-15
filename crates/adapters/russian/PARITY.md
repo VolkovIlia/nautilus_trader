@@ -250,6 +250,24 @@ observation time. Use `provider.load_futures_reference(response_json, observed_a
 for a future. Retain the broker's buy and sell margins in the instrument
 response and supply a matching QuoteTick available at the observation time.
 The initial margin ratio uses the larger of the two margins and the bid.
+
+The provider also records the exact buy and sell amounts per exchange lot
+in `future.info["nautilus.futures_margin_per_lot.v1"]`. The built-in
+standard and leveraged margin models use these amounts without scaling
+them by the limit price or dividing them by leverage. RiskEngine passes
+the side on submission and modification. Portfolio uses each resting
+order's side and remaining quantity. Contracts without this specification
+retain their existing rate calculation. A malformed specification or a
+fractional lot fails the calculation.
+
+Use `account.calculate_initial_margin(future, quantity, price, order_side=OrderSide.BUY)`
+in Python or `MarginAccount::calculate_initial_margin_for_side` in Rust.
+Omit the side in Python or call `calculate_initial_margin` in Rust for
+the larger requirement. Custom models keep their own calculation.
+The amounts describe the instrument snapshot. Refresh the instrument
+when the broker changes requirements. Live checks of available lots and
+actual account reserves still apply.
+
 The connected provider requests margins and a book independently. Only
 when both sides are explicitly empty can a dated broker close supply the
 reference price for a data definition. Inspect `margin_price_source`,

@@ -20,9 +20,64 @@ use std::{fmt::Debug, sync::Arc};
 use rust_decimal::Decimal;
 
 use crate::{
+    enums::OrderSide,
     instruments::Instrument,
     types::{Money, Price, Quantity},
 };
+
+/// Optional futures specification in instrument info. Amounts are positive
+/// decimal strings in quote currency per exchange lot, before any rounding.
+/// Without a known order side the built-in models reserve the larger amount.
+pub const FUTURES_MARGIN_PER_LOT: &str = "nautilus.futures_margin_per_lot.v1";
+
+fn fixed_futures_margin(
+    instrument: &dyn Instrument,
+    quantity: Quantity,
+    side: Option<OrderSide>,
+) -> anyhow::Result<Option<Money>> {
+    if instrument.instrument_class() != crate::enums::InstrumentClass::Future {
+        return Ok(None);
+    }
+    let Some(spec) = instrument
+        .info()
+        .and_then(|info| info.get(FUTURES_MARGIN_PER_LOT))
+    else {
+        return Ok(None);
+    };
+    let currency = instrument.quote_currency();
+    let lot = instrument
+        .lot_size()
+        .ok_or_else(|| anyhow::anyhow!("missing futures lot size"))?;
+    anyhow::ensure!(
+        !instrument.is_inverse()
+            && spec["instrument"].as_str() == Some(instrument.id().to_string().as_str())
+            && spec["currency"].as_str() == Some(currency.code.as_str())
+            && spec["lot_size"].as_str() == Some(lot.to_string().as_str())
+            && lot.non_zero()
+            && quantity.raw.is_multiple_of(lot.raw),
+        "fixed futures margin requires matching contract terms and whole lots"
+    );
+    let amount = |key: &str| -> anyhow::Result<Money> {
+        let value = spec[key]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing fixed margin on {key}"))?;
+        let amount = Decimal::from_str_exact(value)?;
+        anyhow::ensure!(amount > Decimal::ZERO, "nonpositive fixed futures margin");
+        Ok(Money::from_decimal_exact(amount, currency)?)
+    };
+    let lots = (quantity.raw / lot.raw).try_into()?;
+    let buy = amount("buy")?;
+    let sell = amount("sell")?;
+    let per_lot = match side {
+        Some(OrderSide::Buy) => buy.raw,
+        Some(OrderSide::Sell) => sell.raw,
+        None => buy.raw.max(sell.raw),
+    };
+    let total = per_lot
+        .checked_mul(lots)
+        .ok_or_else(|| anyhow::anyhow!("fixed futures margin overflow"))?;
+    Ok(Some(Money::from_raw_checked(total, currency)?))
+}
 
 /// Determines how margin requirements are calculated for leveraged positions.
 pub trait MarginModel: Send + Sync {
@@ -43,6 +98,23 @@ pub trait MarginModel: Send + Sync {
         leverage: Decimal,
         use_quote_for_inverse: Option<bool>,
     ) -> anyhow::Result<Money>;
+
+    /// Calculates initial margin with the order side when known.
+    /// Models with symmetric rates keep their original calculation.
+    ///
+    /// # Errors
+    /// Returns an error if the required margin cannot be computed.
+    fn calculate_initial_margin_for_side(
+        &self,
+        instrument: &dyn Instrument,
+        quantity: Quantity,
+        price: Price,
+        leverage: Decimal,
+        use_quote_for_inverse: Option<bool>,
+        _side: Option<OrderSide>,
+    ) -> anyhow::Result<Money> {
+        self.calculate_initial_margin(instrument, quantity, price, leverage, use_quote_for_inverse)
+    }
 
     /// Calculates the maintenance (position) margin requirement.
     ///
@@ -110,6 +182,25 @@ impl MarginModel for MarginModelHandle {
         )
     }
 
+    fn calculate_initial_margin_for_side(
+        &self,
+        instrument: &dyn Instrument,
+        quantity: Quantity,
+        price: Price,
+        leverage: Decimal,
+        use_quote_for_inverse: Option<bool>,
+        side: Option<OrderSide>,
+    ) -> anyhow::Result<Money> {
+        self.0.calculate_initial_margin_for_side(
+            instrument,
+            quantity,
+            price,
+            leverage,
+            use_quote_for_inverse,
+            side,
+        )
+    }
+
     fn calculate_maintenance_margin(
         &self,
         instrument: &dyn Instrument,
@@ -155,28 +246,50 @@ impl MarginModel for MarginModelAny {
         leverage: Decimal,
         use_quote_for_inverse: Option<bool>,
     ) -> anyhow::Result<Money> {
+        self.calculate_initial_margin_for_side(
+            instrument,
+            quantity,
+            price,
+            leverage,
+            use_quote_for_inverse,
+            None,
+        )
+    }
+
+    fn calculate_initial_margin_for_side(
+        &self,
+        instrument: &dyn Instrument,
+        quantity: Quantity,
+        price: Price,
+        leverage: Decimal,
+        use_quote_for_inverse: Option<bool>,
+        side: Option<OrderSide>,
+    ) -> anyhow::Result<Money> {
         match self {
-            Self::Standard(m) => m.calculate_initial_margin(
+            Self::Standard(m) => m.calculate_initial_margin_for_side(
                 instrument,
                 quantity,
                 price,
                 leverage,
                 use_quote_for_inverse,
+                side,
             ),
-            Self::Leveraged(m) => m.calculate_initial_margin(
+            Self::Leveraged(m) => m.calculate_initial_margin_for_side(
                 instrument,
                 quantity,
                 price,
                 leverage,
                 use_quote_for_inverse,
+                side,
             ),
             #[cfg(feature = "python")]
-            Self::Python(m) => m.calculate_initial_margin(
+            Self::Python(m) => m.calculate_initial_margin_for_side(
                 instrument,
                 quantity,
                 price,
                 leverage,
                 use_quote_for_inverse,
+                side,
             ),
         }
     }
@@ -260,9 +373,32 @@ impl MarginModel for StandardMarginModel {
         instrument: &dyn Instrument,
         quantity: Quantity,
         price: Price,
-        _leverage: Decimal,
+        leverage: Decimal,
         use_quote_for_inverse: Option<bool>,
     ) -> anyhow::Result<Money> {
+        self.calculate_initial_margin_for_side(
+            instrument,
+            quantity,
+            price,
+            leverage,
+            use_quote_for_inverse,
+            None,
+        )
+    }
+
+    fn calculate_initial_margin_for_side(
+        &self,
+        instrument: &dyn Instrument,
+        quantity: Quantity,
+        price: Price,
+        _leverage: Decimal,
+        use_quote_for_inverse: Option<bool>,
+        side: Option<OrderSide>,
+    ) -> anyhow::Result<Money> {
+        if let Some(required) = fixed_futures_margin(instrument, quantity, side)? {
+            return Ok(required);
+        }
+
         let use_quote = use_quote_for_inverse.unwrap_or(false);
         let notional = instrument.try_calculate_notional_value(quantity, price, Some(use_quote))?;
         // Spreads and options may quote negative, which carries the sign into the notional.
@@ -323,8 +459,31 @@ impl MarginModel for LeveragedMarginModel {
         leverage: Decimal,
         use_quote_for_inverse: Option<bool>,
     ) -> anyhow::Result<Money> {
+        self.calculate_initial_margin_for_side(
+            instrument,
+            quantity,
+            price,
+            leverage,
+            use_quote_for_inverse,
+            None,
+        )
+    }
+
+    fn calculate_initial_margin_for_side(
+        &self,
+        instrument: &dyn Instrument,
+        quantity: Quantity,
+        price: Price,
+        leverage: Decimal,
+        use_quote_for_inverse: Option<bool>,
+        side: Option<OrderSide>,
+    ) -> anyhow::Result<Money> {
         if leverage <= Decimal::ZERO {
             anyhow::bail!("Invalid leverage {leverage} for {}", instrument.id());
+        }
+
+        if let Some(required) = fixed_futures_margin(instrument, quantity, side)? {
+            return Ok(required);
         }
 
         let use_quote = use_quote_for_inverse.unwrap_or(false);
@@ -434,6 +593,92 @@ mod tests {
         let expected = Decimal::from(50000) / leverage * instrument.margin_init();
         assert_eq!(margin.as_decimal(), expected);
         assert_eq!(margin.currency, Currency::USDT());
+    }
+
+    #[rstest]
+    #[case("15.000000001", "10")]
+    #[case("10", "15.000000001")]
+    fn fixed_margin_uses_whole_lots_without_price_or_leverage_scaling(
+        #[case] buy: &str,
+        #[case] sell: &str,
+    ) {
+        use nautilus_core::Params;
+        use serde_json::json;
+
+        let mut future = crate::instruments::stubs::futures_contract_es(None, None);
+        future.lot_size = Quantity::from(5);
+        let spec = json!({
+            "instrument": future.id.to_string(), "currency": "USD",
+            "lot_size": "5", "buy": buy, "sell": sell,
+        });
+        let info = |value| {
+            Params::new(
+                [(FUTURES_MARGIN_PER_LOT.to_string(), value)]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        future.info = Some(info(spec.clone()));
+        let calculate = |model: &dyn MarginModel, contract: &dyn Instrument, units: u64, price| {
+            model.calculate_initial_margin(contract, Quantity::from(units), price, dec!(10), None)
+        };
+        let expected = Money::from_decimal_exact(dec!(30.000000002), Currency::USD()).unwrap();
+
+        for price in ["-50.00", "0.00", "1000.00"] {
+            for model in [
+                &StandardMarginModel as &dyn MarginModel,
+                &LeveragedMarginModel,
+            ] {
+                assert_eq!(
+                    calculate(model, &future, 10_u64, Price::from(price)).unwrap(),
+                    expected
+                );
+            }
+        }
+        let account_model = MarginModelHandle::default();
+
+        for (side, amount) in [(OrderSide::Buy, buy), (OrderSide::Sell, sell)] {
+            let required = account_model
+                .calculate_initial_margin_for_side(
+                    &future,
+                    Quantity::from(5),
+                    Price::from("20.00"),
+                    dec!(10),
+                    None,
+                    Some(side),
+                )
+                .unwrap();
+            assert_eq!(
+                required.as_decimal(),
+                Decimal::from_str_exact(amount).unwrap()
+            );
+        }
+        let price = Price::from("75.00");
+        assert!(calculate(&StandardMarginModel, &future, 6, price).is_err());
+
+        for (field, invalid) in [
+            ("currency", json!("EUR")),
+            ("instrument", json!("OTHER.GLBX")),
+            ("lot_size", json!("1")),
+            ("buy", json!("-1")),
+            ("sell", json!("0")),
+            ("buy", json!(1)),
+            ("sell", json!(null)),
+            ("sell", json!("1e100")),
+        ] {
+            let mut changed = spec.clone();
+            changed[field] = invalid;
+            future.info = Some(info(changed));
+            assert!(calculate(&LeveragedMarginModel, &future, 10, price).is_err());
+        }
+        future.info = None;
+        future.margin_init = dec!(0.1);
+        assert_eq!(
+            calculate(&StandardMarginModel, &future, 10, price)
+                .unwrap()
+                .as_decimal(),
+            dec!(75) * future.multiplier.as_decimal(),
+        );
     }
 
     #[rstest]

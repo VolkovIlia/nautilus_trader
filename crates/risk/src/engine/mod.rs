@@ -3917,7 +3917,13 @@ impl AccountRisk<'_> {
         };
 
         margin
-            .calculate_initial_margin(self.instrument, quantity, price, None)
+            .calculate_initial_margin_for_side(
+                self.instrument,
+                quantity,
+                price,
+                order.order_side(),
+                None,
+            )
             .map_err(|e| {
                 self.check.reject(
                     self.engine,

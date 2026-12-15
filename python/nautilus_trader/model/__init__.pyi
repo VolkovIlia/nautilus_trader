@@ -3336,6 +3336,8 @@ class MarginAccount:
         quantity: Quantity,
         price: Price,
         use_quote_for_inverse: bool | None = None,
+        *,
+        order_side: OrderSide | None = None,
     ) -> Money: ...
     def calculate_maintenance_margin(
         self,

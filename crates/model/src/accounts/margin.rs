@@ -641,6 +641,28 @@ impl MarginAccount {
         )
     }
 
+    /// Calculates initial margin using the order side and configured model.
+    ///
+    /// # Errors
+    /// Returns an error if the model cannot price this instrument or quantity.
+    pub fn calculate_initial_margin_for_side<T: Instrument>(
+        &self,
+        instrument: &T,
+        quantity: Quantity,
+        price: Price,
+        side: OrderSide,
+        use_quote_for_inverse: Option<bool>,
+    ) -> anyhow::Result<Money> {
+        self.margin_model.calculate_initial_margin_for_side(
+            instrument,
+            quantity,
+            price,
+            self.get_leverage(&instrument.id()),
+            use_quote_for_inverse,
+            Some(side),
+        )
+    }
+
     /// Calculates the maintenance margin amount for the specified instrument and quantity.
     ///
     /// Delegates to the configured [`MarginModel`].

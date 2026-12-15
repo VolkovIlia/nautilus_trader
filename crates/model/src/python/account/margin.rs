@@ -390,7 +390,7 @@ impl MarginAccount {
     }
 
     #[pyo3(name = "calculate_initial_margin")]
-    #[pyo3(signature = (instrument, quantity, price, use_quote_for_inverse=None))]
+    #[pyo3(signature = (instrument, quantity, price, use_quote_for_inverse=None, *, order_side=None))]
     /// Calculates the initial margin amount for the specified instrument and quantity.
     ///
     /// Delegates to the configured `MarginModel`.
@@ -405,9 +405,25 @@ impl MarginAccount {
         quantity: Quantity,
         price: Price,
         use_quote_for_inverse: Option<bool>,
+        order_side: Option<OrderSide>,
         py: Python,
     ) -> PyResult<Money> {
         let instrument_type = pyobject_to_instrument_any(py, instrument)?;
+        if let Some(side) = order_side {
+            if matches!(instrument_type, InstrumentAny::Bond(_)) {
+                return Err(to_pyvalue_err("Bond margin requires dated financial terms"));
+            }
+            return self
+                .calculate_initial_margin_for_side(
+                    &instrument_type,
+                    quantity,
+                    price,
+                    side,
+                    use_quote_for_inverse,
+                )
+                .map_err(to_pyvalue_err);
+        }
+
         match instrument_type {
             InstrumentAny::Bond(_) => {
                 Err(to_pyvalue_err("Bond margin requires dated financial terms"))

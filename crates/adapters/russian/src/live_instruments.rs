@@ -3,6 +3,7 @@
 use anyhow::Context;
 use nautilus_core::{Params, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
+    accounts::margin_model::FUTURES_MARGIN_PER_LOT,
     data::QuoteTick,
     enums::{AssetClass, ExerciseStyle, OptionKind, OptionPremiumStyle, SettlementType},
     financial::{QuantityUnit, QuoteConvention, TermsBook},
@@ -418,7 +419,33 @@ pub(crate) fn archived_future(
         quote.bid_price,
         verified.observed_at,
     )?;
-    Ok(definition(verified, book, Some(ratio))?.instrument)
+    let mut result = definition(verified, book, Some(ratio))?;
+    attach_futures_margin(&mut result, amounts, [])?;
+    Ok(result.instrument)
+}
+
+fn attach_futures_margin(
+    definition: &mut MarketDefinition,
+    (buy, sell): (Decimal, Decimal),
+    reference: impl IntoIterator<Item = (String, Value)>,
+) -> anyhow::Result<()> {
+    let InstrumentAny::FuturesContract(future) = &mut definition.instrument else {
+        anyhow::bail!("expected a futures contract for fixed margin");
+    };
+    let spec = json!({
+        "instrument": future.id.to_string(),
+        "currency": future.currency.code.as_str(),
+        "lot_size": future.lot_size.to_string(),
+        "buy": buy.normalize().to_string(),
+        "sell": sell.normalize().to_string(),
+    });
+    future.info = Some(Params::new(
+        reference
+            .into_iter()
+            .chain([(FUTURES_MARGIN_PER_LOT.to_owned(), spec)])
+            .collect(),
+    ));
+    Ok(())
 }
 
 fn margin_ratio(
@@ -511,17 +538,15 @@ pub(crate) async fn current_definition(
     );
     let ratio = margin_ratio(verified, book, amounts, price, now)?;
     let mut result = definition(verified, book, Some(ratio))?;
-    if let InstrumentAny::FuturesContract(future) = &mut result.instrument {
-        future.info = Some(Params::new(
-            [
-                ("margin_price_source".to_owned(), json!(source)),
-                ("margin_price".to_owned(), json!(price.to_string())),
-                ("margin_price_ts_event".to_owned(), json!(at.as_u64())),
-            ]
-            .into_iter()
-            .collect(),
-        ));
-    }
+    attach_futures_margin(
+        &mut result,
+        amounts,
+        [
+            ("margin_price_source".to_owned(), json!(source)),
+            ("margin_price".to_owned(), json!(price.to_string())),
+            ("margin_price_ts_event".to_owned(), json!(at.as_u64())),
+        ],
+    )?;
     Ok(result)
 }
 

@@ -22,7 +22,8 @@ use nautilus_common::{cache::Cache, clock::Clock};
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     accounts::{
-        Account, AccountAny, BaseAccount, BettingAccount, CashAccount, MarginAccount, WalletAccount,
+        Account, AccountAny, BaseAccount, BettingAccount, CashAccount, MarginAccount,
+        WalletAccount, margin_model::FUTURES_MARGIN_PER_LOT,
     },
     enums::{AccountType, OptionPremiumStyle, OrderSide, OrderType, PriceType},
     events::{AccountState, OrderFilled},
@@ -726,7 +727,13 @@ impl AccountsManager {
                     .calculate_initial_margin(i, order.leaves_qty(), price, None)
                     .ok()?,
                 InstrumentAny::FuturesContract(i) => account
-                    .calculate_initial_margin(i, order.leaves_qty(), price, None)
+                    .calculate_initial_margin_for_side(
+                        i,
+                        order.leaves_qty(),
+                        price,
+                        order.order_side(),
+                        None,
+                    )
                     .ok()?,
                 InstrumentAny::FuturesSpread(i) => account
                     .calculate_initial_margin(i, order.leaves_qty(), price, None)
@@ -786,7 +793,19 @@ impl AccountsManager {
             total_margin_init += margin_init;
         }
 
-        let money = match Money::from_decimal(total_margin_init, currency) {
+        // A per-lot requirement can carry sub-minor units. Keep the
+        // original scale when the account does not require FX conversion.
+        let fixed = matches!(instrument, InstrumentAny::FuturesContract(_))
+            && currency == instrument.quote_currency()
+            && instrument
+                .info()
+                .is_some_and(|info| info.contains_key(FUTURES_MARGIN_PER_LOT));
+        let result = if fixed {
+            Money::from_decimal_exact(total_margin_init, currency)
+        } else {
+            Money::from_decimal(total_margin_init, currency)
+        };
+        let money = match result {
             Ok(money) => money,
             Err(e) => {
                 log::error!("Cannot calculate initial margin: {e}");

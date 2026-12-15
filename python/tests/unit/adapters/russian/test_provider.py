@@ -60,12 +60,15 @@ from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
+from nautilus_trader.model import OrderAccepted
 from nautilus_trader.model import OrderEmulated
 from nautilus_trader.model import OrderFilled
+from nautilus_trader.model import OrderModifyDenied
 from nautilus_trader.model import OrderReleased
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderStatus
 from nautilus_trader.model import OrderType
+from nautilus_trader.model import OrderUpdated
 from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
@@ -401,6 +404,97 @@ def test_mixed_provider_rejects_ambiguous_family() -> None:
         )
 
 
+class _FuturesMarginProbe(Strategy):
+    instrument_id: InstrumentId
+    side: OrderSide
+    submitted = False
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.instrument_id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        if self.submitted:
+            return
+
+        self.submitted = True
+        self.submit_order(
+            self.order_factory.limit(
+                quote.instrument_id,
+                self.side,
+                Quantity.from_int(2),
+                Price.from_str("20.00" if self.side == OrderSide.BUY else "110.00"),
+                time_in_force=TimeInForce.DAY,
+            ),
+        )
+
+    def on_order_accepted(self, event: OrderAccepted) -> None:
+        self.modify_order(event.client_order_id, price=Price.from_str("75.00"))
+
+    def on_order_updated(self, event: OrderUpdated) -> None:
+        self.modify_order(event.client_order_id, quantity=Quantity.from_int(3))
+
+
+def _check_futures_margin(future: FuturesContract, side: OrderSide) -> None:
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=future.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("21 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            default_leverage=Decimal(10),
+        )
+        engine.add_instrument(future)
+        strategy = _FuturesMarginProbe(StrategyConfig())
+        strategy.instrument_id = future.id
+        strategy.side = side
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(2)
+        engine.add_data(
+            [
+                QuoteTick(
+                    future.id,
+                    Price.from_str("100.00"),
+                    Price.from_str("100.01"),
+                    size,
+                    size,
+                    ts,
+                    ts,
+                )
+                for ts in (1000, 2000)
+            ],
+        )
+        engine.run()
+        account = engine.cache.account_for_venue(future.id.venue)
+
+        for price in ("20.00", "100.00", "150.00"):
+            mark = Price.from_str(price)
+            assert account.calculate_initial_margin(future, size, mark) == Money.from_str("30 RUB")
+            for direction, expected in [(OrderSide.BUY, "20.002"), (OrderSide.SELL, "30")]:
+                required = account.calculate_initial_margin(
+                    future,
+                    size,
+                    mark,
+                    order_side=direction,
+                )
+                assert required.as_decimal() == Decimal(expected)
+        (order,) = engine.cache.orders()
+        if side == OrderSide.BUY:
+            assert order.status == OrderStatus.ACCEPTED
+            assert order.quantity == size
+            assert order.price == Price.from_str("75.00")
+            assert isinstance(order.events()[-1], OrderModifyDenied)
+            assert account.initial_margin(future.id).as_decimal() == Decimal("20.002")
+            assert account.balance_free().as_decimal() == Decimal("0.998")
+        else:
+            assert order.status == OrderStatus.DENIED
+            assert account.balance_free().as_decimal() == Decimal(21)
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize(
     ("asset_type", "underlying"),
     [
@@ -436,7 +530,7 @@ def test_archived_future_requires_matching_quote_and_both_margin_sides(
         firstTradeDate="1970-01-01T00:00:00.000000001Z",
         expirationDate="1971-01-01T00:00:00Z",
         minPriceIncrementAmount={"nano": 10_000_000},
-        initialMarginOnBuy={"currency": "rub", "units": "10"},
+        initialMarginOnBuy={"currency": "rub", "units": "10", "nano": 1_000_000},
         initialMarginOnSell={"currency": "rub", "units": "15"},
     )
     provider = TBankInstrumentProvider.from_listings(json.dumps([["future", row]]), 100)
@@ -465,6 +559,9 @@ def test_archived_future_requires_matching_quote_and_both_margin_sides(
     assert stored.underlying == underlying
     assert stored.id == instrument_id
     assert stored.margin_init == future.margin_init
+    assert stored.info == future.info
+    _check_futures_margin(stored, OrderSide.BUY)
+    _check_futures_margin(stored, OrderSide.SELL)
     with pytest.raises(ValueError, match="available at observation"):
         provider.load_futures_reference(raw, 100, quote)
     with pytest.raises(ValueError, match="missing current futures margin"):

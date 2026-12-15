@@ -322,6 +322,28 @@ def test_runtime_margin_callbacks(
     ]
 
 
+def test_runtime_margin_side_preserves_custom_callback(margin_account_factory: Callable) -> None:
+    """
+    Forward an order with a side to the configured five-argument Python model.
+    """
+    model = CustomMargin()
+    account = margin_account_factory(model)
+    instrument = TestInstrumentProvider.audusd_sim()
+    quantity = Quantity.from_str("12345")
+    price = Price.from_str("0.81234")
+    result = account.calculate_initial_margin(
+        instrument,
+        quantity,
+        price,
+        True,
+        order_side=OrderSide.SELL,
+    )
+    assert result == Money.from_str("123.45 USD")
+    assert model.calls == [
+        ("initial", instrument.to_dict(), quantity, price, Decimal("3.25"), True),
+    ]
+
+
 @pytest.mark.parametrize("method", ["initial", "maintenance"])
 @pytest.mark.parametrize("result", [None, 1, Decimal("1.23"), ValueError("margin callback failed")])
 def test_runtime_margin_callback_errors(
