@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use nautilus_common::{
     factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
-    messages::execution::GenerateOrderStatusReports,
+    messages::execution::{GenerateFillReports, GenerateOrderStatusReports},
     providers::InstrumentProvider,
 };
 use nautilus_core::{
@@ -19,10 +19,10 @@ use nautilus_core::{
 use nautilus_model::{
     data::{BarType, QuoteTick},
     financial::{DatedTerms, TermsBook},
-    identifiers::{AccountId, ClientId, InstrumentId, Venue},
+    identifiers::{AccountId, ClientId, InstrumentId, Venue, VenueOrderId},
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
-    reports::OrderStatusReport,
+    reports::{FillReport, OrderStatusReport},
 };
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{IntoPyObjectExt, prelude::*};
@@ -74,6 +74,31 @@ fn read_retained_orders(
             &cmd,
         )
         .map_err(to_pyruntime_err)
+    })
+}
+
+fn read_retained_fills(
+    py: Python<'_>,
+    config: &TBankReconciliationConfig,
+    anchor: Option<InstrumentId>,
+    instrument_id: Option<InstrumentId>,
+    venue_order_id: Option<VenueOrderId>,
+    start_ns: Option<u64>,
+    end_ns: Option<u64>,
+) -> PyResult<Vec<FillReport>> {
+    let cmd = GenerateFillReports::new(
+        UUID4::new(),
+        get_atomic_clock_realtime().get_time_ns(),
+        instrument_id,
+        venue_order_id,
+        start_ns.map(Into::into),
+        end_ns.map(Into::into),
+        None,
+        None,
+    );
+    py.detach(|| {
+        OrderJournal::read_fill_reports(&config.journal_path, &config.broker_account, anchor, &cmd)
+            .map_err(to_pyruntime_err)
     })
 }
 
@@ -1060,6 +1085,28 @@ impl TBankSandboxExecutionClientConfig {
         )
     }
 
+    /// Read reconciled local fills from an offline journal with inclusive trade-time bounds.
+    /// Missing execution evidence or unresolved commissions fail the query.
+    #[pyo3(signature = (instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None))]
+    fn retained_fill_reports(
+        &self,
+        py: Python<'_>,
+        instrument_id: Option<InstrumentId>,
+        venue_order_id: Option<VenueOrderId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+    ) -> PyResult<Vec<FillReport>> {
+        read_retained_fills(
+            py,
+            &self.reconciliation,
+            None,
+            instrument_id,
+            venue_order_id,
+            start_ns,
+            end_ns,
+        )
+    }
+
     /// Creates a fresh, empty journal for this sandbox account without contacting the broker.
     fn create_journal(&self) -> PyResult<()> {
         if self.derivative_recovery {
@@ -1229,6 +1276,28 @@ impl PyTBankProductionExecutionClientConfig {
             start_ns,
             end_ns,
             open_only,
+        )
+    }
+
+    /// Read reconciled local fills from an offline journal with inclusive trade-time bounds.
+    /// Missing execution evidence or unresolved commissions fail the query.
+    #[pyo3(signature = (instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None))]
+    fn retained_fill_reports(
+        &self,
+        py: Python<'_>,
+        instrument_id: Option<InstrumentId>,
+        venue_order_id: Option<VenueOrderId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+    ) -> PyResult<Vec<FillReport>> {
+        read_retained_fills(
+            py,
+            &self.execution.reconciliation,
+            Some(self.execution.instrument),
+            instrument_id,
+            venue_order_id,
+            start_ns,
+            end_ns,
         )
     }
 

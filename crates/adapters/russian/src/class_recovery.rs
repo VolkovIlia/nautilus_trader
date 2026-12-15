@@ -306,6 +306,7 @@ impl ClassScope {
         let requests = owner.journal().requests();
         let mut orders = Vec::new();
         let mut executions = Vec::new();
+        let mut settlements = Vec::new();
         let mut operations = BTreeMap::new();
         let operations_at = clock();
 
@@ -379,15 +380,18 @@ impl ClassScope {
             let terms =
                 self.book
                     .resolve(order.instrument(), order.prepared_at(), order.prepared_at())?;
-            let settlement = reports::sandbox_settlement(
-                account,
-                order,
-                &owner.journal().settlement_observation(request)?,
+            let proof = reports::SandboxSettlementEvidence::new(
                 &self.verified,
                 terms,
                 operation.clone(),
                 debit,
             )?;
+            let settlement = proof.settlement(
+                account,
+                order,
+                &owner.journal().settlement_observation(request)?,
+            )?;
+            settlements.push((request, proof));
             executions.push(settlement);
         }
         let first_fill = executions
@@ -546,6 +550,7 @@ impl ClassScope {
         } else {
             None
         };
+        owner.retain_class_settlements(settlements)?;
         Ok(ClassCut {
             bond,
             orders,
@@ -994,8 +999,9 @@ mod tests {
         #[case] cancelled: bool,
         #[case] sparse: bool,
     ) {
+        use nautilus_common::messages::execution::GenerateFillReports;
         use nautilus_model::{
-            identifiers::ClientOrderId,
+            identifiers::{ClientOrderId, VenueOrderId},
             types::{Price, Quantity},
         };
 
@@ -1067,10 +1073,44 @@ mod tests {
             observation.stages.clear();
         }
         journal.observe(observation).unwrap();
+        let mut query = GenerateFillReports::new(
+            UUID4::new(),
+            30.into(),
+            Some(terms.instrument),
+            Some(VenueOrderId::from("venue")),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(journal.retained_fill_reports(&query).is_err());
+        let proof = |row| {
+            reports::SandboxSettlementEvidence::new(&verified, &terms, row, Some(&debit)).unwrap()
+        };
+        journal
+            .retain_sandbox_settlement(request, proof(operation.clone()))
+            .unwrap();
+        assert!(OrderJournal::read_fill_reports(&path, "account", None, &query).is_err());
         drop(journal);
+        let retained = std::fs::read(&path).unwrap();
 
         for _ in 0..2 {
-            let journal = OrderJournal::reopen(&path, "account").unwrap();
+            let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+            journal
+                .retain_sandbox_settlement(request, proof(operation.clone()))
+                .unwrap();
+            let mut changed = operation.clone();
+            for row in changed["tradesInfo"]["trades"].as_array_mut().unwrap() {
+                if row["num"] == "B" {
+                    row["num"] = json!("NEW");
+                }
+            }
+            assert!(
+                journal
+                    .retain_sandbox_settlement(request, proof(changed))
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), retained);
             let order = journal.order(request).unwrap();
             let observation = &journal.settlement_observation(request).unwrap();
             assert_eq!(observation.stages.len(), 1);
@@ -1117,6 +1157,8 @@ mod tests {
             assert_eq!(cash, 1_003_000_000_000);
             assert_eq!(units, Decimal::from(3));
             assert_eq!(fills.len(), 2);
+            let offline = journal.retained_fill_reports(&query).unwrap();
+            assert!(offline.iter().map(fact).eq(fills.iter().map(fact)));
             assert_eq!(fills[0].last_px, Price::from("99.00"));
             assert_eq!(fills[1].last_qty, Quantity::from(2));
             assert_eq!(
@@ -1161,6 +1203,22 @@ mod tests {
                 .unwrap()
                 .reverse();
         }
+
+        query.start = Some(13.into());
+        query.end = query.start;
+        let selected = OrderJournal::read_fill_reports(&path, "account", None, &query).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].trade_id.as_str(), "B");
+        assert_eq!(
+            selected[0].commission.as_decimal(),
+            Decimal::new(666_666_667, 9)
+        );
+        query.venue_order_id = Some(VenueOrderId::from("unknown"));
+        assert!(OrderJournal::read_fill_reports(&path, "account", None, &query).is_err());
+        query.venue_order_id = Some(VenueOrderId::from("venue"));
+        query.instrument_id = Some(InstrumentId::from("UNKNOWN.MOEX"));
+        assert!(OrderJournal::read_fill_reports(&path, "account", None, &query).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), retained);
     }
 
     #[rstest]

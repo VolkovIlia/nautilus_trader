@@ -208,6 +208,13 @@ class TBankProductionExecutionClientConfig:
         end_ns: int | None = None,
         open_only: bool = False,
     ) -> list[model.OrderStatusReport]: ...
+    def retained_fill_reports(
+        self,
+        instrument_id: model.InstrumentId | None = None,
+        venue_order_id: model.VenueOrderId | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+    ) -> list[model.FillReport]: ...
     def create_journal(self) -> None: ...
 
 @typing.final
@@ -285,6 +292,13 @@ class TBankSandboxExecutionClientConfig:
         end_ns: int | None = None,
         open_only: bool = False,
     ) -> list[model.OrderStatusReport]: ...
+    def retained_fill_reports(
+        self,
+        instrument_id: model.InstrumentId | None = None,
+        venue_order_id: model.VenueOrderId | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+    ) -> list[model.FillReport]: ...
     def create_journal(self) -> None: ...
 
 @typing.final

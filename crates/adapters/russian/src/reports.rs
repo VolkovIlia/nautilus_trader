@@ -61,14 +61,7 @@ pub(crate) fn validate_fill_query(
     cmd: &GenerateFillReports,
     instruments: &[VerifiedInstrument],
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        cmd.params.is_none()
-            && cmd
-                .start
-                .zip(cmd.end)
-                .is_none_or(|(start, end)| start <= end),
-        "invalid T-Bank fill query parameters or window"
-    );
+    validate_fill_window(cmd)?;
     anyhow::ensure!(
         !instruments.is_empty()
             && cmd
@@ -77,6 +70,18 @@ pub(crate) fn validate_fill_query(
                     .iter()
                     .any(|item| item.manifest.mapping.instrument == id)),
         "fill request outside configured instrument scope"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_fill_window(cmd: &GenerateFillReports) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cmd.params.is_none()
+            && cmd
+                .start
+                .zip(cmd.end)
+                .is_none_or(|(start, end)| start <= end),
+        "invalid T-Bank fill query parameters or window"
     );
     Ok(())
 }
@@ -402,29 +407,112 @@ pub fn sandbox_settlement(
     operation: Value,
     fee_debit: Option<&Value>,
 ) -> anyhow::Result<SandboxSettlement> {
-    observation.validate_retained(order)?;
-    anyhow::ensure!(
-        account.as_str().strip_prefix("TBANK_SANDBOX-") == Some(order.account())
-            && observation.status.is_terminal()
-            && observation.lots_executed > 0
-            && order.instrument() == verified.manifest.mapping.instrument
-            && order.uid() == verified.manifest.mapping.uid
-            && order.terms_id() == terms.id
-            && verified.terms_id == terms.id
-            && terms.instrument == order.instrument()
-            && terms.money.lot_size == Decimal::from(verified.manifest.mapping.lot_size)
-            && terms.money.lot_size == Decimal::from(order.native_units(1)?)
-            && terms.money.price_increment == verified.min_price_increment,
-        "sandbox settlement requires a verified terminal execution",
-    );
-    let op: Operation = serde_json::from_value(operation)?;
+    SandboxSettlementEvidence::new(verified, terms, operation, fee_debit)?.settlement(
+        account,
+        order,
+        observation,
+    )
+}
+
+// Retain the broker inputs, not generated report IDs. The live and offline
+// paths recheck the same operation, fee debit and dated price conversion.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SandboxSettlementEvidence {
+    family: InstrumentFamily,
+    position_uid: String,
+    terms: DatedTerms,
+    operation: Value,
+    fee_debit: Option<Value>,
+}
+
+impl SandboxSettlementEvidence {
+    pub(crate) fn new(
+        verified: &VerifiedInstrument,
+        terms: &DatedTerms,
+        operation: Value,
+        fee_debit: Option<&Value>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            terms.instrument == verified.manifest.mapping.instrument
+                && operation["instrumentUid"] == verified.manifest.mapping.uid
+                && verified.terms_id == terms.id
+                && terms.money.lot_size == Decimal::from(verified.manifest.mapping.lot_size)
+                && terms.money.price_increment == verified.min_price_increment,
+            "sandbox settlement requires a verified terminal execution"
+        );
+        Ok(Self {
+            family: verified.manifest.family,
+            position_uid: verified.manifest.position_uid.clone(),
+            terms: terms.clone(),
+            operation,
+            fee_debit: fee_debit.cloned(),
+        })
+    }
+
+    pub(crate) fn agrees_with(
+        &self,
+        later: &Self,
+        account: AccountId,
+        order: &PreparedOrder,
+        observation: &BrokerOrderObservation,
+    ) -> anyhow::Result<()> {
+        let old = self.settlement(account, order, observation)?;
+        let new = later.settlement(account, order, observation)?;
+        anyhow::ensure!(
+            self.family == later.family
+                && self.position_uid == later.position_uid
+                && self.terms == later.terms
+                && self.fee_debit.as_ref().map(|row| &row["id"])
+                    == later.fee_debit.as_ref().map(|row| &row["id"])
+                && old.reported_payment == new.reported_payment
+                && old.accrued_interest == new.accrued_interest
+                && old
+                    .fills
+                    .iter()
+                    .map(crate::class_recovery::fact)
+                    .eq(new.fills.iter().map(crate::class_recovery::fact)),
+            "sandbox settlement changed after reconciliation"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn settlement(
+        &self,
+        account: AccountId,
+        order: &PreparedOrder,
+        observation: &BrokerOrderObservation,
+    ) -> anyhow::Result<SandboxSettlement> {
+        let terms = &self.terms;
+        observation.validate_retained(order)?;
+        anyhow::ensure!(
+            account.as_str().strip_prefix("TBANK_SANDBOX-") == Some(order.account())
+                && observation.status.is_terminal()
+                && observation.lots_executed > 0
+                && order.terms_id() == terms.id
+                && terms.instrument == order.instrument()
+                && terms.money.lot_size == Decimal::from(order.native_units(1)?),
+            "sandbox settlement requires a verified terminal execution",
+        );
+        match_sandbox_operation(account, order, observation, self)
+    }
+}
+
+fn match_sandbox_operation(
+    account: AccountId,
+    order: &PreparedOrder,
+    observation: &BrokerOrderObservation,
+    evidence: &SandboxSettlementEvidence,
+) -> anyhow::Result<SandboxSettlement> {
+    let terms = &evidence.terms;
+    let op: Operation = Operation::deserialize(&evidence.operation)?;
     let side = order.side();
     let units = order.native_units(observation.lots_executed)?;
     anyhow::ensure!(
         op.id == observation.venue_order_id
             && op.broker_account_id == order.account()
             && op.instrument_uid == order.uid()
-            && op.position_uid == verified.manifest.position_uid
+            && op.position_uid == evidence.position_uid
             && op.state == "OPERATION_STATE_EXECUTED"
             && op.operation_type
                 == match side {
@@ -457,7 +545,7 @@ pub fn sandbox_settlement(
         "order commission disagrees with executed operation",
     );
 
-    if let Some(debit) = fee_debit {
+    if let Some(debit) = &evidence.fee_debit {
         anyhow::ensure!(
             debit.get("parentOperationId").and_then(Value::as_str) == Some(op.id.as_str())
                 && debit.get("brokerAccountId").and_then(Value::as_str) == Some(order.account())
@@ -512,9 +600,9 @@ pub fn sandbox_settlement(
         total = total
             .checked_add(size)
             .context("sandbox trade quantity overflow")?;
-        let native_price = sandbox_trade_price(trade, verified.manifest.family, terms)?;
+        let native_price = sandbox_trade_price(trade, evidence.family, terms)?;
         anyhow::ensure!(
-            (verified.manifest.family == InstrumentFamily::Future || native_price > Decimal::ZERO)
+            (evidence.family == InstrumentFamily::Future || native_price > Decimal::ZERO)
                 && order.native_price().is_none_or(|limit| match side {
                     OrderSide::Buy => native_price <= limit,
                     OrderSide::Sell => native_price >= limit,
@@ -526,7 +614,7 @@ pub fn sandbox_settlement(
                 .money
                 .consideration(native_price, Decimal::from(size), QuantityUnit::Native)?;
 
-        if verified.manifest.family == InstrumentFamily::Bond {
+        if evidence.family == InstrumentFamily::Bond {
             anyhow::ensure!(
                 trade
                     .price
@@ -586,7 +674,7 @@ pub fn sandbox_settlement(
             None,
         ));
     }
-    let accrued_interest = if verified.manifest.family == InstrumentFamily::Bond {
+    let accrued_interest = if evidence.family == InstrumentFamily::Bond {
         let accrued = op
             .accrued_int
             .context("bond has no reported accrued interest")?
@@ -615,7 +703,7 @@ pub fn sandbox_settlement(
     Ok(SandboxSettlement {
         fills,
         reported_payment: payment,
-        cash_principal: (verified.manifest.family != InstrumentFamily::Future).then_some(payment),
+        cash_principal: (evidence.family != InstrumentFamily::Future).then_some(payment),
         accrued_interest,
     })
 }

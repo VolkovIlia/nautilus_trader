@@ -270,6 +270,21 @@ impl SandboxOrderClient {
         &self.journal
     }
 
+    pub(crate) fn retain_class_settlements(
+        &mut self,
+        settlements: Vec<(UUID4, crate::reports::SandboxSettlementEvidence)>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.class_terms.is_some(),
+            "class settlement requires a class owner"
+        );
+
+        for (request, evidence) in settlements {
+            self.journal.retain_sandbox_settlement(request, evidence)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn extend_production_scope(
         &mut self,
         instruments: &std::collections::HashSet<InstrumentId>,

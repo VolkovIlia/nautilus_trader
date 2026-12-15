@@ -1656,10 +1656,15 @@ def test_offline_order_reports_require_a_valid_matching_journal(tmp_path: Path) 
     config.create_journal()
     original = path.read_bytes()
     assert config.retained_order_status_reports() == []
+    assert config.retained_fill_reports() == []
+    with pytest.raises(RuntimeError, match="invalid T-Bank fill query"):
+        config.retained_fill_reports(start_ns=20, end_ns=10)
     assert config.retained_order_status_reports(open_only=True) == []
     with pytest.raises(RuntimeError, match="invalid retained order query"):
         config.retained_order_status_reports(start_ns=20, end_ns=10)
     other = TBankSandboxExecutionClientConfig("demo-43", "test-token", path, [], "[]")
     with pytest.raises(RuntimeError):
         other.retained_order_status_reports()
+    with pytest.raises(RuntimeError):
+        other.retained_fill_reports()
     assert path.read_bytes() == original

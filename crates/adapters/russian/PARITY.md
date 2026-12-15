@@ -1075,6 +1075,37 @@ of subsequent trades. Venue-specific queries use retained order identity.
 Fill windows include both endpoints. A selected trade with unresolved fees
 cannot produce a final fill report. Partial execution facts preserve pending fees.
 
+After the node releases the journal, both execution configurations expose
+`retained_fill_reports()`. Rust provides `OrderJournal::read_fill_reports`
+and `OrderJournal::retained_fill_reports` with `GenerateFillReports`.
+These return native fills for local orders, excluding opening inventory
+and external trades. Each time bound is inclusive and applies to trade
+time. Use the broker trade ID and instrument to identify a fill across
+reads. A new report can have a different report ID.
+
+```python
+fills = execution_config.retained_fill_reports(
+    instrument_id=instrument_id,
+    start_ns=start_ns,
+    end_ns=end_ns,
+)
+for fill in fills:
+    print(fill.venue_order_id, fill.trade_id, fill.last_qty, fill.last_px, fill.commission)
+```
+
+An optional `venue_order_id` selects one retained exchange order. Missing
+trade detail, unresolved private evidence and unknown fees on selected
+executions prevent a final report. Cash orders use matched costs. Class
+sandbox reconciliation retains the operation, fee debit and dated terms
+after verifying balances, positions and order inventory. Repeated reads
+check those inputs against the original intent and retained stages.
+
+Older sandbox journals without settlement records need a successful
+online reconciliation before class fills are available offline. Back up
+the journal before upgrading. Older clients reject the new
+`SandboxSettlement` record. Keep the journal private because it contains
+broker transaction data.
+
 Class sandbox accounts remain scoped to one instrument. DAY and IOC
 limits accept multiple whole lots. The account must own the full sale
 quantity. A purchase must fit both the broker lot limit and available

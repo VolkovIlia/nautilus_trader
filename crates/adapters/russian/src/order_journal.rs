@@ -12,13 +12,13 @@ use std::{
 };
 
 use anyhow::Context;
-use nautilus_common::messages::execution::GenerateOrderStatusReports;
+use nautilus_common::messages::execution::{GenerateFillReports, GenerateOrderStatusReports};
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::execution::reports::retain_order_status_reports;
 use nautilus_model::{
     enums::OrderSide,
-    identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
-    reports::OrderStatusReport,
+    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+    reports::{FillReport, OrderStatusReport},
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +28,7 @@ use crate::{
     history_recovery::{BondCouponPosting, ReconciledSpotHistory, verify_coupon_postings},
     orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
     private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch, execution_time_matches},
-    reports::MatchedCosts,
+    reports::{MatchedCosts, SandboxSettlementEvidence},
 };
 
 const VERSION: u32 = 2;
@@ -71,6 +71,10 @@ enum Record {
     Costs {
         request_id: UUID4,
         matched: MatchedCosts,
+    },
+    SandboxSettlement {
+        request_id: UUID4,
+        evidence: Box<SandboxSettlementEvidence>,
     },
     // Additive v2 record: old readers fail closed on this unknown variant.
     ExecutionConflict(ExecutionConflictEvidence),
@@ -134,6 +138,7 @@ struct Entry {
     terminal_at: Option<UnixNanos>,
     stages: HashMap<String, BrokerFillStage>,
     costs: Option<MatchedCosts>,
+    settlement: Option<Box<SandboxSettlementEvidence>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -603,6 +608,15 @@ impl OrderJournal {
         self.entries.get(&id).and_then(|e| e.latest.as_ref())
     }
 
+    fn report_account(&self) -> anyhow::Result<AccountId> {
+        let environment = if self.production_instrument.is_some() {
+            crate::tbank::Environment::Production
+        } else {
+            crate::tbank::Environment::Sandbox
+        };
+        environment.account_id(&self.account)
+    }
+
     /// Read native order reports from an offline journal without opening a broker connection.
     /// Use the original header instrument for production, or `None` for sandbox.
     ///
@@ -636,12 +650,7 @@ impl OrderJournal {
             self.unconfirmed_replacement.is_none(),
             "unresolved replacement"
         );
-        let environment = if self.production_instrument.is_some() {
-            crate::tbank::Environment::Production
-        } else {
-            crate::tbank::Environment::Sandbox
-        };
-        let account = environment.account_id(&self.account)?;
+        let account = self.report_account()?;
         let mut reports = Vec::new();
 
         for id in self.requests() {
@@ -677,6 +686,120 @@ impl OrderJournal {
         }
         retain_order_status_reports(&mut reports, cmd);
         Ok(reports)
+    }
+
+    /// Reads locally reconciled fills without a broker connection.
+    /// Use the original production header instrument or `None` for sandbox.
+    ///
+    /// # Errors
+    /// Returns an error if journal ownership or scope conflicts, execution
+    /// evidence is incomplete or final fees are missing for the requested trades.
+    pub fn read_fill_reports(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+        cmd: &GenerateFillReports,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        Self::reopen_scoped(path, account, production_instrument)?.retained_fill_reports(cmd)
+    }
+
+    /// Returns fills for local orders with inclusive trade-time bounds.
+    /// This does not refresh the account or include pre-journal history.
+    ///
+    /// # Errors
+    /// Returns an error if the query is invalid, an identity is unresolved,
+    /// stages are incomplete or final commission authority is missing.
+    pub fn retained_fill_reports(
+        &self,
+        cmd: &GenerateFillReports,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        crate::reports::validate_fill_window(cmd)?;
+        self.verify_private_recovery_inventory()?;
+        anyhow::ensure!(
+            self.unconfirmed_replacement.is_none(),
+            "unresolved replacement"
+        );
+        let account = self.report_account()?;
+        let mut facts = Vec::new();
+        let requests = if let Some(venue) = cmd.venue_order_id {
+            let request = self
+                .request_for_venue(venue.as_str())
+                .context("unknown venue order")?;
+            let order = self.order(request).context("missing journal intent")?;
+            anyhow::ensure!(
+                cmd.instrument_id.is_none_or(|id| order.instrument() == id),
+                "fill instrument mismatch"
+            );
+            vec![request]
+        } else {
+            self.requests()
+        };
+
+        for id in requests {
+            let entry = self.entries.get(&id).context("missing journal intent")?;
+            let order = &entry.order;
+
+            if cmd
+                .instrument_id
+                .is_some_and(|instrument| order.instrument() != instrument)
+            {
+                continue;
+            }
+            let obs = entry
+                .latest
+                .as_ref()
+                .context("missing broker order observation")?;
+
+            if obs.lots_executed == 0 {
+                continue;
+            }
+            let fills = if let Some(evidence) = &entry.settlement {
+                evidence
+                    .settlement(account, order, &self.settlement_observation(id)?)?
+                    .fills
+            } else if let Some(costs) = &entry.costs {
+                crate::reports::fill_reports(account, order, obs, costs)?
+            } else {
+                // A window can exclude known executions. Sparse detail cannot
+                // prove that an omitted trade is outside the requested window.
+                let stages = self.complete_execution_prefix(id)?;
+                anyhow::ensure!(
+                    stages
+                        .iter()
+                        .all(|stage| cmd.start.is_some_and(|at| stage.execution_at < at)
+                            || cmd.end.is_some_and(|at| stage.execution_at > at)),
+                    "final commission authority required"
+                );
+                continue;
+            };
+            facts.extend(fills.iter().map(crate::class_recovery::fact));
+        }
+        crate::reports::selected_fills(cmd, account, facts)
+    }
+
+    pub(crate) fn retain_sandbox_settlement(
+        &mut self,
+        request_id: UUID4,
+        evidence: SandboxSettlementEvidence,
+    ) -> anyhow::Result<()> {
+        self.require_consistent_executions()?;
+        let entry = self
+            .entries
+            .get(&request_id)
+            .context("unknown settlement request")?;
+
+        if let Some(prior) = &entry.settlement {
+            return prior.agrees_with(
+                &evidence,
+                self.report_account()?,
+                &entry.order,
+                &self.settlement_observation(request_id)?,
+            );
+        }
+        self.commit(Record::SandboxSettlement {
+            request_id,
+            evidence: Box::new(evidence),
+        })
     }
 
     // A terminal broker response may omit trades already seen on a partial fill.
@@ -1885,6 +2008,11 @@ impl OrderJournal {
                     "abandoned replace appeared at broker"
                 );
                 obs.validate_retained(&entry.order)?;
+                if let Some(evidence) = &entry.settlement {
+                    // A later poll may add stages to an originally sparse response.
+                    evidence.settlement(self.report_account()?, &entry.order, obs)?;
+                }
+
                 if entry.costs.is_some() {
                     let prior = entry
                         .latest
@@ -2034,6 +2162,26 @@ impl OrderJournal {
                     .context("missing original execution conflict")?;
                 evidence.verify(review)?;
             }
+            Record::SandboxSettlement {
+                request_id,
+                evidence,
+            } => {
+                let entry = self
+                    .entries
+                    .get(request_id)
+                    .context("unknown settlement request")?;
+                anyhow::ensure!(
+                    self.production_instrument.is_none()
+                        && entry.settlement.is_none()
+                        && entry.costs.is_none(),
+                    "invalid sandbox settlement scope"
+                );
+                evidence.settlement(
+                    self.report_account()?,
+                    &entry.order,
+                    &self.settlement_observation(*request_id)?,
+                )?;
+            }
             Record::Costs {
                 request_id,
                 matched,
@@ -2044,7 +2192,10 @@ impl OrderJournal {
                     .get(request_id)
                     .context("unknown cost request")?;
                 let obs = entry.latest.as_ref().context("missing cost observation")?;
-                anyhow::ensure!(entry.costs.is_none(), "cost evidence already retained");
+                anyhow::ensure!(
+                    entry.costs.is_none() && entry.settlement.is_none(),
+                    "cost evidence already retained"
+                );
                 Self::verify_cost_coverage(entry, obs, matched)?;
             }
             Record::PrivateFinancial(observation) => {
@@ -2322,6 +2473,7 @@ impl OrderJournal {
                         terminal_at: None,
                         stages: HashMap::new(),
                         costs: None,
+                        settlement: None,
                     },
                 );
             }
@@ -2337,6 +2489,7 @@ impl OrderJournal {
                         terminal_at: None,
                         stages: HashMap::new(),
                         costs: None,
+                        settlement: None,
                     },
                 );
             }
@@ -2375,6 +2528,15 @@ impl OrderJournal {
                     obs.order_date = entry.latest.as_ref().and_then(|prior| prior.order_date);
                 }
                 entry.latest = Some(obs);
+            }
+            Record::SandboxSettlement {
+                request_id,
+                evidence,
+            } => {
+                self.entries
+                    .get_mut(&request_id)
+                    .expect("validated settlement")
+                    .settlement = Some(evidence);
             }
             Record::Costs {
                 request_id,
@@ -3438,6 +3600,96 @@ mod tests {
             .unwrap();
         assert_eq!(journal.complete_execution_prefix(id).unwrap(), vec![a, b]);
         assert!(journal.matched_costs(id).is_none());
+    }
+
+    #[rstest::rstest]
+    fn offline_fill_reports_require_final_fees_only_inside_the_window() {
+        use nautilus_model::{financial::ExactMoney, types::Currency};
+
+        use crate::{orders::BrokerOrderStatus, reports::AllocatedTradeCost};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fills.jsonl");
+        let order = prepared();
+        let id = order.request_id();
+        let account = order.account();
+        let mut journal = OrderJournal::create(&path, account).unwrap();
+        let cash = |amount_nanos| ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos,
+        };
+        let stage = BrokerFillStage {
+            trade_id: "one".into(),
+            lots: 1,
+            price: cash(100_250_000_000),
+            execution_at: 12.into(),
+        };
+        let partial = BrokerOrderObservation {
+            request_id: id,
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Partial,
+            lots_requested: 2,
+            lots_executed: 1,
+            actual_commission: None,
+            stages: vec![stage.clone()],
+            observed_at: 13.into(),
+            order_date: Some(11.into()),
+        };
+        journal.admit_submit(order.clone()).unwrap();
+        journal.observe(partial.clone()).unwrap();
+        let mut cmd = GenerateFillReports::new(
+            UUID4::new(),
+            30.into(),
+            None,
+            None,
+            Some(13.into()),
+            None,
+            None,
+            None,
+        );
+        assert!(journal.retained_fill_reports(&cmd).unwrap().is_empty());
+        cmd.start = Some(12.into());
+        assert!(journal.retained_fill_reports(&cmd).is_err());
+        journal
+            .observe(BrokerOrderObservation {
+                status: BrokerOrderStatus::Cancelled,
+                actual_commission: Some(cash(10_000_000)),
+                stages: vec![],
+                observed_at: 14.into(),
+                ..partial
+            })
+            .unwrap();
+        assert!(journal.retained_fill_reports(&cmd).is_err());
+        journal
+            .retain_costs(
+                id,
+                MatchedCosts {
+                    bond_cash: None,
+                    operation_id: "venue".into(),
+                    costs: vec![AllocatedTradeCost {
+                        stage,
+                        commission: cash(10_000_000),
+                    }],
+                },
+            )
+            .unwrap();
+        drop(journal);
+        let rows = OrderJournal::read_fill_reports(&path, account, None, &cmd).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].trade_id.as_str(), "one");
+        assert_eq!(
+            rows[0].last_qty.as_decimal(),
+            rust_decimal::Decimal::from(10)
+        );
+        assert_eq!(
+            rows[0].commission.as_decimal(),
+            rust_decimal::Decimal::new(1, 2)
+        );
+        assert!(OrderJournal::read_fill_reports(&path, "other", None, &cmd).is_err());
+        assert!(
+            OrderJournal::read_fill_reports(&path, account, Some(order.instrument()), &cmd)
+                .is_err()
+        );
     }
 
     #[rstest::rstest]

@@ -27,7 +27,7 @@ use nautilus_model::{
     types::{Currency, Price},
 };
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -39,7 +39,7 @@ use crate::{
 };
 
 /// Endpoint family is explicit rather than guessed from ticker or FIGI.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstrumentFamily {
     Share,
