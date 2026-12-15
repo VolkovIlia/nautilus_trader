@@ -1471,8 +1471,9 @@ before recording a working DAY status. This applies to individual and bulk
 queries as well as startup. A bond price in points must match the clean
 limit. A RUB price must match its exact nominal conversion. Concurrent
 queries with identical client and venue IDs can share a pending read until
-the worker starts it. Reconciliation checks the entire cash or title
-block in Positions and Portfolio. Futures also
+the worker starts it. Each order has its own pending read, so a status
+probe for one order does not block a probe for its peer. Reconciliation
+checks the entire cash or title block in Positions and Portfolio. Futures also
 require independent confirmation from WithdrawLimits. The client sums
 the requirements of all working limits before comparing them to the
 broker block. New buys use free RUB and new sells must leave enough
@@ -1487,14 +1488,40 @@ the first left the second open with 486.962 RUB blocked. After another
 restart, cancelling all remaining orders released the entire block.
 Neither order filled. Initial broker timestamps exceeded local receipt
 times during this test. Later status reads confirmed the broker states.
-Restart to restore admission after an unresolved submission. Grouped
-sales and other instrument classes still require broker confirmation.
+Grouped sales and other instrument classes still require broker
+confirmation.
+
+If a class submission loses its acknowledgement, the client blocks new
+submissions and modifications. The lifecycle timer continues to check the
+original journal request against broker orders, trades and balances.
+It never resends the submission. A verified missing order update or fill
+uses the normal execution event stream. Admission resumes only once
+the native cache confirms the order and its fills, position and a
+post-acceptance account state with matching balances and lifecycle
+postings. A stale response, a conflicting venue order ID or a pending
+cancellation cannot restore admission.
+
+The same gate protects a lost DAY replacement response. The broker must
+confirm the old unfilled order was canceled and the replacement has a new
+venue ID. The client can publish one missing update for the matching
+native pending command. It then waits for the cache to reflect that update
+before checking fills and balances. An absent replacement, mismatched
+command or failed denial delivery still requires separate reconciliation.
 
 `QueryAccount` requests a new reconciliation on the lifecycle timer.
 Requests may coalesce. A snapshot started before the latest request cannot
 satisfy it. Single, batch and cancel-all requests validate ownership before
-sending cancellations.
+sending cancellations. Strategy-scoped cancel-all can send one command per
+order. Distinct targets share one exclusive command reservation. Broker
+calls remain serialized. Submissions and modifications are refused until the
+group finishes. Each target still requires its own confirmed result.
 A batch does not guarantee atomic cancellation at the broker.
+
+A fresh order-state read can confirm an unfilled cancellation before
+the full account refresh. The journal must agree on the current request
+and venue ID, with no fills or nonzero commission. The client retains the
+previous account reservation until the broker balances reconcile. A
+cancel acknowledgement alone cannot release funds or close an order.
 
 Python's `TBankProductionExecutionClientConfig.verify` is asynchronous and
 uses the production reference service. Supply the entire account inventory

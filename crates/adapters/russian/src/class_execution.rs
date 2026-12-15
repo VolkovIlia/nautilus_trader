@@ -2,11 +2,9 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
     rc::Rc,
-    sync::{
-        Arc, RwLock, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, RwLock, Weak},
     time::Duration,
 };
 
@@ -65,6 +63,44 @@ use crate::{
     tbank::{Environment, TBankClient, integer},
 };
 
+// A failed submission may still have reached the broker. Keep the
+// original request fenced until the node has applied a fresh broker cut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ClassAdmission {
+    #[default]
+    Offline,
+    Ready,
+    Recovering(UUID4),
+    Halted,
+}
+
+#[derive(Debug, Default)]
+struct ClassGate(Mutex<ClassAdmission>);
+
+impl ClassGate {
+    fn state(&self) -> ClassAdmission {
+        self.0.lock().map_or(ClassAdmission::Halted, |state| *state)
+    }
+
+    fn transition(&self, expected: ClassAdmission, next: ClassAdmission) -> bool {
+        let Ok(mut state) = self.0.lock() else {
+            return false;
+        };
+
+        if *state != expected {
+            return false;
+        }
+        *state = next;
+        true
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            *state = ClassAdmission::Offline;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ClassExecutionClient {
     id: ClientId,
@@ -79,11 +115,12 @@ pub(crate) struct ClassExecutionClient {
     tasks: TaskGroup,
     dispatches: Dispatches,
     commands: Arc<tokio::sync::Mutex<()>>,
-    queries: RefCell<Weak<ClassQuery>>,
+    queries: ClassQueries,
+    cancellations: ClassCancellations,
     connected: bool,
     derivative_recovery: bool,
     interrupted_releases: crate::recovery::InterruptedReleases,
-    ready: Arc<AtomicBool>,
+    admission: Arc<ClassGate>,
     requested_at: Rc<Cell<Option<UnixNanos>>>,
     bond_reference: Arc<RwLock<VerifiedInstrument>>,
 }
@@ -213,11 +250,12 @@ impl ClassExecutionClient {
             tasks: TaskGroup::new(),
             dispatches: Dispatches::default(),
             commands: Arc::default(),
-            queries: RefCell::default(),
+            queries: ClassQueries::default(),
+            cancellations: ClassCancellations::default(),
             connected: false,
             derivative_recovery,
             interrupted_releases: crate::recovery::InterruptedReleases::default(),
-            ready: Arc::new(AtomicBool::new(false)),
+            admission: Arc::default(),
             requested_at: Rc::default(),
             bond_reference: Arc::new(RwLock::new(verified.clone())),
         })
@@ -294,7 +332,8 @@ impl ClassExecutionClient {
             account: self.account,
             client_id: self.id,
             trader: self.trader,
-            ready: Arc::clone(&self.ready),
+            admission: Arc::clone(&self.admission),
+            commands: Arc::clone(&self.commands),
             requested_at: Rc::clone(&self.requested_at),
             bond_reference: Arc::clone(&self.bond_reference),
             spawner: self.tasks.spawner()?,
@@ -631,7 +670,10 @@ fn native_inventory(
     Ok(native.cloned())
 }
 
-type PendingLifecycleCut = tokio::sync::oneshot::Receiver<anyhow::Result<ClassCut>>;
+type PendingLifecycleCut = (
+    ClassAdmission,
+    tokio::sync::oneshot::Receiver<anyhow::Result<ClassCut>>,
+);
 
 struct LifecyclePoll {
     cache: CacheView,
@@ -641,7 +683,8 @@ struct LifecyclePoll {
     trader: TraderId,
     account: AccountId,
     client_id: ClientId,
-    ready: Arc<AtomicBool>,
+    admission: Arc<ClassGate>,
+    commands: Arc<tokio::sync::Mutex<()>>,
     requested_at: Rc<Cell<Option<UnixNanos>>>,
     bond_reference: Arc<RwLock<VerifiedInstrument>>,
     spawner: TaskSpawner,
@@ -652,22 +695,35 @@ struct LifecyclePoll {
 
 impl LifecyclePoll {
     fn tick(&self) -> anyhow::Result<()> {
-        if !self.ready.load(Ordering::Acquire) || self.spawner.cancellation_token().is_cancelled() {
+        let admission = self.admission.state();
+        if matches!(admission, ClassAdmission::Offline | ClassAdmission::Halted)
+            || self.spawner.cancellation_token().is_cancelled()
+        {
             return Ok(());
         }
         let mut pending = self.pending.borrow_mut();
-        if let Some(receiver) = pending.as_mut() {
+        if let Some((started, receiver)) = pending.as_mut() {
+            if *started != admission {
+                *pending = None;
+                self.next.set(0);
+                return Ok(());
+            }
+
             match receiver.try_recv() {
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return Ok(()),
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => *pending = None,
                 Ok(result) => {
                     *pending = None;
-                    return self.publish(&result?);
+                    return self.publish(&result?, admission);
                 }
             }
         }
         let now = clock().as_u64();
-        if now < self.next.get() && self.requested_at.get().is_none() {
+
+        if admission == ClassAdmission::Ready
+            && now < self.next.get()
+            && self.requested_at.get().is_none()
+        {
             return Ok(());
         }
         // Leave time for the request and the next timer tick before an
@@ -701,13 +757,84 @@ impl LifecyclePoll {
                 .await;
                 let _ = send_cut.send(result);
             })?;
-        *pending = Some(receive_cut);
+        *pending = Some((admission, receive_cut));
         Ok(())
     }
 
-    fn publish(&self, cut: &ClassCut) -> anyhow::Result<()> {
+    fn publish(&self, cut: &ClassCut, admission: ClassAdmission) -> anyhow::Result<()> {
         let requested =
             cut.answers_query(self.requested_at.get(), clock(), self.scope.max_age_ns)?;
+        // Never allow an older read to undo a later cancellation or a shutdown.
+        let _command = reserve_command(&self.commands)?;
+        let owner = self.owner.try_lock().context("class order lane busy")?;
+        anyhow::ensure!(
+            self.admission.state() == admission,
+            "class admission changed"
+        );
+
+        let accepted_at = if let ClassAdmission::Recovering(request) = admission {
+            let journal = owner.journal();
+            journal.require_consistent_executions()?;
+            let intent = journal.order(request).context("missing class submission")?;
+            let client_order_id = intent.client_order_id();
+            let latest = journal
+                .latest(request)
+                .context("missing class submission status")?;
+            let report = cut
+                .orders
+                .iter()
+                .find(|row| row.client_order_id == Some(client_order_id))
+                .context("class submission not covered by broker inventory")?;
+            let current = reports::order_report(self.account, intent, latest)?;
+            anyhow::ensure!(
+                journal.current_query_request(client_order_id, Some(report.venue_order_id))?
+                    == request
+                    && current.order_status == report.order_status
+                    && current.filled_qty == report.filled_qty
+                    && current.ts_accepted == report.ts_accepted
+                    && current.venue_order_id == report.venue_order_id,
+                "class submission changed since reconciliation"
+            );
+            let cache = self.cache.try_borrow()?;
+
+            if journal.replacement_target(request).is_some()
+                && let Some(update) = pending_replacement_update(
+                    journal,
+                    &cache,
+                    self.trader,
+                    self.client_id,
+                    report,
+                    request,
+                )?
+            {
+                send(
+                    &self.sender,
+                    ExecutionEvent::Order(OrderEventAny::Updated(update)),
+                )?;
+                return Ok(());
+            }
+            let facts = cut
+                .facts
+                .iter()
+                .filter(|fact| fact.client_order_id == Some(client_order_id))
+                .cloned()
+                .collect();
+
+            if !recover_submission(
+                &cache,
+                self.trader,
+                self.client_id,
+                self.account,
+                report,
+                facts,
+                &self.sender,
+            )? {
+                return Ok(());
+            }
+            Some(report.ts_accepted)
+        } else {
+            None
+        };
         let native = native_inventory(
             &self.cache,
             &self.scope,
@@ -715,13 +842,13 @@ impl LifecyclePoll {
             self.trader,
             self.client_id,
             cut,
-            true,
+            accepted_at.is_none(),
         )?;
         let last = native
             .last_event()
             .context("missing native account state")?;
 
-        if last.ts_event >= cut.at {
+        if last.ts_event > cut.at {
             return Ok(());
         }
 
@@ -759,12 +886,35 @@ impl LifecyclePoll {
         }
         let state = cut.account_state(self.account, &self.scope);
 
-        if requested || last.balances != state.balances || last.info != state.info {
+        let applied = accepted_at.is_some_and(|at| {
+            let balances = native.balances();
+            submission_wallet_applied(&last, &state, at)
+                && balances.len() == cut.balances.len()
+                && cut
+                    .balances
+                    .iter()
+                    .all(|row| balances.get(&row.currency) == Some(row))
+        });
+
+        if last.ts_event < state.ts_event
+            && (requested
+                || last.balances != state.balances
+                || last.info != state.info
+                || (accepted_at.is_some() && !applied))
+        {
             send(&self.sender, ExecutionEvent::Account(state))?;
 
             if requested {
                 self.requested_at.set(None);
             }
+        }
+
+        if applied {
+            anyhow::ensure!(
+                self.admission.transition(admission, ClassAdmission::Ready),
+                "class recovery superseded"
+            );
+            log::info!("T-Bank class submission reconciled against native orders and account");
         }
         Ok(())
     }
@@ -863,7 +1013,7 @@ impl ExecutionClient for ClassExecutionClient {
     }
     fn stop(&mut self) -> anyhow::Result<()> {
         self.connected = false;
-        self.ready.store(false, Ordering::Release);
+        self.admission.close();
         self.node_clock
             .try_borrow_mut()?
             .cancel_timer(&self.timer_name());
@@ -996,7 +1146,7 @@ impl ExecutionClient for ClassExecutionClient {
     }
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.connected = false;
-        self.ready.store(false, Ordering::Release);
+        self.admission.close();
         self.node_clock
             .try_borrow_mut()?
             .cancel_timer(&self.timer_name());
@@ -1162,7 +1312,9 @@ impl ExecutionClient for ClassExecutionClient {
         status.add_order_reports(cut.orders);
         status.set_execution_facts(cut.facts);
         status.set_option_deliveries(cut.delivery.into_iter().collect());
-        self.ready.store(true, Ordering::Release);
+        // Periodic mass reports must not reopen an unresolved command.
+        self.admission
+            .transition(ClassAdmission::Offline, ClassAdmission::Ready);
         Ok(Some(status))
     }
     fn submit_order(&self, mut cmd: SubmitOrder) -> anyhow::Result<()> {
@@ -1172,7 +1324,7 @@ impl ExecutionClient for ClassExecutionClient {
         );
         let command = reserve_command(&self.commands)?;
         anyhow::ensure!(
-            self.ready.load(Ordering::Acquire),
+            self.admission.state() == ClassAdmission::Ready,
             "class command lane unavailable"
         );
         anyhow::ensure!(
@@ -1250,7 +1402,7 @@ impl ExecutionClient for ClassExecutionClient {
         let client = self.client.clone();
         let scope = self.scope.clone();
         let owner = Arc::clone(&self.owner);
-        let ready = Arc::clone(&self.ready);
+        let admission = Arc::clone(&self.admission);
         let account = self.account;
         let id = self.id;
 
@@ -1315,7 +1467,7 @@ impl ExecutionClient for ClassExecutionClient {
                     log::warn!("T-Bank class admission withheld: {e:#}");
 
                     if let Err(delivery_error) = deny() {
-                        ready.store(false, Ordering::Release);
+                        admission.transition(ClassAdmission::Ready, ClassAdmission::Halted);
                         log::warn!("T-Bank class denial delivery failed: {delivery_error:#}");
                     }
                     return;
@@ -1352,7 +1504,13 @@ impl ExecutionClient for ClassExecutionClient {
             .await;
 
             if let Err(e) = result {
-                ready.store(false, Ordering::Release);
+                let next =
+                    if owner.journal().request_for_client(cmd.client_order_id) == Some(request) {
+                        ClassAdmission::Recovering(request)
+                    } else {
+                        ClassAdmission::Halted
+                    };
+                admission.transition(ClassAdmission::Ready, next);
                 log::warn!("T-Bank class execution requires reconciliation: {e:#}");
             }
         })?;
@@ -1366,7 +1524,7 @@ impl ExecutionClient for ClassExecutionClient {
     fn query_account(&self, cmd: QueryAccount) -> anyhow::Result<()> {
         self.check_report_scope(None)?;
         anyhow::ensure!(
-            self.ready.load(Ordering::Acquire)
+            self.admission.state() == ClassAdmission::Ready
                 && cmd.account_id == self.account
                 && cmd.trader_id == self.trader
                 && cmd.client_id.is_none_or(|id| id == self.id)
@@ -1387,10 +1545,6 @@ impl ExecutionClient for ClassExecutionClient {
                 && cmd.params.is_none(),
             "class query scope mismatch"
         );
-        let query = ClassQuery(cmd.client_order_id, cmd.venue_order_id);
-        let Some(pending) = query.reserve(&self.queries)? else {
-            return Ok(());
-        };
         let cache = self.cache.try_borrow()?;
         let cached = cache.try_order_owned(&cmd.client_order_id)?;
         anyhow::ensure!(
@@ -1402,6 +1556,10 @@ impl ExecutionClient for ClassExecutionClient {
             "class query cache identity mismatch"
         );
         drop(cache);
+        let query = ClassQuery(cmd.client_order_id, cmd.venue_order_id);
+        let Some(pending) = self.queries.reserve(query)? else {
+            return Ok(());
+        };
         self.schedule_order(ClassOrderAction::Query(pending, Box::new(cached)))
     }
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
@@ -1443,11 +1601,62 @@ impl ExecutionClient for ClassExecutionClient {
     }
 }
 
+// A strategy-scoped cancel-all can arrive as individual CancelOrder commands.
+// Hold one exclusive mutation permit until every distinct target has finished.
+// The broker owner still serializes dispatch and rechecks each retained identity.
+#[derive(Debug, Default)]
+struct ClassCancellations {
+    permit: RefCell<Weak<tokio::sync::OwnedMutexGuard<()>>>,
+    targets: RefCell<HashSet<ClientOrderId>>,
+}
+
+impl ClassCancellations {
+    fn reserve(
+        &self,
+        commands: &Arc<tokio::sync::Mutex<()>>,
+        ids: impl Iterator<Item = ClientOrderId>,
+    ) -> anyhow::Result<Arc<tokio::sync::OwnedMutexGuard<()>>> {
+        let mut slot = self.permit.borrow_mut();
+        let mut targets = self.targets.borrow_mut();
+        let permit = if let Some(active) = slot.upgrade() {
+            active
+        } else {
+            let permit = Arc::new(reserve_command(commands)?);
+            *slot = Arc::downgrade(&permit);
+            targets.clear();
+            permit
+        };
+        let mut batch = HashSet::new();
+
+        for id in ids {
+            anyhow::ensure!(
+                !targets.contains(&id) && batch.insert(id),
+                "class cancellation already reserved for this order"
+            );
+        }
+        anyhow::ensure!(!batch.is_empty(), "empty class cancellation");
+        targets.extend(batch);
+        Ok(permit)
+    }
+}
+
+#[derive(Debug, Default)]
+struct ClassQueries(RefCell<HashMap<ClientOrderId, RefCell<Weak<ClassQuery>>>>);
+
+impl ClassQueries {
+    fn reserve(&self, query: ClassQuery) -> anyhow::Result<Option<Arc<ClassQuery>>> {
+        let mut slots = self.0.borrow_mut();
+        slots.retain(|_, slot| slot.get_mut().strong_count() > 0);
+        let slot = slots.entry(query.0).or_default();
+        query.reserve(slot)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct ClassQuery(ClientOrderId, Option<VenueOrderId>);
 
 impl ClassQuery {
-    // At most one probe may wait behind the owner. Identical probes can share
+    // At most one probe per order may wait. Identical probes can share
     // the same future read until the worker acquires the owner and starts it.
     fn reserve(self, slot: &RefCell<Weak<Self>>) -> anyhow::Result<Option<Arc<Self>>> {
         let mut slot = slot.borrow_mut();
@@ -1488,7 +1697,9 @@ impl ClassExecutionClient {
 
     fn schedule_modification(&self, cmd: ModifyOrder, dispatch: Dispatch) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.connected && self.ready.load(Ordering::Acquire) && !self.derivative_recovery,
+            self.connected
+                && self.admission.state() == ClassAdmission::Ready
+                && !self.derivative_recovery,
             "class modification unavailable"
         );
         let permit = reserve_command(&self.commands)?;
@@ -1530,7 +1741,7 @@ impl ClassExecutionClient {
         let client = self.client.clone();
         let scope = self.scope.clone();
         let owner = Arc::clone(&self.owner);
-        let ready = Arc::clone(&self.ready);
+        let admission = Arc::clone(&self.admission);
         let account = self.account;
         let id = self.id;
 
@@ -1623,9 +1834,19 @@ impl ClassExecutionClient {
 
             if let Err(modify_error) = outcome {
                 if !owner.journal().proves_not_dispatched(cmd.command_id) {
-                    ready.store(false, Ordering::Release);
+                    let journal = owner.journal();
+                    let next = if journal.replacement_target(cmd.command_id).is_some()
+                        && journal
+                            .order(cmd.command_id)
+                            .is_some_and(|intent| intent.client_order_id() == cmd.client_order_id)
+                    {
+                        ClassAdmission::Recovering(cmd.command_id)
+                    } else {
+                        ClassAdmission::Halted
+                    };
+                    admission.transition(ClassAdmission::Ready, next);
                 } else if let Err(e) = dispatch.deny(owner.journal(), None, &sender) {
-                    ready.store(false, Ordering::Release);
+                    admission.transition(ClassAdmission::Ready, ClassAdmission::Halted);
                     log::warn!("T-Bank modification denial delivery failed: {e:#}");
                 }
                 log::warn!("T-Bank class modification needs reconciliation: {modify_error:#}");
@@ -1651,15 +1872,25 @@ impl ClassExecutionClient {
             self.scope.instrument(),
             &commands,
         )?;
-        self.schedule_order(ClassOrderAction::Cancel(commands, dispatch))
+        self.schedule_order(ClassOrderAction::Cancel(commands, dispatch))?;
+        // A confirmed unfilled cancellation can precede the account cut.
+        // Leave the reservation in place until the lifecycle poll verifies it.
+        self.requested_at.set(Some(clock()));
+        Ok(())
     }
 
     fn schedule_order(&self, action: ClassOrderAction) -> anyhow::Result<()> {
         // A LiveNode status probe can arrive before the submit response.
-        // Bound pending probes separately. Only reads may wait for a mutation.
+        // Queries wait for the full group of cancellations to finish.
         let (reservation, wait_for) = match &action {
             ClassOrderAction::Query(..) => (None, Some(Arc::clone(&self.commands))),
-            ClassOrderAction::Cancel(..) => (Some(reserve_command(&self.commands)?), None),
+            ClassOrderAction::Cancel(commands, _) => (
+                Some(self.cancellations.reserve(
+                    &self.commands,
+                    commands.iter().map(|cmd| cmd.client_order_id),
+                )?),
+                None,
+            ),
         };
         anyhow::ensure!(self.connected, "class command lane unavailable");
         let sender = try_get_exec_event_sender().context("missing execution sender")?;
@@ -1704,7 +1935,7 @@ impl ClassExecutionClient {
                             {
                                 log::warn!("T-Bank class cancellation needs reconciliation: {e:#}");
                             }
-                            requests.push(ClassPublication::Existing(request));
+                            requests.push(ClassPublication::Cancel(request));
                         }
                         requests
                     }
@@ -2108,13 +2339,50 @@ enum ClassPublication {
     Submit(UUID4),
     Query(UUID4, Box<OrderAny>),
     Existing(UUID4),
+    Cancel(UUID4),
 }
 
 impl ClassPublication {
     fn request(&self) -> UUID4 {
         match self {
-            Self::Submit(id) | Self::Query(id, _) | Self::Existing(id) => *id,
+            Self::Submit(id) | Self::Query(id, _) | Self::Existing(id) | Self::Cancel(id) => *id,
         }
+    }
+
+    // A broker order-state read, never the CancelOrder reply, proves
+    // termination. Trades and fees still require full settlement evidence.
+    fn confirmed_empty_cancel(
+        &self,
+        journal: &crate::order_journal::OrderJournal,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<bool> {
+        let Self::Cancel(request) = self else {
+            return Ok(false);
+        };
+
+        if report.order_status != OrderStatus::Canceled || !report.filled_qty.is_zero() {
+            return Ok(false);
+        }
+        journal.require_consistent_executions()?;
+        let id = report
+            .client_order_id
+            .context("missing canceled client order")?;
+        let observed = journal
+            .latest(*request)
+            .context("missing cancellation observation")?;
+        anyhow::ensure!(
+            journal.current_query_request(id, Some(report.venue_order_id))? == *request
+                && observed.venue_order_id == report.venue_order_id.as_str(),
+            "canceled class order outside current request"
+        );
+        Ok(
+            observed.status == crate::orders::BrokerOrderStatus::Cancelled
+                && observed.lots_executed == 0
+                && observed
+                    .actual_commission
+                    .is_none_or(|fee| fee.amount_nanos == 0)
+                && journal.has_complete_execution_prefix(*request)?,
+        )
     }
 
     fn publish_partial(
@@ -2129,7 +2397,7 @@ impl ClassPublication {
         let needs_acceptance = match self {
             Self::Submit(_) => true,
             Self::Query(_, order) => order.status() == OrderStatus::Submitted,
-            Self::Existing(_) => false,
+            Self::Existing(_) | Self::Cancel(_) => false,
         };
 
         // A sparse status can acknowledge the submission, but cannot supply
@@ -2200,6 +2468,10 @@ async fn publish_order(
         .order(request)
         .context("missing retained class order")?;
     let report = reports::order_report(account, order, &observation)?;
+    if publication.confirmed_empty_cancel(owner.journal(), &report)? {
+        return publish_confirmed_order(id, report, Vec::new(), sender);
+    }
+
     if report.order_status == OrderStatus::PartiallyFilled {
         let complete = owner.journal().has_complete_execution_prefix(request)?;
         publication.publish_partial(owner.journal(), scope, id, report.clone(), sender)?;
@@ -2237,42 +2509,12 @@ async fn publish_order(
                     return send(sender, ExecutionEvent::Account(state));
                 }
 
-                if report.order_status.is_open() {
-                    send(
-                        sender,
-                        ExecutionEvent::Report(ExecutionReport::Order(Box::new(report))),
-                    )?;
-                    return send(sender, ExecutionEvent::Account(state));
-                }
-                let facts: Vec<_> = cut
+                let facts = cut
                     .facts
                     .into_iter()
                     .filter(|fact| fact.client_order_id == report.client_order_id)
                     .collect();
-                let fills = facts
-                    .iter()
-                    .cloned()
-                    .map(|fact| fact.into_final_report())
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                if !facts.is_empty() {
-                    let batch = ExecutionFactBatch {
-                        client_id: id,
-                        facts,
-                    };
-                    batch.validate()?;
-                    send(
-                        sender,
-                        ExecutionEvent::Report(ExecutionReport::Facts(Box::new(batch))),
-                    )?;
-                }
-                send(
-                    sender,
-                    ExecutionEvent::Report(ExecutionReport::OrderWithFills(
-                        Box::new(report),
-                        fills,
-                    )),
-                )?;
+                publish_confirmed_order(id, report, facts, sender)?;
                 return send(sender, ExecutionEvent::Account(state));
             }
             Err(e) => last = Some(e),
@@ -2280,6 +2522,163 @@ async fn publish_order(
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     Err(last.context("class settlement evidence missing")?)
+}
+
+// A fresh valuation can have a new observation time even without any
+// cash movement. Compare immutable lifecycle postings independently.
+fn submission_wallet_applied(
+    last: &AccountState,
+    state: &AccountState,
+    accepted_at: UnixNanos,
+) -> bool {
+    use crate::lifecycle::ACCOUNT_EVIDENCE;
+
+    last.account_id == state.account_id
+        && last.account_type == state.account_type
+        && last.base_currency == state.base_currency
+        && (accepted_at..=state.ts_event).contains(&last.ts_event)
+        && last.balances == state.balances
+        && last
+            .info
+            .as_ref()
+            .and_then(|info| info.get(ACCOUNT_EVIDENCE))
+            == state
+                .info
+                .as_ref()
+                .and_then(|info| info.get(ACCOUNT_EVIDENCE))
+}
+
+// Only the pending command can advance its native venue ID. A later
+// poll verifies the applied revision before publishing fills or balances.
+fn pending_replacement_update(
+    journal: &crate::order_journal::OrderJournal,
+    cache: &Cache,
+    trader: TraderId,
+    client: ClientId,
+    report: &OrderStatusReport,
+    request: UUID4,
+) -> anyhow::Result<Option<OrderUpdated>> {
+    let id = report
+        .client_order_id
+        .context("missing replacement client ID")?;
+    let order = cache.try_order_owned(&id)?;
+    anyhow::ensure!(
+        cache.client_id(&id) == Some(&client)
+            && order.is_reduce_only() == report.reduce_only
+            && journal.request_for_client(id) == Some(request),
+        "class replacement recovery owner changed"
+    );
+    let updates = crate::execution_client::confirmed_updates(journal, &order, report, trader)?;
+    let update = match updates.as_slice() {
+        [] => return Ok(None),
+        [update] if order.has_pending_command(OrderStatus::PendingUpdate, request) => *update,
+        _ => anyhow::bail!("class replacement does not match pending native command"),
+    };
+    let mut projected = order;
+    projected.apply(OrderEventAny::Updated(update))?;
+    crate::recovery::verify_order_report_identity(&projected, trader, report)?;
+    Ok(Some(update))
+}
+
+// Republish only a verified suffix of the original request. The next
+// lifecycle pass must observe the applied result in the native cache.
+fn recover_submission(
+    cache: &Cache,
+    trader: TraderId,
+    client: ClientId,
+    account: AccountId,
+    report: &OrderStatusReport,
+    facts: Vec<ExecutionFillFact>,
+    sender: &EventSender<ExecutionEvent>,
+) -> anyhow::Result<bool> {
+    let id = report
+        .client_order_id
+        .context("missing submission client order ID")?;
+    let order = cache.try_order_owned(&id)?;
+    anyhow::ensure!(
+        cache.client_id(&id) == Some(&client)
+            && report.account_id == account
+            && order.is_reduce_only() == report.reduce_only
+            && (matches!(
+                order.status(),
+                OrderStatus::Submitted | OrderStatus::Accepted | OrderStatus::PartiallyFilled
+            ) || order.is_closed()),
+        "class submission ownership or lifecycle conflict"
+    );
+    let complete = if report.order_status.is_open() {
+        crate::recovery::verify_active_fact_prefix(&order, trader, report, &facts)?
+    } else {
+        let fills = facts
+            .iter()
+            .cloned()
+            .map(ExecutionFillFact::into_final_report)
+            .collect::<Result<Vec<_>, _>>()?;
+        crate::recovery::verify_report_prefix_with(
+            &order,
+            trader,
+            report,
+            &fills,
+            |actual, expected| crate::recovery::match_fill_with_cache(cache, actual, expected),
+        )?
+    };
+
+    if !complete {
+        if report.order_status == OrderStatus::PartiallyFilled {
+            crate::execution_client::publish_partial(
+                report.clone(),
+                ExecutionFactBatch {
+                    client_id: client,
+                    facts,
+                },
+                order.status() == OrderStatus::Submitted,
+                sender,
+            )?;
+        } else {
+            publish_confirmed_order(client, report.clone(), facts, sender)?;
+        }
+    }
+    Ok(complete)
+}
+
+fn publish_confirmed_order(
+    id: ClientId,
+    report: OrderStatusReport,
+    facts: Vec<ExecutionFillFact>,
+    sender: &EventSender<ExecutionEvent>,
+) -> anyhow::Result<()> {
+    if report.order_status.is_open() {
+        anyhow::ensure!(
+            report.order_status == OrderStatus::Accepted
+                && report.filled_qty.is_zero()
+                && facts.is_empty(),
+            "unexpected open class execution"
+        );
+        return send(
+            sender,
+            ExecutionEvent::Report(ExecutionReport::Order(Box::new(report))),
+        );
+    }
+    let fills = facts
+        .iter()
+        .cloned()
+        .map(ExecutionFillFact::into_final_report)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if !facts.is_empty() {
+        let batch = ExecutionFactBatch {
+            client_id: id,
+            facts,
+        };
+        batch.validate()?;
+        send(
+            sender,
+            ExecutionEvent::Report(ExecutionReport::Facts(Box::new(batch))),
+        )?;
+    }
+    send(
+        sender,
+        ExecutionEvent::Report(ExecutionReport::OrderWithFills(Box::new(report), fills)),
+    )
 }
 
 fn send(sender: &EventSender<ExecutionEvent>, event: ExecutionEvent) -> anyhow::Result<()> {
@@ -2422,6 +2821,46 @@ mod tests {
                 assert!(check(&verified, wallet(2006, 2005), qty).is_err());
             }
         }
+    }
+
+    #[rstest::rstest]
+    fn class_cancel_all_holds_one_permit_for_distinct_targets() {
+        let commands = Arc::default();
+        let cancellations = ClassCancellations::default();
+        let a = ClientOrderId::from("first");
+        let b = ClientOrderId::from("second");
+        let first = cancellations.reserve(&commands, [a].into_iter()).unwrap();
+        assert!(
+            cancellations
+                .reserve(&commands, [b, a].into_iter())
+                .is_err()
+        );
+        let second = cancellations.reserve(&commands, [b].into_iter()).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        drop(first);
+        assert!(reserve_command(&commands).is_err());
+        assert!(cancellations.reserve(&commands, [a].into_iter()).is_err());
+        drop(second);
+        let submit = reserve_command(&commands).unwrap();
+        assert!(cancellations.reserve(&commands, [b].into_iter()).is_err());
+        drop(submit);
+        assert!(cancellations.reserve(&commands, [a, b].into_iter()).is_ok());
+    }
+
+    #[rstest::rstest]
+    fn distinct_class_orders_get_independent_status_probes() {
+        let queries = ClassQueries::default();
+        let a = ClientOrderId::from("first");
+        let b = ClientOrderId::from("second");
+        let first = queries.reserve(ClassQuery(a, None)).unwrap().unwrap();
+        let second = queries.reserve(ClassQuery(b, None)).unwrap().unwrap();
+        assert!(queries.reserve(ClassQuery(a, None)).unwrap().is_none());
+        assert!(queries.reserve(ClassQuery(b, None)).unwrap().is_none());
+        drop(first);
+        assert!(queries.reserve(ClassQuery(a, None)).unwrap().is_some());
+        assert!(queries.reserve(ClassQuery(b, None)).unwrap().is_none());
+        drop(second);
+        assert!(queries.reserve(ClassQuery(b, None)).unwrap().is_some());
     }
 
     #[rstest::rstest]
@@ -2743,6 +3182,206 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn only_the_current_submission_can_resume_class_admission() {
+        let gate = ClassGate::default();
+        let pending = ClassAdmission::Recovering(UUID4::new());
+        let stale = ClassAdmission::Recovering(UUID4::new());
+        assert!(gate.transition(ClassAdmission::Offline, ClassAdmission::Ready));
+        assert!(gate.transition(ClassAdmission::Ready, pending));
+        assert!(!gate.transition(ClassAdmission::Offline, ClassAdmission::Ready));
+        assert!(!gate.transition(stale, ClassAdmission::Ready));
+        assert_eq!(gate.state(), pending);
+        gate.close();
+        assert!(!gate.transition(pending, ClassAdmission::Ready));
+        assert_eq!(gate.state(), ClassAdmission::Offline);
+        assert!(gate.transition(ClassAdmission::Offline, ClassAdmission::Ready));
+        assert!(gate.transition(ClassAdmission::Ready, stale));
+        assert!(gate.transition(stale, ClassAdmission::Ready));
+        assert!(gate.transition(ClassAdmission::Ready, ClassAdmission::Halted));
+        assert!(!gate.transition(stale, ClassAdmission::Ready));
+        assert_eq!(gate.state(), ClassAdmission::Halted);
+    }
+
+    #[rstest::rstest]
+    fn class_readmission_requires_post_acceptance_balances_and_lifecycle_postings() {
+        use nautilus_model::types::Money;
+
+        use crate::lifecycle::ACCOUNT_EVIDENCE;
+
+        let state = |ts: u64, lock: i32| {
+            let rub = Currency::RUB();
+            let money = |v: i32| Money::from_decimal_exact(Decimal::from(v), rub).unwrap();
+            AccountState::new(
+                AccountId::from("TBANK_SANDBOX-account"),
+                AccountType::Cash,
+                vec![AccountBalance::new(
+                    money(1000),
+                    money(lock),
+                    money(1000 - lock),
+                )],
+                vec![],
+                true,
+                UUID4::new(),
+                ts.into(),
+                ts.into(),
+                Some(rub),
+            )
+        };
+        let expected = state(20, 500);
+        let at = 12.into();
+        assert!(submission_wallet_applied(&state(15, 500), &expected, at));
+        assert!(!submission_wallet_applied(&state(11, 500), &expected, at));
+        assert!(!submission_wallet_applied(&state(21, 500), &expected, at));
+        assert!(!submission_wallet_applied(&state(15, 499), &expected, at));
+        let changed = expected.with_info(Some(Params::new(
+            [(ACCOUNT_EVIDENCE.to_owned(), json!({"operation":"new"}))]
+                .into_iter()
+                .collect(),
+        )));
+        assert!(!submission_wallet_applied(&state(15, 500), &changed, at));
+    }
+
+    #[rstest::rstest]
+    fn class_recovery_only_publishes_the_confirmed_pending_replacement_once() {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            events::OrderPendingUpdate,
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::{Price, Quantity},
+        };
+
+        use crate::{
+            order_journal::OrderJournal,
+            orders::{BrokerOrderObservation, BrokerOrderStatus, tests::bond_fixture},
+        };
+        let (verified, terms) = bond_fixture();
+        let client = ClientId::from("TBANK");
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let id = ClientOrderId::from("working");
+        let target = UUID4::new();
+        let revision = UUID4::new();
+        let prepare = |request, price, at: u64| {
+            PreparedOrder::prepare(
+                "account",
+                request,
+                id,
+                &verified,
+                &terms,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                Decimal::from(2),
+                Some(Decimal::from(price)),
+                at.into(),
+                5,
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal =
+            OrderJournal::create(&dir.path().join("replace.jsonl"), "account").unwrap();
+        let original = prepare(target, 100_i32, 11);
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(original.instrument())
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(2))
+            .price(Price::from("100.00"))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        let trader = order.trader_id();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(
+                &order,
+                account,
+                VenueOrderId::from("original"),
+            ))
+            .unwrap();
+        let pending = |command| {
+            let mut cached = order.clone();
+            let mut marker = OrderPendingUpdate::new(
+                trader,
+                cached.strategy_id(),
+                cached.instrument_id(),
+                id,
+                Some(account),
+                UUID4::new(),
+                14.into(),
+                14.into(),
+                false,
+                cached.venue_order_id(),
+            );
+            marker.causation_id = Some(command);
+            cached.apply(OrderEventAny::PendingUpdate(marker)).unwrap();
+            cached
+        };
+        journal.admit_submit(original).unwrap();
+        let working = BrokerOrderObservation {
+            request_id: target,
+            venue_order_id: "original".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: 2,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 13.into(),
+            order_date: Some(12.into()),
+        };
+        journal.observe(working.clone()).unwrap();
+        journal
+            .admit_replace(target, prepare(revision, 99, 15))
+            .unwrap();
+        journal
+            .observe(BrokerOrderObservation {
+                request_id: revision,
+                venue_order_id: "replacement".into(),
+                observed_at: 17.into(),
+                order_date: Some(16.into()),
+                ..working.clone()
+            })
+            .unwrap();
+        let report = reports::order_report(
+            account,
+            journal.order(revision).unwrap(),
+            journal.latest(revision).unwrap(),
+        )
+        .unwrap();
+        let recover = |journal: &OrderJournal, cached, source, row: &OrderStatusReport| {
+            let mut cache = Cache::default();
+            cache.add_order(cached, None, Some(source), false).unwrap();
+            pending_replacement_update(journal, &cache, trader, client, row, revision)
+        };
+        let mut cached = pending(revision);
+        assert!(recover(&journal, cached.clone(), client, &report).is_err());
+        journal
+            .observe(BrokerOrderObservation {
+                status: BrokerOrderStatus::Cancelled,
+                observed_at: 18.into(),
+                ..working
+            })
+            .unwrap();
+        journal.confirm_replace(revision).unwrap();
+        assert!(recover(&journal, pending(UUID4::new()), client, &report).is_err());
+        assert!(recover(&journal, cached.clone(), ClientId::from("OTHER"), &report).is_err());
+        let mut conflict = report.clone();
+        conflict.price = Some(Price::from("98.00"));
+        assert!(recover(&journal, cached.clone(), client, &conflict).is_err());
+        let update = recover(&journal, cached.clone(), client, &report)
+            .unwrap()
+            .unwrap();
+        cached.apply(OrderEventAny::Updated(update)).unwrap();
+        assert_eq!(cached.venue_order_id(), Some(report.venue_order_id));
+        assert_eq!(cached.price(), report.price);
+        assert!(
+            recover(&journal, cached, client, &report)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[rstest::rstest]
     fn class_restart_matches_submitted_and_accepted_orders_to_the_retained_request() {
         use nautilus_model::{
             enums::{OrderType, TimeInForce},
@@ -2842,6 +3481,37 @@ mod tests {
             cache
                 .add_order(order.clone(), None, Some(client), false)
                 .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+            let sender = EventSender::from(tx);
+            let recover = |source, row| {
+                recover_submission(
+                    &cache,
+                    order.trader_id(),
+                    source,
+                    account,
+                    row,
+                    vec![],
+                    &sender,
+                )
+            };
+            assert!(recover(ClientId::from("OTHER"), &report).is_err());
+            assert!(rx.try_recv().is_err());
+            assert_eq!(recover(client, &report).unwrap(), accepted);
+
+            if !accepted {
+                assert!(matches!(
+                    rx.try_recv().unwrap(),
+                    ExecutionEvent::Report(ExecutionReport::Order(_))
+                ));
+            }
+            assert!(rx.try_recv().is_err());
+            let mut cancelled = report.clone();
+            cancelled.order_status = OrderStatus::Canceled;
+            assert!(!recover(client, &cancelled).unwrap());
+            assert!(
+                matches!(rx.try_recv().unwrap(), ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)) if fills.is_empty())
+            );
+            assert!(rx.try_recv().is_err());
             let verify = |client, report| {
                 verify_class_working_orders(
                     &cache,
@@ -2868,6 +3538,26 @@ mod tests {
             }
         }
         assert_eq!(journal.pending(), vec![request]);
+        let mut journal = journal;
+        let cancel = ClassPublication::Cancel(request);
+        let mut canceled = report;
+        canceled.order_status = OrderStatus::Canceled;
+        assert!(!cancel.confirmed_empty_cancel(&journal, &canceled).unwrap());
+        let mut observed = journal.latest(request).unwrap().clone();
+        observed.status = BrokerOrderStatus::Cancelled;
+        observed.observed_at = 18.into();
+        journal.observe(observed).unwrap();
+        assert!(cancel.confirmed_empty_cancel(&journal, &canceled).unwrap());
+        assert!(
+            !ClassPublication::Existing(request)
+                .confirmed_empty_cancel(&journal, &canceled)
+                .unwrap()
+        );
+        canceled.filled_qty = Quantity::from(1);
+        assert!(!cancel.confirmed_empty_cancel(&journal, &canceled).unwrap());
+        canceled.filled_qty = Quantity::from(0);
+        canceled.venue_order_id = VenueOrderId::from("other");
+        assert!(cancel.confirmed_empty_cancel(&journal, &canceled).is_err());
     }
 
     #[rstest::rstest]
@@ -3139,6 +3829,21 @@ mod tests {
             assert_eq!(native.status(), OrderStatus::PartiallyFilled);
             assert_eq!(native.leaves_qty().as_decimal(), Decimal::from(2));
             assert_eq!(native.trade_ids().len(), 1);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+            let sender = EventSender::from(tx);
+            assert!(
+                recover_submission(
+                    &cache,
+                    native.trader_id(),
+                    client,
+                    account,
+                    &reports[0],
+                    facts.to_vec(),
+                    &sender
+                )
+                .unwrap()
+            );
+            assert!(rx.try_recv().is_err());
             let position = cache.position(cache.position_id(&id).unwrap()).unwrap();
             assert_eq!(position.signed_qty, Decimal::ONE);
             assert_eq!(position.events.len(), 1);

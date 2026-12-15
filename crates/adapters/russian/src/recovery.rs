@@ -1099,7 +1099,7 @@ pub(crate) fn verify_active_fill(
 
 // A locally observed order may be missing a suffix of genuine fills, but
 // must never contain a changed or duplicate fill.
-fn verify_report_prefix_with(
+pub(crate) fn verify_report_prefix_with(
     order: &OrderAny,
     trader: TraderId,
     report: &OrderStatusReport,
