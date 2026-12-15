@@ -235,6 +235,15 @@ pub enum FinancialAction {
     ExpireBondOrder {
         order_id: String,
     },
+    /// Replace the unexecuted reservation while preserving its side, position,
+    /// expiry and settlement cycle. Quantity excludes all prior executions.
+    ReplaceBondOrder {
+        order_id: String,
+        expected_sequence: u64,
+        limit: super::PublishedBondQuote,
+        quantity: Decimal,
+        fee_bound: ExactMoney,
+    },
 }
 
 /// A correction of retained actual trade cost, not a new order or fill.
@@ -1361,6 +1370,42 @@ impl FinancialProjection {
                 delta,
                 commission: *commission,
             })
+        } else if let FinancialAction::ReplaceBondOrder {
+            order_id,
+            expected_sequence,
+            limit,
+            quantity,
+            fee_bound,
+        } = &event.action
+        {
+            let prior = self
+                .bond_orders
+                .get(order_id)
+                .context("unknown open bond order")?;
+            anyhow::ensure!(
+                prior.reservation_sequence == *expected_sequence
+                    && *quantity > Decimal::ZERO
+                    && prior.limit.instrument == limit.instrument
+                    && prior.limit.terms_id == limit.terms_id
+                    && prior.limit.settlement_at == limit.settlement_at
+                    && prior.limit.trade_at <= limit.trade_at
+                    && prior.source_sha256 == event.source_sha256,
+                "bond replacement differs from current reservation"
+            );
+            order_remove = Some(order_id.clone());
+            Some(FinancialAction::ReserveBondOrder {
+                order_id: order_id.clone(),
+                position_id: prior.position_id.clone(),
+                bond: prior.bond.clone(),
+                limit: limit.clone(),
+                delta: if prior.delta > Decimal::ZERO {
+                    *quantity
+                } else {
+                    -*quantity
+                },
+                fee_bound: *fee_bound,
+                expires_at: prior.expires_at,
+            })
         } else {
             None
         };
@@ -1434,7 +1479,8 @@ impl FinancialProjection {
                     self.authority == CashAuthority::Calculated
                         && valid_identity(order_id)
                         && valid_identity(position_id)
-                        && !self.bond_order_ids.contains(order_id)
+                        && (order_remove.as_ref() == Some(order_id)
+                            || !self.bond_order_ids.contains(order_id))
                         && event.effective_at == limit.trade_at
                         && event.available_at == event.effective_at
                         && limit.trade_at < limit.settlement_at
@@ -1446,16 +1492,28 @@ impl FinancialProjection {
                     "invalid bond order expiration"
                 );
                 anyhow::ensure!(
-                    !self
-                        .bond_orders
-                        .values()
-                        .any(|p| p.position_id == *position_id)
-                        && !self
-                            .pending_bonds
-                            .values()
-                            .any(|p| p.position_id == *position_id),
+                    self.bond_orders
+                        .iter()
+                        .all(|(id, order)| order.position_id != *position_id
+                            || Some(id) == order_remove.as_ref()),
                     "bond position already reserved"
                 );
+                let mut pending_sales = Decimal::ZERO;
+
+                for fill in self
+                    .pending_bonds
+                    .values()
+                    .filter(|p| p.position_id == *position_id)
+                {
+                    anyhow::ensure!(
+                        order_remove.as_ref() == Some(order_id)
+                            && fill.order_id.as_ref() == Some(order_id)
+                            && fill.quote.settlement_at == limit.settlement_at
+                            && fill.delta.is_sign_negative() == delta.is_sign_negative(),
+                        "bond position already reserved"
+                    );
+                    pending_sales = quantity_add(pending_sales, fill.delta.min(Decimal::ZERO))?;
+                }
                 let side = if *delta > Decimal::ZERO {
                     crate::enums::OrderSide::Buy
                 } else {
@@ -1473,7 +1531,8 @@ impl FinancialProjection {
                     prior.instrument() == bond.id()
                         && prior.treatment() == PositionTreatment::Bond
                         && prior.currency() == terms.money.currency
-                        && self.untendered_bond_title(position_id)? >= economics.title_required
+                        && quantity_add(self.untendered_bond_title(position_id)?, pending_sales)?
+                            >= economics.title_required
                         && self
                             .buyback_settlement_at(position_id)
                             .is_none_or(|at| limit.settlement_at < at),
@@ -1531,8 +1590,9 @@ impl FinancialProjection {
                 Vec::new()
             }
             FinancialAction::ExecuteReservedBondOrder { .. }
-            | FinancialAction::PartiallyExecuteReservedBondOrder { .. } => {
-                anyhow::bail!("reserved bond execution was not normalized");
+            | FinancialAction::PartiallyExecuteReservedBondOrder { .. }
+            | FinancialAction::ReplaceBondOrder { .. } => {
+                anyhow::bail!("bond order action was not normalized");
             }
             FinancialAction::ReserveBondFill {
                 position_id,
@@ -3585,6 +3645,65 @@ mod tests {
         assert_eq!(p.reserved_bond_cash(rub()).unwrap(), 797_340_000_000);
         assert_eq!(p.balance(rub()), Some(2_000_000_000_000));
 
+        // A replacement changes only leaves. The first fill keeps its own ACI,
+        // fee and settlement even when a later publication revises the limit.
+        let mut amended = p.clone();
+        let revised = super::super::PublishedBondQuote {
+            trade_at: 4_u64.into(),
+            available_at: 4_u64.into(),
+            accrued_per_bond: Decimal::from(13),
+            clean_percent: Decimal::from(97),
+            ..quote.clone()
+        };
+        let replace = |expected_sequence, quantity, limit| FinancialEvent {
+            event_id: "replace".into(),
+            sequence: 3,
+            expected_revision: 2,
+            effective_at: 4_u64.into(),
+            available_at: 4_u64.into(),
+            action: FinancialAction::ReplaceBondOrder {
+                order_id: "order-1".into(),
+                expected_sequence,
+                limit,
+                quantity,
+                fee_bound: money(rub(), 2_000_000_000),
+            },
+            ..partial.clone()
+        };
+        let mut wrong_date = revised.clone();
+        wrong_date.settlement_at = 6_u64.into();
+
+        for rejected in [
+            replace(2, Decimal::ONE, revised.clone()),
+            replace(1, Decimal::ONE, wrong_date),
+            replace(1, Decimal::from(2), revised.clone()),
+            replace(1, -Decimal::ONE, revised.clone()),
+        ] {
+            assert!(amended.apply(&book, rejected).is_err());
+            assert_eq!(amended.revision(), 2);
+            assert_eq!(
+                amended.reserved_bond_order_cash(rub()).unwrap(),
+                805_340_000_000
+            );
+            assert_eq!(amended.reserved_bond_cash(rub()).unwrap(), 797_340_000_000);
+        }
+        let change = replace(1, Decimal::ONE, revised);
+        let receipt = amended.apply(&book, change.clone()).unwrap();
+        assert_eq!(amended.apply(&book, change).unwrap(), receipt);
+        assert_eq!(
+            amended
+                .reserved_bond_order("order-1")
+                .unwrap()
+                .reservation_sequence,
+            3
+        );
+        assert_eq!(
+            amended.reserved_bond_order_cash(rub()).unwrap(),
+            791_000_000_000
+        );
+        assert_eq!(amended.reserved_bond_cash(rub()).unwrap(), 797_340_000_000);
+        assert_eq!(amended.balance(rub()), Some(2_000_000_000_000));
+
         let mut canceled = p.clone();
         let cancel = FinancialEvent {
             action: FinancialAction::CancelBondOrder {
@@ -3683,6 +3802,47 @@ mod tests {
             p.position("bond-position").unwrap().quantity(),
             Decimal::from(2)
         );
+        // One of the two settled bonds has already been sold for deferred delivery.
+        let mut amended_sale = p.clone();
+        let reprice = |quantity| FinancialEvent {
+            event_id: "sell-replace".into(),
+            sequence: 8,
+            expected_revision: 7,
+            action: FinancialAction::ReplaceBondOrder {
+                order_id: "sell-order".into(),
+                expected_sequence: 6,
+                limit: super::super::PublishedBondQuote {
+                    clean_percent: Decimal::from(98),
+                    ..sell_quote.clone()
+                },
+                quantity,
+                fee_bound: money(rub(), 1_000_000_000),
+            },
+            ..sale.clone()
+        };
+        assert!(
+            amended_sale
+                .apply(&book, reprice(Decimal::from(2)))
+                .is_err()
+        );
+        assert_eq!(amended_sale.revision(), 7);
+        amended_sale.apply(&book, reprice(Decimal::ONE)).unwrap();
+        let remaining = amended_sale.reserved_bond_order("sell-order").unwrap();
+        assert_eq!(remaining.delta, -Decimal::ONE);
+        assert_eq!(remaining.expires_at, Some(8_u64.into()));
+        assert_eq!(remaining.limit.clean_percent, Decimal::from(98));
+        amended_sale
+            .advance_bond_deadline(&book, 8_u64.into())
+            .unwrap();
+        amended_sale
+            .advance_bond_deadline(&book, 9_u64.into())
+            .unwrap();
+        assert_eq!(amended_sale.balance(rub()), Some(1_192_660_000_000));
+        assert_eq!(
+            amended_sale.position("bond-position").unwrap().quantity(),
+            Decimal::ONE
+        );
+
         let mut expired = p.clone();
         expired.advance_bond_deadline(&book, 8_u64.into()).unwrap();
         assert!(expired.reserved_bond_order("sell-order").is_none());

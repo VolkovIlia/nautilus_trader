@@ -2796,7 +2796,22 @@ assert closer.portfolio.total_pnls()[reporting_currency].as_decimal() == cash_ou
             globals.set_item("three", Quantity::from(3)).unwrap();
             let mut partial = working.clone();
 
-            for (instrument, price) in [(future, "99"), (option, "19")] {
+            partial
+                .historical
+                .actions
+                .push(MixedReplayAction::BondSettlementEvidence(
+                    MixedBondSettlementEvidence {
+                        instrument: bond_id,
+                        terms_id: "bond".into(),
+                        trade_at: 5_u64.into(),
+                        settlement_at: 8_u64.into(),
+                        available_at: 5_u64.into(),
+                        accrual_source_sha256: "d".repeat(64),
+                        accrued_per_bond: Decimal::from(6),
+                    },
+                ));
+
+            for (instrument, price) in [(bond_id, "99"), (future, "99"), (option, "19")] {
                 partial
                     .historical
                     .actions
@@ -2814,6 +2829,9 @@ assert closer.portfolio.total_pnls()[reporting_currency].as_decimal() == cash_ou
                 .set_item("partial_json", serde_json::to_string(&partial).unwrap())
                 .unwrap();
             globals.set_item("option_price", Price::from("19")).unwrap();
+            globals.set_item("bond_bid", Price::from("88")).unwrap();
+            globals.set_item("best_offer", Price::from("90")).unwrap();
+            globals.set_item("bond_reprice", Price::from("89")).unwrap();
             globals.set_item("six", Quantity::from(6)).unwrap();
             globals.set_item("config_json", &config_json).unwrap();
             globals.set_item("expected", wire.to_string()).unwrap();
@@ -3079,6 +3097,47 @@ for mode in ("accepted", "notional", "rate", "duplicate", "collateral"):
         assert replayed == baseline
         node.dispose()
 
+class BondBatchStrategy(BatchStrategy):
+    def on_time_event(self, event):
+        if event.name == "submit":
+            self.ids = []
+            self.executed = []
+            for position in (positions[1], new_cycle):
+                order = self.order_factory.limit(instruments[1], buy, quantity, bond_bid, **duration(7))
+                self.ids.append(order.client_order_id)
+                self.submit_order(order, position_id=position)
+            return
+        if event.name == "batch":
+            # Each leg fits alone. Together the dirty cash exceeds the wallet.
+            self.modify_orders([(key, six, bond_reprice, None) for key in self.ids])
+            return
+        for key in self.ids:
+            order = self.cache.order(key)
+            assert order.quantity == quantity and order.price == bond_bid
+        # One unit at each of two prices. The first replacement gets the best offer.
+        self.modify_orders([(key, None, resting_price, None) for key in reversed(self.ids)])
+
+    def on_order_filled(self, event):
+        self.executed.append((event.client_order_id, event.last_px))
+        super().on_order_filled(event)
+
+node = BacktestNode([BacktestRunConfig(
+    id="bond-batch", venues=[], data=[], start=1, end=10, raise_exception=True,
+    mixed_strategy=(partial_json, definitions), dispose_on_completion=False,
+)])
+node.build()
+pair = BondBatchStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+node.add_strategy("bond-batch", pair)
+node.run()
+assert len(pair.denied) == 2 and all("insufficient cash after financial reserves" in reason
+                                     for _, reason in pair.denied), pair.denied
+assert pair.updated == [(5, quantity, resting_price)] * 2, pair.updated
+assert pair.executed == [(pair.ids[1], best_offer), (pair.ids[0], resting_price)], pair.executed
+assert pair.portfolio.net_position(instruments[1]) == 2
+# Both fills settle with the publication at 5 and a fee of one per unit.
+assert pair.portfolio.snapshots(mixed_account)[-1].balances[0].total.as_decimal() == 797
+node.dispose()
+
 class PartialStrategy(MixedStrategy):
     def on_start(self):
         super().on_start()
@@ -3112,7 +3171,8 @@ class PartialStrategy(MixedStrategy):
         self.expired.append((event.ts_event, order.quantity, order.filled_qty, order.leaves_qty))
 
 def run_partial(index, mode, start, **kwargs):
-    maximum = {0: 250, 2: 2500, 3: 50}[index] if mode == "ceiling" else 3000
+    # Bond clean value is 297. Revised dirty value is 315 including ACI.
+    maximum = {0: 250, 1: 300, 2: 2500, 3: 50}[index] if mode == "ceiling" else 3000
     risk = RiskEngineConfig(max_notional_per_order={str(instruments[index]): maximum})
     config = BacktestRunConfig(
         id="partial", venues=[], data=[], start=start, end=10, raise_exception=True,
@@ -3142,7 +3202,7 @@ def run_partial(index, mode, start, **kwargs):
     assert strategy.portfolio.net_position(instruments[index]) == 2
     return node, strategy, json.loads(result.summary["mixed_run_reports_json"])
 
-for index in (0, 2, 3):
+for index in (0, 1, 2, 3):
     for mode in ("accepted", "ceiling", "filled"):
         for boundary in (4, 5):
             node, initial, baseline = run_partial(index, mode, 1, mixed_checkpoint_at=boundary)

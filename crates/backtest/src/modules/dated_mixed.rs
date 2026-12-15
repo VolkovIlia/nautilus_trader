@@ -3966,9 +3966,8 @@ impl DatedMixedModule {
             let expected = self.project_modification(change)?;
             anyhow::ensure!(
                 expected.order_init == command.order_init
-                    && expected.command_id == command.command_id
-                    && !matches!(treatment, MixedRuntimeTreatment::Bond { .. }),
-                "conflicting modification or unsupported bond replacement"
+                    && expected.command_id == command.command_id,
+                "conflicting mixed modification"
             );
         }
         let end = self
@@ -4177,7 +4176,7 @@ impl DatedMixedModule {
                     "mixed runtime bond settlement exceeds replay end"
                 );
                 let clock = Self::command_clock(next, at, source_sha256)?;
-                let event = Self::bond_lane(lane, next).submit_event(
+                let mut event = Self::bond_lane(lane, next).submit_event(
                     command,
                     &bond,
                     &self.book,
@@ -4186,11 +4185,7 @@ impl DatedMixedModule {
                     &clock,
                 )?;
                 let notional = limit
-                    .consideration(
-                        &self.book,
-                        command.order_init.quantity.as_decimal(),
-                        QuantityUnit::Native,
-                    )?
+                    .consideration(&self.book, total.as_decimal(), QuantityUnit::Native)?
                     .dirty()?;
                 let FinancialAction::ReserveBondOrder {
                     order_id,
@@ -4220,6 +4215,26 @@ impl DatedMixedModule {
                     at,
                     expires_at: expires_at.context("missing native bond expiration")?,
                 };
+
+                if modification.is_some() {
+                    let prior = next
+                        .projection
+                        .reserved_bond_order(order_id)
+                        .context("missing mixed bond reservation")?;
+                    anyhow::ensure!(
+                        prior.position_id == *position_id
+                            && prior.expires_at == *expires_at
+                            && prior.delta.is_sign_negative() == delta.is_sign_negative(),
+                        "mixed bond replacement changed position, expiry or side"
+                    );
+                    event.action = FinancialAction::ReplaceBondOrder {
+                        order_id: order_id.clone(),
+                        expected_sequence: prior.reservation_sequence,
+                        limit,
+                        quantity: delta.abs(),
+                        fee_bound,
+                    };
+                }
                 next.orders
                     .apply_mixed_event(&mut next.projection, &self.book, event, at)?;
                 (notional, observed)
@@ -6443,6 +6458,12 @@ impl DatedMixedModule {
         {
             match action {
                 MixedReplayAction::Financial(event) => {
+                    if let FinancialAction::ReplaceBondOrder { order_id, .. } = &event.action {
+                        anyhow::ensure!(
+                            !next.runtime_orders.contains_key(order_id),
+                            "strategy bond replacements require a native modify command"
+                        );
+                    }
                     // For a depth-backed instrument, confirmed executions must
                     // consume the same simulated book as all other fills.
                     let instrument = match &event.action {
@@ -6479,7 +6500,9 @@ impl DatedMixedModule {
                         "duplicate scheduled financial event"
                     );
 
-                    if let FinancialAction::ReserveBondOrder { limit, .. } = &event.action {
+                    if let FinancialAction::ReserveBondOrder { limit, .. }
+                    | FinancialAction::ReplaceBondOrder { limit, .. } = &event.action
+                    {
                         touched.insert(limit.instrument);
                     }
                 }

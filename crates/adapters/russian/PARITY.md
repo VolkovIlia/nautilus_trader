@@ -546,12 +546,21 @@ Pass the pending update or pending cancel status and the pending event's
 `causation_id`. An event without that identifier cannot establish a match.
 
 Mixed replay accepts `Strategy.modify_order` and `Strategy.modify_orders`
-for working stock, option and futures limits in active trading. For a
+for working stock, bond, option and futures limits in active trading. For a
 partially filled order, pass the new total quantity including prior fills.
 The new total must exceed the executed quantity. The per-order risk ceiling
 uses the full revised notional. Reservations and fee estimates cover the
 remaining quantity. The venue ID and expiry stay unchanged. A successful
-change resets priority time. Bonds still require cancellation and a new order.
+change resets priority time.
+
+For a bond amendment, publish settlement evidence at the modification time
+with the same settlement date and terms as the working order. The risk limit
+uses the revised clean price plus accrued interest on the full quantity.
+The reservation covers the revised leaves and their fee ceiling. Prior fills
+keep their original accrued interest, commission and settlement. Unsettled
+sales still consume settled title. If a batch exceeds available cash or title,
+all its changes are denied and the original reservations retain priority.
+The class sandbox client still requires cancellation and resubmission.
 
 Use distinct order IDs for one instrument and one client per batch. For example,
 a Python strategy can reprice one limit and resize a second limit together.
