@@ -1618,11 +1618,39 @@ impl SandboxOrderClient {
         Ok(order)
     }
 
+    fn verify_production_capacity(
+        &self,
+        risk: &crate::production_risk::ProductionAdmissionRisk,
+        pending: &[UUID4],
+        submitting: Option<InstrumentId>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            pending.len() + usize::from(submitting.is_some()) <= risk.max_working_orders,
+            "production working order limit reached"
+        );
+        let mut counts = HashMap::new();
+        if let Some(instrument) = submitting {
+            counts.insert(instrument, 1_usize);
+        }
+
+        for id in pending {
+            let order = self.journal.order(*id).context("missing working order")?;
+            *counts.entry(order.instrument()).or_default() += 1;
+        }
+        anyhow::ensure!(
+            counts
+                .values()
+                .all(|count| *count <= risk.max_working_orders_per_instrument),
+            "production working order limit per instrument reached"
+        );
+        Ok(())
+    }
+
     pub(crate) fn verify_working_scope(
         &self,
         pending: &[UUID4],
         snapshots: &[(UUID4, OrderAny)],
-        replacing: bool,
+        submitting: Option<InstrumentId>,
     ) -> anyhow::Result<()> {
         use nautilus_model::orders::Order;
 
@@ -1631,11 +1659,11 @@ impl SandboxOrderClient {
                 .risk
                 .as_ref()
                 .context("missing production cash risk profile")?;
+            self.verify_production_capacity(risk, pending, submitting)?;
             anyhow::ensure!(
-                pending.len() + usize::from(!replacing) <= risk.max_working_orders
-                    && snapshots.iter().all(|(id, order)| !pending.contains(id)
-                        || order.strategy_id() == risk.profile.strategy_id
-                            && risk.profile.limits.contains_key(&order.instrument_id())),
+                snapshots.iter().all(|(id, order)| !pending.contains(id)
+                    || order.strategy_id() == risk.profile.strategy_id
+                        && risk.profile.limits.contains_key(&order.instrument_id())),
                 "working orders outside production profile"
             );
         }
@@ -1656,8 +1684,6 @@ impl SandboxOrderClient {
                 .risk
                 .as_ref()
                 .context("missing production cash risk profile")?;
-            risk.profile
-                .check(strategy, order, snapshot, at, max_age_ns)?;
 
             if order.production_bond_nominal().is_some() {
                 self.bond_reference(order.instrument(), at, Some(order.prepared_at()))?;
@@ -1669,26 +1695,26 @@ impl SandboxOrderClient {
                 .copied()
                 .filter(|id| Some(*id) != target)
                 .collect::<Vec<_>>();
-            anyhow::ensure!(
-                peers.len() < risk.max_working_orders,
-                "production working order limit reached"
-            );
+            self.verify_production_capacity(risk, &peers, Some(order.instrument()))?;
 
             if !peers.is_empty() {
                 self.journal.verify_working_limits(&pending)?;
             }
             let mut buys = HashSet::new();
+            let mut working_units = 0_i64;
 
             for id in peers {
                 let peer = self.journal.order(id).context("missing working order")?;
-                anyhow::ensure!(
-                    peer.instrument() != order.instrument() && peer.uid() != order.uid(),
-                    "production order conflicts with working order"
-                );
+                if peer.instrument() == order.instrument() || peer.uid() == order.uid() {
+                    self.journal.verify_cash_peer(peer, order)?;
+                    working_units = working_units
+                        .checked_add(peer.native_units(peer.lots())?)
+                        .context("working position overflow")?;
+                }
 
                 if order.side() == OrderSide::Buy {
                     risk.profile
-                        .check(strategy, peer, snapshot, at, max_age_ns)?;
+                        .check(strategy, peer, snapshot, at, max_age_ns, 0)?;
                     if peer.side() == OrderSide::Buy {
                         if peer.production_bond_nominal().is_some() {
                             self.bond_reference(peer.instrument(), at, Some(order.prepared_at()))?;
@@ -1697,6 +1723,9 @@ impl SandboxOrderClient {
                     }
                 }
             }
+
+            risk.profile
+                .check(strategy, order, snapshot, at, max_age_ns, working_units)?;
 
             if let Some(budget) = estimate {
                 anyhow::ensure!(
@@ -1915,7 +1944,17 @@ impl SandboxOrderClient {
                 .context(crate::production_risk::AdmissionDenied::Risk)?;
         }
         let body = order.request_body()?;
-        self.journal.admit_submit(order.clone())?;
+        if self.environment() == Environment::Production
+            && self.journal.pending().iter().any(|id| {
+                self.journal
+                    .order(*id)
+                    .is_some_and(|peer| peer.instrument() == order.instrument())
+            })
+        {
+            self.journal.admit_production_peer(order.clone())?;
+        } else {
+            self.journal.admit_submit(order.clone())?;
+        }
         admitted()?;
         let raw = self
             .client
@@ -2808,7 +2847,7 @@ mod tests {
     #[case::peer_cancel(false, true)]
     #[case::lost_peer_ack(false, false)]
     fn concurrent_replacement_preserves_peer_across_reopen(
-        #[values((false, false), (true, false), (false, true))] scope: (bool, bool),
+        #[values((false, false), (true, false), (false, true), (true, true))] scope: (bool, bool),
         #[case] confirmed: bool,
         #[case] cancel: bool,
     ) {
@@ -2826,7 +2865,7 @@ mod tests {
             recovery::{
                 RecoveryFeeEvidence, WorkingAction,
                 tests::{
-                    reopen_working, retain_cash_baseline, working_account, working_journal,
+                    reopen_with_limits, retain_cash_baseline, working_account, working_journal,
                     working_pair_on,
                 },
             },
@@ -2837,7 +2876,7 @@ mod tests {
         let account = working_account(production);
         let mut journal = working_journal(&path, production);
         let anchor = journal.production_instrument();
-        if same {
+        if same && !production {
             retain_cash_baseline(&mut journal);
         }
         let pair = working_pair_on(&mut journal, confirmed || cancel, same);
@@ -2889,7 +2928,14 @@ mod tests {
             .unwrap();
         let request = revised.request_id();
         drop(journal);
-        let owner = reopen_working(&path, production, snapshots[0].1.strategy_id(), 2);
+        let owner = reopen_with_limits(
+            &path,
+            production,
+            snapshots[0].1.strategy_id(),
+            2,
+            if same { 2 } else { 1 },
+            40,
+        );
         let fees = RecoveryFeeEvidence::capture(&pair.cache, account, &snapshots).unwrap();
         let check = |target, command| {
             fees.working_limits(

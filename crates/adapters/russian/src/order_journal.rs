@@ -60,6 +60,7 @@ enum Record {
         instruments: Vec<InstrumentId>,
     },
     Submit(PreparedOrder),
+    ProductionPeerSubmit(PreparedOrder),
     Replace {
         target: UUID4,
         order: PreparedOrder,
@@ -2246,15 +2247,16 @@ impl OrderJournal {
     }
 
     // Per-order broker and client IDs remain authoritative even when a
-    // sandbox cash account holds several limits on the same security.
+    // cash account holds several limits on the same security.
     pub(crate) fn verify_cash_peer(
         &self,
         peer: &PreparedOrder,
         next: &PreparedOrder,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.production_instrument.is_none()
-                && self.rest_spot_baseline.is_some()
+            self.rest_spot_baseline.is_some()
+                && peer.production_bond_nominal().is_none()
+                && next.production_bond_nominal().is_none()
                 && peer.instrument() == next.instrument()
                 && peer.uid() == next.uid()
                 && peer.side() == next.side()
@@ -2420,10 +2422,12 @@ impl OrderJournal {
                 );
                 history.validate_opening_orders()?;
             }
-            Record::Submit(order) => {
+            Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
                 self.require_consistent_executions()?;
                 order.validate()?;
                 anyhow::ensure!(order.account() == self.account, "order account mismatch");
+                let mut shared = false;
+
                 if self.production_instrument.is_some() {
                     anyhow::ensure!(
                         self.rest_spot_baseline.is_some()
@@ -2436,15 +2440,24 @@ impl OrderJournal {
                     if !pending.is_empty() {
                         self.verify_working_limits(&pending)?;
                         anyhow::ensure!(
-                            order.release_submission().is_none()
-                                && pending.iter().all(|id| self
-                                    .order(*id)
-                                    .is_some_and(|peer| peer.instrument() != order.instrument()
-                                        && peer.uid() != order.uid())),
-                            "production order conflicts with working order"
+                            order.release_submission().is_none(),
+                            "production release conflicts with working order"
                         );
+
+                        for id in pending {
+                            let peer = self.order(id).context("missing working order")?;
+                            if peer.instrument() == order.instrument() || peer.uid() == order.uid()
+                            {
+                                self.verify_cash_peer(peer, order)?;
+                                shared = true;
+                            }
+                        }
                     }
                 }
+                anyhow::ensure!(
+                    shared == matches!(record, Record::ProductionPeerSubmit(_)),
+                    "production order conflicts with working order"
+                );
                 anyhow::ensure!(
                     !self.entries.contains_key(&order.request_id())
                         && !self.cancellations.contains_key(&order.request_id()),
@@ -3040,7 +3053,7 @@ impl OrderJournal {
                     .collect();
                 self.rest_spot_baseline = Some(history);
             }
-            Record::Submit(order) => {
+            Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
                 self.clients
                     .insert(order.client_order_id(), order.request_id());
                 self.entries.insert(
@@ -3285,6 +3298,12 @@ impl OrderJournal {
     /// failure.
     pub fn admit_submit(&mut self, order: PreparedOrder) -> anyhow::Result<()> {
         self.commit(Record::Submit(order))
+    }
+
+    // Retain explicit admission separately so replay cannot silently reinterpret
+    // an ordinary production submission as permission to share a security.
+    pub(crate) fn admit_production_peer(&mut self, order: PreparedOrder) -> anyhow::Result<()> {
+        self.commit(Record::ProductionPeerSubmit(order))
     }
 
     /// Retain a validated cumulative observation without generating trade events.

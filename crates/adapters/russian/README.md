@@ -649,8 +649,17 @@ For multiple independent DAY limits use
 `max_working_orders` in Python or the cycle configuration. The range is 1
 through 127, reserving one recovery slot for a replacement in progress.
 Values above 1 require both RUB caps. Keep exclusive control of the account.
-Each order must use a distinct instrument under the same strategy and daily
-profile. Wait for acceptance and a synchronized wallet before submitting
+The default permits one working order per instrument under the same strategy
+and daily profile. To allow several independent DAY limits on one share or
+fund, call `with_instrument_order_limits(profile, Some(limits), total, per_instrument)`
+in Rust or pass `max_working_orders_per_instrument` to Python's
+`TBankProductionExecutionClientConfig.verify`. Set the per-instrument limit
+between 1 and the total inclusive. The cycle configuration retains the default.
+Orders must have the same side. Purchases count held units plus all working
+buys against the position cap. Sales in aggregate must be covered by holdings.
+A replacement counts the revised quantity once in place of its original.
+
+Wait for acceptance and a synchronized wallet before submitting
 another order. The client quotes every working buy again before adding or
 replacing a purchase. Combined estimated debits must fit total funds and
 combined fees must leave equity above the daily floor. With other orders

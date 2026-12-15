@@ -121,7 +121,7 @@ pub(crate) fn resolve_cash_order(
                 "cash order NETTING routing mismatch"
             );
             // The execution client rechecks all pending requests, reservations
-            // and command states before dispatch. Only retained sandbox peers
+            // and command states before dispatch. Only retained cash peers
             // can share the explicit NETTING route during this earlier check.
             verify_netting_route(
                 command,
@@ -131,8 +131,7 @@ pub(crate) fn resolve_cash_order(
                 account,
                 position_id,
                 |peer| {
-                    environment == Environment::Sandbox
-                        && journal.rest_spot_baseline().is_some()
+                    journal.rest_spot_baseline().is_some()
                         && crate::recovery::standalone_day_limit(peer)
                         && journal
                             .request_for_client(peer.client_order_id())

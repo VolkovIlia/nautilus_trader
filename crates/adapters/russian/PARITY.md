@@ -668,9 +668,12 @@ against the native cache. An explicit NETTING entry can share the same
 flat position route with other confirmed buys. A targeted reduction
 requires exclusive use of the security.
 
-Production requires distinct instruments and explicit
-[order and exposure limits](README.md#production-cash-admission)
-for more than one working order. The production bond restrictions still apply.
+Production requires explicit [order and exposure limits](README.md#production-cash-admission)
+for more than one working order. Sharing a security requires an additional
+per-instrument limit above one and is restricted to shares and funds.
+The journal records each such admission separately. Reopening with tighter
+limits preserves recovery and cancellation. The current caps apply to new
+orders and replacements. Production bonds remain limited to one order per issue.
 
 Submit sequentially.
 Wait for acceptance and the reported account refresh before adding another

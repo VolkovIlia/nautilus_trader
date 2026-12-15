@@ -371,6 +371,7 @@ class TBankProductionExecutionClientConfig:
         max_age_ns: int = ...,
         exposure_limits_json: str | None = None,
         max_working_orders: int = 1,
+        max_working_orders_per_instrument: int = 1,
     ) -> typing.Awaitable[TBankProductionExecutionClientConfig]: ...
     def opening_order_status_report(
         self,

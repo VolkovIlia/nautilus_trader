@@ -3287,12 +3287,26 @@ impl TBankProductionExecutionConfig {
         exposure: Option<crate::production_risk::CashExposureLimits>,
         max_working_orders: usize,
     ) -> Box<dyn ClientConfig> {
+        self.with_instrument_order_limits(profile, exposure, max_working_orders, 1)
+    }
+
+    /// Bound both total working orders and independent same-side DAY limits
+    /// per equity or fund. Limits above one require portfolio exposure limits.
+    #[must_use]
+    pub fn with_instrument_order_limits(
+        self,
+        profile: ProductionCashRisk,
+        exposure: Option<crate::production_risk::CashExposureLimits>,
+        max_working_orders: usize,
+        max_working_orders_per_instrument: usize,
+    ) -> Box<dyn ClientConfig> {
         Box::new(ProfiledProductionConfig {
             execution: self,
             risk: crate::production_risk::ProductionAdmissionRisk {
                 profile,
                 exposure,
                 max_working_orders,
+                max_working_orders_per_instrument,
             },
         })
     }
@@ -3359,8 +3373,9 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
         )?;
 
         if let Some(risk) = &risk {
-            crate::production_risk::validate_working_capacity(
+            crate::production_risk::ProductionAdmissionRisk::validate_capacity(
                 risk.max_working_orders,
+                risk.max_working_orders_per_instrument,
                 risk.exposure,
             )?;
         }

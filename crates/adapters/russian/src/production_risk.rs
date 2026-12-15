@@ -78,6 +78,7 @@ pub(crate) struct ProductionAdmissionRisk {
     pub profile: ProductionCashRisk,
     pub exposure: Option<CashExposureLimits>,
     pub max_working_orders: usize,
+    pub max_working_orders_per_instrument: usize,
 }
 
 /// Validate an explicit production order count before opening the broker connection.
@@ -143,6 +144,19 @@ impl PurchaseCost {
 }
 
 impl ProductionAdmissionRisk {
+    pub(crate) fn validate_capacity(
+        total: usize,
+        per_instrument: usize,
+        exposure: Option<CashExposureLimits>,
+    ) -> anyhow::Result<()> {
+        validate_working_capacity(total, exposure)?;
+        anyhow::ensure!(
+            (1..=total).contains(&per_instrument),
+            "invalid production working order limit per instrument"
+        );
+        Ok(())
+    }
+
     pub(crate) fn check_cost(
         &self,
         order: &PreparedOrder,
@@ -245,6 +259,7 @@ impl ProductionCashRisk {
         snapshot: &AccountObservation,
         now: UnixNanos,
         max_age_ns: u64,
+        working_units: i64,
     ) -> anyhow::Result<()> {
         self.check_day(now)?;
         anyhow::ensure!(
@@ -272,6 +287,10 @@ impl ProductionCashRisk {
             units > 0 && units <= limits.max_order_units && limits.max_position_units > 0,
             "production order size exceeds profile"
         );
+        anyhow::ensure!(working_units >= 0, "negative working position");
+        let units = units
+            .checked_add(working_units)
+            .context("working position overflow")?;
         let mut positions = snapshot
             .holdings
             .iter()
@@ -357,15 +376,19 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn working_purchase_budget_after_restart_counts_each_request_once() {
+    fn working_purchase_budget_after_restart_counts_each_request_once(
+        #[values(false, true)] same: bool,
+    ) {
         use nautilus_model::orders::Order;
 
-        use crate::recovery::tests::{reopen_working, working_journal, working_pair};
+        use crate::recovery::tests::{
+            reopen_with_limits, reopen_working, working_journal, working_pair_on,
+        };
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("working.jsonl");
         let mut journal = working_journal(&path, true);
-        let pair = working_pair(&mut journal, true);
+        let pair = working_pair_on(&mut journal, true, same);
         let strategy = pair.snapshots[0].1.strategy_id();
         let original = pair.snapshots[0].0;
         let peer = pair.snapshots[1].0;
@@ -398,18 +421,50 @@ mod tests {
         );
         drop(owner);
 
-        let owner = reopen_working(&path, true, strategy, 2);
+        if same {
+            for (cap, position, reason) in [
+                (
+                    1,
+                    40,
+                    "production working order limit per instrument reached",
+                ),
+                (2, 39, "production position limit exceeded"),
+            ] {
+                let owner = reopen_with_limits(&path, true, strategy, 3, cap, position);
+                let error = owner
+                    .check_production_risk(strategy, &order, &snapshot, now, 1, Some(&budget))
+                    .unwrap_err();
+                assert_eq!(error.to_string(), reason);
+                assert!(
+                    owner
+                        .verify_working_scope(
+                            &owner.journal().pending(),
+                            &pair.snapshots,
+                            Some(order.instrument())
+                        )
+                        .is_err()
+                );
+            }
+        }
+        let owner = reopen_with_limits(
+            &path,
+            true,
+            strategy,
+            2,
+            if same { 2 } else { 1 },
+            if same { 40 } else { 20 },
+        );
         let check = |snapshot: &AccountObservation, budget: &PurchaseBudget| {
             owner.check_production_risk(strategy, &order, snapshot, now, 1, Some(budget))
         };
         check(&snapshot, &budget).unwrap();
         let pending = owner.journal().pending();
         owner
-            .verify_working_scope(&pending, &pair.snapshots, true)
+            .verify_working_scope(&pending, &pair.snapshots, None)
             .unwrap();
         assert!(
             owner
-                .verify_working_scope(&pending, &pair.snapshots, false)
+                .verify_working_scope(&pending, &pair.snapshots, Some(order.instrument()))
                 .is_err()
         );
         budget.peers.clear();
@@ -437,7 +492,7 @@ mod tests {
         let owner = reopen_working(&path, true, StrategyId::from("OTHER-001"), 3);
         assert!(
             owner
-                .verify_working_scope(&pending, &pair.snapshots, true)
+                .verify_working_scope(&pending, &pair.snapshots, None)
                 .is_err()
         );
     }
@@ -467,6 +522,7 @@ mod tests {
             profile,
             exposure: None,
             max_working_orders: 1,
+            max_working_orders_per_instrument: 1,
         };
         snapshot
             .reported_portfolio_value
@@ -510,15 +566,17 @@ mod tests {
         let (mut profile, mut snapshot, now) = setup();
         let strategy = profile.strategy_id;
         let order = prepared();
-        profile.check(strategy, &order, &snapshot, now, 1).unwrap();
+        profile
+            .check(strategy, &order, &snapshot, now, 1, 0)
+            .unwrap();
         assert!(
             profile
-                .check(StrategyId::from("OTHER-001"), &order, &snapshot, now, 1)
+                .check(StrategyId::from("OTHER-001"), &order, &snapshot, now, 1, 0)
                 .is_err()
         );
         assert!(
             profile
-                .check(strategy, &order, &snapshot, (now.as_u64() + 2).into(), 1)
+                .check(strategy, &order, &snapshot, (now.as_u64() + 2).into(), 1, 0)
                 .is_err()
         );
         assert!(
@@ -531,7 +589,11 @@ mod tests {
             .get_mut(&order.instrument())
             .unwrap()
             .max_order_units = 19;
-        assert!(profile.check(strategy, &order, &snapshot, now, 1).is_err());
+        assert!(
+            profile
+                .check(strategy, &order, &snapshot, now, 1, 0)
+                .is_err()
+        );
         profile
             .limits
             .get_mut(&order.instrument())
@@ -542,9 +604,17 @@ mod tests {
             .as_mut()
             .unwrap()
             .amount_nanos = 900;
-        assert!(profile.check(strategy, &order, &snapshot, now, 1).is_err());
+        assert!(
+            profile
+                .check(strategy, &order, &snapshot, now, 1, 0)
+                .is_err()
+        );
         snapshot.reported_portfolio_value = None;
-        assert!(profile.check(strategy, &order, &snapshot, now, 1).is_err());
+        assert!(
+            profile
+                .check(strategy, &order, &snapshot, now, 1, 0)
+                .is_err()
+        );
     }
 
     #[rstest::rstest]
@@ -567,7 +637,7 @@ mod tests {
         )
         .unwrap();
         let check = |order, snapshot: &AccountObservation| {
-            profile.check(profile.strategy_id, order, snapshot, now, 1)
+            profile.check(profile.strategy_id, order, snapshot, now, 1, 0)
         };
         assert!(check(&sell, &snapshot).is_err());
         snapshot.holdings.push(Holding {
@@ -586,9 +656,23 @@ mod tests {
             .unwrap()
             .amount_nanos = 900;
         check(&sell, &snapshot).unwrap();
+
+        for reserved in [1, i64::MAX] {
+            assert!(
+                profile
+                    .check(profile.strategy_id, &sell, &snapshot, now, 1, reserved)
+                    .is_err()
+            );
+        }
+        snapshot.holdings[0].quantity = 40;
+        snapshot.holdings[0].blocked = 20;
+        profile
+            .check(profile.strategy_id, &sell, &snapshot, now, 1, 20)
+            .unwrap();
         ProductionAdmissionRisk {
             profile: profile.clone(),
             max_working_orders: 1,
+            max_working_orders_per_instrument: 1,
             exposure: Some(CashExposureLimits {
                 max_purchase_rub_nanos: 1,
                 max_gross_exposure_rub_nanos: 1,

@@ -2165,6 +2165,7 @@ struct PyTBankProductionExecutionClientConfig {
     risk: Option<ProductionCashRisk>,
     exposure_limits: Option<CashExposureLimits>,
     max_working_orders: usize,
+    max_working_orders_per_instrument: usize,
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -2206,7 +2207,7 @@ impl PyTBankProductionExecutionClientConfig {
     /// The first scope ID is the permanent production journal anchor.
     #[staticmethod]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (broker_account, token, journal_path, manifests, terms_json, order_scope, risk_profile_json=None, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, exposure_limits_json=None, max_working_orders=1))]
+    #[pyo3(signature = (broker_account, token, journal_path, manifests, terms_json, order_scope, risk_profile_json=None, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, exposure_limits_json=None, max_working_orders=1, max_working_orders_per_instrument=1))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankProductionExecutionClientConfig]", imports = ("typing",)))]
     fn verify<'py>(
         py: Python<'py>,
@@ -2222,6 +2223,7 @@ impl PyTBankProductionExecutionClientConfig {
         max_age_ns: u64,
         exposure_limits_json: Option<&str>,
         max_working_orders: usize,
+        max_working_orders_per_instrument: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
         let instrument = *order_scope
             .first()
@@ -2234,8 +2236,12 @@ impl PyTBankProductionExecutionClientConfig {
             .map(serde_json::from_str::<CashExposureLimits>)
             .transpose()
             .map_err(|_| to_pyvalue_err("invalid production cash exposure limits"))?;
-        crate::production_risk::validate_working_capacity(max_working_orders, exposure_limits)
-            .map_err(to_pyvalue_err)?;
+        crate::production_risk::ProductionAdmissionRisk::validate_capacity(
+            max_working_orders,
+            max_working_orders_per_instrument,
+            exposure_limits,
+        )
+        .map_err(to_pyvalue_err)?;
         if exposure_limits.is_some() && risk.is_none() {
             return Err(to_pyvalue_err(
                 "exposure limits require a production cash profile",
@@ -2282,6 +2288,7 @@ impl PyTBankProductionExecutionClientConfig {
                 risk,
                 exposure_limits,
                 max_working_orders,
+                max_working_orders_per_instrument,
             })
         })
     }
@@ -2520,10 +2527,11 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
             |py, config| {
                 let config = config.extract::<PyTBankProductionExecutionClientConfig>(py)?;
                 match config.risk {
-                    Some(risk) => Ok(config.execution.with_order_limits(
+                    Some(risk) => Ok(config.execution.with_instrument_order_limits(
                         risk,
                         config.exposure_limits,
                         config.max_working_orders,
+                        config.max_working_orders_per_instrument,
                     )),
                     None => Ok(Box::new(config.execution) as Box<dyn ClientConfig>),
                 }

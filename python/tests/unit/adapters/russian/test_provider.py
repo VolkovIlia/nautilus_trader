@@ -861,16 +861,19 @@ def test_production_exposure_requires_valid_limits_and_profile(
 
 
 @pytest.mark.parametrize(
-    ("capacity", "message"),
+    ("capacity", "per_instrument", "message"),
     [
-        (0, "invalid production working order limit"),
-        (128, "invalid production working order limit"),
-        (2, "multiple production orders require exposure limits"),
+        (0, 1, "invalid production working order limit"),
+        (128, 1, "invalid production working order limit"),
+        (2, 1, "multiple production orders require exposure limits"),
+        (1, 0, "invalid production working order limit per instrument"),
+        (1, 2, "invalid production working order limit per instrument"),
     ],
 )
 def test_production_working_orders_require_bounded_capacity_and_exposure(
     tmp_path: Path,
     capacity: int,
+    per_instrument: int,
     message: str,
 ) -> None:
     """
@@ -888,6 +891,7 @@ def test_production_working_orders_require_bounded_capacity_and_exposure(
             "[]",
             [InstrumentId.from_str("TEST.MOEX")],
             max_working_orders=capacity,
+            max_working_orders_per_instrument=per_instrument,
         )
     assert not path.exists()
 

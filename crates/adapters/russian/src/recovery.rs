@@ -915,8 +915,7 @@ impl RecoveryFeeEvidence {
                 for (id, order) in snapshots {
                     if pending.contains(id) && order.instrument_id() == instrument {
                         anyhow::ensure!(
-                            owner.environment() == crate::tbank::Environment::Sandbox
-                                && journal.rest_spot_baseline().is_some()
+                            journal.rest_spot_baseline().is_some()
                                 && order.strategy_id() == strategy
                                 && order.order_side() == side,
                             "working order conflicts with the submitting strategy or side"
@@ -939,7 +938,14 @@ impl RecoveryFeeEvidence {
             "concurrent cash admission unavailable"
         );
         journal.verify_working_limits(&pending)?;
-        owner.verify_working_scope(&pending, snapshots, update.is_some())?;
+        owner.verify_working_scope(
+            &pending,
+            snapshots,
+            match action {
+                WorkingAction::Submit { instrument, .. } => Some(instrument),
+                WorkingAction::Replace { .. } => None,
+            },
+        )?;
         self.verify_active_snapshots(owner, account, trader, snapshots, verified, update)?;
         let working: HashSet<_> = pending.into_iter().collect();
         anyhow::ensure!(
@@ -1547,6 +1553,17 @@ pub(crate) mod tests {
         strategy_id: StrategyId,
         capacity: usize,
     ) -> crate::execution::SandboxOrderClient {
+        reopen_with_limits(path, production, strategy_id, capacity, 1, 20)
+    }
+
+    pub(crate) fn reopen_with_limits(
+        path: &std::path::Path,
+        production: bool,
+        strategy_id: StrategyId,
+        capacity: usize,
+        per_instrument: usize,
+        max_position_units: i64,
+    ) -> crate::execution::SandboxOrderClient {
         use crate::{
             execution::SandboxOrderClient,
             production_risk::{
@@ -1571,7 +1588,7 @@ pub(crate) mod tests {
                         InstrumentId::from(symbol),
                         CashPositionLimits {
                             max_order_units: 20,
-                            max_position_units: 20,
+                            max_position_units,
                         },
                     )
                 })
@@ -1584,6 +1601,7 @@ pub(crate) mod tests {
                 max_gross_exposure_rub_nanos: 4_010_000_000_000,
             }),
             max_working_orders: capacity,
+            max_working_orders_per_instrument: per_instrument,
         };
         SandboxOrderClient::reopen_production(
             path,
@@ -1657,7 +1675,14 @@ pub(crate) mod tests {
             native
                 .apply(TestOrderEventStubs::submitted(&native, account))
                 .unwrap();
-            journal.admit_submit(intent).unwrap();
+
+            if same && index == 1 && journal.production_instrument().is_some() {
+                assert!(journal.admit_submit(intent.clone()).is_err());
+                journal.admit_production_peer(intent).unwrap();
+            } else {
+                journal.admit_submit(intent).unwrap();
+            }
+
             if index == 0 || acknowledged {
                 journal
                     .observe(BrokerOrderObservation {
@@ -1710,21 +1735,22 @@ pub(crate) mod tests {
 
     #[rstest::rstest]
     fn same_security_cash_limits_restore_only_for_one_side_and_owner(
-        #[values(false, true)] baseline: bool,
+        #[values((false, false), (false, true), (true, true))] scope: (bool, bool),
         #[values(false, true)] acknowledged: bool,
     ) {
+        let (production, baseline) = scope;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cash.jsonl");
-        let account = working_account(false);
-        let mut journal = working_journal(&path, false);
-        if baseline {
+        let account = working_account(production);
+        let mut journal = working_journal(&path, production);
+        if baseline && !production {
             retain_cash_baseline(&mut journal);
         }
         let pair = working_pair_on(&mut journal, acknowledged, true);
         let first = &pair.snapshots[0].1;
         let strategy = first.strategy_id();
         drop(journal);
-        let owner = reopen_working(&path, false, strategy, 3);
+        let owner = reopen_with_limits(&path, production, strategy, 3, 3, 60);
         let evidence = RecoveryFeeEvidence::capture(&pair.cache, account, &pair.snapshots).unwrap();
         let check = |strategy, side| {
             evidence.working_limits(
